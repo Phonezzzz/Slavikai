@@ -28,7 +28,8 @@ Fail-closed rules enforced here (schema §2.5, Q13):
 - no suggestion for a path the reader cannot describe (Q13): a
   check known to be INCONCLUSIVE is never suggested — write/patch
   gate on ``_describe_safely`` (F1, Codex round 6), transfer
-  already did (F1, round 5). The gate has one exception: a path
+  already did (F1, round 5), delete gates the same way (F4, round
+  7). The gate has one exception: a path
   outside the reader's own workspace keeps its checks, so the
   evaluation reports INCONCLUSIVE ("path denied") — the containment
   signal for a foreign effect; only an undescribable path inside
@@ -74,7 +75,13 @@ code on ``origin/main`` (the schema was written on an older base):
   round 5): ``file_absent(source)`` alone would certify the move
   without the destination ever being checked (a rename to
   ``credentials.json`` is allowed by the workspace tool, but the
-  reader keeps the credential-file ban).
+  reader keeps the credential-file ban). The mirror case drops the
+  candidate too (F1, round 7): an undescribable SOURCE means
+  ``file_absent(source)`` is skipped, and the destination check
+  alone would then certify the move — a move from
+  ``credentials.json`` followed by recreating it leaves the source
+  present again while the destination check passes. A copy has no
+  source check, so it is unaffected.
 - expected checks declared with a bare relative file path (``x.txt``)
   are normalized against the reader's workspace root at bind time
   (F1, Codex round 2): the tool resolves the same path against the
@@ -92,6 +99,7 @@ code on ``origin/main`` (the schema was written on an older base):
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
@@ -99,13 +107,16 @@ from core.mwv.verifier_runtime import VerifierRuntime
 from core.postconditions import (
     FILE_STATE_CONTRADICTIONS,
     MAX_EXPECTED_POSTCONDITIONS_PER_STEP,
+    PLAN_VERIFICATION_TIME_BUDGET_SECONDS,
     PROCESS_CREATE_TIME_TOLERANCE_S,
+    CheckOutcome,
     DirExistsParams,
     FileAbsentParams,
     FileContentMatchesParams,
     FileExistsParams,
     PathDeniedError,
     Postcondition,
+    PostconditionEvaluation,
     PostconditionKind,
     PostconditionReader,
     ProcessRunningParams,
@@ -114,10 +125,11 @@ from core.postconditions import (
     check_identity,
     check_name,
     collect_browser_state_facts,
+    file_state_paths_conflict,
     normalize_expected_file_path,
     validate_expected_bar_after_normalization,
 )
-from core.run_outcome import Verification
+from core.run_outcome import Verification, verification_from_evaluations
 from core.tool_loop import AgentToolLoopResult
 from shared.models import JSONValue, ToolResult
 from tools.desktop_system_tools import UNIT_RE
@@ -369,22 +381,55 @@ def _suggest_transfer(
     )
     if operation in {"move", "rename"}:
         source_described = _describe_safely(reader, source)
-        if source_described is not None:
-            checks.append(
-                Postcondition(
-                    kind=PostconditionKind.FILE_ABSENT,
-                    params=FileAbsentParams(path=source),
-                    source=f"suggested:{tool_name}",
-                ).with_revision()
-            )
+        if source_described is None:
+            # F1 (Codex round 7): the mirror of the round-5
+            # destination case — the reader cannot describe the
+            # source (a credential name inside the workspace,
+            # banned by Desktop security), so file_absent(source)
+            # is skipped, but the destination check already
+            # appended above would then certify the move on its
+            # own: a move from credentials.json, followed by
+            # recreating credentials.json, leaves the source
+            # present again while the single
+            # file_exists(destination) passes — DONE for a move
+            # whose source was never checked. Drop the whole
+            # candidate instead: an unverifiable effect is
+            # UNVERIFIED, never DONE on the destination alone.
+            # A copy has no source check, so it is unaffected.
+            return []
+        checks.append(
+            Postcondition(
+                kind=PostconditionKind.FILE_ABSENT,
+                params=FileAbsentParams(path=source),
+                source=f"suggested:{tool_name}",
+            ).with_revision()
+        )
     return checks
 
 
 def _suggest_delete(
-    *, tool_name: str, args: dict[str, JSONValue], result: ToolResult
+    *,
+    tool_name: str,
+    args: dict[str, JSONValue],
+    result: ToolResult,
+    reader: PostconditionReader | None,
 ) -> list[Postcondition]:
     path = _path_from(result, args, "path")
     if path is None:
+        return []
+    if _describe_safely(reader, path) is None and not _path_outside_reader_workspace(reader, path):
+        # F4 (Codex round 7): the same describe-gate as
+        # write/patch (F1, round 6) and transfer (F1, round 5) —
+        # the reader cannot describe the path (a credential name,
+        # banned by Desktop security regardless of whether the file
+        # exists), so file_absent would evaluate INCONCLUSIVE even
+        # after a successful delete, and the typed check would
+        # override a passed canonical verifier and leave a correct
+        # plan/Auto run UNVERIFIED. Drop the candidate instead
+        # (Q13). Exception, same as write/patch: a path outside
+        # the reader's own workspace keeps its check — the
+        # INCONCLUSIVE evaluation is the containment signal for a
+        # foreign effect.
         return []
     return [
         Postcondition(
@@ -519,7 +564,7 @@ def suggest_postconditions(
     if tool_name in {"workspace_rename", "workspace_move", "desktop_file_transfer"}:
         return _suggest_transfer(tool_name=tool_name, args=args, result=result, reader=reader)
     if tool_name in {"workspace_delete", "desktop_file_delete"}:
-        return _suggest_delete(tool_name=tool_name, args=args, result=result)
+        return _suggest_delete(tool_name=tool_name, args=args, result=result, reader=reader)
     if tool_name == "desktop_process":
         return _suggest_launch(args=args, result=result, reader=reader)
     if tool_name == "desktop_systemd":
@@ -563,45 +608,6 @@ def _subject_key(postcondition: Postcondition) -> tuple[str, str]:
 # with it, validators reject a contradictory EXPECTED bar with it —
 # one truth, no drift.
 _FILE_STATE_CONTRADICTIONS = FILE_STATE_CONTRADICTIONS
-
-
-def _is_descendant(path: str, ancestor: str) -> bool:
-    """True when ``path`` is strictly under ``ancestor`` (separator boundary).
-
-    Lexical only (normpath): ``dir/a.txt`` is under ``dir``, but
-    ``dir2/a.txt`` is not, and neither is ``dir-backup/a.txt``.
-    """
-    path_n = os.path.normpath(path)
-    ancestor_n = os.path.normpath(ancestor)
-    if path_n == ancestor_n:
-        return False
-    return path_n.startswith(ancestor_n.rstrip(os.sep) + os.sep)
-
-
-def _file_state_paths_conflict(
-    *, new_kind: PostconditionKind, new_path: str, old_kind: PostconditionKind, old_path: str
-) -> bool:
-    """True when a later file-state check contradicts an earlier one.
-
-    ``new_path`` is the later check's path, ``old_path`` the
-    earlier one's. Same path: the existing exact-path rule. Across
-    the path boundary (F3, Codex round 6) only
-    file_absent-vs-positive pairs extend: a later file_absent on a
-    parent evicts the positive states of its descendants (deleting
-    ``dir`` removes ``dir/a.txt``), and a later positive check on
-    a descendant implies its ancestors exist and evicts an earlier
-    file_absent on an ancestor (recreating ``dir/a.txt`` after
-    deleting ``dir``). A file under a directory does not contradict
-    the directory's own dir_exists, so file-vs-dir pairs stay
-    exact-path only.
-    """
-    if os.path.normpath(new_path) == os.path.normpath(old_path):
-        return True
-    if new_kind is PostconditionKind.FILE_ABSENT and _is_descendant(old_path, new_path):
-        return True
-    if old_kind is PostconditionKind.FILE_ABSENT and _is_descendant(new_path, old_path):
-        return True
-    return False
 
 
 def _bind(
@@ -711,7 +717,7 @@ def _bind(
                         for other_key, other in covering.items()
                         if other_key not in suggested_positions
                         and other.kind in _FILE_STATE_CONTRADICTIONS[pc.kind]
-                        and _file_state_paths_conflict(
+                        and file_state_paths_conflict(
                             new_kind=pc.kind,
                             new_path=path,
                             old_kind=other.kind,
@@ -730,7 +736,7 @@ def _bind(
                 for other_key in list(suggested_positions):
                     other = covering[other_key]
                     if other.kind in _FILE_STATE_CONTRADICTIONS[pc.kind] and (
-                        _file_state_paths_conflict(
+                        file_state_paths_conflict(
                             new_kind=pc.kind,
                             new_path=path,
                             old_kind=other.kind,
@@ -945,6 +951,16 @@ class _StepVerificationHook:
     (legacy UNVERIFIED behaviour kept). ``last_binding_notes`` carries
     the superseded-suggestion record for the step result text; the
     executor reads it after the call.
+
+    One hook instance serves the whole plan run, so it also owns the
+    run's verification time budget (F2, Codex round 7): cumulative
+    verification time is tracked across steps, and once
+    ``PLAN_VERIFICATION_TIME_BUDGET_SECONDS`` is spent, further
+    steps evaluate UNKNOWN instead of running more checks — a
+    50-step plan with a ``custom_command`` per step can no longer
+    occupy the runner for ~25 hours. A single in-flight check still
+    runs to its own timeout (up to 1800 s); the budget is checked
+    between checks.
     """
 
     def __init__(
@@ -952,11 +968,14 @@ class _StepVerificationHook:
         *,
         reader: PostconditionReader | None,
         get_capability: GetCapability | None = None,
+        verification_time_budget_seconds: float = PLAN_VERIFICATION_TIME_BUDGET_SECONDS,
     ) -> None:
         self._reader = reader
         self._get_capability = get_capability
         self._verifier = VerifierRuntime()
         self._last_notes: tuple[str, ...] = ()
+        self._time_budget_seconds = verification_time_budget_seconds
+        self._verification_seconds = 0.0
 
     @property
     def last_binding_notes(self) -> tuple[str, ...]:
@@ -992,19 +1011,51 @@ class _StepVerificationHook:
         self._last_notes = binding.notes
         if not binding.bound:
             return None
-        return self._verifier.verify_postconditions(
+        if self._verification_seconds >= self._time_budget_seconds:
+            # F2 (Codex round 7): the plan-run verification time
+            # budget is exhausted — the remaining steps' typed
+            # checks evaluate UNKNOWN (fail-closed: the plan can
+            # no longer become DONE), never skipped silently. The
+            # checks are still listed, with the budget reason, so
+            # the step result shows WHY nothing was verified.
+            now = time.monotonic()
+            return verification_from_evaluations(
+                [
+                    PostconditionEvaluation(
+                        postcondition=pc,
+                        outcome=CheckOutcome.INCONCLUSIVE,
+                        detail=(
+                            "typed verification skipped: the plan-run "
+                            "verification time budget is exhausted"
+                        ),
+                        checker="",
+                        checked_at=now,
+                        evidence={"reason": "verification_budget_exceeded"},
+                    )
+                    for pc in binding.bound
+                ]
+            )
+        started = time.monotonic()
+        verification = self._verifier.verify_postconditions(
             binding.bound,
             self._reader,
             browser_facts=collect_browser_state_facts(
                 [executed.result for executed in loop_result.tool_calls]
             ),
         )
+        self._verification_seconds += time.monotonic() - started
+        return verification
 
 
 def make_step_verification_hook(
     *,
     reader: PostconditionReader | None,
     get_capability: GetCapability | None = None,
+    verification_time_budget_seconds: float = PLAN_VERIFICATION_TIME_BUDGET_SECONDS,
 ) -> Callable[[dict[str, JSONValue], AgentToolLoopResult], Verification | None]:
     """Build the plan-step hook: bind + evaluate, ``None`` when no checks."""
-    return _StepVerificationHook(reader=reader, get_capability=get_capability)
+    return _StepVerificationHook(
+        reader=reader,
+        get_capability=get_capability,
+        verification_time_budget_seconds=verification_time_budget_seconds,
+    )

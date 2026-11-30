@@ -1289,3 +1289,53 @@ def test_auto_resume_carries_bound_postconditions(tmp_path, monkeypatch):
     names = [check.name for check in outcome.canonical_outcome.verification.checks]
     assert names.count(f"file_exists:{target}") == 1
     assert f"file_content_matches:{target}" in names
+
+
+def test_auto_run_cancelled_during_typed_verification_is_not_done(tmp_path, monkeypatch):
+    # F3 (Codex round 7): the cancellation token is set DURING typed
+    # verification — a custom_command can run up to 30 minutes, and
+    # before the fix the token was never re-checked after verification
+    # returned, so Auto computed and published COMPLETED/DONE for a
+    # cancelled run. The run must come back CANCELLED, with no
+    # canonical outcome derived.
+    import threading
+
+    from core.desktop_security import DesktopPathSecurity
+    from core.postconditions import FileInfo
+    from tests.test_tool_call_cap import BatchBrain
+    from tools.postcondition_readers import DesktopPostconditionReader
+
+    token = threading.Event()
+
+    class _CancellingReader(DesktopPostconditionReader):
+        def describe_file(self, path: str) -> FileInfo:
+            token.set()
+            return super().describe_file(path)
+
+    target = tmp_path / "result.txt"
+    brain = BatchBrain(
+        [
+            [
+                ToolCall(
+                    id="write-1",
+                    name="desktop_file_write",
+                    arguments={"path": str(target), "content": "written"},
+                )
+            ]
+        ]
+    )
+    agent, _ = _t02_auto_agent(tmp_path, monkeypatch, brain)
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+    )
+    outcome = auto_preset.AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "write the file",
+        cancellation_token=token,
+        postcondition_reader=_CancellingReader(security),
+    )
+
+    assert target.read_text(encoding="utf-8") == "written"
+    assert outcome.status == AutoRunStatus.CANCELLED
+    assert outcome.canonical_outcome is None
+    assert agent.last_auto_state["error"] == "cancelled_by_user"

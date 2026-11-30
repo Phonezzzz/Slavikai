@@ -1766,3 +1766,66 @@ def test_full_done_read_step_preserves_tool_output(tmp_path) -> None:
     assert step.status == "done"
     assert content in step.result
     assert content in step.snapshot()["result"]
+
+
+def test_validate_approved_plan_rejects_total_expected_cap() -> None:
+    # F2 (Codex round 7): the per-step cap (8) alone lets a legal
+    # 50-step plan carry 400 checks — the execution validation
+    # surface enforces the whole-plan cap (100) too.
+    def _bar(step_index: int, count: int) -> list[dict[str, JSONValue]]:
+        return [
+            Postcondition(
+                kind=PostconditionKind.FILE_EXISTS,
+                params=FileExistsParams(path=f"f{step_index}_{j}.txt"),
+                source="test",
+            )
+            .with_revision()
+            .to_json()
+            for j in range(count)
+        ]
+
+    steps = []
+    for i in range(13):
+        step = _step(f"step-{i}", "workspace_write", {"path": f"f{i}.txt", "content": "x"})
+        step["expected_postconditions"] = _bar(i, 8)
+        steps.append(step)
+    plan, _task = _approved_plan(steps)
+    with pytest.raises(PlanExecutionBindingError, match="суммарный лимит"):
+        validate_approved_plan(plan=plan, task=_task, plan_hash_fn=plan_hash_payload)
+    # Exactly 100 total validates.
+    ok_steps = []
+    for i in range(12):
+        step = _step(f"step-{i}", "workspace_write", {"path": f"f{i}.txt", "content": "x"})
+        step["expected_postconditions"] = _bar(i, 8)
+        ok_steps.append(step)
+    last = _step("step-12", "workspace_write", {"path": "f12.txt", "content": "x"})
+    last["expected_postconditions"] = _bar(12, 4)
+    ok_steps.append(last)
+    ok_plan, ok_task = _approved_plan(ok_steps)
+    validate_approved_plan(plan=ok_plan, task=ok_task, plan_hash_fn=plan_hash_payload)
+
+
+def test_validate_approved_plan_rejects_parent_descendant_contradiction() -> None:
+    # F5 (Codex round 7), execution surface: file_absent:dir +
+    # file_exists:dir/a.txt can never both hold — rejected here as
+    # well as at edit and compile time.
+    step = _step("step-1", "workspace_write", {"path": "dir/a.txt", "content": "x"})
+    step["expected_postconditions"] = [
+        Postcondition(
+            kind=PostconditionKind.FILE_ABSENT,
+            params=FileAbsentParams(path="dir"),
+            source="test",
+        )
+        .with_revision()
+        .to_json(),
+        Postcondition(
+            kind=PostconditionKind.FILE_EXISTS,
+            params=FileExistsParams(path="dir/a.txt"),
+            source="test",
+        )
+        .with_revision()
+        .to_json(),
+    ]
+    plan, _task = _approved_plan([step])
+    with pytest.raises(PlanExecutionBindingError, match="contradictory"):
+        validate_approved_plan(plan=plan, task=_task, plan_hash_fn=plan_hash_payload)

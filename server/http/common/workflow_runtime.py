@@ -29,6 +29,7 @@ from core.plan_execute import (
 )
 from core.postcondition_binding import make_step_verification_hook
 from core.postconditions import (
+    MAX_EXPECTED_POSTCONDITIONS_PER_PLAN,
     MAX_EXPECTED_POSTCONDITIONS_PER_STEP,
     Postcondition,
     check_identity,
@@ -417,6 +418,7 @@ def compile_plan_to_task_packet(
         raise ValueError("plan.steps должен содержать хотя бы один шаг.")
 
     task_steps: list[TaskStepContract] = []
+    total_expected = 0
     for index, item in enumerate(steps_raw, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"plan.steps[{index - 1}] должен быть объектом.")
@@ -562,6 +564,17 @@ def compile_plan_to_task_packet(
                     f"plan.steps[{index - 1}].expected_postconditions превышает лимит "
                     f"{MAX_EXPECTED_POSTCONDITIONS_PER_STEP} проверок на шаг "
                     f"(получено {len(expected_postconditions)})."
+                )
+            # F2 (Codex round 7): total cap across the whole plan —
+            # the per-step cap alone lets a 50-step plan carry one
+            # custom_command per step (~25 hours of sequential
+            # verification).
+            total_expected += len(expected_postconditions)
+            if total_expected > MAX_EXPECTED_POSTCONDITIONS_PER_PLAN:
+                raise ValueError(
+                    f"plan.steps[{index - 1}].expected_postconditions: суммарный лимит "
+                    f"{MAX_EXPECTED_POSTCONDITIONS_PER_PLAN} проверок на план "
+                    f"превышен (получено {total_expected})."
                 )
         task_steps.append(
             TaskStepContract(

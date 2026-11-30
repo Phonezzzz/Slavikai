@@ -50,6 +50,7 @@ from typing import Literal, Protocol
 
 from core.approval_policy import ApprovalRequest, ApprovalRequired
 from core.postconditions import (
+    MAX_EXPECTED_POSTCONDITIONS_PER_PLAN,
     MAX_EXPECTED_POSTCONDITIONS_PER_STEP,
     Postcondition,
     check_identity,
@@ -318,6 +319,7 @@ def validate_approved_plan(
     if not isinstance(steps_raw, list) or not steps_raw:
         raise PlanExecutionBindingError("plan.steps должен содержать хотя бы один шаг.")
     steps: list[dict[str, JSONValue]] = []
+    total_expected = 0
     for index, item in enumerate(steps_raw):
         if not isinstance(item, dict):
             raise PlanExecutionBindingError(f"plan.steps[{index}] должен быть объектом.")
@@ -402,6 +404,18 @@ def validate_approved_plan(
                     f"plan.steps[{index}].expected_postconditions превышает лимит "
                     f"{MAX_EXPECTED_POSTCONDITIONS_PER_STEP} проверок на шаг "
                     f"(получено {len(parsed)})."
+                )
+            # F2 (Codex round 7): total cap across the whole plan —
+            # the per-step cap alone lets a 50-step plan carry one
+            # custom_command per step (~25 hours of sequential
+            # verification). A plan that bypassed the edit surface
+            # still cannot run an unbounded total bar.
+            total_expected += len(parsed)
+            if total_expected > MAX_EXPECTED_POSTCONDITIONS_PER_PLAN:
+                raise PlanExecutionBindingError(
+                    f"plan.steps[{index}].expected_postconditions: суммарный лимит "
+                    f"{MAX_EXPECTED_POSTCONDITIONS_PER_PLAN} проверок на план "
+                    f"превышен (получено {total_expected})."
                 )
         steps.append(item)
     return ValidatedPlan(

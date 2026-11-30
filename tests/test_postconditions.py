@@ -1861,3 +1861,87 @@ def test_bridge_reader_delegates_files_to_desktop(tmp_path: Path) -> None:
     file_pc = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=str(target)))
     assert evaluate_postcondition(file_pc, bridge, now=1.0).outcome is CheckOutcome.PASSED
     assert bridge.process_status("proc-missing") is None
+
+
+def test_find_contradictory_file_state_parent_descendant() -> None:
+    # F5 (Codex round 7): the validator grouped by exact normpath
+    # only, so file_absent:dir + file_exists:dir/a.txt passed every
+    # surface although both cannot hold at once. Parent/descendant
+    # pairs now contradict with the same separator-aware semantics
+    # the binder uses for suggested-check eviction.
+    absent_dir = _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="dir"))
+    exists_child = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="dir/a.txt"))
+    assert find_contradictory_file_state([absent_dir, exists_child]) == (
+        absent_dir,
+        exists_child,
+    )
+    assert find_contradictory_file_state([exists_child, absent_dir]) == (
+        exists_child,
+        absent_dir,
+    )
+    content_child = _bound(
+        PostconditionKind.FILE_CONTENT_MATCHES,
+        FileContentMatchesParams(path="dir/a.txt", expected="X", match="exact"),
+    )
+    assert find_contradictory_file_state([absent_dir, content_child]) is not None
+    subdir = _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path="dir/subdir"))
+    assert find_contradictory_file_state([absent_dir, subdir]) is not None
+    deep = _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path="dir/a/b/c"))
+    assert find_contradictory_file_state([absent_dir, deep]) is not None
+    # Compatible: a directory can exist while a child is absent, and
+    # a regular file at the parent path leaves its (impossible)
+    # children absent.
+    dir_exists = _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path="dir"))
+    absent_child = _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="dir/a.txt"))
+    assert find_contradictory_file_state([dir_exists, absent_child]) is None
+    file_exists_dir = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="dir"))
+    assert find_contradictory_file_state([file_exists_dir, absent_child]) is None
+    # Siblings and unrelated paths never contradict.
+    other = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="other.txt"))
+    assert find_contradictory_file_state([absent_dir, other]) is None
+    sibling_absent = _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="dir/a"))
+    sibling_exists = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="dir/b"))
+    assert find_contradictory_file_state([sibling_absent, sibling_exists]) is None
+
+
+def test_verify_postconditions_cancelled_mid_loop_skips_rest() -> None:
+    # F3 (Codex round 7): a cancellation that lands DURING typed
+    # verification must not let the tail checks run and the run
+    # publish PASSED — the checks after the cancellation are skipped
+    # as UNKNOWN, and the whole verification is UNKNOWN.
+    import threading
+
+    token = threading.Event()
+
+    class _TokenSettingReader(FakeReader):
+        def describe_file(self, path: str) -> FileInfo:
+            token.set()
+            return super().describe_file(path)
+
+    reader = _TokenSettingReader(
+        files={"/tmp/x.txt": FileInfo(exists=True, is_regular_file=True)},
+        contents={"/tmp/x.txt": b"written"},
+    )
+    checks = [
+        _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="/tmp/x.txt")),
+        _bound(
+            PostconditionKind.FILE_CONTENT_MATCHES,
+            FileContentMatchesParams(path="/tmp/x.txt", expected="written", match="exact"),
+        ),
+    ]
+    verification = VerifierRuntime().verify_postconditions(checks, reader, cancelled=token.is_set)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    assert verification.checks[0].passed
+    assert not verification.checks[1].passed
+    assert "cancelled before this check ran" in verification.checks[1].detail
+    # Pre-cancelled: nothing runs at all.
+    token.set()
+    reader2 = FakeReader(
+        files={"/tmp/x.txt": FileInfo(exists=True, is_regular_file=True)},
+        contents={"/tmp/x.txt": b"written"},
+    )
+    verification2 = VerifierRuntime().verify_postconditions(checks, reader2, cancelled=token.is_set)
+    assert verification2 is not None
+    assert verification2.outcome is VerificationOutcome.UNKNOWN
+    assert all(not check.passed for check in verification2.checks)

@@ -4,6 +4,7 @@ import json
 from collections.abc import Callable
 
 from core.postconditions import (
+    MAX_EXPECTED_POSTCONDITIONS_PER_PLAN,
     MAX_EXPECTED_POSTCONDITIONS_PER_STEP,
     Postcondition,
     check_identity,
@@ -349,6 +350,7 @@ def validate_plan_document(
     if len(steps_raw) > plan_max_steps:
         raise ValueError(f"steps превышает лимит {plan_max_steps}.")
     seen_ids: set[str] = set()
+    total_expected = 0
     for item in steps_raw:
         if not isinstance(item, dict):
             raise ValueError("steps содержит не-объект.")
@@ -358,6 +360,20 @@ def validate_plan_document(
             if step_id in seen_ids:
                 raise ValueError(f"step_id должен быть уникальным: {step_id}")
             seen_ids.add(step_id)
+        # F2 (Codex round 7): total cap on the expected bar across
+        # the whole plan — the per-step cap alone lets a 50-step
+        # plan carry one custom_command per step (~25 hours of
+        # sequential verification). The normalized step carries its
+        # canonical bar; steps without the key contribute zero.
+        bar = step.get("expected_postconditions")
+        if isinstance(bar, list):
+            total_expected += len(bar)
+        if total_expected > MAX_EXPECTED_POSTCONDITIONS_PER_PLAN:
+            raise ValueError(
+                "expected_postconditions превышает суммарный лимит "
+                f"{MAX_EXPECTED_POSTCONDITIONS_PER_PLAN} проверок на план "
+                f"(получено {total_expected})."
+            )
 
 
 def plan_apply_edit_operation(

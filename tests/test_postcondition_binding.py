@@ -2653,3 +2653,348 @@ def test_expected_absent_parent_drops_descendant_suggestion() -> None:
     assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
         ("file_absent", "/tmp/dir"),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Round 7 — Codex wave 7 (head c2f2fd2).
+# ---------------------------------------------------------------------------
+
+
+def test_suggest_move_from_undescribable_source_drops_whole_candidate(
+    tmp_path: Path,
+) -> None:
+    # F1 (P1): the mirror of the round-5 destination case. The reader
+    # cannot describe the source (credentials.json is reader-banned
+    # by name), so file_absent(source) would be INCONCLUSIVE — but
+    # the destination check alone used to survive and confirm the
+    # move: Auto moved credentials.json to out.json, recreated
+    # credentials.json, and the single file_exists:out.json passed,
+    # publishing DONE while the source existed again. For move/rename
+    # the whole candidate is dropped when EITHER side cannot be
+    # described.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own, workspace_only=True)
+    source = own / "credentials.json"
+    source.write_text("{}", encoding="utf-8")
+    destination = own / "out.json"
+    destination.write_text("{}", encoding="utf-8")
+    source.unlink()  # the move happened; the reader still cannot describe the source name
+    rename = suggest_postconditions(
+        tool_name="workspace_rename",
+        args={"old_path": str(source), "new_path": str(destination)},
+        result=ToolResult.success(
+            {"output": "ok", "old_path": str(source), "new_path": str(destination)},
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert rename == []
+    move = suggest_postconditions(
+        tool_name="workspace_move",
+        args={"from_path": str(source), "to_path": str(destination)},
+        result=ToolResult.success(
+            {"output": "ok", "from_path": str(source), "to_path": str(destination)},
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert move == []
+    transfer = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={"operation": "move", "source": str(source), "destination": str(destination)},
+        result=ToolResult.success(
+            {"output": "ok", "source": str(source), "destination": str(destination)},
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert transfer == []
+    # A copy has no source check — it is unaffected: the destination
+    # is describable, so the copy still suggests its check.
+    copy = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={"operation": "copy", "source": str(source), "destination": str(destination)},
+        result=ToolResult.success(
+            {"output": "ok", "source": str(source), "destination": str(destination)},
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(copy) == ["file_exists"]
+    assert copy[0].params == FileExistsParams(path=str(destination))
+
+
+def test_hook_move_from_undescribable_source_is_not_done(tmp_path: Path) -> None:
+    # F1 at the hook level: the move from credentials.json suggests
+    # no checks, so the hook returns None (legacy UNVERIFIED) — the
+    # finding's repro (move, then recreate the source) used to return
+    # a PASSED verification on file_exists(destination) alone, i.e.
+    # DONE for a move whose source existed again in the final state.
+    agent, _state_root, workspace_root = _plan_hook_agent(tmp_path)
+    source = workspace_root / "credentials.json"
+    destination = workspace_root / "out.json"
+    destination.write_text("{}", encoding="utf-8")
+    source.write_text("{}", encoding="utf-8")  # recreated after the move
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    loop = _loop(
+        _call(
+            "workspace_move",
+            {"from_path": str(source), "to_path": str(destination)},
+            {"output": "ok", "from_path": str(source), "to_path": str(destination)},
+        )
+    )
+    assert hook({}, loop) is None
+
+
+def test_suggest_delete_of_undescribable_path_suggests_nothing(tmp_path: Path) -> None:
+    # F4 (P2): the same describe-gate as write/patch (F1, round 6),
+    # applied to delete. A workspace_delete of credentials.json /
+    # secrets.json is allowed by the tool, but the reader bans the
+    # name — so file_absent would evaluate INCONCLUSIVE even after a
+    # successful delete, and the typed check would override a passed
+    # canonical verifier and leave a correct plan/Auto run UNVERIFIED.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own, workspace_only=True)
+    for name in ("credentials.json", "secrets.json"):
+        target = own / name
+        target.write_text("{}", encoding="utf-8")
+        for tool_name, args in (
+            ("workspace_delete", {"path": str(target), "recursive": False}),
+            ("desktop_file_delete", {"path": str(target)}),
+        ):
+            assert (
+                suggest_postconditions(
+                    tool_name=tool_name,
+                    args=args,
+                    result=ToolResult.success({"output": "ok", "path": str(target)}),
+                    get_capability=_capability,
+                    reader=reader,
+                )
+                == []
+            )
+    # A normal delete still suggests file_absent.
+    normal = own / "old.txt"
+    normal.write_text("x", encoding="utf-8")
+    checks = suggest_postconditions(
+        tool_name="workspace_delete",
+        args={"path": str(normal), "recursive": False},
+        result=ToolResult.success({"output": "ok", "path": str(normal)}),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(checks) == ["file_absent"]
+    assert checks[0].params == FileAbsentParams(path=str(normal))
+
+
+def test_hook_delete_of_undescribable_path_suggests_nothing(tmp_path: Path) -> None:
+    # F4 at the hook level: the delete of credentials.json suggests
+    # no checks, so the hook returns None (legacy UNVERIFIED) — before
+    # the fix it returned an UNKNOWN verification (file_absent
+    # INCONCLUSIVE), which merged a passed canonical verifier into
+    # UNKNOWN.
+    agent, _state_root, workspace_root = _plan_hook_agent(tmp_path)
+    target = workspace_root / "credentials.json"
+    target.write_text("{}", encoding="utf-8")
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    loop = _loop(
+        _call(
+            "workspace_delete",
+            {"path": str(target), "recursive": False},
+            {"output": "ok", "path": str(target)},
+        )
+    )
+    assert hook({}, loop) is None
+
+
+def test_suggest_delete_outside_workspace_keeps_check(tmp_path: Path) -> None:
+    # F4 exception, same as write/patch (F1, round 6): a delete
+    # outside the agent's own workspace keeps its check — the reader
+    # denies the path at evaluation (INCONCLUSIVE "path denied"),
+    # the containment signal for a foreign effect. Only an
+    # undescribable path INSIDE the workspace drops the candidate.
+    security, state_root, own, sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own, workspace_only=True)
+    target = sibling / "other.txt"
+    target.write_text("x", encoding="utf-8")
+    checks = suggest_postconditions(
+        tool_name="workspace_delete",
+        args={"path": str(target), "recursive": False},
+        result=ToolResult.success({"output": "ok", "path": str(target)}),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(checks) == ["file_absent"]
+    assert checks[0].params == FileAbsentParams(path=str(target))
+
+
+def test_hook_verification_time_budget_zero_skips_all_checks() -> None:
+    # F2 (P2): with the plan-run verification budget already
+    # exhausted, the hook evaluates nothing — every bound check is
+    # listed UNKNOWN with the budget reason (fail-closed), never
+    # silently skipped.
+    hook = make_step_verification_hook(
+        reader=_reader(),
+        get_capability=_capability,
+        verification_time_budget_seconds=0.0,
+    )
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "written"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        )
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    assert {check.name for check in verification.checks} == {
+        "file_exists:/tmp/a.txt",
+        "file_content_matches:/tmp/a.txt",
+    }
+    assert all(not check.passed for check in verification.checks)
+    assert all(
+        "verification time budget is exhausted" in check.detail for check in verification.checks
+    )
+
+
+def test_hook_verification_time_budget_accumulates_across_steps() -> None:
+    # F2: one hook instance serves the whole plan run — the seconds
+    # spent verifying step 1 count against step 2. A slow reader
+    # (0.1 s per read) blows the 0.05 s budget on the first step, so
+    # the second step's checks are UNKNOWN with the budget reason,
+    # not evaluated on stale air.
+    import time
+
+    class _SlowReader(FakeReader):
+        def describe_file(self, path: str) -> FileInfo:
+            time.sleep(0.1)
+            return super().describe_file(path)
+
+        def read_file(self, path: str) -> bytes | None:
+            time.sleep(0.1)
+            return super().read_file(path)
+
+    reader = _SlowReader(
+        files={"/tmp/a.txt": FileInfo(exists=True, is_regular_file=True)},
+        contents={"/tmp/a.txt": b"written"},
+    )
+    hook = make_step_verification_hook(
+        reader=reader,
+        get_capability=_capability,
+        verification_time_budget_seconds=0.05,
+    )
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "written"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        )
+    )
+    first = hook({}, loop)
+    assert first is not None
+    assert first.outcome is VerificationOutcome.PASSED
+    second = hook({}, loop)
+    assert second is not None
+    assert second.outcome is VerificationOutcome.UNKNOWN
+    assert all(not check.passed for check in second.checks)
+    assert all("verification time budget is exhausted" in check.detail for check in second.checks)
+
+
+def test_plan_edit_insert_rejects_parent_descendant_contradiction() -> None:
+    # F5 (P2): file_absent:dir + file_exists:dir/a.txt can never both
+    # hold, but the validator grouped by exact normpath only, so the
+    # bar passed plan-edit, compile and bind — and the step stayed
+    # UNVERIFIED forever. The parent/descendant rule rejects it at
+    # the edit surface.
+    bar = [
+        _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="dir")).to_json(),
+        _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="dir/a.txt")).to_json(),
+    ]
+    with pytest.raises(ValueError, match="взаимоисключающие"):
+        _edit_insert(_edit_step(expected_postconditions=bar))
+    # Compatible: the directory exists, the child does not.
+    compatible = [
+        _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path="dir")).to_json(),
+        _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="dir/a.txt")).to_json(),
+    ]
+    assert (
+        _edit_insert(_edit_step(expected_postconditions=compatible))["expected_postconditions"]
+        == compatible
+    )
+
+
+def test_validate_plan_document_rejects_total_expected_cap() -> None:
+    # F2 (P2): the per-step cap (8) alone lets a legal 50-step plan
+    # carry 400 checks — one custom_command per step, ~25 hours of
+    # sequential verification. The whole-plan cap (100) rejects the
+    # document at the edit surface.
+    def _bar(step_index: int, count: int) -> list:
+        return [
+            _bound(
+                PostconditionKind.FILE_EXISTS,
+                FileExistsParams(path=f"f{step_index}_{j}.txt"),
+            ).to_json()
+            for j in range(count)
+        ]
+
+    steps = [_edit_step(step_id=f"step-{i}", expected_postconditions=_bar(i, 8)) for i in range(13)]
+    with pytest.raises(ValueError, match="суммарный лимит"):
+        _edit_validate({"plan_id": "p1", "goal": "g", "steps": steps})
+    # Exactly 100 total validates: 12 steps x 8 + 1 step x 4.
+    ok_steps = [
+        _edit_step(step_id=f"step-{i}", expected_postconditions=_bar(i, 8)) for i in range(12)
+    ]
+    ok_steps.append(_edit_step(step_id="step-12", expected_postconditions=_bar(12, 4)))
+    _edit_validate({"plan_id": "p1", "goal": "g", "steps": ok_steps})
+
+
+def test_compile_parent_descendant_contradiction_is_fail_closed() -> None:
+    # F5 (P2), compile surface: the same parent/descendant bar that
+    # the edit surface rejects must not smuggle itself into the
+    # contract through compile (compile accepts raw plans).
+    plan = dict(_CANONICAL_PLAN)
+    step = dict(_CANONICAL_PLAN["steps"][0])
+    step["expected_postconditions"] = [
+        _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="dir")).to_json(),
+        _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="dir/a.txt")).to_json(),
+    ]
+    plan["steps"] = [step]
+    with pytest.raises(ValueError, match="contradictory"):
+        compile_plan_to_task_packet(
+            plan=plan, session_id="s1", trace_id="t1", workspace_root="/tmp"
+        )
+    # Compatible: the directory exists, the child does not.
+    step["expected_postconditions"] = [
+        _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path="dir")).to_json(),
+        _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="dir/a.txt")).to_json(),
+    ]
+    packet = compile_plan_to_task_packet(
+        plan=plan, session_id="s1", trace_id="t1", workspace_root="/tmp"
+    )
+    assert len(packet.steps[0].expected_postconditions) == 2
+
+
+def test_compile_total_expected_cap_is_fail_closed() -> None:
+    # F2 (P2), compile surface: 13 steps x 8 checks = 104 > 100 —
+    # a plan that bypassed the edit surface still cannot compile an
+    # unbounded total bar into the contract.
+    plan = dict(_CANONICAL_PLAN)
+    steps = []
+    for i in range(13):
+        step = dict(_CANONICAL_PLAN["steps"][0])
+        step["step_id"] = f"step-{i}"
+        step["expected_postconditions"] = [
+            _bound(
+                PostconditionKind.FILE_EXISTS,
+                FileExistsParams(path=f"f{i}_{j}.txt"),
+            ).to_json()
+            for j in range(8)
+        ]
+        steps.append(step)
+    plan["steps"] = steps
+    with pytest.raises(ValueError, match="суммарный лимит"):
+        compile_plan_to_task_packet(
+            plan=plan, session_id="s1", trace_id="t1", workspace_root="/tmp"
+        )

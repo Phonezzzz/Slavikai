@@ -837,10 +837,94 @@ bounded.
 """
 
 
+MAX_EXPECTED_POSTCONDITIONS_PER_PLAN: Final[int] = 100
+"""Total cap on the expected acceptance bar across a whole plan (F2, Codex round 7).
+
+The per-step cap bounds one step; a legal 50-step plan could still
+carry one ``custom_command`` per step, and the hook evaluates them
+sequentially after each loop, outside any plan deadline — one
+approved plan could occupy the runner for ~25 hours (each canonical
+check runs up to 1800 s). This cap bounds the DECLARED bar: a plan
+whose acceptance bar needs more than 100 hand-written checks (50
+steps at two per step — a diligent bar) is a test suite, not a plan:
+split it. It does not bound time by itself — one ``custom_command``
+can still run 1800 s — so the run-time bound is the verification
+time budget (``PLAN_VERIFICATION_TIME_BUDGET_SECONDS``), enforced
+by the plan-step hook; this cap is the edit/compile-time backstop
+against pathological bars. Enforced where the whole plan is visible
+(``validate_plan_document``, ``validate_approved_plan``,
+``compile_plan_to_task_packet``). A per-step bar is still capped at
+``MAX_EXPECTED_POSTCONDITIONS_PER_STEP``; suggested checks are NOT
+counted — they come from the binder itself, one call's effects.
+"""
+
+
+PLAN_VERIFICATION_TIME_BUDGET_SECONDS: Final[float] = 600.0
+"""Total typed-verification time budget for one plan run (F2, Codex round 7).
+
+File/service checks take milliseconds to seconds, so a normal plan
+verifies in seconds; the budget (10 minutes) is two orders of
+magnitude above normal use and ~150x below the 25-hour worst case.
+The plan-step hook tracks cumulative verification time across the
+run (one hook instance per run); once the budget is exhausted, the
+remaining steps' typed checks evaluate UNKNOWN (fail-closed — the
+plan can no longer become DONE), never skipped silently. Residual,
+stated honestly: a single in-flight ``custom_command`` still runs to
+its own timeout (up to 1800 s) — the budget is checked between
+checks, and the executor offers no mid-flight cancellation — so the
+absolute worst case is ~1800 s + the budget (~40 min), not 25
+hours. A resume builds a fresh hook, so the budget restarts on
+resume; a resumed run still cannot exceed ~40 min of verification
+per segment, and every segment fails closed past its budget.
+"""
+
+
+def _is_descendant(path: str, ancestor: str) -> bool:
+    """True when ``path`` is strictly under ``ancestor`` (separator boundary).
+
+    Lexical only (normpath): ``dir/a.txt`` is under ``dir``, but
+    ``dir2/a.txt`` is not, and neither is ``dir-backup/a.txt``.
+    """
+    path_n = os.path.normpath(path)
+    ancestor_n = os.path.normpath(ancestor)
+    if path_n == ancestor_n:
+        return False
+    return path_n.startswith(ancestor_n.rstrip(os.sep) + os.sep)
+
+
+def file_state_paths_conflict(
+    *, new_kind: PostconditionKind, new_path: str, old_kind: PostconditionKind, old_path: str
+) -> bool:
+    """True when a later file-state check contradicts an earlier one.
+
+    ``new_path`` is the later check's path, ``old_path`` the
+    earlier one's. Same path: the existing exact-path rule. Across
+    the path boundary (F3, Codex round 6) only
+    file_absent-vs-positive pairs extend: a later file_absent on a
+    parent evicts the positive states of its descendants (deleting
+    ``dir`` removes ``dir/a.txt``), and a later positive check on
+    a descendant implies its ancestors exist and evicts an earlier
+    file_absent on an ancestor (recreating ``dir/a.txt`` after
+    deleting ``dir``). A file under a directory does not contradict
+    the directory's own dir_exists, so file-vs-dir pairs stay
+    exact-path only. One predicate, two uses: the binder evicts a
+    SUGGESTED check with it, and ``find_contradictory_file_state``
+    rejects a contradictory EXPECTED bar with it (F5, Codex round
+    7) — one truth, no drift.
+    """
+    if os.path.normpath(new_path) == os.path.normpath(old_path):
+        return True
+    if new_kind is PostconditionKind.FILE_ABSENT and _is_descendant(old_path, new_path):
+        return True
+    if old_kind is PostconditionKind.FILE_ABSENT and _is_descendant(new_path, old_path):
+        return True
+    return False
+
+
 def find_contradictory_file_state(
     postconditions: Sequence[Postcondition],
 ) -> tuple[Postcondition, Postcondition] | None:
-    """First pair of file-state checks on one path that contradict.
+    """First contradicting pair of file-state checks — one path or parent/descendant.
 
     E05-T02 round 3 (F3, Codex): the uniqueness check keyed on
     ``(kind, check_identity)`` lets one trusted edit declare
@@ -851,6 +935,19 @@ def find_contradictory_file_state(
     pair; the first contradicting pair (earlier, later) is returned,
     or ``None`` when the bar is consistent.
 
+    Parent/descendant pairs (F5, Codex round 7): the same
+    separator-aware semantics the binder uses for suggested-check
+    eviction (``file_state_paths_conflict``) — a ``file_absent`` on
+    an ancestor contradicts any positive state (``file_exists``,
+    ``file_content_matches``, ``dir_exists``) on a descendant, and
+    vice versa. A ``file_absent:dir`` together with
+    ``file_exists:dir/a.txt`` can never both hold, so the bar is
+    rejected here instead of leaving the step inevitably UNVERIFIED.
+    Compatible pairs survive: ``dir_exists:dir`` with
+    ``file_absent:dir/a.txt`` (the directory exists, the child does
+    not), and a file under a directory never contradicts the
+    directory's own ``dir_exists``.
+
     Limitation, stated honestly: paths are compared after
     ``os.path.normpath`` only — an explicit ``~/`` spelling and an
     absolute spelling of the same file (``~/x`` vs ``/home/u/x``)
@@ -860,15 +957,19 @@ def find_contradictory_file_state(
     are caught after normalization — see
     ``validate_expected_bar_after_normalization`` (F2, Codex round 5).
     """
-    seen: dict[str, list[Postcondition]] = {}
+    seen: list[Postcondition] = []
     for pc in postconditions:
         if pc.kind not in FILE_STATE_CONTRADICTIONS:
             continue
-        path = os.path.normpath(check_identity(pc))
-        for other in seen.get(path, ()):
-            if other.kind in FILE_STATE_CONTRADICTIONS[pc.kind]:
+        for other in seen:
+            if other.kind in FILE_STATE_CONTRADICTIONS[pc.kind] and file_state_paths_conflict(
+                new_kind=pc.kind,
+                new_path=check_identity(pc),
+                old_kind=other.kind,
+                old_path=check_identity(other),
+            ):
                 return other, pc
-        seen.setdefault(path, []).append(pc)
+        seen.append(pc)
     return None
 
 

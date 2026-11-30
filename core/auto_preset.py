@@ -697,7 +697,29 @@ class AutoPresetRunner:
                         browser_facts=collect_browser_state_facts(
                             [item.result for item in loop_result.tool_calls]
                         ),
+                        cancelled=(
+                            cancellation_token.is_set if cancellation_token is not None else None
+                        ),
                     )
+            if loop_result.cancelled or (
+                cancellation_token is not None and cancellation_token.is_set()
+            ):
+                # F3 (Codex round 7): the token may have been set
+                # DURING typed verification — the check ran with no
+                # cancellation wired in (a custom_command runs up to
+                # 30 minutes), and the run must not publish
+                # COMPLETED/DONE for a cancelled run. Same shape as
+                # the post-verifier check above: cancelled, not
+                # completed.
+                state["error"] = "cancelled_by_user"
+                self._set_status(state, AutoRunStatus.CANCELLED)
+                return AutoRunOutcome(
+                    text="Auto-run отменён.",
+                    status=AutoRunStatus.CANCELLED,
+                    stop_reason_code=None,
+                    verifier=verification,
+                    next_steps=[],
+                )
             canonical = outcome_from_loop_result(
                 loop_result,
                 state_changing=_loop_state_changing(loop_result, self.parent.tool_registry),

@@ -20,6 +20,7 @@ from core.mwv.verifier import (
 from core.postconditions import (
     CheckOutcome,
     Postcondition,
+    PostconditionEvaluation,
     PostconditionReader,
     browser_state_params_from_declaration,
     evaluate_browser_state,
@@ -486,6 +487,7 @@ class VerifierRuntime:
         reader: PostconditionReader | None,
         *,
         browser_facts: Sequence[dict[str, JSONValue]] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> Verification | None:
         """Evaluate typed postconditions against real state (E05-T01).
 
@@ -496,14 +498,36 @@ class VerifierRuntime:
         apply). The returned ``Verification`` is the typed channel
         for the N-channel combine — it never overrides the canonical
         verifier or the browser postcondition channel, it joins them.
+
+        ``cancelled`` (F3, Codex round 7) is checked before each
+        evaluation: once the run is cancelled, no new check starts —
+        a ``custom_command`` started after the cancel would run up
+        to 30 minutes and its result would be published anyway.
+        Checks skipped this way are UNKNOWN, never passed or failed.
+        A check already running cannot be interrupted — the executor
+        offers no mid-flight cancellation — so the caller must still
+        re-check its token after this returns (Auto does).
         """
         if not checks:
             return None
         now = time.monotonic()
-        evaluations = [
-            evaluate_postcondition(check, reader, browser_facts=browser_facts, now=now)
-            for check in checks
-        ]
+        evaluations: list[PostconditionEvaluation] = []
+        for check in checks:
+            if cancelled is not None and cancelled():
+                evaluations.append(
+                    PostconditionEvaluation(
+                        postcondition=check,
+                        outcome=CheckOutcome.INCONCLUSIVE,
+                        detail="typed verification cancelled before this check ran",
+                        checker="",
+                        checked_at=now,
+                        evidence={"reason": "verification_cancelled"},
+                    )
+                )
+                continue
+            evaluations.append(
+                evaluate_postcondition(check, reader, browser_facts=browser_facts, now=now)
+            )
         return verification_from_evaluations(evaluations)
 
     def run(
