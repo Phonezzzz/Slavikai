@@ -14,8 +14,8 @@
 # only the active settings in this file are set. Every one of them was
 # proven to (a) apply (seccomp/AF/umask layers, checked behaviourally,
 # not just by the analyzer) and (b) keep the enforcement probe green
-# (host.process.* available). systemd-analyze security: 6.7 MEDIUM
-# (25 checks green); exposure is an auxiliary metric, not the goal
+# (host.process.* available). systemd-analyze security --user: 6.5 MEDIUM
+# (26 checks green); exposure is an auxiliary metric, not the goal
 # (directors' verdict Q5 — re-measure after any profile change).
 #
 # Mount-based settings (ProtectSystem, ReadWritePaths, PrivateTmp,

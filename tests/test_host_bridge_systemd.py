@@ -105,6 +105,19 @@ EXPECTED_SETTINGS = {
     "UMask": "0077",
 }
 
+# Non-profile [Service] keys the unit needs to run at all. Their values
+# are pinned here (Type/Restart/RestartSec were previously asserted one
+# by one in the profile test; WorkingDirectory/ExecStart were not
+# asserted at all). Together with EXPECTED_SETTINGS they are the FULL
+# allowed set of active keys — see _assert_profile_file.
+OPERATIONAL_SETTINGS = {
+    "Type": "simple",
+    "WorkingDirectory": "/opt/slavikai",
+    "ExecStart": "/opt/slavikai/venv-prod/bin/python -m host_bridge",
+    "Restart": "on-failure",
+    "RestartSec": "3",
+}
+
 # Settings that must NOT appear as active settings in the file
 # (schema §4.3 + directors' verdict Q4): mount settings break the
 # probe and do not apply; capability-dropping settings break startup;
@@ -181,11 +194,11 @@ EXPECTED_RED_COUNT = 54
 _PRINCIPAL = "t09-test"
 
 
-def _parse_service_settings() -> dict[str, str]:
-    """Active [Service] settings of the example file (comments ignored)."""
+def _parse_service_settings(service_file: Path = EXAMPLE_FILE) -> dict[str, str]:
+    """Active [Service] settings of a unit file (comments ignored)."""
     parser = configparser.ConfigParser(strict=False)
     parser.optionxform = str  # type: ignore[assignment]
-    parser.read(EXAMPLE_FILE, encoding="utf-8")
+    parser.read(service_file, encoding="utf-8")
     return dict(parser["Service"])
 
 
@@ -224,20 +237,98 @@ def _analyzer_output(service_file: Path) -> str:
 # --- offline: the file itself ---------------------------------------------
 
 
+def _assert_profile_file(service_file: Path) -> None:
+    """The file's [Service] is exactly profile + operational settings.
+
+    Values are pinned (drift fails), forbidden settings fail, and —
+    round-2 finding 3 — ANY active key outside EXPECTED_SETTINGS plus
+    OPERATIONAL_SETTINGS fails: a comprehension over EXPECTED_SETTINGS
+    alone silently drops an unlisted setting (e.g. ReadOnlyPaths).
+    """
+    settings = _parse_service_settings(service_file)
+    profile = {k: v for k, v in settings.items() if k in EXPECTED_SETTINGS}
+    assert profile == EXPECTED_SETTINGS, f"profile drift in {service_file}: {profile!r}"
+    forbidden = sorted(set(settings) & FORBIDDEN_SETTINGS)
+    assert not forbidden, f"forbidden settings active in {service_file}: {forbidden}"
+    operational = {k: v for k, v in settings.items() if k in OPERATIONAL_SETTINGS}
+    assert operational == OPERATIONAL_SETTINGS, (
+        f"operational drift in {service_file}: {operational!r}"
+    )
+    unexpected = sorted(set(settings) - set(EXPECTED_SETTINGS) - set(OPERATIONAL_SETTINGS))
+    assert not unexpected, f"unlisted active settings in {service_file}: {unexpected}"
+
+
 def test_example_file_has_exactly_the_profile() -> None:
-    """Parse-guard: exactly the 9 profile settings, none forbidden.
+    """Parse-guard: exactly the 9 profile + 5 operational settings.
 
     Catches a well-meant "one more hardening line" (in particular a
-    returning mount setting or DevicePolicy) at review time.
+    returning mount setting or DevicePolicy) at review time — and any
+    other unlisted active setting, which the old comprehension
+    silently dropped.
     """
-    settings = _parse_service_settings()
-    profile = {k: v for k, v in settings.items() if k in EXPECTED_SETTINGS}
-    assert profile == EXPECTED_SETTINGS, f"profile drift in {EXAMPLE_FILE}: {profile!r}"
-    forbidden = sorted(set(settings) & FORBIDDEN_SETTINGS)
-    assert not forbidden, f"forbidden settings active in {EXAMPLE_FILE}: {forbidden}"
-    assert settings["Type"] == "simple"
-    assert settings["Restart"] == "on-failure"
-    assert settings["RestartSec"] == "3"
+    _assert_profile_file(EXAMPLE_FILE)
+
+
+def test_unlisted_active_setting_fails_the_profile_guard(tmp_path: Path) -> None:
+    """Round-2 finding 3: a stray setting must go red, not be dropped.
+
+    ReadOnlyPaths is in NEITHER EXPECTED_SETTINGS nor FORBIDDEN_SETTINGS,
+    so the old comprehension filtered it out and the guard stayed green.
+    Red on old code (the guard passes the stray file), green on new code
+    (the exact-set check raises); the real file still passes via
+    test_example_file_has_exactly_the_profile.
+    """
+    stray = tmp_path / "stray.service"
+    text = EXAMPLE_FILE.read_text(encoding="utf-8")
+    text = text.replace("UMask=0077\n", "UMask=0077\nReadOnlyPaths=/etc\n")
+    stray.write_text(text, encoding="utf-8")
+    with pytest.raises(AssertionError, match="unlisted active settings"):
+        _assert_profile_file(stray)
+
+
+def test_list_scopes_fails_closed_on_systemctl_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-2 finding 2: a failing list-units must fail the check.
+
+    Red on old code (_list_scopes returned [] and the scope-gone
+    assertion falsely passed); green on new code (it raises with the
+    systemctl diagnostics).
+    """
+
+    def _failing(*args: str, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=list(args),
+            returncode=1,
+            stdout="",
+            stderr="Failed to connect to bus: No such file or directory",
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], "_run_systemctl", _failing)
+    with pytest.raises(AssertionError, match="list-units failed"):
+        _list_scopes()
+
+
+def test_list_scopes_empty_only_on_successful_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The [] case is legitimate only after a successful query."""
+
+    def _empty_ok(*args: str, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=list(args), returncode=0, stdout="", stderr="")
+
+    def _one_scope(*args: str, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=list(args),
+            returncode=0,
+            stdout="slavikai-bridge-abc-123.scope loaded active running\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], "_run_systemctl", _empty_ok)
+    assert _list_scopes() == []
+    monkeypatch.setattr(sys.modules[__name__], "_run_systemctl", _one_scope)
+    assert _list_scopes() == ["slavikai-bridge-abc-123.scope"]
 
 
 def test_device_policy_stays_commented_documentation() -> None:
@@ -382,9 +473,19 @@ def _user_manager_available() -> bool:
 
 
 def _list_scopes() -> list[str]:
+    """Scope units from the user manager. Fails, never [] on error.
+
+    Round-2 finding 2: a failing list-units used to read as "no
+    scopes", so a scope-gone assertion falsely passed while the user
+    manager or D-Bus was actually down. An empty list is returned
+    only after a successful query.
+    """
     out = _run_systemctl("list-units", "--type=scope", "--all", "--plain", "--no-legend")
     if out.returncode != 0:
-        return []
+        raise AssertionError(
+            "systemctl --user list-units failed "
+            f"(returncode={out.returncode}): {out.stderr.strip()[:500]}"
+        )
     return [line.split()[0] for line in out.stdout.splitlines() if line.strip()]
 
 
