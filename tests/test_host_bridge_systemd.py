@@ -30,9 +30,12 @@ Directors' verdict adjustments over schema rev. 1 (all in this file):
 - Condition 1 (skip semantics): the runtime suite runs the BASELINE
   enforcement probe first, in-process and without any profile. If the
   baseline probe fails, the environment cannot run the daemon's
-  enforcement at all, and the whole runtime module SKIPs. If the
-  baseline passes and the hardened daemon's probe fails, that is a
-  FAIL, never a skip — a returning PrivateTmp must go red, not silent.
+  enforcement at all, and the DAEMON tests SKIP (via the
+  ``hardened_daemon`` fixture); the profile-behaviour tests
+  (af_inet, mmap_wx, umask, nnp, seccomp, unshare, devices) do not
+  depend on the baseline probe and still run. If the baseline passes
+  and the hardened daemon's probe fails, that is a FAIL, never a
+  skip — a returning PrivateTmp must go red, not silent.
 - Condition 2 (behavioural controls): address-family, NoNewPrivileges,
   memory-protection and UMask controls are checked by BEHAVIOUR
   (a refused socket, a refused WX mmap, a 0600 file, a set flag),
@@ -129,11 +132,13 @@ FORBIDDEN_SETTINGS = {
 }
 
 # Analyzer checks the profile itself turns green (systemd 259).
-# The 6 remaining green checks (NoNewPrivileges, AmbientCapabilities,
-# KeyringMode, Delegate, NotifyAccess, PrivateMounts) are baseline
-# defaults, not profile effects, so they are not pinned here.
-# The "…" entry is literal: systemd prints the exotic-AF check as
-# "RestrictAddressFamilies=~…" (U+2026).
+# All 25 green checks are named here, including the 6 baseline
+# defaults (NoNewPrivileges, AmbientCapabilities, KeyringMode,
+# Delegate, NotifyAccess, PrivateMounts) — they are not profile
+# effects, but pinning them stops a green/red swap of equal weight
+# from passing silently on the counts alone. The counts below stay
+# as a backstop. The "…" entry is literal: systemd prints the
+# exotic-AF check as "RestrictAddressFamilies=~…" (U+2026).
 EXPECTED_GREEN_CHECKS = {
     "SystemCallFilter=~@swap",
     "SystemCallFilter=~@reboot",
@@ -154,6 +159,12 @@ EXPECTED_GREEN_CHECKS = {
     "RestrictSUIDSGID=",
     "UMask=",
     "SystemCallArchitectures=",
+    "AmbientCapabilities=",
+    "Delegate=",
+    "KeyringMode=",
+    "NoNewPrivileges=",
+    "NotifyAccess=",
+    "PrivateMounts=",
 }
 EXPECTED_EXPOSURE = 6.7
 EXPECTED_GREEN_COUNT = 25
@@ -240,7 +251,7 @@ def test_analyzer_version_is_pinned() -> None:
 
 
 def test_analyzer_green_list_and_exposure(tmp_path: Path) -> None:
-    """Q5/Q6: the 19 named checks are green, exposure 6.7 MEDIUM.
+    """Q5/Q6: the 25 named checks are green, exposure 6.7 MEDIUM.
 
     The gate is the named list plus exposure < 7.0, not the "SAFE"
     headline (unreachable for a user service). Skipped unless the
@@ -371,9 +382,11 @@ def baseline_probe_ok(tmp_path_factory: pytest.TempPathFactory) -> None:
 
     The enforcement probe is run in-process against throwaway tmp
     roots. If it fails, this environment cannot run the daemon's
-    enforcement in the first place, so the whole runtime module
-    SKIPs — the failure is environmental, not a profile regression.
-    If it passes, every hardened-probe failure below is a FAIL.
+    enforcement in the first place, so the DAEMON tests SKIP (this
+    fixture feeds ``hardened_daemon`` only) — the failure is
+    environmental, not a profile regression. The profile-behaviour
+    tests do not depend on this fixture and still run. If it
+    passes, every hardened-probe failure below is a FAIL.
     """
     if not _user_manager_available():
         pytest.skip("no systemd user manager on this machine")
@@ -766,7 +779,7 @@ def test_timeout_kill_under_profile(hardened_daemon: _HardenedDaemon) -> None:
 def test_seccomp_applies(hardened_daemon: _HardenedDaemon) -> None:
     """§6.9: the syscall layer binds (Seccomp: 2 on the live daemon)."""
     pid = hardened_daemon.main_pid
-    assert pid is not None, "daemon has no MainPID"
+    assert pid, "daemon has no MainPID"
     status = (Path(f"/proc/{pid}/status")).read_text(encoding="utf-8")
     seccomp = next(
         line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("Seccomp:")
@@ -1019,7 +1032,7 @@ def test_restart_from_same_unit_keeps_probe_green(
 def test_crash_restart_recovers(hardened_daemon: _HardenedDaemon) -> None:
     """§6.13: kill -9 -> systemd restarts -> socket answers, probe green."""
     pid = hardened_daemon.main_pid
-    assert pid is not None, "daemon has no MainPID"
+    assert pid, "daemon has no MainPID"
     restarts_before = _unit_restarts(hardened_daemon.unit)
     os.kill(pid, 9)
     _wait_socket_ping(hardened_daemon.socket_path, timeout_s=20.0)
@@ -1044,7 +1057,7 @@ def test_orphan_cleanup_on_restart(hardened_daemon: _HardenedDaemon) -> None:
     scopes_before = [s for s in _list_scopes() if process_id in s]
     assert scopes_before, "sleep scope not listed before daemon kill"
     pid = hardened_daemon.main_pid
-    assert pid is not None, "daemon has no MainPID"
+    assert pid, "daemon has no MainPID"
     os.kill(pid, 9)
     _wait_socket_ping(sock, timeout_s=20.0)
     deadline = time.monotonic() + 10.0
