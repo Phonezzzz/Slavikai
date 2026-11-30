@@ -40,9 +40,7 @@ What changed relative to the old ``AutoOrchestrator``:
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
-import stat
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -51,6 +49,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from core.approval_policy import ApprovalRequired
+from core.criterion import read_criterion
 from core.managed_workspace import WorkspaceAccess
 from core.mwv.models import (
     RunContext,
@@ -220,82 +219,10 @@ class AutoContinuationUnavailable(ValueError):
     pass
 
 
-# Верхний предел критерия (Makefile) при безопасном чтении: хэш считается
-# только по фактически прочитанным байтам, файл большего размера отклоняется.
-CRITERION_MAX_BYTES = 1_048_576
-
-
-@dataclass(frozen=True)
-class _CriterionRead:
-    """Исход безопасного чтения критерия (Makefile) доверенным кодом.
-
-    ``ok`` — обычный файл прочитан целиком, ``sha256`` задан.
-    ``absent`` — файла нет: критерий не задан.
-    ``rejected`` — файл есть, но читать его как критерий нельзя
-    (symlink, FIFO, каталог, hardlink, переполнение лимита, изменение
-    во время чтения): ``reason`` называет причину отказа.
-    """
-
-    status: str
-    sha256: str | None = None
-    reason: str | None = None
-
-
-def _criterion_fingerprint(info: os.stat_result) -> tuple[int, ...]:
-    """Идентичность иноды для сверки до/после чтения (схема bounded capture)."""
-    return (
-        info.st_dev,
-        info.st_ino,
-        info.st_nlink,
-        info.st_size,
-        info.st_mtime_ns,
-    )
-
-
-def _read_criterion(run_root: Path) -> _CriterionRead:
-    """Безопасно прочитать критерий проверки (Makefile) до запуска агента.
-
-    Та же схема, что у bounded capture в ``core.managed_workspace``:
-    открытие через ``O_NOFOLLOW | O_NONBLOCK`` (FIFO не блокирует,
-    symlink не следует), сверка идентичности иноды через ``fstat``
-    до и после чтения, лимит фактически прочитанных байтов. Проверка
-    типа делается по ``lstat`` до открытия, поэтому TOCTOU между
-    проверкой и открытием закрыт сверкой fingerprint, а не надеждой
-    на неизменность пути.
-    """
-    path = run_root / "Makefile"
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return _CriterionRead(status="absent")
-    except OSError:
-        return _CriterionRead(status="rejected", reason="criterion_unreadable")
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        return _CriterionRead(status="rejected", reason="criterion_not_regular_file")
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    except OSError:
-        return _CriterionRead(status="rejected", reason="criterion_unreadable")
-    try:
-        if _criterion_fingerprint(os.fstat(fd)) != _criterion_fingerprint(info):
-            return _CriterionRead(status="rejected", reason="criterion_changed")
-        digest = hashlib.sha256()
-        total = 0
-        while True:
-            chunk = os.read(fd, min(65536, CRITERION_MAX_BYTES + 1 - total))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > CRITERION_MAX_BYTES:
-                return _CriterionRead(status="rejected", reason="criterion_too_large")
-            digest.update(chunk)
-        if _criterion_fingerprint(os.fstat(fd)) != _criterion_fingerprint(info):
-            return _CriterionRead(status="rejected", reason="criterion_changed")
-        return _CriterionRead(status="ok", sha256=digest.hexdigest())
-    except OSError:
-        return _CriterionRead(status="rejected", reason="criterion_unreadable")
-    finally:
-        os.close(fd)
+# The trusted criterion read lives in core.criterion (shared with the
+# plan postcondition reader, E05-T02 round 3). Private alias kept so
+# existing imports (tests) keep working.
+_read_criterion = read_criterion
 
 
 def _unavailable_verification() -> VerificationResult:

@@ -10,6 +10,11 @@
   typed verification even though the workspace root is protected
   for Desktop tools (F2, PR #211). The fallback is confined to the
   agent's own workspace root; every other deny rule still applies.
+  With ``workspace_only=True`` (F1, PR #211 round 3) the reader
+  never falls back to the desktop reader at all — plan execution
+  reads strictly inside the managed workspace, so an expected check
+  on a host path is denied instead of turning a sandbox-plan run
+  into an oracle of host contents.
 - :class:`BridgePostconditionReader`: bridge-backed process checks
   (test-only until T11 adoption — there is no ``host.process.poll``
   client helper yet, so the poll is an injected callable). File,
@@ -23,6 +28,16 @@ A dangling symlink counts as a present path (F5, PR #211): existence
 is the directory entry itself (``lstat``), not the resolved target —
 ``describe_file`` reports it present (and not a regular file), so
 ``file_absent`` fails on a leftover entry instead of passing.
+
+The canonical check's criterion hash (F2, PR #211 round 3) is fixed
+once, before the loop, by the trusted layer: the factory captures it
+from the workspace Makefile at reader creation
+(``core.criterion.read_criterion`` — the same safe read Auto uses),
+or takes the hash a resume checkpoint carried over. A
+``custom_command`` without a pinned hash never executes — the check
+stays UNKNOWN; a Makefile the safe read rejected is an explicit
+``verifier_criterion_rejected`` ERROR. The model never supplies the
+hash (schema Q9).
 """
 
 from __future__ import annotations
@@ -36,8 +51,9 @@ from typing import TYPE_CHECKING, Any
 
 import psutil
 
+from core.criterion import read_criterion
 from core.desktop_security import DesktopPathSecurity, ResolvedDesktopPath
-from core.mwv.models import RunContext, TaskPacket, VerificationResult
+from core.mwv.models import RunContext, TaskPacket, VerificationResult, VerificationStatus
 from core.mwv.verifier import sandbox_verification_unavailable
 from core.mwv.verifier_runtime import (
     CANONICAL_CHECK_COMMAND,
@@ -100,7 +116,16 @@ def _read_resolved(resolved: ResolvedDesktopPath, max_read_bytes: int) -> bytes 
 
 
 class DesktopPostconditionReader:
-    """Desktop-state reader: security-checked files, psutil, systemd."""
+    """Desktop-state reader: security-checked files, psutil, systemd.
+
+    ``captured_criterion_sha256`` / ``criterion_rejected`` (F2, PR
+    #211 round 3) are the trusted criterion pin fixed at run start
+    by the factory: the hash of the workspace Makefile as read before
+    the loop, or the rejection flag when the safe read refused it.
+    They travel to the step hook (and from there into the resume
+    checkpoint) so a Makefile planted mid-run never becomes the
+    criterion. A directly-built reader (tests) carries no pin.
+    """
 
     def __init__(
         self,
@@ -109,11 +134,25 @@ class DesktopPostconditionReader:
         systemd_runner: CommandRunner | None = None,
         canonical_check: Callable[[str | None], VerificationResult] | None = None,
         max_read_bytes: int = 1_048_576,
+        captured_criterion_sha256: str | None = None,
+        criterion_rejected: bool = False,
     ) -> None:
         self._security = security
         self._systemd_runner = systemd_runner if systemd_runner is not None else _run_command
         self._canonical_check = canonical_check
         self._max_read_bytes = max_read_bytes
+        self._captured_criterion_sha256 = captured_criterion_sha256
+        self._criterion_rejected = criterion_rejected
+
+    @property
+    def captured_criterion_sha256(self) -> str | None:
+        """Trusted criterion hash fixed at run start (None = no pin)."""
+        return self._captured_criterion_sha256
+
+    @property
+    def criterion_rejected(self) -> bool:
+        """True when the run-start criterion read rejected the Makefile."""
+        return self._criterion_rejected
 
     def describe_file(self, path: str) -> FileInfo:
         try:
@@ -212,6 +251,13 @@ class WorkspaceScopedPostconditionReader:
     workspace or an escaping symlink is INCONCLUSIVE, never read.
     Process, service and canonical checks delegate to the desktop
     reader unchanged.
+
+    With ``workspace_only=True`` (F1, PR #211 round 3) the desktop
+    attempt is skipped entirely: file reads resolve only through
+    the workspace security, so a plan step can never read host
+    content — not even a path the desktop layer would allow (home,
+    ``/etc`` ASK paths). The plan hook always builds its reader this
+    way; direct desktop/auto runs keep the default.
     """
 
     def __init__(
@@ -221,11 +267,13 @@ class WorkspaceScopedPostconditionReader:
         workspace_security: DesktopPathSecurity,
         workspace_root: Path,
         max_read_bytes: int = 1_048_576,
+        workspace_only: bool = False,
     ) -> None:
         self._desktop = desktop
         self._workspace_security = workspace_security
         self._workspace_root = workspace_root.resolve()
         self._max_read_bytes = max_read_bytes
+        self._workspace_only = workspace_only
 
     def _resolve_workspace(self, path: str) -> ResolvedDesktopPath:
         resolved = self._workspace_security.require_not_denied(path)
@@ -242,25 +290,44 @@ class WorkspaceScopedPostconditionReader:
         """
         return self._workspace_root
 
+    @property
+    def workspace_only(self) -> bool:
+        """True when file reads are confined to the workspace (F1)."""
+        return self._workspace_only
+
+    @property
+    def captured_criterion_sha256(self) -> str | None:
+        """Trusted criterion hash fixed at run start (delegated, F2)."""
+        return self._desktop.captured_criterion_sha256
+
+    @property
+    def criterion_rejected(self) -> bool:
+        """True when the run-start criterion read rejected the Makefile."""
+        return self._desktop.criterion_rejected
+
     def describe_file(self, path: str) -> FileInfo:
-        try:
-            return self._desktop.describe_file(path)
-        except PathDeniedError:
+        if not self._workspace_only:
             try:
-                resolved = self._resolve_workspace(path)
-            except (PermissionError, ValueError) as exc:
-                raise PathDeniedError(str(exc)) from exc
-            return _describe_resolved(resolved)
+                return self._desktop.describe_file(path)
+            except PathDeniedError:
+                pass
+        try:
+            resolved = self._resolve_workspace(path)
+        except (PermissionError, ValueError) as exc:
+            raise PathDeniedError(str(exc)) from exc
+        return _describe_resolved(resolved)
 
     def read_file(self, path: str) -> bytes | None:
-        try:
-            return self._desktop.read_file(path)
-        except PathDeniedError:
+        if not self._workspace_only:
             try:
-                resolved = self._resolve_workspace(path)
-            except (PermissionError, ValueError) as exc:
-                raise PathDeniedError(str(exc)) from exc
-            return _read_resolved(resolved, self._max_read_bytes)
+                return self._desktop.read_file(path)
+            except PathDeniedError:
+                pass
+        try:
+            resolved = self._resolve_workspace(path)
+        except (PermissionError, ValueError) as exc:
+            raise PathDeniedError(str(exc)) from exc
+        return _read_resolved(resolved, self._max_read_bytes)
 
     def process_status(self, process_id: str) -> dict[str, JSONValue] | None:
         return self._desktop.process_status(process_id)
@@ -280,6 +347,8 @@ def _canonical_check_callback(
     *,
     principal_id: str | None = None,
     session_id: str | None = None,
+    captured_criterion_sha256: str | None = None,
+    criterion_rejected: bool = False,
 ) -> Callable[[str | None], VerificationResult] | None:
     """Canonical-check callback from the agent's workspace executor (F3).
 
@@ -287,14 +356,37 @@ def _canonical_check_callback(
     (``core/auto_preset.py``): the executor must be the agent's own
     qualified rootless executor, bound to the same workspace access,
     with a matching environment revision. Anything else — no
-    executor, a stub, a mismatched binding — returns None and the
-    reader keeps the ``sandbox_verification_unavailable`` fallback:
-    an expected ``custom_command`` stays UNKNOWN instead of running
-    an unqualified command or passing on nothing. The callback runs
+    executor, a stub — returns None and the reader keeps the
+    ``sandbox_verification_unavailable`` fallback: an expected
+    ``custom_command`` stays UNKNOWN instead of running an
+    unqualified command or passing on nothing. The callback runs
     THE SAME safe canonical executor (``make -B -r -f Makefile
     check`` through ``VerifierRuntime`` + ``RootlessCommandExecutor``,
     which enforces the criterion hash itself) — never an arbitrary
     shell.
+
+    The criterion hash (F2, PR #211 round 3) is resolved per call:
+    the check's own ``criterion_sha256`` when present, else the
+    hash captured at run start (``captured_criterion_sha256``). With
+    neither, the check never executes — it returns
+    ``sandbox_verification_unavailable`` (UNKNOWN), so an approved
+    ``custom_command`` without a trusted hash cannot pass a replaced
+    Makefile. When the run-start read rejected the Makefile
+    (``criterion_rejected``), the callback returns an explicit
+    ``verifier_criterion_rejected`` ERROR instead — the same rule as
+    Auto's ``_verify_after_loop``. The model never supplies the hash
+    (schema Q9): the pin comes only from the trusted capture or a
+    resume checkpoint.
+
+    The workspace binding (F5, PR #211 round 3) is obtained and
+    re-verified inside the callback, after the effect — never
+    captured at reader creation. Every successful managed-workspace
+    mutation rotates the revision, so a binding taken before the
+    plan ran is stale by the time the check evaluates, and
+    ``workspace.capture`` would answer "workspace revision changed".
+    The principal/session/environment checks run on the fresh
+    binding on every call; a mismatch returns the unavailable
+    fallback, never a pass.
     """
     # Local imports: these modules pull in the podman/staging stack;
     # the reader module stays importable without it.
@@ -317,31 +409,51 @@ def _canonical_check_callback(
     executor = RootlessCommandExecutor.from_python_executor(python_executor)
     if executor is None:
         return None
-    try:
-        binding = access.bind()
-    except (OSError, ValueError):
-        return None
-    if principal_id is not None and binding.principal_id != principal_id:
-        return None
-    if session_id is not None and binding.session_id != session_id:
-        return None
-    try:
-        environment_revision = executor.environment_revision
-    except (OSError, ValueError):
-        return None
-    if environment_revision is None or binding.environment_revision != environment_revision:
-        return None
-    if not executor.is_available():
-        return None
 
     def callback(criterion_sha256: str | None) -> VerificationResult:
+        # F2: the effective hash is the check's own pin when present,
+        # else the run-start capture. Neither means no trusted
+        # criterion — never execute a possibly replaced Makefile.
+        effective = criterion_sha256 if criterion_sha256 is not None else captured_criterion_sha256
+        if effective is None:
+            if criterion_rejected:
+                return VerificationResult(
+                    status=VerificationStatus.ERROR,
+                    command=list(CANONICAL_CHECK_COMMAND),
+                    exit_code=None,
+                    stdout="",
+                    stderr="verifier_criterion_rejected",
+                    duration_seconds=0.0,
+                    error="verifier_criterion_rejected",
+                    fail_type="criterion_rejected",
+                    excerpt="verifier_criterion_rejected",
+                    verifier_profile="canonical",
+                )
+            return sandbox_verification_unavailable(list(CANONICAL_CHECK_COMMAND))
+        # F5: fresh binding + checks on every call, after the effect.
+        try:
+            binding = access.bind()
+        except (OSError, ValueError):
+            return sandbox_verification_unavailable(list(CANONICAL_CHECK_COMMAND))
+        if principal_id is not None and binding.principal_id != principal_id:
+            return sandbox_verification_unavailable(list(CANONICAL_CHECK_COMMAND))
+        if session_id is not None and binding.session_id != session_id:
+            return sandbox_verification_unavailable(list(CANONICAL_CHECK_COMMAND))
+        try:
+            environment_revision = executor.environment_revision
+        except (OSError, ValueError):
+            return sandbox_verification_unavailable(list(CANONICAL_CHECK_COMMAND))
+        if environment_revision is None or binding.environment_revision != environment_revision:
+            return sandbox_verification_unavailable(list(CANONICAL_CHECK_COMMAND))
+        if not executor.is_available():
+            return sandbox_verification_unavailable(list(CANONICAL_CHECK_COMMAND))
         task_session = session_id or getattr(agent, "session_id", None) or "local"
         tools_enabled = getattr(agent, "tools_enabled", {}) or {}
         verifier = VerifierRuntime(
             project_root=run_root,
             executor=executor,
             binding=binding,
-            criterion_sha256=criterion_sha256,
+            criterion_sha256=effective,
         )
         task = TaskPacket(
             task_id=f"canonical-check-{uuid.uuid4().hex}",
@@ -372,6 +484,10 @@ def make_user_postcondition_reader(
     *,
     principal_id: str | None = None,
     session_id: str | None = None,
+    workspace_only: bool = False,
+    criterion_sha256: str | None = None,
+    criterion_rejected: bool = False,
+    capture_criterion: bool = True,
 ) -> PostconditionReader | None:
     """Postcondition reader for an agent's user runs (F1, F2).
 
@@ -386,26 +502,69 @@ def make_user_postcondition_reader(
     reader's canonical check is wired to the same safe canonical
     executor (F3): an expected ``custom_command`` evaluates instead
     of staying UNKNOWN. Without one, the fallback is unchanged.
+
+    ``workspace_only=True`` (F1, PR #211 round 3, plan hook only):
+    file reads are confined to the managed workspace — the reader
+    never falls back to the desktop reader, and with no workspace
+    to confine to the factory returns None (fail closed, legacy
+    UNVERIFIED) instead of the plain desktop reader.
+
+    The criterion hash (F2, PR #211 round 3) is fixed here, before
+    the loop, from the workspace Makefile through the trusted safe
+    read (``core.criterion.read_criterion`` — the same read Auto
+    uses): ``criterion_sha256`` pins it explicitly (resume: the hash
+    a checkpoint carried over — ``capture_criterion=False`` then
+    means "do not re-read the workspace, the stored pin is the
+    criterion"); otherwise the factory captures it fresh. With no
+    Makefile and no stored pin there is nothing to pin, and a
+    ``custom_command`` stays UNKNOWN rather than executing an
+    unpinned criterion. A Makefile the safe read rejects sets
+    ``criterion_rejected`` — the callback answers that explicitly.
     """
     security = getattr(agent, "desktop_security", None)
     if security is None:
         return None
-    desktop = DesktopPostconditionReader(
-        security,
-        canonical_check=_canonical_check_callback(
-            agent, principal_id=principal_id, session_id=session_id
-        ),
-    )
     access = getattr(agent, "_workspace_access", None)
     pool = getattr(agent, "_workspace_pool", None)
     workspace: ManagedWorkspace | None = getattr(access, "workspace", None) if access else None
     protected_root = getattr(pool, "protected_root", None) if pool else None
+    if workspace_only and (workspace is None or protected_root is None):
+        # Nothing to confine the reader to: no reader at all, not
+        # the plain desktop reader (F1).
+        return None
+    # F2: pin the trusted criterion hash before the loop — the same
+    # capture Auto performs at run start. A resume passes its stored
+    # pin and skips the fresh capture, so a Makefile planted mid-run
+    # (or replaced before a pause) never becomes the criterion.
+    if criterion_sha256 is not None:
+        pinned, rejected = criterion_sha256, criterion_rejected
+    elif not capture_criterion:
+        pinned, rejected = None, criterion_rejected
+    elif workspace is not None:
+        read = read_criterion(Path(workspace.root))
+        pinned = read.sha256 if read.status == "ok" else None
+        rejected = read.status == "rejected"
+    else:
+        pinned, rejected = None, False
+    desktop = DesktopPostconditionReader(
+        security,
+        canonical_check=_canonical_check_callback(
+            agent,
+            principal_id=principal_id,
+            session_id=session_id,
+            captured_criterion_sha256=pinned,
+            criterion_rejected=rejected,
+        ),
+        captured_criterion_sha256=pinned,
+        criterion_rejected=rejected,
+    )
     if workspace is None or protected_root is None:
         return desktop
     return WorkspaceScopedPostconditionReader(
         desktop,
         workspace_security=security.without_protected_prefix(Path(protected_root)),
         workspace_root=Path(workspace.root),
+        workspace_only=workspace_only,
     )
 
 

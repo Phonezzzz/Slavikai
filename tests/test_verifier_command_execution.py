@@ -715,10 +715,10 @@ def test_read_criterion_rejects_directory_and_hardlink(tmp_path):
 
 
 def test_read_criterion_rejects_oversized_makefile(tmp_path, monkeypatch):
-    from core import auto_preset
     from core.auto_preset import _read_criterion
+    from core.criterion import CRITERION_MAX_BYTES
 
-    (tmp_path / "Makefile").write_bytes(b"x" * (auto_preset.CRITERION_MAX_BYTES + 1))
+    (tmp_path / "Makefile").write_bytes(b"x" * (CRITERION_MAX_BYTES + 1))
     read = _read_criterion(tmp_path)
     assert read.status == "rejected"
     assert read.reason == "criterion_too_large"

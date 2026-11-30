@@ -42,10 +42,14 @@ code on ``origin/main`` (the schema was written on an older base):
   says ``path``/``source`` + ``destination``); the binder reads the
   result data first (same keys), then the call args.
 - ``desktop_process`` launch result data *does* carry ``create_time``
-  (the schema says it does not), but the binder deliberately ignores
-  it and re-reads the live process through the reader at bind time:
-  the read proves the process is alive at the acceptance moment, and
-  the derivation does not depend on which wrapper returned the pid.
+  (the schema says it does not), and the binder binds exactly that
+  original value: the live process is checked against it at bind
+  time (within ``PROCESS_CREATE_TIME_TOLERANCE_S``), and a pid whose
+  live ``create_time`` differs — a reused pid — suggests nothing
+  (F4, Codex round 3). The earlier deviation (ignore the result's
+  value, re-read live) proved wrong: re-reading binds the identity
+  of whatever process holds the pid now, bypassing the verifier's
+  pid-reuse guard.
 - ``workspace_rename``/``workspace_move``/``desktop_file_transfer``
   may move a *directory*; ``file_exists`` is regular-file-only, so a
   suggested ``file_exists(destination)`` would FAIL a good directory
@@ -77,6 +81,8 @@ from dataclasses import dataclass, replace
 
 from core.mwv.verifier_runtime import VerifierRuntime
 from core.postconditions import (
+    FILE_STATE_CONTRADICTIONS,
+    PROCESS_CREATE_TIME_TOLERANCE_S,
     DirExistsParams,
     FileAbsentParams,
     FileContentMatchesParams,
@@ -313,19 +319,33 @@ def _suggest_launch(
     pid_raw = result.data.get("pid")
     if isinstance(pid_raw, bool) or not isinstance(pid_raw, int) or pid_raw <= 0:
         return []
+    # F4 (Codex round 3): the bound identity is the result's ORIGINAL
+    # create_time, not the live one. If the launched process exited
+    # and its pid was reused before the loop ended, the live
+    # create_time belongs to a different process — binding it would
+    # verify that process and bypass the verifier's pid-reuse guard.
+    # No original create_time (or a non-number) means no identity to
+    # check against: fail closed, no suggestion (Q13).
+    original_create_time = result.data.get("create_time")
+    if isinstance(original_create_time, bool) or not isinstance(original_create_time, (int, float)):
+        return []
     if reader is None:
         return []
     try:
-        alive, create_time = reader.os_process_running(pid_raw)
+        alive, live_create_time = reader.os_process_running(pid_raw)
     except (PermissionError, OSError):
         # Cannot tell whether the process is alive: no suggestion (Q13).
         return []
-    if not alive or create_time is None:
+    if not alive or live_create_time is None:
+        return []
+    if abs(live_create_time - float(original_create_time)) > PROCESS_CREATE_TIME_TOLERANCE_S:
+        # Live pid, different process (pid reuse): the original is
+        # gone, and the check must not pass for its replacement.
         return []
     return [
         Postcondition(
             kind=PostconditionKind.PROCESS_RUNNING,
-            params=ProcessRunningParams(pid=pid_raw, create_time=create_time),
+            params=ProcessRunningParams(pid=pid_raw, create_time=float(original_create_time)),
             source="suggested:desktop_process",
         ).with_revision()
     ]
@@ -437,28 +457,11 @@ def _subject_key(postcondition: Postcondition) -> tuple[str, str]:
 # bound — one of them fails in the final state by construction.
 # Compatible pairs survive: file_exists + file_content_matches on
 # one path are two views of the same state, not a contradiction.
-_FILE_STATE_CONTRADICTIONS: dict[PostconditionKind, frozenset[PostconditionKind]] = {
-    PostconditionKind.FILE_EXISTS: frozenset(
-        {PostconditionKind.FILE_ABSENT, PostconditionKind.DIR_EXISTS}
-    ),
-    PostconditionKind.FILE_ABSENT: frozenset(
-        {
-            PostconditionKind.FILE_EXISTS,
-            PostconditionKind.FILE_CONTENT_MATCHES,
-            PostconditionKind.DIR_EXISTS,
-        }
-    ),
-    PostconditionKind.FILE_CONTENT_MATCHES: frozenset(
-        {PostconditionKind.FILE_ABSENT, PostconditionKind.DIR_EXISTS}
-    ),
-    PostconditionKind.DIR_EXISTS: frozenset(
-        {
-            PostconditionKind.FILE_ABSENT,
-            PostconditionKind.FILE_EXISTS,
-            PostconditionKind.FILE_CONTENT_MATCHES,
-        }
-    ),
-}
+# The map itself is shared with validation
+# (core.postconditions.FILE_STATE_CONTRADICTIONS): the binder evicts
+# with it, validators reject a contradictory EXPECTED bar with it —
+# one truth, no drift.
+_FILE_STATE_CONTRADICTIONS = FILE_STATE_CONTRADICTIONS
 
 
 def _bind(
@@ -753,6 +756,24 @@ class _StepVerificationHook:
     @property
     def last_binding_notes(self) -> tuple[str, ...]:
         return self._last_notes
+
+    @property
+    def captured_criterion_sha256(self) -> str | None:
+        """Trusted criterion hash fixed at run start (F2, round 3).
+
+        Delegated from the reader: the hash of the workspace
+        Makefile as read before the loop, or the pin a resume
+        checkpoint carried over. ``None`` when no criterion was
+        pinned — a ``custom_command`` then stays UNKNOWN, never
+        executes an unpinned Makefile. The runner reads this into
+        the resume checkpoint, so the hash survives a pause.
+        """
+        return getattr(self._reader, "captured_criterion_sha256", None)
+
+    @property
+    def criterion_rejected(self) -> bool:
+        """True when the run-start criterion read rejected the Makefile."""
+        return bool(getattr(self._reader, "criterion_rejected", False))
 
     def __call__(
         self, step: dict[str, JSONValue], loop_result: AgentToolLoopResult

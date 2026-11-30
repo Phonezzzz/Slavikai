@@ -20,6 +20,7 @@ from core.plan_execute import (
 )
 from core.postcondition_binding import make_step_verification_hook
 from core.postconditions import (
+    FileAbsentParams,
     FileContentMatchesParams,
     FileExistsParams,
     Postcondition,
@@ -446,6 +447,125 @@ def test_approval_pause_and_resume() -> None:
     assert len(net_calls) == 1
     assert net_calls[0].args == {"index": 1}
     assert len(checkpoints) == 0
+
+
+def test_pause_checkpoint_carries_criterion_hash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F2 (Codex round 3): the trusted criterion hash is fixed once at
+    # run start and carried across resume in the checkpoint — a
+    # Makefile planted mid-run (or replaced before a pause) never
+    # becomes the criterion. The resumed run verifies against the
+    # pinned hash, never the replaced file.
+    import hashlib
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
+    from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
+    from core.postconditions import CustomCommandParams
+    from core.workspace_python_execution import (
+        RootlessCommandExecutor,
+        RootlessPythonExecutor,
+    )
+    from server.http.common.workflow_runtime import _plan_step_verification_hook
+    from tests.test_postconditions import _FakeCommandExecutor
+
+    net_calls: list = []
+
+    def net_read(request):
+        net_calls.append(request)
+        return ToolResult.success({"output": "observed"})
+
+    brain = ScriptedBrain([("net_read", {"index": 1})])
+    agent = FakePlanAgent(
+        brain=brain,
+        tools=[("net_read", net_read, "read", ["network"])],
+    )
+    # Qualified workspace executor + real managed workspace, so the
+    # hook captures the criterion hash at run start.
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    workspace = ManagedWorkspace.create(parent, principal_id="owner")
+    makefile = b"check:\n\ttrue\n"
+    (workspace.root / "Makefile").write_bytes(makefile)
+    pinned = hashlib.sha256(makefile).hexdigest()
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+        protected_paths=(parent,),
+    )
+    fake_cmd = _FakeCommandExecutor()
+    monkeypatch.setattr(
+        RootlessCommandExecutor,
+        "from_python_executor",
+        classmethod(lambda cls, executor: fake_cmd),
+    )
+    agent.desktop_security = security  # type: ignore[attr-defined]
+    agent._workspace_access = WorkspaceAccess(workspace, "owner", "s-1", "env-1")  # type: ignore[attr-defined]
+    agent._workspace_pool = SimpleNamespace(protected_root=parent)  # type: ignore[attr-defined]
+    agent._workspace_executor = MagicMock(spec=RootlessPythonExecutor)  # type: ignore[attr-defined]
+    agent.set_session_context("s1", set())
+
+    step = _step("step-1", "net_read", {"index": 1})
+    step["expected_postconditions"] = [
+        Postcondition(
+            kind=PostconditionKind.CUSTOM_COMMAND,
+            params=CustomCommandParams(argv=tuple(CANONICAL_CHECK_COMMAND)),
+            source="test",
+        )
+        .with_revision()
+        .to_json()
+    ]
+    plan, task = _approved_plan([step])
+    checkpoints = PlanLoopCheckpoints()
+    hook = _plan_step_verification_hook(agent, principal_id="owner", session_id="s-1")
+    assert hook is not None
+
+    with pytest.raises(PlanLoopApprovalPending) as excinfo:
+        execute_approved_plan(
+            agent=agent,
+            plan=plan,
+            task=task,
+            session_id="s1",
+            plan_hash_fn=plan_hash_payload,
+            checkpoints=checkpoints,
+            step_verification=hook,
+        )
+    assert net_calls == []
+    checkpoint = excinfo.value.checkpoint
+    assert checkpoint.verifier_criterion_sha256 == pinned
+    assert checkpoint.verifier_criterion_rejected is False
+
+    # The Makefile is replaced before the resume: the resumed run
+    # must still verify against the pinned hash, never the new file.
+    (workspace.root / "Makefile").write_bytes(b"check:\n\tfalse\n")
+    agent.set_session_context("s1", {"NETWORK_RISK"})
+    taken = checkpoints.take(checkpoint.checkpoint_id)
+    assert taken is checkpoint
+    # The runner rebuilds the hook from the stored hash (peek before
+    # the hook build) instead of re-capturing from the workspace.
+    resumed_hook = _plan_step_verification_hook(
+        agent,
+        principal_id="owner",
+        session_id="s-1",
+        criterion_sha256=taken.verifier_criterion_sha256,
+        criterion_rejected=taken.verifier_criterion_rejected,
+        capture_criterion=False,
+    )
+    assert resumed_hook is not None
+    result = resume_approved_plan(
+        agent=agent,
+        checkpoint=checkpoint,
+        plan=plan,
+        task=task,
+        plan_hash_fn=plan_hash_payload,
+        checkpoints=checkpoints,
+        step_verification=resumed_hook,
+    )
+    assert result.outcome.is_full_done is True
+    assert len(net_calls) == 1
+    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), pinned)]
 
 
 def test_resume_rejects_edited_plan_content() -> None:
@@ -1016,6 +1136,54 @@ def test_validate_approved_plan_rejects_invalid_expected_postconditions() -> Non
     plan4, _task4 = _approved_plan([step4])
     with pytest.raises(PlanExecutionBindingError):
         validate_approved_plan(plan=plan4, task=_task4, plan_hash_fn=plan_hash_payload)
+
+
+def test_validate_approved_plan_rejects_contradictory_expected() -> None:
+    # F3 (Codex round 3): cross-kind contradictions on one path are
+    # rejected at execution validation too — the duplicate-subject
+    # check alone lets file_exists:/x + file_absent:/x through, and
+    # a correct step could never become DONE with such a bar.
+    step = _step("step-1", "workspace_write", {"path": "x.txt", "content": "written"})
+    step["expected_postconditions"] = [
+        Postcondition(
+            kind=PostconditionKind.FILE_EXISTS,
+            params=FileExistsParams(path="x.txt"),
+            source="test",
+        )
+        .with_revision()
+        .to_json(),
+        Postcondition(
+            kind=PostconditionKind.FILE_ABSENT,
+            params=FileAbsentParams(path="x.txt"),
+            source="test",
+        )
+        .with_revision()
+        .to_json(),
+    ]
+    plan, _task = _approved_plan([step])
+    with pytest.raises(PlanExecutionBindingError, match="contradictory"):
+        validate_approved_plan(plan=plan, task=_task, plan_hash_fn=plan_hash_payload)
+
+    # Compatible pairs still validate.
+    step2 = _step("step-1", "workspace_write", {"path": "x.txt", "content": "written"})
+    step2["expected_postconditions"] = [
+        Postcondition(
+            kind=PostconditionKind.FILE_EXISTS,
+            params=FileExistsParams(path="x.txt"),
+            source="test",
+        )
+        .with_revision()
+        .to_json(),
+        Postcondition(
+            kind=PostconditionKind.FILE_CONTENT_MATCHES,
+            params=FileContentMatchesParams(path="x.txt", expected="written", match="exact"),
+            source="test",
+        )
+        .with_revision()
+        .to_json(),
+    ]
+    plan2, _task2 = _approved_plan([step2])
+    validate_approved_plan(plan=plan2, task=_task2, plan_hash_fn=plan_hash_payload)
 
 
 def test_cancelled_plan_returns_cancelled_outcome() -> None:

@@ -405,8 +405,9 @@ def test_suggest_launch_alive_dead_bad_pid_no_reader() -> None:
         get_capability=_capability,
         reader=reader,
     )
-    # create_time is re-read from the live process at bind time — the
-    # result's value is never trusted.
+    # The bound create_time is the result's original value, checked
+    # against the live process at bind time (F4, Codex round 3) — a
+    # reused pid with a different live create_time suggests nothing.
     assert _kinds(alive) == ["process_running"]
     assert alive[0].params == ProcessRunningParams(pid=4242, create_time=1710000000.0)
     dead_reader = FakeReader(os_processes={4242: (False, None)})
@@ -443,6 +444,50 @@ def test_suggest_launch_alive_dead_bad_pid_no_reader() -> None:
             ),
             get_capability=_capability,
             reader=None,
+        )
+        == []
+    )
+
+
+def test_suggest_launch_reused_pid_is_not_bound() -> None:
+    # F4 (Codex round 3): the launched process exited and its pid was
+    # reused before the loop ended — the live create_time differs
+    # from the result's original. Binding the live value would verify
+    # a different process, bypassing the verifier's pid-reuse guard.
+    reused_reader = FakeReader(os_processes={4242: (True, 1710000001.0)})
+    assert (
+        suggest_postconditions(
+            tool_name="desktop_process",
+            args={"operation": "launch"},
+            result=ToolResult.success(
+                {"pid": 4242, "create_time": 1710000000.0},
+            ),
+            get_capability=_capability,
+            reader=reused_reader,
+        )
+        == []
+    )
+    # A result without create_time carries no original identity to
+    # check the live process against — fail closed, no suggestion.
+    alive_reader = FakeReader(os_processes={4242: (True, 1710000000.0)})
+    assert (
+        suggest_postconditions(
+            tool_name="desktop_process",
+            args={"operation": "launch"},
+            result=ToolResult.success({"pid": 4242}),
+            get_capability=_capability,
+            reader=alive_reader,
+        )
+        == []
+    )
+    # A boolean create_time is not a number — same fail-closed rule.
+    assert (
+        suggest_postconditions(
+            tool_name="desktop_process",
+            args={"operation": "launch"},
+            result=ToolResult.success({"pid": 4242, "create_time": True}),
+            get_capability=_capability,
+            reader=alive_reader,
         )
         == []
     )
@@ -1284,6 +1329,53 @@ def test_normalize_plan_step_duplicate_expected_subject_drops_step() -> None:
     assert len(normalized["expected_postconditions"]) == 2
 
 
+def test_normalize_plan_step_contradictory_expected_drops_step() -> None:
+    # F3 (Codex round 3): different kinds on one path contradict each
+    # other even though the (kind, identity) uniqueness check passes —
+    # file_exists:/x + file_absent:/x can never both hold, so a
+    # correct step could never become DONE.
+    assert (
+        normalize_plan_step(
+            _plan_step(
+                expected=[
+                    _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+                    _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="x.txt")).to_json(),
+                ]
+            ),
+            plan_step_statuses=_STATUSES,
+        )
+        is None
+    )
+    assert (
+        normalize_plan_step(
+            _plan_step(
+                expected=[
+                    _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path="x.txt")).to_json(),
+                    _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+                ]
+            ),
+            plan_step_statuses=_STATUSES,
+        )
+        is None
+    )
+    # Compatible pairs still pass: exists + content on one path are
+    # two views of the same state.
+    normalized = normalize_plan_step(
+        _plan_step(
+            expected=[
+                _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+                _bound(
+                    PostconditionKind.FILE_CONTENT_MATCHES,
+                    FileContentMatchesParams(path="x.txt", expected="X", match="exact"),
+                ).to_json(),
+            ]
+        ),
+        plan_step_statuses=_STATUSES,
+    )
+    assert normalized is not None
+    assert len(normalized["expected_postconditions"]) == 2
+
+
 def test_compile_serialize_deserialize_round_trip() -> None:
     plan = dict(_CANONICAL_PLAN)
     step = dict(_CANONICAL_PLAN["steps"][0])
@@ -1347,6 +1439,35 @@ def test_compile_duplicate_expected_subject_is_fail_closed() -> None:
         compile_plan_to_task_packet(
             plan=plan, session_id="s1", trace_id="t1", workspace_root="/tmp"
         )
+
+
+def test_compile_contradictory_expected_is_fail_closed() -> None:
+    # F3 (Codex round 3): the same cross-kind contradiction check at
+    # compile time — file_exists:/x + file_absent:/x passes the
+    # duplicate-subject check (kinds differ) but can never become DONE.
+    plan = dict(_CANONICAL_PLAN)
+    step = dict(_CANONICAL_PLAN["steps"][0])
+    step["expected_postconditions"] = [
+        _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+        _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="x.txt")).to_json(),
+    ]
+    plan["steps"] = [step]
+    with pytest.raises(ValueError, match="contradictory"):
+        compile_plan_to_task_packet(
+            plan=plan, session_id="s1", trace_id="t1", workspace_root="/tmp"
+        )
+    # Compatible pairs still compile.
+    step["expected_postconditions"] = [
+        _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+        _bound(
+            PostconditionKind.FILE_CONTENT_MATCHES,
+            FileContentMatchesParams(path="x.txt", expected="X", match="exact"),
+        ).to_json(),
+    ]
+    packet = compile_plan_to_task_packet(
+        plan=plan, session_id="s1", trace_id="t1", workspace_root="/tmp"
+    )
+    assert len(packet.steps[0].expected_postconditions) == 2
 
 
 def test_deserialize_invalid_expected_is_fail_closed() -> None:
@@ -1443,17 +1564,19 @@ def test_plan_hook_denies_sibling_workspace(tmp_path: Path) -> None:
     assert "path denied" in verification.checks[0].detail
 
 
-def test_plan_hook_without_workspace_access_uses_desktop_reader(tmp_path: Path) -> None:
-    # No managed workspace configured: the hook is the plain desktop
-    # reader, exactly as before (no protected root to work around).
-    agent = SimpleNamespace(
-        desktop_security=DesktopPathSecurity(
-            home=tmp_path,
-            policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
-        ),
-        tool_registry=SimpleNamespace(get_capability=_capability),
-    )
-    target = tmp_path / "result.txt"
+def test_plan_hook_workspace_only_reader_denies_host_paths(tmp_path: Path) -> None:
+    # F1 (Codex round 3): the plan hook's reader used to fall back to
+    # the plain desktop reader — a member could add an expected
+    # file_content_matches on an absolute host path and the
+    # sandbox-plan run would read host content as an oracle, outside
+    # Desktop mode and without Desktop approval. The plan reader is
+    # strictly workspace-only now: a host path is denied, never read
+    # (the same shape as /etc/hostname in the finding — an ASK path,
+    # not a deny path, so the desktop reader would have read it).
+    agent, _state_root, workspace_root = _plan_hook_agent(tmp_path)
+    host_target = tmp_path / "host.txt"
+    host_target.write_text("secret", encoding="utf-8")
+    target = workspace_root / "result.txt"
     target.write_text("done", encoding="utf-8")
     hook = _plan_step_verification_hook(agent)
     assert hook is not None
@@ -1464,9 +1587,35 @@ def test_plan_hook_without_workspace_access_uses_desktop_reader(tmp_path: Path) 
             {"output": "ok", "path": str(target)},
         )
     )
-    verification = hook({}, loop)
+    step = {
+        "expected_postconditions": [
+            _bound(
+                PostconditionKind.FILE_CONTENT_MATCHES,
+                FileContentMatchesParams(path=str(host_target), expected="secret"),
+            ).to_json()
+        ]
+    }
+    verification = hook(step, loop)
     assert verification is not None
-    assert verification.outcome is VerificationOutcome.PASSED
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    assert verification.checks[0].passed is False
+    assert "path denied" in verification.checks[0].detail
+
+
+def test_plan_hook_without_workspace_access_has_no_reader(tmp_path: Path) -> None:
+    # F1 (Codex round 3): a plan run with no managed workspace has
+    # nothing to confine the reader to — the hook is None (legacy
+    # UNVERIFIED), not the plain desktop reader. Before this fix the
+    # hook fell back to the desktop reader here and a plan step could
+    # verify against arbitrary host content.
+    agent = SimpleNamespace(
+        desktop_security=DesktopPathSecurity(
+            home=tmp_path,
+            policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+        ),
+        tool_registry=SimpleNamespace(get_capability=_capability),
+    )
+    assert _plan_step_verification_hook(agent) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1574,6 +1723,43 @@ def test_plan_edit_insert_rejects_duplicate_expected_subject() -> None:
                 ]
             )
         )
+
+
+def test_plan_edit_insert_rejects_contradictory_expected() -> None:
+    # F3 (Codex round 3): the trusted edit surface rejects cross-kind
+    # contradictions on one path — the (kind, identity) uniqueness
+    # check alone lets file_exists:/x + file_absent:/x through.
+    with pytest.raises(ValueError, match="contradictory|взаимоисключающ"):
+        _edit_insert(
+            _edit_step(
+                expected_postconditions=[
+                    _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+                    _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="x.txt")).to_json(),
+                ]
+            )
+        )
+    with pytest.raises(ValueError, match="contradictory|взаимоисключающ"):
+        _edit_insert(
+            _edit_step(
+                expected_postconditions=[
+                    _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path="x.txt")).to_json(),
+                    _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+                ]
+            )
+        )
+    # Compatible pairs still pass the edit.
+    inserted = _edit_insert(
+        _edit_step(
+            expected_postconditions=[
+                _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+                _bound(
+                    PostconditionKind.FILE_CONTENT_MATCHES,
+                    FileContentMatchesParams(path="x.txt", expected="X", match="exact"),
+                ).to_json(),
+            ]
+        )
+    )
+    assert len(inserted["expected_postconditions"]) == 2
 
 
 def test_plan_edit_update_sets_and_clears_expected() -> None:
@@ -1843,7 +2029,15 @@ def test_plan_hook_custom_command_expected_uses_canonical_executor(
     # F3: with a qualified workspace executor on the agent, an
     # expected custom_command evaluates through the real canonical
     # executor instead of staying UNKNOWN.
+    # F2 (Codex round 3): the executor receives the trusted criterion
+    # hash captured from the workspace Makefile at run start — the
+    # no-hash payload shape is gone; without a Makefile the check
+    # stays UNKNOWN (see the factory tests).
     agent, fake_cmd = _qualified_plan_hook_agent(monkeypatch, tmp_path)
+    root = Path(agent._workspace_access.workspace.root)
+    makefile = b"check:\n\ttrue\n"
+    (root / "Makefile").write_bytes(makefile)
+    pinned = hashlib.sha256(makefile).hexdigest()
     hook = _plan_step_verification_hook(agent)
     assert hook is not None
     # No tool calls: the step's only check is the expected
@@ -1851,7 +2045,28 @@ def test_plan_hook_custom_command_expected_uses_canonical_executor(
     verification = hook(_canonical_expected_step(), _loop())
     assert verification is not None
     assert verification.outcome is VerificationOutcome.PASSED
-    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), None)]
+    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), pinned)]
+
+
+def test_plan_hook_exposes_captured_criterion_hash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F2 (Codex round 3): the hook exposes the trusted criterion hash
+    # captured at run start, so the runner can carry it into the
+    # resume checkpoint — a Makefile planted mid-run (or before a
+    # pause) never becomes the criterion.
+    agent, _fake_cmd = _qualified_plan_hook_agent(monkeypatch, tmp_path)
+    root = Path(agent._workspace_access.workspace.root)
+    makefile = b"check:\n\ttrue\n"
+    (root / "Makefile").write_bytes(makefile)
+    pinned = hashlib.sha256(makefile).hexdigest()
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    # The hook is typed as a Callable; the criterion properties are
+    # read via getattr, the same pattern plan_execute uses for
+    # last_binding_notes.
+    assert getattr(hook, "captured_criterion_sha256", None) == pinned
+    assert getattr(hook, "criterion_rejected", None) is False
 
 
 def test_plan_hook_custom_command_without_executor_stays_unknown(

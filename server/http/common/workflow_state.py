@@ -4,7 +4,11 @@ import hashlib
 import json
 from collections.abc import Callable
 
-from core.postconditions import Postcondition, check_identity
+from core.postconditions import (
+    Postcondition,
+    check_identity,
+    find_contradictory_file_state,
+)
 from shared.models import JSONValue
 
 
@@ -90,6 +94,7 @@ def normalize_plan_step(
             return None
         normalized_expected: list[dict[str, JSONValue]] = []
         seen_subjects: set[tuple[str, str]] = set()
+        parsed: list[Postcondition] = []
         for entry in expected_raw:
             try:
                 postcondition = Postcondition.from_json(entry)
@@ -103,7 +108,14 @@ def normalize_plan_step(
             if subject in seen_subjects:
                 return None
             seen_subjects.add(subject)
+            parsed.append(postcondition)
             normalized_expected.append(postcondition.to_json())
+        # F3 (Codex round 3): the (kind, identity) check above lets
+        # file_exists:/x + file_absent:/x through (kinds differ), but
+        # at execution at least one of them inevitably fails and a
+        # correct step can never become DONE. Fail closed too.
+        if find_contradictory_file_state(parsed) is not None:
+            return None
         normalized_step["expected_postconditions"] = normalized_expected
     return normalized_step
 

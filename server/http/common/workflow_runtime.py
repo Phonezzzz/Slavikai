@@ -28,7 +28,12 @@ from core.plan_execute import (
     resume_approved_plan,
 )
 from core.postcondition_binding import make_step_verification_hook
-from core.postconditions import Postcondition, check_identity
+from core.postconditions import (
+    Postcondition,
+    check_identity,
+    check_name,
+    find_contradictory_file_state,
+)
 from core.run_contract import RunBudget
 from core.run_outcome import TerminalReason
 from core.tool_gateway import ToolGateway
@@ -159,6 +164,9 @@ def _plan_step_verification_hook(
     *,
     principal_id: str | None = None,
     session_id: str | None = None,
+    criterion_sha256: str | None = None,
+    criterion_rejected: bool = False,
+    capture_criterion: bool = True,
 ) -> StepVerificationHook | None:
     """Build the E05-T02 step hook for a plan run, or ``None`` without a reader.
 
@@ -168,10 +176,17 @@ def _plan_step_verification_hook(
     the T01 legacy behaviour: a state-changing step without proof is
     UNVERIFIED, never DONE. Explicit, not silent.
 
+    The plan reader is strictly workspace-only (F1, PR #211 round
+    3): file reads resolve only inside the agent's managed
+    workspace, so an expected check on a host path is denied instead
+    of turning a sandbox-plan run into an oracle of host contents.
     With a managed workspace configured, the reader is workspace-
     scoped (F2, PR #211): the agent's own workspace is readable for
     typed verification even though its root is protected for
-    Desktop tools; a sibling workspace stays denied.
+    Desktop tools; a sibling workspace stays denied. With NO managed
+    workspace there is nothing to confine the reader to, so the hook
+    is ``None`` (legacy UNVERIFIED) — never the plain desktop
+    reader.
 
     ``principal_id``/``session_id`` bind the reader's canonical
     check to the run (F3, PR #211): when the agent carries a
@@ -179,8 +194,22 @@ def _plan_step_verification_hook(
     evaluates through the same safe canonical executor instead of
     staying UNKNOWN. Without them the factory still wires the
     callback, but skips the principal/session binding check.
+
+    The criterion hash (F2, PR #211 round 3) is fixed at run start:
+    ``criterion_sha256`` pins it explicitly (resume: the hash a
+    checkpoint carried over — ``capture_criterion=False`` then
+    means "do not re-read the workspace"); otherwise the factory
+    captures it fresh from the workspace Makefile before the loop.
     """
-    reader = make_user_postcondition_reader(agent, principal_id=principal_id, session_id=session_id)
+    reader = make_user_postcondition_reader(
+        agent,
+        principal_id=principal_id,
+        session_id=session_id,
+        workspace_only=True,
+        criterion_sha256=criterion_sha256,
+        criterion_rejected=criterion_rejected,
+        capture_criterion=capture_criterion,
+    )
     if reader is None:
         return None
     registry = getattr(agent, "tool_registry", None)
@@ -475,6 +504,19 @@ def compile_plan_to_task_packet(
                     )
                 seen_subjects.add(subject)
                 expected_postconditions.append(postcondition)
+            # F3 (Codex round 3): the (kind, identity) check above
+            # lets file_exists:/x + file_absent:/x through (kinds
+            # differ), but at execution at least one of them
+            # inevitably fails and a correct step can never become
+            # DONE. Reject before the bar reaches the contract.
+            contradiction = find_contradictory_file_state(expected_postconditions)
+            if contradiction is not None:
+                earlier, later = contradiction
+                raise ValueError(
+                    f"plan.steps[{index - 1}].expected_postconditions contradictory: "
+                    f"{check_name(earlier)} и {check_name(later)} "
+                    f"на пути {check_identity(later)}."
+                )
         task_steps.append(
             TaskStepContract(
                 step_id=step_id_raw.strip(),
@@ -1047,12 +1089,30 @@ async def run_plan_runner(
                 normalize_task_payload_fn=normalize_task_payload_fn,
                 normalize_auto_state_fn=lambda value: value if isinstance(value, dict) else None,
             )
+            # E05-T02 round 3 (F2): the trusted criterion hash is
+            # fixed once at run start and carried across resume in
+            # the checkpoint — peek it BEFORE building the hook, so
+            # the resumed hook is pinned to the run-start hash
+            # instead of re-capturing from the (possibly replaced)
+            # Makefile. A fresh run captures from the workspace.
+            stored_criterion_sha256: str | None = None
+            stored_criterion_rejected = False
+            if resume_checkpoint_id is not None:
+                prior_checkpoint = loop_checkpoints.peek(resume_checkpoint_id)
+                if prior_checkpoint is not None:
+                    stored_criterion_sha256 = prior_checkpoint.verifier_criterion_sha256
+                    stored_criterion_rejected = prior_checkpoint.verifier_criterion_rejected
             # E05-T02: one hook for the fresh and the resume path —
             # the resumed step re-binds from its full loop result and
             # re-verifies from current state (Q10). principal/session
             # bind the reader's canonical check to this run (F3).
             step_verification = _plan_step_verification_hook(
-                agent, principal_id=principal_id, session_id=session_id
+                agent,
+                principal_id=principal_id,
+                session_id=session_id,
+                criterion_sha256=stored_criterion_sha256,
+                criterion_rejected=stored_criterion_rejected,
+                capture_criterion=resume_checkpoint_id is None,
             )
 
             execution_raw = task.get("execution")

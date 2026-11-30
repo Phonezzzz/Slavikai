@@ -49,7 +49,12 @@ from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol
 
 from core.approval_policy import ApprovalRequest, ApprovalRequired
-from core.postconditions import Postcondition, check_identity
+from core.postconditions import (
+    Postcondition,
+    check_identity,
+    check_name,
+    find_contradictory_file_state,
+)
 from core.run_contract import RunBudget
 from core.run_outcome import (
     Disposition,
@@ -167,6 +172,15 @@ class PlanLoopCheckpoint:
     plan_revision: int
     workspace_root: str | None
     brain: object = field(compare=False, repr=False)
+    # E05-T02 round 3 (F2): the trusted criterion hash fixed at run
+    # start, carried across resume — a Makefile planted mid-run (or
+    # replaced before a pause) never becomes the criterion. ``None``
+    # with ``verifier_criterion_rejected=False`` means no criterion
+    # was pinned at run start (no Makefile); ``rejected=True`` means
+    # the run-start safe read refused the Makefile. Defaults keep
+    # older checkpoints constructible.
+    verifier_criterion_sha256: str | None = None
+    verifier_criterion_rejected: bool = False
 
 
 class PlanLoopCheckpoints:
@@ -350,6 +364,7 @@ def validate_approved_plan(
                     f"plan.steps[{index}].expected_postconditions должен быть списком."
                 )
             seen_subjects: set[tuple[str, str]] = set()
+            parsed: list[Postcondition] = []
             for entry in expected_raw:
                 try:
                     postcondition = Postcondition.from_json(entry)
@@ -364,6 +379,20 @@ def validate_approved_plan(
                         f"{postcondition.kind.value}:{check_identity(postcondition)}."
                     )
                 seen_subjects.add(subject)
+                parsed.append(postcondition)
+            # F3 (Codex round 3): the (kind, identity) check above
+            # lets file_exists:/x + file_absent:/x through (kinds
+            # differ), but at execution at least one of them
+            # inevitably fails and a correct step can never become
+            # DONE. Reject before any effect.
+            contradiction = find_contradictory_file_state(parsed)
+            if contradiction is not None:
+                earlier, later = contradiction
+                raise PlanExecutionBindingError(
+                    f"plan.steps[{index}].expected_postconditions contradictory: "
+                    f"{check_name(earlier)} и {check_name(later)} "
+                    f"на пути {check_identity(later)}."
+                )
         steps.append(item)
     return ValidatedPlan(
         plan_id=plan_id,
@@ -1005,6 +1034,16 @@ def _execute_remaining_steps(
                 plan_revision=plan_revision,
                 workspace_root=agent.runtime_workspace_root,
                 brain=agent._get_main_brain(),
+                # E05-T02 round 3 (F2): the trusted criterion hash is
+                # fixed once at run start and carried across resume —
+                # a Makefile planted mid-run (or before a pause) never
+                # becomes the criterion (same rule as Auto's frame).
+                # getattr with defaults: plain-function hooks (T01)
+                # carry no pin.
+                verifier_criterion_sha256=getattr(
+                    step_verification, "captured_criterion_sha256", None
+                ),
+                verifier_criterion_rejected=getattr(step_verification, "criterion_rejected", False),
             )
             checkpoints.create(checkpoint)
             raise PlanLoopApprovalPending(checkpoint=checkpoint, approval=exc.request) from exc

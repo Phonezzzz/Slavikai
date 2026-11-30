@@ -3,7 +3,12 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 
-from core.postconditions import Postcondition, check_identity
+from core.postconditions import (
+    Postcondition,
+    check_identity,
+    check_name,
+    find_contradictory_file_state,
+)
 from shared.models import JSONValue
 
 
@@ -18,9 +23,10 @@ def _normalize_expected_postconditions(raw: object) -> list[JSONValue] | None:
     ``None`` = the field is absent (a plan without the key keeps no
     key, Q12). A list is parsed entry by entry through
     ``Postcondition.from_json`` and stored in canonical form; a
-    malformed entry or a duplicate subject is rejected fail-closed
-    — the same rule as ``normalize_plan_step`` and
-    ``compile_plan_to_task_packet``.
+    malformed entry, a duplicate subject, or a pair of
+    mutually-exclusive file states on one path (F3, Codex round 3)
+    is rejected fail-closed — the same rule as
+    ``normalize_plan_step`` and ``compile_plan_to_task_packet``.
     """
     if raw is None:
         return None
@@ -28,6 +34,7 @@ def _normalize_expected_postconditions(raw: object) -> list[JSONValue] | None:
         raise ValueError("expected_postconditions должен быть списком.")
     seen: set[tuple[str, str]] = set()
     canonical: list[JSONValue] = []
+    parsed: list[Postcondition] = []
     for entry in raw:
         try:
             pc = Postcondition.from_json(entry).with_revision()
@@ -42,7 +49,20 @@ def _normalize_expected_postconditions(raw: object) -> list[JSONValue] | None:
                 f"{pc.kind.value}:{check_identity(pc)}."
             )
         seen.add(key)
+        parsed.append(pc)
         canonical.append(pc.to_json())
+    # F3 (Codex round 3): the (kind, identity) uniqueness check above
+    # lets file_exists:/x + file_absent:/x through (kinds differ), but
+    # at execution at least one of them inevitably fails and a correct
+    # step can never become DONE. Reject the whole bar.
+    contradiction = find_contradictory_file_state(parsed)
+    if contradiction is not None:
+        earlier, later = contradiction
+        raise ValueError(
+            "expected_postconditions содержит взаимоисключающие состояния "
+            f"пути {check_identity(later)}: {check_name(earlier)} и "
+            f"{check_name(later)}."
+        )
     return canonical
 
 

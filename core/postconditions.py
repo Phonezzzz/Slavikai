@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -501,7 +502,11 @@ class CustomCommandParams:
     ``INCONCLUSIVE`` and never spawns. ``criterion_sha256`` is the
     Makefile hash fixed before the loop; the checker passes it to the
     reader so the executor enforces it at execution (the checker
-    itself does not read the Makefile).
+    itself does not read the Makefile). When the params carry no hash,
+    the reader supplies the one the trusted layer captured at run
+    start (F2, PR #211 round 3) — never a hash the model declared
+    (schema Q9); with no trusted hash at all the check stays UNKNOWN
+    instead of executing an unpinned criterion.
     """
 
     argv: tuple[str, ...]
@@ -777,6 +782,74 @@ def check_identity(postcondition: Postcondition) -> str:
 def check_name(postcondition: Postcondition) -> str:
     """Check-row name: ``<kind>:<identity>`` (e.g. ``file_exists:/x/y``)."""
     return f"{postcondition.kind.value}:{check_identity(postcondition)}"
+
+
+FILE_STATE_CONTRADICTIONS: Final[dict[PostconditionKind, frozenset[PostconditionKind]]] = {
+    PostconditionKind.FILE_EXISTS: frozenset(
+        {PostconditionKind.FILE_ABSENT, PostconditionKind.DIR_EXISTS}
+    ),
+    PostconditionKind.FILE_ABSENT: frozenset(
+        {
+            PostconditionKind.FILE_EXISTS,
+            PostconditionKind.FILE_CONTENT_MATCHES,
+            PostconditionKind.DIR_EXISTS,
+        }
+    ),
+    PostconditionKind.FILE_CONTENT_MATCHES: frozenset(
+        {PostconditionKind.FILE_ABSENT, PostconditionKind.DIR_EXISTS}
+    ),
+    PostconditionKind.DIR_EXISTS: frozenset(
+        {
+            PostconditionKind.FILE_ABSENT,
+            PostconditionKind.FILE_EXISTS,
+            PostconditionKind.FILE_CONTENT_MATCHES,
+        }
+    ),
+}
+"""File-state kinds that cannot both hold for one path.
+
+One map, two uses: the binder evicts a SUGGESTED check whose kind
+contradicts a later effect on the same path
+(``core/postcondition_binding.py``), and validators reject a
+contradictory EXPECTED bar with the same map
+(``find_contradictory_file_state``). A path cannot be both present
+and absent, nor both a file and a directory. Compatible pairs
+survive: ``file_exists`` + ``file_content_matches`` on one path are
+two views of the same state, not a contradiction.
+"""
+
+
+def find_contradictory_file_state(
+    postconditions: Sequence[Postcondition],
+) -> tuple[Postcondition, Postcondition] | None:
+    """First pair of file-state checks on one path that contradict.
+
+    E05-T02 round 3 (F3, Codex): the uniqueness check keyed on
+    ``(kind, check_identity)`` lets one trusted edit declare
+    ``file_exists:/x`` and ``file_absent:/x`` — kinds differ, so the
+    document passes every validator, but at execution at least one
+    condition inevitably fails and a correct step can never become
+    DONE. Contradictions are checked by normalized path, not by kind
+    pair; the first contradicting pair (earlier, later) is returned,
+    or ``None`` when the bar is consistent.
+
+    Limitation, stated honestly: paths are compared after
+    ``os.path.normpath`` only — an absolute path and a relative alias
+    of the same file (``/workspace/x`` vs ``x``) are not caught here;
+    they normalize to one path only at bind time, against the
+    workspace root (``_normalize_expected_paths``), where the binder's
+    expected-first-wins rule keeps the first.
+    """
+    seen: dict[str, list[Postcondition]] = {}
+    for pc in postconditions:
+        if pc.kind not in FILE_STATE_CONTRADICTIONS:
+            continue
+        path = os.path.normpath(check_identity(pc))
+        for other in seen.get(path, ()):
+            if other.kind in FILE_STATE_CONTRADICTIONS[pc.kind]:
+                return other, pc
+        seen.setdefault(path, []).append(pc)
+    return None
 
 
 def _detail(text: str) -> str:

@@ -20,6 +20,7 @@ negative test it complements.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import time
@@ -50,6 +51,7 @@ from core.postconditions import (
     browser_expectation_digest,
     check_name,
     evaluate_postcondition,
+    find_contradictory_file_state,
 )
 from core.run_outcome import (
     VerificationOutcome,
@@ -589,6 +591,7 @@ class _FakeCommandExecutor:
 
     def __init__(self) -> None:
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
+        self.bindings: list[object] = []
         self.environment_revision = "env-1"
 
     def is_available(self) -> bool:
@@ -604,6 +607,7 @@ class _FakeCommandExecutor:
         from core.workspace_python_execution import WorkspacePythonOutcome
 
         self.calls.append((tuple(command), criterion_sha256))
+        self.bindings.append(binding)
         return WorkspacePythonOutcome(
             state="finished",
             stdout=b"",
@@ -671,12 +675,185 @@ def test_make_user_postcondition_reader_wires_canonical_executor(
     # agent, the reader's canonical_check runs the real canonical
     # command instead of the sandbox_verification_unavailable
     # fallback — an expected custom_command can now evaluate.
+    # F2 (Codex round 3): the executor receives the trusted criterion
+    # hash captured from the workspace Makefile at reader creation —
+    # never None when a Makefile is present at run start.
     agent, fake_cmd = _qualified_executor_agent(monkeypatch, tmp_path)
+    root = Path(agent._workspace_access.workspace.root)  # type: ignore[union-attr]
+    makefile = b"check:\n\ttrue\n"
+    (root / "Makefile").write_bytes(makefile)
+    pinned = hashlib.sha256(makefile).hexdigest()
     reader = make_user_postcondition_reader(agent, principal_id="owner", session_id="s-1")
     assert reader is not None
     result = reader.canonical_check(None)
     assert result.status is VerificationStatus.PASSED
-    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), None)]
+    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), pinned)]
+
+
+def test_make_user_postcondition_reader_without_criterion_stays_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F2 (Codex round 3): an approved custom_command without a
+    # trusted criterion hash must not execute-and-PASS a replaced
+    # Makefile. With no Makefile at run start there is no trusted
+    # hash to pin — the check stays UNKNOWN and the executor is
+    # never called (the hash is captured before the loop, never from
+    # a file that appears mid-run).
+    agent, fake_cmd = _qualified_executor_agent(monkeypatch, tmp_path)
+    reader = make_user_postcondition_reader(agent, principal_id="owner", session_id="s-1")
+    assert reader is not None
+    result = reader.canonical_check(None)
+    assert result.status is VerificationStatus.ERROR
+    assert result.error == "sandbox_execution_unavailable"
+    assert result.fail_type == "execution_unavailable"
+    assert fake_cmd.calls == []
+
+
+def test_make_user_postcondition_reader_rejected_criterion_is_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F2 (Codex round 3): a Makefile that exists but cannot be read
+    # as a criterion (here: a symlink) is an explicit ERROR, not a
+    # silent None — the same rule as Auto's _verify_after_loop. The
+    # executor is never called.
+    agent, fake_cmd = _qualified_executor_agent(monkeypatch, tmp_path)
+    root = Path(agent._workspace_access.workspace.root)  # type: ignore[union-attr]
+    target = root / "real.mk"
+    target.write_text("check:\n\ttrue\n", encoding="utf-8")
+    os.symlink(target, root / "Makefile")
+    reader = make_user_postcondition_reader(agent, principal_id="owner", session_id="s-1")
+    assert reader is not None
+    result = reader.canonical_check(None)
+    assert result.status is VerificationStatus.ERROR
+    assert result.error == "verifier_criterion_rejected"
+    assert result.fail_type == "criterion_rejected"
+    assert fake_cmd.calls == []
+
+
+def test_make_user_postcondition_reader_resume_uses_stored_criterion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F2 (Codex round 3): on resume the stored hash wins — the
+    # factory must NOT re-capture from the (possibly replaced)
+    # Makefile. The run-start hash is passed explicitly with
+    # capture_criterion=False; the executor receives the pinned
+    # hash, never the tampered file's.
+    agent, fake_cmd = _qualified_executor_agent(monkeypatch, tmp_path)
+    root = Path(agent._workspace_access.workspace.root)  # type: ignore[union-attr]
+    original = b"check:\n\ttrue\n"
+    (root / "Makefile").write_bytes(original)
+    pinned = hashlib.sha256(original).hexdigest()
+    # The Makefile is replaced before the resume.
+    (root / "Makefile").write_bytes(b"check:\n\tfalse\n")
+    reader = make_user_postcondition_reader(
+        agent,
+        principal_id="owner",
+        session_id="s-1",
+        criterion_sha256=pinned,
+        capture_criterion=False,
+    )
+    assert reader is not None
+    result = reader.canonical_check(None)
+    assert result.status is VerificationStatus.PASSED
+    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), pinned)]
+
+
+def test_make_user_postcondition_reader_workspace_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F1 (Codex round 3): the workspace-only reader confines file
+    # reads to the agent's own managed workspace — a host path is
+    # denied, never read, even though the plain desktop reader would
+    # allow it (home is not a deny root).
+    agent, _fake_cmd = _qualified_executor_agent(monkeypatch, tmp_path)
+    reader = make_user_postcondition_reader(agent, workspace_only=True)
+    assert reader is not None
+    root = Path(agent._workspace_access.workspace.root)  # type: ignore[union-attr]
+    target = root / "result.txt"
+    target.write_text("done", encoding="utf-8")
+    exists = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=str(target)))
+    assert evaluate_postcondition(exists, reader, now=1.0).outcome is CheckOutcome.PASSED
+    host_target = tmp_path / "host.txt"
+    host_target.write_text("secret", encoding="utf-8")
+    host_exists = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=str(host_target)))
+    assert evaluate_postcondition(host_exists, reader, now=1.0).outcome is CheckOutcome.INCONCLUSIVE
+    # Workspace-only with no workspace to confine to: no reader at
+    # all (fail closed), not the plain desktop reader.
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+    )
+    from types import SimpleNamespace
+
+    assert (
+        make_user_postcondition_reader(
+            SimpleNamespace(desktop_security=security), workspace_only=True
+        )
+        is None
+    )
+
+
+def test_canonical_check_rebinds_after_workspace_mutation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F5 (Codex round 3): the callback used to capture access.bind()
+    # at reader creation — before the plan ran. Every successful
+    # managed-workspace mutation rotates the revision, so the
+    # canonical check after a mutating step got a stale binding and
+    # workspace.capture answered "workspace revision changed": a
+    # correct step stayed UNKNOWN. The binding is now obtained inside
+    # the callback, after the effect — the fake executor receives a
+    # binding whose revision is the current one, not the stale one
+    # from reader creation. (The real executor would fail the stale
+    # binding in capture; the fake records the binding so the test
+    # can assert freshness directly.)
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
+    from core.workspace_python_execution import (
+        RootlessCommandExecutor,
+        RootlessPythonExecutor,
+    )
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    workspace = ManagedWorkspace.create(parent, principal_id="owner")
+    makefile = b"check:\n\ttrue\n"
+    (workspace.root / "Makefile").write_bytes(makefile)
+    security, state_root, _own, _sibling = _scoped_setup(tmp_path)
+    fake_cmd = _FakeCommandExecutor()
+    monkeypatch.setattr(
+        RootlessCommandExecutor,
+        "from_python_executor",
+        classmethod(lambda cls, executor: fake_cmd),
+    )
+    access = WorkspaceAccess(workspace, "owner", "s-1", "env-1")
+    agent = SimpleNamespace(
+        desktop_security=security,
+        _workspace_access=access,
+        _workspace_pool=SimpleNamespace(protected_root=state_root),
+        _workspace_executor=MagicMock(spec=RootlessPythonExecutor),
+    )
+    reader = make_user_postcondition_reader(agent, principal_id="owner", session_id="s-1")
+    assert reader is not None
+    stale_revision = access.bind().revision
+    # A mutating step: the revision rotates on every mutation.
+    with workspace.mutation(access.bind()):
+        pass
+    current_revision = access.bind().revision
+    assert current_revision != stale_revision
+    result = reader.canonical_check(None)
+    assert result.status is VerificationStatus.PASSED
+    assert len(fake_cmd.bindings) == 1
+    from shared.workspace_binding import WorkspaceBinding
+
+    binding = fake_cmd.bindings[0]
+    assert isinstance(binding, WorkspaceBinding)
+    assert binding.revision == current_revision
+    assert binding.revision != stale_revision
+    pinned = hashlib.sha256(makefile).hexdigest()
+    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), pinned)]
 
 
 def test_make_user_postcondition_reader_without_executor_has_no_canonical(
@@ -1454,6 +1631,39 @@ def test_check_name_format() -> None:
     assert check_name(pc) == "file_exists:/workspace/result.txt"
     assert map_evaluation_outcome(CheckOutcome.STALE) is VerificationOutcome.UNKNOWN
     assert map_evaluation_outcome(CheckOutcome.BLOCKED) is VerificationOutcome.UNKNOWN
+
+
+def test_find_contradictory_file_state() -> None:
+    # F3 (Codex round 3): different kinds on one normalized path can
+    # contradict each other — exists vs absent, file vs directory.
+    # Same-kind duplicates are caught by the (kind, identity) check
+    # upstream; this helper is about cross-kind contradictions.
+    exists = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt"))
+    absent = _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="x.txt"))
+    assert find_contradictory_file_state([exists, absent]) == (exists, absent)
+    assert find_contradictory_file_state([absent, exists]) == (absent, exists)
+    directory = _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path="x.txt"))
+    assert find_contradictory_file_state([directory, exists]) == (directory, exists)
+    content = _bound(
+        PostconditionKind.FILE_CONTENT_MATCHES,
+        FileContentMatchesParams(path="x.txt", expected="X", match="exact"),
+    )
+    assert find_contradictory_file_state([directory, content]) == (directory, content)
+    # "./x.txt" and "x.txt" are one path after normpath.
+    dotted_absent = _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="./x.txt"))
+    assert find_contradictory_file_state([exists, dotted_absent]) is not None
+    # Compatible pairs are not contradictions: exists + content are
+    # two views of the same state.
+    assert find_contradictory_file_state([exists, content]) is None
+    # Different paths never contradict, and non-file kinds are ignored.
+    other = _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="y.txt"))
+    assert find_contradictory_file_state([exists, other]) is None
+    running = _bound(
+        PostconditionKind.PROCESS_RUNNING,
+        ProcessRunningParams(pid=123, create_time=1710000000.0),
+    )
+    assert find_contradictory_file_state([exists, running]) is None
+    assert find_contradictory_file_state([]) is None
 
 
 # ---------------------------------------------------------------------------
