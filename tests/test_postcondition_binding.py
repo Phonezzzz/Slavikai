@@ -226,6 +226,41 @@ def test_suggest_workspace_patch_without_content_suggests_nothing() -> None:
     assert checks == []
 
 
+def test_suggest_workspace_patch_truthy_dry_run_suggests_nothing() -> None:
+    # F1 (Codex round 10, sweep): ApplyPatchTool reads dry_run with
+    # bool(...) — a truthy non-bool (1) IS a dry run, so the patch
+    # is never applied, but the binder read `is True` and certified
+    # the effect. The result backstops it when it carries the real
+    # bool (the handler reports dry_run in its data), so this pins
+    # the args side with a result that carries no dry_run key.
+    checks = suggest_postconditions(
+        tool_name="workspace_patch",
+        args={"path": "/tmp/a.txt", "patch": "@@ -1 +1 @@\n-x\n+y\n", "dry_run": 1},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt", "content": "y\n"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert checks == []
+
+
+def test_suggest_workspace_patch_falsy_dry_run_suggests_content() -> None:
+    # Control: a falsy dry_run (0) is NOT a dry run under bool(...)
+    # either — the patch applies, and the in-cap content check is
+    # suggested as usual.
+    checks = suggest_postconditions(
+        tool_name="workspace_patch",
+        args={"path": "/tmp/a.txt", "patch": "@@ -1 +1 @@\n-x\n+y\n", "dry_run": 0},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt", "content": "y\n"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["file_exists", "file_content_matches"]
+
+
 def test_suggest_workspace_create_over_cap_without_overwrite_keeps_file_exists() -> None:
     # Creation without overwrite is different from write/patch: the
     # tool fails when the file exists, so a successful create means
@@ -289,6 +324,64 @@ def test_suggest_desktop_file_write_over_cap_with_overwrite_suggests_nothing() -
         reader=_reader(),
     )
     assert checks == []
+
+
+def test_suggest_workspace_create_over_cap_truthy_overwrite_suggests_nothing() -> None:
+    # F1 (Codex round 10): CreateFileTool reads overwrite with
+    # bool(...) — a truthy non-bool (1, "yes") IS overwrite
+    # permission, but the binder read `is True` and treated the call
+    # as a creation. For over-cap content that left only file_exists,
+    # so overwriting an existing file got DONE without checking the
+    # written data. The binder now mirrors the handler's bool(...)
+    # semantics per tool.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    checks = suggest_postconditions(
+        tool_name="workspace_create",
+        args={"path": "/tmp/a.txt", "content": big, "overwrite": 1},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert checks == []
+
+
+def test_suggest_workspace_create_over_cap_falsy_overwrite_keeps_file_exists() -> None:
+    # Control: a falsy overwrite (0) is NOT overwrite permission
+    # under bool(...) either — a successful create means the file
+    # did not exist before, so file_exists IS the effect and stays.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    checks = suggest_postconditions(
+        tool_name="workspace_create",
+        args={"path": "/tmp/a.txt", "content": big, "overwrite": 0},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["file_exists"]
+
+
+def test_suggest_desktop_file_write_over_cap_truthy_non_bool_keeps_file_exists() -> None:
+    # The tools disagree, and the binder follows each handler:
+    # DesktopFileWriteTool reads `is True` — a truthy non-bool (1)
+    # does NOT overwrite there, so a successful write means the
+    # file is new and file_exists IS the effect. Same arg, opposite
+    # outcome from workspace_create (bool(...)) — one rule for all
+    # tools would be wrong in one direction or the other.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    checks = suggest_postconditions(
+        tool_name="desktop_file_write",
+        args={"path": "/tmp/a.txt", "content": big, "overwrite": 1},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["file_exists"]
 
 
 def test_suggest_workspace_write_empty_content() -> None:
@@ -434,6 +527,27 @@ def test_suggest_transfer_to_directory_checks_dir_exists() -> None:
     )
     assert _kinds(copy) == ["dir_exists"]
     assert copy[0].params == DirExistsParams(path="/tmp/dir")
+
+
+def test_suggest_transfer_operation_whitespace_is_normalized() -> None:
+    # Sweep (Codex round 10): the handler reads the operation with
+    # _string_arg + lower() — " copy " with spaces IS a copy, but
+    # the binder lowercased without stripping and dropped the
+    # candidate. A successful transfer with no typed check ends the
+    # run UNVERIFIED; the binder now normalizes like the handler.
+    # The result carries the normalized operation for real handler
+    # results, so this pins the args fallback with a result that
+    # carries no operation key.
+    checks = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={"operation": " copy ", "source": "/tmp/old.txt", "destination": "/tmp/a.txt"},
+        result=ToolResult.success(
+            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["file_exists"]
 
 
 def test_suggest_without_reader_suggests_nothing() -> None:
@@ -598,6 +712,26 @@ def test_suggest_launch_reused_pid_is_not_bound() -> None:
     )
 
 
+def test_suggest_launch_operation_case_insensitive() -> None:
+    # Sweep (Codex round 10): the handler reads the operation with
+    # _operation() (strip + lower) — "Launch" IS a launch, but the
+    # binder compared the raw args value and dropped the candidate.
+    # The result backstop does not cover it: `args or result`
+    # short-circuits on the truthy args value, so the binder now
+    # normalizes the args side like the handler.
+    alive_reader = FakeReader(os_processes={4242: (True, 1710000000.0)})
+    checks = suggest_postconditions(
+        tool_name="desktop_process",
+        args={"operation": "Launch"},
+        result=ToolResult.success(
+            {"pid": 4242, "create_time": 1710000000.0},
+        ),
+        get_capability=_capability,
+        reader=alive_reader,
+    )
+    assert _kinds(checks) == ["process_running"]
+
+
 def test_suggest_systemd_start_stop_restart() -> None:
     for operation, expected_state in (
         ("start", "active"),
@@ -619,22 +753,98 @@ def test_suggest_systemd_start_stop_restart() -> None:
         )
 
 
-def test_suggest_systemd_missing_scope_invalid_unit_enable() -> None:
-    # Scope is required explicitly — the tool's default ("system") is
-    # never assumed: suggesting a check for the wrong scope would
-    # verify the wrong unit.
-    assert (
-        suggest_postconditions(
-            tool_name="desktop_systemd",
-            args={"operation": "start", "unit": "app.service"},
-            result=ToolResult.success(
-                {"output": "ok"},
-            ),
-            get_capability=_capability,
-            reader=_reader(),
-        )
-        == []
+def test_suggest_systemd_scope_from_result_or_handler_default() -> None:
+    # F1 (Codex round 10): scope comes from the RESULT first — the
+    # handler reports the scope it actually used — then the call
+    # args, then the handler's own default ("system"). A successful
+    # system operation called without scope used to drop the whole
+    # candidate and leave the run UNVERIFIED; the old rule (scope
+    # must be explicit) is replaced by describing what the handler
+    # did. A successful result implies the handler ran: with no
+    # scope anywhere it ran as system.
+    # Result scope wins over args scope.
+    checks = suggest_postconditions(
+        tool_name="desktop_systemd",
+        args={"operation": "start", "unit": "app.service", "scope": "user"},
+        result=ToolResult.success(
+            {"output": "ok", "active_state": "active", "scope": "system"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
     )
+    assert _kinds(checks) == ["service_state"]
+    assert checks[0].params == ServiceStateParams(
+        unit="app.service", scope="system", expected_active_state="active"
+    )
+    # No scope in args, result carries it.
+    checks = suggest_postconditions(
+        tool_name="desktop_systemd",
+        args={"operation": "stop", "unit": "app.service"},
+        result=ToolResult.success(
+            {"output": "ok", "active_state": "inactive", "scope": "system"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert checks[0].params == ServiceStateParams(
+        unit="app.service", scope="system", expected_active_state="inactive"
+    )
+    # No scope anywhere: the handler defaulted to "system".
+    checks = suggest_postconditions(
+        tool_name="desktop_systemd",
+        args={"operation": "start", "unit": "app.service"},
+        result=ToolResult.success(
+            {"output": "ok", "active_state": "active"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert checks[0].params == ServiceStateParams(
+        unit="app.service", scope="system", expected_active_state="active"
+    )
+    # Args scope still wins when the result carries none.
+    checks = suggest_postconditions(
+        tool_name="desktop_systemd",
+        args={"operation": "start", "unit": "app.service", "scope": "user"},
+        result=ToolResult.success(
+            {"output": "ok", "active_state": "active"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert checks[0].params == ServiceStateParams(
+        unit="app.service", scope="user", expected_active_state="active"
+    )
+
+
+def test_suggest_systemd_operation_and_unit_normalized_like_handler() -> None:
+    # Sweep (Codex round 10): the handler reads the operation with
+    # _operation() (strip + lower) and the unit with
+    # _optional_string() (strip) — "Start" and " app.service " are
+    # accepted there, but the binder compared raw values and dropped
+    # the candidate. The binder now normalizes like the handler.
+    checks = suggest_postconditions(
+        tool_name="desktop_systemd",
+        args={"operation": " Start ", "unit": " app.service ", "scope": "user"},
+        result=ToolResult.success(
+            {"output": "ok", "active_state": "active"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["service_state"]
+    assert checks[0].params == ServiceStateParams(
+        unit="app.service", scope="user", expected_active_state="active"
+    )
+
+
+def test_suggest_systemd_invalid_unit_enable() -> None:
+    # Renamed from test_suggest_systemd_missing_scope_invalid_unit_enable:
+    # the missing-scope case moved to
+    # test_suggest_systemd_scope_from_result_or_handler_default (F1,
+    # Codex round 10 — scope now comes from the result, then the
+    # handler default "system"). What stays here: an invalid unit
+    # and the unsupported "enable" operation still suggest nothing.
     assert (
         suggest_postconditions(
             tool_name="desktop_systemd",
@@ -2735,6 +2945,217 @@ def test_recreate_child_after_directory_delete_evicts_parent_absent() -> None:
     assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
         ("file_exists", "/tmp/dir/a.txt"),
         ("file_content_matches", "/tmp/dir/a.txt"),
+    ]
+
+
+def test_bind_transfer_overwrite_evicts_stale_content_check() -> None:
+    # F1 (Codex round 10): write content A to the destination, then
+    # desktop_file_transfer with overwrite=true replaces it with
+    # content B. The transfer suggests only file_exists — and
+    # file_exists is compatible with file_content_matches (a write
+    # suggests both), so _bind kept both checks and the correct
+    # final state B inevitably failed the stale check A: UNVERIFIED.
+    # A later transfer replaces the destination wholesale, so the
+    # stale suggested content check is evicted; the transfer's own
+    # existence check is what remains (the effect's content is
+    # unverified, not wrongly certified). Binding the new content
+    # instead is not feasible: for a move the source is gone at bind
+    # time, and reading the destination and checking it against
+    # itself would be vacuous.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "A"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+            },
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/a.txt"),
+    ]
+    # The eviction is recorded in superseded, never silently lost.
+    transfer_exists = Postcondition(
+        kind=PostconditionKind.FILE_EXISTS,
+        params=FileExistsParams(path="/tmp/a.txt"),
+        source="suggested:desktop_file_transfer",
+    ).with_revision()
+    binding = _bind(
+        expected=[],
+        browser_expected=[],
+        suggested=[
+            _bound(
+                PostconditionKind.FILE_CONTENT_MATCHES,
+                FileContentMatchesParams(path="/tmp/a.txt", expected="A", match="exact"),
+            ),
+            transfer_exists,
+        ],
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in binding.bound] == [
+        ("file_exists", "/tmp/a.txt"),
+    ]
+    assert [(pc.kind.value, check_identity(pc)) for pc in binding.superseded] == [
+        ("file_content_matches", "/tmp/a.txt"),
+    ]
+    assert any("replaced by" in note for note in binding.notes)
+
+
+def test_bind_transfer_overwrite_directory_evicts_subtree_checks() -> None:
+    # F1, directory case: the transfer replaces the whole directory
+    # tree, so suggested checks on the replaced subtree — content,
+    # existence, absence — are all stale and evicted, not just the
+    # content check on the directory itself.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/dir/a.txt", "content": "A"},
+            {"output": "ok", "path": "/tmp/dir/a.txt"},
+        ),
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/dir2",
+                "destination": "/tmp/dir",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/dir2",
+                "destination": "/tmp/dir",
+                "operation": "copy",
+            },
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("dir_exists", "/tmp/dir"),
+    ]
+
+
+def test_bind_transfer_to_fresh_destination_keeps_earlier_checks() -> None:
+    # Control: a transfer to a path nothing wrote to before evicts
+    # nothing — the earlier write's checks and the transfer's own
+    # existence check are all bound.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "A"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "desktop_file_transfer",
+            {"operation": "copy", "source": "/tmp/src.txt", "destination": "/tmp/b.txt"},
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/b.txt",
+                "operation": "copy",
+            },
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/a.txt"),
+        ("file_content_matches", "/tmp/a.txt"),
+        ("file_exists", "/tmp/b.txt"),
+    ]
+
+
+def test_bind_transfer_overwrite_does_not_evict_expected_content() -> None:
+    # Deliberate boundary: eviction applies to SUGGESTED checks
+    # only. A DECLARED bar the run did not meet fails the run by
+    # design — the binder never silently drops an expected check,
+    # even when a later transfer replaced the content it declares.
+    expected = [
+        _bound(
+            PostconditionKind.FILE_CONTENT_MATCHES,
+            FileContentMatchesParams(path="/tmp/a.txt", expected="A", match="exact"),
+        )
+    ]
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "A"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+            },
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=expected, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_content_matches", "/tmp/a.txt"),
+        ("file_exists", "/tmp/a.txt"),
+    ]
+
+
+def test_bind_transfer_overwrite_directory_does_not_evict_sibling_paths() -> None:
+    # Control, separator-boundary aware: replacing /tmp/dir does
+    # not evict checks under /tmp/dir2.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/dir2/a.txt", "content": "A"},
+            {"output": "ok", "path": "/tmp/dir2/a.txt"},
+        ),
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/other",
+                "destination": "/tmp/dir",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/other",
+                "destination": "/tmp/dir",
+                "operation": "copy",
+            },
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/dir2/a.txt"),
+        ("file_content_matches", "/tmp/dir2/a.txt"),
+        ("dir_exists", "/tmp/dir"),
     ]
 
 

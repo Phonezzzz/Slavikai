@@ -121,6 +121,7 @@ from core.postconditions import (
     PostconditionReader,
     ProcessRunningParams,
     ServiceStateParams,
+    _is_descendant,
     browser_state_params_from_declaration,
     check_identity,
     check_name,
@@ -162,6 +163,18 @@ class StepPostconditionBinding:
 def _str_arg(value: object) -> str | None:
     if isinstance(value, str) and value:
         return value
+    return None
+
+
+def _normalized_operation(value: object) -> str | None:
+    """An operation as the handler reads it: stripped + lowercased.
+
+    Desktop tools read ``operation`` through ``_operation()``
+    (``tools/desktop_system_tools.py``) — " Start " IS "start".
+    The binder must not compare the raw model value.
+    """
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower()
     return None
 
 
@@ -263,7 +276,20 @@ def _suggest_file_write(
     # Drop the whole candidate instead (Q13), same as patch below.
     # Creation without overwrite is different: the tool fails when
     # the file exists, so file_exists IS the effect there and stays.
-    overwrites = tool_name == "workspace_write" or args.get("overwrite") is True
+    # F1 (Codex round 10): overwrite means what the HANDLER does
+    # with it — and the tools disagree. workspace_create
+    # (CreateFileTool) reads bool(...): any truthy value (1,
+    # "yes") IS overwrite permission, and the binder reading
+    # `is True` certified an overwrite as a creation. desktop_file_write
+    # (DesktopFileWriteTool) is strict `is True`, so a truthy
+    # non-bool does NOT overwrite there. workspace_write always
+    # writes. The binder follows the handler per tool — one rule
+    # for all tools would be wrong in one direction or the other.
+    overwrites = (
+        tool_name == "workspace_write"
+        or (tool_name == "workspace_create" and bool(args.get("overwrite", False)))
+        or (tool_name == "desktop_file_write" and args.get("overwrite") is True)
+    )
     if len(content.encode("utf-8")) > MAX_DESKTOP_READ_BYTES and overwrites:
         return []
     checks = [
@@ -287,7 +313,11 @@ def _suggest_file_write(
 def _suggest_patch(
     *, args: dict[str, JSONValue], result: ToolResult, reader: PostconditionReader | None
 ) -> list[Postcondition]:
-    if args.get("dry_run") is True or result.data.get("dry_run") is True:
+    # F1 (Codex round 10, sweep): the handler reads dry_run with
+    # bool(...) — a truthy non-bool IS a dry run. The result
+    # backstops it (the handler reports the real bool in its data),
+    # but the args side must read the handler's semantics too.
+    if bool(args.get("dry_run", False)) or result.data.get("dry_run") is True:
         return []
     path = _path_from(result, args, "path")
     if path is None:
@@ -350,7 +380,11 @@ def _suggest_transfer(
         destination = _path_from(result, args, "destination")
         raw_operation = result.data.get("operation", args.get("operation", "move"))
         operation = raw_operation if isinstance(raw_operation, str) else "move"
-        operation = operation.lower()
+        # Sweep (Codex round 10): the handler strips + lowercases
+        # the operation — " move " IS a move. The result carries
+        # the normalized value for real handler results; this pins
+        # the args fallback.
+        operation = operation.strip().lower()
     if source is None or destination is None or operation not in {"copy", "move", "rename"}:
         return []
     checks: list[Postcondition] = []
@@ -464,7 +498,9 @@ def _suggest_delete(
 def _suggest_launch(
     *, args: dict[str, JSONValue], result: ToolResult, reader: PostconditionReader | None
 ) -> list[Postcondition]:
-    operation = _str_arg(args.get("operation")) or _str_arg(result.data.get("operation"))
+    operation = _normalized_operation(args.get("operation")) or _normalized_operation(
+        result.data.get("operation")
+    )
     if operation != "launch":
         return []
     pid_raw = result.data.get("pid")
@@ -503,17 +539,36 @@ def _suggest_launch(
 
 
 def _suggest_systemd(*, args: dict[str, JSONValue], result: ToolResult) -> list[Postcondition]:
-    operation = args.get("operation")
+    data = result.data if isinstance(result.data, dict) else {}
+    # Sweep (Codex round 10): the operation comes from the args
+    # first (normalized like the handler) with the result as a
+    # backstop — the handler reports the normalized operation it
+    # ran.
+    operation = _normalized_operation(args.get("operation")) or _normalized_operation(
+        data.get("operation")
+    )
     if operation not in {"start", "stop", "restart"}:
         return []
+    # Sweep (Codex round 10): the handler strips the unit
+    # (_optional_string) — " app.service " IS app.service.
     unit = _str_arg(args.get("unit"))
-    scope = args.get("scope")
-    if unit is None or UNIT_RE.fullmatch(unit) is None:
+    unit = unit.strip() if unit is not None else None
+    if not unit or UNIT_RE.fullmatch(unit) is None:
         return []
-    # Scope must be explicit in the call args — no default (the tool
-    # defaults to "system", the binder does not).
+    # F1 (Codex round 10): scope comes from the RESULT first — the
+    # handler reports the scope it actually used — then the call
+    # args, then the handler's own default ("system"). A successful
+    # result implies the handler ran: with no scope anywhere it ran
+    # as system (DesktopSystemdTool: `_optional_string(...) or
+    # "system"`), so defaulting describes what happened, it does
+    # not guess. The old rule (scope must be explicit) left a
+    # successful system operation without typed proof and the run
+    # UNVERIFIED.
+    scope = data.get("scope")
     if scope not in {"user", "system"}:
-        return []
+        scope = args.get("scope")
+    if scope not in {"user", "system"}:
+        scope = "system"
     # F2 (Codex round 6): the expected state is derived from the
     # ACTUAL state the tool result reports — the same principle as
     # the launch create_time (F4, round 3): bind what's in the
@@ -526,7 +581,6 @@ def _suggest_systemd(*, args: dict[str, JSONValue], result: ToolResult) -> list[
     # showed as UNVERIFIED. A result without a usable ActiveState
     # suggests nothing (fail closed): the tool always reports it,
     # so a missing value means a non-production result shape.
-    data = result.data if isinstance(result.data, dict) else {}
     actual = data.get("active_state")
     accepted = {"active"} if operation in {"start", "restart"} else {"inactive", "failed"}
     if not isinstance(actual, str) or actual not in accepted:
@@ -708,6 +762,60 @@ def _bind(
     superseded: list[Postcondition] = []
     notes: list[str] = []
     suggested_positions: dict[tuple[str, str], int] = {}
+
+    def evict_transfer_replaced(pc: Postcondition) -> None:
+        """Evict stale suggested checks replaced by a transfer.
+
+        F1 (Codex round 10): a desktop_file_transfer replaces the
+        destination wholesale, but the binder suggests only
+        existence for it — and existence is compatible with
+        content (a write suggests both), so the contradiction
+        machinery never fires and a stale suggested
+        file_content_matches on that path fails the final state by
+        construction. Evict it; the transfer's own existence check
+        is what remains (the effect's content is unverified, not
+        wrongly certified). For a directory destination the whole
+        subtree was replaced, so every suggested file-state check
+        on the destination or strictly under it goes. Only
+        desktop_file_transfer can do this: workspace_rename /
+        workspace_move fail when the destination exists, so a
+        successful move to an existing path is impossible — and a
+        transfer to a fresh path evicts nothing, there is nothing
+        stale on it. Expected checks are never touched: a declared
+        bar the run did not meet fails the run by design. Binding
+        the new destination content instead is not feasible: for a
+        move the source is gone at bind time, and reading the
+        destination and checking it against itself would be
+        vacuous.
+        """
+        if pc.kind not in {PostconditionKind.FILE_EXISTS, PostconditionKind.DIR_EXISTS}:
+            return
+        if pc.source != "suggested:desktop_file_transfer":
+            return
+        dest = check_identity(pc)
+        own_key = _subject_key(pc)
+        for other_key in list(suggested_positions):
+            if other_key == own_key:
+                continue
+            other = covering[other_key]
+            if other.kind not in _FILE_PATH_KINDS:
+                continue
+            other_path = check_identity(other)
+            same_path = os.path.normpath(other_path) == os.path.normpath(dest)
+            if pc.kind is PostconditionKind.DIR_EXISTS:
+                replaces = same_path or _is_descendant(other_path, dest)
+            else:
+                replaces = same_path and other.kind is PostconditionKind.FILE_CONTENT_MATCHES
+            if replaces:
+                index = suggested_positions.pop(other_key)
+                del covering[other_key]
+                superseded.append(other)
+                notes.append(
+                    "suggestion superseded by later suggestion: "
+                    f"{check_name(other)} (replaced by {check_name(pc)})"
+                )
+                bound[index] = None
+
     for pc in suggested:
         key = _subject_key(pc)
         if key in covering and key not in suggested_positions:
@@ -729,6 +837,7 @@ def _bind(
             )
             bound[index] = pc
             covering[key] = pc
+            evict_transfer_replaced(pc)
         else:
             if pc.kind in _FILE_STATE_CONTRADICTIONS:
                 path = check_identity(pc)
@@ -772,6 +881,7 @@ def _bind(
                             f"{check_name(other)} (contradicted by {check_name(pc)})"
                         )
                         bound[index] = None
+            evict_transfer_replaced(pc)
             suggested_positions[key] = len(bound)
             covering[key] = pc
             bound.append(pc)
