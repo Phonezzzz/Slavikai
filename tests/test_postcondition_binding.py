@@ -675,6 +675,64 @@ def test_bind_run_postconditions_expected_plus_suggested() -> None:
     assert bound[1].params == FileExistsParams(path="/tmp/b.txt")
 
 
+def test_repeated_writes_to_same_path_bind_last_content() -> None:
+    # F1 (local review): two writes to the same path in one direct
+    # run bind the LAST content — final-state semantics. The binder
+    # used to keep the FIRST suggestion per subject, so the run ended
+    # UNVERIFIED even though the final state was exactly what the
+    # last write produced.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "A"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "B"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert _kinds(bound) == ["file_exists", "file_content_matches"]
+    assert bound[1].params == FileContentMatchesParams(
+        path="/tmp/a.txt", expected="B", match="exact"
+    )
+
+
+def test_hook_repeated_writes_evaluate_last_content() -> None:
+    # F1 at the evaluation level: with the file holding the second
+    # write's content, the bound check must PASS — the stale
+    # first-wins check failed this run before the fix. The replaced
+    # first suggestion is recorded, not silently dropped.
+    reader = FakeReader(
+        files={"/tmp/a.txt": FileInfo(exists=True, is_regular_file=True)},
+        contents={"/tmp/a.txt": b"B"},
+    )
+    hook = make_step_verification_hook(reader=reader, get_capability=_capability)
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "A"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "B"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+    assert len(hook.last_binding_notes) == 1
+    assert hook.last_binding_notes[0].startswith(
+        "suggestion superseded by later suggestion: file_content_matches:/tmp/a.txt"
+    )
+
+
 # ---------------------------------------------------------------------------
 # §2.4 — the step hook.
 # ---------------------------------------------------------------------------
@@ -965,6 +1023,57 @@ def test_normalize_plan_step_invalid_expected_drops_step() -> None:
     )
 
 
+def test_normalize_plan_step_duplicate_expected_subject_drops_step() -> None:
+    # F2 (local review): two expected conditions on the same subject
+    # with contradictory bars ("X" vs "Y") fail closed at
+    # validation — the binder used to keep the first and silently
+    # lose the second half of the acceptance bar.
+    assert (
+        normalize_plan_step(
+            _plan_step(
+                expected=[
+                    _bound(
+                        PostconditionKind.FILE_CONTENT_MATCHES,
+                        FileContentMatchesParams(path="x.txt", expected="X", match="exact"),
+                    ).to_json(),
+                    _bound(
+                        PostconditionKind.FILE_CONTENT_MATCHES,
+                        FileContentMatchesParams(path="x.txt", expected="Y", match="exact"),
+                    ).to_json(),
+                ]
+            ),
+            plan_step_statuses=_STATUSES,
+        )
+        is None
+    )
+    # An exact duplicate is the same violation: one bar, written once.
+    assert (
+        normalize_plan_step(
+            _plan_step(
+                expected=[
+                    _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+                    _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+                ]
+            ),
+            plan_step_statuses=_STATUSES,
+        )
+        is None
+    )
+    # Two distinct subjects stay valid — the rejection is per
+    # subject, not per kind.
+    normalized = normalize_plan_step(
+        _plan_step(
+            expected=[
+                _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+                _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="y.txt")).to_json(),
+            ]
+        ),
+        plan_step_statuses=_STATUSES,
+    )
+    assert normalized is not None
+    assert len(normalized["expected_postconditions"]) == 2
+
+
 def test_compile_serialize_deserialize_round_trip() -> None:
     plan = dict(_CANONICAL_PLAN)
     step = dict(_CANONICAL_PLAN["steps"][0])
@@ -1000,6 +1109,29 @@ def test_compile_invalid_expected_is_fail_closed() -> None:
     plan = dict(_CANONICAL_PLAN)
     step = dict(_CANONICAL_PLAN["steps"][0])
     step["expected_postconditions"] = [{"kind": "not_a_kind", "params": {}}]
+    plan["steps"] = [step]
+    with pytest.raises(ValueError, match="expected_postconditions"):
+        compile_plan_to_task_packet(
+            plan=plan, session_id="s1", trace_id="t1", workspace_root="/tmp"
+        )
+
+
+def test_compile_duplicate_expected_subject_is_fail_closed() -> None:
+    # F2: the same duplicate-subject rejection at compile time —
+    # compile accepts raw plans (see the test above), so a
+    # contradictory bar must not smuggle itself into the contract.
+    plan = dict(_CANONICAL_PLAN)
+    step = dict(_CANONICAL_PLAN["steps"][0])
+    step["expected_postconditions"] = [
+        _bound(
+            PostconditionKind.FILE_CONTENT_MATCHES,
+            FileContentMatchesParams(path="x.txt", expected="X", match="exact"),
+        ).to_json(),
+        _bound(
+            PostconditionKind.FILE_CONTENT_MATCHES,
+            FileContentMatchesParams(path="x.txt", expected="Y", match="exact"),
+        ).to_json(),
+    ]
     plan["steps"] = [step]
     with pytest.raises(ValueError, match="expected_postconditions"):
         compile_plan_to_task_packet(

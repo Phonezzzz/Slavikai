@@ -19,7 +19,12 @@ from core.plan_execute import (
     validate_approved_plan,
 )
 from core.postcondition_binding import make_step_verification_hook
-from core.postconditions import FileExistsParams, Postcondition, PostconditionKind
+from core.postconditions import (
+    FileContentMatchesParams,
+    FileExistsParams,
+    Postcondition,
+    PostconditionKind,
+)
 from core.run_contract import build_run_spec
 from core.run_outcome import PostconditionCheck, TerminalReason, Verification, VerificationOutcome
 from core.tool_gateway import ToolGateway
@@ -839,6 +844,128 @@ def test_resume_with_t02_hook_reverifies_from_current_state(tmp_path) -> None:
     assert len(checkpoints) == 0
 
 
+def test_resume_with_t02_hook_effect_before_pause_survives_resume(tmp_path) -> None:
+    # F5 (local review, Q10 hard case): the effect happens BEFORE
+    # the approval pause, and the resume makes no new effect calls.
+    #
+    # NOTE on the shape: a plan step's loop is capped at
+    # max_tool_calls=1, and the loop's budget check runs before any
+    # second dispatch — so a step whose write already executed can
+    # never pause mid-loop and resume to DONE. The achievable pin
+    # for the plan surface is the two-step form: step 1 writes and
+    # its verification is bound at step 1's clean finish; step 2 (a
+    # read) pauses for approval; the resume finishes step 2 and the
+    # plan completes DONE with step 1's bound suggestion still
+    # verified in the final outcome. If a refactor dropped the
+    # checkpoint's completed steps, the final outcome would lose
+    # step 1's evidence and stop being full DONE.
+    target = tmp_path / "x.txt"
+    write_calls: list = []
+    net_calls: list = []
+
+    def workspace_write(request):
+        write_calls.append(request)
+        target.write_text("written", encoding="utf-8")
+        return ToolResult.success({"output": "ok", "path": str(target)})
+
+    def net_read(request):
+        net_calls.append(request)
+        return ToolResult.success({"output": "observed"})
+
+    class _TwoStepBrain:
+        """Step-aware brain: step 1 writes, then answers text-only
+        (so step 1's loop ends instead of dispatching step 2's
+        call against its max_tool_calls=1 budget); step 2 reads,
+        then answers text-only."""
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, messages, config=None, tools=None):
+            del messages, config, tools
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(
+                    text="",
+                    tool_calls=[
+                        ToolCall(
+                            id="call-1",
+                            name="workspace_write",
+                            arguments={"path": str(target), "content": "written"},
+                        )
+                    ],
+                )
+            if self.calls == 2:
+                return LLMResult(text="Step 1 done")
+            if self.calls == 3:
+                return LLMResult(
+                    text="",
+                    tool_calls=[ToolCall(id="call-3", name="net_read", arguments={"index": 1})],
+                )
+            return LLMResult(text="Готово")
+
+    brain = _TwoStepBrain()
+    agent = FakePlanAgent(
+        brain=brain,
+        tools=[
+            ("workspace_write", workspace_write, "write", []),
+            ("net_read", net_read, "read", ["network"]),
+        ],
+    )
+    plan, task = _approved_plan(
+        [
+            _step("step-1", "workspace_write", {"path": str(target), "content": "written"}),
+            _step("step-2", "net_read", {"index": 1}),
+        ]
+    )
+    checkpoints = PlanLoopCheckpoints()
+    hook = _t02_hook(agent, tmp_path)
+    agent.set_session_context("s1", {"FS_DELETE_OVERWRITE", "FS_OUTSIDE_WORKSPACE"})
+
+    with pytest.raises(PlanLoopApprovalPending) as excinfo:
+        execute_approved_plan(
+            agent=agent,
+            plan=plan,
+            task=task,
+            session_id="s1",
+            plan_hash_fn=plan_hash_payload,
+            checkpoints=checkpoints,
+            step_verification=hook,
+        )
+    # The write ran BEFORE the pause; step 1 is already done with
+    # its suggestion verified.
+    assert len(write_calls) == 1
+    assert target.read_text(encoding="utf-8") == "written"
+    assert len(checkpoints) == 1
+    checkpoint = excinfo.value.checkpoint
+    assert checkpoint.completed_steps[0].outcome.verification.outcome is VerificationOutcome.PASSED
+
+    agent.set_session_context("s1", {"FS_DELETE_OVERWRITE", "FS_OUTSIDE_WORKSPACE", "NETWORK_RISK"})
+    taken = checkpoints.take(checkpoint.checkpoint_id)
+    assert taken is checkpoint
+    result = resume_approved_plan(
+        agent=agent,
+        checkpoint=checkpoint,
+        plan=plan,
+        task=task,
+        plan_hash_fn=plan_hash_payload,
+        checkpoints=checkpoints,
+        step_verification=hook,
+    )
+
+    # Resume made no new effect calls (the read is not an effect)
+    # and the plan completes DONE with the pre-pause write's bound
+    # suggestion verified in the final outcome.
+    assert len(write_calls) == 1
+    assert len(net_calls) == 1
+    assert result.outcome.is_full_done is True
+    assert result.outcome.verification.outcome is VerificationOutcome.PASSED
+    names = {check.name for check in result.outcome.verification.checks}
+    assert f"file_exists:{target}" in names
+    assert f"file_content_matches:{target}" in names
+    assert len(checkpoints) == 0
+
+
 def test_validate_approved_plan_rejects_invalid_expected_postconditions() -> None:
     step = _step("step-1", "workspace_write", {"path": "x.txt", "content": "written"})
     step["expected_postconditions"] = [{"kind": "not_a_kind", "params": {}}]
@@ -865,6 +992,30 @@ def test_validate_approved_plan_rejects_invalid_expected_postconditions() -> Non
     ]
     plan3, _task3 = _approved_plan([step3])
     validate_approved_plan(plan=plan3, task=_task3, plan_hash_fn=plan_hash_payload)
+
+    # F2 (local review): two expected conditions on the same subject
+    # with contradictory bars fail closed — the binder used to keep
+    # the first and silently lose the second half of the bar.
+    step4 = _step("step-1", "workspace_write", {"path": "x.txt", "content": "written"})
+    step4["expected_postconditions"] = [
+        Postcondition(
+            kind=PostconditionKind.FILE_CONTENT_MATCHES,
+            params=FileContentMatchesParams(path="x.txt", expected="X", match="exact"),
+            source="test",
+        )
+        .with_revision()
+        .to_json(),
+        Postcondition(
+            kind=PostconditionKind.FILE_CONTENT_MATCHES,
+            params=FileContentMatchesParams(path="x.txt", expected="Y", match="exact"),
+            source="test",
+        )
+        .with_revision()
+        .to_json(),
+    ]
+    plan4, _task4 = _approved_plan([step4])
+    with pytest.raises(PlanExecutionBindingError):
+        validate_approved_plan(plan=plan4, task=_task4, plan_hash_fn=plan_hash_payload)
 
 
 def test_cancelled_plan_returns_cancelled_outcome() -> None:

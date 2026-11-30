@@ -28,7 +28,7 @@ from core.plan_execute import (
     resume_approved_plan,
 )
 from core.postcondition_binding import make_step_verification_hook
-from core.postconditions import Postcondition
+from core.postconditions import Postcondition, check_identity
 from core.run_contract import RunBudget
 from core.run_outcome import TerminalReason
 from core.tool_gateway import ToolGateway
@@ -437,13 +437,27 @@ def compile_plan_to_task_packet(
                 raise ValueError(
                     f"plan.steps[{index - 1}].expected_postconditions должен быть списком."
                 )
+            # Defense-in-depth for F2 (local review): normalize and
+            # validate reject duplicate-subject expected entries
+            # upstream, but compile accepts raw plans — a
+            # contradictory bar must not smuggle itself into the
+            # contract here either.
+            seen_subjects: set[tuple[str, str]] = set()
             for entry in expected_raw:
                 try:
-                    expected_postconditions.append(Postcondition.from_json(entry).with_revision())
+                    postcondition = Postcondition.from_json(entry).with_revision()
                 except ValueError as exc:
                     raise ValueError(
                         f"plan.steps[{index - 1}].expected_postconditions invalid: {exc}"
                     ) from exc
+                subject = (postcondition.kind.value, check_identity(postcondition))
+                if subject in seen_subjects:
+                    raise ValueError(
+                        f"plan.steps[{index - 1}].expected_postconditions duplicate subject: "
+                        f"{postcondition.kind.value}:{check_identity(postcondition)}."
+                    )
+                seen_subjects.add(subject)
+                expected_postconditions.append(postcondition)
         task_steps.append(
             TaskStepContract(
                 step_id=step_id_raw.strip(),

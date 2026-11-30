@@ -25,9 +25,10 @@ Fail-closed rules enforced here (schema §2.5, Q13):
 - no suggestion from a failed call or a cancelled loop;
 - no suggestion from a read tool (``capability == "read"``), even if
   the tool name is in the table;
-- no ``file_content_matches`` suggestion when the expected content is
-  empty or exceeds the reader cap — a check known to be
-  INCONCLUSIVE is never suggested;
+- empty content IS suggested as an exact ``''`` match — the file
+  must be empty, which is a real bar (exact equality), not an
+  INCONCLUSIVE check; only content exceeding the reader cap
+  suppresses the content check;
 - minted identities are validated, never trusted blindly (a pid must
   be a positive int; a dead process at bind time suggests nothing);
 - every returned postcondition is bound via ``with_revision()`` by
@@ -53,6 +54,11 @@ code on ``origin/main`` (the schema was written on an older base):
   suggestion (move/rename keep ``file_absent(source)``; copy keeps
   nothing). A path the reader cannot describe suppresses that check
   too — a check known to be INCONCLUSIVE is never suggested.
+- the schema's §2.2 says empty content suggests ``file_exists``
+  only; the implementation deliberately suggests an exact ``''``
+  content check instead (deviation 7 in the PR): an empty file is a
+  real bar the checker evaluates by exact equality, and a write of
+  ``""`` that leaves stale content behind must fail the check.
 """
 
 from __future__ import annotations
@@ -94,8 +100,10 @@ class StepPostconditionBinding:
     ``bound`` is what the step is verified against (expected first,
     then browser-declared, then suggested). ``superseded`` are
     suggestions dropped because an expected condition covers the same
-    subject; ``notes`` names each drop in human-readable form for the
-    step result text.
+    subject, or because a later suggestion for the same subject
+    replaced them (final-state semantics: only the last suggestion
+    per subject is bound); ``notes`` names each drop in
+    human-readable form for the step result text.
     """
 
     bound: tuple[Postcondition, ...]
@@ -216,12 +224,13 @@ def _suggest_transfer(
     if source is None or destination is None or operation not in {"copy", "move", "rename"}:
         return []
     checks: list[Postcondition] = []
-    described = _describe_safely(reader, destination) if reader is not None else None
-    if reader is None:
-        # No guard possible; evaluation without a reader is BLOCKED,
-        # never a wrong FAILED — the table rule stands.
-        dest_checkable = True
-    elif described is None:
+    # No reader-None branches here: suggest_postconditions returns []
+    # before dispatch when the reader is None, so a None reader only
+    # reaches this function through a direct call — and then both
+    # describes below return None and no check is suggested
+    # (fail-closed, same as the early return).
+    described = _describe_safely(reader, destination)
+    if described is None:
         # The reader cannot describe the destination: the check would
         # be INCONCLUSIVE, and a known-INCONCLUSIVE check is never
         # suggested (Q13) — it would block a DONE the other evidence
@@ -242,8 +251,8 @@ def _suggest_transfer(
             ).with_revision()
         )
     if operation in {"move", "rename"}:
-        source_described = _describe_safely(reader, source) if reader is not None else None
-        if reader is None or source_described is not None:
+        source_described = _describe_safely(reader, source)
+        if source_described is not None:
             checks.append(
                 Postcondition(
                     kind=PostconditionKind.FILE_ABSENT,
@@ -401,7 +410,16 @@ def _bind(
     browser_expected: Sequence[Postcondition],
     suggested: Sequence[Postcondition],
 ) -> StepPostconditionBinding:
-    """Expected wins per subject; suggested fills undeclared subjects."""
+    """Expected wins per subject; suggested fills undeclared subjects.
+
+    Suggested conditions keep the LAST per subject (final-state
+    semantics): a repeated effect on the same subject — a file
+    rewritten, a service restarted — binds the check for the state
+    the last call produced. Expected and browser-declared conditions
+    keep first-wins: a contradictory declared bar is rejected at
+    validation, so it never reaches the binder. An identical
+    suggestion repeated is a no-op, not a replacement.
+    """
     bound: list[Postcondition] = []
     covering: dict[tuple[str, str], Postcondition] = {}
     for pc in expected:
@@ -416,15 +434,29 @@ def _bind(
             bound.append(pc)
     superseded: list[Postcondition] = []
     notes: list[str] = []
+    suggested_positions: dict[tuple[str, str], int] = {}
     for pc in suggested:
         key = _subject_key(pc)
-        if key in covering:
+        if key in covering and key not in suggested_positions:
             superseded.append(pc)
             notes.append(
                 "suggestion superseded by expected: "
                 f"{check_name(pc)} (expected {check_name(covering[key])})"
             )
+        elif key in suggested_positions:
+            index = suggested_positions[key]
+            old = bound[index]
+            if pc == old:
+                continue
+            superseded.append(old)
+            notes.append(
+                "suggestion superseded by later suggestion: "
+                f"{check_name(old)} ({old.params!r} -> {pc.params!r})"
+            )
+            bound[index] = pc
+            covering[key] = pc
         else:
+            suggested_positions[key] = len(bound)
             covering[key] = pc
             bound.append(pc)
     return StepPostconditionBinding(

@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Callable
 
-from core.postconditions import Postcondition
+from core.postconditions import Postcondition, check_identity
 from shared.models import JSONValue
 
 
@@ -89,11 +89,21 @@ def normalize_plan_step(
         if not isinstance(expected_raw, list):
             return None
         normalized_expected: list[dict[str, JSONValue]] = []
+        seen_subjects: set[tuple[str, str]] = set()
         for entry in expected_raw:
             try:
-                normalized_expected.append(Postcondition.from_json(entry).to_json())
+                postcondition = Postcondition.from_json(entry)
             except ValueError:
                 return None
+            # F2 (local review): two expected conditions on the same
+            # subject are a contradictory bar — the binder used to
+            # keep the first and silently lose the second. Fail
+            # closed: the whole step is invalid.
+            subject = (postcondition.kind.value, check_identity(postcondition))
+            if subject in seen_subjects:
+                return None
+            seen_subjects.add(subject)
+            normalized_expected.append(postcondition.to_json())
         normalized_step["expected_postconditions"] = normalized_expected
     return normalized_step
 

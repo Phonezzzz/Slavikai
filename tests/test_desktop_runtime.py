@@ -849,6 +849,83 @@ def test_desktop_run_with_t02_expected_postcondition_is_evaluated(tmp_path: Path
     assert f"file_exists:{path}" in names
 
 
+def test_desktop_run_repeated_writes_bind_last_content(tmp_path: Path) -> None:
+    # F1 (local review): two writes to the same path in one direct
+    # run bind the LAST content — first-wins bound a stale check and
+    # the run ended UNVERIFIED even though the final state was
+    # exactly what the last write produced. The agent pattern is
+    # write, verify, fix by rewriting, verify again: the legacy
+    # channel confirms each write with its own verify, while the
+    # typed channel binds only the final state.
+    path = tmp_path / "result.txt"
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="write-a",
+                tool_calls=[
+                    ToolCall(
+                        id="write-1",
+                        name="desktop_file_write",
+                        arguments={"path": str(path), "content": "A"},
+                    )
+                ],
+            ),
+            LLMResult(
+                text="verify-a",
+                tool_calls=[
+                    ToolCall(
+                        id="verify-a",
+                        name="desktop_verify",
+                        arguments={
+                            "check": "file_contains",
+                            "path": str(path),
+                            "expected": "A",
+                        },
+                    )
+                ],
+            ),
+            LLMResult(
+                text="write-b",
+                tool_calls=[
+                    ToolCall(
+                        id="write-2",
+                        name="desktop_file_write",
+                        arguments={"path": str(path), "content": "B"},
+                    )
+                ],
+            ),
+            LLMResult(
+                text="verify-b",
+                tool_calls=[
+                    ToolCall(
+                        id="verify-b",
+                        name="desktop_verify",
+                        arguments={
+                            "check": "file_contains",
+                            "path": str(path),
+                            "expected": "B",
+                        },
+                    )
+                ],
+            ),
+            LLMResult(text="completed"),
+        ]
+    )
+    parent = DesktopParent(brain, _desktop_registry(tmp_path))
+    outcome = DesktopRuntime(parent).run(
+        "Write the file twice",
+        postcondition_reader=DesktopPostconditionReader(_t02_security(tmp_path)),
+    )
+
+    assert path.read_text(encoding="utf-8") == "B"
+    assert outcome.verification.status == VerificationStatus.PASSED
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.PASSED
+    names = [check.name for check in outcome.canonical_outcome.verification.checks]
+    assert names.count(f"file_content_matches:{path}") == 1
+    assert f"file_exists:{path}" in names
+
+
 class _ApprovableDesktopParent(DesktopParent):
     """DesktopParent whose desktop policy the test can flip.
 
@@ -958,4 +1035,110 @@ def test_desktop_run_resume_carries_bound_postconditions(tmp_path: Path) -> None
     assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.PASSED
     names = [check.name for check in outcome.canonical_outcome.verification.checks]
     assert names.count(f"file_exists:{path}") == 1
+    assert f"file_content_matches:{path}" in names
+
+
+def test_desktop_run_resume_effect_before_pause_verifies_pre_pause_write(
+    tmp_path: Path,
+) -> None:
+    # F5 (local review, Q10 hard case): the write happens BEFORE the
+    # approval pause; the resume makes no new effect calls. The
+    # resumed loop result must still carry the pre-pause write, so
+    # the binder binds its suggestion and the run completes DONE —
+    # if a refactor dropped pre-pause calls from the resumed loop
+    # result, the write would be UNVERIFIED instead.
+    #
+    # The pause is the verify of a sensitive path (/etc): a read,
+    # but the desktop policy asks for approval on sensitive
+    # resources. The resumed run only re-dispatches that read and
+    # then the legacy-confirming verify of the written file — no
+    # new effect call.
+    path = tmp_path / "result.txt"
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="write",
+                tool_calls=[
+                    ToolCall(
+                        id="write-1",
+                        name="desktop_file_write",
+                        arguments={"path": str(path), "content": "done"},
+                    )
+                ],
+            ),
+            LLMResult(
+                text="verify-sensitive",
+                tool_calls=[
+                    ToolCall(
+                        id="verify-etc",
+                        name="desktop_verify",
+                        arguments={
+                            "check": "path_exists",
+                            "path": "/etc/hostname",
+                        },
+                    )
+                ],
+            ),
+            LLMResult(
+                text="verify",
+                tool_calls=[
+                    ToolCall(
+                        id="verify-1",
+                        name="desktop_verify",
+                        arguments={
+                            "check": "file_contains",
+                            "path": str(path),
+                            "expected": "done",
+                        },
+                    )
+                ],
+            ),
+            LLMResult(text="completed"),
+        ]
+    )
+    security = _t02_security(tmp_path)
+    parent = _ApprovableDesktopParent(brain, _desktop_registry(tmp_path), security)
+    runtime = DesktopRuntime(parent)
+
+    with pytest.raises(ApprovalRequired) as excinfo:
+        runtime.run(
+            "Create and verify a file",
+            postcondition_reader=DesktopPostconditionReader(security),
+        )
+    # The write ran BEFORE the pause.
+    assert path.read_text(encoding="utf-8") == "done"
+    assert excinfo.value.continuation is not None
+    assert [item.call.name for item in excinfo.value.continuation.executed] == [
+        "desktop_file_write"
+    ]
+
+    parent.policy = DesktopPolicyRuntime(
+        [
+            DesktopApprovalRule.create(
+                effect="allow",
+                source="once",
+                scope=DesktopApprovalScope(
+                    tool="desktop_verify",
+                    action="verify",
+                    target_pattern="/etc/hostname",
+                    risk_class="read",
+                ),
+            )
+        ]
+    )
+    outcome = runtime.resume("Create and verify a file", excinfo.value.continuation)
+
+    # Resume made no new effect calls: the loop result carries the
+    # pre-pause write exactly once, plus the two reads.
+    assert [item.call.name for item in outcome.loop_result.tool_calls] == [
+        "desktop_file_write",
+        "desktop_verify",
+        "desktop_verify",
+    ]
+    assert path.read_text(encoding="utf-8") == "done"
+    assert outcome.verification.status == VerificationStatus.PASSED
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.PASSED
+    names = [check.name for check in outcome.canonical_outcome.verification.checks]
+    assert f"file_exists:{path}" in names
     assert f"file_content_matches:{path}" in names

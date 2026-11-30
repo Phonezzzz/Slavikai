@@ -49,7 +49,7 @@ from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol
 
 from core.approval_policy import ApprovalRequest, ApprovalRequired
-from core.postconditions import Postcondition
+from core.postconditions import Postcondition, check_identity
 from core.run_contract import RunBudget
 from core.run_outcome import (
     Disposition,
@@ -340,19 +340,30 @@ def validate_approved_plan(
         # содержимого шага. Невалидная запись — сломанный критерий
         # приёмки, а не молча отброшенное поле: шаг отклоняется до
         # любого эффекта, как любая другая ошибка структуры.
+        # Две записи на один subject — противоречивый bar (binder
+        # держал бы только первую и молча терял вторую): шаг тоже
+        # отклоняется (F2, local review).
         expected_raw = item.get("expected_postconditions")
         if expected_raw is not None:
             if not isinstance(expected_raw, list):
                 raise PlanExecutionBindingError(
                     f"plan.steps[{index}].expected_postconditions должен быть списком."
                 )
+            seen_subjects: set[tuple[str, str]] = set()
             for entry in expected_raw:
                 try:
-                    Postcondition.from_json(entry)
+                    postcondition = Postcondition.from_json(entry)
                 except ValueError as exc:
                     raise PlanExecutionBindingError(
                         f"plan.steps[{index}].expected_postconditions invalid: {exc}"
                     ) from exc
+                subject = (postcondition.kind.value, check_identity(postcondition))
+                if subject in seen_subjects:
+                    raise PlanExecutionBindingError(
+                        f"plan.steps[{index}].expected_postconditions duplicate subject: "
+                        f"{postcondition.kind.value}:{check_identity(postcondition)}."
+                    )
+                seen_subjects.add(subject)
         steps.append(item)
     return ValidatedPlan(
         plan_id=plan_id,
