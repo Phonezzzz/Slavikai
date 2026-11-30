@@ -170,10 +170,14 @@ def test_suggest_workspace_write() -> None:
     assert all(pc.revision() for pc in checks)
 
 
-def test_suggest_workspace_write_over_cap_only_file_exists() -> None:
-    # Content over MAX_DESKTOP_READ_BYTES cannot be verified exactly
-    # (the checker would call it INCONCLUSIVE) — so no content check
-    # is suggested at all (Q13).
+def test_suggest_workspace_write_over_cap_suggests_nothing() -> None:
+    # F1 (Codex round 9): content over MAX_DESKTOP_READ_BYTES cannot
+    # be verified exactly (the checker would call it INCONCLUSIVE) —
+    # and file_exists alone proves nothing about a write either: the
+    # file may pre-exist with the old content, so the check passes
+    # even with wrong or restored content and the step gets full DONE
+    # for an unproven effect. The whole candidate is dropped (Q13);
+    # the effect stays UNVERIFIED instead.
     big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
     checks = suggest_postconditions(
         tool_name="workspace_write",
@@ -184,7 +188,107 @@ def test_suggest_workspace_write_over_cap_only_file_exists() -> None:
         get_capability=_capability,
         reader=_reader(),
     )
+    assert checks == []
+
+
+def test_suggest_workspace_patch_over_cap_suggests_nothing() -> None:
+    # F1 (Codex round 9): a patch whose full content is over the read
+    # cap cannot be verified exactly, and file_exists alone proves
+    # nothing about it — the tool requires the file to exist, so the
+    # check passes even with wrong or restored content. The whole
+    # candidate is dropped (Q13); the effect stays UNVERIFIED.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    checks = suggest_postconditions(
+        tool_name="workspace_patch",
+        args={"path": "/tmp/a.txt", "patch": "@@ -1 +1 @@\n-x\n+y\n", "dry_run": False},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt", "content": big, "dry_run": False},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert checks == []
+
+
+def test_suggest_workspace_patch_without_content_suggests_nothing() -> None:
+    # Same hole with no patched content to compare at all: a result
+    # without "content" cannot prove the patch effect, so file_exists
+    # alone must not certify it either (fail closed).
+    checks = suggest_postconditions(
+        tool_name="workspace_patch",
+        args={"path": "/tmp/a.txt", "patch": "@@ -1 +1 @@\n-x\n+y\n", "dry_run": False},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt", "dry_run": False},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert checks == []
+
+
+def test_suggest_workspace_create_over_cap_without_overwrite_keeps_file_exists() -> None:
+    # Creation without overwrite is different from write/patch: the
+    # tool fails when the file exists, so a successful create means
+    # the file did not exist before — file_exists IS the effect here
+    # and stays even when the content is over the cap.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    checks = suggest_postconditions(
+        tool_name="workspace_create",
+        args={"path": "/tmp/a.txt", "content": big},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
     assert _kinds(checks) == ["file_exists"]
+
+
+def test_suggest_workspace_create_over_cap_with_overwrite_suggests_nothing() -> None:
+    # With overwrite=true a create is a write: the file may pre-exist
+    # with the old content, so file_exists alone is vacuous for an
+    # over-cap content — the whole candidate is dropped.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    checks = suggest_postconditions(
+        tool_name="workspace_create",
+        args={"path": "/tmp/a.txt", "content": big, "overwrite": True},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert checks == []
+
+
+def test_suggest_desktop_file_write_over_cap_without_overwrite_keeps_file_exists() -> None:
+    # Same creation semantics as workspace_create: the desktop tool
+    # fails when the target exists without overwrite=true.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    checks = suggest_postconditions(
+        tool_name="desktop_file_write",
+        args={"path": "/tmp/a.txt", "content": big},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["file_exists"]
+
+
+def test_suggest_desktop_file_write_over_cap_with_overwrite_suggests_nothing() -> None:
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    checks = suggest_postconditions(
+        tool_name="desktop_file_write",
+        args={"path": "/tmp/a.txt", "content": big, "overwrite": True},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert checks == []
 
 
 def test_suggest_workspace_write_empty_content() -> None:

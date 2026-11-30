@@ -641,7 +641,26 @@ class DesktopRuntime:
                     browser_facts=collect_browser_state_facts(
                         [result for _, _, result in observations]
                     ),
+                    cancelled=(
+                        cancellation_token.is_set if cancellation_token is not None else None
+                    ),
                 )
+                if cancellation_requested(cancellation_token):
+                    # F1 (Codex round 9): the token may have been set
+                    # DURING typed verification — the call above ran
+                    # with no cancellation wired in before this fix
+                    # (a custom_command runs up to 30 minutes), and
+                    # the run must not publish COMPLETED/DONE for a
+                    # cancelled run. Same shape as Auto (round-7 F3)
+                    # and Plan (round-8 F1): discard the computed
+                    # verification and mark the loop cancelled, so
+                    # the derivation below yields CANCELLED with
+                    # unknown verification, exactly as if the loop
+                    # itself had reported cancelled. An
+                    # already-running check still runs to its own
+                    # timeout; the outcome after it is never DONE.
+                    typed_verification = None
+                    loop_result = replace(loop_result, cancelled=True)
         canonical_outcome = self._derive_canonical_outcome(
             loop_result,
             combine_verification_results(

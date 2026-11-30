@@ -255,6 +255,17 @@ def _suggest_file_write(
         # a foreign effect; only an undescribable path inside the
         # workspace drops the candidate.
         return []
+    # F1 (Codex round 9): when the exact content cannot be verified
+    # (over the read cap), file_exists alone certifies nothing about
+    # an overwrite-style write — the file may pre-exist with the old
+    # content, so the check passes even with wrong or restored
+    # content and the step gets full DONE for an unproven effect.
+    # Drop the whole candidate instead (Q13), same as patch below.
+    # Creation without overwrite is different: the tool fails when
+    # the file exists, so file_exists IS the effect there and stays.
+    overwrites = tool_name == "workspace_write" or args.get("overwrite") is True
+    if len(content.encode("utf-8")) > MAX_DESKTOP_READ_BYTES and overwrites:
+        return []
     checks = [
         Postcondition(
             kind=PostconditionKind.FILE_EXISTS,
@@ -288,25 +299,35 @@ def _suggest_patch(
         # outside the reader's own workspace is the exception: its
         # checks are kept as the containment signal (see above).
         return []
-    checks = [
+    patched = result.data.get("content")
+    if not isinstance(patched, str) or len(patched.encode("utf-8")) > MAX_DESKTOP_READ_BYTES:
+        # F1 (Codex round 9): file_exists alone certifies nothing
+        # about a patch — the tool requires the file to exist, so
+        # the check passes even with wrong or restored content and
+        # the step gets full DONE for an unproven effect. When the
+        # exact content cannot be verified (over the read cap, or
+        # the result carries no patched content to compare), drop
+        # the whole candidate (Q13) instead of weakening to a
+        # vacuous existence check. No digest path exists: the nine
+        # check kinds carry no hash kind and the reader offers no
+        # digest read, so a trusted-digest check would need a new
+        # kind plus a new reader capability — out of scope for this
+        # fix; the effect stays UNVERIFIED instead. Empty patched
+        # content is still a real bar (the file must be empty) —
+        # it is within the cap, so the check below applies.
+        return []
+    return [
         Postcondition(
             kind=PostconditionKind.FILE_EXISTS,
             params=FileExistsParams(path=path),
             source="suggested:workspace_patch",
-        ).with_revision()
+        ).with_revision(),
+        Postcondition(
+            kind=PostconditionKind.FILE_CONTENT_MATCHES,
+            params=FileContentMatchesParams(path=path, expected=patched, match="exact"),
+            source="suggested:workspace_patch",
+        ).with_revision(),
     ]
-    patched = result.data.get("content")
-    # Empty patched content is a real bar (the file must be empty);
-    # only the read cap suppresses the content check (Q13).
-    if isinstance(patched, str) and len(patched.encode("utf-8")) <= MAX_DESKTOP_READ_BYTES:
-        checks.append(
-            Postcondition(
-                kind=PostconditionKind.FILE_CONTENT_MATCHES,
-                params=FileContentMatchesParams(path=path, expected=patched, match="exact"),
-                source="suggested:workspace_patch",
-            ).with_revision()
-        )
-    return checks
 
 
 def _suggest_transfer(

@@ -19,8 +19,9 @@ from core.desktop_runtime import (
 )
 from core.desktop_security import DesktopPathSecurity
 from core.mwv.models import VerificationResult, VerificationStatus
-from core.mwv.verifier_runtime import VerifierRuntime
+from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND, VerifierRuntime
 from core.postconditions import (
+    CustomCommandParams,
     FileContentMatchesParams,
     FileExistsParams,
     FileInfo,
@@ -30,7 +31,7 @@ from core.postconditions import (
 )
 from core.response_preferences import ResponsePreferences
 from core.run_contract import RunPolicy
-from core.run_outcome import VerificationOutcome
+from core.run_outcome import TerminalReason, VerificationOutcome
 from core.tool_gateway import ToolGateway
 from llm.brain_base import Brain
 from llm.types import LLMResult, ToolCall
@@ -491,6 +492,109 @@ def test_cancelled_desktop_run_skips_typed_postcondition_reads(tmp_path: Path) -
     assert reader.service_calls == []
     assert outcome.canonical_outcome is not None
     assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+
+
+class _CancellingCanonicalReader:
+    """Reader whose canonical check sets the token mid-verification.
+
+    Models a long custom_command that completes after the user
+    cancelled: the check itself runs to its PASSED verdict (no
+    mid-flight cancellation exists), but the run must never publish
+    it as DONE. File reads delegate to the real desktop reader.
+    """
+
+    def __init__(self, inner: DesktopPostconditionReader, token: asyncio.Event) -> None:
+        self._inner = inner
+        self._token = token
+        self.canonical_calls = 0
+
+    def describe_file(self, path: str) -> FileInfo:
+        return self._inner.describe_file(path)
+
+    def read_file(self, path: str) -> bytes | None:
+        return self._inner.read_file(path)
+
+    def process_status(self, process_id: str) -> dict[str, JSONValue] | None:
+        return self._inner.process_status(process_id)
+
+    def os_process_running(self, pid: int) -> tuple[bool, float | None]:
+        return self._inner.os_process_running(pid)
+
+    def service_status(self, unit: str, scope: str) -> dict[str, JSONValue] | None:
+        return self._inner.service_status(unit, scope)
+
+    def canonical_check(self, criterion_sha256: str | None = None) -> VerificationResult:
+        del criterion_sha256
+        self.canonical_calls += 1
+        self._token.set()
+        return VerificationResult(
+            status=VerificationStatus.PASSED,
+            command=list(CANONICAL_CHECK_COMMAND),
+            exit_code=0,
+            stdout="ok",
+            stderr="",
+            duration_seconds=0.0,
+            verifier_profile="test",
+        )
+
+
+def test_desktop_run_cancelled_during_typed_verification_is_not_done(tmp_path: Path) -> None:
+    # F1 (Codex round 9): the token set during typed verification —
+    # here by the canonical check itself — must reach the outcome:
+    # the in-flight check runs to its PASSED verdict (no mid-flight
+    # cancellation exists), but the computed verification is discarded
+    # and the run publishes CANCELLED, never COMPLETED/DONE. Same
+    # shape as Auto (round-7 F3) and Plan (round-8 F1).
+    path = tmp_path / "result.txt"
+    token = asyncio.Event()
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="write",
+                tool_calls=[
+                    ToolCall(
+                        id="write-1",
+                        name="desktop_file_write",
+                        arguments={"path": str(path), "content": "done"},
+                    )
+                ],
+            ),
+            LLMResult(
+                text="verify",
+                tool_calls=[
+                    ToolCall(
+                        id="verify-1",
+                        name="desktop_verify",
+                        arguments={
+                            "check": "file_contains",
+                            "path": str(path),
+                            "expected": "done",
+                        },
+                    )
+                ],
+            ),
+            LLMResult(text="completed"),
+        ]
+    )
+    reader = _CancellingCanonicalReader(DesktopPostconditionReader(_t02_security(tmp_path)), token)
+    pc = Postcondition(
+        kind=PostconditionKind.CUSTOM_COMMAND,
+        params=CustomCommandParams(argv=CANONICAL_CHECK_COMMAND, criterion_sha256="test-criterion"),
+        source="test",
+    ).with_revision()
+    outcome = DesktopRuntime(DesktopParent(brain, _desktop_registry(tmp_path))).run(
+        "Create and verify a file",
+        cancellation_token=token,
+        postconditions=[pc],
+        postcondition_reader=reader,
+    )
+
+    assert reader.canonical_calls == 1
+    assert outcome.loop_result.cancelled
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.terminal_reason is TerminalReason.CANCELLED
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+    assert outcome.text.startswith("Desktop task cancelled")
 
 
 def test_unverified_launched_process_is_cleaned_up_through_gateway(tmp_path: Path) -> None:
