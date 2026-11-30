@@ -88,11 +88,12 @@ class CheckOutcome(StrEnum):
 
 
 class PostconditionKind(StrEnum):
-    """The eight typed postcondition kinds (E05-T01, E05-T02)."""
+    """The nine typed postcondition kinds (E05-T01, E05-T02)."""
 
     FILE_EXISTS = "file_exists"
     FILE_CONTENT_MATCHES = "file_content_matches"
     FILE_ABSENT = "file_absent"
+    DIR_EXISTS = "dir_exists"
     PROCESS_RUNNING = "process_running"
     PROCESS_EXIT = "process_exit"
     SERVICE_STATE = "service_state"
@@ -242,6 +243,34 @@ class FileAbsentParams:
         _reject_unknown_keys(data, allowed={"path"}, where="file_absent params")
         if "path" not in data:
             raise ValueError("file_absent params require 'path'")
+        return cls(path=_require_str(data["path"], field_name="path"))
+
+
+@dataclass(frozen=True)
+class DirExistsParams:
+    """``dir_exists``: the path must be an existing directory (E05-T02).
+
+    The complement of ``file_exists`` for directory destinations:
+    ``file_exists`` is regular-file-only, so a directory move could
+    previously be proven only by ``file_absent`` of the source —
+    which says nothing about the destination. PASSED when the path
+    exists and is not a regular file, FAILED when absent or a regular
+    file, INCONCLUSIVE on a denied path.
+    """
+
+    path: str
+
+    def __post_init__(self) -> None:
+        _require_str(self.path, field_name="path")
+
+    def to_json(self) -> dict[str, JSONValue]:
+        return {"path": self.path}
+
+    @classmethod
+    def from_json(cls, data: dict[str, object]) -> DirExistsParams:
+        _reject_unknown_keys(data, allowed={"path"}, where="dir_exists params")
+        if "path" not in data:
+            raise ValueError("dir_exists params require 'path'")
         return cls(path=_require_str(data["path"], field_name="path"))
 
 
@@ -513,6 +542,7 @@ PostconditionParams = (
     FileExistsParams
     | FileContentMatchesParams
     | FileAbsentParams
+    | DirExistsParams
     | ProcessRunningParams
     | ProcessExitParams
     | ServiceStateParams
@@ -524,6 +554,7 @@ _KIND_PARAMS: Final[dict[PostconditionKind, type[PostconditionParams]]] = {
     PostconditionKind.FILE_EXISTS: FileExistsParams,
     PostconditionKind.FILE_CONTENT_MATCHES: FileContentMatchesParams,
     PostconditionKind.FILE_ABSENT: FileAbsentParams,
+    PostconditionKind.DIR_EXISTS: DirExistsParams,
     PostconditionKind.PROCESS_RUNNING: ProcessRunningParams,
     PostconditionKind.PROCESS_EXIT: ProcessExitParams,
     PostconditionKind.SERVICE_STATE: ServiceStateParams,
@@ -658,10 +689,16 @@ class FileTooLargeError(Exception):
 
 @dataclass(frozen=True)
 class FileInfo:
-    """What the reader knows about a path without reading it."""
+    """What the reader knows about a path without reading it.
+
+    ``is_directory`` is the canonical target's type (a symlink to a
+    directory counts; a dangling symlink does not — its target does
+    not exist, so it is neither a regular file nor a directory).
+    """
 
     exists: bool
     is_regular_file: bool
+    is_directory: bool = False
 
 
 class PostconditionReader(Protocol):
@@ -720,7 +757,9 @@ class PostconditionEvaluation:
 def check_identity(postcondition: Postcondition) -> str:
     """Stable identity of the checked subject (used in check names)."""
     params = postcondition.params
-    if isinstance(params, (FileExistsParams, FileContentMatchesParams, FileAbsentParams)):
+    if isinstance(
+        params, (FileExistsParams, FileContentMatchesParams, FileAbsentParams, DirExistsParams)
+    ):
         return params.path
     if isinstance(params, ProcessRunningParams):
         return params.process_id if params.process_id is not None else f"pid:{params.pid}"
@@ -803,6 +842,8 @@ def evaluate_postcondition(
         return evaluate_file_content_matches(params, reader, postcondition=postcondition, now=at)
     if isinstance(params, FileAbsentParams):
         return evaluate_file_absent(params, reader, postcondition=postcondition, now=at)
+    if isinstance(params, DirExistsParams):
+        return evaluate_dir_exists(params, reader, postcondition=postcondition, now=at)
     if isinstance(params, ProcessRunningParams):
         return evaluate_process_running(params, reader, postcondition=postcondition, now=at)
     if isinstance(params, ProcessExitParams):
@@ -1080,6 +1121,77 @@ def evaluate_file_absent(
         postcondition,
         CheckOutcome.PASSED,
         detail=f"file is absent: {params.path}",
+        checker=checker,
+        now=now,
+        reason="ok",
+        evidence={"path": params.path},
+    )
+
+
+def evaluate_dir_exists(
+    params: DirExistsParams,
+    reader: PostconditionReader | None,
+    *,
+    postcondition: Postcondition,
+    now: float,
+) -> PostconditionEvaluation:
+    """The path must be an existing directory (E05-T02, Codex round 2).
+
+    PASSED when present and a directory (a symlink to a directory
+    counts — the destination is usable), FAILED when absent or not a
+    directory (a regular file, or a dangling symlink whose target
+    does not exist, is not the moved directory), INCONCLUSIVE on a
+    denied or unreadable path.
+    """
+    checker = "desktop_verify"
+    if reader is None:
+        return _blocked(postcondition, now=now, checker=checker)
+    try:
+        info = reader.describe_file(params.path)
+    except PathDeniedError as exc:
+        return _evaluation(
+            postcondition,
+            CheckOutcome.INCONCLUSIVE,
+            detail=f"path denied: {exc}",
+            checker=checker,
+            now=now,
+            reason="path_denied",
+            evidence={"path": params.path},
+        )
+    except OSError as exc:
+        return _evaluation(
+            postcondition,
+            CheckOutcome.INCONCLUSIVE,
+            detail=f"could not stat file: {exc}",
+            checker=checker,
+            now=now,
+            reason="read_error",
+            evidence={"path": params.path},
+        )
+    if not info.exists:
+        return _evaluation(
+            postcondition,
+            CheckOutcome.FAILED,
+            detail=f"directory does not exist: {params.path}",
+            checker=checker,
+            now=now,
+            reason="missing",
+            evidence={"path": params.path},
+        )
+    if not info.is_directory:
+        return _evaluation(
+            postcondition,
+            CheckOutcome.FAILED,
+            detail=f"path is not a directory: {params.path}",
+            checker=checker,
+            now=now,
+            reason="not_a_directory",
+            evidence={"path": params.path},
+        )
+    return _evaluation(
+        postcondition,
+        CheckOutcome.PASSED,
+        detail=f"directory exists: {params.path}",
         checker=checker,
         now=now,
         reason="ok",

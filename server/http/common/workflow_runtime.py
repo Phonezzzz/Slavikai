@@ -154,7 +154,12 @@ def get_plan_loop_checkpoints(app: web.Application) -> PlanLoopCheckpoints:
     return store
 
 
-def _plan_step_verification_hook(agent: object) -> StepVerificationHook | None:
+def _plan_step_verification_hook(
+    agent: object,
+    *,
+    principal_id: str | None = None,
+    session_id: str | None = None,
+) -> StepVerificationHook | None:
     """Build the E05-T02 step hook for a plan run, or ``None`` without a reader.
 
     The reader comes from the agent's desktop security layer (set
@@ -167,8 +172,15 @@ def _plan_step_verification_hook(agent: object) -> StepVerificationHook | None:
     scoped (F2, PR #211): the agent's own workspace is readable for
     typed verification even though its root is protected for
     Desktop tools; a sibling workspace stays denied.
+
+    ``principal_id``/``session_id`` bind the reader's canonical
+    check to the run (F3, PR #211): when the agent carries a
+    qualified workspace executor, an expected ``custom_command``
+    evaluates through the same safe canonical executor instead of
+    staying UNKNOWN. Without them the factory still wires the
+    callback, but skips the principal/session binding check.
     """
-    reader = make_user_postcondition_reader(agent)
+    reader = make_user_postcondition_reader(agent, principal_id=principal_id, session_id=session_id)
     if reader is None:
         return None
     registry = getattr(agent, "tool_registry", None)
@@ -1037,8 +1049,11 @@ async def run_plan_runner(
             )
             # E05-T02: one hook for the fresh and the resume path —
             # the resumed step re-binds from its full loop result and
-            # re-verifies from current state (Q10).
-            step_verification = _plan_step_verification_hook(agent)
+            # re-verifies from current state (Q10). principal/session
+            # bind the reader's canonical check to this run (F3).
+            step_verification = _plan_step_verification_hook(
+                agent, principal_id=principal_id, session_id=session_id
+            )
 
             execution_raw = task.get("execution")
             execution = execution_raw if isinstance(execution_raw, dict) else {}

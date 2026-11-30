@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.desktop_security import DesktopPathSecurity
+from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
 from core.postcondition_binding import (
     bind_run_postconditions,
     bind_step_postconditions,
@@ -33,6 +34,8 @@ from core.postcondition_binding import (
 )
 from core.postconditions import (
     BrowserStateParams,
+    CustomCommandParams,
+    DirExistsParams,
     FileAbsentParams,
     FileContentMatchesParams,
     FileExistsParams,
@@ -62,7 +65,12 @@ from server.http.common.workflow_state import (
     plan_hash_payload,
 )
 from shared.models import ToolResult
-from tests.test_postconditions import FakeReader
+from tests.test_postconditions import (
+    FakeReader,
+    _FakeCommandExecutor,
+    _scoped_reader,
+    _scoped_setup,
+)
 from tools.desktop_tools import MAX_DESKTOP_READ_BYTES
 
 # Q12 — pinned on the pre-T02 head (script
@@ -121,7 +129,7 @@ def _reader() -> FakeReader:
     return FakeReader(
         files={
             "/tmp/a.txt": FileInfo(exists=True, is_regular_file=True),
-            "/tmp/dir": FileInfo(exists=True, is_regular_file=False),
+            "/tmp/dir": FileInfo(exists=True, is_regular_file=False, is_directory=True),
         },
         contents={"/tmp/a.txt": b"written"},
         os_processes={4242: (True, 1710000000.0)},
@@ -291,10 +299,12 @@ def test_suggest_workspace_rename_and_move() -> None:
     assert move[1].params == FileAbsentParams(path="/tmp/old.txt")
 
 
-def test_suggest_transfer_to_directory_keeps_only_absent() -> None:
-    # file_exists is regular-file-only: suggesting it for a directory
-    # destination would FAIL a good move. The binder stats the dest
-    # first and suppresses the check it knows would fail (Q13).
+def test_suggest_transfer_to_directory_checks_dir_exists() -> None:
+    # F2 (Codex round 2): file_exists is regular-file-only, so
+    # suggesting it for a directory destination would FAIL a good
+    # move — but file_absent(source) alone is no proof the move
+    # landed. The binder now suggests dir_exists(destination): a
+    # real, evaluable check of the destination (new kind, E05-T02).
     reader = _reader()
     move = suggest_postconditions(
         tool_name="desktop_file_transfer",
@@ -305,7 +315,9 @@ def test_suggest_transfer_to_directory_keeps_only_absent() -> None:
         get_capability=_capability,
         reader=reader,
     )
-    assert _kinds(move) == ["file_absent"]
+    assert _kinds(move) == ["dir_exists", "file_absent"]
+    assert move[0].params == DirExistsParams(path="/tmp/dir")
+    assert move[1].params == FileAbsentParams(path="/tmp/old.txt")
     copy = suggest_postconditions(
         tool_name="desktop_file_transfer",
         args={"operation": "copy", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
@@ -315,7 +327,8 @@ def test_suggest_transfer_to_directory_keeps_only_absent() -> None:
         get_capability=_capability,
         reader=reader,
     )
-    assert copy == []
+    assert _kinds(copy) == ["dir_exists"]
+    assert copy[0].params == DirExistsParams(path="/tmp/dir")
 
 
 def test_suggest_without_reader_suggests_nothing() -> None:
@@ -1598,3 +1611,276 @@ def test_plan_edit_apply_update_step_carries_expected_to_compile() -> None:
         plan=updated, session_id="s1", trace_id="t1", workspace_root="/tmp"
     )
     assert packet.steps[0].expected_postconditions[0].params == FileExistsParams(path="x.txt")
+
+
+# ---------------------------------------------------------------------------
+# Codex round 2 — three P2 findings on 88c1c76.
+# ---------------------------------------------------------------------------
+
+
+def test_hook_normalizes_relative_expected_path_to_workspace(tmp_path: Path) -> None:
+    # F1: a workspace step declares its expected bar with the same
+    # relative path the tool call used ("result.txt"). The tool
+    # resolves it against the managed workspace, so the expected
+    # check must too — before the fix it read ~/result.txt and a
+    # correct step failed the bar.
+    agent, _state_root, workspace_root = _plan_hook_agent(tmp_path)
+    target = workspace_root / "result.txt"
+    target.write_text("done", encoding="utf-8")
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    step = {
+        "expected_postconditions": [
+            _bound(
+                PostconditionKind.FILE_CONTENT_MATCHES,
+                FileContentMatchesParams(path="result.txt", expected="done", match="exact"),
+            ).to_json()
+        ]
+    }
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "result.txt", "content": "done"},
+            {"output": "ok", "path": str(target)},
+        )
+    )
+    verification = hook(step, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+    # The bound expected check is the workspace-absolute path — the
+    # same subject the suggestion would have used.
+    assert any(check.name == f"file_content_matches:{target}" for check in verification.checks)
+
+
+def test_bind_step_rejects_relative_expected_without_workspace() -> None:
+    # F1, fail-closed side: with no workspace root on the reader
+    # (plain desktop reader), a relative expected path has no base
+    # to resolve against — binding raises instead of silently
+    # checking the home directory.
+    step = {
+        "expected_postconditions": [
+            _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="result.txt")).to_json()
+        ]
+    }
+    with pytest.raises(ValueError, match="relative.*workspace"):
+        bind_step_postconditions(step=step, loop_result=_loop(), reader=_reader())
+
+
+def test_bind_step_keeps_absolute_and_home_expected_paths() -> None:
+    # F1: only bare relative paths are normalized. Absolute paths
+    # and explicit ~/ paths keep the declared form — the user said
+    # where to look.
+    step = {
+        "expected_postconditions": [
+            _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="/tmp/a.txt")).to_json(),
+            _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="~/a.txt")).to_json(),
+        ]
+    }
+    bound = bind_step_postconditions(step=step, loop_result=_loop(), reader=_reader())
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/a.txt"),
+        ("file_exists", "~/a.txt"),
+    ]
+
+
+def test_bind_run_normalizes_relative_expected_to_workspace(tmp_path: Path) -> None:
+    # F1 in the direct-run twin: the same normalization applies to
+    # caller-passed expected conditions, against the scoped reader's
+    # workspace root.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own)
+    target = own / "result.txt"
+    target.write_text("done", encoding="utf-8")
+    expected = [
+        _bound(
+            PostconditionKind.FILE_CONTENT_MATCHES,
+            FileContentMatchesParams(path="result.txt", expected="done", match="exact"),
+        )
+    ]
+    bound = bind_run_postconditions(expected=expected, loop_result=_loop(), reader=reader)
+    assert len(bound) == 1
+    assert bound[0].params == FileContentMatchesParams(
+        path=str(target), expected="done", match="exact"
+    )
+
+
+def test_hook_directory_move_passes_with_real_dir_check() -> None:
+    # F2: a directory move is now proven by the destination check,
+    # not by the source's absence alone.
+    reader = FakeReader(
+        files={"/tmp/dir": FileInfo(exists=True, is_regular_file=False, is_directory=True)},
+    )
+    hook = make_step_verification_hook(reader=reader, get_capability=_capability)
+    loop = _loop(
+        _call(
+            "desktop_file_transfer",
+            {"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+        )
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+    assert {check.name.split(":")[0] for check in verification.checks} == {
+        "dir_exists",
+        "file_absent",
+    }
+
+
+def test_hook_directory_move_fails_when_destination_gone() -> None:
+    # F2, the finding's scenario: the destination is present when
+    # the binder describes it (so dir_exists is suggested), but is
+    # lost before the check evaluates — the step must NOT pass on
+    # file_absent(source) alone.
+    class _VanishingDirReader(FakeReader):
+        def __init__(self) -> None:
+            super().__init__(
+                files={"/tmp/dir": FileInfo(exists=True, is_regular_file=False, is_directory=True)}
+            )
+            self._described_dest = False
+
+        def describe_file(self, path: str) -> FileInfo:
+            if path == "/tmp/dir" and not self._described_dest:
+                self._described_dest = True
+                return FileInfo(exists=True, is_regular_file=False, is_directory=True)
+            if path == "/tmp/dir":
+                return FileInfo(exists=False, is_regular_file=False)
+            return super().describe_file(path)
+
+    hook = make_step_verification_hook(reader=_VanishingDirReader(), get_capability=_capability)
+    loop = _loop(
+        _call(
+            "desktop_file_transfer",
+            {"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+        )
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.FAILED
+    assert any(check.name == "dir_exists:/tmp/dir" for check in verification.checks)
+
+
+def test_bind_directory_move_then_delete_evicts_dir_check() -> None:
+    # F2 + F4 eviction: moving a directory then deleting it leaves
+    # only file_absent — the dir check contradicts the later delete
+    # and is evicted, not left to fail the final state.
+    loop = _loop(
+        _call(
+            "desktop_file_transfer",
+            {"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+        ),
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/dir"},
+            {"output": "ok", "path": "/tmp/dir"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_absent", "/tmp/old.txt"),
+        ("file_absent", "/tmp/dir"),
+    ]
+
+
+def _qualified_plan_hook_agent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[SimpleNamespace, _FakeCommandExecutor]:
+    """_plan_hook_agent with a qualified workspace executor attached.
+
+    Mirrors tests.test_postconditions._qualified_executor_agent, but
+    on the plan-hook fixture (tool_registry included, so the hook
+    binds suggestions).
+    """
+    from unittest.mock import MagicMock
+
+    from core.managed_workspace import WorkspaceAccess
+    from core.workspace_python_execution import (
+        RootlessCommandExecutor,
+        RootlessPythonExecutor,
+    )
+    from shared.workspace_binding import WorkspaceBinding
+
+    agent, state_root, workspace_root = _plan_hook_agent(tmp_path)
+    fake_cmd = _FakeCommandExecutor()
+    monkeypatch.setattr(
+        RootlessCommandExecutor,
+        "from_python_executor",
+        classmethod(lambda cls, executor: fake_cmd),
+    )
+    access = MagicMock(spec=WorkspaceAccess)
+    access.workspace = SimpleNamespace(root=workspace_root)
+    access.bind.return_value = WorkspaceBinding(
+        workspace_id="ws-1",
+        principal_id="owner",
+        session_id="s-1",
+        revision="r1",
+        environment_revision="env-1",
+    )
+    agent._workspace_access = access
+    agent._workspace_pool = SimpleNamespace(protected_root=state_root)
+    agent._workspace_executor = MagicMock(spec=RootlessPythonExecutor)
+    return agent, fake_cmd
+
+
+def _canonical_expected_step() -> dict:
+    return {
+        "expected_postconditions": [
+            _bound(
+                PostconditionKind.CUSTOM_COMMAND,
+                CustomCommandParams(argv=tuple(CANONICAL_CHECK_COMMAND)),
+            ).to_json()
+        ]
+    }
+
+
+def test_plan_hook_custom_command_expected_uses_canonical_executor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F3: with a qualified workspace executor on the agent, an
+    # expected custom_command evaluates through the real canonical
+    # executor instead of staying UNKNOWN.
+    agent, fake_cmd = _qualified_plan_hook_agent(monkeypatch, tmp_path)
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    # No tool calls: the step's only check is the expected
+    # custom_command, so the outcome is the executor's verdict.
+    verification = hook(_canonical_expected_step(), _loop())
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), None)]
+
+
+def test_plan_hook_custom_command_without_executor_stays_unknown(
+    tmp_path: Path,
+) -> None:
+    # F3, fail-closed side: no executor on the agent — the expected
+    # custom_command stays UNKNOWN (never silently PASSED, never
+    # silently DONE).
+    agent, _state_root, workspace_root = _plan_hook_agent(tmp_path)
+    target = workspace_root / "result.txt"
+    target.write_text("done", encoding="utf-8")
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": str(target), "content": "done"},
+            {"output": "ok", "path": str(target)},
+        )
+    )
+    verification = hook(_canonical_expected_step(), loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    # The unavailable executor surfaces as a canonical-check error
+    # (the "sandbox_verification_unavailable" reason lives in the
+    # verifier result, not the check detail) — never a pass.
+    assert any(
+        check.name.startswith("custom_command:")
+        and not check.passed
+        and "canonical check errored" in check.detail
+        for check in verification.checks
+    )

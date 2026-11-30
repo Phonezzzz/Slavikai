@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,9 +37,13 @@ from typing import TYPE_CHECKING, Any
 import psutil
 
 from core.desktop_security import DesktopPathSecurity, ResolvedDesktopPath
-from core.mwv.models import VerificationResult
+from core.mwv.models import RunContext, TaskPacket, VerificationResult
 from core.mwv.verifier import sandbox_verification_unavailable
-from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
+from core.mwv.verifier_runtime import (
+    CANONICAL_CHECK_COMMAND,
+    VerifierRuntime,
+    canonical_check_command,
+)
 from core.postconditions import FileInfo, FileTooLargeError, PathDeniedError, PostconditionReader
 from shared.models import JSONValue
 from tools.desktop_system_tools import (
@@ -63,11 +68,17 @@ def _describe_resolved(resolved: ResolvedDesktopPath) -> FileInfo:
     is a present path, so ``file_absent`` must fail on it (F5).
     The target's containment was already enforced by the security
     resolution that produced ``resolved`` — a symlink escaping the
-    root never reaches this helper.
+    root never reaches this helper. ``is_directory`` is the
+    canonical target's type, so a dangling symlink (no target) is
+    neither a regular file nor a directory.
     """
     if not os.path.lexists(resolved.lexical):
         return FileInfo(exists=False, is_regular_file=False)
-    return FileInfo(exists=True, is_regular_file=resolved.canonical.is_file())
+    return FileInfo(
+        exists=True,
+        is_regular_file=resolved.canonical.is_file(),
+        is_directory=resolved.canonical.is_dir(),
+    )
 
 
 def _read_resolved(resolved: ResolvedDesktopPath, max_read_bytes: int) -> bytes | None:
@@ -222,6 +233,15 @@ class WorkspaceScopedPostconditionReader:
             raise PathDeniedError(f"path outside the managed workspace: {path}")
         return resolved
 
+    @property
+    def workspace_root(self) -> Path:
+        """The agent's own managed workspace root (F1, Codex round 2).
+
+        The binder normalizes relative expected paths against this
+        root — the same root the workspace tools resolve them against.
+        """
+        return self._workspace_root
+
     def describe_file(self, path: str) -> FileInfo:
         try:
             return self._desktop.describe_file(path)
@@ -255,7 +275,104 @@ class WorkspaceScopedPostconditionReader:
         return self._desktop.canonical_check(criterion_sha256=criterion_sha256)
 
 
-def make_user_postcondition_reader(agent: Any) -> PostconditionReader | None:
+def _canonical_check_callback(
+    agent: Any,
+    *,
+    principal_id: str | None = None,
+    session_id: str | None = None,
+) -> Callable[[str | None], VerificationResult] | None:
+    """Canonical-check callback from the agent's workspace executor (F3).
+
+    Mirrors the Auto path's ``_verifier_command_executor`` checks
+    (``core/auto_preset.py``): the executor must be the agent's own
+    qualified rootless executor, bound to the same workspace access,
+    with a matching environment revision. Anything else — no
+    executor, a stub, a mismatched binding — returns None and the
+    reader keeps the ``sandbox_verification_unavailable`` fallback:
+    an expected ``custom_command`` stays UNKNOWN instead of running
+    an unqualified command or passing on nothing. The callback runs
+    THE SAME safe canonical executor (``make -B -r -f Makefile
+    check`` through ``VerifierRuntime`` + ``RootlessCommandExecutor``,
+    which enforces the criterion hash itself) — never an arbitrary
+    shell.
+    """
+    # Local imports: these modules pull in the podman/staging stack;
+    # the reader module stays importable without it.
+    from core.managed_workspace import WorkspaceAccess
+    from core.workspace_python_execution import (
+        RootlessCommandExecutor,
+        RootlessPythonExecutor,
+    )
+
+    python_executor = getattr(agent, "_workspace_executor", None)
+    if not isinstance(python_executor, RootlessPythonExecutor):
+        return None
+    access = getattr(agent, "_workspace_access", None)
+    if not isinstance(access, WorkspaceAccess):
+        return None
+    try:
+        run_root = Path(access.workspace.root).resolve()
+    except (OSError, ValueError):
+        return None
+    executor = RootlessCommandExecutor.from_python_executor(python_executor)
+    if executor is None:
+        return None
+    try:
+        binding = access.bind()
+    except (OSError, ValueError):
+        return None
+    if principal_id is not None and binding.principal_id != principal_id:
+        return None
+    if session_id is not None and binding.session_id != session_id:
+        return None
+    try:
+        environment_revision = executor.environment_revision
+    except (OSError, ValueError):
+        return None
+    if environment_revision is None or binding.environment_revision != environment_revision:
+        return None
+    if not executor.is_available():
+        return None
+
+    def callback(criterion_sha256: str | None) -> VerificationResult:
+        task_session = session_id or getattr(agent, "session_id", None) or "local"
+        tools_enabled = getattr(agent, "tools_enabled", {}) or {}
+        verifier = VerifierRuntime(
+            project_root=run_root,
+            executor=executor,
+            binding=binding,
+            criterion_sha256=criterion_sha256,
+        )
+        task = TaskPacket(
+            task_id=f"canonical-check-{uuid.uuid4().hex}",
+            session_id=task_session,
+            trace_id=str(uuid.uuid4()),
+            goal="canonical check",
+            verifier={
+                "command": canonical_check_command(),
+                "cwd": str(run_root),
+            },
+        )
+        context = RunContext(
+            session_id=task_session,
+            trace_id=task.trace_id,
+            workspace_root=str(run_root),
+            safe_mode=bool(tools_enabled.get("safe_mode", False)),
+            approved_categories=sorted(getattr(agent, "approved_categories", set()) or []),
+            max_retries=2,
+            attempt=1,
+        )
+        return verifier.run(task, context)
+
+    return callback
+
+
+def make_user_postcondition_reader(
+    agent: Any,
+    *,
+    principal_id: str | None = None,
+    session_id: str | None = None,
+) -> PostconditionReader | None:
     """Postcondition reader for an agent's user runs (F1, F2).
 
     Returns None when the agent has no ``desktop_security`` — the
@@ -264,11 +381,21 @@ def make_user_postcondition_reader(agent: Any) -> PostconditionReader | None:
     agent (``_workspace_access.workspace.root`` +
     ``_workspace_pool.protected_root``), the workspace-scoped reader,
     so typed verification can read the agent's own workspace.
+
+    When the agent carries a qualified workspace executor, the
+    reader's canonical check is wired to the same safe canonical
+    executor (F3): an expected ``custom_command`` evaluates instead
+    of staying UNKNOWN. Without one, the fallback is unchanged.
     """
     security = getattr(agent, "desktop_security", None)
     if security is None:
         return None
-    desktop = DesktopPostconditionReader(security)
+    desktop = DesktopPostconditionReader(
+        security,
+        canonical_check=_canonical_check_callback(
+            agent, principal_id=principal_id, session_id=session_id
+        ),
+    )
     access = getattr(agent, "_workspace_access", None)
     pool = getattr(agent, "_workspace_pool", None)
     workspace: ManagedWorkspace | None = getattr(access, "workspace", None) if access else None

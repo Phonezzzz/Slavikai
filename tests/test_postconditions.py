@@ -37,6 +37,7 @@ from core.postconditions import (
     BrowserStateParams,
     CheckOutcome,
     CustomCommandParams,
+    DirExistsParams,
     FileAbsentParams,
     FileContentMatchesParams,
     FileExistsParams,
@@ -158,6 +159,7 @@ def test_postcondition_json_round_trip_all_kinds() -> None:
         PostconditionKind.FILE_EXISTS,
         PostconditionKind.FILE_CONTENT_MATCHES,
         PostconditionKind.FILE_ABSENT,
+        PostconditionKind.DIR_EXISTS,
         PostconditionKind.PROCESS_RUNNING,
         PostconditionKind.PROCESS_EXIT,
         PostconditionKind.SERVICE_STATE,
@@ -170,6 +172,7 @@ def test_postcondition_json_round_trip_all_kinds() -> None:
             path="/tmp/x.txt", expected="hi"
         ),
         PostconditionKind.FILE_ABSENT: FileAbsentParams(path="/tmp/gone.txt"),
+        PostconditionKind.DIR_EXISTS: DirExistsParams(path="/tmp/dir"),
         PostconditionKind.PROCESS_RUNNING: ProcessRunningParams(pid=123, create_time=1000.0),
         PostconditionKind.PROCESS_EXIT: ProcessExitParams(
             process_id="proc-1", expected_exit_code=0
@@ -422,6 +425,60 @@ def test_file_absent_denied_is_unknown(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# F2 (Codex round 2) — dir_exists: a directory destination needs its own
+# evaluable check; file_exists is regular-file-only and file_absent
+# alone proves nothing about the destination.
+# ---------------------------------------------------------------------------
+
+
+def test_dir_exists_directory_passes(tmp_path: Path) -> None:
+    target = tmp_path / "moved"
+    target.mkdir()
+    reader = DesktopPostconditionReader(_security(tmp_path))
+    pc = _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path=str(target)))
+    evaluation = evaluate_postcondition(pc, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.PASSED
+    assert evaluation.evidence["reason"] == "ok"
+
+
+def test_dir_exists_missing_and_regular_file_fail(tmp_path: Path) -> None:
+    reader = DesktopPostconditionReader(_security(tmp_path))
+    missing = _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path=str(tmp_path / "gone")))
+    evaluation = evaluate_postcondition(missing, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.FAILED
+    assert evaluation.evidence["reason"] == "missing"
+    target = tmp_path / "file.txt"
+    target.write_text("x", encoding="utf-8")
+    file_pc = _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path=str(target)))
+    evaluation = evaluate_postcondition(file_pc, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.FAILED
+    assert evaluation.evidence["reason"] == "not_a_directory"
+
+
+def test_dir_exists_denied_is_unknown(tmp_path: Path) -> None:
+    escape = tmp_path / "escape"
+    escape.symlink_to(Path("/proc/version"))
+    reader = DesktopPostconditionReader(_security(tmp_path))
+    pc = _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path=str(escape)))
+    evaluation = evaluate_postcondition(pc, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.INCONCLUSIVE
+    assert evaluation.evidence["reason"] == "path_denied"
+
+
+def test_dir_exists_dangling_symlink_fails(tmp_path: Path) -> None:
+    # A dangling symlink is a leftover entry, not a directory: the
+    # check fails instead of passing on a path that cannot hold the
+    # moved directory's contents.
+    link = tmp_path / "dangling"
+    link.symlink_to(tmp_path / "gone")
+    reader = DesktopPostconditionReader(_security(tmp_path))
+    pc = _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path=str(link)))
+    evaluation = evaluate_postcondition(pc, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.FAILED
+    assert evaluation.evidence["reason"] == "not_a_directory"
+
+
+# ---------------------------------------------------------------------------
 # F2 (Codex) — workspace-scoped reader for plan execution.
 # ---------------------------------------------------------------------------
 
@@ -520,6 +577,122 @@ def test_make_user_postcondition_reader(tmp_path: Path) -> None:
         )
     )
     assert isinstance(scoped, WorkspaceScopedPostconditionReader)
+
+
+# ---------------------------------------------------------------------------
+# F3 (Codex round 2) — canonical executor wired into the plan reader.
+# ---------------------------------------------------------------------------
+
+
+class _FakeCommandExecutor:
+    """Stand-in for RootlessCommandExecutor: records calls, always succeeds."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple[str, ...], str | None]] = []
+        self.environment_revision = "env-1"
+
+    def is_available(self) -> bool:
+        return True
+
+    def execute_command(
+        self,
+        binding: object,
+        command: tuple[str, ...] | list[str],
+        timeout: float,
+        criterion_sha256: str | None = None,
+    ) -> object:
+        from core.workspace_python_execution import WorkspacePythonOutcome
+
+        self.calls.append((tuple(command), criterion_sha256))
+        return WorkspacePythonOutcome(
+            state="finished",
+            stdout=b"",
+            stderr=b"",
+            exit_code=0,
+            execution_started=True,
+            reason_code=None,
+            publication="none",
+        )
+
+
+def _qualified_executor_agent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    principal_id: str = "owner",
+    session_id: str = "s-1",
+) -> tuple[object, _FakeCommandExecutor]:
+    """Fake agent carrying a qualified workspace executor.
+
+    The executor/access are spec-mocks of the real classes (the
+    factory only wires a callback when the agent holds the real
+    types); RootlessCommandExecutor.from_python_executor is patched
+    to hand back the fake command executor.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from core.managed_workspace import WorkspaceAccess
+    from core.workspace_python_execution import (
+        RootlessCommandExecutor,
+        RootlessPythonExecutor,
+    )
+    from shared.workspace_binding import WorkspaceBinding
+
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    fake_cmd = _FakeCommandExecutor()
+    monkeypatch.setattr(
+        RootlessCommandExecutor,
+        "from_python_executor",
+        classmethod(lambda cls, executor: fake_cmd),
+    )
+    access = MagicMock(spec=WorkspaceAccess)
+    access.workspace = SimpleNamespace(root=own)
+    access.bind.return_value = WorkspaceBinding(
+        workspace_id="ws-1",
+        principal_id=principal_id,
+        session_id=session_id,
+        revision="r1",
+        environment_revision="env-1",
+    )
+    agent = SimpleNamespace(
+        desktop_security=security,
+        _workspace_access=access,
+        _workspace_pool=SimpleNamespace(protected_root=state_root),
+        _workspace_executor=MagicMock(spec=RootlessPythonExecutor),
+    )
+    return agent, fake_cmd
+
+
+def test_make_user_postcondition_reader_wires_canonical_executor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F3 (Codex round 2): with a qualified workspace executor on the
+    # agent, the reader's canonical_check runs the real canonical
+    # command instead of the sandbox_verification_unavailable
+    # fallback — an expected custom_command can now evaluate.
+    agent, fake_cmd = _qualified_executor_agent(monkeypatch, tmp_path)
+    reader = make_user_postcondition_reader(agent, principal_id="owner", session_id="s-1")
+    assert reader is not None
+    result = reader.canonical_check(None)
+    assert result.status is VerificationStatus.PASSED
+    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), None)]
+
+
+def test_make_user_postcondition_reader_without_executor_has_no_canonical(
+    tmp_path: Path,
+) -> None:
+    # No executor on the agent: the fallback stays — canonical
+    # checks are UNKNOWN, never silently passed.
+    from types import SimpleNamespace
+
+    security, _state_root, _own, _sibling = _scoped_setup(tmp_path)
+    reader = make_user_postcondition_reader(SimpleNamespace(desktop_security=security))
+    assert reader is not None
+    result = reader.canonical_check(None)
+    assert result.status is VerificationStatus.ERROR
+    assert result.error == "sandbox_execution_unavailable"
+    assert result.fail_type == "execution_unavailable"
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
@@ -1159,6 +1332,8 @@ def _all_passing_checks(tmp_path: Path) -> list[Postcondition]:
             PostconditionKind.FILE_ABSENT,
             FileAbsentParams(path=str(tmp_path / "gone.txt")),
         ),
+        # Codex round 2: the directory must exist.
+        _bound(PostconditionKind.DIR_EXISTS, DirExistsParams(path=str(tmp_path))),
         _bound(PostconditionKind.PROCESS_RUNNING, ProcessRunningParams(process_id="proc-1")),
         _bound(
             PostconditionKind.PROCESS_EXIT,
@@ -1189,6 +1364,7 @@ def _passing_reader(tmp_path: Path) -> FakeReader:
         canonical=_result(VerificationStatus.PASSED),
         files={
             str(tmp_path / "result.txt"): FileInfo(exists=True, is_regular_file=True),
+            str(tmp_path): FileInfo(exists=True, is_regular_file=False, is_directory=True),
         },
         contents={str(tmp_path / "result.txt"): b"hello"},
     )
@@ -1201,7 +1377,7 @@ def test_verify_postconditions_all_passed(tmp_path: Path) -> None:
     )
     assert verification is not None
     assert verification.outcome is VerificationOutcome.PASSED
-    assert len(verification.checks) == 8
+    assert len(verification.checks) == 9
     assert {check.name.split(":")[0] for check in verification.checks} == {
         kind.value for kind in PostconditionKind
     }

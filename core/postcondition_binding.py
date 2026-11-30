@@ -50,10 +50,18 @@ code on ``origin/main`` (the schema was written on an older base):
   may move a *directory*; ``file_exists`` is regular-file-only, so a
   suggested ``file_exists(destination)`` would FAIL a good directory
   move. When a reader is available the binder stats the destination
-  first: a directory destination suppresses the ``file_exists``
-  suggestion (move/rename keep ``file_absent(source)``; copy keeps
-  nothing). A path the reader cannot describe suppresses that check
-  too — a check known to be INCONCLUSIVE is never suggested.
+  first: a directory destination suggests ``dir_exists(destination)``
+  (the new kind, E05-T02 round 2) instead — ``file_absent(source)``
+  alone is no proof the move landed. A path the reader cannot
+  describe suppresses that check too — a check known to be
+  INCONCLUSIVE is never suggested.
+- expected checks declared with a bare relative file path (``x.txt``)
+  are normalized against the reader's workspace root at bind time
+  (F1, Codex round 2): the tool resolves the same path against the
+  managed workspace, so the check must read the same file. Absolute
+  and explicit ``~/`` paths are left alone. A relative path with no
+  workspace root on the reader is a broken bar — binding raises
+  instead of silently checking the home directory.
 - the schema's §2.2 says empty content suggests ``file_exists``
   only; the implementation deliberately suggests an exact ``''``
   content check instead (deviation 7 in the PR): an empty file is a
@@ -63,11 +71,13 @@ code on ``origin/main`` (the schema was written on an older base):
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from core.mwv.verifier_runtime import VerifierRuntime
 from core.postconditions import (
+    DirExistsParams,
     FileAbsentParams,
     FileContentMatchesParams,
     FileExistsParams,
@@ -244,18 +254,25 @@ def _suggest_transfer(
         # be INCONCLUSIVE, and a known-INCONCLUSIVE check is never
         # suggested (Q13) — it would block a DONE the other evidence
         # supports.
-        dest_checkable = False
+        dest_kind: PostconditionKind | None = None
     elif described == (True, False):
         # A directory destination: file_exists is regular-file-only
-        # and would FAIL a good move.
-        dest_checkable = False
+        # and would FAIL a good move — suggest dir_exists instead
+        # (F2, Codex round 2). file_absent(source) alone proves
+        # nothing about the destination.
+        dest_kind = PostconditionKind.DIR_EXISTS
     else:
-        dest_checkable = True
-    if dest_checkable:
+        dest_kind = PostconditionKind.FILE_EXISTS
+    if dest_kind is not None:
+        params: DirExistsParams | FileExistsParams = (
+            DirExistsParams(path=destination)
+            if dest_kind is PostconditionKind.DIR_EXISTS
+            else FileExistsParams(path=destination)
+        )
         checks.append(
             Postcondition(
-                kind=PostconditionKind.FILE_EXISTS,
-                params=FileExistsParams(path=destination),
+                kind=dest_kind,
+                params=params,
                 source=f"suggested:{tool_name}",
             ).with_revision()
         )
@@ -421,11 +438,26 @@ def _subject_key(postcondition: Postcondition) -> tuple[str, str]:
 # Compatible pairs survive: file_exists + file_content_matches on
 # one path are two views of the same state, not a contradiction.
 _FILE_STATE_CONTRADICTIONS: dict[PostconditionKind, frozenset[PostconditionKind]] = {
-    PostconditionKind.FILE_EXISTS: frozenset({PostconditionKind.FILE_ABSENT}),
-    PostconditionKind.FILE_ABSENT: frozenset(
-        {PostconditionKind.FILE_EXISTS, PostconditionKind.FILE_CONTENT_MATCHES}
+    PostconditionKind.FILE_EXISTS: frozenset(
+        {PostconditionKind.FILE_ABSENT, PostconditionKind.DIR_EXISTS}
     ),
-    PostconditionKind.FILE_CONTENT_MATCHES: frozenset({PostconditionKind.FILE_ABSENT}),
+    PostconditionKind.FILE_ABSENT: frozenset(
+        {
+            PostconditionKind.FILE_EXISTS,
+            PostconditionKind.FILE_CONTENT_MATCHES,
+            PostconditionKind.DIR_EXISTS,
+        }
+    ),
+    PostconditionKind.FILE_CONTENT_MATCHES: frozenset(
+        {PostconditionKind.FILE_ABSENT, PostconditionKind.DIR_EXISTS}
+    ),
+    PostconditionKind.DIR_EXISTS: frozenset(
+        {
+            PostconditionKind.FILE_ABSENT,
+            PostconditionKind.FILE_EXISTS,
+            PostconditionKind.FILE_CONTENT_MATCHES,
+        }
+    ),
 }
 
 
@@ -568,6 +600,63 @@ def _collect_calls(
     return suggested, browser_expected
 
 
+# File-path kinds whose ``path`` param may be declared relative.
+_FILE_PATH_KINDS = frozenset(
+    {
+        PostconditionKind.FILE_EXISTS,
+        PostconditionKind.FILE_CONTENT_MATCHES,
+        PostconditionKind.FILE_ABSENT,
+        PostconditionKind.DIR_EXISTS,
+    }
+)
+
+
+def _normalize_expected_paths(
+    expected: Sequence[Postcondition], *, reader: PostconditionReader | None
+) -> list[Postcondition]:
+    """Resolve bare relative file paths in expected checks (F1, Codex round 2).
+
+    A workspace step declares its bar with the same relative path
+    the tool call used (``x.txt``). The tool resolves it against the
+    managed workspace; the reader resolves it against the home
+    directory — so an unnormalized expected check reads ``~/x.txt``
+    and a correct step fails the bar. The binder normalizes relative
+    paths against the reader's workspace root (the step's managed
+    workspace, exposed by the scoped reader); absolute and explicit
+    ``~/`` paths are left alone — the declarer said where to look.
+    A relative path with no workspace root on the reader is a broken
+    bar: binding raises instead of silently checking the home
+    directory. Normalization happens here, in the trusted bind
+    layer — never in ``submit_plan`` (Q9: the model never declares
+    its own criteria, and it never re-bases them either).
+    """
+    normalized: list[Postcondition] = []
+    for pc in expected:
+        if pc.kind not in _FILE_PATH_KINDS:
+            normalized.append(pc)
+            continue
+        params = pc.params
+        if not isinstance(
+            params,
+            (FileExistsParams, FileContentMatchesParams, FileAbsentParams, DirExistsParams),
+        ):
+            # _FILE_PATH_KINDS gates on kind, so the params type
+            # always matches; this is a guard, not a reachable branch.
+            raise ValueError(f"expected {pc.kind.value} check has no file path")
+        path = params.path
+        if os.path.isabs(path) or path == "~" or path.startswith("~/"):
+            normalized.append(pc)
+            continue
+        root = getattr(reader, "workspace_root", None)
+        if root is None:
+            raise ValueError(
+                f"relative expected path {path!r} has no workspace root to resolve against"
+            )
+        joined = os.path.normpath(os.path.join(str(root), path))
+        normalized.append(replace(pc, params=replace(params, path=joined)).with_revision())
+    return normalized
+
+
 def _bind_step_detailed(
     *,
     step: dict[str, JSONValue],
@@ -586,6 +675,7 @@ def _bind_step_detailed(
             # validate_approved_plan cannot reach this (it parses the
             # same field first).
             expected.append(Postcondition.from_json(entry).with_revision())
+    expected = _normalize_expected_paths(expected, reader=reader)
     suggested, browser_expected = _collect_calls(
         loop_result, get_capability=get_capability, reader=reader
     )
@@ -626,7 +716,11 @@ def bind_run_postconditions(
     undeclared subjects. Re-binds every condition (idempotent for
     already-bound ones).
     """
-    bound_expected = [pc.with_revision() for pc in expected] if expected else []
+    bound_expected = (
+        _normalize_expected_paths([pc.with_revision() for pc in expected], reader=reader)
+        if expected
+        else []
+    )
     suggested, browser_expected = _collect_calls(
         loop_result, get_capability=get_capability, reader=reader
     )
