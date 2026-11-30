@@ -2998,3 +2998,47 @@ def test_compile_total_expected_cap_is_fail_closed() -> None:
         compile_plan_to_task_packet(
             plan=plan, session_id="s1", trace_id="t1", workspace_root="/tmp"
         )
+
+
+# ---------------------------------------------------------------------------
+# F1 (Codex round 8): the hook forwards `cancelled` to the verifier.
+# ---------------------------------------------------------------------------
+
+
+def test_hook_cancelled_before_verification_starts_no_check() -> None:
+    # The run is already cancelled when the hook is called: no check
+    # may start — every bound check evaluates UNKNOWN with the
+    # cancellation reason, and the reader is never touched. Control:
+    # the same hook with a clear token verifies normally.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "x"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+    )
+    reader = FakeReader(
+        files={"/tmp/a.txt": FileInfo(exists=True, is_regular_file=True)},
+        contents={"/tmp/a.txt": b"x"},
+    )
+    cancelled_hook = make_step_verification_hook(
+        reader=reader, get_capability=_capability, cancelled=lambda: True
+    )
+    verification = cancelled_hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    assert len(verification.checks) == 2
+    assert all(not check.passed for check in verification.checks)
+    assert all("cancelled" in check.detail for check in verification.checks)
+    # Binding still describes the path once (the round-6 F1 gate);
+    # what must never happen is an EVALUATION read — no read_file,
+    # no second describe for the file_exists check.
+    assert reader.calls == [("describe_file", "/tmp/a.txt")]
+
+    control = make_step_verification_hook(
+        reader=reader, get_capability=_capability, cancelled=lambda: False
+    )
+    passed = control({}, loop)
+    assert passed is not None
+    assert passed.outcome is VerificationOutcome.PASSED
+    assert reader.calls != []

@@ -969,6 +969,7 @@ class _StepVerificationHook:
         reader: PostconditionReader | None,
         get_capability: GetCapability | None = None,
         verification_time_budget_seconds: float = PLAN_VERIFICATION_TIME_BUDGET_SECONDS,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self._reader = reader
         self._get_capability = get_capability
@@ -976,6 +977,7 @@ class _StepVerificationHook:
         self._last_notes: tuple[str, ...] = ()
         self._time_budget_seconds = verification_time_budget_seconds
         self._verification_seconds = 0.0
+        self._cancelled = cancelled
 
     @property
     def last_binding_notes(self) -> tuple[str, ...]:
@@ -1042,6 +1044,7 @@ class _StepVerificationHook:
             browser_facts=collect_browser_state_facts(
                 [executed.result for executed in loop_result.tool_calls]
             ),
+            cancelled=self._cancelled,
         )
         self._verification_seconds += time.monotonic() - started
         return verification
@@ -1052,10 +1055,20 @@ def make_step_verification_hook(
     reader: PostconditionReader | None,
     get_capability: GetCapability | None = None,
     verification_time_budget_seconds: float = PLAN_VERIFICATION_TIME_BUDGET_SECONDS,
+    cancelled: Callable[[], bool] | None = None,
 ) -> Callable[[dict[str, JSONValue], AgentToolLoopResult], Verification | None]:
-    """Build the plan-step hook: bind + evaluate, ``None`` when no checks."""
+    """Build the plan-step hook: bind + evaluate, ``None`` when no checks.
+
+    ``cancelled`` (F1, Codex round 8) is forwarded to the verifier,
+    which checks it before each evaluation: once the run is
+    cancelled, no new check starts. A check already running cannot
+    be interrupted — the executor offers no mid-flight cancellation —
+    so the plan executor must still re-check its token after this
+    hook returns (it does — see ``_execute_remaining_steps``).
+    """
     return _StepVerificationHook(
         reader=reader,
         get_capability=get_capability,
         verification_time_budget_seconds=verification_time_budget_seconds,
+        cancelled=cancelled,
     )

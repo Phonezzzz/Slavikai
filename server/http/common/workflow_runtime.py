@@ -171,6 +171,7 @@ def _plan_step_verification_hook(
     criterion_sha256: str | None = None,
     criterion_rejected: bool = False,
     capture_criterion: bool = True,
+    cancelled: Callable[[], bool] | None = None,
 ) -> StepVerificationHook | None:
     """Build the E05-T02 step hook for a plan run, or ``None`` without a reader.
 
@@ -204,6 +205,11 @@ def _plan_step_verification_hook(
     checkpoint carried over — ``capture_criterion=False`` then
     means "do not re-read the workspace"); otherwise the factory
     captures it fresh from the workspace Makefile before the loop.
+
+    ``cancelled`` (F1, Codex round 8) is the run's cancellation
+    predicate (``execution_token.is_set`` at the call site): the
+    verifier checks it before each evaluation, so a check that has
+    not started yet never starts once the run is cancelled.
     """
     reader = make_user_postcondition_reader(
         agent,
@@ -221,6 +227,7 @@ def _plan_step_verification_hook(
     return make_step_verification_hook(
         reader=reader,
         get_capability=get_capability,
+        cancelled=cancelled,
     )
 
 
@@ -1172,6 +1179,10 @@ async def run_plan_runner(
                 criterion_sha256=stored_criterion_sha256,
                 criterion_rejected=stored_criterion_rejected,
                 capture_criterion=resume_checkpoint_id is None,
+                # F1 (Codex round 8): the run's cancellation token —
+                # the hook forwards it to the verifier so a check that
+                # has not started yet never starts once cancelled.
+                cancelled=execution_token.is_set,
             )
 
             execution_raw = task.get("execution")

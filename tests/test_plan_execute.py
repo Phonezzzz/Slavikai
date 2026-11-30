@@ -1829,3 +1829,156 @@ def test_validate_approved_plan_rejects_parent_descendant_contradiction() -> Non
     plan, _task = _approved_plan([step])
     with pytest.raises(PlanExecutionBindingError, match="contradictory"):
         validate_approved_plan(plan=plan, task=_task, plan_hash_fn=plan_hash_payload)
+
+
+# ---------------------------------------------------------------------------
+# F1 (Codex round 8): cancellation before/after step verification.
+# ---------------------------------------------------------------------------
+
+
+def test_plan_run_cancelled_during_step_verification_skips_pending_checks(tmp_path) -> None:
+    # F1 (Codex round 8), hook half: the cancellation token is set
+    # DURING step verification and the hook forwards it to the
+    # verifier, so the check that had not started yet never starts
+    # (the content check below is skipped) — and the executor
+    # re-checks the token after the hook returns, so the run comes
+    # back CANCELLED instead of completed/DONE.
+    token = asyncio.Event()
+    describe_calls: list[str] = []
+    read_calls: list[str] = []
+
+    class _CancellingReader(DesktopPostconditionReader):
+        def describe_file(self, path: str):
+            describe_calls.append(path)
+            token.set()
+            return super().describe_file(path)
+
+        def read_file(self, path: str):
+            read_calls.append(path)
+            return super().read_file(path)
+
+    target = tmp_path / "x.txt"
+    write_calls: list = []
+
+    def workspace_write(request):
+        write_calls.append(request)
+        target.write_text("written", encoding="utf-8")
+        return ToolResult.success({"output": "ok", "path": str(target)})
+
+    brain = ScriptedBrain([("workspace_write", {"path": str(target), "content": "written"})])
+    agent = FakePlanAgent(
+        brain=brain,
+        tools=[("workspace_write", workspace_write, "write", [])],
+    )
+    agent.set_session_context("s1", {"FS_DELETE_OVERWRITE", "FS_OUTSIDE_WORKSPACE"})
+    plan, task = _approved_plan(
+        [_step("step-1", "workspace_write", {"path": str(target), "content": "written"})]
+    )
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+    )
+    hook = make_step_verification_hook(
+        reader=_CancellingReader(security),
+        get_capability=agent.tool_registry.get_capability,
+        cancelled=token.is_set,
+    )
+
+    result = execute_approved_plan(
+        agent=agent,
+        plan=plan,
+        task=task,
+        session_id="s1",
+        plan_hash_fn=plan_hash_payload,
+        checkpoints=PlanLoopCheckpoints(),
+        cancellation_token=token,
+        step_verification=hook,
+    )
+
+    assert len(write_calls) == 1
+    assert target.read_text(encoding="utf-8") == "written"
+    assert result.cancelled is True
+    assert result.outcome.terminal_reason is TerminalReason.CANCELLED
+    assert result.outcome.is_full_done is False
+    assert result.steps[0].status == "failed"
+    assert result.steps[0].outcome.verification.outcome is VerificationOutcome.UNKNOWN
+    # The token was set by the bind-time describe (round-6 F1 gate),
+    # so the verifier skipped both checks: the content check never
+    # started, and the run was cancelled instead of published DONE.
+    assert describe_calls == [str(target)]
+    assert read_calls == []
+
+
+def test_plan_run_cancelled_during_step_verification_is_not_done(tmp_path) -> None:
+    # F1 (Codex round 8), executor half: the token is set DURING step
+    # verification (by the bind-time describe, round-6 F1 gate), but
+    # this hook is built WITHOUT the cancelled predicate — the old
+    # shape. The hook therefore evaluates both checks PASSED, yet the
+    # run must still come back CANCELLED: the executor re-checks its
+    # token after the hook returns and never publishes completed/DONE
+    # for a cancelled run. Pre-fix this published DONE.
+    token = asyncio.Event()
+    describe_calls: list[str] = []
+    read_calls: list[str] = []
+
+    class _CancellingReader(DesktopPostconditionReader):
+        def describe_file(self, path: str):
+            describe_calls.append(path)
+            token.set()
+            return super().describe_file(path)
+
+        def read_file(self, path: str):
+            read_calls.append(path)
+            return super().read_file(path)
+
+    target = tmp_path / "x.txt"
+    write_calls: list = []
+
+    def workspace_write(request):
+        write_calls.append(request)
+        target.write_text("written", encoding="utf-8")
+        return ToolResult.success({"output": "ok", "path": str(target)})
+
+    brain = ScriptedBrain([("workspace_write", {"path": str(target), "content": "written"})])
+    agent = FakePlanAgent(
+        brain=brain,
+        tools=[("workspace_write", workspace_write, "write", [])],
+    )
+    agent.set_session_context("s1", {"FS_DELETE_OVERWRITE", "FS_OUTSIDE_WORKSPACE"})
+    plan, task = _approved_plan(
+        [_step("step-1", "workspace_write", {"path": str(target), "content": "written"})]
+    )
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+    )
+    hook = make_step_verification_hook(
+        reader=_CancellingReader(security),
+        get_capability=agent.tool_registry.get_capability,
+    )
+
+    result = execute_approved_plan(
+        agent=agent,
+        plan=plan,
+        task=task,
+        session_id="s1",
+        plan_hash_fn=plan_hash_payload,
+        checkpoints=PlanLoopCheckpoints(),
+        cancellation_token=token,
+        step_verification=hook,
+    )
+
+    assert len(write_calls) == 1
+    assert target.read_text(encoding="utf-8") == "written"
+    assert result.cancelled is True
+    assert result.outcome.terminal_reason is TerminalReason.CANCELLED
+    assert result.outcome.is_full_done is False
+    assert result.steps[0].status == "failed"
+    assert result.steps[0].outcome.verification.outcome is VerificationOutcome.UNKNOWN
+    # Both checks DID evaluate here (the hook had no token to
+    # forward) — the cancellation is enforced by the executor
+    # re-check alone, which is exactly what this test isolates.
+    # describe runs 3x: binding gate + file_exists + file_content
+    # (the content checker describes first, then reads).
+    assert describe_calls == [str(target)] * 3
+    assert read_calls == [str(target)]

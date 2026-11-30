@@ -1090,6 +1090,33 @@ def _execute_remaining_steps(
                 cancelled=True,
             )
         verification = step_verification(step, loop_result) if step_verification else None
+        if cancellation_token is not None and cancellation_token.is_set():
+            # F1 (Codex round 8): the token may have been set after
+            # the step-start check but before or during
+            # step_verification — the hook had no cancellation wired
+            # in before this fix, and a canonical check runs up to
+            # 1800 s. The run must not publish completed/DONE for a
+            # cancelled run: same shape as the loop_result.cancelled
+            # branch above (and Auto's post-verification re-check,
+            # round-7 F3) — the step keeps its effects as a cancelled
+            # step, never done, and the computed verification is
+            # discarded. An already-running check still runs to its
+            # own timeout; the outcome after it is never DONE.
+            if loop_result.tool_calls:
+                done.append(
+                    _cancelled_step_execution(
+                        step=step, loop_result=loop_result, state_changing=step_changing
+                    )
+                )
+            return _finish_result(
+                plan_id=plan_id,
+                plan_hash=plan_hash,
+                plan_revision=plan_revision,
+                task_id=task_id,
+                steps=tuple(done),
+                any_state_changing=state_changing,
+                cancelled=True,
+            )
         # E05-T02: hook, построенный make_step_verification_hook, помнит
         # записи о вытесненных suggestions; plain-функции (T01) их не
         # несут — getattr с дефолтом, без изменения протокола hook'а.
