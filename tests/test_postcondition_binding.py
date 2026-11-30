@@ -27,6 +27,7 @@ import pytest
 from core.desktop_security import DesktopPathSecurity
 from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
 from core.postcondition_binding import (
+    _bind,
     bind_run_postconditions,
     bind_step_postconditions,
     make_step_verification_hook,
@@ -2201,3 +2202,206 @@ def test_plan_hook_custom_command_without_executor_stays_unknown(
         and "canonical check errored" in check.detail
         for check in verification.checks
     )
+
+
+# ---------------------------------------------------------------------------
+# Codex round 5 — one P1 + one P2 finding on e0285d0.
+# ---------------------------------------------------------------------------
+
+
+def test_suggest_move_to_undescribable_destination_drops_whole_candidate(
+    tmp_path: Path,
+) -> None:
+    # F1 (P1): the reader cannot describe the destination — the
+    # check would be INCONCLUSIVE, so no destination check is
+    # suggested (Q13). But for a move the file_absent(source) below
+    # used to survive on its own and give the step full DONE
+    # without the destination ever being checked: a rename to
+    # credentials.json is allowed by the workspace tool, but the
+    # reader keeps the credential-file ban, so the destination is
+    # suppressed while the source's absence passes. The whole move
+    # candidate is dropped instead: an unverifiable effect is
+    # UNVERIFIED, never DONE on the source's absence alone.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own, workspace_only=True)
+    source = own / "a.json"
+    source.write_text("{}", encoding="utf-8")
+    destination = own / "credentials.json"
+    destination.write_text("{}", encoding="utf-8")
+    source.unlink()
+    rename = suggest_postconditions(
+        tool_name="workspace_rename",
+        args={"old_path": str(source), "new_path": str(destination)},
+        result=ToolResult.success(
+            {"output": "ok", "old_path": str(source), "new_path": str(destination)},
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert rename == []
+    move = suggest_postconditions(
+        tool_name="workspace_move",
+        args={"from_path": str(source), "to_path": str(destination)},
+        result=ToolResult.success(
+            {"output": "ok", "from_path": str(source), "to_path": str(destination)},
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert move == []
+    # A copy already suggested nothing here (no source check) — it
+    # stays that way.
+    copy = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={"operation": "copy", "source": str(source), "destination": str(destination)},
+        result=ToolResult.success(
+            {"output": "ok", "source": str(source), "destination": str(destination)},
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert copy == []
+
+
+def test_suggest_move_to_describable_destination_still_suggests_both(
+    tmp_path: Path,
+) -> None:
+    # F1 control: the fix drops only the undescribable-destination
+    # case — a normal move still suggests both checks.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own, workspace_only=True)
+    source = own / "a.json"
+    source.write_text("{}", encoding="utf-8")
+    destination = own / "b.json"
+    destination.write_text("{}", encoding="utf-8")
+    source.unlink()
+    checks = suggest_postconditions(
+        tool_name="workspace_rename",
+        args={"old_path": str(source), "new_path": str(destination)},
+        result=ToolResult.success(
+            {"output": "ok", "old_path": str(source), "new_path": str(destination)},
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(checks) == ["file_exists", "file_absent"]
+    assert checks[0].params == FileExistsParams(path=str(destination))
+    assert checks[1].params == FileAbsentParams(path=str(source))
+
+
+def test_hook_move_to_undescribable_destination_is_not_done(tmp_path: Path) -> None:
+    # F1 at the hook level: the rename to credentials.json suggests
+    # no checks, so the hook returns None (legacy UNVERIFIED) —
+    # before the fix it returned a PASSED verification on
+    # file_absent(source) alone, i.e. DONE for a move whose
+    # destination was never checked.
+    agent, _state_root, workspace_root = _plan_hook_agent(tmp_path)
+    source = workspace_root / "a.json"
+    source.write_text("{}", encoding="utf-8")
+    destination = workspace_root / "credentials.json"
+    destination.write_text("{}", encoding="utf-8")
+    source.unlink()
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    loop = _loop(
+        _call(
+            "workspace_rename",
+            {"old_path": str(source), "new_path": str(destination)},
+            {"output": "ok", "old_path": str(source), "new_path": str(destination)},
+        )
+    )
+    assert hook({}, loop) is None
+
+
+def test_bind_step_rejects_aliased_duplicate_expected(tmp_path: Path) -> None:
+    # F2 (P2): the same file declared twice — once relative
+    # (x.txt), once absolute (<workspace>/x.txt). The validators
+    # see two different identities and pass them; after the join
+    # both are one subject, and the binder used to silently drop
+    # the second (DONE without checking part of the approved bar).
+    # The normalized bar is re-validated: a duplicate is rejected.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own)
+    absolute = str(own / "x.txt")
+    step = {
+        "expected_postconditions": [
+            _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+            _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=absolute)).to_json(),
+        ]
+    }
+    with pytest.raises(ValueError, match="повторяющийся subject"):
+        bind_step_postconditions(step=step, loop_result=_loop(), reader=reader)
+    # Two different files, one relative and one absolute: still fine.
+    honest = {
+        "expected_postconditions": [
+            _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+            _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="y.txt")).to_json(),
+        ]
+    }
+    bound = bind_step_postconditions(step=honest, loop_result=_loop(), reader=reader)
+    assert [check_identity(pc) for pc in bound] == [str(own / "x.txt"), str(own / "y.txt")]
+
+
+def test_bind_step_rejects_aliased_contradictory_expected(tmp_path: Path) -> None:
+    # F2 (P2): the same file declared with mutually exclusive
+    # kinds under two spellings — file_exists:x.txt +
+    # file_absent:<workspace>/x.txt. After normalization both are
+    # one path, and the bar used to be kept whole (a step that can
+    # never become DONE). Rejected after normalization.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own)
+    absolute = str(own / "x.txt")
+    step = {
+        "expected_postconditions": [
+            _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+            _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path=absolute)).to_json(),
+        ]
+    }
+    with pytest.raises(ValueError, match="взаимоисключающие"):
+        bind_step_postconditions(step=step, loop_result=_loop(), reader=reader)
+
+
+def test_bind_run_rejects_aliased_expected(tmp_path: Path) -> None:
+    # F2 in the direct-run twin: the same re-validation applies to
+    # caller-passed expected conditions.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own)
+    absolute = str(own / "x.txt")
+    expected = [
+        _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")),
+        _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path=absolute)),
+    ]
+    with pytest.raises(ValueError, match="взаимоисключающие"):
+        bind_run_postconditions(expected=expected, loop_result=_loop(), reader=reader)
+
+
+def test_compile_rejects_aliased_expected(tmp_path: Path) -> None:
+    # F2 at compile time: the plan is rejected before the runner
+    # starts, with the step named — the same alias the binder
+    # would catch mid-run. The raw (pre-normalization) checks
+    # cannot see it: the two spellings are different identities.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    absolute = str(own / "x.txt")
+    plan = dict(_CANONICAL_PLAN)
+    step = dict(_CANONICAL_PLAN["steps"][0])
+    step["expected_postconditions"] = [
+        _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json(),
+        _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path=absolute)).to_json(),
+    ]
+    plan["steps"] = [step]
+    with pytest.raises(ValueError, match="contradictory after path normalization"):
+        compile_plan_to_task_packet(
+            plan=plan, session_id="s1", trace_id="t1", workspace_root=str(own)
+        )
+
+
+def test_bind_raises_on_duplicate_expected_subject() -> None:
+    # F2 at the source of the silent drop: _bind kept the first
+    # expected of a subject and silently lost the second. It raises
+    # now — a duplicate expected subject is a broken bar, and the
+    # normalization re-check above is what normally catches it
+    # first; this pins the invariant where the finding named it.
+    first = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="/tmp/a.txt"))
+    second = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="/tmp/a.txt"))
+    with pytest.raises(ValueError, match="повторяющийся subject"):
+        _bind(expected=[first, second], browser_expected=[], suggested=[])

@@ -852,11 +852,13 @@ def find_contradictory_file_state(
     or ``None`` when the bar is consistent.
 
     Limitation, stated honestly: paths are compared after
-    ``os.path.normpath`` only — an absolute path and a relative alias
-    of the same file (``/workspace/x`` vs ``x``) are not caught here;
-    they normalize to one path only at bind time, against the
-    workspace root (``_normalize_expected_paths``), where the binder's
-    expected-first-wins rule keeps the first.
+    ``os.path.normpath`` only — an explicit ``~/`` spelling and an
+    absolute spelling of the same file (``~/x`` vs ``/home/u/x``)
+    are not caught here; the normalizer leaves ``~/`` alone by
+    design (the declarer said where to look). A relative alias
+    (``x``) and an absolute spelling (``<workspace>/x``) of one file
+    are caught after normalization — see
+    ``validate_expected_bar_after_normalization`` (F2, Codex round 5).
     """
     seen: dict[str, list[Postcondition]] = {}
     for pc in postconditions:
@@ -868,6 +870,102 @@ def find_contradictory_file_state(
                 return other, pc
         seen.setdefault(path, []).append(pc)
     return None
+
+
+def normalize_expected_file_path(path: str, *, workspace_root: str) -> str:
+    """Resolve one bare relative file path against the workspace root.
+
+    The shared join rule (F1, Codex round 2; F2, Codex round 5): a
+    workspace step declares its bar with the same relative path the
+    tool call used, and the tool resolves it against the managed
+    workspace — so the check must read the same file. Absolute and
+    explicit ``~/`` paths are left alone: the declarer said where to
+    look. ``normpath`` collapses ``..`` segments, so ``x/../x`` and
+    ``x`` are the same path after this call.
+    """
+    if os.path.isabs(path) or path == "~" or path.startswith("~/"):
+        return path
+    return os.path.normpath(os.path.join(workspace_root, path))
+
+
+def normalize_expected_file_paths(
+    postconditions: Sequence[Postcondition], *, workspace_root: str
+) -> list[Postcondition]:
+    """Resolve bare relative file paths in expected checks (one list).
+
+    Applies :func:`normalize_expected_file_path` to every file-path
+    kind (``file_exists``, ``file_content_matches``, ``file_absent``,
+    ``dir_exists``); every other kind passes through unchanged, and
+    every returned check is re-bound via ``with_revision()`` (its
+    params changed, so the old revision hash no longer covers it).
+    """
+    normalized: list[Postcondition] = []
+    for pc in postconditions:
+        params = pc.params
+        if isinstance(
+            params,
+            (FileExistsParams, FileContentMatchesParams, FileAbsentParams, DirExistsParams),
+        ):
+            joined = normalize_expected_file_path(params.path, workspace_root=workspace_root)
+            if joined != params.path:
+                pc = replace(pc, params=replace(params, path=joined)).with_revision()
+        normalized.append(pc)
+    return normalized
+
+
+def find_duplicate_expected_subject(
+    postconditions: Sequence[Postcondition],
+) -> tuple[Postcondition, Postcondition] | None:
+    """First pair of expected checks on the same subject, or ``None``.
+
+    Same shape as :func:`find_contradictory_file_state`, for the
+    other half of the bar: two entries with one ``(kind,
+    check_identity)`` are one check written twice. The binder used
+    to keep the first and silently lose the second (expected
+    first-wins) — a bar that claims two checks but evaluates one.
+    """
+    seen: dict[tuple[str, str], Postcondition] = {}
+    for pc in postconditions:
+        key = (pc.kind.value, check_identity(pc))
+        if key in seen:
+            return seen[key], pc
+        seen[key] = pc
+    return None
+
+
+def validate_expected_bar_after_normalization(
+    postconditions: Sequence[Postcondition],
+) -> None:
+    """Reject a normalized expected bar with a duplicate or a contradiction.
+
+    F2, Codex round 5: call AFTER relative paths are normalized
+    against the workspace root — a relative alias (``x.txt``) and an
+    absolute spelling (``<workspace>/x.txt``) of one file collide
+    only after the join, so the pre-normalization validators (which
+    see two different identities) pass them. After the join the bar
+    either silently loses the second same-kind entry (DONE without
+    checking part of the approved bar) or keeps mutually exclusive
+    kinds (a step that can never become DONE). Both are rejected
+    here, fail-closed, with the colliding pair named.
+    """
+    duplicate = find_duplicate_expected_subject(postconditions)
+    if duplicate is not None:
+        earlier, later = duplicate
+        raise ValueError(
+            "expected_postconditions содержит повторяющийся subject "
+            f"после нормализации путей: {earlier.kind.value}:"
+            f"{check_identity(earlier)} и {later.kind.value}:"
+            f"{check_identity(later)} — один файл объявлен дважды "
+            "(относительным и абсолютным путём)."
+        )
+    contradiction = find_contradictory_file_state(postconditions)
+    if contradiction is not None:
+        earlier, later = contradiction
+        raise ValueError(
+            "expected_postconditions содержит взаимоисключающие состояния "
+            f"пути {check_identity(later)} после нормализации путей: "
+            f"{check_name(earlier)} и {check_name(later)}."
+        )
 
 
 def _detail(text: str) -> str:

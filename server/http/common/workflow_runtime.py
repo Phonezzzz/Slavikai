@@ -34,6 +34,8 @@ from core.postconditions import (
     check_identity,
     check_name,
     find_contradictory_file_state,
+    find_duplicate_expected_subject,
+    normalize_expected_file_paths,
 )
 from core.run_contract import RunBudget
 from core.run_outcome import TerminalReason
@@ -517,6 +519,41 @@ def compile_plan_to_task_packet(
                     f"plan.steps[{index - 1}].expected_postconditions contradictory: "
                     f"{check_name(earlier)} и {check_name(later)} "
                     f"на пути {check_identity(later)}."
+                )
+            # F2 (Codex round 5): re-validate AFTER path
+            # normalization — a relative alias (``x.txt``) and an
+            # absolute spelling (``<workspace>/x.txt``) of one file
+            # collide only after the join against the session
+            # workspace root, so the raw checks above cannot see
+            # them. The binder re-checks at bind time against the
+            # reader's root (authoritative backstop — the root the
+            # checks actually read through); compile fails the plan
+            # early, before the runner starts, with the step named.
+            # The two roots are resolved from the same session at
+            # execution time; if they ever diverged, compile could
+            # over-reject a bar the binder would accept — fail
+            # closed, never a wrong verdict — and the binder still
+            # catches what compile misses.
+            normalized = normalize_expected_file_paths(
+                expected_postconditions, workspace_root=workspace_root
+            )
+            duplicate = find_duplicate_expected_subject(normalized)
+            if duplicate is not None:
+                earlier, later = duplicate
+                raise ValueError(
+                    f"plan.steps[{index - 1}].expected_postconditions duplicate subject "
+                    f"after path normalization: {earlier.kind.value}:"
+                    f"{check_identity(earlier)} и {later.kind.value}:"
+                    f"{check_identity(later)} — один файл объявлен дважды "
+                    "(относительным и абсолютным путём)."
+                )
+            normalized_contradiction = find_contradictory_file_state(normalized)
+            if normalized_contradiction is not None:
+                earlier, later = normalized_contradiction
+                raise ValueError(
+                    f"plan.steps[{index - 1}].expected_postconditions contradictory "
+                    f"after path normalization: {check_name(earlier)} и "
+                    f"{check_name(later)} на пути {check_identity(later)}."
                 )
             # F2 (Codex round 4): per-step limit at packet compile
             # time — the bound never reaches the runner.

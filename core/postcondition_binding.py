@@ -58,7 +58,12 @@ code on ``origin/main`` (the schema was written on an older base):
   (the new kind, E05-T02 round 2) instead — ``file_absent(source)``
   alone is no proof the move landed. A path the reader cannot
   describe suppresses that check too — a check known to be
-  INCONCLUSIVE is never suggested.
+  INCONCLUSIVE is never suggested — and for a move/rename an
+  undescribable destination drops the whole candidate (F1, Codex
+  round 5): ``file_absent(source)`` alone would certify the move
+  without the destination ever being checked (a rename to
+  ``credentials.json`` is allowed by the workspace tool, but the
+  reader keeps the credential-file ban).
 - expected checks declared with a bare relative file path (``x.txt``)
   are normalized against the reader's workspace root at bind time
   (F1, Codex round 2): the tool resolves the same path against the
@@ -98,6 +103,8 @@ from core.postconditions import (
     check_identity,
     check_name,
     collect_browser_state_facts,
+    normalize_expected_file_path,
+    validate_expected_bar_after_normalization,
 )
 from core.run_outcome import Verification
 from core.tool_loop import AgentToolLoopResult
@@ -257,11 +264,25 @@ def _suggest_transfer(
     # (fail-closed, same as the early return).
     described = _describe_safely(reader, destination)
     if described is None:
-        # The reader cannot describe the destination: the check would
-        # be INCONCLUSIVE, and a known-INCONCLUSIVE check is never
-        # suggested (Q13) — it would block a DONE the other evidence
-        # supports.
-        dest_kind: PostconditionKind | None = None
+        # F1 (Codex round 5): the reader cannot describe the
+        # destination — the check would be INCONCLUSIVE, and a
+        # known-INCONCLUSIVE check is never suggested (Q13). For a
+        # move/rename the file_absent(source) below would still be
+        # added, and on its own it can give the step full DONE
+        # without the destination ever being checked: a rename to
+        # credentials.json is allowed by the workspace tool, but the
+        # reader keeps the credential-file ban, so the destination
+        # is suppressed while the source's absence passes. Drop the
+        # whole move candidate instead: an unverifiable effect is
+        # UNVERIFIED, never DONE on the source's absence alone.
+        # Option (b) from the finding — keep a deliberately
+        # non-passing destination check — is rejected: it would
+        # reintroduce a known-INCONCLUSIVE suggestion, which this
+        # module forbids, and the verdict would hinge on an
+        # evaluation the binder already knows cannot run. A copy
+        # already suggests nothing here (it has no source check),
+        # so move/rename now match it.
+        return []
     elif described == (True, False):
         # A directory destination: file_exists is regular-file-only
         # and would FAIL a good move — suggest dir_exists instead
@@ -270,19 +291,18 @@ def _suggest_transfer(
         dest_kind = PostconditionKind.DIR_EXISTS
     else:
         dest_kind = PostconditionKind.FILE_EXISTS
-    if dest_kind is not None:
-        params: DirExistsParams | FileExistsParams = (
-            DirExistsParams(path=destination)
-            if dest_kind is PostconditionKind.DIR_EXISTS
-            else FileExistsParams(path=destination)
-        )
-        checks.append(
-            Postcondition(
-                kind=dest_kind,
-                params=params,
-                source=f"suggested:{tool_name}",
-            ).with_revision()
-        )
+    params: DirExistsParams | FileExistsParams = (
+        DirExistsParams(path=destination)
+        if dest_kind is PostconditionKind.DIR_EXISTS
+        else FileExistsParams(path=destination)
+    )
+    checks.append(
+        Postcondition(
+            kind=dest_kind,
+            params=params,
+            source=f"suggested:{tool_name}",
+        ).with_revision()
+    )
     if operation in {"move", "rename"}:
         source_described = _describe_safely(reader, source)
         if source_described is not None:
@@ -476,10 +496,22 @@ def _bind(
     Suggested conditions keep the LAST per subject (final-state
     semantics): a repeated effect on the same subject — a file
     rewritten, a service restarted — binds the check for the state
-    the last call produced. Expected and browser-declared conditions
-    keep first-wins: a contradictory declared bar is rejected at
-    validation, so it never reaches the binder. An identical
-    suggestion repeated is a no-op, not a replacement.
+    the last call produced. A duplicate EXPECTED subject is a broken
+    bar, not first-wins: the validators reject it, and the binder
+    raises instead of silently keeping the first (F2, Codex round
+    5 — a bar that claims two checks but evaluates one). A
+    contradictory declared bar is rejected at validation, so it
+    never reaches the binder; browser-declared conditions keep
+    first-wins (two identical browser declarations are one check).
+
+    Per-path eviction (F4): a later SUGGESTED file-state check
+    evicts an earlier SUGGESTED check on the same path whose kind
+    contradicts it — write-then-delete binds only file_absent, a
+    rename chain keeps only the final states. A suggestion that
+    contradicts an EXPECTED file-state check on the same path is
+    dropped instead: expected wins per PATH for file state, not
+    just per subject. Every eviction/drop is recorded in
+    ``superseded`` with a note, never silently lost.
 
     Per-path eviction (F4): a later SUGGESTED file-state check
     evicts an earlier SUGGESTED check on the same path whose kind
@@ -509,9 +541,19 @@ def _bind(
     covering: dict[tuple[str, str], Postcondition] = {}
     for pc in expected:
         key = _subject_key(pc)
-        if key not in covering:
-            covering[key] = pc
-            bound.append(pc)
+        if key in covering:
+            # F2 (Codex round 5): a duplicate expected subject is a
+            # broken bar — the validators reject it, and
+            # _normalize_expected_paths re-checks after path
+            # normalization. The binder never silently keeps the
+            # first and loses the second: a bar that claims two
+            # checks but evaluates one.
+            raise ValueError(
+                "expected_postconditions содержит повторяющийся subject: "
+                f"{pc.kind.value}:{check_identity(pc)}."
+            )
+        covering[key] = pc
+        bound.append(pc)
     for pc in browser_expected:
         key = _subject_key(pc)
         if key not in covering:
@@ -648,6 +690,24 @@ def _normalize_expected_paths(
     directory. Normalization happens here, in the trusted bind
     layer — never in ``submit_plan`` (Q9: the model never declares
     its own criteria, and it never re-bases them either).
+
+    Re-validation after normalization (F2, Codex round 5): a
+    relative alias (``x.txt``) and an absolute spelling
+    (``<workspace>/x.txt``) of one file collide only after the join,
+    so the pre-normalization validators — which see two different
+    identities — pass them. The normalized bar is re-checked for
+    duplicate subjects and contradictory file states here, fail
+    closed: without it ``_bind`` would silently drop the second
+    same-kind entry (DONE without checking part of the approved
+    bar) or keep mutually exclusive kinds (a step that can never
+    become DONE). This is the authoritative check — the workspace
+    root is known only at bind time (the edit-time surfaces have
+    no root, and an edit-time root could be narrowed later), so
+    they cannot normalize; ``compile_plan_to_task_packet``
+    re-checks early against the session root, and this layer
+    backstops it. An explicit ``~/`` spelling against an absolute
+    spelling of the same file is still not caught: the normalizer
+    leaves ``~/`` alone by design.
     """
     normalized: list[Postcondition] = []
     for pc in expected:
@@ -671,8 +731,9 @@ def _normalize_expected_paths(
             raise ValueError(
                 f"relative expected path {path!r} has no workspace root to resolve against"
             )
-        joined = os.path.normpath(os.path.join(str(root), path))
+        joined = normalize_expected_file_path(path, workspace_root=str(root))
         normalized.append(replace(pc, params=replace(params, path=joined)).with_revision())
+    validate_expected_bar_after_normalization(normalized)
     return normalized
 
 
