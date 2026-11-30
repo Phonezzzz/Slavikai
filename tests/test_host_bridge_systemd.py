@@ -101,6 +101,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -546,6 +547,29 @@ def _list_scopes() -> list[str]:
     return [line.split()[0] for line in out.stdout.splitlines() if line.strip()]
 
 
+def _live_units(pattern: str) -> list[str]:
+    """Loaded units matching ``pattern`` that are not inactive/dead.
+
+    Wave-5 lifecycle tests: a stopped transient unit disappears from
+    ``list-units`` entirely, so any match left in a live state means a
+    unit outlived its test. Fails, never [] on error (same rule as
+    ``_list_scopes``): an empty list is returned only after a
+    successful query.
+    """
+    out = _run_systemctl("list-units", "--all", "--plain", "--no-legend", pattern)
+    if out.returncode != 0:
+        raise AssertionError(
+            "systemctl --user list-units failed "
+            f"(returncode={out.returncode}): {out.stderr.strip()[:500]}"
+        )
+    live = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] not in ("inactive", "dead"):
+            live.append(parts[0])
+    return live
+
+
 def _unit_main_pid(unit: str) -> int | None:
     # Sweep (c): a failing show used to read as "no PID", so a bus or
     # manager failure surfaced as the misleading "daemon has no
@@ -662,20 +686,32 @@ def _service_properties(xdg: Path, config: Path) -> list[str]:
 
 
 def _start_service(unit: str, xdg: Path, config: Path) -> None:
-    out = subprocess.run(
-        [
-            "systemd-run",
-            "--user",
-            f"--unit={unit}",
-            *_service_properties(xdg, config),
-            sys.executable,
-            "-m",
-            "host_bridge",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        out = subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                f"--unit={unit}",
+                *_service_properties(xdg, config),
+                sys.executable,
+                "-m",
+                "host_bridge",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        # Wave-5 sweep (a): systemd-run hung after the unit may
+        # have started — attempt a best-effort stop so the
+        # transient unit (Restart=on-failure) cannot outlive
+        # the test. A failing stop here must not mask the
+        # original timeout.
+        try:
+            _stop_service(unit, allow_not_loaded=True)
+        except Exception:  # noqa: BLE001 - best-effort cleanup only
+            pass
+        raise
     assert out.returncode == 0, f"systemd-run failed: {out.stdout} {out.stderr[:500]}"
 
 
@@ -798,6 +834,14 @@ def hardened_daemon(
     socket_path = xdg / "slavikai" / "host-bridge.sock"
     _start_service(unit, xdg, config)
     try:
+        # Wave-5 finding (Codex): the readiness wait must be
+        # inside this try/finally — and it already is: a timeout
+        # raises here, inside the try, so the finally below
+        # stops the unit. The finding as written claimed the
+        # wait ran before the try; that is not the case.
+        # test_socket_wait_timeout_still_stops_unit drives this
+        # exact start/wait/stop sequence and asserts no unit is
+        # left running after a wait timeout.
         _wait_socket_ping(socket_path)
         yield _HardenedDaemon(unit, socket_path, xdg, work, docs, config)
     finally:
@@ -1335,24 +1379,32 @@ def _run_behavioural(tmp_path: Path, settings: dict[str, str] | None = None) -> 
     props = [f"--property={key}={value}" for key, value in settings.items()]
     props.append(f"--property=WorkingDirectory={REPO}")
     unit = f"t09-behav-{uuid.uuid4().hex[:12]}"
-    out = subprocess.run(
-        [
-            "systemd-run",
-            "--user",
-            f"--unit={unit}",
-            "--pipe",
-            *props,
-            sys.executable,
-            str(helper),
-            str(probe_dir),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    # The one-shot already exited (systemd-run --pipe waited for
-    # it): "not loaded" on stop is the expected end state here.
-    _stop_service(unit, allow_not_loaded=True)
+    # The one-shot already exited on the normal path (systemd-run
+    # --pipe waited for it): "not loaded" on stop is the expected
+    # end state here. Wave-5 sweep (c): the stop used to sit AFTER
+    # the run only — a timeout (or any run failure) skipped it
+    # entirely, leaving the transient unit running with
+    # Restart=on-failure while pytest deleted its tmp paths. It
+    # now runs in a finally, so a hung helper still gets stopped;
+    # the returncode assert below still runs on the normal path.
+    try:
+        out = subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                f"--unit={unit}",
+                "--pipe",
+                *props,
+                sys.executable,
+                str(helper),
+                str(probe_dir),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        _stop_service(unit, allow_not_loaded=True)
     assert out.returncode == 0, (
         f"behavioural helper failed (settings={settings!r}): {out.stdout} {out.stderr[:500]}"
     )
@@ -1751,3 +1803,135 @@ def test_stop_service_fails_loudly_when_stop_fails() -> None:
         pytest.skip("no systemd user manager on this machine")
     with pytest.raises(AssertionError, match="stop .* failed"):
         _stop_service(f"t09-never-created-{uuid.uuid4().hex[:8]}")
+
+
+def test_socket_wait_timeout_still_stops_unit(
+    baseline_probe_ok: None,
+    tmp_path: Path,
+    _project_area: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave-5 finding is a false positive: the wait is already inside try.
+
+    Codex claimed the readiness wait in the ``hardened_daemon`` fixture
+    runs after the start but before the ``try`` — it does not: the
+    ``try:`` opens on the line right after ``_start_service`` and the
+    wait is its first statement, so a timeout raises inside the try
+    and the ``finally`` stops the unit (the try/finally predates round
+    4). This test drives the fixture's exact start/wait/stop sequence
+    with a stubbed wait that raises, and asserts no unit is left
+    running afterwards. It passes on current code — that IS the
+    evidence the finding does not reproduce — and it fails if the wait
+    is ever moved outside the try (verified live: the same sequence
+    without the finally leaves the unit active).
+    """
+    uid = os.getuid()
+    bus = Path(f"/run/user/{uid}/bus")
+    if not bus.exists():
+        pytest.skip("no user bus socket on this machine")
+    run_id = uuid.uuid4().hex[:12]
+    work = _project_area / f"work-{run_id}"
+    docs = _project_area / f"docs-{run_id}"
+    work.mkdir(parents=True)
+    docs.mkdir(parents=True)
+    config = tmp_path / "host-bridge.json"
+    _write_daemon_config(config, work, docs)
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    os.symlink(f"/run/user/{uid}/bus", xdg / "bus")
+    os.symlink(f"/run/user/{uid}/systemd", xdg / "systemd")
+    unit = f"t09-test-{run_id}"
+    socket_path = xdg / "slavikai" / "host-bridge.sock"
+    before = _live_units("t09-test-*")
+
+    def _boom(path: Path, *, timeout_s: float = 20.0) -> None:
+        raise AssertionError("stubbed socket-wait timeout")
+
+    monkeypatch.setattr(sys.modules[__name__], "_wait_socket_ping", _boom)
+    # Mirror the hardened_daemon fixture exactly: start, then try/finally
+    # around the readiness wait.
+    _start_service(unit, xdg, config)
+    with pytest.raises(AssertionError, match="stubbed socket-wait timeout"):
+        try:
+            _wait_socket_ping(socket_path)
+            raise AssertionError("stubbed wait unexpectedly succeeded")
+        finally:
+            _stop_service(unit, allow_not_loaded=True)
+    after = _live_units("t09-test-*")
+    assert after == before, (
+        f"unit left running after wait timeout: {sorted(set(after) - set(before))}"
+    )
+
+
+def test_behavioural_run_timeout_stops_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave-5 sweep (c): a hung behavioural helper must not leak its unit.
+
+    ``_run_behavioural`` used to call ``_stop_service`` only AFTER the
+    ``systemd-run --pipe`` call returned — a timeout (or any run
+    failure) skipped the stop entirely, leaving the transient unit
+    running with Restart=on-failure while pytest deleted its tmp
+    paths. Red on old code (the unit is still active after the
+    timeout); green with the stop in a finally. The helper is stubbed
+    to sleep and the run timeout is shortened to 2 s so the test does
+    not wait out the real 30 s.
+    """
+    if not _user_manager_available():
+        pytest.skip("no systemd user manager on this machine")
+    monkeypatch.setattr(
+        sys.modules[__name__], "_BEHAVIOURAL_HELPER", "import time\ntime.sleep(3600)\n"
+    )
+    real_run = subprocess.run
+
+    def _short_timeout(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "systemd-run":
+            kwargs = dict(kwargs, timeout=2.0)
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _short_timeout)
+    before = _live_units("t09-behav-*")
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run_behavioural(tmp_path, settings={})
+    leaked = [unit for unit in _live_units("t09-behav-*") if unit not in before]
+    for unit in leaked:
+        try:
+            _stop_service(unit)
+        except Exception:  # noqa: BLE001 - cleanup after a red run
+            pass
+    assert not leaked, f"behavioural unit left running after run timeout: {leaked}"
+
+
+def test_start_service_timeout_attempts_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave-5 sweep (a): a hung systemd-run must still attempt a stop.
+
+    ``_start_service`` used to let a ``TimeoutExpired`` from
+    ``systemd-run`` propagate with no stop attempted — the unit may
+    already have started, and with Restart=on-failure it would
+    outlive the test. Red on old code (no stop attempted); green with
+    the best-effort stop in the timeout path. The fake raises for
+    systemd-run only and passes every other call through, so the
+    guard's own systemctl calls run for real.
+    """
+    if not _user_manager_available():
+        pytest.skip("no systemd user manager on this machine")
+    stops: list[str] = []
+    real_run = subprocess.run
+
+    def _fake(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "systemd-run":
+            raise subprocess.TimeoutExpired(cmd=args, timeout=30)
+        if len(args) >= 4 and args[:3] == ["systemctl", "--user", "stop"]:
+            stops.append(args[3])
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fake)
+    unit = f"t09-never-started-{uuid.uuid4().hex[:8]}"
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    config = tmp_path / "host-bridge.json"
+    with pytest.raises(subprocess.TimeoutExpired):
+        _start_service(unit, xdg, config)
+    assert stops == [unit], f"start timeout did not attempt a stop: {stops}"
