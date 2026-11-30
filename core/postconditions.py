@@ -506,7 +506,13 @@ class CustomCommandParams:
     the reader supplies the one the trusted layer captured at run
     start (F2, PR #211 round 3) — never a hash the model declared
     (schema Q9); with no trusted hash at all the check stays UNKNOWN
-    instead of executing an unpinned criterion.
+    instead of executing an unpinned criterion. A params hash that
+    differs from the run-start capture is REJECTED by the reader
+    (F1, PR #211 round 13): the hash is a runtime-captured fact, not
+    a declaration the caller may supply — a step that replaces the
+    Makefile and declares the new file's hash must never verify DONE
+    on its own criterion. A params hash equal to the capture behaves
+    exactly like no hash.
     """
 
     argv: tuple[str, ...]

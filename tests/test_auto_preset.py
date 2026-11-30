@@ -1197,6 +1197,106 @@ def test_auto_run_with_t02_suggested_checks_is_completed(tmp_path, monkeypatch):
     assert {"file_exists", "file_content_matches"} <= names
 
 
+def test_auto_run_overwrite_transfer_without_typed_verdict_is_not_done(tmp_path, monkeypatch):
+    # F2 (Codex round 13), Auto twin of the desktop test: an
+    # overwrite-transfer into an existing destination suggests no
+    # typed check, and the canonical verifier (make check) still
+    # passes — without an explicit UNKNOWN typed result the run
+    # would publish DONE for a transfer whose content was never
+    # proven.
+    from core.desktop_security import DesktopPathSecurity
+    from core.run_outcome import VerificationOutcome
+    from tests.test_tool_call_cap import BatchBrain
+    from tools.postcondition_readers import DesktopPostconditionReader
+
+    source = tmp_path / "source.txt"
+    source.write_text("new content", encoding="utf-8")
+    destination = tmp_path / "destination.txt"
+    destination.write_text("old content", encoding="utf-8")
+    (tmp_path / "Makefile").write_text("check:\n\ttrue\n", encoding="utf-8")
+    brain = BatchBrain(
+        [
+            [
+                ToolCall(
+                    id="transfer-1",
+                    name="desktop_file_transfer",
+                    arguments={
+                        "operation": "copy",
+                        "source": str(source),
+                        "destination": str(destination),
+                        "overwrite": True,
+                    },
+                )
+            ]
+        ]
+    )
+    agent, _ = _t02_auto_agent(tmp_path, monkeypatch, brain)
+    # The canonical verifier (make check) must really run and pass:
+    # without a qualified workspace executor _verify_after_loop
+    # returns unavailable (ERROR) and the run stops FAILED_VERIFIER
+    # before the typed channel is even reached. Same qualified
+    # fixture as the plan-hook tests (fake command executor, exit 0).
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from core.managed_workspace import WorkspaceAccess
+    from core.workspace_python_execution import (
+        RootlessCommandExecutor,
+        RootlessPythonExecutor,
+    )
+    from shared.workspace_binding import WorkspaceBinding
+    from tests.test_postconditions import _FakeCommandExecutor
+
+    fake_cmd = _FakeCommandExecutor()
+    monkeypatch.setattr(
+        RootlessCommandExecutor,
+        "from_python_executor",
+        classmethod(lambda cls, executor: fake_cmd),
+    )
+    access = MagicMock(spec=WorkspaceAccess)
+    access.workspace = SimpleNamespace(root=tmp_path)
+    access.bind.return_value = WorkspaceBinding(
+        workspace_id="ws-1",
+        principal_id="test-principal",
+        session_id="session-test",
+        revision="r1",
+        environment_revision="env-1",
+    )
+    agent._workspace_access = access
+    agent._workspace_executor = MagicMock(spec=RootlessPythonExecutor)
+
+    def transfer(request):
+        return ToolResult.success(
+            {
+                "output": "ok",
+                "source": str(source),
+                "destination": str(destination),
+                "operation": "copy",
+                "destination_existed": True,
+                "destination_is_dir": False,
+            }
+        )
+
+    agent.tool_registry.register(
+        "desktop_file_transfer",
+        transfer,
+        capability="write",
+        description="test transfer",
+    )
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+    )
+    outcome = auto_preset.AutoPresetRunner(agent, workspace_root=tmp_path).run(
+        "copy the file over the existing destination",
+        postcondition_reader=DesktopPostconditionReader(security),
+    )
+
+    assert outcome.canonical_outcome is not None
+    assert not outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+
+
 def test_auto_run_defaults_reader_from_parent_security(tmp_path, monkeypatch):
     # F1 (Codex), Auto twin of the desktop test: the real user auto
     # path (handle_auto_command) passed no reader, so a successful

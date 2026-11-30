@@ -40,6 +40,7 @@ from core.run_outcome import (
     VerificationOutcome,
     outcome_from_loop_result,
     outcome_from_mwv,
+    unverified_effects_verification,
 )
 from core.tool_loop import AgentToolLoopResult, ExecutedToolCall
 from llm.brain_base import Brain
@@ -226,6 +227,21 @@ def test_state_changing_task_without_confirmed_postcondition_is_not_done() -> No
     assert failed_outcome.is_full_done is False
     assert failed_outcome.ui_label == "FAILED"
     assert failed_outcome.communication_class == "final_failure"
+
+
+def test_unverified_effects_verification_is_explicit_unknown() -> None:
+    # F2 (Codex round 13): a dropped effect is an explicit UNKNOWN
+    # typed result — never a pass, never silent. One check per
+    # dropped reason, named so the runner can show WHY nothing was
+    # proven.
+    verification = unverified_effects_verification(
+        ["desktop_file_transfer to /tmp/a.txt: destination pre-existed"]
+    )
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    assert verification.source == "postconditions"
+    assert [check.name for check in verification.checks] == ["unverified_effect"]
+    assert verification.checks[0].passed is False
+    assert "/tmp/a.txt" in verification.checks[0].detail
 
 
 def test_state_changing_task_with_passed_postcondition_is_done() -> None:

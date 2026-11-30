@@ -396,18 +396,25 @@ def _canonical_check_callback(
     which enforces the criterion hash itself) — never an arbitrary
     shell.
 
-    The criterion hash (F2, PR #211 round 3) is resolved per call:
-    the check's own ``criterion_sha256`` when present, else the
-    hash captured at run start (``captured_criterion_sha256``). With
-    neither, the check never executes — it returns
-    ``sandbox_verification_unavailable`` (UNKNOWN), so an approved
-    ``custom_command`` without a trusted hash cannot pass a replaced
-    Makefile. When the run-start read rejected the Makefile
-    (``criterion_rejected``), the callback returns an explicit
-    ``verifier_criterion_rejected`` ERROR instead — the same rule as
-    Auto's ``_verify_after_loop``. The model never supplies the hash
-    (schema Q9): the pin comes only from the trusted capture or a
-    resume checkpoint.
+    The criterion hash (F2, PR #211 round 3; F1, round 13) is the
+    hash captured at run start (``captured_criterion_sha256``) — or
+    the pin a resume checkpoint carried over. A check-supplied
+    ``criterion_sha256`` is accepted ONLY when it equals the
+    capture; a different hash — or any hash when nothing was
+    captured — is a substitution attempt and the check never
+    executes: it returns ``sandbox_verification_unavailable``
+    (UNKNOWN), so an approved ``custom_command`` cannot pass a
+    Makefile the plan itself replaced. With neither hash the check
+    never executes either. When the run-start read rejected the
+    Makefile (``criterion_rejected``), the callback returns an
+    explicit ``verifier_criterion_rejected`` ERROR instead — the
+    same rule as Auto's ``_verify_after_loop``. The model never
+    supplies the hash (schema Q9): the pin comes only from the
+    trusted capture or a resume checkpoint. The distinction matters
+    for the rest of the expected payload: the criterion hash is a
+    runtime-captured FACT, like a process ``create_time`` — while
+    the other expected fields are a BAR the caller declares and the
+    checker evaluates fresh against live state.
 
     The workspace binding (F5, PR #211 round 3) is obtained and
     re-verified inside the callback, after the effect — never
@@ -442,10 +449,19 @@ def _canonical_check_callback(
         return None
 
     def callback(criterion_sha256: str | None) -> VerificationResult:
-        # F2: the effective hash is the check's own pin when present,
-        # else the run-start capture. Neither means no trusted
-        # criterion — never execute a possibly replaced Makefile.
-        effective = criterion_sha256 if criterion_sha256 is not None else captured_criterion_sha256
+        # F1 (Codex round 13): the criterion hash is a
+        # runtime-captured fact, not a declaration the caller may
+        # supply. A check-supplied hash that differs from the
+        # run-start capture — or any check-supplied hash when
+        # nothing was captured — is a substitution attempt: never
+        # execute a criterion the plan itself could have planted (a
+        # step can replace the Makefile via workspace_run and declare
+        # the new file's hash). Return the unavailable fallback
+        # (UNKNOWN) instead. A matching hash behaves exactly like no
+        # hash: the effective pin is always the capture.
+        if criterion_sha256 is not None and criterion_sha256 != captured_criterion_sha256:
+            return sandbox_verification_unavailable(list(CANONICAL_CHECK_COMMAND))
+        effective = captured_criterion_sha256
         if effective is None:
             if criterion_rejected:
                 return VerificationResult(

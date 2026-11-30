@@ -65,7 +65,7 @@ from core.mwv.verifier_runtime import (
     is_repo_workspace,
 )
 from core.mwv.verifier_summary import extract_verifier_excerpt
-from core.postcondition_binding import bind_run_postconditions
+from core.postcondition_binding import bind_run_postconditions_detailed
 from core.postconditions import (
     Postcondition,
     PostconditionReader,
@@ -78,7 +78,9 @@ from core.run_outcome import (
     TerminalReason,
     Verification,
     combine_verification_results,
+    combine_verifications,
     outcome_from_loop_result,
+    unverified_effects_verification,
 )
 from core.skills.index import SkillResolution
 from core.skills.runtime import skill_run_metadata, skill_run_report
@@ -684,15 +686,15 @@ class AutoPresetRunner:
             # no typed checks (same rule as the desktop run).
             typed_verification = None
             if not loop_result.cancelled:
-                bound = bind_run_postconditions(
+                binding = bind_run_postconditions_detailed(
                     expected=expected_postconditions,
                     loop_result=loop_result,
                     get_capability=self.parent.tool_registry.get_capability,
                     reader=bound_reader,
                 )
-                if bound:
+                if binding.bound:
                     typed_verification = VerifierRuntime().verify_postconditions(
-                        bound,
+                        list(binding.bound),
                         bound_reader,
                         browser_facts=collect_browser_state_facts(
                             [item.result for item in loop_result.tool_calls]
@@ -700,6 +702,24 @@ class AutoPresetRunner:
                         cancelled=(
                             cancellation_token.is_set if cancellation_token is not None else None
                         ),
+                    )
+                if binding.dropped:
+                    # F1 (Codex round 13): an effect the binder
+                    # dropped (a real replacement, an over-cap
+                    # write, a malformed result) is an explicit
+                    # UNKNOWN typed result — never an empty
+                    # suggestion list the canonical verifier reads
+                    # as "no objection". The UNKNOWN joins the
+                    # evaluated checks (FAILED wins, then UNKNOWN),
+                    # so the run cannot become DONE on the
+                    # canonical verifier alone. A cancellation
+                    # during typed verification is handled by the
+                    # check below, which discards typed_verification.
+                    typed_verification = combine_verifications(
+                        [
+                            typed_verification,
+                            unverified_effects_verification(binding.dropped),
+                        ]
                     )
             if loop_result.cancelled or (
                 cancellation_token is not None and cancellation_token.is_set()

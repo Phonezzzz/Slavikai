@@ -29,6 +29,7 @@ from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
 from core.postcondition_binding import (
     _bind,
     bind_run_postconditions,
+    bind_run_postconditions_detailed,
     bind_step_postconditions,
     make_step_verification_hook,
     suggest_postconditions,
@@ -2612,6 +2613,90 @@ def test_plan_hook_custom_command_expected_uses_canonical_executor(
     assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), pinned)]
 
 
+def _canonical_expected_step_with_hash(pin: str) -> dict:
+    return {
+        "expected_postconditions": [
+            _bound(
+                PostconditionKind.CUSTOM_COMMAND,
+                CustomCommandParams(argv=tuple(CANONICAL_CHECK_COMMAND), criterion_sha256=pin),
+            ).to_json()
+        ]
+    }
+
+
+def test_plan_hook_custom_command_expected_hash_must_match_captured_pin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F1 (Codex round 13): the criterion hash is a runtime-captured
+    # fact, not a declaration the caller may supply. The step
+    # replaces the Makefile via workspace_run, then declares an
+    # expected custom_command carrying the NEW file's hash — the
+    # executor must use the hash captured before the effect, so the
+    # substituted criterion never executes and the check stays
+    # UNKNOWN (never DONE on a criterion the plan itself planted).
+    agent, fake_cmd = _qualified_plan_hook_agent(monkeypatch, tmp_path)
+    root = Path(agent._workspace_access.workspace.root)
+    original = b"check:\n\ttest -f result.txt\n"
+    (root / "Makefile").write_bytes(original)
+    pinned = hashlib.sha256(original).hexdigest()
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    assert getattr(hook, "captured_criterion_sha256", None) == pinned
+    # The effect: the step replaces the Makefile with a weakened one.
+    weakened = b"check:\n\ttrue\n"
+    (root / "Makefile").write_bytes(weakened)
+    weakened_hash = hashlib.sha256(weakened).hexdigest()
+    assert weakened_hash != pinned
+    loop = _loop(
+        _call(
+            "workspace_run",
+            {"command": "cp Makefile.weak Makefile"},
+            {"output": "ok"},
+        )
+    )
+    verification = hook(_canonical_expected_step_with_hash(weakened_hash), loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    # The canonical check never ran against the substituted hash.
+    assert fake_cmd.calls == []
+
+
+def test_plan_hook_custom_command_expected_hash_matching_pin_evaluates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Control for F1 (round 13): a check-supplied hash that EQUALS
+    # the run-start capture is harmless — it behaves exactly like
+    # no hash, and the check evaluates normally.
+    agent, fake_cmd = _qualified_plan_hook_agent(monkeypatch, tmp_path)
+    root = Path(agent._workspace_access.workspace.root)
+    makefile = b"check:\n\ttrue\n"
+    (root / "Makefile").write_bytes(makefile)
+    pinned = hashlib.sha256(makefile).hexdigest()
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    verification = hook(_canonical_expected_step_with_hash(pinned), _loop())
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+    assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), pinned)]
+
+
+def test_plan_hook_custom_command_hash_without_capture_stays_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F1 (Codex round 13): with no trusted hash captured at run
+    # start, a check-supplied hash has nothing to match against —
+    # it is a substitution with no anchor, so the check stays
+    # UNKNOWN and never executes an unpinned criterion.
+    agent, fake_cmd = _qualified_plan_hook_agent(monkeypatch, tmp_path)
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    assert getattr(hook, "captured_criterion_sha256", None) is None
+    verification = hook(_canonical_expected_step_with_hash("0" * 64), _loop())
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    assert fake_cmd.calls == []
+
+
 def test_plan_hook_exposes_captured_criterion_hash(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -4406,6 +4491,194 @@ def test_suggest_transfer_without_trusted_type_suggests_nothing() -> None:
     )
 
 
+def _overwrite_transfer_loop(
+    *,
+    destination_existed: bool | None,
+    destination_is_dir: bool | None = False,
+) -> AgentToolLoopResult:
+    data: dict[str, object] = {
+        "output": "ok",
+        "source": "/tmp/old.txt",
+        "destination": "/tmp/a.txt",
+        "operation": "copy",
+    }
+    if destination_existed is not None:
+        data["destination_existed"] = destination_existed
+    if destination_is_dir is not None:
+        data["destination_is_dir"] = destination_is_dir
+    return _loop(
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            data,  # type: ignore[arg-type]
+        )
+    )
+
+
+def test_bind_run_dropped_overwrite_transfer_to_existing_destination() -> None:
+    # F2 (Codex round 13): an overwrite-transfer to a pre-existing
+    # destination drops its candidate — and the drop itself is now
+    # reported: the binding carries the dropped reason, so the
+    # runner can return an explicit UNKNOWN instead of an empty
+    # suggestion list the legacy channel reads as "no objection".
+    binding = bind_run_postconditions_detailed(
+        loop_result=_overwrite_transfer_loop(destination_existed=True),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert binding.bound == ()
+    assert len(binding.dropped) == 1
+    assert "/tmp/a.txt" in binding.dropped[0]
+
+
+def test_bind_run_dropped_over_cap_write_to_existing_file() -> None:
+    # F2 (round 13, sweep): the round-9 over-cap drop gets the same
+    # signal — a write whose exact content cannot be verified is an
+    # unverified effect, not an empty suggestion.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "workspace_write",
+                {"path": "/tmp/a.txt", "content": big},
+                {"output": "ok", "path": "/tmp/a.txt", "existed": True},
+            )
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert binding.bound == ()
+    assert len(binding.dropped) == 1
+
+
+def test_bind_run_dropped_malformed_transfer() -> None:
+    # A successful transfer whose result carries no destination
+    # cannot be described at all — the effect is unverified.
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "desktop_file_transfer",
+                {"operation": "copy", "source": "/tmp/old.txt"},
+                {"output": "ok", "source": "/tmp/old.txt", "operation": "copy"},
+            )
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert binding.bound == ()
+    assert len(binding.dropped) == 1
+
+
+def test_bind_run_dropped_unreadable_launch_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A launch whose liveness the reader cannot probe (the probe
+    # raises) is an unverified effect: the process may or may not
+    # be running, and no check can tell.
+    reader = _reader()
+
+    def _denied(pid: int) -> tuple[bool, float | None]:
+        raise PermissionError("probe denied")
+
+    monkeypatch.setattr(reader, "os_process_running", _denied)
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "desktop_process",
+                {"operation": "launch", "argv": ["/bin/true"]},
+                {"pid": 4242, "create_time": 1710000000.0, "operation": "launch"},
+            )
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert binding.bound == ()
+    assert len(binding.dropped) == 1
+
+
+def test_bind_run_fresh_overwrite_transfer_reports_no_drop() -> None:
+    # Control: a fresh overwrite destination keeps its existence
+    # check — nothing was dropped, nothing is unverified.
+    binding = bind_run_postconditions_detailed(
+        loop_result=_overwrite_transfer_loop(destination_existed=False),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert binding.dropped == ()
+    assert [pc.kind.value for pc in binding.bound] == ["file_exists"]
+
+
+def test_bind_run_dry_run_patch_reports_no_drop() -> None:
+    # Control: a dry run changed nothing — no effect, no drop.
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "workspace_patch",
+                {"path": "/tmp/a.txt", "dry_run": True},
+                {"output": "ok", "path": "/tmp/a.txt", "dry_run": True},
+            )
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert binding.bound == ()
+    assert binding.dropped == ()
+
+
+def test_bind_run_credential_path_write_reports_no_drop(tmp_path: Path) -> None:
+    # Control (F1, round 6 — deliberate scope exclusion): a write
+    # to a path the reader cannot describe (a credential name
+    # inside the workspace) drops the candidate WITHOUT reporting
+    # it. The drop exists so the canonical verifier's PASSED verdict
+    # can stand for a correct run; reporting the drop as UNKNOWN
+    # would reintroduce the exact problem round 6 fixed.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own, workspace_only=True)
+    target = own / "credentials.json"
+    target.write_text("{}", encoding="utf-8")
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "workspace_write",
+                {"path": str(target), "content": "{}"},
+                {"output": "ok", "path": str(target)},
+            )
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert binding.bound == ()
+    assert binding.dropped == ()
+
+
+def test_bind_run_systemd_enable_reports_no_drop() -> None:
+    # Control: enable/disable has no check kind — an uncovered
+    # operation class, not a dropped candidate. Documented gap.
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "desktop_systemd",
+                {"operation": "enable", "unit": "app.service"},
+                {
+                    "output": "ok",
+                    "unit": "app.service",
+                    "operation": "enable",
+                    "active_state": "inactive",
+                },
+            )
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert binding.bound == ()
+    assert binding.dropped == ()
+
+
 def test_hook_transfer_substituted_destination_is_not_done() -> None:
     # F1 (Codex round 12) at the hook level: a directory is moved,
     # then replaced by a regular file before binding. The binder
@@ -4434,6 +4707,82 @@ def test_hook_transfer_substituted_destination_is_not_done() -> None:
     assert verification is not None
     assert verification.outcome is VerificationOutcome.FAILED
     assert any(check.name == "dir_exists:/tmp/dir" for check in verification.checks)
+
+
+def test_hook_overwrite_transfer_without_typed_verdict_is_unknown() -> None:
+    # F2 (Codex round 13) at the hook level: an overwrite-transfer
+    # to a pre-existing destination suggests no check — but the step
+    # must NOT come back with no verification at all. The dropped
+    # effect surfaces as an explicit UNKNOWN verification, so the
+    # step cannot become DONE on the legacy channel alone.
+    hook = make_step_verification_hook(reader=_reader(), get_capability=_capability)
+    loop = _loop(
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+                "destination_existed": True,
+                "destination_is_dir": False,
+            },
+        )
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    assert any(check.name == "unverified_effect" for check in verification.checks)
+    assert any("/tmp/a.txt" in check.detail for check in verification.checks)
+
+
+def test_hook_fresh_overwrite_transfer_still_verifies() -> None:
+    # Control: the same transfer to a FRESH destination keeps its
+    # existence check and verifies normally.
+    hook = make_step_verification_hook(reader=_reader(), get_capability=_capability)
+    loop = _loop(
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+                "destination_existed": False,
+                "destination_is_dir": False,
+            },
+        )
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+
+
+def test_hook_read_only_step_returns_none() -> None:
+    # Sweep (b), round 13: a step with no state-changing call has
+    # nothing to verify — the hook returns None, and plan_execute
+    # maps that to not-applicable (never a pass on an effect).
+    hook = make_step_verification_hook(reader=_reader(), get_capability=_capability)
+    loop = _loop(
+        _call(
+            "desktop_file_read",
+            {"path": "/tmp/a.txt"},
+            {"output": "written", "path": "/tmp/a.txt"},
+        )
+    )
+    assert hook({}, loop) is None
 
 
 def test_suggest_systemd_unit_from_result() -> None:

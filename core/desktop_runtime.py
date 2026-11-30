@@ -13,7 +13,7 @@ from typing import Protocol, TypeVar
 from core.approval_policy import ApprovalRequired
 from core.mwv.models import VerificationResult, VerificationStatus
 from core.mwv.verifier_runtime import VerifierRuntime, desktop_last_state_change_succeeded
-from core.postcondition_binding import bind_run_postconditions
+from core.postcondition_binding import bind_run_postconditions_detailed
 from core.postconditions import (
     Postcondition,
     PostconditionReader,
@@ -25,7 +25,9 @@ from core.run_outcome import (
     RunOutcome,
     Verification,
     combine_verification_results,
+    combine_verifications,
     outcome_from_loop_result,
+    unverified_effects_verification,
 )
 from core.tool_gateway import ToolGateway
 from core.tool_loop import (
@@ -628,15 +630,15 @@ class DesktopRuntime:
         # with no declared bar still gets its write verified.
         typed_verification = None
         if not loop_result.cancelled:
-            bound = bind_run_postconditions(
+            binding = bind_run_postconditions_detailed(
                 expected=postconditions,
                 loop_result=loop_result,
                 get_capability=self.parent.tool_registry.get_capability,
                 reader=postcondition_reader,
             )
-            if bound:
+            if binding.bound:
                 typed_verification = self.verifier.verify_postconditions(
-                    bound,
+                    list(binding.bound),
                     postcondition_reader,
                     browser_facts=collect_browser_state_facts(
                         [result for _, _, result in observations]
@@ -661,6 +663,22 @@ class DesktopRuntime:
                     # timeout; the outcome after it is never DONE.
                     typed_verification = None
                     loop_result = replace(loop_result, cancelled=True)
+            if binding.dropped and not loop_result.cancelled:
+                # F1 (Codex round 13): an effect the binder dropped
+                # (a real replacement, an over-cap write, a malformed
+                # result) is an explicit UNKNOWN typed result — never
+                # an empty suggestion list the legacy channel reads
+                # as "no objection". The UNKNOWN joins the evaluated
+                # checks (FAILED wins, then UNKNOWN), so the run
+                # cannot become DONE on the legacy channel alone.
+                # A cancelled loop keeps typed None: the derivation
+                # below yields CANCELLED with unknown verification.
+                typed_verification = combine_verifications(
+                    [
+                        typed_verification,
+                        unverified_effects_verification(binding.dropped),
+                    ]
+                )
         canonical_outcome = self._derive_canonical_outcome(
             loop_result,
             combine_verification_results(

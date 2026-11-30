@@ -189,6 +189,29 @@ def combine_verifications(
     )
 
 
+def unverified_effects_verification(dropped: Sequence[str]) -> Verification:
+    """Explicit UNKNOWN for effects the binder could not check (F1, Codex round 13).
+
+    One ``unverified_effect`` check per dropped reason: the effect
+    happened (or may have), but no typed check can prove it — a real
+    replacement, an over-cap write, a malformed result, an unreadable
+    probe. This is NOT a suggested check (Q13): it is the absence of
+    proof, reported as such. It must BLOCK done: combined with any
+    other channel it yields UNKNOWN (FAILED wins, then UNKNOWN), and
+    on its own it is UNKNOWN, never a pass. Callers pass only
+    non-empty ``dropped``; an empty list yields UNKNOWN with no
+    checks — still never a pass.
+    """
+    return Verification(
+        outcome=VerificationOutcome.UNKNOWN,
+        checks=tuple(
+            PostconditionCheck(name="unverified_effect", passed=False, detail=reason)
+            for reason in dropped
+        ),
+        source="postconditions",
+    )
+
+
 def map_evaluation_outcome(outcome: CheckOutcome) -> VerificationOutcome:
     """Map one typed-check outcome onto the canonical gate (E05-T01).
 

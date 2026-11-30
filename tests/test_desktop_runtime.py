@@ -680,6 +680,91 @@ def test_desktop_run_launch_finished_before_binding_is_not_done(tmp_path: Path) 
     assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.FAILED
 
 
+def test_desktop_run_overwrite_transfer_without_typed_verdict_is_not_done(
+    tmp_path: Path,
+) -> None:
+    # F2 (Codex round 13): an overwrite-transfer into an existing
+    # destination suggests no typed check — but the legacy
+    # desktop_verify path_exists still passes, so without an
+    # explicit UNKNOWN typed result the run would publish DONE for
+    # a transfer whose content was never proven. The dropped
+    # effect surfaces as UNKNOWN and blocks DONE.
+    source = tmp_path / "source.txt"
+    source.write_text("new content", encoding="utf-8")
+    destination = tmp_path / "destination.txt"
+    destination.write_text("old content", encoding="utf-8")
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="transfer",
+                tool_calls=[
+                    ToolCall(
+                        id="transfer-1",
+                        name="desktop_file_transfer",
+                        arguments={
+                            "operation": "copy",
+                            "source": str(source),
+                            "destination": str(destination),
+                            "overwrite": True,
+                        },
+                    )
+                ],
+            ),
+            LLMResult(
+                text="verify",
+                tool_calls=[
+                    ToolCall(
+                        id="verify-1",
+                        name="desktop_verify",
+                        arguments={"check": "path_exists", "path": str(destination)},
+                    )
+                ],
+            ),
+            LLMResult(text="done"),
+        ]
+    )
+    registry = ToolRegistry()
+    security = _t02_security(tmp_path)
+
+    def transfer(request: ToolRequest) -> ToolResult:
+        del request
+        return ToolResult.success(
+            {
+                "output": "ok",
+                "source": str(source),
+                "destination": str(destination),
+                "operation": "copy",
+                "destination_existed": True,
+                "destination_is_dir": False,
+            }
+        )
+
+    registry.register(
+        "desktop_file_transfer",
+        transfer,
+        capability="write",
+        execution_targets={"desktop"},
+    )
+    registry.register(
+        "desktop_verify",
+        DesktopVerifyTool(security),
+        capability="read",
+        execution_targets={"desktop"},
+    )
+    reader = DesktopPostconditionReader(security)
+    outcome = DesktopRuntime(DesktopParent(brain, registry)).run(
+        "Copy the file over the existing destination and verify it.",
+        postcondition_reader=reader,
+    )
+
+    assert outcome.canonical_outcome is not None
+    assert not outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+    assert any(
+        check.name == "unverified_effect" for check in outcome.canonical_outcome.verification.checks
+    )
+
+
 def test_unverified_launched_process_is_cleaned_up_through_gateway(tmp_path: Path) -> None:
     del tmp_path
     registry = ToolRegistry()

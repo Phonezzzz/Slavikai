@@ -66,6 +66,26 @@ Fail-closed rules enforced here (schema §2.5, Q13):
   suggestion — never a guess from the flag or the current state;
 - every returned postcondition is bound via ``with_revision()`` by
   this module — the binder is the trusted declarer.
+- a dropped candidate is REPORTED, not just absent (F1, Codex round
+  13): :func:`suggest_postconditions` records every drop of an
+  effect the binder cannot check — a real replacement, an over-cap
+  write to a pre-existing file, a malformed result, an unreadable
+  launch probe — in ``StepPostconditionBinding.dropped``, and the
+  runners turn it into an explicit UNKNOWN typed result
+  (:func:`core.run_outcome.unverified_effects_verification`) instead
+  of an empty suggestion list. Rounds 11–12 treated the drop as an
+  honestly ABSENT check; wave 13 proved that wrong at the runner
+  level: an absent typed check is "no objection", and the legacy
+  channel still passes, so the step got DONE. An explicit UNKNOWN
+  outcome is not a suggested check (Q13) — it is the absence of
+  proof, reported as such, and it must BLOCK done, not pass
+  silently. The describe-gate drops (credential names, F1 round 6)
+  are deliberately NOT reported: the gate exists so the canonical
+  verifier's PASSED verdict can stand for a correct run, and
+  reporting the drop would veto it and reintroduce the exact
+  problem round 6 fixed. Dry runs, failed calls, read-capability
+  calls and calls with no check kind report nothing either: no
+  effect happened, or the table has no kind for the operation.
 
 Deviations from the schema's §1.3/§2.2 table, verified against the
 code on ``origin/main`` (the schema was written on an older base):
@@ -153,7 +173,12 @@ from core.postconditions import (
     normalize_expected_file_path,
     validate_expected_bar_after_normalization,
 )
-from core.run_outcome import Verification, verification_from_evaluations
+from core.run_outcome import (
+    Verification,
+    combine_verifications,
+    unverified_effects_verification,
+    verification_from_evaluations,
+)
 from core.tool_loop import AgentToolLoopResult
 from shared.models import JSONValue, ToolResult
 from tools.desktop_system_tools import UNIT_RE
@@ -176,11 +201,29 @@ class StepPostconditionBinding:
     later effect on the same path contradicted them (final-state
     semantics: only the last effect's state is bound); ``notes``
     names each drop in human-readable form for the step result text.
+    ``dropped`` (F1, Codex round 13) names the effects the binder
+    could not check at all — a real replacement, an over-cap write,
+    a malformed result, an unreadable probe — one human-readable
+    reason per effect. The runners turn a non-empty ``dropped``
+    into an explicit UNKNOWN typed result: the effect stays
+    UNVERIFIED, never silently DONE.
     """
 
     bound: tuple[Postcondition, ...]
     superseded: tuple[Postcondition, ...]
     notes: tuple[str, ...] = ()
+    dropped: tuple[str, ...] = ()
+
+
+def _record_dropped(dropped: list[str] | None, reason: str) -> None:
+    """Record one dropped candidate (F1, Codex round 13).
+
+    ``dropped`` is the caller's collector, or ``None`` for direct
+    callers of :func:`suggest_postconditions` that only want the
+    checks: the drop is still a drop (``[]``), just not reported.
+    """
+    if dropped is not None:
+        dropped.append(reason)
 
 
 def _str_arg(value: object) -> str | None:
@@ -261,6 +304,7 @@ def _suggest_file_write(
     args: dict[str, JSONValue],
     result: ToolResult,
     reader: PostconditionReader | None,
+    dropped: list[str] | None = None,
 ) -> list[Postcondition]:
     path = _path_from(result, args, "path")
     content = args.get("content")
@@ -273,6 +317,11 @@ def _suggest_file_write(
         # correct — it is not in the set above.
         content = ""
     if path is None or not isinstance(content, str):
+        _record_dropped(
+            dropped,
+            f"{tool_name}: the result carries no usable path or content, "
+            "so no check can describe the effect",
+        )
         return []
     if _describe_safely(reader, path) is None and not _path_outside_reader_workspace(reader, path):
         # F1 (Codex round 6): the reader cannot describe the path —
@@ -327,6 +376,15 @@ def _suggest_file_write(
     existed = result.data.get("existed")
     over_cap = len(content.encode("utf-8")) > MAX_DESKTOP_READ_BYTES
     if over_cap and overwrites and existed is not False:
+        # F1 (Codex round 13): the drop is REPORTED — a write whose
+        # exact content cannot be verified is an unverified effect,
+        # not an empty suggestion the runner reads as "no objection".
+        _record_dropped(
+            dropped,
+            f"{tool_name} to {path}: content is over the read cap and the "
+            "file pre-existed, so file_exists alone proves nothing "
+            "about the write",
+        )
         return []
     checks = [
         Postcondition(
@@ -347,7 +405,11 @@ def _suggest_file_write(
 
 
 def _suggest_patch(
-    *, args: dict[str, JSONValue], result: ToolResult, reader: PostconditionReader | None
+    *,
+    args: dict[str, JSONValue],
+    result: ToolResult,
+    reader: PostconditionReader | None,
+    dropped: list[str] | None = None,
 ) -> list[Postcondition]:
     # F1 (Codex round 10, sweep): the handler reads dry_run with
     # bool(...) — a truthy non-bool IS a dry run. The result
@@ -357,6 +419,11 @@ def _suggest_patch(
         return []
     path = _path_from(result, args, "path")
     if path is None:
+        _record_dropped(
+            dropped,
+            "workspace_patch: the result carries no usable path, "
+            "so no check can describe the effect",
+        )
         return []
     if _describe_safely(reader, path) is None and not _path_outside_reader_workspace(reader, path):
         # F1 (Codex round 6), same mechanism as _suggest_file_write:
@@ -381,6 +448,12 @@ def _suggest_patch(
         # fix; the effect stays UNVERIFIED instead. Empty patched
         # content is still a real bar (the file must be empty) —
         # it is within the cap, so the check below applies.
+        _record_dropped(
+            dropped,
+            f"workspace_patch to {path}: the patched content is missing or "
+            "over the read cap, so file_exists alone proves nothing "
+            "about the patch",
+        )
         return []
     return [
         Postcondition(
@@ -402,6 +475,7 @@ def _suggest_transfer(
     args: dict[str, JSONValue],
     result: ToolResult,
     reader: PostconditionReader | None,
+    dropped: list[str] | None = None,
 ) -> list[Postcondition]:
     if tool_name == "workspace_rename":
         source = _path_from(result, args, "old_path")
@@ -422,6 +496,11 @@ def _suggest_transfer(
         # the args fallback.
         operation = operation.strip().lower()
     if source is None or destination is None or operation not in {"copy", "move", "rename"}:
+        _record_dropped(
+            dropped,
+            f"{tool_name}: the result carries no usable source, "
+            "destination or operation, so no check can describe the effect",
+        )
         return []
     # F1/F2 (Codex round 12): whether the destination pre-existed is
     # a trusted fact in the result (`destination_existed`), fixed at
@@ -465,7 +544,15 @@ def _suggest_transfer(
             # The replacement eviction still runs for this transfer
             # (see _collect_calls/_bind): dropping the suggestion
             # must not leave stale checks on the replaced
-            # destination bound.
+            # destination bound. F1 (Codex round 13): the drop is
+            # REPORTED — without a typed verdict the legacy channel
+            # would pass the transfer on existence alone.
+            _record_dropped(
+                dropped,
+                f"{tool_name} to {destination}: the destination "
+                "pre-existed, so no typed check can prove the "
+                "transferred content",
+            )
             return []
         if args.get("overwrite") is True and destination_existed is not False:
             # The flag is set but the tool did not report the prior
@@ -475,6 +562,12 @@ def _suggest_transfer(
             # a fresh destination; but without the trusted fact
             # the binder cannot tell that from a stale result
             # shape, so it drops rather than guessing.
+            _record_dropped(
+                dropped,
+                f"{tool_name} to {destination}: overwrite is set but the "
+                "tool did not report the prior state, so the "
+                "destination may have been replaced",
+            )
             return []
     # workspace_move/workspace_rename (destination_existed is False
     # by construction — the tools fail when the target exists) and
@@ -503,6 +596,11 @@ def _suggest_transfer(
     # steer the kind.
     destination_is_dir = result.data.get("destination_is_dir")
     if not isinstance(destination_is_dir, bool):
+        _record_dropped(
+            dropped,
+            f"{tool_name} to {destination}: the tool did not report the "
+            "destination type, so the check kind cannot be chosen",
+        )
         return []
     if _describe_safely(reader, destination) is None:
         # F1 (Codex round 5): the reader cannot describe the
@@ -577,9 +675,14 @@ def _suggest_delete(
     args: dict[str, JSONValue],
     result: ToolResult,
     reader: PostconditionReader | None,
+    dropped: list[str] | None = None,
 ) -> list[Postcondition]:
     path = _path_from(result, args, "path")
     if path is None:
+        _record_dropped(
+            dropped,
+            f"{tool_name}: the result carries no usable path, so no check can describe the effect",
+        )
         return []
     if _describe_safely(reader, path) is None and not _path_outside_reader_workspace(reader, path):
         # F4 (Codex round 7): the same describe-gate as
@@ -605,7 +708,11 @@ def _suggest_delete(
 
 
 def _suggest_launch(
-    *, args: dict[str, JSONValue], result: ToolResult, reader: PostconditionReader | None
+    *,
+    args: dict[str, JSONValue],
+    result: ToolResult,
+    reader: PostconditionReader | None,
+    dropped: list[str] | None = None,
 ) -> list[Postcondition]:
     operation = _normalized_operation(args.get("operation")) or _normalized_operation(
         result.data.get("operation")
@@ -614,6 +721,11 @@ def _suggest_launch(
         return []
     pid_raw = result.data.get("pid")
     if isinstance(pid_raw, bool) or not isinstance(pid_raw, int) or pid_raw <= 0:
+        _record_dropped(
+            dropped,
+            "desktop_process launch: the result carries no usable pid, "
+            "so the process cannot be identified",
+        )
         return []
     # F4 (Codex round 3): the bound identity is the result's ORIGINAL
     # create_time, not the live one. If the launched process exited
@@ -624,6 +736,12 @@ def _suggest_launch(
     # check against: fail closed, no suggestion (Q13).
     original_create_time = result.data.get("create_time")
     if isinstance(original_create_time, bool) or not isinstance(original_create_time, (int, float)):
+        _record_dropped(
+            dropped,
+            f"desktop_process launch (pid {pid_raw}): the result carries "
+            "no original create_time, so the process identity cannot "
+            "be bound",
+        )
         return []
     if reader is None:
         return []
@@ -638,6 +756,14 @@ def _suggest_launch(
         # Cannot tell whether the process is alive: the fresh
         # evaluation would be INCONCLUSIVE too, so no suggestion
         # (Q13). The probe below gates only this unreadable case.
+        # F1 (Codex round 13): the drop is REPORTED — an unreadable
+        # launch is an unverified effect, not an absent check.
+        _record_dropped(
+            dropped,
+            f"desktop_process launch (pid {pid_raw}): the process "
+            "liveness probe is unreadable, so no check can tell "
+            "whether it is running",
+        )
         return []
     if not alive or live_create_time is None:
         # F1 (Codex round 11): the process finished before binding
@@ -659,7 +785,9 @@ def _suggest_launch(
     return [check]
 
 
-def _suggest_systemd(*, args: dict[str, JSONValue], result: ToolResult) -> list[Postcondition]:
+def _suggest_systemd(
+    *, args: dict[str, JSONValue], result: ToolResult, dropped: list[str] | None = None
+) -> list[Postcondition]:
     data = result.data if isinstance(result.data, dict) else {}
     # Sweep (Codex round 10): the operation comes from the args
     # first (normalized like the handler) with the result as a
@@ -680,6 +808,11 @@ def _suggest_systemd(*, args: dict[str, JSONValue], result: ToolResult) -> list[
     unit = _str_arg(data.get("unit")) or _str_arg(args.get("unit"))
     unit = unit.strip() if unit is not None else None
     if not unit or UNIT_RE.fullmatch(unit) is None:
+        _record_dropped(
+            dropped,
+            f"desktop_systemd {operation}: the result carries no usable "
+            "unit, so the service cannot be identified",
+        )
         return []
     # F1 (Codex round 10): scope comes from the RESULT first — the
     # handler reports the scope it actually used — then the call
@@ -710,6 +843,11 @@ def _suggest_systemd(*, args: dict[str, JSONValue], result: ToolResult) -> list[
     actual = data.get("active_state")
     accepted = {"active"} if operation in {"start", "restart"} else {"inactive", "failed"}
     if not isinstance(actual, str) or actual not in accepted:
+        _record_dropped(
+            dropped,
+            f"desktop_systemd {operation} {unit}: the result reports no "
+            "usable active_state, so the service state cannot be checked",
+        )
         return []
     return [
         Postcondition(
@@ -727,6 +865,7 @@ def suggest_postconditions(
     result: ToolResult,
     get_capability: GetCapability | None = None,
     reader: PostconditionReader | None = None,
+    dropped: list[str] | None = None,
 ) -> list[Postcondition]:
     """Derive candidate checks from one successful state-changing call.
 
@@ -759,17 +898,23 @@ def suggest_postconditions(
         # check known to be un-evaluable.
         return []
     if tool_name in {"workspace_write", "workspace_create", "desktop_file_write"}:
-        return _suggest_file_write(tool_name=tool_name, args=args, result=result, reader=reader)
+        return _suggest_file_write(
+            tool_name=tool_name, args=args, result=result, reader=reader, dropped=dropped
+        )
     if tool_name == "workspace_patch":
-        return _suggest_patch(args=args, result=result, reader=reader)
+        return _suggest_patch(args=args, result=result, reader=reader, dropped=dropped)
     if tool_name in {"workspace_rename", "workspace_move", "desktop_file_transfer"}:
-        return _suggest_transfer(tool_name=tool_name, args=args, result=result, reader=reader)
+        return _suggest_transfer(
+            tool_name=tool_name, args=args, result=result, reader=reader, dropped=dropped
+        )
     if tool_name in {"workspace_delete", "desktop_file_delete"}:
-        return _suggest_delete(tool_name=tool_name, args=args, result=result, reader=reader)
+        return _suggest_delete(
+            tool_name=tool_name, args=args, result=result, reader=reader, dropped=dropped
+        )
     if tool_name == "desktop_process":
-        return _suggest_launch(args=args, result=result, reader=reader)
+        return _suggest_launch(args=args, result=result, reader=reader, dropped=dropped)
     if tool_name == "desktop_systemd":
-        return _suggest_systemd(args=args, result=result)
+        return _suggest_systemd(args=args, result=result, dropped=dropped)
     return []
 
 
@@ -817,6 +962,7 @@ def _bind(
     browser_expected: Sequence[Postcondition],
     suggested: Sequence[Postcondition],
     replaced: Sequence[tuple[int, str, bool]] = (),
+    dropped: Sequence[str] = (),
 ) -> StepPostconditionBinding:
     """Expected wins per subject; suggested fills undeclared subjects.
 
@@ -1102,6 +1248,7 @@ def _bind(
         bound=tuple(pc for pc in bound if pc is not None),
         superseded=tuple(superseded),
         notes=tuple(notes),
+        dropped=tuple(dropped),
     )
 
 
@@ -1110,7 +1257,7 @@ def _collect_calls(
     *,
     get_capability: GetCapability | None,
     reader: PostconditionReader | None,
-) -> tuple[list[Postcondition], list[Postcondition], list[tuple[int, str, bool]]]:
+) -> tuple[list[Postcondition], list[Postcondition], list[tuple[int, str, bool]], list[str]]:
     """Suggestions + browser-declared expectations from one loop result.
 
     Reads ``loop_result.tool_calls`` only — never model text, never a
@@ -1133,6 +1280,7 @@ def _collect_calls(
     suggested: list[Postcondition] = []
     browser_expected: list[Postcondition] = []
     replaced: list[tuple[int, str, bool]] = []
+    dropped: list[str] = []
     for executed in loop_result.tool_calls:
         call = executed.call
         args = call.arguments if isinstance(call.arguments, dict) else {}
@@ -1171,6 +1319,7 @@ def _collect_calls(
                 result=executed.result,
                 get_capability=get_capability,
                 reader=reader,
+                dropped=dropped,
             )
         )
         if call.name == "desktop_browser" and executed.result.ok:
@@ -1179,7 +1328,7 @@ def _collect_calls(
                 expected = _browser_expected(args)
                 if expected is not None:
                     browser_expected.append(expected)
-    return suggested, browser_expected, replaced
+    return suggested, browser_expected, replaced, dropped
 
 
 # File-path kinds whose ``path`` param may be declared relative.
@@ -1277,7 +1426,7 @@ def _bind_step_detailed(
             # same field first).
             expected.append(Postcondition.from_json(entry).with_revision())
     expected = _normalize_expected_paths(expected, reader=reader)
-    suggested, browser_expected, replaced = _collect_calls(
+    suggested, browser_expected, replaced, dropped = _collect_calls(
         loop_result, get_capability=get_capability, reader=reader
     )
     return _bind(
@@ -1285,6 +1434,7 @@ def _bind_step_detailed(
         browser_expected=browser_expected,
         suggested=suggested,
         replaced=replaced,
+        dropped=dropped,
     )
 
 
@@ -1322,21 +1472,46 @@ def bind_run_postconditions(
     undeclared subjects. Re-binds every condition (idempotent for
     already-bound ones).
     """
+    return list(
+        bind_run_postconditions_detailed(
+            expected=expected,
+            loop_result=loop_result,
+            get_capability=get_capability,
+            reader=reader,
+        ).bound
+    )
+
+
+def bind_run_postconditions_detailed(
+    *,
+    expected: Sequence[Postcondition] | None = None,
+    loop_result: AgentToolLoopResult,
+    get_capability: GetCapability | None = None,
+    reader: PostconditionReader | None = None,
+) -> StepPostconditionBinding:
+    """The full run binding: bound checks plus dropped effects.
+
+    The direct-run twin of :func:`_bind_step_detailed`. Runners use
+    this (not :func:`bind_run_postconditions`) so a dropped effect
+    reaches them as ``binding.dropped`` and becomes an explicit
+    UNKNOWN typed result instead of an empty suggestion list (F1,
+    Codex round 13).
+    """
     bound_expected = (
         _normalize_expected_paths([pc.with_revision() for pc in expected], reader=reader)
         if expected
         else []
     )
-    suggested, browser_expected, replaced = _collect_calls(
+    suggested, browser_expected, replaced, dropped = _collect_calls(
         loop_result, get_capability=get_capability, reader=reader
     )
-    binding = _bind(
+    return _bind(
         expected=bound_expected,
         browser_expected=browser_expected,
         suggested=suggested,
         replaced=replaced,
+        dropped=dropped,
     )
-    return list(binding.bound)
 
 
 class _StepVerificationHook:
@@ -1345,9 +1520,12 @@ class _StepVerificationHook:
     Binds the step's postconditions, evaluates them through
     ``VerifierRuntime.verify_postconditions``, returns the typed
     ``Verification`` — or ``None`` when the step has no checks
-    (legacy UNVERIFIED behaviour kept). ``last_binding_notes`` carries
-    the superseded-suggestion record for the step result text; the
-    executor reads it after the call.
+    (legacy UNVERIFIED behaviour kept). A step whose effect the
+    binder dropped (F1, Codex round 13) returns an explicit UNKNOWN
+    verification instead of ``None``: the absence of proof is a
+    verdict, not an absence of checks. ``last_binding_notes``
+    carries the superseded-suggestion record for the step result
+    text; the executor reads it after the call.
 
     One hook instance serves the whole plan run, so it also owns the
     run's verification time budget (F2, Codex round 7): cumulative
@@ -1407,9 +1585,22 @@ class _StepVerificationHook:
             get_capability=self._get_capability,
             reader=self._reader,
         )
-        self._last_notes = binding.notes
+        self._last_notes = binding.notes + tuple(
+            f"unverified effect: {reason}" for reason in binding.dropped
+        )
+        dropped_verification = (
+            unverified_effects_verification(binding.dropped) if binding.dropped else None
+        )
         if not binding.bound:
-            return None
+            # F1 (Codex round 13): the binder dropped an effect it
+            # cannot check — an explicit UNKNOWN verification, never
+            # None. None means "no checks apply"; here an effect DID
+            # happen and its proof is missing, so the verdict must
+            # carry the reason instead of leaving the step with no
+            # verification at all. (Plan stays safe either way —
+            # plan_execute maps None + state-changing to UNKNOWN —
+            # but the evidence must be visible, not lost.)
+            return dropped_verification
         if self._verification_seconds >= self._time_budget_seconds:
             # F2 (Codex round 7): the plan-run verification time
             # budget is exhausted — the remaining steps' typed
@@ -1418,7 +1609,7 @@ class _StepVerificationHook:
             # checks are still listed, with the budget reason, so
             # the step result shows WHY nothing was verified.
             now = time.monotonic()
-            return verification_from_evaluations(
+            budget_verification = verification_from_evaluations(
                 [
                     PostconditionEvaluation(
                         postcondition=pc,
@@ -1434,6 +1625,10 @@ class _StepVerificationHook:
                     for pc in binding.bound
                 ]
             )
+            if dropped_verification is not None:
+                combined = combine_verifications([budget_verification, dropped_verification])
+                return combined if combined is not None else budget_verification
+            return budget_verification
         started = time.monotonic()
         verification = self._verifier.verify_postconditions(
             binding.bound,
@@ -1444,6 +1639,13 @@ class _StepVerificationHook:
             cancelled=self._cancelled,
         )
         self._verification_seconds += time.monotonic() - started
+        if dropped_verification is not None:
+            # F1 (Codex round 13): the bound checks evaluated, but a
+            # sibling effect has no proof — the UNKNOWN joins them
+            # (FAILED wins, then UNKNOWN), so the step cannot become
+            # DONE on the bound checks alone.
+            combined = combine_verifications([verification, dropped_verification])
+            return combined if combined is not None else verification
         return verification
 
 
