@@ -1445,6 +1445,8 @@ class UIHub:
         *,
         expected_plan: dict[str, JSONValue],
         updated_plan: dict[str, JSONValue],
+        allow_approved: bool = False,
+        clear_decision: bool = True,
     ) -> tuple[dict[str, JSONValue] | None, str | None]:
         # Atomic plan edit (PLAN-01/02): check+write under ONE lock
         # acquisition. Returns (committed_workflow_payload, None) on success
@@ -1452,6 +1454,15 @@ class UIHub:
         # "task_running", "mode_mismatch"}. The response is built from the
         # returned payload; no re-read is needed (R6). Residual: the runner's
         # terminal write is still unconditional (R5, follow-up PLAN-04).
+        # allow_approved=True is the explicit, documented exception for
+        # decision-time edits (decision/respond edit_plan at execute
+        # confirmation): the user explicitly confirmed the edit, so an
+        # approved plan may be edited back to draft through the same CAS;
+        # every other CAS invariant still holds. The plain plan/edit
+        # endpoint keeps allow_approved=False (draft-only).
+        # clear_decision=False leaves the pending decision packet untouched:
+        # the caller owns the decision lifecycle (decision/respond
+        # transitions pending -> executing -> resolved/pending itself).
         async with self._lock:
             previous = self._sessions.get(session_id)
             if previous is None:
@@ -1461,7 +1472,10 @@ class UIHub:
             if previous.active_plan != expected_plan:
                 return None, "plan_changed"
             current_plan = previous.active_plan if isinstance(previous.active_plan, dict) else None
-            if current_plan is None or current_plan.get("status") != "draft":
+            current_status = current_plan.get("status") if current_plan is not None else None
+            if current_plan is None or (
+                current_status != "draft" and not (allow_approved and current_status == "approved")
+            ):
                 return None, "not_draft"
             current_task = previous.active_task if isinstance(previous.active_task, dict) else None
             if current_task is not None and current_task.get("status") == "running":
@@ -1470,7 +1484,7 @@ class UIHub:
                 previous,
                 active_plan=self._normalize_optional_object(updated_plan),
                 active_task=None,
-                decision_packet=None,
+                decision_packet=None if clear_decision else previous.decision_packet,
                 updated_at=_utc_iso_now(),
             )
             self._sessions[session_id] = next_state

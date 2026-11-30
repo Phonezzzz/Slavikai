@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Literal, cast
 
@@ -1135,7 +1136,8 @@ async def _complete_ui_decision(
     async def _resolve_plan_execute_decision() -> dict[str, JSONValue]:
         workflow = await hub.get_session_workflow(session_id)
         mode = _normalize_mode_value(workflow.get("mode"), default="ask")
-        plan = _normalize_plan_payload(workflow.get("active_plan"))
+        raw_plan = workflow.get("active_plan")
+        plan = _normalize_plan_payload(raw_plan)
         task = _normalize_task_payload(workflow.get("active_task"))
         transitions = build_mode_transitions(
             current_mode=mode,
@@ -1195,17 +1197,38 @@ async def _complete_ui_decision(
                 updated_plan = _plan_apply_edit_operation(plan=plan, operation=operation)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
-            await hub.set_session_workflow(
+            # Decision-time edit is a separate contract from /ui/api/plan/edit
+            # (PLAN-02 draft-only): the user explicitly confirmed the edit at
+            # execute confirmation, so an approved plan may be edited back to
+            # draft — but only through the same CAS (one lock acquisition,
+            # rollback on persist failure, response from the committed
+            # payload). The decision itself is NOT cleared here: the respond
+            # handler owns the decision lifecycle (pending -> executing ->
+            # resolved/pending), so clear_decision=False.
+            assert isinstance(raw_plan, dict)
+            committed, cas_reason = await hub.edit_plan_if_current(
                 session_id,
-                mode="plan",
-                active_plan=updated_plan,
-                active_task=None,
+                expected_plan=deepcopy(raw_plan),
+                updated_plan=updated_plan,
+                allow_approved=True,
+                clear_decision=False,
             )
+            if committed is None:
+                if cas_reason == "not_draft":
+                    return {"ok": False, "error": "plan_not_draft"}
+                if cas_reason == "task_running":
+                    return {"ok": False, "error": "task_already_running"}
+                if cas_reason == "mode_mismatch":
+                    return {"ok": False, "error": "mode_not_plan"}
+                return {"ok": False, "error": "plan_binding_mismatch"}
+            committed_plan = committed.get("active_plan")
+            if not isinstance(committed_plan, dict):
+                committed_plan = updated_plan
             return {
                 "ok": True,
                 "action": "edit_plan",
-                "plan_id": updated_plan.get("plan_id"),
-                "plan_revision": _plan_revision_value(updated_plan),
+                "plan_id": committed_plan.get("plan_id"),
+                "plan_revision": _plan_revision_value(committed_plan),
             }
 
         if not (isinstance(act_transition, dict) and act_transition.get("allowed") is True):
@@ -1785,6 +1808,7 @@ async def _complete_ui_decision(
         "resume_payload_missing",
         "plan_revision_mismatch",
         "plan_binding_mismatch",
+        "plan_not_draft",
         "plan_not_approved",
         "switch_to_act_required",
         "task_already_running",
@@ -1824,6 +1848,7 @@ async def _complete_ui_decision(
             "resume_payload_missing": "Невозможно продолжить: отсутствует resume_payload.",
             "plan_revision_mismatch": "План изменился, требуется обновление состояния.",
             "plan_binding_mismatch": "План изменился; подтвердите актуальный план.",
+            "plan_not_draft": "План должен быть в статусе draft.",
             "plan_not_approved": "Сначала approve план.",
             "switch_to_act_required": "Для выполнения нужно перейти в act.",
             "task_already_running": "План уже выполняется.",

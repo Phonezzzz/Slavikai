@@ -393,15 +393,25 @@ async def handle_ui_plan_edit(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="mode_not_plan",
             )
+        # Details only when the stored and requested revisions actually
+        # differ: reaching the CAS means the binding pre-check passed, so
+        # the revisions are usually equal — reporting them as
+        # expected/actual would state a difference that does not exist
+        # (e.g. session deleted, or content replaced at the same revision).
+        stored_revision = _plan_revision_value(current_plan)
+        requested_revision = payload.get("plan_revision")
+        details: dict[str, JSONValue] | None = None
+        if stored_revision != requested_revision:
+            details = {
+                "expected_revision": stored_revision,
+                "actual_revision": requested_revision,
+            }
         return error_response(
             status=409,
             message="План изменился. Проверьте актуальную версию перед действием.",
             error_type="invalid_request_error",
             code="plan_binding_mismatch",
-            details={
-                "expected_revision": _plan_revision_value(current_plan),
-                "actual_revision": payload.get("plan_revision"),
-            },
+            details=details,
         )
     response = json_response(
         {
@@ -470,47 +480,46 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             code="idempotency_key_required",
         )
     if mode == "act" and active_task is not None and active_task.get("status") == "running":
-        if idempotency_key is not None:
-            running_act_fingerprint = fingerprint_json_payload(
-                {
-                    "mode": "act",
-                    "session_id": session_id,
-                    "plan_id": plan.get("plan_id"),
-                    "plan_hash": plan.get("plan_hash"),
-                    "plan_revision": requested_revision,
-                    "request": normalized_payload,
-                }
+        running_act_fingerprint = fingerprint_json_payload(
+            {
+                "mode": "act",
+                "session_id": session_id,
+                "plan_id": plan.get("plan_id"),
+                "plan_hash": plan.get("plan_hash"),
+                "plan_revision": requested_revision,
+                "request": normalized_payload,
+            }
+        )
+        state, replay = await idempotency_store.begin(
+            endpoint="ui.plan.execute",
+            session_id=session_id,
+            key=idempotency_key,
+            fingerprint=running_act_fingerprint,
+        )
+        if state == "replay" and replay is not None:
+            response = json_response(replay.payload, status=replay.status)
+            response.headers[UI_SESSION_HEADER] = session_id
+            return response
+        if state == "conflict":
+            return error_response(
+                status=409,
+                message="Idempotency-Key уже использован с другим payload.",
+                error_type="invalid_request_error",
+                code="idempotency_key_reused",
             )
-            state, replay = await idempotency_store.begin(
-                endpoint="ui.plan.execute",
-                session_id=session_id,
-                key=idempotency_key,
-                fingerprint=running_act_fingerprint,
+        if state == "in_progress":
+            return error_response(
+                status=409,
+                message="Запрос с таким Idempotency-Key уже выполняется.",
+                error_type="invalid_request_error",
+                code="idempotency_in_progress",
             )
-            if state == "replay" and replay is not None:
-                response = json_response(replay.payload, status=replay.status)
-                response.headers[UI_SESSION_HEADER] = session_id
-                return response
-            if state == "conflict":
-                return error_response(
-                    status=409,
-                    message="Idempotency-Key уже использован с другим payload.",
-                    error_type="invalid_request_error",
-                    code="idempotency_key_reused",
-                )
-            if state == "in_progress":
-                return error_response(
-                    status=409,
-                    message="Запрос с таким Idempotency-Key уже выполняется.",
-                    error_type="invalid_request_error",
-                    code="idempotency_in_progress",
-                )
-            await idempotency_store.abort(
-                endpoint="ui.plan.execute",
-                session_id=session_id,
-                key=idempotency_key,
-                fingerprint=running_act_fingerprint,
-            )
+        await idempotency_store.abort(
+            endpoint="ui.plan.execute",
+            session_id=session_id,
+            key=idempotency_key,
+            fingerprint=running_act_fingerprint,
+        )
         return error_response(
             status=409,
             message="План уже выполняется.",
@@ -555,42 +564,40 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code=act_reason if isinstance(act_reason, str) else "mode_transition_not_allowed",
             )
-        plan_fingerprint: str | None = None
-        if idempotency_key is not None:
-            plan_fingerprint = fingerprint_json_payload(
-                {
-                    "mode": "plan",
-                    "session_id": session_id,
-                    "plan_id": plan.get("plan_id"),
-                    "plan_hash": plan.get("plan_hash"),
-                    "plan_revision": requested_revision,
-                    "request": normalized_payload,
-                }
+        plan_fingerprint: str = fingerprint_json_payload(
+            {
+                "mode": "plan",
+                "session_id": session_id,
+                "plan_id": plan.get("plan_id"),
+                "plan_hash": plan.get("plan_hash"),
+                "plan_revision": requested_revision,
+                "request": normalized_payload,
+            }
+        )
+        state, replay = await idempotency_store.begin(
+            endpoint="ui.plan.execute",
+            session_id=session_id,
+            key=idempotency_key,
+            fingerprint=plan_fingerprint,
+        )
+        if state == "replay" and replay is not None:
+            response = json_response(replay.payload, status=replay.status)
+            response.headers[UI_SESSION_HEADER] = session_id
+            return response
+        if state == "conflict":
+            return error_response(
+                status=409,
+                message="Idempotency-Key уже использован с другим payload.",
+                error_type="invalid_request_error",
+                code="idempotency_key_reused",
             )
-            state, replay = await idempotency_store.begin(
-                endpoint="ui.plan.execute",
-                session_id=session_id,
-                key=idempotency_key,
-                fingerprint=plan_fingerprint,
+        if state == "in_progress":
+            return error_response(
+                status=409,
+                message="Запрос с таким Idempotency-Key уже выполняется.",
+                error_type="invalid_request_error",
+                code="idempotency_in_progress",
             )
-            if state == "replay" and replay is not None:
-                response = json_response(replay.payload, status=replay.status)
-                response.headers[UI_SESSION_HEADER] = session_id
-                return response
-            if state == "conflict":
-                return error_response(
-                    status=409,
-                    message="Idempotency-Key уже использован с другим payload.",
-                    error_type="invalid_request_error",
-                    code="idempotency_key_reused",
-                )
-            if state == "in_progress":
-                return error_response(
-                    status=409,
-                    message="Запрос с таким Idempotency-Key уже выполняется.",
-                    error_type="invalid_request_error",
-                    code="idempotency_in_progress",
-                )
         decision = _build_plan_execute_decision(
             session_id=session_id,
             plan=plan,
@@ -601,13 +608,12 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             request, session_id, decision, decision_model
         )
         if decision_error is not None:
-            if idempotency_key is not None and plan_fingerprint is not None:
-                await idempotency_store.abort(
-                    endpoint="ui.plan.execute",
-                    session_id=session_id,
-                    key=idempotency_key,
-                    fingerprint=plan_fingerprint,
-                )
+            await idempotency_store.abort(
+                endpoint="ui.plan.execute",
+                session_id=session_id,
+                key=idempotency_key,
+                fingerprint=plan_fingerprint,
+            )
             return decision_error
         response_payload: dict[str, JSONValue] = {
             "error": {
@@ -628,15 +634,14 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             "active_task": active_task,
             "mode_transitions": transition_contract,
         }
-        if idempotency_key is not None and plan_fingerprint is not None:
-            await idempotency_store.complete(
-                endpoint="ui.plan.execute",
-                session_id=session_id,
-                key=idempotency_key,
-                fingerprint=plan_fingerprint,
-                status=409,
-                payload=response_payload,
-            )
+        await idempotency_store.complete(
+            endpoint="ui.plan.execute",
+            session_id=session_id,
+            key=idempotency_key,
+            fingerprint=plan_fingerprint,
+            status=409,
+            payload=response_payload,
+        )
         response = json_response(response_payload, status=409)
         response.headers[UI_SESSION_HEADER] = session_id
         return response
@@ -649,42 +654,40 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             code="mode_not_act",
         )
 
-    act_fingerprint: str | None = None
-    if idempotency_key is not None:
-        act_fingerprint = fingerprint_json_payload(
-            {
-                "mode": "act",
-                "session_id": session_id,
-                "plan_id": plan.get("plan_id"),
-                "plan_hash": plan.get("plan_hash"),
-                "plan_revision": requested_revision,
-                "request": normalized_payload,
-            }
+    act_fingerprint: str = fingerprint_json_payload(
+        {
+            "mode": "act",
+            "session_id": session_id,
+            "plan_id": plan.get("plan_id"),
+            "plan_hash": plan.get("plan_hash"),
+            "plan_revision": requested_revision,
+            "request": normalized_payload,
+        }
+    )
+    state, replay = await idempotency_store.begin(
+        endpoint="ui.plan.execute",
+        session_id=session_id,
+        key=idempotency_key,
+        fingerprint=act_fingerprint,
+    )
+    if state == "replay" and replay is not None:
+        response = json_response(replay.payload, status=replay.status)
+        response.headers[UI_SESSION_HEADER] = session_id
+        return response
+    if state == "conflict":
+        return error_response(
+            status=409,
+            message="Idempotency-Key уже использован с другим payload.",
+            error_type="invalid_request_error",
+            code="idempotency_key_reused",
         )
-        state, replay = await idempotency_store.begin(
-            endpoint="ui.plan.execute",
-            session_id=session_id,
-            key=idempotency_key,
-            fingerprint=act_fingerprint,
+    if state == "in_progress":
+        return error_response(
+            status=409,
+            message="Запрос с таким Idempotency-Key уже выполняется.",
+            error_type="invalid_request_error",
+            code="idempotency_in_progress",
         )
-        if state == "replay" and replay is not None:
-            response = json_response(replay.payload, status=replay.status)
-            response.headers[UI_SESSION_HEADER] = session_id
-            return response
-        if state == "conflict":
-            return error_response(
-                status=409,
-                message="Idempotency-Key уже использован с другим payload.",
-                error_type="invalid_request_error",
-                code="idempotency_key_reused",
-            )
-        if state == "in_progress":
-            return error_response(
-                status=409,
-                message="Запрос с таким Idempotency-Key уже выполняется.",
-                error_type="invalid_request_error",
-                code="idempotency_in_progress",
-            )
 
     task: dict[str, JSONValue] = {
         "task_id": f"task-{uuid.uuid4().hex}",
@@ -712,13 +715,12 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             approved_categories=approved_categories,
         )
     except ValueError as exc:
-        if idempotency_key is not None and act_fingerprint is not None:
-            await idempotency_store.abort(
-                endpoint="ui.plan.execute",
-                session_id=session_id,
-                key=idempotency_key,
-                fingerprint=act_fingerprint,
-            )
+        await idempotency_store.abort(
+            endpoint="ui.plan.execute",
+            session_id=session_id,
+            key=idempotency_key,
+            fingerprint=act_fingerprint,
+        )
         return error_response(
             status=409,
             message=str(exc),
@@ -737,13 +739,12 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         next_mode="act",
     )
     if not started:
-        if idempotency_key is not None and act_fingerprint is not None:
-            await idempotency_store.abort(
-                endpoint="ui.plan.execute",
-                session_id=session_id,
-                key=idempotency_key,
-                fingerprint=act_fingerprint,
-            )
+        await idempotency_store.abort(
+            endpoint="ui.plan.execute",
+            session_id=session_id,
+            key=idempotency_key,
+            fingerprint=act_fingerprint,
+        )
         if start_error == "task_already_running":
             return error_response(
                 status=409,
@@ -799,15 +800,14 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         "active_task": _normalize_task_payload(updated_workflow.get("active_task")),
         "mode_transitions": _mode_transitions_payload(updated_workflow),
     }
-    if idempotency_key is not None and act_fingerprint is not None:
-        await idempotency_store.complete(
-            endpoint="ui.plan.execute",
-            session_id=session_id,
-            key=idempotency_key,
-            fingerprint=act_fingerprint,
-            status=200,
-            payload=response_payload,
-        )
+    await idempotency_store.complete(
+        endpoint="ui.plan.execute",
+        session_id=session_id,
+        key=idempotency_key,
+        fingerprint=act_fingerprint,
+        status=200,
+        payload=response_payload,
+    )
     response = json_response(response_payload)
     response.headers[UI_SESSION_HEADER] = session_id
     return response

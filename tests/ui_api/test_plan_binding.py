@@ -392,6 +392,12 @@ def test_execute_confirmation_requires_complete_captured_binding(missing):
                 assert workflow["active_plan"] == approved_plan
             else:
                 assert response.status == 200
+                body = await response.json()
+                assert body["decision"]["status"] == "resolved"
+                resume = body["resume"]
+                assert resume["action"] == "edit_plan"
+                assert resume["plan_id"] == approved_plan["plan_id"]
+                assert resume["plan_revision"] == approved_plan["plan_revision"] + 1
                 assert workflow["active_plan"]["status"] == "draft"
                 assert workflow["active_plan"]["plan_revision"] > approved_plan["plan_revision"]
             assert workflow["active_task"] is None
@@ -433,7 +439,8 @@ def test_edit_two_concurrent_edits_from_same_revision_only_one_applies():
             )
             assert sorted([first_resp.status, second_resp.status]) == [200, 409]
             loser = first_resp if first_resp.status == 409 else second_resp
-            assert (await loser.json())["error"]["code"] == "plan_binding_mismatch"
+            loser_payload = await loser.json()
+            assert loser_payload["error"]["code"] == "plan_binding_mismatch"
             workflow = await client.server.app["ui_hub"].get_session_workflow(session_id)
             final_plan = workflow["active_plan"]
             assert final_plan["plan_revision"] == revision + 1
@@ -442,6 +449,255 @@ def test_edit_two_concurrent_edits_from_same_revision_only_one_applies():
                 step.get("title") for step in final_plan["steps"] if step.get("step_id") == "step-1"
             }
             assert titles in ({"Title A"}, {"Title B"})
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_edit_plan_if_current_concurrent_same_expected_only_one_commits():
+    """F4: hub-level CAS contention — two concurrent edits from the same
+    expected plan: exactly one commits, the other gets plan_changed."""
+
+    async def run():
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, plan = await _draft(client)
+            hub = client.server.app["ui_hub"]
+
+            def _edited(title):
+                updated = deepcopy(plan)
+                updated["steps"][0] = dict(updated["steps"][0], title=title)
+                updated["plan_revision"] = plan["plan_revision"] + 1
+                return updated
+
+            first, second = await asyncio.gather(
+                hub.edit_plan_if_current(
+                    session_id, expected_plan=deepcopy(plan), updated_plan=_edited("Title A")
+                ),
+                hub.edit_plan_if_current(
+                    session_id, expected_plan=deepcopy(plan), updated_plan=_edited("Title B")
+                ),
+            )
+            committed = [result for result in (first, second) if result[0] is not None]
+            rejected = [result for result in (first, second) if result[0] is None]
+            assert len(committed) == 1
+            assert rejected == [(None, "plan_changed")]
+            workflow = await hub.get_session_workflow(session_id)
+            final_plan = workflow["active_plan"]
+            assert final_plan["plan_revision"] == plan["plan_revision"] + 1
+            assert final_plan["status"] == "draft"
+            titles = {
+                step.get("title") for step in final_plan["steps"] if step.get("step_id") == "step-1"
+            }
+            assert titles in ({"Title A"}, {"Title B"})
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_decision_edit_plan_concurrent_only_one_applies():
+    """F1: two concurrent decision/respond edit_plan calls on the same
+    plan_execute decision — exactly one edit commits, the other is
+    rejected (decision already executing/resolved)."""
+
+    async def run():
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, plan = await _draft(client)
+            headers = {"X-Slavik-Session": session_id}
+            approved = await client.post(
+                "/ui/api/plan/approve", headers=headers, json=_binding(plan)
+            )
+            approved_plan = (await approved.json())["active_plan"]
+            decision_response = await client.post(
+                "/ui/api/plan/execute",
+                headers={**headers, "Idempotency-Key": "concurrent-edit-k1"},
+                json=_binding(approved_plan),
+            )
+            assert decision_response.status == 409
+            decision = (await decision_response.json())["decision"]
+
+            async def _respond_once():
+                return await client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session_id,
+                        "decision_id": decision["id"],
+                        "choice": "edit_plan",
+                        "edited_plan": {
+                            "plan_revision": approved_plan["plan_revision"],
+                            "operation": {
+                                "op": "reorder_steps",
+                                "step_ids": [step["step_id"] for step in approved_plan["steps"]],
+                            },
+                        },
+                    },
+                )
+
+            first_resp, second_resp = await asyncio.gather(_respond_once(), _respond_once())
+            assert sorted([first_resp.status, second_resp.status]) == [200, 409]
+            loser = first_resp if first_resp.status == 409 else second_resp
+            # The loser code depends on when it reads the decision: pending
+            # (transition fails), executing, or already resolved. All 409.
+            assert (await loser.json())["error"]["code"] in {
+                "decision_id_mismatch",
+                "decision_not_pending",
+                "decision_already_resolved",
+            }
+            workflow = await client.server.app["ui_hub"].get_session_workflow(session_id)
+            final_plan = workflow["active_plan"]
+            assert final_plan["status"] == "draft"
+            assert final_plan["plan_revision"] == approved_plan["plan_revision"] + 1
+            assert workflow["active_task"] is None
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "cas_reason,error_code",
+    [("plan_changed", "plan_binding_mismatch"), ("not_draft", "plan_not_draft")],
+)
+def test_decision_edit_plan_cas_rejection_returns_decision_to_pending(
+    monkeypatch, cas_reason, error_code
+):
+    """F1: if the decision-time CAS rejects the edit, respond returns 409
+    and the decision goes back to pending (retryable)."""
+
+    async def fake_edit_plan_if_current(
+        self, session_id, *, expected_plan, updated_plan, allow_approved=False, clear_decision=True
+    ):
+        return None, cas_reason
+
+    monkeypatch.setattr("server.ui_hub.UIHub.edit_plan_if_current", fake_edit_plan_if_current)
+
+    async def run():
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, plan = await _draft(client)
+            headers = {"X-Slavik-Session": session_id}
+            approved = await client.post(
+                "/ui/api/plan/approve", headers=headers, json=_binding(plan)
+            )
+            approved_plan = (await approved.json())["active_plan"]
+            decision_response = await client.post(
+                "/ui/api/plan/execute",
+                headers={**headers, "Idempotency-Key": f"cas-reject-{cas_reason}-k1"},
+                json=_binding(approved_plan),
+            )
+            assert decision_response.status == 409
+            decision = (await decision_response.json())["decision"]
+            response = await client.post(
+                "/ui/api/decision/respond",
+                headers=headers,
+                json={
+                    "session_id": session_id,
+                    "decision_id": decision["id"],
+                    "choice": "edit_plan",
+                    "edited_plan": {
+                        "plan_revision": approved_plan["plan_revision"],
+                        "operation": {
+                            "op": "reorder_steps",
+                            "step_ids": [step["step_id"] for step in approved_plan["steps"]],
+                        },
+                    },
+                },
+            )
+            assert response.status == 409
+            assert (await response.json())["error"]["code"] == error_code
+            pending = await client.server.app["ui_hub"].get_session_decision(session_id)
+            assert pending is not None
+            assert pending.get("status") == "pending"
+            workflow = await client.server.app["ui_hub"].get_session_workflow(session_id)
+            assert workflow["active_plan"] == approved_plan
+            assert workflow["active_task"] is None
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_edit_plan_if_current_decision_time_allows_approved():
+    """F1: allow_approved=True is the documented decision-time exception —
+    an approved plan may be edited back to draft through the same CAS;
+    the default stays draft-only (see the parametrized non-draft test)."""
+
+    async def run():
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, plan = await _draft(client)
+            hub = client.server.app["ui_hub"]
+            headers = {"X-Slavik-Session": session_id}
+            approved = await client.post(
+                "/ui/api/plan/approve", headers=headers, json=_binding(plan)
+            )
+            approved_plan = (await approved.json())["active_plan"]
+            decision_response = await client.post(
+                "/ui/api/plan/execute",
+                headers={**headers, "Idempotency-Key": "allow-approved-k1"},
+                json=_binding(approved_plan),
+            )
+            assert decision_response.status == 409
+            assert await hub.get_session_decision(session_id) is not None
+            updated = deepcopy(approved_plan)
+            updated["steps"][0] = dict(updated["steps"][0], title="Decision-time edit")
+            updated["plan_revision"] = approved_plan["plan_revision"] + 1
+            updated["status"] = "draft"
+            updated["approved_at"] = None
+            updated["approved_by"] = None
+            committed, reason = await hub.edit_plan_if_current(
+                session_id,
+                expected_plan=deepcopy(approved_plan),
+                updated_plan=updated,
+                allow_approved=True,
+                clear_decision=False,
+            )
+            assert reason is None
+            assert committed is not None
+            workflow = await hub.get_session_workflow(session_id)
+            assert workflow["active_plan"]["status"] == "draft"
+            assert workflow["active_plan"]["plan_revision"] == approved_plan["plan_revision"] + 1
+            # The decision lifecycle stays with the respond handler.
+            assert await hub.get_session_decision(session_id) is not None
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_edit_cas_fallback_details_empty_when_revisions_match(monkeypatch):
+    """F2: when the CAS rejects an edit whose requested revision equals
+    the stored one, the 409 carries no expected/actual details — there
+    is no real difference to report."""
+
+    async def fake_edit_plan_if_current(
+        self, session_id, *, expected_plan, updated_plan, allow_approved=False, clear_decision=True
+    ):
+        return None, "plan_changed"
+
+    monkeypatch.setattr("server.ui_hub.UIHub.edit_plan_if_current", fake_edit_plan_if_current)
+
+    async def run():
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, plan = await _draft(client)
+            headers = {"X-Slavik-Session": session_id}
+            response = await client.post(
+                "/ui/api/plan/edit",
+                headers=headers,
+                json=_edit_body(plan, _update_title_op("New title")),
+            )
+            assert response.status == 409
+            payload = await response.json()
+            assert payload["error"]["code"] == "plan_binding_mismatch"
+            assert payload["error"].get("details") in (None, {})
+            workflow = await client.server.app["ui_hub"].get_session_workflow(session_id)
+            assert workflow["active_plan"]["plan_revision"] == plan["plan_revision"]
+            assert workflow["active_plan"]["status"] == "draft"
         finally:
             await client.close()
 
