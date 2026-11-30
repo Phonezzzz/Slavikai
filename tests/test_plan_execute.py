@@ -568,6 +568,72 @@ def test_pause_checkpoint_carries_criterion_hash(
     assert fake_cmd.calls == [(tuple(CANONICAL_CHECK_COMMAND), pinned)]
 
 
+def test_pause_checkpoint_carries_verification_seconds_spent(tmp_path: Path) -> None:
+    # F1 (Codex round 14): the spent verification budget travels in
+    # the checkpoint next to the criterion hash (round 3) — a resumed
+    # run restores it into the new hook instead of restarting the
+    # 600 s budget at zero. The hook is built with a pre-seeded spent
+    # value (the pre-pause hook's total); the pause itself happens on
+    # the first step, before any verification runs.
+    from types import SimpleNamespace
+
+    from core.desktop_security import DesktopPathSecurity
+    from server.http.common.workflow_runtime import _plan_step_verification_hook
+
+    net_calls: list = []
+
+    def net_read(request):  # type: ignore[no-untyped-def]
+        net_calls.append(request)
+        return ToolResult.success({"output": "observed"})
+
+    brain = ScriptedBrain([("net_read", {"index": 1})])
+    agent = FakePlanAgent(
+        brain=brain,
+        tools=[("net_read", net_read, "read", ["network"])],
+    )
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    workspace_root = parent / "workspace-1"
+    workspace_root.mkdir(parents=True)
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+        protected_paths=(parent,),
+    )
+    agent.desktop_security = security  # type: ignore[attr-defined]
+    agent._workspace_access = SimpleNamespace(  # type: ignore[attr-defined]
+        workspace=SimpleNamespace(root=workspace_root),
+    )
+    agent._workspace_pool = SimpleNamespace(protected_root=parent)  # type: ignore[attr-defined]
+    agent.set_session_context("s1", set())
+
+    step = _step("step-1", "net_read", {"index": 1})
+    plan, task = _approved_plan([step])
+    checkpoints = PlanLoopCheckpoints()
+    hook = _plan_step_verification_hook(
+        agent,
+        principal_id="owner",
+        session_id="s-1",
+        verification_seconds_spent=7.5,
+    )
+    assert hook is not None
+    assert getattr(hook, "verification_seconds_spent", None) == 7.5
+
+    with pytest.raises(PlanLoopApprovalPending) as excinfo:
+        execute_approved_plan(
+            agent=agent,
+            plan=plan,
+            task=task,
+            session_id="s1",
+            plan_hash_fn=plan_hash_payload,
+            checkpoints=checkpoints,
+            step_verification=hook,
+        )
+    assert net_calls == []
+    checkpoint = excinfo.value.checkpoint
+    assert checkpoint.verification_seconds_spent == 7.5
+
+
 def test_resume_rejects_edited_plan_content() -> None:
     net_calls: list = []
 

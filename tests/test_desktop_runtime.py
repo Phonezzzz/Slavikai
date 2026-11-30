@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -590,6 +591,84 @@ def test_desktop_run_cancelled_during_typed_verification_is_not_done(tmp_path: P
     )
 
     assert reader.canonical_calls == 1
+    assert outcome.loop_result.cancelled
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.terminal_reason is TerminalReason.CANCELLED
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.UNKNOWN
+    assert outcome.text.startswith("Desktop task cancelled")
+
+
+class _CancellingBrowserVerifier(VerifierRuntime):
+    """Verifier whose browser check sets the token right after the loop.
+
+    Models a cancellation that lands after the tool loop returned
+    but before typed verification: the legacy observations pass, so
+    only the post-binding token re-check stands between the run and
+    DONE. ``verify_browser_postconditions`` runs exactly once, after
+    the loop and before the typed block — the finding's timing — so
+    it is the deterministic seam (unlike
+    ``verify_desktop_observations``, which the in-loop final gate
+    also calls). File reads delegate to the real verifier.
+    """
+
+    def __init__(self, token: asyncio.Event) -> None:
+        super().__init__()
+        self._token = token
+
+    def verify_browser_postconditions(
+        self,
+        calls: Sequence[tuple[str, dict[str, JSONValue], ToolResult]],
+    ) -> VerificationResult | None:
+        result = super().verify_browser_postconditions(calls)
+        self._token.set()
+        return result
+
+
+def test_desktop_run_cancelled_after_loop_with_empty_typed_binding_is_not_done(
+    tmp_path: Path,
+) -> None:
+    # F3 (Codex round 14): with no bound checks the round-9 re-check
+    # sat inside `if binding.bound` and never ran — a cancellation
+    # set right after the tool loop returned was never read, and the
+    # run published COMPLETED/DONE on the legacy verification alone.
+    # The re-check is unconditional now: the run publishes CANCELLED.
+    # The effect is a lone desktop_verify (read capability, so the
+    # binder suggests nothing — no bound checks, no drops); the
+    # finding's own examples (desktop_browser navigate,
+    # desktop_systemd enable) need no registry change to cover the
+    # same branch: the hole is the empty binding, not the tool.
+    path = tmp_path / "result.txt"
+    path.write_text("done", encoding="utf-8")
+    token = asyncio.Event()
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="verify",
+                tool_calls=[
+                    ToolCall(
+                        id="verify-1",
+                        name="desktop_verify",
+                        arguments={
+                            "check": "file_contains",
+                            "path": str(path),
+                            "expected": "done",
+                        },
+                    )
+                ],
+            ),
+            LLMResult(text="completed"),
+        ]
+    )
+    parent = DesktopParent(brain, _desktop_registry(tmp_path))
+    runtime = DesktopRuntime(parent)
+    runtime.verifier = _CancellingBrowserVerifier(token)
+    outcome = runtime.run(
+        "Verify a file",
+        cancellation_token=token,
+        postcondition_reader=DesktopPostconditionReader(_t02_security(tmp_path)),
+    )
+
+    assert token.is_set()
     assert outcome.loop_result.cancelled
     assert outcome.canonical_outcome is not None
     assert outcome.canonical_outcome.terminal_reason is TerminalReason.CANCELLED

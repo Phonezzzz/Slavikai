@@ -183,6 +183,12 @@ class PlanLoopCheckpoint:
     # older checkpoints constructible.
     verifier_criterion_sha256: str | None = None
     verifier_criterion_rejected: bool = False
+    # E05-T02 round 14 (F1): the verification seconds the run already
+    # spent, carried across resume — the 600 s cumulative budget is
+    # for the whole plan run, not per resume segment (same pattern as
+    # the criterion hash above). ``0.0`` for a fresh run. Defaults
+    # keep older checkpoints constructible.
+    verification_seconds_spent: float = 0.0
 
 
 class PlanLoopCheckpoints:
@@ -1068,6 +1074,12 @@ def _execute_remaining_steps(
                     step_verification, "captured_criterion_sha256", None
                 ),
                 verifier_criterion_rejected=getattr(step_verification, "criterion_rejected", False),
+                # E05-T02 round 14 (F1): the spent verification
+                # budget, same getattr pattern — plain-function hooks
+                # (T01) carry no budget, so a fresh 0.0.
+                verification_seconds_spent=getattr(
+                    step_verification, "verification_seconds_spent", 0.0
+                ),
             )
             checkpoints.create(checkpoint)
             raise PlanLoopApprovalPending(checkpoint=checkpoint, approval=exc.request) from exc

@@ -647,22 +647,27 @@ class DesktopRuntime:
                         cancellation_token.is_set if cancellation_token is not None else None
                     ),
                 )
-                if cancellation_requested(cancellation_token):
-                    # F1 (Codex round 9): the token may have been set
-                    # DURING typed verification — the call above ran
-                    # with no cancellation wired in before this fix
-                    # (a custom_command runs up to 30 minutes), and
-                    # the run must not publish COMPLETED/DONE for a
-                    # cancelled run. Same shape as Auto (round-7 F3)
-                    # and Plan (round-8 F1): discard the computed
-                    # verification and mark the loop cancelled, so
-                    # the derivation below yields CANCELLED with
-                    # unknown verification, exactly as if the loop
-                    # itself had reported cancelled. An
-                    # already-running check still runs to its own
-                    # timeout; the outcome after it is never DONE.
-                    typed_verification = None
-                    loop_result = replace(loop_result, cancelled=True)
+            # F1 (Codex round 9, widened round 14): the token may
+            # have been set DURING typed verification — the call above
+            # ran with no cancellation wired in before the round-9 fix
+            # (a custom_command runs up to 30 minutes) — and the check
+            # must run UNCONDITIONALLY, not only when checks were
+            # bound: with an empty binding (a self-verified
+            # desktop_browser navigate, a desktop_systemd enable, or
+            # any effect with no suggested postcondition) the round-9
+            # check sat inside `if binding.bound` and never ran, so a
+            # cancellation set right after the tool loop returned was
+            # never read and the run published COMPLETED/DONE on the
+            # legacy verification alone. Same shape as Auto (round-7
+            # F3) and Plan (round-8 F1): discard the computed
+            # verification and mark the loop cancelled, so the
+            # derivation below yields CANCELLED with unknown
+            # verification, exactly as if the loop itself had
+            # reported cancelled. An already-running check still runs
+            # to its own timeout; the outcome after it is never DONE.
+            if cancellation_requested(cancellation_token):
+                typed_verification = None
+                loop_result = replace(loop_result, cancelled=True)
             if binding.dropped and not loop_result.cancelled:
                 # F1 (Codex round 13): an effect the binder dropped
                 # (a real replacement, an over-cap write, a malformed

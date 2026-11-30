@@ -4041,6 +4041,73 @@ def test_hook_verification_time_budget_accumulates_across_steps() -> None:
     assert all("verification time budget is exhausted" in check.detail for check in second.checks)
 
 
+def test_hook_verification_time_budget_survives_resume() -> None:
+    # F1 (Codex round 14): the budget is cumulative across the whole
+    # plan run, not per resume segment — a hook rebuilt for a resumed
+    # run starts with the seconds the pre-pause hook already spent.
+    # A slow reader (0.1 s per read) blows the 0.05 s budget on the
+    # first step, so the resumed hook must report the second step
+    # UNKNOWN for the budget, not evaluate it on a fresh 0.05 s.
+    import time
+
+    class _SlowReader(FakeReader):
+        def describe_file(self, path: str) -> FileInfo:
+            time.sleep(0.1)
+            return super().describe_file(path)
+
+        def read_file(self, path: str) -> bytes | None:
+            time.sleep(0.1)
+            return super().read_file(path)
+
+    reader = _SlowReader(
+        files={"/tmp/a.txt": FileInfo(exists=True, is_regular_file=True)},
+        contents={"/tmp/a.txt": b"written"},
+    )
+    hook = make_step_verification_hook(
+        reader=reader,
+        get_capability=_capability,
+        verification_time_budget_seconds=0.05,
+    )
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "written"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        )
+    )
+    first = hook({}, loop)
+    assert first is not None
+    assert first.outcome is VerificationOutcome.PASSED
+    assert hook.verification_seconds_spent > 0.0
+    resumed = make_step_verification_hook(
+        reader=reader,
+        get_capability=_capability,
+        verification_time_budget_seconds=0.05,
+        verification_seconds_spent=hook.verification_seconds_spent,
+    )
+    second = resumed({}, loop)
+    assert second is not None
+    assert second.outcome is VerificationOutcome.UNKNOWN
+    assert all(not check.passed for check in second.checks)
+    assert all("verification time budget is exhausted" in check.detail for check in second.checks)
+
+
+def test_plan_step_verification_hook_forwards_verification_seconds_spent(
+    tmp_path: Path,
+) -> None:
+    # F1 (Codex round 14): the factory carries the restored spent
+    # seconds into the resumed hook — the hook starts from the
+    # pre-pause total, not from zero. A fresh hook (no checkpoint)
+    # still starts at zero.
+    agent, _state_root, _workspace_root = _plan_hook_agent(tmp_path)
+    hook = _plan_step_verification_hook(agent, verification_seconds_spent=42.5)
+    assert hook is not None
+    assert getattr(hook, "verification_seconds_spent", None) == 42.5
+    fresh = _plan_step_verification_hook(agent)
+    assert fresh is not None
+    assert getattr(fresh, "verification_seconds_spent", None) == 0.0
+
+
 def test_plan_edit_insert_rejects_parent_descendant_contradiction() -> None:
     # F5 (P2): file_absent:dir + file_exists:dir/a.txt can never both
     # hold, but the validator grouped by exact normpath only, so the
@@ -4677,6 +4744,205 @@ def test_bind_run_systemd_enable_reports_no_drop() -> None:
     )
     assert binding.bound == ()
     assert binding.dropped == ()
+
+
+def test_bind_run_dropped_over_cap_write_evicted_by_later_delete() -> None:
+    # F2 (Codex round 14): the finding's exact sequence — an over-cap
+    # write to an existing file (unverifiable content, dropped) then
+    # a delete of the same path. The delete's file_absent describes
+    # the final state, so it evicts the write's dropped record: the
+    # run is PASSED on the absence, not UNKNOWN on the stale drop.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "workspace_write",
+                {"path": "/tmp/a.txt", "content": big},
+                {"output": "ok", "path": "/tmp/a.txt", "existed": True},
+            ),
+            _call(
+                "workspace_delete",
+                {"path": "/tmp/a.txt"},
+                {"output": "ok", "path": "/tmp/a.txt"},
+            ),
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert [pc.kind.value for pc in binding.bound] == ["file_absent"]
+    assert binding.dropped == ()
+
+
+def test_bind_run_dropped_overwrite_transfer_evicted_by_later_delete() -> None:
+    # Same eviction for the transfer drop: an overwrite-transfer to a
+    # pre-existing destination (content unverified, dropped) then a
+    # delete of the destination — the final absence evicts the drop.
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "desktop_file_transfer",
+                {
+                    "operation": "copy",
+                    "source": "/tmp/old.txt",
+                    "destination": "/tmp/a.txt",
+                    "overwrite": True,
+                },
+                {
+                    "output": "ok",
+                    "source": "/tmp/old.txt",
+                    "destination": "/tmp/a.txt",
+                    "operation": "copy",
+                    "destination_existed": True,
+                    "destination_is_dir": False,
+                },
+            ),
+            _call(
+                "workspace_delete",
+                {"path": "/tmp/a.txt"},
+                {"output": "ok", "path": "/tmp/a.txt"},
+            ),
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert [pc.kind.value for pc in binding.bound] == ["file_absent"]
+    assert binding.dropped == ()
+
+
+def test_bind_run_dropped_record_survives_own_transfer_replacement() -> None:
+    # Control for the strict ordinal rule: a small write's suggested
+    # content check IS evicted by the transfer's replacement event,
+    # but the transfer's own dropped record survives it — the
+    # transfer's content is the current unverified state, not a stale
+    # one. Without the strict `<`, the event would erase its own drop
+    # and the run would pass on existence alone (round-11 hole).
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "workspace_write",
+                {"path": "/tmp/a.txt", "content": "written"},
+                {"output": "ok", "path": "/tmp/a.txt"},
+            ),
+            _call(
+                "desktop_file_transfer",
+                {
+                    "operation": "copy",
+                    "source": "/tmp/old.txt",
+                    "destination": "/tmp/a.txt",
+                    "overwrite": True,
+                },
+                {
+                    "output": "ok",
+                    "source": "/tmp/old.txt",
+                    "destination": "/tmp/a.txt",
+                    "operation": "copy",
+                    "destination_existed": True,
+                    "destination_is_dir": False,
+                },
+            ),
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert binding.bound == ()
+    assert len(binding.dropped) == 1
+    assert "/tmp/a.txt" in binding.dropped[0]
+
+
+def test_bind_run_dropped_records_keep_last_per_subject() -> None:
+    # Two over-cap writes to one path: the later write replaces the
+    # earlier effect wholesale, so only the latest dropped record
+    # survives — same final-state rule as suggested checks (one
+    # UNKNOWN per subject, not one per call).
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    binding = bind_run_postconditions_detailed(
+        loop_result=_loop(
+            _call(
+                "workspace_write",
+                {"path": "/tmp/a.txt", "content": big},
+                {"output": "ok", "path": "/tmp/a.txt", "existed": True},
+            ),
+            _call(
+                "workspace_write",
+                {"path": "/tmp/a.txt", "content": big},
+                {"output": "ok", "path": "/tmp/a.txt", "existed": True},
+            ),
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert binding.bound == ()
+    assert len(binding.dropped) == 1
+
+
+def test_bind_run_dropped_record_evicted_by_expected_check() -> None:
+    # An expected check verifies the final state fresh: an expected
+    # file_absent on the written path evicts the over-cap write's
+    # dropped record — the bar, not the drop, decides the verdict.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    binding = bind_run_postconditions_detailed(
+        expected=[_bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="/tmp/a.txt"))],
+        loop_result=_loop(
+            _call(
+                "workspace_write",
+                {"path": "/tmp/a.txt", "content": big},
+                {"output": "ok", "path": "/tmp/a.txt", "existed": True},
+            ),
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert [pc.kind.value for pc in binding.bound] == ["file_absent"]
+    assert binding.dropped == ()
+
+
+def test_bind_run_dropped_record_survives_non_contradicting_expected_check() -> None:
+    # Negative pin: an expected file_exists does NOT verify the
+    # write's content — existence is compatible with content, so the
+    # over-cap drop survives and the run stays UNKNOWN. (The vacuous
+    # pass round 9 forbids: existence alone certifies nothing about
+    # an overwrite's content.)
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    binding = bind_run_postconditions_detailed(
+        expected=[_bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="/tmp/a.txt"))],
+        loop_result=_loop(
+            _call(
+                "workspace_write",
+                {"path": "/tmp/a.txt", "content": big},
+                {"output": "ok", "path": "/tmp/a.txt", "existed": True},
+            ),
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert [pc.kind.value for pc in binding.bound] == ["file_exists"]
+    assert len(binding.dropped) == 1
+
+
+def test_hook_dropped_over_cap_write_evicted_by_later_delete() -> None:
+    # F2 at the hook level: the evicted list must reach the Plan
+    # runner — the step verifies PASSED on the delete's file_absent,
+    # not UNKNOWN on the write's stale drop. The reader reports the
+    # file absent (the delete happened), so file_absent evaluates
+    # PASSED; the write's over-cap drop is evicted, not combined.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    reader = FakeReader(files={})
+    hook = make_step_verification_hook(reader=reader, get_capability=_capability)
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": big},
+            {"output": "ok", "path": "/tmp/a.txt", "existed": True},
+        ),
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/a.txt"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
 
 
 def test_hook_transfer_substituted_destination_is_not_done() -> None:

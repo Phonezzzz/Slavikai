@@ -171,6 +171,7 @@ def _plan_step_verification_hook(
     criterion_sha256: str | None = None,
     criterion_rejected: bool = False,
     capture_criterion: bool = True,
+    verification_seconds_spent: float = 0.0,
     cancelled: Callable[[], bool] | None = None,
 ) -> StepVerificationHook | None:
     """Build the E05-T02 step hook for a plan run, or ``None`` without a reader.
@@ -210,6 +211,11 @@ def _plan_step_verification_hook(
     predicate (``execution_token.is_set`` at the call site): the
     verifier checks it before each evaluation, so a check that has
     not started yet never starts once the run is cancelled.
+
+    ``verification_seconds_spent`` (F1, Codex round 14) restores the
+    seconds a pre-pause hook already spent (from the resume
+    checkpoint): the budget is cumulative across the whole plan run,
+    not per resume segment. ``0.0`` for a fresh run.
     """
     reader = make_user_postcondition_reader(
         agent,
@@ -227,6 +233,7 @@ def _plan_step_verification_hook(
     return make_step_verification_hook(
         reader=reader,
         get_capability=get_capability,
+        verification_seconds_spent=verification_seconds_spent,
         cancelled=cancelled,
     )
 
@@ -1163,11 +1170,16 @@ async def run_plan_runner(
             # Makefile. A fresh run captures from the workspace.
             stored_criterion_sha256: str | None = None
             stored_criterion_rejected = False
+            stored_verification_seconds_spent = 0.0
             if resume_checkpoint_id is not None:
                 prior_checkpoint = loop_checkpoints.peek(resume_checkpoint_id)
                 if prior_checkpoint is not None:
                     stored_criterion_sha256 = prior_checkpoint.verifier_criterion_sha256
                     stored_criterion_rejected = prior_checkpoint.verifier_criterion_rejected
+                    # E05-T02 round 14 (F1): the spent verification
+                    # budget, same peek — the resumed hook restores
+                    # it instead of restarting the budget at zero.
+                    stored_verification_seconds_spent = prior_checkpoint.verification_seconds_spent
             # E05-T02: one hook for the fresh and the resume path —
             # the resumed step re-binds from its full loop result and
             # re-verifies from current state (Q10). principal/session
@@ -1179,6 +1191,7 @@ async def run_plan_runner(
                 criterion_sha256=stored_criterion_sha256,
                 criterion_rejected=stored_criterion_rejected,
                 capture_criterion=resume_checkpoint_id is None,
+                verification_seconds_spent=stored_verification_seconds_spent,
                 # F1 (Codex round 8): the run's cancellation token —
                 # the hook forwards it to the verifier so a check that
                 # has not started yet never starts once cancelled.

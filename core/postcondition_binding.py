@@ -206,7 +206,12 @@ class StepPostconditionBinding:
     a malformed result, an unreadable probe — one human-readable
     reason per effect. The runners turn a non-empty ``dropped``
     into an explicit UNKNOWN typed result: the effect stays
-    UNVERIFIED, never silently DONE.
+    UNVERIFIED, never silently DONE. (F1, Codex round 14) a dropped
+    record carries its subject and ordinal, and a later effect on
+    the same subject evicts it — the same final-state rule
+    suggestions get: the delete's file_absent evicts the over-cap
+    write's drop, so the final absence, not the stale drop, decides
+    the verdict. A record no later effect touches stays UNKNOWN.
     """
 
     bound: tuple[Postcondition, ...]
@@ -215,15 +220,65 @@ class StepPostconditionBinding:
     dropped: tuple[str, ...] = ()
 
 
-def _record_dropped(dropped: list[str] | None, reason: str) -> None:
+class _DroppedEffect(str):
+    """A reported dropped effect: the reason string plus its subject.
+
+    F1 (Codex round 14): a dropped record needs a subject and an
+    ordinal so a later effect on the same subject can evict it — the
+    same final-state eviction suggestions already get. The reason IS
+    the string value (``StepPostconditionBinding.dropped`` stays
+    ``tuple[str, ...]`` and every existing string assertion keeps
+    passing); ``kind``/``identity`` name the subject — the check the
+    effect WOULD have needed (``file_content_matches`` for a
+    write/patch/transfer whose content cannot be proven,
+    ``process_running``/``service_state`` where the identity is
+    known) — and ``ordinal`` counts the suggestions collected before
+    the dropping call (stamped by :func:`_collect_calls`; the suggest
+    functions do not know it). ``None`` kind/identity means a
+    malformed result no subject can be named for: such a record is
+    never evicted — no later check can speak for an effect that
+    cannot even be identified. A record with no ordinal (a direct
+    binder call, a hand-built list) is never evicted either: fail
+    closed, round-13 behaviour.
+    """
+
+    kind: PostconditionKind | None
+    identity: str | None
+    ordinal: int | None
+
+    def __new__(
+        cls,
+        reason: str,
+        *,
+        kind: PostconditionKind | None = None,
+        identity: str | None = None,
+        ordinal: int | None = None,
+    ) -> _DroppedEffect:
+        self = super().__new__(cls, reason)
+        self.kind = kind
+        self.identity = identity
+        self.ordinal = ordinal
+        return self
+
+
+def _record_dropped(
+    dropped: list[str] | None,
+    reason: str,
+    *,
+    kind: PostconditionKind | None = None,
+    identity: str | None = None,
+) -> None:
     """Record one dropped candidate (F1, Codex round 13).
 
     ``dropped`` is the caller's collector, or ``None`` for direct
     callers of :func:`suggest_postconditions` that only want the
     checks: the drop is still a drop (``[]``), just not reported.
+    ``kind``/``identity`` name the dropped effect's subject (round
+    14); a call site that cannot name one leaves the defaults — the
+    record is then never evicted.
     """
     if dropped is not None:
-        dropped.append(reason)
+        dropped.append(_DroppedEffect(reason, kind=kind, identity=identity))
 
 
 def _str_arg(value: object) -> str | None:
@@ -384,6 +439,8 @@ def _suggest_file_write(
             f"{tool_name} to {path}: content is over the read cap and the "
             "file pre-existed, so file_exists alone proves nothing "
             "about the write",
+            kind=PostconditionKind.FILE_CONTENT_MATCHES,
+            identity=path,
         )
         return []
     checks = [
@@ -453,6 +510,8 @@ def _suggest_patch(
             f"workspace_patch to {path}: the patched content is missing or "
             "over the read cap, so file_exists alone proves nothing "
             "about the patch",
+            kind=PostconditionKind.FILE_CONTENT_MATCHES,
+            identity=path,
         )
         return []
     return [
@@ -552,6 +611,8 @@ def _suggest_transfer(
                 f"{tool_name} to {destination}: the destination "
                 "pre-existed, so no typed check can prove the "
                 "transferred content",
+                kind=PostconditionKind.FILE_CONTENT_MATCHES,
+                identity=destination,
             )
             return []
         if args.get("overwrite") is True and destination_existed is not False:
@@ -567,6 +628,8 @@ def _suggest_transfer(
                 f"{tool_name} to {destination}: overwrite is set but the "
                 "tool did not report the prior state, so the "
                 "destination may have been replaced",
+                kind=PostconditionKind.FILE_CONTENT_MATCHES,
+                identity=destination,
             )
             return []
     # workspace_move/workspace_rename (destination_existed is False
@@ -600,6 +663,8 @@ def _suggest_transfer(
             dropped,
             f"{tool_name} to {destination}: the tool did not report the "
             "destination type, so the check kind cannot be chosen",
+            kind=PostconditionKind.FILE_CONTENT_MATCHES,
+            identity=destination,
         )
         return []
     if _describe_safely(reader, destination) is None:
@@ -741,6 +806,8 @@ def _suggest_launch(
             f"desktop_process launch (pid {pid_raw}): the result carries "
             "no original create_time, so the process identity cannot "
             "be bound",
+            kind=PostconditionKind.PROCESS_RUNNING,
+            identity=f"pid:{pid_raw}",
         )
         return []
     if reader is None:
@@ -763,6 +830,8 @@ def _suggest_launch(
             f"desktop_process launch (pid {pid_raw}): the process "
             "liveness probe is unreadable, so no check can tell "
             "whether it is running",
+            kind=PostconditionKind.PROCESS_RUNNING,
+            identity=f"pid:{pid_raw}",
         )
         return []
     if not alive or live_create_time is None:
@@ -847,6 +916,8 @@ def _suggest_systemd(
             dropped,
             f"desktop_systemd {operation} {unit}: the result reports no "
             "usable active_state, so the service state cannot be checked",
+            kind=PostconditionKind.SERVICE_STATE,
+            identity=f"{scope}:{unit}",
         )
         return []
     return [
@@ -942,6 +1013,26 @@ def _subject_key(postcondition: Postcondition) -> tuple[str, str]:
     return (postcondition.kind.value, check_identity(postcondition))
 
 
+def _dropped_subject(
+    record: str,
+) -> tuple[PostconditionKind | None, str | None, int | None]:
+    """(kind, identity, ordinal) of a dropped record, or Nones.
+
+    F1 (Codex round 14): only :class:`_DroppedEffect` records carry
+    a subject — a plain string (a direct binder call, a hand-built
+    list) has none and is never evicted: fail closed, round-13
+    behaviour.
+    """
+    kind = getattr(record, "kind", None)
+    identity = getattr(record, "identity", None)
+    ordinal = getattr(record, "ordinal", None)
+    return (
+        kind if isinstance(kind, PostconditionKind) else None,
+        identity if isinstance(identity, str) else None,
+        ordinal if isinstance(ordinal, int) else None,
+    )
+
+
 # File-state kinds that describe one path's state. A later effect on
 # the same path evicts an earlier SUGGESTED check whose kind
 # contradicts the new one (F4, Codex): e.g. a rename /a -> /b then
@@ -1027,6 +1118,31 @@ def _bind(
             f"{MAX_EXPECTED_POSTCONDITIONS_PER_STEP} проверок на шаг "
             f"(получено {len(expected)})."
         )
+    # F1 (Codex round 14): dropped records carry their subject
+    # and ordinal (see _DroppedEffect), so a later effect on the same
+    # subject evicts them — the same final-state rule suggestions
+    # already get. `live_dropped` is the working list; the public
+    # type stays tuple[str, ...] (a _DroppedEffect IS a str).
+    live_dropped: list[str] = list(dropped)
+    # Dedupe by subject, keeping the latest: a repeated effect on one
+    # subject leaves one dropped record (the latest), same as the
+    # suggested rule keeps the last check per subject. Records with
+    # no subject or no ordinal (a direct binder call, a hand-built
+    # list) are never deduped — fail closed, round-13 behaviour.
+    latest_by_key: dict[tuple[str, str], int] = {}
+    deduped: list[str] = []
+    for record in live_dropped:
+        kind, identity, record_ordinal = _dropped_subject(record)
+        if kind is None or identity is None or record_ordinal is None:
+            deduped.append(record)
+            continue
+        key = (kind.value, identity)
+        if key in latest_by_key:
+            deduped[latest_by_key[key]] = record
+        else:
+            latest_by_key[key] = len(deduped)
+            deduped.append(record)
+    live_dropped = deduped
     bound: list[Postcondition | None] = []
     covering: dict[tuple[str, str], Postcondition] = {}
     for pc in expected:
@@ -1138,7 +1254,47 @@ def _bind(
                 )
                 bound[index] = None
 
-    def _apply_replacement(destination: str, is_dir: bool) -> None:
+    def _evict_dropped_by_check(pc: Postcondition, *, ordinal: int | None) -> None:
+        """Evict dropped records a later check supersedes or contradicts.
+
+        F1 (Codex round 14): the same final-state rule suggestions
+        get, applied to dropped records — a later check on the same
+        subject (same kind + identity) or a file-state check
+        contradicting the dropped record's subject evicts it: the
+        later effect describes the final state, and the dropped
+        effect is gone (a delete's file_absent) or verified by the
+        new check (a later write's file_content_matches). ``ordinal``
+        is the check's position in the suggested list: only records
+        stamped at or before it count — a dropping call contributes
+        no suggestions, so a check at the record's own ordinal is
+        already a later call. ``None`` (expected checks) evicts
+        regardless of ordinal: the declared bar is evaluated on the
+        final state, whenever the effect happened.
+        """
+        key = _subject_key(pc)
+        for record in list(live_dropped):
+            kind, identity, record_ordinal = _dropped_subject(record)
+            if kind is None or identity is None or record_ordinal is None:
+                continue
+            if ordinal is not None and record_ordinal > ordinal:
+                continue
+            same_key = (kind.value, identity) == key
+            contradicts = kind in _FILE_STATE_CONTRADICTIONS.get(
+                pc.kind, frozenset()
+            ) and file_state_paths_conflict(
+                new_kind=pc.kind,
+                new_path=check_identity(pc),
+                old_kind=kind,
+                old_path=identity,
+            )
+            if not (same_key or contradicts):
+                continue
+            live_dropped.remove(record)
+            notes.append(
+                f"dropped effect superseded by later check: {record} (evicted by {check_name(pc)})"
+            )
+
+    def _apply_replacement(destination: str, is_dir: bool, ordinal: int | None = None) -> None:
         """Evict stale suggested checks replaced by an overwrite-transfer.
 
         F1 (Codex round 11): the transfer suggests no check of its
@@ -1184,12 +1340,53 @@ def _bind(
                     f"{check_name(old)} (replaced by {check_name(synthetic)})"
                 )
                 bound[index] = None
+        # F1 (Codex round 14): the same wholesale replacement evicts
+        # earlier dropped records on the destination — their effects
+        # are gone, replaced by the transfer. The transfer-replaced
+        # rule mirrors evict_transfer_replaced above: a file
+        # destination evicts a dropped content check on the same
+        # path, a directory destination evicts every dropped
+        # file-state record on it or strictly under it. Only records
+        # stamped strictly before this event count: the transfer's
+        # own dropped record carries the event's own ordinal, and
+        # its content is the current unverified state, not a stale
+        # one.
+        for record in list(live_dropped):
+            kind, identity, record_ordinal = _dropped_subject(record)
+            if kind is None or identity is None or record_ordinal is None:
+                continue
+            if ordinal is not None and record_ordinal >= ordinal:
+                continue
+            if kind not in _FILE_PATH_KINDS:
+                continue
+            same_path = os.path.normpath(identity) == os.path.normpath(destination)
+            if is_dir:
+                replaces = same_path or _is_descendant(identity, destination)
+            else:
+                replaces = same_path and kind is PostconditionKind.FILE_CONTENT_MATCHES
+            if not replaces:
+                continue
+            live_dropped.remove(record)
+            notes.append(
+                "dropped effect superseded by replacement: "
+                f"{record} (destination replaced by desktop_file_transfer)"
+            )
+
+    # F1 (Codex round 14): an expected check verifies the final
+    # state fresh — it evicts a dropped record on the same subject
+    # (or a contradicting file-state pair) before the suggested loop
+    # runs. The declared bar decides the verdict: if it passes, the
+    # dropped effect is verified by the bar; if it fails, the run
+    # fails anyway. The ordinal does not gate it — the bar is
+    # evaluated on the final state, whenever the effect happened.
+    for pc in expected:
+        _evict_dropped_by_check(pc, ordinal=None)
 
     pending: list[tuple[int, str, bool]] = sorted(replaced, key=lambda item: item[0])
     for index, pc in enumerate(suggested):
         while pending and pending[0][0] <= index:
-            _, dest, is_dir = pending.pop(0)
-            _apply_replacement(dest, is_dir)
+            event_ordinal, dest, is_dir = pending.pop(0)
+            _apply_replacement(dest, is_dir, event_ordinal)
         key = _subject_key(pc)
         if key in covering and key not in suggested_positions:
             superseded.append(pc)
@@ -1198,6 +1395,7 @@ def _bind(
                 f"{check_name(pc)} (expected {check_name(covering[key])})"
             )
         elif key in suggested_positions:
+            _evict_dropped_by_check(pc, ordinal=index)
             index = suggested_positions[key]
             old = bound[index]
             assert old is not None  # a suggested position is never a hole
@@ -1238,17 +1436,18 @@ def _bind(
                     continue
                 _evict_contradicted_by(pc)
             evict_transfer_replaced(pc)
+            _evict_dropped_by_check(pc, ordinal=index)
             suggested_positions[key] = len(bound)
             covering[key] = pc
             bound.append(pc)
     while pending:
-        _, dest, is_dir = pending.pop(0)
-        _apply_replacement(dest, is_dir)
+        event_ordinal, dest, is_dir = pending.pop(0)
+        _apply_replacement(dest, is_dir, event_ordinal)
     return StepPostconditionBinding(
         bound=tuple(pc for pc in bound if pc is not None),
         superseded=tuple(superseded),
         notes=tuple(notes),
-        dropped=tuple(dropped),
+        dropped=tuple(live_dropped),
     )
 
 
@@ -1312,6 +1511,8 @@ def _collect_calls(
                     described = _describe_safely(reader, destination)
                     is_dir = described == (True, False)
                 replaced.append((len(suggested), destination, is_dir))
+        suggested_before = len(suggested)
+        dropped_before = len(dropped)
         suggested.extend(
             suggest_postconditions(
                 tool_name=call.name,
@@ -1322,6 +1523,15 @@ def _collect_calls(
                 dropped=dropped,
             )
         )
+        # F1 (Codex round 14): stamp the ordinal on every record this
+        # call dropped — the position its suggestions would have
+        # taken (a dropping call contributes none, so a check at this
+        # same position already comes from a later call). The suggest
+        # functions do not know it; only this loop sees the running
+        # suggestion count.
+        for record in dropped[dropped_before:]:
+            if isinstance(record, _DroppedEffect) and record.ordinal is None:
+                record.ordinal = suggested_before
         if call.name == "desktop_browser" and executed.result.ok:
             operation = args.get("operation")
             if operation in {"click", "submit"}:
@@ -1535,7 +1745,14 @@ class _StepVerificationHook:
     50-step plan with a ``custom_command`` per step can no longer
     occupy the runner for ~25 hours. A single in-flight check still
     runs to its own timeout (up to 1800 s); the budget is checked
-    between checks.
+    between checks. (F1, Codex round 14) the spent seconds survive
+    a resume: the checkpoint carries them
+    (``PlanLoopCheckpoint.verification_seconds_spent``) and the
+    resumed hook is built with them — the budget is cumulative
+    across the whole plan run, not per resume segment. The restored
+    value is SPENT seconds, not remaining: the check compares spent
+    against the budget, so restoring spent keeps the comparison
+    absolute.
     """
 
     def __init__(
@@ -1544,6 +1761,7 @@ class _StepVerificationHook:
         reader: PostconditionReader | None,
         get_capability: GetCapability | None = None,
         verification_time_budget_seconds: float = PLAN_VERIFICATION_TIME_BUDGET_SECONDS,
+        verification_seconds_spent: float = 0.0,
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self._reader = reader
@@ -1551,7 +1769,7 @@ class _StepVerificationHook:
         self._verifier = VerifierRuntime()
         self._last_notes: tuple[str, ...] = ()
         self._time_budget_seconds = verification_time_budget_seconds
-        self._verification_seconds = 0.0
+        self._verification_seconds = verification_seconds_spent
         self._cancelled = cancelled
 
     @property
@@ -1575,6 +1793,17 @@ class _StepVerificationHook:
     def criterion_rejected(self) -> bool:
         """True when the run-start criterion read rejected the Makefile."""
         return bool(getattr(self._reader, "criterion_rejected", False))
+
+    @property
+    def verification_seconds_spent(self) -> float:
+        """Seconds this hook (plus its resumed predecessors) spent verifying.
+
+        F1 (Codex round 14): the runner reads this into the resume
+        checkpoint, so the budget survives a pause — same pattern as
+        ``captured_criterion_sha256`` (round 3). ``0.0`` for a fresh
+        hook; plain-function hooks (T01) carry no budget.
+        """
+        return self._verification_seconds
 
     def __call__(
         self, step: dict[str, JSONValue], loop_result: AgentToolLoopResult
@@ -1654,6 +1883,7 @@ def make_step_verification_hook(
     reader: PostconditionReader | None,
     get_capability: GetCapability | None = None,
     verification_time_budget_seconds: float = PLAN_VERIFICATION_TIME_BUDGET_SECONDS,
+    verification_seconds_spent: float = 0.0,
     cancelled: Callable[[], bool] | None = None,
 ) -> Callable[[dict[str, JSONValue], AgentToolLoopResult], Verification | None]:
     """Build the plan-step hook: bind + evaluate, ``None`` when no checks.
@@ -1664,10 +1894,16 @@ def make_step_verification_hook(
     be interrupted — the executor offers no mid-flight cancellation —
     so the plan executor must still re-check its token after this
     hook returns (it does — see ``_execute_remaining_steps``).
+
+    ``verification_seconds_spent`` (F1, Codex round 14) restores the
+    seconds a pre-pause hook already spent (from the resume
+    checkpoint): the budget is cumulative across the whole plan run,
+    not per resume segment. ``0.0`` for a fresh hook.
     """
     return _StepVerificationHook(
         reader=reader,
         get_capability=get_capability,
         verification_time_budget_seconds=verification_time_budget_seconds,
+        verification_seconds_spent=verification_seconds_spent,
         cancelled=cancelled,
     )
