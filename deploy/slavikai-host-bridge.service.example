@@ -18,7 +18,8 @@
 # SystemCallFilter=@system-service (mount outside the set is killed
 # by SIGSYS), SystemCallArchitectures=native (a 32-bit syscall via
 # int 0x80 is killed by SIGSYS), MemoryDenyWriteExecute,
-# RestrictSUIDSGID (the directive alone sets NoNewPrivileges),
+# RestrictSUIDSGID (chmod setting S_ISUID/S_ISGID is refused;
+# the directive alone also sets NoNewPrivileges),
 # LockPersonality (personality() is refused), UMask=0077. The ninth,
 # RestrictRealtime, is verified by the analyzer gate only, NOT
 # behaviourally: a behavioural probe would need CAP_SYS_NICE in the

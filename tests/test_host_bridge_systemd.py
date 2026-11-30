@@ -55,9 +55,11 @@ Directors' verdict adjustments over schema rev. 1 (all in this file):
   profile, EACCES without it), SystemCallArchitectures (a 32-bit
   syscall via int 0x80 is killed by SIGSYS under the profile,
   succeeds without it), LockPersonality (personality() is refused
-  under the profile, succeeds without it), RestrictSUIDSGID (the
-  directive alone sets NoNewPrivileges — a variant run with only
-  RestrictSUIDSGID proves it). RestrictRealtime is the one setting
+  under the profile, succeeds without it), RestrictSUIDSGID (chmod
+  setting S_ISUID/S_ISGID is refused under the profile, succeeds
+  without it — baseline-vs-profile; the directive alone also sets
+  NoNewPrivileges, proven by a variant run with only RestrictSUIDSGID).
+  RestrictRealtime is the one setting
   with no behavioural probe (see above); its wording is weakened
   to analyzer-only instead of faking coverage.
 - Condition 3 (SystemCallArchitectures=native): included ONLY after
@@ -214,8 +216,21 @@ _PRINCIPAL = "t09-test"
 
 
 def _parse_service_settings(service_file: Path = EXAMPLE_FILE) -> dict[str, str]:
-    """Active [Service] settings of a unit file (comments ignored)."""
-    parser = configparser.ConfigParser(strict=False)
+    """Active [Service] settings of a unit file (comments ignored).
+
+    Round-4 finding 3: duplicates are REJECTED, not collapsed.
+    ``ConfigParser(strict=False)`` silently kept only the last value
+    of a repeated key, so a second ``SystemCallFilter=`` line (which
+    systemd MERGES with the first — the mask is the union) vanished
+    from the guard while reaching the artifact. The profile file is
+    our fixed 9-setting artifact: any duplicate key in it is a
+    defect, so the parser fails loudly (``DuplicateOptionError``)
+    instead of guessing which value systemd would use. A general
+    systemd parser would merge list-type directives; this guard
+    deliberately does not — the artifact must contain each setting
+    exactly once.
+    """
+    parser = configparser.ConfigParser(strict=True)
     parser.optionxform = str  # type: ignore[assignment]
     parser.read(service_file, encoding="utf-8")
     return dict(parser["Service"])
@@ -303,6 +318,29 @@ def test_unlisted_active_setting_fails_the_profile_guard(tmp_path: Path) -> None
     stray.write_text(text, encoding="utf-8")
     with pytest.raises(AssertionError, match="unlisted active settings"):
         _assert_profile_file(stray)
+
+
+def test_duplicate_systemd_directive_fails_loudly(tmp_path: Path) -> None:
+    """Round-4 finding 3: a second SystemCallFilter= must not vanish.
+
+    systemd merges repeated SystemCallFilter= assignments (the mask is
+    the union), so a file with @mount first and @system-service second
+    grants MORE than the profile claims — but the old parser
+    (strict=False) kept only the last value, and the guard saw exactly
+    the expected profile. Red on old code (the guard passes the
+    duplicated file), green on new code (the parser raises
+    DuplicateOptionError); the real file still passes via
+    test_example_file_has_exactly_the_profile.
+    """
+    dup = tmp_path / "dup.service"
+    lines = ["[Service]"]
+    for key, value in {**EXPECTED_SETTINGS, **OPERATIONAL_SETTINGS}.items():
+        if key == "SystemCallFilter":
+            lines.append("SystemCallFilter=@mount")
+        lines.append(f"{key}={value}")
+    dup.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(configparser.DuplicateOptionError):
+        _assert_profile_file(dup)
 
 
 def test_list_scopes_fails_closed_on_systemctl_error(
@@ -509,13 +547,29 @@ def _list_scopes() -> list[str]:
 
 
 def _unit_main_pid(unit: str) -> int | None:
+    # Sweep (c): a failing show used to read as "no PID", so a bus or
+    # manager failure surfaced as the misleading "daemon has no
+    # MainPID" — the diagnostics must name the real failure.
     out = _run_systemctl("show", unit, "-p", "MainPID")
+    if out.returncode != 0:
+        raise AssertionError(
+            f"systemctl --user show {unit} failed "
+            f"(returncode={out.returncode}): {out.stderr.strip()[:500]}"
+        )
     match = re.search(r"MainPID=(\d+)", out.stdout)
     return int(match.group(1)) if match else None
 
 
 def _unit_restarts(unit: str) -> int:
+    # Sweep (c): same as _unit_main_pid — a failing show used to read
+    # as "0 restarts", so a bus failure surfaced as the misleading
+    # "restarts did not increase".
     out = _run_systemctl("show", unit, "-p", "NRestarts")
+    if out.returncode != 0:
+        raise AssertionError(
+            f"systemctl --user show {unit} failed "
+            f"(returncode={out.returncode}): {out.stderr.strip()[:500]}"
+        )
     match = re.search(r"NRestarts=(\d+)", out.stdout)
     return int(match.group(1)) if match else 0
 
@@ -625,19 +679,76 @@ def _start_service(unit: str, xdg: Path, config: Path) -> None:
     assert out.returncode == 0, f"systemd-run failed: {out.stdout} {out.stderr[:500]}"
 
 
-def _stop_service(unit: str) -> None:
-    subprocess.run(
+def _stop_service(unit: str, *, allow_not_loaded: bool = False) -> None:
+    """Stop a transient test unit; fail loudly if it stays alive.
+
+    Round-4 finding 4: a failed stop used to read as success — the
+    helper ignored both return codes and reported cleanup done. With
+    Restart=on-failure the daemon would keep running while the test
+    deleted its socket/config paths. So: stop must exit 0 (with the
+    systemctl diagnostics on failure); reset-failed runs only when the
+    unit still exists in a failed state; and the final state is
+    confirmed inactive with diagnostics.
+    ``allow_not_loaded`` is only for the behavioural one-shot
+    (``_run_behavioural``): ``systemd-run --pipe`` waits for the
+    helper to exit, so the transient unit is already removed and
+    ``stop`` returns 5 ("not loaded") — the expected end state,
+    not an error. The confirm step still verifies the unit is
+    inactive afterwards. Any other stop failure, and "not loaded"
+    for a daemon that was started, still raises loudly.
+    reset-failed is deliberately NOT asserted unconditionally: a
+    stopped transient unit is removed, and reset-failed on a removed
+    unit exits 1 ("not loaded") — the normal path, not an error
+    (verified live 2026-12-01: rc=1 after stopping a transient unit
+    and on a never-created unit). The confirm step treats a removed
+    unit as inactive: ``show`` reports ActiveState=inactive for a
+    missing unit too (verified live).
+    """
+    out = subprocess.run(
         ["systemctl", "--user", "stop", unit],
         capture_output=True,
         text=True,
         timeout=15,
     )
-    subprocess.run(
-        ["systemctl", "--user", "reset-failed", unit],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+    if out.returncode != 0:
+        already_gone = allow_not_loaded and out.returncode == 5 and "not loaded" in out.stderr
+        if not already_gone:
+            raise AssertionError(
+                f"systemctl --user stop {unit} failed "
+                f"(returncode={out.returncode}): {out.stderr.strip()[:500]}"
+            )
+    state = _run_systemctl("show", unit, "-p", "LoadState", "-p", "ActiveState")
+    if state.returncode != 0:
+        raise AssertionError(
+            f"systemctl --user show {unit} failed "
+            f"(returncode={state.returncode}): {state.stderr.strip()[:500]}"
+        )
+    fields = dict(line.split("=", 1) for line in state.stdout.splitlines() if "=" in line)
+    if fields.get("ActiveState") == "failed":
+        out = subprocess.run(
+            ["systemctl", "--user", "reset-failed", unit],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if out.returncode != 0:
+            raise AssertionError(
+                f"systemctl --user reset-failed {unit} failed "
+                f"(returncode={out.returncode}): {out.stderr.strip()[:500]}"
+            )
+    deadline = time.monotonic() + 5.0
+    while True:
+        cur = _run_systemctl("show", unit, "-p", "ActiveState")
+        if cur.returncode != 0:
+            raise AssertionError(
+                f"systemctl --user show {unit} failed while confirming stop "
+                f"(returncode={cur.returncode}): {cur.stderr.strip()[:500]}"
+            )
+        if "ActiveState=inactive" in cur.stdout:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"unit {unit} not inactive after stop: {cur.stdout.strip()[:200]}")
+        time.sleep(0.2)
 
 
 def _wait_socket_ping(socket_path: Path, *, timeout_s: float = 20.0) -> None:
@@ -690,7 +801,12 @@ def hardened_daemon(
         _wait_socket_ping(socket_path)
         yield _HardenedDaemon(unit, socket_path, xdg, work, docs, config)
     finally:
-        _stop_service(unit)
+        # Teardown is cleanup, not an assertion: the test may already
+        # have stopped the unit (the restart test does, strictly, in
+        # its own finally), so "not loaded" here is the desired end
+        # state. Any other stop failure still raises, and the confirm
+        # step still verifies the unit is inactive.
+        _stop_service(unit, allow_not_loaded=True)
 
 
 def _wait_process_state(
@@ -1136,6 +1252,44 @@ def personality_set():
     rep_fork("personality_set", child)
 
 
+def suidsgid_chmod(probe_dir):
+    """chmod(2) setting S_ISUID/S_ISGID: RestrictSUIDSGID refuses it.
+
+    The child creates a file and chmods it 0o6777 (setuid+setgid+0777);
+    baseline sets the bits, under RestrictSUIDSGID the syscall fails
+    with EPERM (verified live 2026-12-01: refused:1). Forked: a seccomp
+    filter that kills instead of returning an errno must not take the
+    helper down — same reason as the other syscall probes.
+    """
+    path = os.path.join(probe_dir, "suidsgid-probe.txt")
+
+    def child():
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("x")
+        os.chmod(path, 0o6777)
+        return oct(os.stat(path).st_mode & 0o7777)
+
+    rep_fork("suidsgid_chmod", child)
+
+
+def suidsgid_chmod_dir(probe_dir):
+    """chmod(2) setting S_ISGID on a directory: same refusal as files.
+
+    RestrictSUIDSGID covers files AND directories (systemd 259 docs);
+    the directory case is a separate probe so a file-only filter
+    cannot pass as the full control (verified live 2026-12-01:
+    baseline sets 0o2777, profile refuses EPERM).
+    """
+    path = os.path.join(probe_dir, "suidsgid-dir")
+
+    def child():
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, 0o2777)
+        return oct(os.stat(path).st_mode & 0o7777)
+
+    rep_fork("suidsgid_chmod_dir", child)
+
+
 probe_dir = sys.argv[1]
 rep("af_inet", af_inet)
 rep("mmap_wx", mmap_wx)
@@ -1151,6 +1305,8 @@ print("user_ns:" + os.readlink("/proc/self/ns/user"))
 syscall_mount(probe_dir)
 compat_getpid(probe_dir)
 personality_set()
+suidsgid_chmod(probe_dir)
+suidsgid_chmod_dir(probe_dir)
 rep("unshare_combo", unshare_combo)
 '''
 
@@ -1194,7 +1350,9 @@ def _run_behavioural(tmp_path: Path, settings: dict[str, str] | None = None) -> 
         text=True,
         timeout=30,
     )
-    _stop_service(unit)
+    # The one-shot already exited (systemd-run --pipe waited for
+    # it): "not loaded" on stop is the expected end state here.
+    _stop_service(unit, allow_not_loaded=True)
     assert out.returncode == 0, (
         f"behavioural helper failed (settings={settings!r}): {out.stdout} {out.stderr[:500]}"
     )
@@ -1226,6 +1384,45 @@ def behavioural_baseline(tmp_path_factory: pytest.TempPathFactory) -> dict[str, 
 
 
 @pytest.fixture(scope="module")
+def behavioural_nnp_only(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
+    """Variant run: ONLY NoNewPrivileges, to attribute the flag to it.
+
+    Mirror of behavioural_suidsgid_only: the full profile sets
+    NoNewPrivs via two directives, so the full-profile nnp:1 check
+    cannot attribute the flag to NoNewPrivileges either — removing
+    NoNewPrivileges alone from the file leaves the flag set (the
+    discrimination run 2026-12-01: minus-NoNewPrivileges still
+    nnp ok:1). The file-content test (condition 1) guards the
+    directive's presence in the artifact; this variant proves the
+    directive itself sets the flag. No behavioural probe can do
+    better: every NoNewPrivileges observable (the flag, AT_SECURE)
+    is also produced by RestrictSUIDSGID, which implies it.
+    """
+    return _run_behavioural(
+        tmp_path_factory.mktemp("behavioural-nnp-only"),
+        settings={"NoNewPrivileges": "true"},
+    )
+
+
+@pytest.fixture(scope="module")
+def behavioural_syscallfilter_only(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
+    """Variant run: ONLY SystemCallFilter, to attribute the filter to it.
+
+    The full profile installs a seccomp filter via three directives
+    (SystemCallFilter, SystemCallArchitectures, RestrictAddressFamilies),
+    so Seccomp: 2 under the full profile does not attribute the filter
+    to SystemCallFilter — the discrimination run 2026-12-01 showed
+    minus-SystemCallFilter still seccomp ok:2. This variant isolates
+    it. SystemCallFilter REMOVAL is still caught by the suite: the
+    mount test fails (killed:31 becomes refused:13 without it).
+    """
+    return _run_behavioural(
+        tmp_path_factory.mktemp("behavioural-syscallfilter-only"),
+        settings={"SystemCallFilter": "@system-service"},
+    )
+
+
+@pytest.fixture(scope="module")
 def behavioural_suidsgid_only(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
     """Variant run: ONLY RestrictSUIDSGID, to attribute its effect.
 
@@ -1241,29 +1438,86 @@ def behavioural_suidsgid_only(tmp_path_factory: pytest.TempPathFactory) -> dict[
     )
 
 
-def test_af_inet_socket_is_refused(behavioural: dict[str, str]) -> None:
-    """Condition 2: RestrictAddressFamilies actually refuses AF_INET."""
+def test_af_inet_socket_is_refused(
+    behavioural: dict[str, str], behavioural_baseline: dict[str, str]
+) -> None:
+    """Condition 2: RestrictAddressFamilies actually refuses AF_INET.
+
+    Round-4 finding 2: the baseline must ALLOW the socket — on a host
+    whose sandbox or user-manager defaults already refuse AF_INET, the
+    profile-only assertion passes with the directive deleted.
+    """
+    assert behavioural_baseline["af_inet"].startswith("ok:"), behavioural_baseline
     assert behavioural["af_inet"].startswith("refused:"), behavioural
 
 
-def test_writable_executable_mmap_is_refused(behavioural: dict[str, str]) -> None:
-    """Condition 2: MemoryDenyWriteExecute actually refuses WX mappings."""
+def test_writable_executable_mmap_is_refused(
+    behavioural: dict[str, str], behavioural_baseline: dict[str, str]
+) -> None:
+    """Condition 2: MemoryDenyWriteExecute actually refuses WX mappings.
+
+    Round-4 finding 2: the baseline must ALLOW the mapping — same
+    shape as AF_INET: without the baseline requirement a host that
+    already forbids W+X lets the test pass with the directive deleted.
+    """
+    assert behavioural_baseline["mmap_wx"].startswith("ok:"), behavioural_baseline
     assert behavioural["mmap_wx"].startswith("refused:"), behavioural
 
 
-def test_umask_default_is_0600(behavioural: dict[str, str]) -> None:
-    """Condition 2: UMask=0077 actually applies to new files."""
+def test_umask_default_is_0600(
+    behavioural: dict[str, str], behavioural_baseline: dict[str, str]
+) -> None:
+    """Condition 2: UMask=0077 actually applies to new files.
+
+    Round-4 finding 2: the baseline must DIFFER from the profile
+    value — the requirement is difference, not a pinned value: this
+    host's default umask is 0002 (baseline 0o664, verified live
+    2026-12-01), so pinning 0o644 would fail on it. If the baseline
+    already produced 0o600 (a host defaulting to umask 0077), the
+    profile's 0o600 would prove nothing and the test must go red.
+    """
+    assert behavioural_baseline["umask_file"] != "ok:0o600", behavioural_baseline
     assert behavioural["umask_file"] == "ok:0o600", behavioural
 
 
-def test_no_new_privileges_flag_is_set(behavioural: dict[str, str]) -> None:
-    """Condition 2: NoNewPrivileges actually applies (survives exec)."""
+def test_no_new_privileges_flag_is_set(
+    behavioural: dict[str, str],
+    behavioural_baseline: dict[str, str],
+    behavioural_nnp_only: dict[str, str],
+) -> None:
+    """Condition 2: NoNewPrivileges actually applies (survives exec).
+
+    Round-4 finding 2: the baseline must show the flag CLEAR — on a
+    host whose user-manager defaults already set NoNewPrivileges, the
+    profile-only assertion passes with the directive deleted.
+    Attribution: the full-profile flag is set by two directives
+    (NoNewPrivileges and RestrictSUIDSGID), so the nnp-only variant
+    run proves THIS directive sets it — see the fixture docstring
+    for the masking residual.
+    """
+    assert behavioural_baseline["nnp"] == "ok:0", behavioural_baseline
     assert behavioural["nnp"] == "ok:1", behavioural
+    assert behavioural_nnp_only["nnp"] == "ok:1", behavioural_nnp_only
 
 
-def test_seccomp_filter_is_active(behavioural: dict[str, str]) -> None:
-    """Seccomp: 2 under the profile (necessary, never sufficient alone)."""
+def test_seccomp_filter_is_active(
+    behavioural: dict[str, str],
+    behavioural_baseline: dict[str, str],
+    behavioural_syscallfilter_only: dict[str, str],
+) -> None:
+    """Seccomp: 2 under the profile (necessary, never sufficient alone).
+
+    Sweep (a): the baseline must show NO filter (0) — without it the
+    assertion cannot tell the profile's filter from a host that
+    already filters the service.
+    Attribution: three directives install a filter, so the
+    syscallfilter-only variant run proves THIS directive installs
+    one — see the fixture docstring. Removal of SystemCallFilter is
+    caught by the mount test (kill becomes a plain refusal).
+    """
+    assert behavioural_baseline["seccomp"] == "ok:0", behavioural_baseline
     assert behavioural["seccomp"] == "ok:2", behavioural
+    assert behavioural_syscallfilter_only["seccomp"] == "ok:2", behavioural_syscallfilter_only
 
 
 def test_syscall_filter_blocks_mount_outside_system_service(
@@ -1318,11 +1572,14 @@ def test_restrict_suidsgid_sets_no_new_privileges(
 ) -> None:
     """Round-3 finding 1: RestrictSUIDSGID sets no_new_privs by itself.
 
-    The directive's observable effect is the no_new_privs flag:
+    One observable effect of the directive is the no_new_privs flag:
     set*id syscalls are NOT blocked (same-uid and different-uid
     setuid/setgid/setresuid return the same EPERM with and without
     the profile — verified live 2026-11-30) and securebits are 0 in
-    both profiles, so the flag is the only thing to check. The full
+    both profiles, so the flag alone cannot prove the ban — the
+    chmod refusal is the control's own proof (see
+    test_restrict_suidsgid_refuses_setid_bits below); this test
+    keeps the flag as the variant-run attribution check. The full
     profile sets the flag via two directives (NoNewPrivileges and
     RestrictSUIDSGID), so this variant run — only RestrictSUIDSGID —
     attributes it to this directive: systemd implements
@@ -1330,6 +1587,37 @@ def test_restrict_suidsgid_sets_no_new_privileges(
     ignore setuid/setgid bits.
     """
     assert behavioural_suidsgid_only["nnp"] == "ok:1", behavioural_suidsgid_only
+
+
+def test_restrict_suidsgid_refuses_setid_bits(
+    behavioural: dict[str, str],
+    behavioural_baseline: dict[str, str],
+    behavioural_suidsgid_only: dict[str, str],
+) -> None:
+    """Round-4 finding 1: RestrictSUIDSGID refuses S_ISUID/S_ISGID.
+
+    The directive's observable effect is the refusal itself: chmod(2)
+    setting the setuid/setgid bits on a file — and on a directory —
+    fails with EPERM under the profile and succeeds without it
+    (verified live 2026-12-01: baseline ok:0o6777/ok:0o2777, profile
+    refused:1). The no_new_privs flag is only the mechanism's side
+    effect (systemd implements the ban by setting no_new_privs, which
+    makes execve ignore setuid/setgid bits) — the round-3 test that
+    checked the flag alone could not tell the ban from NoNewPrivileges
+    doing the same thing. The variant run (only RestrictSUIDSGID)
+    attributes the refusal to this directive; the full-profile run
+    proves it holds with all nine settings present.
+    """
+    assert behavioural_baseline["suidsgid_chmod"].startswith("ok:0o6777"), behavioural_baseline
+    assert behavioural_baseline["suidsgid_chmod_dir"].startswith("ok:0o2777"), behavioural_baseline
+    assert behavioural["suidsgid_chmod"].startswith("refused:"), behavioural
+    assert behavioural["suidsgid_chmod_dir"].startswith("refused:"), behavioural
+    assert behavioural_suidsgid_only["suidsgid_chmod"].startswith("refused:"), (
+        behavioural_suidsgid_only
+    )
+    assert behavioural_suidsgid_only["suidsgid_chmod_dir"].startswith("refused:"), (
+        behavioural_suidsgid_only
+    )
 
 
 def test_spawn_helper_unshare_works(behavioural: dict[str, str]) -> None:
@@ -1446,3 +1734,20 @@ def test_orphan_cleanup_on_restart(hardened_daemon: _HardenedDaemon) -> None:
     )
     caps = client.capabilities(sock)
     assert "host.process.run" in caps, "probe dark after orphan sweep"
+
+
+def test_stop_service_fails_loudly_when_stop_fails() -> None:
+    """Round-4 finding 4: a failed stop must not read as success.
+
+    Red on old code (_stop_service silently returned for a unit that
+    does not exist — systemctl stop exits 5, "not loaded"); green on
+    new code (it raises with the systemctl diagnostics). The unit name
+    is a never-created transient name, so no daemon is involved. The
+    test needs a user manager to run at all — without one systemctl
+    cannot even be reached, so it skips honestly instead of passing
+    on an environment that cannot show the behaviour.
+    """
+    if not _user_manager_available():
+        pytest.skip("no systemd user manager on this machine")
+    with pytest.raises(AssertionError, match="stop .* failed"):
+        _stop_service(f"t09-never-created-{uuid.uuid4().hex[:8]}")
