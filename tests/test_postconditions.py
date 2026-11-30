@@ -43,6 +43,7 @@ from core.postconditions import (
     FileContentMatchesParams,
     FileExistsParams,
     FileInfo,
+    PathDeniedError,
     Postcondition,
     PostconditionKind,
     ProcessExitParams,
@@ -501,12 +502,18 @@ def _scoped_setup(tmp_path: Path) -> tuple[DesktopPathSecurity, Path, Path, Path
 
 
 def _scoped_reader(
-    security: DesktopPathSecurity, state_root: Path, workspace_root: Path
+    security: DesktopPathSecurity,
+    state_root: Path,
+    workspace_root: Path,
+    *,
+    workspace_only: bool = False,
+    systemd_runner: Callable | None = None,
 ) -> WorkspaceScopedPostconditionReader:
     return WorkspaceScopedPostconditionReader(
-        desktop=DesktopPostconditionReader(security),
+        desktop=DesktopPostconditionReader(security, systemd_runner=systemd_runner),
         workspace_security=security.without_protected_prefix(state_root),
         workspace_root=workspace_root,
+        workspace_only=workspace_only,
     )
 
 
@@ -791,6 +798,96 @@ def test_make_user_postcondition_reader_workspace_only(
         )
         is None
     )
+
+
+def test_workspace_only_reader_blocks_service_status(tmp_path: Path) -> None:
+    # F1 (Codex round 4): workspace_only used to gate only the file
+    # methods — service_status still delegated to the plain desktop
+    # reader, so an expected service_state in an approved plan ran
+    # `systemctl show` on the host without Desktop approval or
+    # ToolGateway. The runner fails the test outright if invoked.
+    def _boom(argv, *, timeout, env=None, input_text=None):  # noqa: ANN001, ANN202
+        del timeout, env, input_text
+        raise AssertionError(f"systemctl must not run: {argv}")
+
+    reader = _scoped_reader(
+        _security(tmp_path),
+        tmp_path,
+        tmp_path,
+        workspace_only=True,
+        systemd_runner=_boom,
+    )
+    with pytest.raises(PathDeniedError):
+        reader.service_status("foo.service", scope="user")
+
+
+def test_workspace_only_reader_service_state_is_unknown(tmp_path: Path) -> None:
+    # Same hole at the evaluation level: the check must stay
+    # INCONCLUSIVE (never PASSED/FAILED from host state), and the
+    # runner must not be called.
+    def _boom(argv, *, timeout, env=None, input_text=None):  # noqa: ANN001, ANN202
+        del timeout, env, input_text
+        raise AssertionError(f"systemctl must not run: {argv}")
+
+    reader = _scoped_reader(
+        _security(tmp_path),
+        tmp_path,
+        tmp_path,
+        workspace_only=True,
+        systemd_runner=_boom,
+    )
+    pc = _bound(
+        PostconditionKind.SERVICE_STATE,
+        ServiceStateParams(unit="foo.service", scope="user", expected_active_state="active"),
+    )
+    evaluation = evaluate_postcondition(pc, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.INCONCLUSIVE
+    assert evaluation.evidence["reason"] == "reader_error"
+
+
+def test_workspace_only_reader_blocks_os_process_running(tmp_path: Path) -> None:
+    # F1 (Codex round 4): the same delegation hole for processes —
+    # os_process_running went straight to psutil on the host. In
+    # workspace-only mode it must raise PermissionError: the pid
+    # branch of evaluate_process_running maps that to INCONCLUSIVE
+    # ("access_denied"), while a ValueError would escape the
+    # evaluator (no top-level catch) and crash the loop.
+    reader = _scoped_reader(_security(tmp_path), tmp_path, tmp_path, workspace_only=True)
+    with pytest.raises(PermissionError):
+        reader.os_process_running(os.getpid())
+
+
+def test_workspace_only_reader_process_running_is_unknown(tmp_path: Path) -> None:
+    reader = _scoped_reader(_security(tmp_path), tmp_path, tmp_path, workspace_only=True)
+    pc = _bound(
+        PostconditionKind.PROCESS_RUNNING,
+        ProcessRunningParams(pid=os.getpid(), create_time=1.0),
+    )
+    evaluation = evaluate_postcondition(pc, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.INCONCLUSIVE
+    assert evaluation.evidence["reason"] == "access_denied"
+
+
+def test_workspace_only_reader_process_status_is_none(tmp_path: Path) -> None:
+    # Pin: process_status on the desktop reader returns None (no host
+    # process info is exposed); the scoped reader must not delegate
+    # even that call in workspace-only mode.
+    reader = _scoped_reader(_security(tmp_path), tmp_path, tmp_path, workspace_only=True)
+    assert reader.process_status("rec-1") is None
+
+
+def test_scoped_reader_service_status_still_delegates(tmp_path: Path) -> None:
+    # Control for the F1 block above: without workspace_only the
+    # scoped reader keeps the desktop delegation — Desktop/Auto runs
+    # legitimately verify systemd units.
+    runner = _systemd_runner({"foo.service": _systemd_output(active_state="active")})
+    reader = _scoped_reader(_security(tmp_path), tmp_path, tmp_path, systemd_runner=runner)
+    pc = _bound(
+        PostconditionKind.SERVICE_STATE,
+        ServiceStateParams(unit="foo.service", scope="user", expected_active_state="active"),
+    )
+    evaluation = evaluate_postcondition(pc, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.PASSED
 
 
 def test_canonical_check_rebinds_after_workspace_mutation(

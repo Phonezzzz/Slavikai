@@ -4,6 +4,7 @@ import json
 from collections.abc import Callable
 
 from core.postconditions import (
+    MAX_EXPECTED_POSTCONDITIONS_PER_STEP,
     Postcondition,
     check_identity,
     check_name,
@@ -26,7 +27,9 @@ def _normalize_expected_postconditions(raw: object) -> list[JSONValue] | None:
     malformed entry, a duplicate subject, or a pair of
     mutually-exclusive file states on one path (F3, Codex round 3)
     is rejected fail-closed — the same rule as
-    ``normalize_plan_step`` and ``compile_plan_to_task_packet``.
+    ``normalize_plan_step`` and ``compile_plan_to_task_packet``. A
+    bar longer than ``MAX_EXPECTED_POSTCONDITIONS_PER_STEP`` is
+    rejected the same way (F2, Codex round 4).
     """
     if raw is None:
         return None
@@ -62,6 +65,17 @@ def _normalize_expected_postconditions(raw: object) -> list[JSONValue] | None:
             "expected_postconditions содержит взаимоисключающие состояния "
             f"пути {check_identity(later)}: {check_name(earlier)} и "
             f"{check_name(later)}."
+        )
+    # F2 (Codex round 4): per-step limit, before the plan is saved —
+    # one step is one tool call, so its effects are bounded; hundreds
+    # of checks would hold the runner for hours (each service_state
+    # waits up to 20 s on systemctl, sequentially, outside any
+    # budget).
+    if len(canonical) > MAX_EXPECTED_POSTCONDITIONS_PER_STEP:
+        raise ValueError(
+            f"expected_postconditions превышает лимит "
+            f"{MAX_EXPECTED_POSTCONDITIONS_PER_STEP} проверок на шаг "
+            f"(получено {len(canonical)})."
         )
     return canonical
 

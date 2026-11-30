@@ -818,6 +818,24 @@ survive: ``file_exists`` + ``file_content_matches`` on one path are
 two views of the same state, not a contradiction.
 """
 
+MAX_EXPECTED_POSTCONDITIONS_PER_STEP: Final[int] = 8
+"""Per-step cap on the expected acceptance bar (F2, Codex round 4).
+
+One step is one tool call, so its effects are bounded: the binder
+derives at most 2 suggested checks per call (a file write/patch
+suggests existence + content, a transfer suggests destination +
+source-absence, everything else suggests at most 1). Eight gives a
+trusted editor 4x that headroom for a hand-written bar while staying
+far below "hundreds" — at 8 checks the worst case is 8 sequential
+evaluations (each service_state waits at most 20 s on systemctl),
+i.e. minutes, never hours. Enforced on every surface that accepts
+expected_postconditions (plan edit, normalize_plan_step,
+validate_approved_plan, compile_plan_to_task_packet) and, as
+defense-in-depth, at bind time. Suggested checks are NOT capped —
+they come from the binder itself, one call's effects, already
+bounded.
+"""
+
 
 def find_contradictory_file_state(
     postconditions: Sequence[Postcondition],

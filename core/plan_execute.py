@@ -50,6 +50,7 @@ from typing import Literal, Protocol
 
 from core.approval_policy import ApprovalRequest, ApprovalRequired
 from core.postconditions import (
+    MAX_EXPECTED_POSTCONDITIONS_PER_STEP,
     Postcondition,
     check_identity,
     check_name,
@@ -392,6 +393,15 @@ def validate_approved_plan(
                     f"plan.steps[{index}].expected_postconditions contradictory: "
                     f"{check_name(earlier)} и {check_name(later)} "
                     f"на пути {check_identity(later)}."
+                )
+            # F2 (Codex round 4): per-step limit, enforced at
+            # execution validation too — a plan that bypassed the
+            # edit surface still cannot run an unbounded bar.
+            if len(parsed) > MAX_EXPECTED_POSTCONDITIONS_PER_STEP:
+                raise PlanExecutionBindingError(
+                    f"plan.steps[{index}].expected_postconditions превышает лимит "
+                    f"{MAX_EXPECTED_POSTCONDITIONS_PER_STEP} проверок на шаг "
+                    f"(получено {len(parsed)})."
                 )
         steps.append(item)
     return ValidatedPlan(

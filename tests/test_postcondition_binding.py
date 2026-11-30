@@ -1762,6 +1762,108 @@ def test_plan_edit_insert_rejects_contradictory_expected() -> None:
     assert len(inserted["expected_postconditions"]) == 2
 
 
+# ---------------------------------------------------------------------------
+# F2 (Codex round 4) — per-step limit on expected_postconditions.
+# ---------------------------------------------------------------------------
+
+
+def _many_expected(n: int) -> list[dict]:
+    # Distinct subjects on distinct paths: no duplicate-subject or
+    # contradiction rejection must fire — only the length limit.
+    return [
+        _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=f"/f{i}.txt")).to_json()
+        for i in range(n)
+    ]
+
+
+def test_plan_edit_insert_rejects_too_many_expected() -> None:
+    # F2: the trusted edit surface is where the bar is written — a
+    # member could otherwise pack hundreds of checks into the 64 KiB
+    # plan and hold the runner for hours (each service_state waits up
+    # to 20 s on systemctl, sequentially, outside any budget).
+    with pytest.raises(ValueError, match="превышает лимит"):
+        _edit_insert(_edit_step(expected_postconditions=_many_expected(9)))
+    inserted = _edit_insert(_edit_step(expected_postconditions=_many_expected(8)))
+    assert len(inserted["expected_postconditions"]) == 8
+
+
+def test_normalize_plan_step_rejects_too_many_expected() -> None:
+    # F2: the same limit on the compile-time surface — a step
+    # carrying more than the limit is dropped entirely (returns
+    # None), not silently truncated to the first eight.
+    assert (
+        normalize_plan_step(
+            _plan_step(expected=_many_expected(9)),
+            plan_step_statuses=_STATUSES,
+        )
+        is None
+    )
+    normalized = normalize_plan_step(
+        _plan_step(expected=_many_expected(8)),
+        plan_step_statuses=_STATUSES,
+    )
+    assert normalized is not None
+    assert len(normalized["expected_postconditions"]) == 8
+
+
+def test_bind_step_rejects_too_many_expected() -> None:
+    # F2: defense-in-depth at bind time — a step that bypassed
+    # every validator still cannot bind an unbounded bar.
+    with pytest.raises(ValueError, match="превышает лимит"):
+        bind_step_postconditions(
+            step=_plan_step(expected=_many_expected(9)),
+            loop_result=_loop(),
+            get_capability=_capability,
+            reader=_reader(),
+        )
+    bound = bind_step_postconditions(
+        step=_plan_step(expected=_many_expected(8)),
+        loop_result=_loop(),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert len(bound) == 8
+
+
+def test_bind_run_rejects_too_many_expected() -> None:
+    # F2: the same bind-time limit on the direct-run path — the
+    # caller-passed bar of a desktop/auto run is the same unbounded
+    # input, and _bind is the shared choke point.
+    expected = [
+        _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=f"/f{i}.txt")) for i in range(9)
+    ]
+    with pytest.raises(ValueError, match="превышает лимит"):
+        bind_run_postconditions(
+            expected=expected,
+            loop_result=_loop(),
+            get_capability=_capability,
+            reader=_reader(),
+        )
+
+
+def test_bind_step_limit_does_not_cap_suggested() -> None:
+    # F2: the limit covers the EXPECTED bar only. Suggested checks
+    # come from the binder itself — one tool call's effects, at most
+    # two per call — so they are already bounded and must not be
+    # dropped when the expected bar is at the limit.
+    step = _plan_step(expected=_many_expected(8))
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/x.txt", "content": "hello"},
+            {"output": "ok", "path": "/tmp/x.txt"},
+        )
+    )
+    bound = bind_step_postconditions(
+        step=step, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert _kinds(bound) == ["file_exists"] * 8 + [
+        "file_exists",
+        "file_content_matches",
+    ]
+    assert len(bound) == 10
+
+
 def test_plan_edit_update_sets_and_clears_expected() -> None:
     expected = [_bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json()]
     changes = _edit_changes({"expected_postconditions": expected})

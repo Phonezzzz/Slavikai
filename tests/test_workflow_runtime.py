@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
+
+from core.postconditions import FileExistsParams, Postcondition, PostconditionKind
 from server.http.common import workflow_runtime
 
 
@@ -199,6 +202,64 @@ def test_compile_plan_to_task_packet(tmp_path: Path) -> None:
     assert packet.packet_hash
     assert len(packet.steps) == 1
     assert packet.steps[0].inputs["operation"] == "workspace_read"
+
+
+def test_compile_plan_to_task_packet_rejects_too_many_expected(tmp_path: Path) -> None:
+    # F2 (Codex round 4): the same per-step limit at packet compile
+    # time — a step carrying more than the limit cannot be compiled,
+    # so the bound never reaches the runner.
+    def _steps(n: int) -> list[dict]:
+        return [
+            {
+                "step_id": "step-1",
+                "title": "Write",
+                "description": "Write files",
+                "allowed_tool_kinds": ["workspace_write"],
+                "inputs": {
+                    "operation": "workspace_write",
+                    "tool_args": {"path": "x.txt"},
+                },
+                "expected_outputs": ["written"],
+                "acceptance_checks": ["write succeeded"],
+                "expected_postconditions": [
+                    Postcondition(
+                        kind=PostconditionKind.FILE_EXISTS,
+                        params=FileExistsParams(path=f"/f{i}.txt"),
+                        source="test",
+                    )
+                    .with_revision()
+                    .to_json()
+                    for i in range(n)
+                ],
+            }
+        ]
+
+    def _plan(steps: list[dict]) -> dict:
+        return workflow_runtime.build_plan_draft(
+            goal="Исправить файл",
+            audit_log=[],
+            steps=steps,
+            verifier={},
+            utc_now_iso_fn=lambda: "2026-01-01T00:00:00+00:00",
+            plan_hash_payload_fn=lambda payload: "plan-hash",
+        )
+
+    with pytest.raises(ValueError, match="лимит"):
+        workflow_runtime.compile_plan_to_task_packet(
+            plan=_plan(_steps(9)),
+            session_id="session-1",
+            trace_id="trace-1",
+            workspace_root=str(tmp_path),
+            approved_categories=["EXEC_ARBITRARY"],
+        )
+    packet = workflow_runtime.compile_plan_to_task_packet(
+        plan=_plan(_steps(8)),
+        session_id="session-1",
+        trace_id="trace-1",
+        workspace_root=str(tmp_path),
+        approved_categories=["EXEC_ARBITRARY"],
+    )
+    assert len(packet.steps) == 1
 
 
 def test_task_packet_payload_roundtrip_preserves_hash(tmp_path: Path) -> None:

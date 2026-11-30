@@ -14,7 +14,11 @@
   never falls back to the desktop reader at all — plan execution
   reads strictly inside the managed workspace, so an expected check
   on a host path is denied instead of turning a sandbox-plan run
-  into an oracle of host contents.
+  into an oracle of host contents. Round 4 confines process and
+  service checks the same way (``service_status`` /
+  ``os_process_running`` are blocked, ``process_status`` returns
+  None); only the canonical check still delegates, through the safe
+  executor with a pinned trusted hash.
 - :class:`BridgePostconditionReader`: bridge-backed process checks
   (test-only until T11 adoption — there is no ``host.process.poll``
   client helper yet, so the poll is an injected callable). File,
@@ -250,14 +254,22 @@ class WorkspaceScopedPostconditionReader:
     outside the root stays denied, so a sibling principal's
     workspace or an escaping symlink is INCONCLUSIVE, never read.
     Process, service and canonical checks delegate to the desktop
-    reader unchanged.
+    reader unchanged — except under ``workspace_only`` (below), where
+    process/service checks are blocked and only the canonical check
+    still delegates (it runs through the safe canonical executor
+    with a pinned trusted hash, never an arbitrary host read).
 
     With ``workspace_only=True`` (F1, PR #211 round 3) the desktop
     attempt is skipped entirely: file reads resolve only through
     the workspace security, so a plan step can never read host
     content — not even a path the desktop layer would allow (home,
     ``/etc`` ASK paths). The plan hook always builds its reader this
-    way; direct desktop/auto runs keep the default.
+    way; direct desktop/auto runs keep the default. Round 4 extends
+    the confinement to host state: ``service_status`` and
+    ``os_process_running`` no longer delegate to the desktop reader
+    (an expected ``service_state`` used to run ``systemctl show`` on
+    the host without Desktop approval), and ``process_status``
+    returns None without delegating.
     """
 
     def __init__(
@@ -292,7 +304,7 @@ class WorkspaceScopedPostconditionReader:
 
     @property
     def workspace_only(self) -> bool:
-        """True when file reads are confined to the workspace (F1)."""
+        """True when file/process/service reads are confined to the workspace (F1)."""
         return self._workspace_only
 
     @property
@@ -330,12 +342,31 @@ class WorkspaceScopedPostconditionReader:
         return _read_resolved(resolved, self._max_read_bytes)
 
     def process_status(self, process_id: str) -> dict[str, JSONValue] | None:
+        if self._workspace_only:
+            # F1 (Codex round 4): a plan reader must not reach host
+            # process state at all. The desktop reader returns None
+            # here anyway (no bridge/registry access), so refuse
+            # locally instead of delegating.
+            return None
         return self._desktop.process_status(process_id)
 
     def os_process_running(self, pid: int) -> tuple[bool, float | None]:
+        if self._workspace_only:
+            # F1 (Codex round 4): block the psutil host read. The
+            # raise is PermissionError on purpose: the pid branch of
+            # evaluate_process_running maps it to INCONCLUSIVE
+            # ("access_denied"), while a ValueError would escape the
+            # evaluator (no top-level catch) and crash the loop.
+            raise PermissionError("process checks are not available in workspace-only mode")
         return self._desktop.os_process_running(pid)
 
     def service_status(self, unit: str, scope: str) -> dict[str, JSONValue] | None:
+        if self._workspace_only:
+            # F1 (Codex round 4): block the `systemctl show` host
+            # read. PathDeniedError is caught by
+            # evaluate_service_state as a reader error
+            # (INCONCLUSIVE), never PASSED/FAILED from host state.
+            raise PathDeniedError("service checks are not available in workspace-only mode")
         return self._desktop.service_status(unit, scope)
 
     def canonical_check(self, criterion_sha256: str | None = None) -> VerificationResult:
@@ -507,7 +538,10 @@ def make_user_postcondition_reader(
     file reads are confined to the managed workspace — the reader
     never falls back to the desktop reader, and with no workspace
     to confine to the factory returns None (fail closed, legacy
-    UNVERIFIED) instead of the plain desktop reader.
+    UNVERIFIED) instead of the plain desktop reader. Round 4
+    confines process/service checks the same way (blocked in the
+    workspace-only reader); the canonical check is unaffected — it
+    still runs through the safe executor with the pinned hash.
 
     The criterion hash (F2, PR #211 round 3) is fixed here, before
     the loop, from the workspace Makefile through the trusted safe

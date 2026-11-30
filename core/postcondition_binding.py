@@ -82,6 +82,7 @@ from dataclasses import dataclass, replace
 from core.mwv.verifier_runtime import VerifierRuntime
 from core.postconditions import (
     FILE_STATE_CONTRADICTIONS,
+    MAX_EXPECTED_POSTCONDITIONS_PER_STEP,
     PROCESS_CREATE_TIME_TOLERANCE_S,
     DirExistsParams,
     FileAbsentParams,
@@ -488,7 +489,22 @@ def _bind(
     dropped instead: expected wins per PATH for file state, not
     just per subject. Every eviction/drop is recorded in
     ``superseded`` with a note, never silently lost.
+
+    Per-step limit (F2, Codex round 4): the EXPECTED bar is capped
+    at ``MAX_EXPECTED_POSTCONDITIONS_PER_STEP`` here too, so a plan
+    that bypassed every validator (or a direct run with a
+    caller-passed bar) cannot make ``verify_postconditions``
+    evaluate hundreds of checks sequentially. Suggested checks are
+    NOT capped — they come from the binder itself, at most 2 per
+    tool call, already bounded.
     """
+    # F2 (Codex round 4): defense-in-depth cap on the declared bar.
+    if len(expected) > MAX_EXPECTED_POSTCONDITIONS_PER_STEP:
+        raise ValueError(
+            f"expected_postconditions превышает лимит "
+            f"{MAX_EXPECTED_POSTCONDITIONS_PER_STEP} проверок на шаг "
+            f"(получено {len(expected)})."
+        )
     bound: list[Postcondition | None] = []
     covering: dict[tuple[str, str], Postcondition] = {}
     for pc in expected:

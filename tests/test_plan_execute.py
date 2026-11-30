@@ -1186,6 +1186,41 @@ def test_validate_approved_plan_rejects_contradictory_expected() -> None:
     validate_approved_plan(plan=plan2, task=_task2, plan_hash_fn=plan_hash_payload)
 
 
+def test_validate_approved_plan_rejects_too_many_expected() -> None:
+    # F2 (Codex round 4): the execute-time gate enforces the same
+    # per-step limit — a plan that bypassed the edit surface still
+    # cannot run a step with an unbounded bar.
+    step = _step("step-1", "workspace_write", {"path": "x.txt", "content": "written"})
+    step["expected_postconditions"] = [
+        Postcondition(
+            kind=PostconditionKind.FILE_EXISTS,
+            params=FileExistsParams(path=f"/f{i}.txt"),
+            source="test",
+        )
+        .with_revision()
+        .to_json()
+        for i in range(9)
+    ]
+    plan, _task = _approved_plan([step])
+    with pytest.raises(PlanExecutionBindingError, match="лимит"):
+        validate_approved_plan(plan=plan, task=_task, plan_hash_fn=plan_hash_payload)
+
+    # A step at the limit still validates.
+    step2 = _step("step-1", "workspace_write", {"path": "x.txt", "content": "written"})
+    step2["expected_postconditions"] = [
+        Postcondition(
+            kind=PostconditionKind.FILE_EXISTS,
+            params=FileExistsParams(path=f"/f{i}.txt"),
+            source="test",
+        )
+        .with_revision()
+        .to_json()
+        for i in range(8)
+    ]
+    plan2, _task2 = _approved_plan([step2])
+    validate_approved_plan(plan=plan2, task=_task2, plan_hash_fn=plan_hash_payload)
+
+
 def test_cancelled_plan_returns_cancelled_outcome() -> None:
     brain = ScriptedBrain([("workspace_list", {"path": "."})])
     agent, calls = _read_agent(brain=brain)

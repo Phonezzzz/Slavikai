@@ -29,6 +29,7 @@ from core.plan_execute import (
 )
 from core.postcondition_binding import make_step_verification_hook
 from core.postconditions import (
+    MAX_EXPECTED_POSTCONDITIONS_PER_STEP,
     Postcondition,
     check_identity,
     check_name,
@@ -516,6 +517,14 @@ def compile_plan_to_task_packet(
                     f"plan.steps[{index - 1}].expected_postconditions contradictory: "
                     f"{check_name(earlier)} и {check_name(later)} "
                     f"на пути {check_identity(later)}."
+                )
+            # F2 (Codex round 4): per-step limit at packet compile
+            # time — the bound never reaches the runner.
+            if len(expected_postconditions) > MAX_EXPECTED_POSTCONDITIONS_PER_STEP:
+                raise ValueError(
+                    f"plan.steps[{index - 1}].expected_postconditions превышает лимит "
+                    f"{MAX_EXPECTED_POSTCONDITIONS_PER_STEP} проверок на шаг "
+                    f"(получено {len(expected_postconditions)})."
                 )
         task_steps.append(
             TaskStepContract(

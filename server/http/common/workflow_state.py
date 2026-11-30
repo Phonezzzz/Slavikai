@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable
 
 from core.postconditions import (
+    MAX_EXPECTED_POSTCONDITIONS_PER_STEP,
     Postcondition,
     check_identity,
     find_contradictory_file_state,
@@ -115,6 +116,10 @@ def normalize_plan_step(
         # at execution at least one of them inevitably fails and a
         # correct step can never become DONE. Fail closed too.
         if find_contradictory_file_state(parsed) is not None:
+            return None
+        # F2 (Codex round 4): per-step limit on the expected bar —
+        # drop the whole step, do not truncate silently.
+        if len(parsed) > MAX_EXPECTED_POSTCONDITIONS_PER_STEP:
             return None
         normalized_step["expected_postconditions"] = normalized_expected
     return normalized_step
