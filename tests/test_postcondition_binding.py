@@ -504,7 +504,7 @@ def test_suggest_systemd_start_stop_restart() -> None:
             tool_name="desktop_systemd",
             args={"operation": operation, "unit": "app.service", "scope": "user"},
             result=ToolResult.success(
-                {"output": "ok"},
+                {"output": "ok", "active_state": expected_state},
             ),
             get_capability=_capability,
             reader=_reader(),
@@ -2405,3 +2405,251 @@ def test_bind_raises_on_duplicate_expected_subject() -> None:
     second = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="/tmp/a.txt"))
     with pytest.raises(ValueError, match="повторяющийся subject"):
         _bind(expected=[first, second], browser_expected=[], suggested=[])
+
+
+# ---------------------------------------------------------------------------
+# Codex round 6 — three P2 findings on 429b1c4.
+# ---------------------------------------------------------------------------
+
+
+def test_suggest_write_to_undescribable_path_suggests_nothing(tmp_path: Path) -> None:
+    # F1 (P2): a workspace_write to credentials.json / secrets.json
+    # — the reader keeps the Desktop security ban on such names, so
+    # both checks would be INCONCLUSIVE and poison the merged
+    # verdict (a passed canonical verifier + an INCONCLUSIVE file
+    # check = UNKNOWN). The candidate is dropped instead, same as
+    # transfer (F1, round 5): never suggest a check known to be
+    # un-evaluable (Q13).
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own, workspace_only=True)
+    for name in ("credentials.json", "secrets.json"):
+        target = own / name
+        target.write_text("{}", encoding="utf-8")
+        assert (
+            suggest_postconditions(
+                tool_name="workspace_write",
+                args={"path": str(target), "content": "{}"},
+                result=ToolResult.success({"output": "ok", "path": str(target)}),
+                get_capability=_capability,
+                reader=reader,
+            )
+            == []
+        )
+    # A normal write still suggests both checks.
+    normal = own / "b.json"
+    normal.write_text("{}", encoding="utf-8")
+    checks = suggest_postconditions(
+        tool_name="workspace_write",
+        args={"path": str(normal), "content": "{}"},
+        result=ToolResult.success({"output": "ok", "path": str(normal)}),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(checks) == ["file_exists", "file_content_matches"]
+
+
+def test_suggest_patch_to_undescribable_path_suggests_nothing(tmp_path: Path) -> None:
+    # F1 (P2), same mechanism in the sibling branch: workspace_patch
+    # also adds file_exists + file_content_matches without checking
+    # whether the reader can describe the path.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own, workspace_only=True)
+    target = own / "credentials.json"
+    target.write_text("new", encoding="utf-8")
+    assert (
+        suggest_postconditions(
+            tool_name="workspace_patch",
+            args={"path": str(target), "patch": "@@ -1 +1 @@\n-old\n+new\n", "dry_run": False},
+            result=ToolResult.success(
+                {"output": "ok", "path": str(target), "content": "new", "dry_run": False},
+            ),
+            get_capability=_capability,
+            reader=reader,
+        )
+        == []
+    )
+
+
+def test_hook_write_to_undescribable_path_suggests_nothing(tmp_path: Path) -> None:
+    # F1 at the hook level: the write to credentials.json suggests
+    # no checks, so the hook returns None (legacy UNVERIFIED) —
+    # before the fix it returned an UNKNOWN verification (both
+    # checks INCONCLUSIVE), which merged a passed canonical
+    # verifier into UNKNOWN.
+    agent, _state_root, workspace_root = _plan_hook_agent(tmp_path)
+    target = workspace_root / "credentials.json"
+    target.write_text("{}", encoding="utf-8")
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": str(target), "content": "{}"},
+            {"output": "ok", "path": str(target)},
+        )
+    )
+    assert hook({}, loop) is None
+
+
+def test_suggest_write_outside_workspace_keeps_checks(tmp_path: Path) -> None:
+    # F1 exception: a write outside the agent's own workspace keeps
+    # its checks — the reader denies the path at evaluation
+    # (INCONCLUSIVE "path denied"), the containment signal for a
+    # foreign effect. Only an undescribable path INSIDE the
+    # workspace (credential names) drops the candidate. Pinned here
+    # at the suggest level; test_plan_hook_denies_sibling_workspace
+    # pins the same rule at the hook level.
+    security, state_root, own, sibling = _scoped_setup(tmp_path)
+    reader = _scoped_reader(security, state_root, own, workspace_only=True)
+    target = sibling / "other.txt"
+    target.write_text("x", encoding="utf-8")
+    checks = suggest_postconditions(
+        tool_name="workspace_write",
+        args={"path": str(target), "content": "x"},
+        result=ToolResult.success({"output": "ok", "path": str(target)}),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(checks) == ["file_exists", "file_content_matches"]
+
+
+def test_suggest_systemd_stop_failed_binds_failed_state() -> None:
+    # F2 (P2): a stop ending in ActiveState=failed is accepted by
+    # the production tool (_systemd_expected takes inactive or
+    # failed) and returns ok — but the binder used to declare only
+    # "inactive", so the read-back gave typed FAILED and overrode
+    # the passed Desktop observation. The criterion is derived from
+    # the actual state the result reports.
+    checks = suggest_postconditions(
+        tool_name="desktop_systemd",
+        args={"operation": "stop", "unit": "app.service", "scope": "user"},
+        result=ToolResult.success({"output": "ok", "active_state": "failed"}),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["service_state"]
+    assert checks[0].params == ServiceStateParams(
+        unit="app.service", scope="user", expected_active_state="failed"
+    )
+
+
+def test_suggest_systemd_stop_without_reported_state_suggests_nothing() -> None:
+    # F2 (P2): a result without a usable ActiveState suggests
+    # nothing (fail closed): the production tool always reports
+    # it, so a missing value means a non-production result shape —
+    # and a hardcoded "inactive" would be a guess.
+    assert (
+        suggest_postconditions(
+            tool_name="desktop_systemd",
+            args={"operation": "stop", "unit": "app.service", "scope": "user"},
+            result=ToolResult.success({"output": "ok"}),
+            get_capability=_capability,
+            reader=_reader(),
+        )
+        == []
+    )
+
+
+def test_delete_directory_evicts_descendant_write_checks() -> None:
+    # F3 (P2): write dir/a.txt then delete dir (recursive) — the
+    # exact-path eviction did not touch the child's checks, so the
+    # correct final state failed file_exists + file_content_matches
+    # on dir/a.txt and the run ended UNVERIFIED. A later file_absent
+    # on a parent evicts the positive suggested states of all its
+    # descendants.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/dir/a.txt", "content": "x"},
+            {"output": "ok", "path": "/tmp/dir/a.txt"},
+        ),
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/dir", "recursive": True},
+            {"output": "ok", "path": "/tmp/dir"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_absent", "/tmp/dir"),
+    ]
+    verification = make_step_verification_hook(reader=FakeReader(), get_capability=_capability)(
+        {}, loop
+    )
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+
+
+def test_delete_directory_does_not_evict_sibling_paths() -> None:
+    # F3 control: the eviction is separator-boundary aware —
+    # dir2/a.txt is NOT under dir, so its checks survive the
+    # parent's file_absent.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/dir2/a.txt", "content": "x"},
+            {"output": "ok", "path": "/tmp/dir2/a.txt"},
+        ),
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/dir", "recursive": True},
+            {"output": "ok", "path": "/tmp/dir"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/dir2/a.txt"),
+        ("file_content_matches", "/tmp/dir2/a.txt"),
+        ("file_absent", "/tmp/dir"),
+    ]
+
+
+def test_recreate_child_after_directory_delete_evicts_parent_absent() -> None:
+    # F3, symmetric direction: delete dir, then write dir/a.txt —
+    # the write recreates dir, so the earlier file_absent:dir
+    # cannot hold in the final state and is evicted by the later
+    # positive check on the descendant.
+    loop = _loop(
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/dir", "recursive": True},
+            {"output": "ok", "path": "/tmp/dir"},
+        ),
+        _call(
+            "workspace_write",
+            {"path": "/tmp/dir/a.txt", "content": "x"},
+            {"output": "ok", "path": "/tmp/dir/a.txt"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/dir/a.txt"),
+        ("file_content_matches", "/tmp/dir/a.txt"),
+    ]
+
+
+def test_expected_absent_parent_drops_descendant_suggestion() -> None:
+    # F3, expected wins per PATH including descendants: the step
+    # declares file_absent:dir, the run writes dir/a.txt — the
+    # suggestion contradicts the approved bar on a descendant path
+    # and is dropped; the step is judged by the bar alone.
+    expected = [_bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="/tmp/dir"))]
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/dir/a.txt", "content": "x"},
+            {"output": "ok", "path": "/tmp/dir/a.txt"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=expected, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_absent", "/tmp/dir"),
+    ]

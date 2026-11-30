@@ -25,6 +25,17 @@ Fail-closed rules enforced here (schema §2.5, Q13):
 - no suggestion from a failed call or a cancelled loop;
 - no suggestion from a read tool (``capability == "read"``), even if
   the tool name is in the table;
+- no suggestion for a path the reader cannot describe (Q13): a
+  check known to be INCONCLUSIVE is never suggested — write/patch
+  gate on ``_describe_safely`` (F1, Codex round 6), transfer
+  already did (F1, round 5). The gate has one exception: a path
+  outside the reader's own workspace keeps its checks, so the
+  evaluation reports INCONCLUSIVE ("path denied") — the containment
+  signal for a foreign effect; only an undescribable path inside
+  the workspace (credential names) drops the candidate. A path
+  the reader CAN describe but that is absent at bind time still
+  suggests ``file_exists``: its FAIL is an honest verdict, not an
+  INCONCLUSIVE one;
 - empty content IS suggested as an exact ``''`` match — the file
   must be empty, which is a real bar (exact equality), not an
   INCONCLUSIVE check; only content exceeding the reader cap
@@ -173,8 +184,35 @@ def _describe_safely(reader: PostconditionReader | None, path: str) -> tuple[boo
     return (info.exists, info.is_regular_file)
 
 
+def _path_outside_reader_workspace(reader: PostconditionReader | None, path: str) -> bool:
+    """True when ``path`` is lexically outside the reader's workspace root.
+
+    Only scoped readers expose a root (``workspace_root``); a plain
+    desktop reader has no workspace, so nothing is "outside" it.
+    Relative paths resolve against the root by construction (the
+    tool resolves them the same way), so they are never outside.
+    Used by the write/patch gate (F1, Codex round 6): a path the
+    reader cannot describe AND that lies outside the agent's own
+    workspace is a foreign effect — its checks are kept, so the
+    evaluation reports INCONCLUSIVE ("path denied"), the containment
+    signal; a path inside the workspace that the reader cannot
+    describe (credential names) drops the candidate instead.
+    """
+    root = getattr(reader, "workspace_root", None)
+    if root is None:
+        return False
+    root_n = os.path.normpath(str(root))
+    candidate = path if os.path.isabs(path) else os.path.join(root_n, path)
+    candidate_n = os.path.normpath(candidate)
+    return candidate_n != root_n and not candidate_n.startswith(root_n.rstrip(os.sep) + os.sep)
+
+
 def _suggest_file_write(
-    *, tool_name: str, args: dict[str, JSONValue], result: ToolResult
+    *,
+    tool_name: str,
+    args: dict[str, JSONValue],
+    result: ToolResult,
+    reader: PostconditionReader | None,
 ) -> list[Postcondition]:
     path = _path_from(result, args, "path")
     content = args.get("content")
@@ -187,6 +225,23 @@ def _suggest_file_write(
         # correct — it is not in the set above.
         content = ""
     if path is None or not isinstance(content, str):
+        return []
+    if _describe_safely(reader, path) is None and not _path_outside_reader_workspace(reader, path):
+        # F1 (Codex round 6): the reader cannot describe the path —
+        # e.g. credentials.json / secrets.json, banned by Desktop
+        # security — so both checks would be INCONCLUSIVE and poison
+        # the merged verdict: a passed canonical verifier plus an
+        # INCONCLUSIVE file check merges to UNKNOWN, and a correct
+        # Auto/plan run stays UNVERIFIED. Drop the candidate
+        # instead, same as transfer (F1, round 5): never suggest a
+        # check known to be un-evaluable (Q13). The same gate
+        # covers workspace_create and desktop_file_write — they
+        # share this function, and the reader bans the names for
+        # them too. Exception: a path outside the reader's own
+        # workspace keeps its checks — the evaluation reports
+        # INCONCLUSIVE ("path denied"), the containment signal for
+        # a foreign effect; only an undescribable path inside the
+        # workspace drops the candidate.
         return []
     checks = [
         Postcondition(
@@ -206,11 +261,20 @@ def _suggest_file_write(
     return checks
 
 
-def _suggest_patch(*, args: dict[str, JSONValue], result: ToolResult) -> list[Postcondition]:
+def _suggest_patch(
+    *, args: dict[str, JSONValue], result: ToolResult, reader: PostconditionReader | None
+) -> list[Postcondition]:
     if args.get("dry_run") is True or result.data.get("dry_run") is True:
         return []
     path = _path_from(result, args, "path")
     if path is None:
+        return []
+    if _describe_safely(reader, path) is None and not _path_outside_reader_workspace(reader, path):
+        # F1 (Codex round 6), same mechanism as _suggest_file_write:
+        # a patch to a path the reader cannot describe (credential
+        # names) would suggest two INCONCLUSIVE checks. A path
+        # outside the reader's own workspace is the exception: its
+        # checks are kept as the containment signal (see above).
         return []
     checks = [
         Postcondition(
@@ -372,7 +436,7 @@ def _suggest_launch(
     ]
 
 
-def _suggest_systemd(*, args: dict[str, JSONValue]) -> list[Postcondition]:
+def _suggest_systemd(*, args: dict[str, JSONValue], result: ToolResult) -> list[Postcondition]:
     operation = args.get("operation")
     if operation not in {"start", "stop", "restart"}:
         return []
@@ -384,11 +448,27 @@ def _suggest_systemd(*, args: dict[str, JSONValue]) -> list[Postcondition]:
     # defaults to "system", the binder does not).
     if scope not in {"user", "system"}:
         return []
-    expected = "inactive" if operation == "stop" else "active"
+    # F2 (Codex round 6): the expected state is derived from the
+    # ACTUAL state the tool result reports — the same principle as
+    # the launch create_time (F4, round 3): bind what's in the
+    # result, not a hardcoded guess. The production tool accepts
+    # both "inactive" and "failed" after a stop
+    # (tools/desktop_system_tools.py::_systemd_expected) and returns
+    # ok, but the binder used to declare only "inactive" — a stop
+    # ending in "failed" then read back as typed FAILED and
+    # overrode the passed Desktop observation, so a correct stop
+    # showed as UNVERIFIED. A result without a usable ActiveState
+    # suggests nothing (fail closed): the tool always reports it,
+    # so a missing value means a non-production result shape.
+    data = result.data if isinstance(result.data, dict) else {}
+    actual = data.get("active_state")
+    accepted = {"active"} if operation in {"start", "restart"} else {"inactive", "failed"}
+    if not isinstance(actual, str) or actual not in accepted:
+        return []
     return [
         Postcondition(
             kind=PostconditionKind.SERVICE_STATE,
-            params=ServiceStateParams(unit=unit, scope=scope, expected_active_state=expected),
+            params=ServiceStateParams(unit=unit, scope=scope, expected_active_state=actual),
             source="suggested:desktop_systemd",
         ).with_revision()
     ]
@@ -433,9 +513,9 @@ def suggest_postconditions(
         # check known to be un-evaluable.
         return []
     if tool_name in {"workspace_write", "workspace_create", "desktop_file_write"}:
-        return _suggest_file_write(tool_name=tool_name, args=args, result=result)
+        return _suggest_file_write(tool_name=tool_name, args=args, result=result, reader=reader)
     if tool_name == "workspace_patch":
-        return _suggest_patch(args=args, result=result)
+        return _suggest_patch(args=args, result=result, reader=reader)
     if tool_name in {"workspace_rename", "workspace_move", "desktop_file_transfer"}:
         return _suggest_transfer(tool_name=tool_name, args=args, result=result, reader=reader)
     if tool_name in {"workspace_delete", "desktop_file_delete"}:
@@ -443,7 +523,7 @@ def suggest_postconditions(
     if tool_name == "desktop_process":
         return _suggest_launch(args=args, result=result, reader=reader)
     if tool_name == "desktop_systemd":
-        return _suggest_systemd(args=args)
+        return _suggest_systemd(args=args, result=result)
     return []
 
 
@@ -485,6 +565,45 @@ def _subject_key(postcondition: Postcondition) -> tuple[str, str]:
 _FILE_STATE_CONTRADICTIONS = FILE_STATE_CONTRADICTIONS
 
 
+def _is_descendant(path: str, ancestor: str) -> bool:
+    """True when ``path`` is strictly under ``ancestor`` (separator boundary).
+
+    Lexical only (normpath): ``dir/a.txt`` is under ``dir``, but
+    ``dir2/a.txt`` is not, and neither is ``dir-backup/a.txt``.
+    """
+    path_n = os.path.normpath(path)
+    ancestor_n = os.path.normpath(ancestor)
+    if path_n == ancestor_n:
+        return False
+    return path_n.startswith(ancestor_n.rstrip(os.sep) + os.sep)
+
+
+def _file_state_paths_conflict(
+    *, new_kind: PostconditionKind, new_path: str, old_kind: PostconditionKind, old_path: str
+) -> bool:
+    """True when a later file-state check contradicts an earlier one.
+
+    ``new_path`` is the later check's path, ``old_path`` the
+    earlier one's. Same path: the existing exact-path rule. Across
+    the path boundary (F3, Codex round 6) only
+    file_absent-vs-positive pairs extend: a later file_absent on a
+    parent evicts the positive states of its descendants (deleting
+    ``dir`` removes ``dir/a.txt``), and a later positive check on
+    a descendant implies its ancestors exist and evicts an earlier
+    file_absent on an ancestor (recreating ``dir/a.txt`` after
+    deleting ``dir``). A file under a directory does not contradict
+    the directory's own dir_exists, so file-vs-dir pairs stay
+    exact-path only.
+    """
+    if os.path.normpath(new_path) == os.path.normpath(old_path):
+        return True
+    if new_kind is PostconditionKind.FILE_ABSENT and _is_descendant(old_path, new_path):
+        return True
+    if old_kind is PostconditionKind.FILE_ABSENT and _is_descendant(new_path, old_path):
+        return True
+    return False
+
+
 def _bind(
     *,
     expected: Sequence[Postcondition],
@@ -513,14 +632,14 @@ def _bind(
     just per subject. Every eviction/drop is recorded in
     ``superseded`` with a note, never silently lost.
 
-    Per-path eviction (F4): a later SUGGESTED file-state check
-    evicts an earlier SUGGESTED check on the same path whose kind
-    contradicts it — write-then-delete binds only file_absent, a
-    rename chain keeps only the final states. A suggestion that
-    contradicts an EXPECTED file-state check on the same path is
-    dropped instead: expected wins per PATH for file state, not
-    just per subject. Every eviction/drop is recorded in
-    ``superseded`` with a note, never silently lost.
+    Path-prefix eviction (F3, Codex round 6): the same rule extends
+    across the path boundary for file_absent-vs-positive pairs
+    only — a later file_absent on a parent evicts the positive
+    suggested states of its descendants (deleting ``dir`` removes
+    ``dir/a.txt``), and a later positive check on a descendant
+    evicts an earlier file_absent on an ancestor (recreating
+    ``dir/a.txt`` after deleting ``dir``). The comparison is
+    separator-boundary aware (``dir2`` is not under ``dir``).
 
     Per-step limit (F2, Codex round 4): the EXPECTED bar is capped
     at ``MAX_EXPECTED_POSTCONDITIONS_PER_STEP`` here too, so a plan
@@ -592,7 +711,12 @@ def _bind(
                         for other_key, other in covering.items()
                         if other_key not in suggested_positions
                         and other.kind in _FILE_STATE_CONTRADICTIONS[pc.kind]
-                        and check_identity(other) == path
+                        and _file_state_paths_conflict(
+                            new_kind=pc.kind,
+                            new_path=path,
+                            old_kind=other.kind,
+                            old_path=check_identity(other),
+                        )
                     ),
                     None,
                 )
@@ -605,9 +729,13 @@ def _bind(
                     continue
                 for other_key in list(suggested_positions):
                     other = covering[other_key]
-                    if (
-                        other.kind in _FILE_STATE_CONTRADICTIONS[pc.kind]
-                        and check_identity(other) == path
+                    if other.kind in _FILE_STATE_CONTRADICTIONS[pc.kind] and (
+                        _file_state_paths_conflict(
+                            new_kind=pc.kind,
+                            new_path=path,
+                            old_kind=other.kind,
+                            old_path=check_identity(other),
+                        )
                     ):
                         index = suggested_positions.pop(other_key)
                         del covering[other_key]
