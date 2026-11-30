@@ -35,6 +35,7 @@ from core.postcondition_binding import (
 )
 from core.postconditions import (
     BrowserStateParams,
+    CheckOutcome,
     CustomCommandParams,
     DirExistsParams,
     FileAbsentParams,
@@ -47,6 +48,7 @@ from core.postconditions import (
     ServiceStateParams,
     check_identity,
     check_name,
+    evaluate_postcondition,
 )
 from core.run_outcome import VerificationOutcome
 from core.tool_loop import AgentToolLoopResult, ExecutedToolCall
@@ -624,24 +626,30 @@ def test_suggest_launch_alive_dead_bad_pid_no_reader() -> None:
         get_capability=_capability,
         reader=reader,
     )
-    # The bound create_time is the result's original value, checked
-    # against the live process at bind time (F4, Codex round 3) — a
-    # reused pid with a different live create_time suggests nothing.
+    # The bound create_time is the result's original value (F4,
+    # Codex round 3). A reused pid with a different live create_time
+    # still suggests its check with the original value — the fresh
+    # evaluation FAILEDs it (F1, round 11).
     assert _kinds(alive) == ["process_running"]
     assert alive[0].params == ProcessRunningParams(pid=4242, create_time=1710000000.0)
     dead_reader = FakeReader(os_processes={4242: (False, None)})
-    assert (
-        suggest_postconditions(
-            tool_name="desktop_process",
-            args={"operation": "launch"},
-            result=ToolResult.success(
-                {"pid": 4242, "create_time": 1710000000.0},
-            ),
-            get_capability=_capability,
-            reader=dead_reader,
-        )
-        == []
+    # F1 (Codex round 11): a process that finished before binding
+    # still gets its check with the ORIGINAL create_time — a fresh
+    # evaluation gives FAILED, which is the honest verdict. Dropping
+    # the candidate left no typed channel, and the launch result
+    # carries verified=True, so the Desktop observations passed and
+    # the run published DONE for a dead process.
+    dead = suggest_postconditions(
+        tool_name="desktop_process",
+        args={"operation": "launch"},
+        result=ToolResult.success(
+            {"pid": 4242, "create_time": 1710000000.0},
+        ),
+        get_capability=_capability,
+        reader=dead_reader,
     )
+    assert _kinds(dead) == ["process_running"]
+    assert dead[0].params == ProcessRunningParams(pid=4242, create_time=1710000000.0)
     assert (
         suggest_postconditions(
             tool_name="desktop_process",
@@ -668,24 +676,26 @@ def test_suggest_launch_alive_dead_bad_pid_no_reader() -> None:
     )
 
 
-def test_suggest_launch_reused_pid_is_not_bound() -> None:
-    # F4 (Codex round 3): the launched process exited and its pid was
-    # reused before the loop ended — the live create_time differs
-    # from the result's original. Binding the live value would verify
-    # a different process, bypassing the verifier's pid-reuse guard.
+def test_suggest_launch_reused_pid_is_bound_with_original_create_time() -> None:
+    # F4 (Codex round 3) + F1 (Codex round 11): the launched process
+    # exited and its pid was reused before the loop ended — the live
+    # create_time differs from the result's original. Binding the
+    # LIVE value would verify a different process, bypassing the
+    # verifier's pid-reuse guard — so the check keeps the ORIGINAL
+    # create_time, and a fresh evaluation gives FAILED (stale-pid
+    # mismatch) instead of no typed channel at all.
     reused_reader = FakeReader(os_processes={4242: (True, 1710000001.0)})
-    assert (
-        suggest_postconditions(
-            tool_name="desktop_process",
-            args={"operation": "launch"},
-            result=ToolResult.success(
-                {"pid": 4242, "create_time": 1710000000.0},
-            ),
-            get_capability=_capability,
-            reader=reused_reader,
-        )
-        == []
+    reused = suggest_postconditions(
+        tool_name="desktop_process",
+        args={"operation": "launch"},
+        result=ToolResult.success(
+            {"pid": 4242, "create_time": 1710000000.0},
+        ),
+        get_capability=_capability,
+        reader=reused_reader,
     )
+    assert _kinds(reused) == ["process_running"]
+    assert reused[0].params == ProcessRunningParams(pid=4242, create_time=1710000000.0)
     # A result without create_time carries no original identity to
     # check the live process against — fail closed, no suggestion.
     alive_reader = FakeReader(os_processes={4242: (True, 1710000000.0)})
@@ -710,6 +720,41 @@ def test_suggest_launch_reused_pid_is_not_bound() -> None:
         )
         == []
     )
+
+
+def test_suggest_launch_finished_process_check_freshly_fails() -> None:
+    # F1 (Codex round 11): the kept check must freshly evaluate
+    # FAILED — a dead pid (pid_dead) and a reused pid (stale-pid
+    # create_time mismatch) alike. That is the whole point of
+    # keeping it: without the check the Desktop observations pass on
+    # the launch result's verified=True and the run publishes DONE.
+    dead_reader = FakeReader(os_processes={4242: (False, None)})
+    dead = suggest_postconditions(
+        tool_name="desktop_process",
+        args={"operation": "launch"},
+        result=ToolResult.success(
+            {"pid": 4242, "create_time": 1710000000.0, "verified": True},
+        ),
+        get_capability=_capability,
+        reader=dead_reader,
+    )
+    assert len(dead) == 1
+    dead_eval = evaluate_postcondition(dead[0], dead_reader)
+    assert dead_eval.outcome is CheckOutcome.FAILED
+    assert dead_eval.evidence.get("reason") == "pid_dead"
+    reused_reader = FakeReader(os_processes={4242: (True, 1710000001.0)})
+    reused = suggest_postconditions(
+        tool_name="desktop_process",
+        args={"operation": "launch"},
+        result=ToolResult.success(
+            {"pid": 4242, "create_time": 1710000000.0, "verified": True},
+        ),
+        get_capability=_capability,
+        reader=reused_reader,
+    )
+    assert len(reused) == 1
+    reused_eval = evaluate_postcondition(reused[0], reused_reader)
+    assert reused_eval.outcome is CheckOutcome.FAILED
 
 
 def test_suggest_launch_operation_case_insensitive() -> None:
@@ -2956,12 +3001,18 @@ def test_bind_transfer_overwrite_evicts_stale_content_check() -> None:
     # suggests both), so _bind kept both checks and the correct
     # final state B inevitably failed the stale check A: UNVERIFIED.
     # A later transfer replaces the destination wholesale, so the
-    # stale suggested content check is evicted; the transfer's own
-    # existence check is what remains (the effect's content is
-    # unverified, not wrongly certified). Binding the new content
-    # instead is not feasible: for a move the source is gone at bind
-    # time, and reading the destination and checking it against
-    # itself would be vacuous.
+    # stale suggested content check is evicted. F1 (Codex round 11)
+    # overturned the round-10 residual: the transfer's own existence
+    # check does NOT remain — for an overwrite the destination
+    # pre-existed, so existence alone is vacuous and the whole
+    # candidate is dropped (the effect's content is unverified, not
+    # wrongly certified). The eviction still runs: it is driven by
+    # the transfer event itself now, not by the transfer's
+    # suggestion. Binding the new content instead is not feasible:
+    # for a move the source is gone at bind time, and reading the
+    # destination and checking it against itself would be vacuous;
+    # for a copy a bind-time read of the source would be
+    # stale-prone, and no hash kind exists.
     loop = _loop(
         _call(
             "workspace_write",
@@ -2987,9 +3038,7 @@ def test_bind_transfer_overwrite_evicts_stale_content_check() -> None:
     bound = bind_run_postconditions(
         expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
     )
-    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
-        ("file_exists", "/tmp/a.txt"),
-    ]
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == []
     # The eviction is recorded in superseded, never silently lost.
     transfer_exists = Postcondition(
         kind=PostconditionKind.FILE_EXISTS,
@@ -3020,7 +3069,9 @@ def test_bind_transfer_overwrite_directory_evicts_subtree_checks() -> None:
     # F1, directory case: the transfer replaces the whole directory
     # tree, so suggested checks on the replaced subtree — content,
     # existence, absence — are all stale and evicted, not just the
-    # content check on the directory itself.
+    # content check on the directory itself. F1 (Codex round 11):
+    # the transfer's own dir_exists no longer remains either — the
+    # whole candidate is dropped for an overwrite.
     loop = _loop(
         _call(
             "workspace_write",
@@ -3046,9 +3097,7 @@ def test_bind_transfer_overwrite_directory_evicts_subtree_checks() -> None:
     bound = bind_run_postconditions(
         expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
     )
-    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
-        ("dir_exists", "/tmp/dir"),
-    ]
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == []
 
 
 def test_bind_transfer_to_fresh_destination_keeps_earlier_checks() -> None:
@@ -3118,9 +3167,10 @@ def test_bind_transfer_overwrite_does_not_evict_expected_content() -> None:
     bound = bind_run_postconditions(
         expected=expected, loop_result=loop, get_capability=_capability, reader=_reader()
     )
+    # F1 (Codex round 11): the transfer's existence check no longer
+    # remains — only the declared bar stands, untouched by eviction.
     assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
         ("file_content_matches", "/tmp/a.txt"),
-        ("file_exists", "/tmp/a.txt"),
     ]
 
 
@@ -3152,11 +3202,298 @@ def test_bind_transfer_overwrite_directory_does_not_evict_sibling_paths() -> Non
     bound = bind_run_postconditions(
         expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
     )
+    # F1 (Codex round 11): the transfer's dir_exists no longer
+    # remains — the sibling checks are still untouched.
     assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
         ("file_exists", "/tmp/dir2/a.txt"),
         ("file_content_matches", "/tmp/dir2/a.txt"),
-        ("dir_exists", "/tmp/dir"),
     ]
+
+
+def test_suggest_transfer_overwrite_suggests_nothing() -> None:
+    # F1 (Codex round 11): an overwrite-transfer to a pre-existing
+    # destination must not be confirmed by existence alone — the
+    # destination existed before the operation, so file_exists passes
+    # even when the transferred data was restored or never landed.
+    # The whole candidate is dropped (Q13): for a move, the
+    # file_absent(source) alone would certify the transfer on
+    # source-absence without any proof about the destination data.
+    reader = _reader()
+    for operation in ("copy", "move", "rename"):
+        assert (
+            suggest_postconditions(
+                tool_name="desktop_file_transfer",
+                args={
+                    "operation": operation,
+                    "source": "/tmp/src.txt",
+                    "destination": "/tmp/a.txt",
+                    "overwrite": True,
+                },
+                result=ToolResult.success(
+                    {
+                        "output": "ok",
+                        "source": "/tmp/src.txt",
+                        "destination": "/tmp/a.txt",
+                        "operation": operation,
+                    }
+                ),
+                get_capability=_capability,
+                reader=reader,
+            )
+            == []
+        )
+
+
+def test_suggest_transfer_overwrite_truthy_non_bool_is_not_overwrite() -> None:
+    # The transfer handler reads overwrite with `is True`
+    # (DesktopFileTransferTool) — a truthy non-bool (1, "yes") does
+    # NOT overwrite there: the tool fails when the destination
+    # exists. So a successful transfer with such an arg landed on a
+    # fresh destination, and existence IS the effect. The binder
+    # follows the handler per tool (same discipline as the round-10
+    # write/patch overwrite rule, where the tools disagree).
+    assert _kinds(
+        suggest_postconditions(
+            tool_name="desktop_file_transfer",
+            args={
+                "operation": "copy",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": 1,
+            },
+            result=ToolResult.success(
+                {
+                    "output": "ok",
+                    "source": "/tmp/src.txt",
+                    "destination": "/tmp/a.txt",
+                    "operation": "copy",
+                }
+            ),
+            get_capability=_capability,
+            reader=_reader(),
+        )
+    ) == ["file_exists"]
+
+
+def test_suggest_transfer_without_overwrite_keeps_existence() -> None:
+    # Control: without overwrite the tool fails when the destination
+    # exists, so a successful transfer landed on a fresh destination
+    # and existence IS the effect — for a move, with the source's
+    # absence as the second half.
+    copy = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={"operation": "copy", "source": "/tmp/src.txt", "destination": "/tmp/a.txt"},
+        result=ToolResult.success(
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+            }
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(copy) == ["file_exists"]
+    move = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={"operation": "move", "source": "/tmp/src.txt", "destination": "/tmp/a.txt"},
+        result=ToolResult.success(
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "move",
+            }
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(move) == ["file_exists", "file_absent"]
+
+
+def test_bind_transfer_overwrite_keeps_later_write_check() -> None:
+    # F1 (Codex round 11), ordering: the replacement eviction hits
+    # only EARLIER suggestions. A write after the transfer describes
+    # the final state and must survive — the transfer replaces what
+    # came before it, not what comes after. The surviving existence
+    # check must be the write's own, not the transfer's: the
+    # transfer certifies nothing.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "A"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+            },
+        ),
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "C"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/a.txt"),
+        ("file_content_matches", "/tmp/a.txt"),
+    ]
+    assert bound[0].source == "suggested:workspace_write"
+    content = next(pc for pc in bound if pc.kind is PostconditionKind.FILE_CONTENT_MATCHES)
+    assert isinstance(content.params, FileContentMatchesParams)
+    assert content.params.expected == "C"
+
+
+def test_bind_transfer_overwrite_evicts_earlier_file_absent() -> None:
+    # The replacement eviction is not only the round-10 content
+    # case: a delete before the transfer leaves a file_absent on
+    # the destination, and the transfer's replacement contradicts
+    # it — the destination exists again. The stale absence check
+    # must go with the stale content check, not fail the run.
+    # The _bind-level path is checked directly too: the replacement
+    # arrives as an event, not as a suggestion.
+    loop = _loop(
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/a.txt"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+            },
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert bound == []
+    binding = _bind(
+        expected=[],
+        browser_expected=[],
+        suggested=[
+            _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="/tmp/a.txt")),
+        ],
+        replaced=[(1, "/tmp/a.txt", False)],
+    )
+    assert binding.bound == ()
+    assert [(pc.kind.value, check_identity(pc)) for pc in binding.superseded] == [
+        ("file_absent", "/tmp/a.txt"),
+    ]
+    assert any("contradicted by" in note for note in binding.notes)
+
+
+def test_bind_transfer_overwrite_does_not_evict_later_file_absent() -> None:
+    # Mirror of the previous test, ordering the other way: a delete
+    # AFTER the transfer describes the final state and must survive
+    # — the replacement eviction hits only earlier suggestions.
+    loop = _loop(
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+            },
+        ),
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/a.txt"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_absent", "/tmp/a.txt"),
+    ]
+
+
+def test_bind_later_launch_replaces_earlier_same_pid() -> None:
+    # Sweep (Codex round 10), re-verified round 11: two launches of
+    # the same pid bind one check — the subject identity for
+    # process_running is the pid alone (check_identity), so the
+    # later launch supersedes the earlier one in _bind (last wins).
+    # Without that, the stale create_time of the first launch would
+    # fail the final state by construction. Pin test: it guards the
+    # interaction of the round-11 launch fix (dead launches now
+    # suggest their check) with last-wins.
+    reader = FakeReader(os_processes={4242: (True, 1710000001.0)})
+    loop = AgentToolLoopResult(
+        text="done",
+        messages=[],
+        tool_calls=[
+            ExecutedToolCall(
+                call=ToolCall(
+                    id="c-launch-1",
+                    name="desktop_process",
+                    arguments={"operation": "launch"},
+                ),
+                result=ToolResult.success(
+                    {
+                        "pid": 4242,
+                        "create_time": 1710000000.0,
+                        "verified": True,
+                        "operation": "launch",
+                    }
+                ),
+            ),
+            ExecutedToolCall(
+                call=ToolCall(
+                    id="c-launch-2",
+                    name="desktop_process",
+                    arguments={"operation": "launch"},
+                ),
+                result=ToolResult.success(
+                    {
+                        "pid": 4242,
+                        "create_time": 1710000001.0,
+                        "verified": True,
+                        "operation": "launch",
+                    }
+                ),
+            ),
+        ],
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=reader
+    )
+    assert len(bound) == 1
+    assert bound[0].kind is PostconditionKind.PROCESS_RUNNING
+    assert bound[0].params == ProcessRunningParams(pid=4242, create_time=1710000001.0)
 
 
 def test_expected_absent_parent_drops_descendant_suggestion() -> None:

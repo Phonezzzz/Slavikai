@@ -42,7 +42,14 @@ Fail-closed rules enforced here (schema §2.5, Q13):
   INCONCLUSIVE check; only content exceeding the reader cap
   suppresses the content check;
 - minted identities are validated, never trusted blindly (a pid must
-  be a positive int; a dead process at bind time suggests nothing);
+  be a positive int; a dead process at bind time still suggests its
+  check with the original create_time — the fresh evaluation FAILEDs
+  it, F1 round 11);
+- an overwrite-transfer suggests nothing (F1, round 11): the
+  destination pre-existed, so existence alone is vacuous — but the
+  transfer still replaces the destination, so the replacement
+  eviction runs on the transfer event itself, not on its
+  suggestion;
 - every returned postcondition is bound via ``with_revision()`` by
   this module — the binder is the trusted declarer.
 
@@ -387,6 +394,43 @@ def _suggest_transfer(
         operation = operation.strip().lower()
     if source is None or destination is None or operation not in {"copy", "move", "rename"}:
         return []
+    if tool_name == "desktop_file_transfer" and args.get("overwrite") is True:
+        # F1 (Codex round 11): an overwrite-transfer to a
+        # pre-existing destination must not be confirmed by
+        # existence alone. The destination existed before the
+        # operation, so file_exists/dir_exists passes even when the
+        # transferred data was restored or never landed — and the
+        # required Desktop path_exists check passes the same way —
+        # giving full DONE while confirming nothing about the
+        # transferred data. The handler reads overwrite with
+        # `is True` (DesktopFileTransferTool), so only a literal
+        # True is an overwrite; a truthy non-bool (1, "yes") does
+        # NOT overwrite there — the tool fails when the destination
+        # exists — so a successful transfer with such an arg landed
+        # on a fresh destination and keeps its existence check
+        # below. workspace_move/workspace_rename have no overwrite
+        # at all: they fail when the destination exists, so their
+        # destinations are always fresh. Drop the WHOLE candidate
+        # (Q13), not just the destination check: for a move, the
+        # file_absent(source) alone would certify the transfer on
+        # source-absence without any proof about the destination
+        # data. The content stays UNVERIFIED — an honestly absent
+        # check, never a vacuous pass. Binding the new content is
+        # not feasible here: the result carries only
+        # output/source/destination/operation (no hash, no
+        # content); for a move the source is gone at bind time; for
+        # a copy a bind-time read of the source would be
+        # stale-prone — later calls in the same step may modify
+        # the source after the copy — and over-cap or directory
+        # sources cannot be expressed as an exact content check
+        # anyway; the nine check kinds carry no hash kind and the
+        # reader offers no digest read. A future tool change
+        # reporting a content hash (or "replaced") could restore a
+        # real check; until then the effect stays unverified. The
+        # replacement eviction still runs for this transfer (see
+        # _collect_calls/_bind): dropping the suggestion must not
+        # leave stale checks on the replaced destination bound.
+        return []
     checks: list[Postcondition] = []
     # No reader-None branches here: suggest_postconditions returns []
     # before dispatch when the reader is None, so a None reader only
@@ -518,24 +562,36 @@ def _suggest_launch(
         return []
     if reader is None:
         return []
+    check = Postcondition(
+        kind=PostconditionKind.PROCESS_RUNNING,
+        params=ProcessRunningParams(pid=pid_raw, create_time=float(original_create_time)),
+        source="suggested:desktop_process",
+    ).with_revision()
     try:
         alive, live_create_time = reader.os_process_running(pid_raw)
     except (PermissionError, OSError):
-        # Cannot tell whether the process is alive: no suggestion (Q13).
+        # Cannot tell whether the process is alive: the fresh
+        # evaluation would be INCONCLUSIVE too, so no suggestion
+        # (Q13). The probe below gates only this unreadable case.
         return []
     if not alive or live_create_time is None:
-        return []
+        # F1 (Codex round 11): the process finished before binding
+        # — keep the check with the ORIGINAL create_time instead of
+        # dropping the candidate. The launch result carries
+        # verified=True, so without a typed check the Desktop
+        # observations pass and the run publishes DONE for a process
+        # that is no longer running (and hides pid reuse the same
+        # way). A fresh evaluation of this check gives FAILED
+        # (pid_dead), which is the honest verdict.
+        return [check]
     if abs(live_create_time - float(original_create_time)) > PROCESS_CREATE_TIME_TOLERANCE_S:
-        # Live pid, different process (pid reuse): the original is
-        # gone, and the check must not pass for its replacement.
-        return []
-    return [
-        Postcondition(
-            kind=PostconditionKind.PROCESS_RUNNING,
-            params=ProcessRunningParams(pid=pid_raw, create_time=float(original_create_time)),
-            source="suggested:desktop_process",
-        ).with_revision()
-    ]
+        # F1 (Codex round 11): live pid, different process (pid
+        # reuse) — the original is gone, same fix. A fresh
+        # evaluation of the check with the original create_time
+        # gives FAILED (stale-pid create_time mismatch), so keeping
+        # it can never verify the replacement process.
+        return [check]
+    return [check]
 
 
 def _suggest_systemd(*, args: dict[str, JSONValue], result: ToolResult) -> list[Postcondition]:
@@ -690,6 +746,7 @@ def _bind(
     expected: Sequence[Postcondition],
     browser_expected: Sequence[Postcondition],
     suggested: Sequence[Postcondition],
+    replaced: Sequence[tuple[int, str, bool]] = (),
 ) -> StepPostconditionBinding:
     """Expected wins per subject; suggested fills undeclared subjects.
 
@@ -721,6 +778,20 @@ def _bind(
     evicts an earlier file_absent on an ancestor (recreating
     ``dir/a.txt`` after deleting ``dir``). The comparison is
     separator-boundary aware (``dir2`` is not under ``dir``).
+
+    Overwrite-transfer replacement (F1, Codex round 11): a
+    ``desktop_file_transfer`` with overwrite=true replaces the
+    destination wholesale but suggests no check of its own — the
+    destination pre-existed, so existence alone is vacuous. The
+    transfer still arrives as a ``replaced`` event (see
+    :func:`_collect_calls`): stale suggested checks on the replaced
+    destination — and, for a directory, its subtree — are evicted
+    exactly as the transfer's own existence check used to evict
+    them, and a file_absent on the destination is evicted by the
+    contradiction rule. The replacement only ever hits EARLIER
+    suggestions (by ordinal): a later effect on the same path
+    describes the final state and survives. Expected checks are
+    never touched.
 
     Per-step limit (F2, Codex round 4): the EXPECTED bar is capped
     at ``MAX_EXPECTED_POSTCONDITIONS_PER_STEP`` here too, so a plan
@@ -816,7 +887,90 @@ def _bind(
                 )
                 bound[index] = None
 
-    for pc in suggested:
+    def _evict_contradicted_by(pc: Postcondition) -> None:
+        """Evict earlier suggested checks contradicted by ``pc``.
+
+        The same rule the loop below applies when a new suggestion
+        arrives: a later file-state check evicts an earlier
+        suggested check on a conflicting path. Also used for
+        overwrite-transfer replacements, which suggest no check of
+        their own (F1, Codex round 11) but still replace the
+        destination wholesale.
+        """
+        if pc.kind not in _FILE_STATE_CONTRADICTIONS:
+            return
+        path = check_identity(pc)
+        for other_key in list(suggested_positions):
+            other = covering[other_key]
+            if other.kind in _FILE_STATE_CONTRADICTIONS[pc.kind] and (
+                file_state_paths_conflict(
+                    new_kind=pc.kind,
+                    new_path=path,
+                    old_kind=other.kind,
+                    old_path=check_identity(other),
+                )
+            ):
+                index = suggested_positions.pop(other_key)
+                del covering[other_key]
+                superseded.append(other)
+                notes.append(
+                    "suggestion superseded by later suggestion: "
+                    f"{check_name(other)} (contradicted by {check_name(pc)})"
+                )
+                bound[index] = None
+
+    def _apply_replacement(destination: str, is_dir: bool) -> None:
+        """Evict stale suggested checks replaced by an overwrite-transfer.
+
+        F1 (Codex round 11): the transfer suggests no check of its
+        own, but it still replaces the destination wholesale, so the
+        round-10 eviction must still run — a stale suggested content
+        check on the replaced path would otherwise fail the final
+        state by construction, and a file_absent on the destination
+        would fail a run that correctly replaced it. The synthetic
+        existence check below is never bound: it only drives the
+        same evictions the transfer's own suggestion used to drive.
+        """
+        synthetic = Postcondition(
+            kind=PostconditionKind.DIR_EXISTS if is_dir else PostconditionKind.FILE_EXISTS,
+            params=(
+                DirExistsParams(path=destination) if is_dir else FileExistsParams(path=destination)
+            ),
+            source="suggested:desktop_file_transfer",
+        ).with_revision()
+        evict_transfer_replaced(synthetic)
+        _evict_contradicted_by(synthetic)
+        # Same-key supersede, the step the transfer's own suggestion
+        # used to perform via the loop's same-key rule: the earlier
+        # existence check on this exact subject describes the state
+        # the write/transfer created, which the overwrite just
+        # replaced wholesale. Without a later check to supersede
+        # it, it would survive and certify the destination by
+        # existence alone — the vacuous pass F1 forbids. The
+        # synthetic itself is never bound: only the eviction runs.
+        # An identical earlier check (an earlier transfer's own
+        # existence check on the same path) is kept, exactly as the
+        # loop keeps a duplicate suggestion.
+        synthetic_key = _subject_key(synthetic)
+        if synthetic_key in suggested_positions:
+            index = suggested_positions[synthetic_key]
+            old = covering[synthetic_key]
+            assert bound[index] is not None  # a suggested position is never a hole
+            if synthetic != old:
+                del suggested_positions[synthetic_key]
+                del covering[synthetic_key]
+                superseded.append(old)
+                notes.append(
+                    "suggestion superseded by later suggestion: "
+                    f"{check_name(old)} (replaced by {check_name(synthetic)})"
+                )
+                bound[index] = None
+
+    pending: list[tuple[int, str, bool]] = sorted(replaced, key=lambda item: item[0])
+    for index, pc in enumerate(suggested):
+        while pending and pending[0][0] <= index:
+            _, dest, is_dir = pending.pop(0)
+            _apply_replacement(dest, is_dir)
         key = _subject_key(pc)
         if key in covering and key not in suggested_positions:
             superseded.append(pc)
@@ -863,28 +1017,14 @@ def _bind(
                         f"{check_name(pc)} (expected {check_name(expected_block)})"
                     )
                     continue
-                for other_key in list(suggested_positions):
-                    other = covering[other_key]
-                    if other.kind in _FILE_STATE_CONTRADICTIONS[pc.kind] and (
-                        file_state_paths_conflict(
-                            new_kind=pc.kind,
-                            new_path=path,
-                            old_kind=other.kind,
-                            old_path=check_identity(other),
-                        )
-                    ):
-                        index = suggested_positions.pop(other_key)
-                        del covering[other_key]
-                        superseded.append(other)
-                        notes.append(
-                            "suggestion superseded by later suggestion: "
-                            f"{check_name(other)} (contradicted by {check_name(pc)})"
-                        )
-                        bound[index] = None
+                _evict_contradicted_by(pc)
             evict_transfer_replaced(pc)
             suggested_positions[key] = len(bound)
             covering[key] = pc
             bound.append(pc)
+    while pending:
+        _, dest, is_dir = pending.pop(0)
+        _apply_replacement(dest, is_dir)
     return StepPostconditionBinding(
         bound=tuple(pc for pc in bound if pc is not None),
         superseded=tuple(superseded),
@@ -897,17 +1037,36 @@ def _collect_calls(
     *,
     get_capability: GetCapability | None,
     reader: PostconditionReader | None,
-) -> tuple[list[Postcondition], list[Postcondition]]:
+) -> tuple[list[Postcondition], list[Postcondition], list[tuple[int, str, bool]]]:
     """Suggestions + browser-declared expectations from one loop result.
 
     Reads ``loop_result.tool_calls`` only — never model text, never a
     tool's ``verified`` flag.
+
+    Also returns the overwrite-transfer replacements: ``(ordinal,
+    destination, is_dir)`` per successful ``desktop_file_transfer``
+    with overwrite=true, where ``ordinal`` counts the suggestions
+    collected before the transfer. An overwrite-transfer suggests no
+    check of its own (F1, Codex round 11 — existence alone is
+    vacuous for a pre-existing destination), but it still replaces
+    the destination wholesale, so :func:`_bind` must still evict
+    the stale suggested checks on it.
     """
     suggested: list[Postcondition] = []
     browser_expected: list[Postcondition] = []
+    replaced: list[tuple[int, str, bool]] = []
     for executed in loop_result.tool_calls:
         call = executed.call
         args = call.arguments if isinstance(call.arguments, dict) else {}
+        if (
+            call.name == "desktop_file_transfer"
+            and executed.result.ok
+            and args.get("overwrite") is True
+        ):
+            destination = _path_from(executed.result, args, "destination")
+            if destination is not None:
+                described = _describe_safely(reader, destination)
+                replaced.append((len(suggested), destination, described == (True, False)))
         suggested.extend(
             suggest_postconditions(
                 tool_name=call.name,
@@ -923,7 +1082,7 @@ def _collect_calls(
                 expected = _browser_expected(args)
                 if expected is not None:
                     browser_expected.append(expected)
-    return suggested, browser_expected
+    return suggested, browser_expected, replaced
 
 
 # File-path kinds whose ``path`` param may be declared relative.
@@ -1021,10 +1180,15 @@ def _bind_step_detailed(
             # same field first).
             expected.append(Postcondition.from_json(entry).with_revision())
     expected = _normalize_expected_paths(expected, reader=reader)
-    suggested, browser_expected = _collect_calls(
+    suggested, browser_expected, replaced = _collect_calls(
         loop_result, get_capability=get_capability, reader=reader
     )
-    return _bind(expected=expected, browser_expected=browser_expected, suggested=suggested)
+    return _bind(
+        expected=expected,
+        browser_expected=browser_expected,
+        suggested=suggested,
+        replaced=replaced,
+    )
 
 
 def bind_step_postconditions(
@@ -1066,10 +1230,15 @@ def bind_run_postconditions(
         if expected
         else []
     )
-    suggested, browser_expected = _collect_calls(
+    suggested, browser_expected, replaced = _collect_calls(
         loop_result, get_capability=get_capability, reader=reader
     )
-    binding = _bind(expected=bound_expected, browser_expected=browser_expected, suggested=suggested)
+    binding = _bind(
+        expected=bound_expected,
+        browser_expected=browser_expected,
+        suggested=suggested,
+        replaced=replaced,
+    )
     return list(binding.bound)
 
 

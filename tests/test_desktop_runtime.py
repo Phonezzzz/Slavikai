@@ -597,6 +597,89 @@ def test_desktop_run_cancelled_during_typed_verification_is_not_done(tmp_path: P
     assert outcome.text.startswith("Desktop task cancelled")
 
 
+class _FinishedBeforeBindingReader:
+    """Reader whose launched process died before binding.
+
+    Models a desktop_process launch whose process finishes between
+    the loop and the binder: the launch result carries verified=True,
+    so without a typed check the Desktop observations pass and the
+    run publishes DONE. The death itself is simulated at the reader
+    seam — the timing window is not reproducible deterministically —
+    same technique as _CancellingCanonicalReader. Everything else
+    delegates to the real desktop reader.
+    """
+
+    def __init__(self, inner: DesktopPostconditionReader) -> None:
+        self._inner = inner
+
+    def describe_file(self, path: str) -> FileInfo:
+        return self._inner.describe_file(path)
+
+    def read_file(self, path: str) -> bytes | None:
+        return self._inner.read_file(path)
+
+    def process_status(self, process_id: str) -> dict[str, JSONValue] | None:
+        return self._inner.process_status(process_id)
+
+    def os_process_running(self, pid: int) -> tuple[bool, float | None]:
+        del pid
+        return (False, None)
+
+    def service_status(self, unit: str, scope: str) -> dict[str, JSONValue] | None:
+        return self._inner.service_status(unit, scope)
+
+    def canonical_check(self, criterion_sha256: str | None = None) -> VerificationResult:
+        return self._inner.canonical_check(criterion_sha256)
+
+
+def test_desktop_run_launch_finished_before_binding_is_not_done(tmp_path: Path) -> None:
+    # F1 (Codex round 11): a launch whose process finishes before
+    # binding must not publish DONE. The launch result carries
+    # verified=True, so the Desktop observations pass — only the typed
+    # process_running check (original create_time) stands between
+    # the run and DONE, and it freshly evaluates FAILED.
+    pid = 4242
+    create_time = 1710000000.0
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="launch",
+                tool_calls=[
+                    ToolCall(
+                        id="launch-1",
+                        name="desktop_process",
+                        arguments={"operation": "launch", "argv": ["/bin/true"]},
+                    )
+                ],
+            ),
+            LLMResult(text="done"),
+        ]
+    )
+    registry = ToolRegistry()
+
+    def launch(request: ToolRequest) -> ToolResult:
+        del request
+        return ToolResult.success(
+            {"pid": pid, "create_time": create_time, "verified": True, "operation": "launch"}
+        )
+
+    registry.register(
+        "desktop_process",
+        launch,
+        capability="exec",
+        execution_targets={"desktop"},
+    )
+    reader = _FinishedBeforeBindingReader(DesktopPostconditionReader(_t02_security(tmp_path)))
+    outcome = DesktopRuntime(DesktopParent(brain, registry)).run(
+        "Launch a process",
+        postcondition_reader=reader,
+    )
+
+    assert outcome.canonical_outcome is not None
+    assert not outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.FAILED
+
+
 def test_unverified_launched_process_is_cleaned_up_through_gateway(tmp_path: Path) -> None:
     del tmp_path
     registry = ToolRegistry()
