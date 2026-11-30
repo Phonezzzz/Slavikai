@@ -137,7 +137,13 @@ class DesktopFileWriteTool:
             resolved = self.security.require_not_denied(path_raw, mutation=True)
             path = resolved.canonical
             self.security.require_not_denied(str(path.parent))
-            if path.exists() and not overwrite:
+            # F1 (Codex round 12): the binder must tell a fresh
+            # creation from a replacement — the overwrite flag is
+            # only a permission (checked only when the path already
+            # exists), so the tool reports the fact itself, fixed
+            # at effect time, and the binder consumes it.
+            existed = path.exists()
+            if existed and not overwrite:
                 return ToolResult.failure("Target already exists; set overwrite=true explicitly.")
             path.parent.mkdir(parents=True, exist_ok=True)
             temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -155,6 +161,7 @@ class DesktopFileWriteTool:
                 "output": f"Wrote {len(content.encode('utf-8'))} bytes to {path}",
                 "path": str(path),
                 "size": written_size,
+                "existed": existed,
             }
         )
 
@@ -180,6 +187,18 @@ class DesktopFileTransferTool:
                 mutation=operation != "copy",
                 includes_descendants=True,
             ).canonical
+            # F1 (Codex round 12): the binder must tell a fresh
+            # creation from a replacement and what type the
+            # transferred object is — the overwrite flag is only a
+            # permission (checked only when the destination already
+            # exists) and the destination's type is mutable state
+            # after the loop, so the tool reports both facts itself,
+            # fixed at effect time. The destination has the source's
+            # type by construction (copytree/copy2 for a directory
+            # source, shutil.move otherwise); the reader's
+            # describe_file canonicalizes the same way, so
+            # source.is_dir() matches the checker's view.
+            destination_is_dir = source.is_dir()
             destination = self.security.require_not_denied(
                 destination_raw,
                 mutation=True,
@@ -187,7 +206,8 @@ class DesktopFileTransferTool:
             ).canonical
             self.security.require_not_denied(str(destination.parent))
             backup: Path | None = None
-            if destination.exists():
+            destination_existed = destination.exists()
+            if destination_existed:
                 if not overwrite:
                     return ToolResult.failure("Destination already exists.")
                 backup = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.bak")
@@ -225,6 +245,8 @@ class DesktopFileTransferTool:
                 "source": str(source),
                 "destination": str(destination),
                 "operation": operation,
+                "destination_existed": destination_existed,
+                "destination_is_dir": destination_is_dir,
             }
         )
 

@@ -450,10 +450,17 @@ class WriteFileTool:
             path = _ensure_in_workspace(raw_path)
             if not _is_allowed_workspace_file(path):
                 return ToolResult.failure("Расширение файла запрещено для записи.")
+            # F1 (Codex round 12): the binder must tell a fresh
+            # creation from a replacement — this handler always
+            # overwrites, so the tool reports the fact itself,
+            # fixed at effect time, and the binder consumes it.
+            existed = path.exists()
             effects = _admit_workspace_write(request, path, create_parents=True, writes_bytes=True)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
-            return ToolResult.success({"output": "Файл сохранён.", "path": str(path)}, meta=effects)
+            return ToolResult.success(
+                {"output": "Файл сохранён.", "path": str(path), "existed": existed}, meta=effects
+            )
         except WorkspaceUnavailable:
             raise  # ToolRegistry records the refusal before execution.
         except Exception as exc:  # noqa: BLE001
@@ -473,14 +480,22 @@ class CreateFileTool:
             path = _ensure_in_workspace(raw_path)
             if not _is_allowed_workspace_file(path):
                 return ToolResult.failure("Расширение файла запрещено для создания.")
-            if path.exists() and path.is_dir():
+            # F1 (Codex round 12): the binder must tell a fresh
+            # creation from a replacement — the overwrite flag is
+            # only a permission (checked only when the path already
+            # exists), so the tool reports the fact itself, fixed
+            # at effect time, and the binder consumes it.
+            existed = path.exists()
+            if existed and path.is_dir():
                 return ToolResult.failure("По указанному пути уже существует директория.")
-            if path.exists() and not overwrite:
+            if existed and not overwrite:
                 return ToolResult.failure("Файл уже существует. Укажите overwrite=true.")
             effects = _admit_workspace_write(request, path, create_parents=True, writes_bytes=True)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
-            return ToolResult.success({"output": "Файл создан.", "path": str(path)}, meta=effects)
+            return ToolResult.success(
+                {"output": "Файл создан.", "path": str(path), "existed": existed}, meta=effects
+            )
         except WorkspaceUnavailable:
             raise  # ToolRegistry records the refusal before execution.
         except Exception as exc:  # noqa: BLE001
@@ -510,12 +525,20 @@ class RenameFileTool:
                 subtree=old_path.is_dir(),
             )
             new_path.parent.mkdir(parents=True, exist_ok=True)
+            # F1 (Codex round 12): the binder must know the
+            # destination's type from a fact fixed at effect time,
+            # not from bind-time state. The destination never
+            # pre-existed — the handler fails when it does — and it
+            # has the source's type by construction.
+            destination_is_dir = old_path.is_dir()
             old_path.rename(new_path)
             return ToolResult.success(
                 {
                     "output": "Файл переименован.",
                     "old_path": str(old_path),
                     "new_path": str(new_path),
+                    "destination_existed": False,
+                    "destination_is_dir": destination_is_dir,
                 },
                 meta=effects,
             )
@@ -544,12 +567,18 @@ class MoveFileTool:
                 request, source, destination=target, create_parents=True, subtree=source.is_dir()
             )
             target.parent.mkdir(parents=True, exist_ok=True)
+            # F1 (Codex round 12): see RenameFileTool — the
+            # destination never pre-existed and has the source's
+            # type by construction.
+            destination_is_dir = source.is_dir()
             source.rename(target)
             return ToolResult.success(
                 {
                     "output": "Файл перемещён.",
                     "from_path": str(source),
                     "to_path": str(target),
+                    "destination_existed": False,
+                    "destination_is_dir": destination_is_dir,
                 },
                 meta=effects,
             )

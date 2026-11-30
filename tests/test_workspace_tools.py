@@ -518,3 +518,69 @@ def test_parse_git_operation_paths_strict_all_validation() -> None:
     paths, all_flag = parse_git_operation_paths(["a.txt", "b.txt"], False)
     assert all_flag is False
     assert paths == ["a.txt", "b.txt"]
+
+
+def test_workspace_write_create_report_existed() -> None:
+    # F1 (Codex round 12): write/create results report whether the
+    # path existed before the effect — the trusted fact the binder
+    # needs to tell a fresh creation from a replacement.
+    shutil.rmtree(WORKSPACE_ROOT / "r12_facts", ignore_errors=True)
+    fresh = WriteFileTool().handle(
+        _make_request("workspace_write", {"path": "r12_facts/w.txt", "content": "first"})
+    )
+    assert fresh.ok
+    assert fresh.data["existed"] is False
+    replaced = WriteFileTool().handle(
+        _make_request("workspace_write", {"path": "r12_facts/w.txt", "content": "second"})
+    )
+    assert replaced.ok
+    assert replaced.data["existed"] is True
+    created = CreateFileTool().handle(
+        _make_request("workspace_create", {"path": "r12_facts/c.txt", "content": "one"})
+    )
+    assert created.ok
+    assert created.data["existed"] is False
+    recreated = CreateFileTool().handle(
+        _make_request(
+            "workspace_create",
+            {"path": "r12_facts/c.txt", "content": "two", "overwrite": True},
+        )
+    )
+    assert recreated.ok
+    assert recreated.data["existed"] is True
+    shutil.rmtree(WORKSPACE_ROOT / "r12_facts", ignore_errors=True)
+
+
+def test_workspace_rename_move_report_destination_facts() -> None:
+    # F1 (Codex round 12): rename/move results report the
+    # destination's trusted effect-time facts — it never pre-existed
+    # (the handler fails when it does) and what type the moved
+    # object is — so the binder never has to infer the kind from
+    # bind-time state.
+    shutil.rmtree(WORKSPACE_ROOT / "r12_facts", ignore_errors=True)
+    (WORKSPACE_ROOT / "r12_facts").mkdir(parents=True)
+    (WORKSPACE_ROOT / "r12_facts" / "a.txt").write_text("x", encoding="utf-8")
+    (WORKSPACE_ROOT / "r12_facts" / "dir").mkdir()
+    (WORKSPACE_ROOT / "r12_facts" / "dir" / "inner.txt").write_text("y", encoding="utf-8")
+
+    renamed = RenameFileTool().handle(
+        _make_request(
+            "workspace_rename",
+            {"old_path": "r12_facts/a.txt", "new_path": "r12_facts/b.txt"},
+        )
+    )
+    assert renamed.ok
+    assert renamed.data["destination_existed"] is False
+    assert renamed.data["destination_is_dir"] is False
+
+    moved_dir = MoveFileTool().handle(
+        _make_request(
+            "workspace_move",
+            {"from_path": "r12_facts/dir", "to_path": "r12_facts/moved_dir"},
+        )
+    )
+    assert moved_dir.ok
+    assert moved_dir.data["destination_existed"] is False
+    assert moved_dir.data["destination_is_dir"] is True
+    assert (WORKSPACE_ROOT / "r12_facts" / "moved_dir" / "inner.txt").exists()
+    shutil.rmtree(WORKSPACE_ROOT / "r12_facts", ignore_errors=True)

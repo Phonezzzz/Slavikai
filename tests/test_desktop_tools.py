@@ -271,3 +271,77 @@ def test_shell_path_validation_blocks_bare_relative_protected_target(tmp_path: P
     assert not result.ok
     assert "PROTECTED_RESOURCE_DENY" in (result.error or "")
     assert protected.exists()
+
+
+def test_transfer_reports_destination_facts(tmp_path: Path) -> None:
+    # F1 (Codex round 12): the transfer result carries the trusted
+    # effect-time facts the binder needs — whether the destination
+    # pre-existed and what type the transferred object is — so the
+    # binder never has to infer them from the overwrite flag or from
+    # bind-time state.
+    security = _security(tmp_path)
+    source = tmp_path / "source.txt"
+    source.write_text("new", encoding="utf-8")
+    fresh = tmp_path / "fresh.txt"
+    result = DesktopFileTransferTool(security).handle(
+        ToolRequest(
+            "desktop_file_transfer",
+            {"operation": "copy", "source": str(source), "destination": str(fresh)},
+        )
+    )
+    assert result.ok
+    assert result.data["destination_existed"] is False
+    assert result.data["destination_is_dir"] is False
+    # Overwrite of a pre-existing destination: the fact is True.
+    result = DesktopFileTransferTool(security).handle(
+        ToolRequest(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": str(source),
+                "destination": str(fresh),
+                "overwrite": True,
+            },
+        )
+    )
+    assert result.ok
+    assert result.data["destination_existed"] is True
+    assert result.data["destination_is_dir"] is False
+    assert fresh.read_text(encoding="utf-8") == "new"
+    # A directory transfer reports its type.
+    source_dir = tmp_path / "sourcedir"
+    source_dir.mkdir()
+    (source_dir / "inner.txt").write_text("x", encoding="utf-8")
+    dest_dir = tmp_path / "destdir"
+    result = DesktopFileTransferTool(security).handle(
+        ToolRequest(
+            "desktop_file_transfer",
+            {"operation": "copy", "source": str(source_dir), "destination": str(dest_dir)},
+        )
+    )
+    assert result.ok
+    assert result.data["destination_existed"] is False
+    assert result.data["destination_is_dir"] is True
+    assert dest_dir.is_dir()
+
+
+def test_file_write_reports_existed(tmp_path: Path) -> None:
+    # F1 (Codex round 12): the write result reports whether the
+    # path existed before the effect — the trusted fact the binder
+    # needs to tell a fresh creation from a replacement.
+    security = _security(tmp_path)
+    path = tmp_path / "notes.txt"
+    fresh = DesktopFileWriteTool(security).handle(
+        ToolRequest("desktop_file_write", {"path": str(path), "content": "first"})
+    )
+    assert fresh.ok
+    assert fresh.data["existed"] is False
+    replaced = DesktopFileWriteTool(security).handle(
+        ToolRequest(
+            "desktop_file_write",
+            {"path": str(path), "content": "second", "overwrite": True},
+        )
+    )
+    assert replaced.ok
+    assert replaced.data["existed"] is True
+    assert path.read_text(encoding="utf-8") == "second"

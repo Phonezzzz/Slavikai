@@ -45,11 +45,25 @@ Fail-closed rules enforced here (schema §2.5, Q13):
   be a positive int; a dead process at bind time still suggests its
   check with the original create_time — the fresh evaluation FAILEDs
   it, F1 round 11);
-- an overwrite-transfer suggests nothing (F1, round 11): the
-  destination pre-existed, so existence alone is vacuous — but the
-  transfer still replaces the destination, so the replacement
-  eviction runs on the transfer event itself, not on its
-  suggestion;
+- an overwrite-transfer suggests nothing ONLY for a real replacement
+  (F1, round 11, reworked round 12): the destination pre-existed —
+  a trusted ``destination_existed`` fact in the result, fixed at
+  effect time — so existence alone is vacuous. For a fresh
+  destination the transfer keeps its existence check (existence IS
+  the effect there). The overwrite flag is only a permission: it
+  proves nothing about the prior state, and a missing fact fails
+  closed. The transfer still replaces the destination, so the
+  replacement eviction runs on the transfer event itself, not on
+  its suggestion;
+- every "did it replace / was it fresh / what type was it" decision
+  rests on a trusted fact carried in the tool result and fixed at
+  effect time (F1-F3, round 12): writes report ``existed``,
+  transfers report ``destination_existed`` and
+  ``destination_is_dir``. The binder never infers these from the
+  args (the overwrite flag is a permission, not a fact) or from
+  mutable bind-time state (a substituted object would adapt the
+  criterion to itself). A missing fact fails closed — no
+  suggestion — never a guess from the flag or the current state;
 - every returned postcondition is bound via ``with_revision()`` by
   this module — the binder is the trusted declarer.
 
@@ -72,12 +86,14 @@ code on ``origin/main`` (the schema was written on an older base):
 - ``workspace_rename``/``workspace_move``/``desktop_file_transfer``
   may move a *directory*; ``file_exists`` is regular-file-only, so a
   suggested ``file_exists(destination)`` would FAIL a good directory
-  move. When a reader is available the binder stats the destination
-  first: a directory destination suggests ``dir_exists(destination)``
-  (the new kind, E05-T02 round 2) instead — ``file_absent(source)``
-  alone is no proof the move landed. A path the reader cannot
-  describe suppresses that check too — a check known to be
-  INCONCLUSIVE is never suggested — and for a move/rename an
+  move. The destination's type comes from the result's trusted
+  ``destination_is_dir``, fixed at effect time by the tool (F1,
+  round 12) — NOT from a bind-time stat: a directory replaced by a
+  regular file after the move would otherwise adapt the criterion
+  to itself and certify DONE without the transferred directory. A
+  missing type fact drops the whole candidate (Q13). A path the
+  reader cannot describe suppresses that check too — a check known
+  to be INCONCLUSIVE is never suggested — and for a move/rename an
   undescribable destination drops the whole candidate (F1, Codex
   round 5): ``file_absent(source)`` alone would certify the move
   without the destination ever being checked (a rename to
@@ -297,7 +313,20 @@ def _suggest_file_write(
         or (tool_name == "workspace_create" and bool(args.get("overwrite", False)))
         or (tool_name == "desktop_file_write" and args.get("overwrite") is True)
     )
-    if len(content.encode("utf-8")) > MAX_DESKTOP_READ_BYTES and overwrites:
+    # F1 (Codex round 12): the over-cap drop now rests on the
+    # trusted `existed` fact in the result, fixed at effect time by
+    # the tool — NOT on the overwrite flag. The flag is only a
+    # permission (the handlers check it only when the path already
+    # exists); for a fresh path the write created a new file and
+    # file_exists is a non-vacuous proof of the effect, so it
+    # stays. A missing fact fails closed (Q13): a non-production
+    # result shape never gets a guess that the path was fresh.
+    # `overwrites` still gates whether the construction argument
+    # applies at all (round 10): without it the tool fails when
+    # the file exists, so file_exists IS the effect.
+    existed = result.data.get("existed")
+    over_cap = len(content.encode("utf-8")) > MAX_DESKTOP_READ_BYTES
+    if over_cap and overwrites and existed is not False:
         return []
     checks = [
         Postcondition(
@@ -394,51 +423,88 @@ def _suggest_transfer(
         operation = operation.strip().lower()
     if source is None or destination is None or operation not in {"copy", "move", "rename"}:
         return []
-    if tool_name == "desktop_file_transfer" and args.get("overwrite") is True:
-        # F1 (Codex round 11): an overwrite-transfer to a
-        # pre-existing destination must not be confirmed by
-        # existence alone. The destination existed before the
-        # operation, so file_exists/dir_exists passes even when the
-        # transferred data was restored or never landed — and the
-        # required Desktop path_exists check passes the same way —
-        # giving full DONE while confirming nothing about the
-        # transferred data. The handler reads overwrite with
-        # `is True` (DesktopFileTransferTool), so only a literal
-        # True is an overwrite; a truthy non-bool (1, "yes") does
-        # NOT overwrite there — the tool fails when the destination
-        # exists — so a successful transfer with such an arg landed
-        # on a fresh destination and keeps its existence check
-        # below. workspace_move/workspace_rename have no overwrite
-        # at all: they fail when the destination exists, so their
-        # destinations are always fresh. Drop the WHOLE candidate
-        # (Q13), not just the destination check: for a move, the
-        # file_absent(source) alone would certify the transfer on
-        # source-absence without any proof about the destination
-        # data. The content stays UNVERIFIED — an honestly absent
-        # check, never a vacuous pass. Binding the new content is
-        # not feasible here: the result carries only
-        # output/source/destination/operation (no hash, no
-        # content); for a move the source is gone at bind time; for
-        # a copy a bind-time read of the source would be
-        # stale-prone — later calls in the same step may modify
-        # the source after the copy — and over-cap or directory
-        # sources cannot be expressed as an exact content check
-        # anyway; the nine check kinds carry no hash kind and the
-        # reader offers no digest read. A future tool change
-        # reporting a content hash (or "replaced") could restore a
-        # real check; until then the effect stays unverified. The
-        # replacement eviction still runs for this transfer (see
-        # _collect_calls/_bind): dropping the suggestion must not
-        # leave stale checks on the replaced destination bound.
-        return []
+    # F1/F2 (Codex round 12): whether the destination pre-existed is
+    # a trusted fact in the result (`destination_existed`), fixed at
+    # effect time by the tool — NOT the overwrite flag. The flag is
+    # only a permission: DesktopFileTransferTool checks it only
+    # inside `if destination.exists()`, so a successful transfer
+    # with overwrite=true to a fresh destination created it, and
+    # existence IS the effect there. A missing fact fails closed
+    # (Q13) — a non-production result shape never gets a guess that
+    # the destination was fresh. workspace_move/workspace_rename
+    # have no overwrite at all: they fail when the destination
+    # exists, so their destinations are always fresh, and the tools
+    # report destination_existed=False for a uniform transfer
+    # contract.
+    destination_existed = result.data.get("destination_existed")
+    if tool_name == "desktop_file_transfer":
+        if destination_existed is True:
+            # A REAL replacement (F1, Codex round 11): the
+            # destination pre-existed, so file_exists/dir_exists
+            # passes even when the transferred data was restored or
+            # never landed — and the required Desktop path_exists
+            # check passes the same way — giving full DONE while
+            # confirming nothing about the transferred data. Drop
+            # the WHOLE candidate (Q13), not just the destination
+            # check: for a move, the file_absent(source) alone
+            # would certify the transfer on source-absence without
+            # any proof about the destination data. The content
+            # stays UNVERIFIED — an honestly absent check, never a
+            # vacuous pass. Binding the new content is not feasible
+            # here: the result carries only
+            # output/source/destination/operation (no hash, no
+            # content); for a move the source is gone at bind time;
+            # for a copy a bind-time read of the source would be
+            # stale-prone — later calls in the same step may modify
+            # the source after the copy — and over-cap or directory
+            # sources cannot be expressed as an exact content check
+            # anyway; the nine check kinds carry no hash kind and
+            # the reader offers no digest read. A future tool change
+            # reporting a content hash (or "replaced") could restore
+            # a real check; until then the effect stays unverified.
+            # The replacement eviction still runs for this transfer
+            # (see _collect_calls/_bind): dropping the suggestion
+            # must not leave stale checks on the replaced
+            # destination bound.
+            return []
+        if args.get("overwrite") is True and destination_existed is not False:
+            # The flag is set but the tool did not report the prior
+            # state: fail closed. A truthy non-bool (1, "yes") does
+            # NOT overwrite in the handler — the tool fails when
+            # the destination exists — so such a transfer landed on
+            # a fresh destination; but without the trusted fact
+            # the binder cannot tell that from a stale result
+            # shape, so it drops rather than guessing.
+            return []
+    # workspace_move/workspace_rename (destination_existed is False
+    # by construction — the tools fail when the target exists) and
+    # desktop_file_transfer with destination_existed is False (a
+    # fresh creation) keep their existence checks below.
     checks: list[Postcondition] = []
     # No reader-None branches here: suggest_postconditions returns []
     # before dispatch when the reader is None, so a None reader only
     # reaches this function through a direct call — and then both
     # describes below return None and no check is suggested
     # (fail-closed, same as the early return).
-    described = _describe_safely(reader, destination)
-    if described is None:
+    # F1 (Codex round 12): the destination's type comes from the
+    # result's trusted `destination_is_dir`, fixed at effect time
+    # by the tool — NOT from a bind-time stat. A directory replaced
+    # by a regular file after a successful move/copy would
+    # otherwise adapt the criterion to itself: file_exists (and,
+    # for a move, a passing file_absent(source)) would certify
+    # DONE without the transferred directory; symmetrically a file
+    # replaced by a directory would become dir_exists. A missing
+    # type fact fails closed (Q13): the binder cannot know the
+    # kind, so it drops the candidate rather than guessing from
+    # mutable state. _describe_safely is still consulted, but only
+    # as the credential-ban gate: a path the reader cannot
+    # describe suppresses the check (F1, round 5) — its TYPE
+    # verdict is discarded, so a substituted object can no longer
+    # steer the kind.
+    destination_is_dir = result.data.get("destination_is_dir")
+    if not isinstance(destination_is_dir, bool):
+        return []
+    if _describe_safely(reader, destination) is None:
         # F1 (Codex round 5): the reader cannot describe the
         # destination — the check would be INCONCLUSIVE, and a
         # known-INCONCLUSIVE check is never suggested (Q13). For a
@@ -458,14 +524,13 @@ def _suggest_transfer(
         # already suggests nothing here (it has no source check),
         # so move/rename now match it.
         return []
-    elif described == (True, False):
-        # A directory destination: file_exists is regular-file-only
-        # and would FAIL a good move — suggest dir_exists instead
-        # (F2, Codex round 2). file_absent(source) alone proves
-        # nothing about the destination.
-        dest_kind = PostconditionKind.DIR_EXISTS
-    else:
-        dest_kind = PostconditionKind.FILE_EXISTS
+    # A directory destination: file_exists is regular-file-only
+    # and would FAIL a good move — suggest dir_exists instead
+    # (F2, Codex round 2). file_absent(source) alone proves
+    # nothing about the destination.
+    dest_kind = (
+        PostconditionKind.DIR_EXISTS if destination_is_dir else PostconditionKind.FILE_EXISTS
+    )
     params: DirExistsParams | FileExistsParams = (
         DirExistsParams(path=destination)
         if dest_kind is PostconditionKind.DIR_EXISTS
@@ -605,9 +670,14 @@ def _suggest_systemd(*, args: dict[str, JSONValue], result: ToolResult) -> list[
     )
     if operation not in {"start", "stop", "restart"}:
         return []
-    # Sweep (Codex round 10): the handler strips the unit
+    # Sweep (Codex round 12): the unit comes from the RESULT first
+    # — the handler reports the stripped unit it actually ran
+    # (DesktopSystemdTool._status) — then the call args. A
+    # successful result implies the handler ran: with no unit in
+    # the args, the old rule dropped the whole candidate and left
+    # the run UNVERIFIED. The handler strips the unit
     # (_optional_string) — " app.service " IS app.service.
-    unit = _str_arg(args.get("unit"))
+    unit = _str_arg(data.get("unit")) or _str_arg(args.get("unit"))
     unit = unit.strip() if unit is not None else None
     if not unit or UNIT_RE.fullmatch(unit) is None:
         return []
@@ -779,10 +849,13 @@ def _bind(
     ``dir/a.txt`` after deleting ``dir``). The comparison is
     separator-boundary aware (``dir2`` is not under ``dir``).
 
-    Overwrite-transfer replacement (F1, Codex round 11): a
-    ``desktop_file_transfer`` with overwrite=true replaces the
-    destination wholesale but suggests no check of its own — the
-    destination pre-existed, so existence alone is vacuous. The
+    Overwrite-transfer replacement (F1, Codex round 11, reworked
+    round 12): a ``desktop_file_transfer`` whose trusted
+    ``destination_existed`` fact is True replaces the destination
+    wholesale but suggests no check of its own — the destination
+    pre-existed, so existence alone is vacuous. (A fresh overwrite
+    destination suggests its own existence check, which evicts
+    stale checks via ``evict_transfer_replaced`` instead.) The
     transfer still arrives as a ``replaced`` event (see
     :func:`_collect_calls`): stale suggested checks on the replaced
     destination — and, for a directory, its subtree — are evicted
@@ -1045,12 +1118,17 @@ def _collect_calls(
 
     Also returns the overwrite-transfer replacements: ``(ordinal,
     destination, is_dir)`` per successful ``desktop_file_transfer``
-    with overwrite=true, where ``ordinal`` counts the suggestions
-    collected before the transfer. An overwrite-transfer suggests no
+    whose trusted ``destination_existed`` fact is True — a REAL
+    replacement — where ``ordinal`` counts the suggestions
+    collected before the transfer. Such a transfer suggests no
     check of its own (F1, Codex round 11 — existence alone is
     vacuous for a pre-existing destination), but it still replaces
     the destination wholesale, so :func:`_bind` must still evict
-    the stale suggested checks on it.
+    the stale suggested checks on it. The event fires on the
+    trusted fact, not on the overwrite flag (F1, round 12): the
+    flag is only a permission, and a fresh overwrite destination
+    suggests its own existence check, which drives eviction via
+    ``evict_transfer_replaced`` instead.
     """
     suggested: list[Postcondition] = []
     browser_expected: list[Postcondition] = []
@@ -1058,15 +1136,34 @@ def _collect_calls(
     for executed in loop_result.tool_calls:
         call = executed.call
         args = call.arguments if isinstance(call.arguments, dict) else {}
+        # F1 (Codex round 12): the replacement event fires on the
+        # trusted `destination_existed` fact in the result, fixed
+        # at effect time — NOT on the overwrite flag, which is only
+        # a permission. A fresh overwrite destination suggests its
+        # own existence check, which drives eviction via
+        # evict_transfer_replaced instead; the event is needed only
+        # for a real replacement, which suggests nothing.
         if (
             call.name == "desktop_file_transfer"
             and executed.result.ok
-            and args.get("overwrite") is True
+            and executed.result.data.get("destination_existed") is True
         ):
             destination = _path_from(executed.result, args, "destination")
             if destination is not None:
-                described = _describe_safely(reader, destination)
-                replaced.append((len(suggested), destination, described == (True, False)))
+                # The replacement's type comes from the trusted
+                # `destination_is_dir` in the result when present;
+                # the bind-time describe is only a fallback for
+                # hand-built results without the fact — the event
+                # evicts earlier suggestions on a path the transfer
+                # just rewrote, so the fallback cannot certify
+                # anything.
+                destination_is_dir = executed.result.data.get("destination_is_dir")
+                if isinstance(destination_is_dir, bool):
+                    is_dir = destination_is_dir
+                else:
+                    described = _describe_safely(reader, destination)
+                    is_dir = described == (True, False)
+                replaced.append((len(suggested), destination, is_dir))
         suggested.extend(
             suggest_postconditions(
                 tool_name=call.name,

@@ -478,7 +478,13 @@ def test_suggest_workspace_rename_and_move() -> None:
         tool_name="workspace_rename",
         args={"old_path": "/tmp/old.txt", "new_path": "/tmp/a.txt"},
         result=ToolResult.success(
-            {"output": "ok", "old_path": "/tmp/old.txt", "new_path": "/tmp/a.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/old.txt",
+                "new_path": "/tmp/a.txt",
+            },
         ),
         get_capability=_capability,
         reader=_reader(),
@@ -490,7 +496,13 @@ def test_suggest_workspace_rename_and_move() -> None:
         tool_name="workspace_move",
         args={"from_path": "/tmp/old.txt", "to_path": "/tmp/a.txt"},
         result=ToolResult.success(
-            {"output": "ok", "from_path": "/tmp/old.txt", "to_path": "/tmp/a.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "from_path": "/tmp/old.txt",
+                "to_path": "/tmp/a.txt",
+            },
         ),
         get_capability=_capability,
         reader=_reader(),
@@ -510,7 +522,13 @@ def test_suggest_transfer_to_directory_checks_dir_exists() -> None:
         tool_name="desktop_file_transfer",
         args={"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
         result=ToolResult.success(
-            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": True,
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/dir",
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -522,7 +540,13 @@ def test_suggest_transfer_to_directory_checks_dir_exists() -> None:
         tool_name="desktop_file_transfer",
         args={"operation": "copy", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
         result=ToolResult.success(
-            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": True,
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/dir",
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -544,7 +568,13 @@ def test_suggest_transfer_operation_whitespace_is_normalized() -> None:
         tool_name="desktop_file_transfer",
         args={"operation": " copy ", "source": "/tmp/old.txt", "destination": "/tmp/a.txt"},
         result=ToolResult.success(
-            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/a.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/a.txt",
+            },
         ),
         get_capability=_capability,
         reader=_reader(),
@@ -1076,7 +1106,13 @@ def test_expected_file_absent_supersedes_rename_suggestion() -> None:
         _call(
             "workspace_rename",
             {"old_path": "/tmp/old.txt", "new_path": "/tmp/a.txt"},
-            {"output": "ok", "old_path": "/tmp/old.txt", "new_path": "/tmp/a.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/old.txt",
+                "new_path": "/tmp/a.txt",
+            },
         )
     )
     bound = bind_step_postconditions(
@@ -1136,7 +1172,13 @@ def test_bind_run_postconditions_expected_plus_suggested() -> None:
         _call(
             "workspace_rename",
             {"old_path": "/tmp/old.txt", "new_path": "/tmp/b.txt"},
-            {"output": "ok", "old_path": "/tmp/old.txt", "new_path": "/tmp/b.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/old.txt",
+                "new_path": "/tmp/b.txt",
+            },
         )
     )
     bound = bind_run_postconditions(
@@ -1185,12 +1227,24 @@ def test_rename_chain_evicts_intermediate_file_state() -> None:
         _call(
             "workspace_rename",
             {"old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
-            {"output": "ok", "old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/a.txt",
+                "new_path": "/tmp/b.txt",
+            },
         ),
         _call(
             "workspace_rename",
             {"old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
-            {"output": "ok", "old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/b.txt",
+                "new_path": "/tmp/c.txt",
+            },
         ),
     )
     bound = bind_run_postconditions(
@@ -1215,12 +1269,24 @@ def test_hook_rename_chain_evaluates_final_state() -> None:
         _call(
             "workspace_rename",
             {"old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
-            {"output": "ok", "old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/a.txt",
+                "new_path": "/tmp/b.txt",
+            },
         ),
         _call(
             "workspace_rename",
             {"old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
-            {"output": "ok", "old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/b.txt",
+                "new_path": "/tmp/c.txt",
+            },
         ),
     )
     verification = hook({}, loop)
@@ -1276,7 +1342,13 @@ def test_rename_evicts_write_checks_but_keeps_compatible_pair() -> None:
         _call(
             "workspace_rename",
             {"old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
-            {"output": "ok", "old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/a.txt",
+                "new_path": "/tmp/b.txt",
+            },
         ),
     )
     bound = bind_run_postconditions(
@@ -1299,12 +1371,24 @@ def test_expected_absent_drops_contradictory_suggestion() -> None:
         _call(
             "workspace_rename",
             {"old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
-            {"output": "ok", "old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/a.txt",
+                "new_path": "/tmp/b.txt",
+            },
         ),
         _call(
             "workspace_rename",
             {"old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
-            {"output": "ok", "old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": "/tmp/b.txt",
+                "new_path": "/tmp/c.txt",
+            },
         ),
     )
     bound = bind_run_postconditions(
@@ -2363,7 +2447,13 @@ def test_hook_directory_move_passes_with_real_dir_check() -> None:
         _call(
             "desktop_file_transfer",
             {"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
-            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": True,
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/dir",
+            },
         )
     )
     verification = hook({}, loop)
@@ -2400,7 +2490,13 @@ def test_hook_directory_move_fails_when_destination_gone() -> None:
         _call(
             "desktop_file_transfer",
             {"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
-            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": True,
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/dir",
+            },
         )
     )
     verification = hook({}, loop)
@@ -2417,7 +2513,13 @@ def test_bind_directory_move_then_delete_evicts_dir_check() -> None:
         _call(
             "desktop_file_transfer",
             {"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
-            {"output": "ok", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+            {
+                "destination_existed": False,
+                "destination_is_dir": True,
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/dir",
+            },
         ),
         _call(
             "workspace_delete",
@@ -2592,7 +2694,13 @@ def test_suggest_move_to_undescribable_destination_drops_whole_candidate(
         tool_name="workspace_rename",
         args={"old_path": str(source), "new_path": str(destination)},
         result=ToolResult.success(
-            {"output": "ok", "old_path": str(source), "new_path": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": str(source),
+                "new_path": str(destination),
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -2602,7 +2710,13 @@ def test_suggest_move_to_undescribable_destination_drops_whole_candidate(
         tool_name="workspace_move",
         args={"from_path": str(source), "to_path": str(destination)},
         result=ToolResult.success(
-            {"output": "ok", "from_path": str(source), "to_path": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "from_path": str(source),
+                "to_path": str(destination),
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -2614,7 +2728,13 @@ def test_suggest_move_to_undescribable_destination_drops_whole_candidate(
         tool_name="desktop_file_transfer",
         args={"operation": "copy", "source": str(source), "destination": str(destination)},
         result=ToolResult.success(
-            {"output": "ok", "source": str(source), "destination": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "source": str(source),
+                "destination": str(destination),
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -2638,7 +2758,13 @@ def test_suggest_move_to_describable_destination_still_suggests_both(
         tool_name="workspace_rename",
         args={"old_path": str(source), "new_path": str(destination)},
         result=ToolResult.success(
-            {"output": "ok", "old_path": str(source), "new_path": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": str(source),
+                "new_path": str(destination),
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -2666,7 +2792,13 @@ def test_hook_move_to_undescribable_destination_is_not_done(tmp_path: Path) -> N
         _call(
             "workspace_rename",
             {"old_path": str(source), "new_path": str(destination)},
-            {"output": "ok", "old_path": str(source), "new_path": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": str(source),
+                "new_path": str(destination),
+            },
         )
     )
     assert hook({}, loop) is None
@@ -3006,7 +3138,11 @@ def test_bind_transfer_overwrite_evicts_stale_content_check() -> None:
     # check does NOT remain — for an overwrite the destination
     # pre-existed, so existence alone is vacuous and the whole
     # candidate is dropped (the effect's content is unverified, not
-    # wrongly certified). The eviction still runs: it is driven by
+    # wrongly certified). Round 12: the drop is driven by the
+    # trusted `destination_existed` fact in the result, not by the
+    # overwrite flag — a fresh overwrite destination keeps its
+    # existence check (see the round-12 tests below).
+    # The eviction still runs: it is driven by
     # the transfer event itself now, not by the transfer's
     # suggestion. Binding the new content instead is not feasible:
     # for a move the source is gone at bind time, and reading the
@@ -3028,6 +3164,8 @@ def test_bind_transfer_overwrite_evicts_stale_content_check() -> None:
                 "overwrite": True,
             },
             {
+                "destination_existed": True,
+                "destination_is_dir": False,
                 "output": "ok",
                 "source": "/tmp/src.txt",
                 "destination": "/tmp/a.txt",
@@ -3087,6 +3225,8 @@ def test_bind_transfer_overwrite_directory_evicts_subtree_checks() -> None:
                 "overwrite": True,
             },
             {
+                "destination_existed": True,
+                "destination_is_dir": True,
                 "output": "ok",
                 "source": "/tmp/dir2",
                 "destination": "/tmp/dir",
@@ -3114,6 +3254,8 @@ def test_bind_transfer_to_fresh_destination_keeps_earlier_checks() -> None:
             "desktop_file_transfer",
             {"operation": "copy", "source": "/tmp/src.txt", "destination": "/tmp/b.txt"},
             {
+                "destination_existed": False,
+                "destination_is_dir": False,
                 "output": "ok",
                 "source": "/tmp/src.txt",
                 "destination": "/tmp/b.txt",
@@ -3157,6 +3299,8 @@ def test_bind_transfer_overwrite_does_not_evict_expected_content() -> None:
                 "overwrite": True,
             },
             {
+                "destination_existed": True,
+                "destination_is_dir": False,
                 "output": "ok",
                 "source": "/tmp/src.txt",
                 "destination": "/tmp/a.txt",
@@ -3192,6 +3336,8 @@ def test_bind_transfer_overwrite_directory_does_not_evict_sibling_paths() -> Non
                 "overwrite": True,
             },
             {
+                "destination_existed": True,
+                "destination_is_dir": True,
                 "output": "ok",
                 "source": "/tmp/other",
                 "destination": "/tmp/dir",
@@ -3211,13 +3357,15 @@ def test_bind_transfer_overwrite_directory_does_not_evict_sibling_paths() -> Non
 
 
 def test_suggest_transfer_overwrite_suggests_nothing() -> None:
-    # F1 (Codex round 11): an overwrite-transfer to a pre-existing
-    # destination must not be confirmed by existence alone — the
-    # destination existed before the operation, so file_exists passes
-    # even when the transferred data was restored or never landed.
-    # The whole candidate is dropped (Q13): for a move, the
-    # file_absent(source) alone would certify the transfer on
-    # source-absence without any proof about the destination data.
+    # F1 (Codex round 11, reworked round 12): an overwrite-transfer
+    # to a destination that REALLY pre-existed (trusted
+    # `destination_existed` fact in the result) must not be
+    # confirmed by existence alone — the destination existed before
+    # the operation, so file_exists passes even when the transferred
+    # data was restored or never landed. The whole candidate is
+    # dropped (Q13): for a move, the file_absent(source) alone
+    # would certify the transfer on source-absence without any
+    # proof about the destination data.
     reader = _reader()
     for operation in ("copy", "move", "rename"):
         assert (
@@ -3231,6 +3379,8 @@ def test_suggest_transfer_overwrite_suggests_nothing() -> None:
                 },
                 result=ToolResult.success(
                     {
+                        "destination_existed": True,
+                        "destination_is_dir": False,
                         "output": "ok",
                         "source": "/tmp/src.txt",
                         "destination": "/tmp/a.txt",
@@ -3263,6 +3413,8 @@ def test_suggest_transfer_overwrite_truthy_non_bool_is_not_overwrite() -> None:
             },
             result=ToolResult.success(
                 {
+                    "destination_existed": False,
+                    "destination_is_dir": False,
                     "output": "ok",
                     "source": "/tmp/src.txt",
                     "destination": "/tmp/a.txt",
@@ -3285,6 +3437,8 @@ def test_suggest_transfer_without_overwrite_keeps_existence() -> None:
         args={"operation": "copy", "source": "/tmp/src.txt", "destination": "/tmp/a.txt"},
         result=ToolResult.success(
             {
+                "destination_existed": False,
+                "destination_is_dir": False,
                 "output": "ok",
                 "source": "/tmp/src.txt",
                 "destination": "/tmp/a.txt",
@@ -3300,6 +3454,8 @@ def test_suggest_transfer_without_overwrite_keeps_existence() -> None:
         args={"operation": "move", "source": "/tmp/src.txt", "destination": "/tmp/a.txt"},
         result=ToolResult.success(
             {
+                "destination_existed": False,
+                "destination_is_dir": False,
                 "output": "ok",
                 "source": "/tmp/src.txt",
                 "destination": "/tmp/a.txt",
@@ -3334,6 +3490,8 @@ def test_bind_transfer_overwrite_keeps_later_write_check() -> None:
                 "overwrite": True,
             },
             {
+                "destination_existed": True,
+                "destination_is_dir": False,
                 "output": "ok",
                 "source": "/tmp/src.txt",
                 "destination": "/tmp/a.txt",
@@ -3382,6 +3540,8 @@ def test_bind_transfer_overwrite_evicts_earlier_file_absent() -> None:
                 "overwrite": True,
             },
             {
+                "destination_existed": True,
+                "destination_is_dir": False,
                 "output": "ok",
                 "source": "/tmp/src.txt",
                 "destination": "/tmp/a.txt",
@@ -3422,6 +3582,8 @@ def test_bind_transfer_overwrite_does_not_evict_later_file_absent() -> None:
                 "overwrite": True,
             },
             {
+                "destination_existed": True,
+                "destination_is_dir": False,
                 "output": "ok",
                 "source": "/tmp/src.txt",
                 "destination": "/tmp/a.txt",
@@ -3545,7 +3707,13 @@ def test_suggest_move_from_undescribable_source_drops_whole_candidate(
         tool_name="workspace_rename",
         args={"old_path": str(source), "new_path": str(destination)},
         result=ToolResult.success(
-            {"output": "ok", "old_path": str(source), "new_path": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "old_path": str(source),
+                "new_path": str(destination),
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -3555,7 +3723,13 @@ def test_suggest_move_from_undescribable_source_drops_whole_candidate(
         tool_name="workspace_move",
         args={"from_path": str(source), "to_path": str(destination)},
         result=ToolResult.success(
-            {"output": "ok", "from_path": str(source), "to_path": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "from_path": str(source),
+                "to_path": str(destination),
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -3565,7 +3739,13 @@ def test_suggest_move_from_undescribable_source_drops_whole_candidate(
         tool_name="desktop_file_transfer",
         args={"operation": "move", "source": str(source), "destination": str(destination)},
         result=ToolResult.success(
-            {"output": "ok", "source": str(source), "destination": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "source": str(source),
+                "destination": str(destination),
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -3577,7 +3757,13 @@ def test_suggest_move_from_undescribable_source_drops_whole_candidate(
         tool_name="desktop_file_transfer",
         args={"operation": "copy", "source": str(source), "destination": str(destination)},
         result=ToolResult.success(
-            {"output": "ok", "source": str(source), "destination": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "source": str(source),
+                "destination": str(destination),
+            },
         ),
         get_capability=_capability,
         reader=reader,
@@ -3603,7 +3789,13 @@ def test_hook_move_from_undescribable_source_is_not_done(tmp_path: Path) -> None
         _call(
             "workspace_move",
             {"from_path": str(source), "to_path": str(destination)},
-            {"output": "ok", "from_path": str(source), "to_path": str(destination)},
+            {
+                "destination_existed": False,
+                "destination_is_dir": False,
+                "output": "ok",
+                "from_path": str(source),
+                "to_path": str(destination),
+            },
         )
     )
     assert hook({}, loop) is None
@@ -3904,3 +4096,362 @@ def test_hook_cancelled_before_verification_starts_no_check() -> None:
     assert passed is not None
     assert passed.outcome is VerificationOutcome.PASSED
     assert reader.calls != []
+
+
+# ---------------------------------------------------------------------------
+# F1/F2/F3 (Codex round 12): trusted effect-time facts.
+#
+# The third consecutive wave in the overwrite class (waves 10-11-12).
+# Every round so far fixed the cited symptom while the underlying
+# defect survived: the binder decided what happened from the args
+# (the overwrite flag, a permission) and from mutable bind-time
+# state (the destination's type via _describe_safely), instead of
+# from trusted facts fixed at effect time and carried in the tool
+# result — the established pattern in this codebase (launch
+# create_time, systemd scope/active_state). This round moves every
+# "did it replace / was it fresh / what type was it" decision onto
+# such a fact: `existed` on write results, `destination_existed` +
+# `destination_is_dir` on transfer results.
+# ---------------------------------------------------------------------------
+
+
+def test_suggest_transfer_overwrite_to_fresh_destination_keeps_existence() -> None:
+    # F1 (Codex round 12): the round-11 drop was too broad — it
+    # dropped the whole candidate for ANY overwrite=true, but the
+    # flag only permits replacement; the handler checks it only
+    # inside `if destination.exists()`. When the destination did
+    # NOT exist before the operation (a trusted `destination_existed`
+    # fact in the result), the transfer created it and existence IS
+    # the effect — for a move, with the source's absence as the
+    # second half. A correct copy/move in an approved plan used to
+    # stay UNVERIFIED.
+    reader = _reader()
+    copy = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={
+            "operation": "copy",
+            "source": "/tmp/src.txt",
+            "destination": "/tmp/a.txt",
+            "overwrite": True,
+        },
+        result=ToolResult.success(
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+                "destination_existed": False,
+                "destination_is_dir": False,
+            }
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(copy) == ["file_exists"]
+    move = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={
+            "operation": "move",
+            "source": "/tmp/src.txt",
+            "destination": "/tmp/a.txt",
+            "overwrite": True,
+        },
+        result=ToolResult.success(
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "move",
+                "destination_existed": False,
+                "destination_is_dir": False,
+            }
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(move) == ["file_exists", "file_absent"]
+
+
+def test_suggest_transfer_overwrite_without_trusted_fact_suggests_nothing() -> None:
+    # Pin: overwrite=true with no trusted fact about the prior
+    # state still drops (fail closed, Q13). The flag alone proves
+    # nothing — a missing fact means a non-production result shape,
+    # never a guess that the destination was fresh.
+    assert (
+        suggest_postconditions(
+            tool_name="desktop_file_transfer",
+            args={
+                "operation": "copy",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            result=ToolResult.success(
+                {
+                    "output": "ok",
+                    "source": "/tmp/src.txt",
+                    "destination": "/tmp/a.txt",
+                    "operation": "copy",
+                }
+            ),
+            get_capability=_capability,
+            reader=_reader(),
+        )
+        == []
+    )
+
+
+def test_bind_fresh_overwrite_transfer_keeps_existence_and_evicts_absent() -> None:
+    # F1 (Codex round 12) at the bind level: a delete leaves
+    # file_absent on the destination; a later overwrite-transfer to
+    # the now-fresh destination recreates it. The transfer suggests
+    # file_exists (existence IS the effect for a fresh destination),
+    # which contradicts and evicts the stale absence check. Before
+    # the fix the transfer suggested nothing and the replacement
+    # event evicted the absence too — but bound nothing, so the
+    # correct transfer stayed UNVERIFIED.
+    loop = _loop(
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/a.txt"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "desktop_file_transfer",
+            {
+                "operation": "copy",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "overwrite": True,
+            },
+            {
+                "output": "ok",
+                "source": "/tmp/src.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "copy",
+                "destination_existed": False,
+                "destination_is_dir": False,
+            },
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/a.txt"),
+    ]
+
+
+def test_suggest_write_over_cap_overwrite_to_fresh_path_keeps_file_exists() -> None:
+    # F1 (Codex round 12): workspace_create / desktop_file_write /
+    # workspace_write with overwrite=true and over-cap content used
+    # to drop the whole candidate — but the flag only permits
+    # replacement; the handlers check it only when the path already
+    # exists. When the tool reports the path did NOT exist before
+    # the operation (trusted `existed` fact in the result), the
+    # write created a new file and file_exists is a non-vacuous
+    # proof of the effect. A correct plan/Auto run used to stay
+    # UNVERIFIED.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    for tool_name, args in (
+        ("workspace_create", {"path": "/tmp/a.txt", "content": big, "overwrite": True}),
+        ("desktop_file_write", {"path": "/tmp/a.txt", "content": big, "overwrite": True}),
+        ("workspace_write", {"path": "/tmp/a.txt", "content": big}),
+    ):
+        checks = suggest_postconditions(
+            tool_name=tool_name,
+            args=args,
+            result=ToolResult.success(
+                {"output": "ok", "path": "/tmp/a.txt", "existed": False},
+            ),
+            get_capability=_capability,
+            reader=_reader(),
+        )
+        assert _kinds(checks) == ["file_exists"], tool_name
+
+
+def test_suggest_write_over_cap_overwrite_to_replaced_path_suggests_nothing() -> None:
+    # Pin: the same over-cap overwrite to a path that REALLY
+    # pre-existed (trusted `existed: True`) still drops — file_exists
+    # would be vacuous there (round-9 behavior, now on the fact
+    # instead of the flag).
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    for tool_name, args in (
+        ("workspace_create", {"path": "/tmp/a.txt", "content": big, "overwrite": True}),
+        ("desktop_file_write", {"path": "/tmp/a.txt", "content": big, "overwrite": True}),
+        ("workspace_write", {"path": "/tmp/a.txt", "content": big}),
+    ):
+        assert (
+            suggest_postconditions(
+                tool_name=tool_name,
+                args=args,
+                result=ToolResult.success(
+                    {"output": "ok", "path": "/tmp/a.txt", "existed": True},
+                ),
+                get_capability=_capability,
+                reader=_reader(),
+            )
+            == []
+        ), tool_name
+
+
+def test_bind_delete_then_over_cap_write_keeps_existence() -> None:
+    # F1 (Codex round 12), consequence of the trusted `existed`
+    # fact: a delete leaves file_absent on the path; a later
+    # over-cap write to the now-fresh path reports existed=False,
+    # so the binder keeps file_exists — which contradicts and
+    # evicts the stale absence check. Before the fix the write
+    # suggested nothing (over-cap + always-overwrites) and the stale
+    # file_absent survived, failing a correct step by construction.
+    big = "x" * (MAX_DESKTOP_READ_BYTES + 1)
+    loop = _loop(
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/a.txt"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": big},
+            {"output": "ok", "path": "/tmp/a.txt", "existed": False},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/a.txt"),
+    ]
+
+
+def test_suggest_transfer_uses_trusted_destination_type() -> None:
+    # F1 (Codex round 12): the destination type comes from the
+    # result's trusted `destination_is_dir`, fixed at effect time
+    # by the tool — not from the bind-time describe. If a directory
+    # is replaced by a regular file after a successful move/copy,
+    # the binder used to suggest file_exists (and, for a move, a
+    # passing file_absent(source)) and publish DONE without the
+    # transferred directory; symmetrically a file replaced by a
+    # directory became dir_exists.
+    # Directory moved, regular file substituted before binding:
+    # the kind must stay dir_exists (freshly FAILS), never adapt
+    # to file_exists.
+    reader = FakeReader(
+        files={"/tmp/dir": FileInfo(exists=True, is_regular_file=True)},
+    )
+    move = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+        result=ToolResult.success(
+            {
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/dir",
+                "operation": "move",
+                "destination_existed": False,
+                "destination_is_dir": True,
+            }
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(move) == ["dir_exists", "file_absent"]
+    assert move[0].params == DirExistsParams(path="/tmp/dir")
+    # File moved, directory substituted before binding: the kind
+    # must stay file_exists.
+    reader = FakeReader(
+        files={"/tmp/a.txt": FileInfo(exists=True, is_regular_file=False, is_directory=True)},
+    )
+    move = suggest_postconditions(
+        tool_name="desktop_file_transfer",
+        args={"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/a.txt"},
+        result=ToolResult.success(
+            {
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/a.txt",
+                "operation": "move",
+                "destination_existed": False,
+                "destination_is_dir": False,
+            }
+        ),
+        get_capability=_capability,
+        reader=reader,
+    )
+    assert _kinds(move) == ["file_exists", "file_absent"]
+    assert move[0].params == FileExistsParams(path="/tmp/a.txt")
+
+
+def test_suggest_transfer_without_trusted_type_suggests_nothing() -> None:
+    # Pin: a result without the trusted `destination_is_dir` drops
+    # the candidate (fail closed, Q13) — the kind must come from
+    # the effect-time fact, never from bind-time state.
+    assert (
+        suggest_postconditions(
+            tool_name="desktop_file_transfer",
+            args={"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/a.txt"},
+            result=ToolResult.success(
+                {
+                    "output": "ok",
+                    "source": "/tmp/old.txt",
+                    "destination": "/tmp/a.txt",
+                    "operation": "move",
+                    "destination_existed": False,
+                }
+            ),
+            get_capability=_capability,
+            reader=_reader(),
+        )
+        == []
+    )
+
+
+def test_hook_transfer_substituted_destination_is_not_done() -> None:
+    # F1 (Codex round 12) at the hook level: a directory is moved,
+    # then replaced by a regular file before binding. The binder
+    # must still suggest dir_exists (trusted type) — which freshly
+    # FAILS — so the step is FAILED, never DONE on a passing
+    # file_exists + file_absent(source).
+    reader = FakeReader(
+        files={"/tmp/dir": FileInfo(exists=True, is_regular_file=True)},
+    )
+    hook = make_step_verification_hook(reader=reader, get_capability=_capability)
+    loop = _loop(
+        _call(
+            "desktop_file_transfer",
+            {"operation": "move", "source": "/tmp/old.txt", "destination": "/tmp/dir"},
+            {
+                "output": "ok",
+                "source": "/tmp/old.txt",
+                "destination": "/tmp/dir",
+                "operation": "move",
+                "destination_existed": False,
+                "destination_is_dir": True,
+            },
+        )
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.FAILED
+    assert any(check.name == "dir_exists:/tmp/dir" for check in verification.checks)
+
+
+def test_suggest_systemd_unit_from_result() -> None:
+    # Sweep (Codex round 12): the unit comes from the RESULT first
+    # — the handler reports the stripped unit it actually ran — then
+    # the call args. A successful result implies the handler ran:
+    # with no unit in the args, the old rule dropped the whole
+    # candidate and left the run UNVERIFIED.
+    checks = suggest_postconditions(
+        tool_name="desktop_systemd",
+        args={"operation": "start", "scope": "user"},
+        result=ToolResult.success(
+            {"output": "ok", "unit": "app.service", "active_state": "active", "scope": "user"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["service_state"]
+    assert checks[0].params == ServiceStateParams(
+        unit="app.service", scope="user", expected_active_state="active"
+    )
