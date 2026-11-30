@@ -792,6 +792,55 @@ def test_desktop_run_with_t02_suggested_checks_join_verification(tmp_path: Path)
     assert {"file_exists", "file_content_matches"} <= names
 
 
+def test_desktop_run_defaults_reader_from_parent_security(tmp_path: Path) -> None:
+    # F1 (Codex): real user desktop runs passed no reader, so the
+    # binder suggested nothing and a successful write stayed
+    # UNVERIFIED — the automatic verify-candidacy worked only in the
+    # plan hook. The runner now defaults the reader from the
+    # parent's desktop security when the caller passes none; an
+    # explicit reader still wins, and a parent without security
+    # keeps the old no-reader behaviour.
+    path = tmp_path / "result.txt"
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="write",
+                tool_calls=[
+                    ToolCall(
+                        id="write-1",
+                        name="desktop_file_write",
+                        arguments={"path": str(path), "content": "done"},
+                    )
+                ],
+            ),
+            LLMResult(
+                text="verify",
+                tool_calls=[
+                    ToolCall(
+                        id="verify-1",
+                        name="desktop_verify",
+                        arguments={
+                            "check": "file_contains",
+                            "path": str(path),
+                            "expected": "done",
+                        },
+                    )
+                ],
+            ),
+            LLMResult(text="completed"),
+        ]
+    )
+    parent = DesktopParent(brain, _desktop_registry(tmp_path))
+    parent.desktop_security = _t02_security(tmp_path)
+    outcome = DesktopRuntime(parent).run("Create and verify a file")
+
+    assert outcome.verification.status == VerificationStatus.PASSED
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.PASSED
+    names = {check.name.split(":")[0] for check in outcome.canonical_outcome.verification.checks}
+    assert {"file_exists", "file_content_matches"} <= names
+
+
 def test_desktop_run_with_t02_expected_postcondition_is_evaluated(tmp_path: Path) -> None:
     # The caller-passed bar is evaluated by the typed channel: the
     # step declares file_content_matches(exact), the binder would

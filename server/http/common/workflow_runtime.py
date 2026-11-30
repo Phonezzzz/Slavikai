@@ -40,7 +40,7 @@ from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.ui_settings import _resolve_provider_api_key
 from server.http.common.workflow_state import plan_hash_payload
 from shared.models import JSONValue
-from tools.postcondition_readers import DesktopPostconditionReader
+from tools.postcondition_readers import make_user_postcondition_reader
 from tools.tool_registry import ToolRegistry
 
 WorkflowRuntimeState = tuple[
@@ -162,14 +162,19 @@ def _plan_step_verification_hook(agent: object) -> StepVerificationHook | None:
     such attribute (test fakes, legacy paths) keeps hook ``None`` —
     the T01 legacy behaviour: a state-changing step without proof is
     UNVERIFIED, never DONE. Explicit, not silent.
+
+    With a managed workspace configured, the reader is workspace-
+    scoped (F2, PR #211): the agent's own workspace is readable for
+    typed verification even though its root is protected for
+    Desktop tools; a sibling workspace stays denied.
     """
-    security = getattr(agent, "desktop_security", None)
-    if security is None:
+    reader = make_user_postcondition_reader(agent)
+    if reader is None:
         return None
     registry = getattr(agent, "tool_registry", None)
     get_capability = registry.get_capability if registry is not None else None
     return make_step_verification_hook(
-        reader=DesktopPostconditionReader(security),
+        reader=reader,
         get_capability=get_capability,
     )
 

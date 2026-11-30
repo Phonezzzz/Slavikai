@@ -19,9 +19,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from core.desktop_security import DesktopPathSecurity
 from core.postcondition_binding import (
     bind_run_postconditions,
     bind_step_postconditions,
@@ -38,17 +41,26 @@ from core.postconditions import (
     PostconditionKind,
     ProcessRunningParams,
     ServiceStateParams,
+    check_identity,
     check_name,
 )
 from core.run_outcome import VerificationOutcome
 from core.tool_loop import AgentToolLoopResult, ExecutedToolCall
 from llm.types import ToolCall
+from server.http.common import plan_edit
 from server.http.common.workflow_runtime import (
+    _plan_step_verification_hook,
     compile_plan_to_task_packet,
     deserialize_task_packet_payload,
     serialize_task_packet_payload,
 )
-from server.http.common.workflow_state import normalize_plan_step, plan_hash_payload
+from server.http.common.workflow_state import (
+    increment_plan_revision,
+    normalize_json_value,
+    normalize_plan_step,
+    normalize_string_list,
+    plan_hash_payload,
+)
 from shared.models import ToolResult
 from tests.test_postconditions import FakeReader
 from tools.desktop_tools import MAX_DESKTOP_READ_BYTES
@@ -172,6 +184,48 @@ def test_suggest_workspace_write_empty_content() -> None:
     checks = suggest_postconditions(
         tool_name="workspace_write",
         args={"path": "/tmp/a.txt", "content": ""},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["file_exists", "file_content_matches"]
+    assert checks[1].params == FileContentMatchesParams(
+        path="/tmp/a.txt", expected="", match="exact"
+    )
+
+
+def test_suggest_workspace_create_without_content_binds_empty() -> None:
+    # F6 (Codex): workspace_create requires only path — the tool
+    # defaults a missing content to "" and creates an empty file.
+    # The binder used to drop the whole suggestion (args.get returns
+    # None), so a plain create step had no typed proof at all and
+    # ended UNVERIFIED.
+    checks = suggest_postconditions(
+        tool_name="workspace_create",
+        args={"path": "/tmp/a.txt"},
+        result=ToolResult.success(
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        get_capability=_capability,
+        reader=_reader(),
+    )
+    assert _kinds(checks) == ["file_exists", "file_content_matches"]
+    assert checks[1].params == FileContentMatchesParams(
+        path="/tmp/a.txt", expected="", match="exact"
+    )
+
+
+def test_suggest_workspace_write_without_content_binds_empty() -> None:
+    # Same tool default ("") in WriteFileTool: a write with no
+    # content arg is an exact-empty file, a real bar — not "no
+    # suggestion". desktop_file_write is different: it REQUIRES a
+    # string content, so a missing one means the call failed and no
+    # suggestion is correct there.
+    checks = suggest_postconditions(
+        tool_name="workspace_write",
+        args={"path": "/tmp/a.txt"},
         result=ToolResult.success(
             {"output": "ok", "path": "/tmp/a.txt"},
         ),
@@ -702,6 +756,149 @@ def test_repeated_writes_to_same_path_bind_last_content() -> None:
     )
 
 
+def test_rename_chain_evicts_intermediate_file_state() -> None:
+    # F4 (Codex): rename /a -> /b then /b -> /c used to leave
+    # file_exists:/b AND file_absent:/b bound together — one of them
+    # must fail in the final state, so the step was UNVERIFIED
+    # despite final-state semantics. A later effect evicts the
+    # contradictory earlier SUGGESTED file-state check on the same
+    # path; the evicted check is recorded, not silently dropped.
+    loop = _loop(
+        _call(
+            "workspace_rename",
+            {"old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+            {"output": "ok", "old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+        ),
+        _call(
+            "workspace_rename",
+            {"old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
+            {"output": "ok", "old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_absent", "/tmp/a.txt"),
+        ("file_exists", "/tmp/c.txt"),
+        ("file_absent", "/tmp/b.txt"),
+    ]
+
+
+def test_hook_rename_chain_evaluates_final_state() -> None:
+    # F4 at the evaluation level: with the chain's final state on
+    # disk, the bound checks must PASS — before the fix the stale
+    # file_exists:/b failed the run.
+    reader = FakeReader(
+        files={"/tmp/c.txt": FileInfo(exists=True, is_regular_file=True)},
+    )
+    hook = make_step_verification_hook(reader=reader, get_capability=_capability)
+    loop = _loop(
+        _call(
+            "workspace_rename",
+            {"old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+            {"output": "ok", "old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+        ),
+        _call(
+            "workspace_rename",
+            {"old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
+            {"output": "ok", "old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
+        ),
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+    assert any(
+        "file_exists:/tmp/b.txt" in note and "superseded by later suggestion" in note
+        for note in hook.last_binding_notes
+    )
+
+
+def test_write_then_delete_binds_only_absent() -> None:
+    # F4 supersedes local-review judgement J1: write-then-delete used
+    # to bind both file_exists and file_absent and end UNVERIFIED
+    # (recorded as defensible fail-closed). Final-state semantics
+    # says only the last effect's check survives: the file is absent.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "x"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "workspace_delete",
+            {"path": "/tmp/a.txt"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert _kinds(bound) == ["file_absent"]
+    assert bound[0].params == FileAbsentParams(path="/tmp/a.txt")
+    verification = make_step_verification_hook(reader=FakeReader(), get_capability=_capability)(
+        {}, loop
+    )
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+
+
+def test_rename_evicts_write_checks_but_keeps_compatible_pair() -> None:
+    # Write /a then rename /a -> /b: file_absent:/a evicts the
+    # write's file_exists:/a + file_content_matches:/a, while the
+    # rename's own file_exists:/b survives next to file_absent:/a.
+    # file_exists + file_content_matches on one path stay compatible
+    # — only file_absent contradicts them.
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": "/tmp/a.txt", "content": "x"},
+            {"output": "ok", "path": "/tmp/a.txt"},
+        ),
+        _call(
+            "workspace_rename",
+            {"old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+            {"output": "ok", "old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=None, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_exists", "/tmp/b.txt"),
+        ("file_absent", "/tmp/a.txt"),
+    ]
+
+
+def test_expected_absent_drops_contradictory_suggestion() -> None:
+    # Expected wins per PATH for file state, not just per subject:
+    # the step declares file_absent:/b, the first rename suggests
+    # file_exists:/b — the stale suggestion is dropped as superseded
+    # by the expected bar, and the step is judged by the bar alone.
+    # A compatible suggestion (file_exists:/c) is kept.
+    expected = [_bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path="/tmp/b.txt"))]
+    loop = _loop(
+        _call(
+            "workspace_rename",
+            {"old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+            {"output": "ok", "old_path": "/tmp/a.txt", "new_path": "/tmp/b.txt"},
+        ),
+        _call(
+            "workspace_rename",
+            {"old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
+            {"output": "ok", "old_path": "/tmp/b.txt", "new_path": "/tmp/c.txt"},
+        ),
+    )
+    bound = bind_run_postconditions(
+        expected=expected, loop_result=loop, get_capability=_capability, reader=_reader()
+    )
+    assert [(pc.kind.value, check_identity(pc)) for pc in bound] == [
+        ("file_absent", "/tmp/b.txt"),
+        ("file_absent", "/tmp/a.txt"),
+        ("file_exists", "/tmp/c.txt"),
+    ]
+
+
 def test_hook_repeated_writes_evaluate_last_content() -> None:
     # F1 at the evaluation level: with the file holding the second
     # write's content, the bound check must PASS — the stale
@@ -1156,3 +1353,248 @@ def test_check_names_cover_binding_subjects() -> None:
     # The note format the executor appends to the step result text.
     pc = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="/tmp/a.txt"))
     assert check_name(pc) == "file_exists:/tmp/a.txt"
+
+
+# ---------------------------------------------------------------------------
+# F2 (Codex) — the plan hook reads the agent's own managed workspace.
+# ---------------------------------------------------------------------------
+
+
+def _plan_hook_agent(tmp_path: Path) -> tuple[SimpleNamespace, Path, Path]:
+    """Fake agent with a rootless-style protected workspace root."""
+    state_root = tmp_path / "state"
+    workspace_root = state_root / "workspaces" / "workspace-1"
+    workspace_root.mkdir(parents=True)
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+        protected_paths=(state_root,),
+    )
+    agent = SimpleNamespace(
+        desktop_security=security,
+        tool_registry=SimpleNamespace(get_capability=_capability),
+        _workspace_access=SimpleNamespace(
+            workspace=SimpleNamespace(root=workspace_root),
+        ),
+        _workspace_pool=SimpleNamespace(protected_root=state_root),
+    )
+    return agent, state_root, workspace_root
+
+
+def test_plan_hook_verifies_workspace_write_in_managed_workspace(tmp_path: Path) -> None:
+    # F2: the hook built its reader over the agent's desktop security,
+    # which denies the managed workspace root (protected_root) — every
+    # workspace_write check came back INCONCLUSIVE and a correct
+    # mutating step could never finish confirmed. The hook now reads
+    # the agent's own workspace through a workspace-scoped reader.
+    agent, _state_root, workspace_root = _plan_hook_agent(tmp_path)
+    target = workspace_root / "result.txt"
+    target.write_text("done", encoding="utf-8")
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": str(target), "content": "done"},
+            {"output": "ok", "path": str(target)},
+        )
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+
+
+def test_plan_hook_denies_sibling_workspace(tmp_path: Path) -> None:
+    # Principal/root containment is preserved: another principal's
+    # workspace under the same protected root stays denied — the
+    # check is INCONCLUSIVE (path_denied), never a pass on foreign
+    # state.
+    agent, state_root, _workspace_root = _plan_hook_agent(tmp_path)
+    sibling = state_root / "workspaces" / "workspace-2"
+    sibling.mkdir(parents=True)
+    target = sibling / "other.txt"
+    target.write_text("x", encoding="utf-8")
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": str(target), "content": "x"},
+            {"output": "ok", "path": str(target)},
+        )
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.UNKNOWN
+    assert verification.checks[0].passed is False
+    assert "path denied" in verification.checks[0].detail
+
+
+def test_plan_hook_without_workspace_access_uses_desktop_reader(tmp_path: Path) -> None:
+    # No managed workspace configured: the hook is the plain desktop
+    # reader, exactly as before (no protected root to work around).
+    agent = SimpleNamespace(
+        desktop_security=DesktopPathSecurity(
+            home=tmp_path,
+            policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+        ),
+        tool_registry=SimpleNamespace(get_capability=_capability),
+    )
+    target = tmp_path / "result.txt"
+    target.write_text("done", encoding="utf-8")
+    hook = _plan_step_verification_hook(agent)
+    assert hook is not None
+    loop = _loop(
+        _call(
+            "workspace_write",
+            {"path": str(target), "content": "done"},
+            {"output": "ok", "path": str(target)},
+        )
+    )
+    verification = hook({}, loop)
+    assert verification is not None
+    assert verification.outcome is VerificationOutcome.PASSED
+
+
+# ---------------------------------------------------------------------------
+# F3 (Codex) — expected_postconditions via the trusted plan-edit surface.
+# ---------------------------------------------------------------------------
+
+_EDIT_STATUSES = {"todo", "doing", "waiting_approval", "blocked", "done", "failed"}
+
+
+def _edit_insert(raw: object) -> dict:
+    return plan_edit.normalize_plan_step_insert(
+        raw,
+        plan_step_statuses=_EDIT_STATUSES,
+        normalize_string_list_fn=normalize_string_list,
+        normalize_json_value_fn=normalize_json_value,
+        validate_text_limit_fn=lambda value, field: None,
+    )
+
+
+def _edit_changes(raw: object) -> dict:
+    return plan_edit.normalize_plan_step_changes(
+        raw,
+        plan_step_statuses=_EDIT_STATUSES,
+        normalize_string_list_fn=normalize_string_list,
+        normalize_json_value_fn=normalize_json_value,
+        validate_text_limit_fn=lambda value, field: None,
+    )
+
+
+def _edit_validate(plan: dict) -> None:
+    plan_edit.validate_plan_document(
+        plan,
+        plan_max_payload_bytes=64 * 1024,
+        plan_max_steps=50,
+        validate_text_limit_fn=lambda value, field: None,
+        find_forbidden_plan_key_fn=plan_edit.find_forbidden_plan_key,
+        normalize_plan_step_insert_fn=_edit_insert,
+    )
+
+
+def _edit_apply(plan: dict, operation: dict) -> dict:
+    return plan_edit.plan_apply_edit_operation(
+        plan=plan,
+        operation=operation,
+        normalize_plan_step_insert_fn=_edit_insert,
+        normalize_plan_step_changes_fn=_edit_changes,
+        utc_now_iso=lambda: "2026-01-01T00:00:00+00:00",
+        increment_plan_revision_fn=increment_plan_revision,
+        validate_plan_document_fn=_edit_validate,
+        plan_hash_payload_fn=plan_hash_payload,
+    )
+
+
+def _edit_step(**overrides: object) -> dict:
+    step: dict = {
+        "step_id": "step-1",
+        "title": "Шаг step-1",
+        "description": "Проверить",
+        "allowed_tool_kinds": ["workspace_write"],
+        "inputs": {"operation": "workspace_write", "tool_args": {"path": "x.txt"}},
+        "expected_outputs": [],
+        "acceptance_checks": [],
+        "status": "todo",
+        "evidence": None,
+    }
+    step.update(overrides)
+    return step
+
+
+def test_plan_edit_insert_accepts_expected_postconditions() -> None:
+    # F3: the trusted-caller surface (the user editing their own
+    # plan) can declare the expected bar. The entry is parsed through
+    # Postcondition.from_json and stored in canonical form; a plan
+    # without the field keeps no key (Q12).
+    expected = [_bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json()]
+    step = _edit_insert(_edit_step(expected_postconditions=expected))
+    assert step["expected_postconditions"] == expected
+    plain = _edit_insert(_edit_step())
+    assert "expected_postconditions" not in plain
+
+
+def test_plan_edit_insert_rejects_malformed_expected() -> None:
+    with pytest.raises(ValueError, match="expected_postconditions"):
+        _edit_insert(_edit_step(expected_postconditions=[{"kind": "not_a_kind", "params": {}}]))
+    with pytest.raises(ValueError, match="expected_postconditions"):
+        _edit_insert(_edit_step(expected_postconditions="not-a-list"))
+
+
+def test_plan_edit_insert_rejects_duplicate_expected_subject() -> None:
+    # Same duplicate-subject rule as normalize_plan_step and compile:
+    # a contradictory bar is rejected at the edit, not smuggled into
+    # an approved plan.
+    with pytest.raises(ValueError, match="expected_postconditions"):
+        _edit_insert(
+            _edit_step(
+                expected_postconditions=[
+                    _bound(
+                        PostconditionKind.FILE_CONTENT_MATCHES,
+                        FileContentMatchesParams(path="x.txt", expected="X", match="exact"),
+                    ).to_json(),
+                    _bound(
+                        PostconditionKind.FILE_CONTENT_MATCHES,
+                        FileContentMatchesParams(path="x.txt", expected="Y", match="exact"),
+                    ).to_json(),
+                ]
+            )
+        )
+
+
+def test_plan_edit_update_sets_and_clears_expected() -> None:
+    expected = [_bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json()]
+    changes = _edit_changes({"expected_postconditions": expected})
+    assert changes["expected_postconditions"] == expected
+    cleared = _edit_changes({"expected_postconditions": None})
+    assert cleared["expected_postconditions"] is None
+
+
+def test_plan_edit_apply_update_step_carries_expected_to_compile() -> None:
+    # End to end on the trusted surface: a user edit adds the bar to
+    # a draft step (status resets to draft, hash is recomputed), the
+    # plan validates, and compile carries the bar into the contract.
+    # Approval afterwards re-validates via validate_approved_plan.
+    expected = [_bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path="x.txt")).to_json()]
+    plan = {
+        "plan_id": "plan-1",
+        "goal": "Тестовый план",
+        "status": "draft",
+        "plan_revision": 1,
+        "steps": [_edit_step()],
+    }
+    updated = _edit_apply(
+        plan,
+        {
+            "op": "update_step",
+            "step_id": "step-1",
+            "changes": {"expected_postconditions": expected},
+        },
+    )
+    assert updated["status"] == "draft"
+    assert updated["steps"][0]["expected_postconditions"] == expected
+    packet = compile_plan_to_task_packet(
+        plan=updated, session_id="s1", trace_id="t1", workspace_root="/tmp"
+    )
+    assert packet.steps[0].expected_postconditions[0].params == FileExistsParams(path="x.txt")

@@ -100,10 +100,11 @@ class StepPostconditionBinding:
     ``bound`` is what the step is verified against (expected first,
     then browser-declared, then suggested). ``superseded`` are
     suggestions dropped because an expected condition covers the same
-    subject, or because a later suggestion for the same subject
-    replaced them (final-state semantics: only the last suggestion
-    per subject is bound); ``notes`` names each drop in
-    human-readable form for the step result text.
+    subject or contradicts it on the same path, or because a later
+    suggestion for the same subject replaced them, or because a
+    later effect on the same path contradicted them (final-state
+    semantics: only the last effect's state is bound); ``notes``
+    names each drop in human-readable form for the step result text.
     """
 
     bound: tuple[Postcondition, ...]
@@ -153,6 +154,14 @@ def _suggest_file_write(
 ) -> list[Postcondition]:
     path = _path_from(result, args, "path")
     content = args.get("content")
+    if content is None and tool_name in {"workspace_create", "workspace_write"}:
+        # F6 (Codex): both tools default a missing content to "" —
+        # the tool writes an empty file, so the empty content is a
+        # real bar (exact ""), not "no suggestion".
+        # desktop_file_write REQUIRES string content, so a missing
+        # one there means the call failed and no suggestion is
+        # correct — it is not in the set above.
+        content = ""
     if path is None or not isinstance(content, str):
         return []
     checks = [
@@ -404,6 +413,22 @@ def _subject_key(postcondition: Postcondition) -> tuple[str, str]:
     return (postcondition.kind.value, check_identity(postcondition))
 
 
+# File-state kinds that describe one path's state. A later effect on
+# the same path evicts an earlier SUGGESTED check whose kind
+# contradicts the new one (F4, Codex): e.g. a rename /a -> /b then
+# /b -> /c must not leave both file_exists:/b and file_absent:/b
+# bound — one of them fails in the final state by construction.
+# Compatible pairs survive: file_exists + file_content_matches on
+# one path are two views of the same state, not a contradiction.
+_FILE_STATE_CONTRADICTIONS: dict[PostconditionKind, frozenset[PostconditionKind]] = {
+    PostconditionKind.FILE_EXISTS: frozenset({PostconditionKind.FILE_ABSENT}),
+    PostconditionKind.FILE_ABSENT: frozenset(
+        {PostconditionKind.FILE_EXISTS, PostconditionKind.FILE_CONTENT_MATCHES}
+    ),
+    PostconditionKind.FILE_CONTENT_MATCHES: frozenset({PostconditionKind.FILE_ABSENT}),
+}
+
+
 def _bind(
     *,
     expected: Sequence[Postcondition],
@@ -419,8 +444,17 @@ def _bind(
     keep first-wins: a contradictory declared bar is rejected at
     validation, so it never reaches the binder. An identical
     suggestion repeated is a no-op, not a replacement.
+
+    Per-path eviction (F4): a later SUGGESTED file-state check
+    evicts an earlier SUGGESTED check on the same path whose kind
+    contradicts it — write-then-delete binds only file_absent, a
+    rename chain keeps only the final states. A suggestion that
+    contradicts an EXPECTED file-state check on the same path is
+    dropped instead: expected wins per PATH for file state, not
+    just per subject. Every eviction/drop is recorded in
+    ``superseded`` with a note, never silently lost.
     """
-    bound: list[Postcondition] = []
+    bound: list[Postcondition | None] = []
     covering: dict[tuple[str, str], Postcondition] = {}
     for pc in expected:
         key = _subject_key(pc)
@@ -446,6 +480,7 @@ def _bind(
         elif key in suggested_positions:
             index = suggested_positions[key]
             old = bound[index]
+            assert old is not None  # a suggested position is never a hole
             if pc == old:
                 continue
             superseded.append(old)
@@ -456,11 +491,46 @@ def _bind(
             bound[index] = pc
             covering[key] = pc
         else:
+            if pc.kind in _FILE_STATE_CONTRADICTIONS:
+                path = check_identity(pc)
+                expected_block = next(
+                    (
+                        other
+                        for other_key, other in covering.items()
+                        if other_key not in suggested_positions
+                        and other.kind in _FILE_STATE_CONTRADICTIONS[pc.kind]
+                        and check_identity(other) == path
+                    ),
+                    None,
+                )
+                if expected_block is not None:
+                    superseded.append(pc)
+                    notes.append(
+                        "suggestion superseded by expected: "
+                        f"{check_name(pc)} (expected {check_name(expected_block)})"
+                    )
+                    continue
+                for other_key in list(suggested_positions):
+                    other = covering[other_key]
+                    if (
+                        other.kind in _FILE_STATE_CONTRADICTIONS[pc.kind]
+                        and check_identity(other) == path
+                    ):
+                        index = suggested_positions.pop(other_key)
+                        del covering[other_key]
+                        superseded.append(other)
+                        notes.append(
+                            "suggestion superseded by later suggestion: "
+                            f"{check_name(other)} (contradicted by {check_name(pc)})"
+                        )
+                        bound[index] = None
             suggested_positions[key] = len(bound)
             covering[key] = pc
             bound.append(pc)
     return StepPostconditionBinding(
-        bound=tuple(bound), superseded=tuple(superseded), notes=tuple(notes)
+        bound=tuple(pc for pc in bound if pc is not None),
+        superseded=tuple(superseded),
+        notes=tuple(notes),
     )
 
 

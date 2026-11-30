@@ -5,6 +5,11 @@
   (pid liveness + create_time) and ``systemctl show`` (unit state).
   The file read cap defaults to the ``DesktopVerifyTool`` limit; the
   tool passes it explicitly so the constant stays in one place.
+- :class:`WorkspaceScopedPostconditionReader`: like the desktop
+  reader, but the agent's own managed workspace is readable for
+  typed verification even though the workspace root is protected
+  for Desktop tools (F2, PR #211). The fallback is confined to the
+  agent's own workspace root; every other deny rule still applies.
 - :class:`BridgePostconditionReader`: bridge-backed process checks
   (test-only until T11 adoption — there is no ``host.process.poll``
   client helper yet, so the poll is an injected callable). File,
@@ -13,20 +18,28 @@
 
 Neither reader trusts a tool's ``ok`` flag: every answer comes from
 a fresh read of real state.
+
+A dangling symlink counts as a present path (F5, PR #211): existence
+is the directory entry itself (``lstat``), not the resolved target —
+``describe_file`` reports it present (and not a regular file), so
+``file_absent`` fails on a leftover entry instead of passing.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import psutil
 
-from core.desktop_security import DesktopPathSecurity
+from core.desktop_security import DesktopPathSecurity, ResolvedDesktopPath
 from core.mwv.models import VerificationResult
 from core.mwv.verifier import sandbox_verification_unavailable
 from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
-from core.postconditions import FileInfo, FileTooLargeError, PathDeniedError
+from core.postconditions import FileInfo, FileTooLargeError, PathDeniedError, PostconditionReader
 from shared.models import JSONValue
 from tools.desktop_system_tools import (
     UNIT_RE,
@@ -36,7 +49,43 @@ from tools.desktop_system_tools import (
     _safe_int,
 )
 
+if TYPE_CHECKING:
+    from core.managed_workspace import ManagedWorkspace
+
 _SYSTEMCTL_PROPERTIES = "Id,LoadState,ActiveState,SubState,UnitFileState,MainPID,Result"
+
+
+def _describe_resolved(resolved: ResolvedDesktopPath) -> FileInfo:
+    """FileInfo for an already security-checked path.
+
+    Existence is the directory entry itself (``os.path.lexists`` on
+    the lexical path), NOT the resolved target: a dangling symlink
+    is a present path, so ``file_absent`` must fail on it (F5).
+    The target's containment was already enforced by the security
+    resolution that produced ``resolved`` — a symlink escaping the
+    root never reaches this helper.
+    """
+    if not os.path.lexists(resolved.lexical):
+        return FileInfo(exists=False, is_regular_file=False)
+    return FileInfo(exists=True, is_regular_file=resolved.canonical.is_file())
+
+
+def _read_resolved(resolved: ResolvedDesktopPath, max_read_bytes: int) -> bytes | None:
+    """File bytes for an already security-checked path (None = absent).
+
+    Reads through the canonical path, so a symlink is followed to
+    its (already containment-checked) target, exactly as before.
+    """
+    try:
+        size = resolved.canonical.stat().st_size
+    except FileNotFoundError:
+        return None
+    if size > max_read_bytes:
+        raise FileTooLargeError(f"file exceeds the read limit of {max_read_bytes} bytes")
+    try:
+        return resolved.canonical.read_bytes()
+    except FileNotFoundError:
+        return None
 
 
 class DesktopPostconditionReader:
@@ -57,29 +106,17 @@ class DesktopPostconditionReader:
 
     def describe_file(self, path: str) -> FileInfo:
         try:
-            canonical = self._security.require_not_denied(path).canonical
+            resolved = self._security.require_not_denied(path)
         except (PermissionError, ValueError) as exc:
             raise PathDeniedError(str(exc)) from exc
-        exists = canonical.exists()
-        if not exists:
-            return FileInfo(exists=False, is_regular_file=False)
-        return FileInfo(exists=True, is_regular_file=canonical.is_file())
+        return _describe_resolved(resolved)
 
     def read_file(self, path: str) -> bytes | None:
         try:
-            canonical = self._security.require_not_denied(path).canonical
+            resolved = self._security.require_not_denied(path)
         except (PermissionError, ValueError) as exc:
             raise PathDeniedError(str(exc)) from exc
-        try:
-            size = canonical.stat().st_size
-        except FileNotFoundError:
-            return None
-        if size > self._max_read_bytes:
-            raise FileTooLargeError(f"file exceeds the read limit of {self._max_read_bytes} bytes")
-        try:
-            return canonical.read_bytes()
-        except FileNotFoundError:
-            return None
+        return _read_resolved(resolved, self._max_read_bytes)
 
     def process_status(self, process_id: str) -> dict[str, JSONValue] | None:
         # The desktop reader has no bridge/registry access: there is no
@@ -148,6 +185,103 @@ class DesktopPostconditionReader:
         return sandbox_verification_unavailable(list(CANONICAL_CHECK_COMMAND))
 
 
+class WorkspaceScopedPostconditionReader:
+    """Desktop reader with the agent's own workspace readable (F2).
+
+    ``desktop`` is the plain desktop reader built over the agent's
+    security (which denies the managed-workspace root for Desktop
+    tools); ``workspace_security`` is that same security with the
+    workspace root's protected prefix lifted; ``workspace_root`` is
+    the agent's own managed workspace directory.
+
+    A file read first tries the desktop reader. On
+    ``PathDeniedError`` it retries through the workspace security —
+    but only inside ``workspace_root``: a path (or a symlink target)
+    outside the root stays denied, so a sibling principal's
+    workspace or an escaping symlink is INCONCLUSIVE, never read.
+    Process, service and canonical checks delegate to the desktop
+    reader unchanged.
+    """
+
+    def __init__(
+        self,
+        desktop: DesktopPostconditionReader,
+        *,
+        workspace_security: DesktopPathSecurity,
+        workspace_root: Path,
+        max_read_bytes: int = 1_048_576,
+    ) -> None:
+        self._desktop = desktop
+        self._workspace_security = workspace_security
+        self._workspace_root = workspace_root.resolve()
+        self._max_read_bytes = max_read_bytes
+
+    def _resolve_workspace(self, path: str) -> ResolvedDesktopPath:
+        resolved = self._workspace_security.require_not_denied(path)
+        if not resolved.canonical.is_relative_to(self._workspace_root):
+            raise PathDeniedError(f"path outside the managed workspace: {path}")
+        return resolved
+
+    def describe_file(self, path: str) -> FileInfo:
+        try:
+            return self._desktop.describe_file(path)
+        except PathDeniedError:
+            try:
+                resolved = self._resolve_workspace(path)
+            except (PermissionError, ValueError) as exc:
+                raise PathDeniedError(str(exc)) from exc
+            return _describe_resolved(resolved)
+
+    def read_file(self, path: str) -> bytes | None:
+        try:
+            return self._desktop.read_file(path)
+        except PathDeniedError:
+            try:
+                resolved = self._resolve_workspace(path)
+            except (PermissionError, ValueError) as exc:
+                raise PathDeniedError(str(exc)) from exc
+            return _read_resolved(resolved, self._max_read_bytes)
+
+    def process_status(self, process_id: str) -> dict[str, JSONValue] | None:
+        return self._desktop.process_status(process_id)
+
+    def os_process_running(self, pid: int) -> tuple[bool, float | None]:
+        return self._desktop.os_process_running(pid)
+
+    def service_status(self, unit: str, scope: str) -> dict[str, JSONValue] | None:
+        return self._desktop.service_status(unit, scope)
+
+    def canonical_check(self, criterion_sha256: str | None = None) -> VerificationResult:
+        return self._desktop.canonical_check(criterion_sha256=criterion_sha256)
+
+
+def make_user_postcondition_reader(agent: Any) -> PostconditionReader | None:
+    """Postcondition reader for an agent's user runs (F1, F2).
+
+    Returns None when the agent has no ``desktop_security`` — the
+    caller keeps its no-reader behaviour. With security only, the
+    plain desktop reader. With a managed-workspace binding on the
+    agent (``_workspace_access.workspace.root`` +
+    ``_workspace_pool.protected_root``), the workspace-scoped reader,
+    so typed verification can read the agent's own workspace.
+    """
+    security = getattr(agent, "desktop_security", None)
+    if security is None:
+        return None
+    desktop = DesktopPostconditionReader(security)
+    access = getattr(agent, "_workspace_access", None)
+    pool = getattr(agent, "_workspace_pool", None)
+    workspace: ManagedWorkspace | None = getattr(access, "workspace", None) if access else None
+    protected_root = getattr(pool, "protected_root", None) if pool else None
+    if workspace is None or protected_root is None:
+        return desktop
+    return WorkspaceScopedPostconditionReader(
+        desktop,
+        workspace_security=security.without_protected_prefix(Path(protected_root)),
+        workspace_root=Path(workspace.root),
+    )
+
+
 class BridgePostconditionReader:
     """Bridge-backed reader for process checks (test-only until T11).
 
@@ -190,4 +324,9 @@ class BridgePostconditionReader:
         return self._desktop.canonical_check(criterion_sha256=criterion_sha256)
 
 
-__all__ = ["BridgePostconditionReader", "DesktopPostconditionReader"]
+__all__ = [
+    "BridgePostconditionReader",
+    "DesktopPostconditionReader",
+    "WorkspaceScopedPostconditionReader",
+    "make_user_postcondition_reader",
+]

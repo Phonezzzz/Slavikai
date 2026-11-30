@@ -1197,6 +1197,42 @@ def test_auto_run_with_t02_suggested_checks_is_completed(tmp_path, monkeypatch):
     assert {"file_exists", "file_content_matches"} <= names
 
 
+def test_auto_run_defaults_reader_from_parent_security(tmp_path, monkeypatch):
+    # F1 (Codex), Auto twin of the desktop test: the real user auto
+    # path (handle_auto_command) passed no reader, so a successful
+    # write had no typed proof. The runner defaults the reader from
+    # the parent's desktop security when the caller passes none.
+    from core.desktop_security import DesktopPathSecurity
+    from core.run_outcome import VerificationOutcome
+    from tests.test_tool_call_cap import BatchBrain
+
+    target = tmp_path / "result.txt"
+    brain = BatchBrain(
+        [
+            [
+                ToolCall(
+                    id="write-1",
+                    name="desktop_file_write",
+                    arguments={"path": str(target), "content": "written"},
+                )
+            ]
+        ]
+    )
+    agent, _ = _t02_auto_agent(tmp_path, monkeypatch, brain)
+    agent.desktop_security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+    )
+    outcome = auto_preset.AutoPresetRunner(agent, workspace_root=tmp_path).run("write the file")
+
+    assert target.read_text(encoding="utf-8") == "written"
+    assert outcome.status == AutoRunStatus.COMPLETED
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.PASSED
+    names = {check.name.split(":")[0] for check in outcome.canonical_outcome.verification.checks}
+    assert {"file_exists", "file_content_matches"} <= names
+
+
 def test_auto_resume_carries_bound_postconditions(tmp_path, monkeypatch):
     # Q10: the network call pauses the run before the write; the
     # expected file_exists bar travels in the frame. On resume the

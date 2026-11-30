@@ -105,6 +105,7 @@ from shared.auto_models import (
 from shared.models import JSONValue, LLMMessage
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
+from tools.postcondition_readers import make_user_postcondition_reader
 from tools.tool_registry import ToolRegistry
 from tools.workspace_tools import WORKSPACE_ROOT, get_workspace_root
 
@@ -354,6 +355,13 @@ class AutoPresetRunner:
         # binder additionally derives suggestions from the loop's own
         # tool calls, so a run with no declared bar still gets its
         # write verified.
+        if postcondition_reader is None:
+            # F1 (Codex), Auto twin of the desktop default: the real
+            # user auto path passed no reader, so a successful write
+            # had no typed proof. Default from the parent's desktop
+            # security (workspace-scoped when a managed workspace is
+            # configured); an explicit reader still wins.
+            postcondition_reader = make_user_postcondition_reader(self.parent)
         if capture_binding is not None and (
             capture_binding.run.scope.principal_id != self.parent.user_id
             or capture_binding.run.scope.session_id != self.parent.session_id

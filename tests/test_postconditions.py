@@ -59,7 +59,12 @@ from core.run_outcome import (
 )
 from core.tool_loop import AgentToolLoopResult
 from shared.models import JSONValue, ToolResult
-from tools.postcondition_readers import BridgePostconditionReader, DesktopPostconditionReader
+from tools.postcondition_readers import (
+    BridgePostconditionReader,
+    DesktopPostconditionReader,
+    WorkspaceScopedPostconditionReader,
+    make_user_postcondition_reader,
+)
 
 
 def _security(tmp_path: Path) -> DesktopPathSecurity:
@@ -368,6 +373,42 @@ def test_file_absent_present_file_and_directory_fail(tmp_path: Path) -> None:
     assert evaluate_postcondition(dir_pc, reader, now=1.0).outcome is CheckOutcome.FAILED
 
 
+def test_file_absent_dangling_symlink_fails(tmp_path: Path) -> None:
+    # F5 (Codex): describe_file resolved the symlink to its missing
+    # target and reported exists=False, so file_absent PASSED for a
+    # path whose directory entry still exists — a delete/move could
+    # be accepted while the leftover entry blocks a later create
+    # without overwrite. Existence now comes from lstat of the entry
+    # itself; only the target's containment is resolved (so an
+    # escaping symlink stays INCONCLUSIVE, see the test below).
+    link = tmp_path / "dangling.txt"
+    link.symlink_to(tmp_path / "gone.txt")
+    reader = DesktopPostconditionReader(_security(tmp_path))
+    absent = _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path=str(link)))
+    evaluation = evaluate_postcondition(absent, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.FAILED
+    assert evaluation.evidence["reason"] == "present"
+    exists = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=str(link)))
+    assert evaluate_postcondition(exists, reader, now=1.0).outcome is CheckOutcome.FAILED
+    content = _bound(
+        PostconditionKind.FILE_CONTENT_MATCHES,
+        FileContentMatchesParams(path=str(link), expected="x"),
+    )
+    content_evaluation = evaluate_postcondition(content, reader, now=1.0)
+    assert content_evaluation.outcome is CheckOutcome.FAILED
+    assert content_evaluation.evidence["reason"] == "not_regular_file"
+
+
+def test_file_absent_dangling_symlink_to_outside_target_fails(tmp_path: Path) -> None:
+    # The entry exists even when its target is outside the root and
+    # missing: absence is about the entry, not the target.
+    link = tmp_path / "outside.txt"
+    link.symlink_to(Path("/definitely/not/here.txt"))
+    reader = DesktopPostconditionReader(_security(tmp_path))
+    pc = _bound(PostconditionKind.FILE_ABSENT, FileAbsentParams(path=str(link)))
+    assert evaluate_postcondition(pc, reader, now=1.0).outcome is CheckOutcome.FAILED
+
+
 def test_file_absent_denied_is_unknown(tmp_path: Path) -> None:
     # A path the reader cannot describe is INCONCLUSIVE, never a
     # pass: "cannot tell" must not look like "absent".
@@ -378,6 +419,107 @@ def test_file_absent_denied_is_unknown(tmp_path: Path) -> None:
     evaluation = evaluate_postcondition(pc, reader, now=1.0)
     assert evaluation.outcome is CheckOutcome.INCONCLUSIVE
     assert evaluation.evidence["reason"] == "path_denied"
+
+
+# ---------------------------------------------------------------------------
+# F2 (Codex) — workspace-scoped reader for plan execution.
+# ---------------------------------------------------------------------------
+
+
+def _scoped_setup(tmp_path: Path) -> tuple[DesktopPathSecurity, Path, Path, Path]:
+    """(security, protected state root, own workspace, sibling workspace)."""
+    state_root = tmp_path / "state"
+    own = state_root / "workspaces" / "ws-own"
+    sibling = state_root / "workspaces" / "ws-other"
+    own.mkdir(parents=True)
+    sibling.mkdir(parents=True)
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop_approvals.json",
+        protected_paths=(state_root,),
+    )
+    return security, state_root, own, sibling
+
+
+def _scoped_reader(
+    security: DesktopPathSecurity, state_root: Path, workspace_root: Path
+) -> WorkspaceScopedPostconditionReader:
+    return WorkspaceScopedPostconditionReader(
+        desktop=DesktopPostconditionReader(security),
+        workspace_security=security.without_protected_prefix(state_root),
+        workspace_root=workspace_root,
+    )
+
+
+def test_workspace_scoped_reader_reads_own_workspace(tmp_path: Path) -> None:
+    # The desktop reader denies the managed workspace root
+    # (protected_root); the scoped reader reads the agent's own
+    # workspace through the same deny rules minus that prefix.
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    target = own / "result.txt"
+    target.write_text("done", encoding="utf-8")
+    reader = _scoped_reader(security, state_root, own)
+    exists = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=str(target)))
+    assert evaluate_postcondition(exists, reader, now=1.0).outcome is CheckOutcome.PASSED
+    content = _bound(
+        PostconditionKind.FILE_CONTENT_MATCHES,
+        FileContentMatchesParams(path=str(target), expected="done", match="exact"),
+    )
+    assert evaluate_postcondition(content, reader, now=1.0).outcome is CheckOutcome.PASSED
+
+
+def test_workspace_scoped_reader_denies_sibling_workspace(tmp_path: Path) -> None:
+    # Principal containment: another principal's workspace under the
+    # same protected root stays denied — the scoped reader confines
+    # its fallback to the agent's own workspace root.
+    security, state_root, own, sibling = _scoped_setup(tmp_path)
+    target = sibling / "secret.txt"
+    target.write_text("x", encoding="utf-8")
+    reader = _scoped_reader(security, state_root, own)
+    pc = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=str(target)))
+    evaluation = evaluate_postcondition(pc, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.INCONCLUSIVE
+    assert evaluation.evidence["reason"] == "path_denied"
+
+
+def test_workspace_scoped_reader_keeps_desktop_rules(tmp_path: Path) -> None:
+    # A normal desktop path still reads through the desktop reader,
+    # and a symlink escaping the workspace stays denied (the target's
+    # containment is checked before the fallback reads anything).
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    note = tmp_path / "note.txt"
+    note.write_text("hi", encoding="utf-8")
+    escape = own / "escape"
+    escape.symlink_to(Path("/proc/version"))
+    reader = _scoped_reader(security, state_root, own)
+    desktop_pc = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=str(note)))
+    assert evaluate_postcondition(desktop_pc, reader, now=1.0).outcome is CheckOutcome.PASSED
+    escape_pc = _bound(PostconditionKind.FILE_EXISTS, FileExistsParams(path=str(escape)))
+    evaluation = evaluate_postcondition(escape_pc, reader, now=1.0)
+    assert evaluation.outcome is CheckOutcome.INCONCLUSIVE
+    assert evaluation.evidence["reason"] == "path_denied"
+
+
+def test_make_user_postcondition_reader(tmp_path: Path) -> None:
+    # No security (test fakes, legacy paths) -> None, the caller's
+    # no-reader behaviour is kept. Security only -> the plain desktop
+    # reader. Security + a managed workspace binding -> the scoped
+    # reader.
+    from types import SimpleNamespace
+
+    assert make_user_postcondition_reader(SimpleNamespace()) is None
+    security, state_root, own, _sibling = _scoped_setup(tmp_path)
+    plain = make_user_postcondition_reader(SimpleNamespace(desktop_security=security))
+    assert isinstance(plain, DesktopPostconditionReader)
+    assert not isinstance(plain, WorkspaceScopedPostconditionReader)
+    scoped = make_user_postcondition_reader(
+        SimpleNamespace(
+            desktop_security=security,
+            _workspace_access=SimpleNamespace(workspace=SimpleNamespace(root=own)),
+            _workspace_pool=SimpleNamespace(protected_root=state_root),
+        )
+    )
+    assert isinstance(scoped, WorkspaceScopedPostconditionReader)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")

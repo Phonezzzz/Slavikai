@@ -45,6 +45,7 @@ from llm.brain_base import Brain
 from llm.cancellation import cancellation_requested
 from llm.types import ModelConfig, ToolSpec
 from shared.models import LLMMessage, ToolRequest, ToolResult
+from tools.postcondition_readers import make_user_postcondition_reader
 from tools.tool_registry import ToolRegistry
 
 _T = TypeVar("_T")
@@ -211,6 +212,15 @@ class DesktopRuntime:
         after the cancellation, and the cancelled outcome keeps
         verification unknown.
         """
+        if postcondition_reader is None:
+            # F1 (Codex): the real user desktop path passed no reader,
+            # so a successful write had no typed proof — the automatic
+            # verify-candidacy worked only in the plan hook. Default
+            # the reader from the parent's desktop security
+            # (workspace-scoped when a managed workspace is
+            # configured); an explicit reader still wins, and a
+            # parent without security keeps the no-reader behaviour.
+            postcondition_reader = make_user_postcondition_reader(self.parent)
         conversation = tuple(
             LLMMessage(role=message.role, content=message.content)
             for message in messages

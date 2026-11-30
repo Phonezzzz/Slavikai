@@ -130,6 +130,28 @@ class DesktopPathSecurity:
             raise PermissionError(f"PROTECTED_RESOURCE_DENY: {resolved.reason}")
         return resolved
 
+    def without_protected_prefix(self, prefix: Path) -> DesktopPathSecurity:
+        """Copy of this security with one protected prefix lifted.
+
+        Used by the workspace-scoped postcondition reader: the
+        managed-workspace root is protected for Desktop tools, but
+        the agent's own workspace must stay readable for typed
+        verification. Every other rule (deny/ask prefixes,
+        credentials, policy store, home) is preserved unchanged.
+        """
+        resolved = prefix.expanduser().resolve()
+        clone = object.__new__(DesktopPathSecurity)
+        clone.home = self.home
+        clone.policy_store_path = self.policy_store_path
+        clone.policy_store_root = self.policy_store_root
+        clone._protected_prefixes = tuple(
+            path for path in self._protected_prefixes if path != resolved
+        )
+        clone._deny_prefixes = self._deny_prefixes
+        clone._ask_prefixes = self._ask_prefixes
+        clone._credential_prefixes = self._credential_prefixes
+        return clone
+
     def _classify(
         self, path: Path, *, mutation: bool, includes_descendants: bool
     ) -> tuple[ProtectionLevel, str]:

@@ -3,7 +3,47 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 
+from core.postconditions import Postcondition, check_identity
 from shared.models import JSONValue
+
+
+def _normalize_expected_postconditions(raw: object) -> list[JSONValue] | None:
+    """Canonical expected bar for a plan step (F3, Codex).
+
+    Trusted-caller surface only: the user editing their own plan
+    (plan_edit allowlists). The model-facing ``submit_plan`` schema
+    stays closed to this field (schema Q9 — the model must never
+    declare its own verification criteria).
+
+    ``None`` = the field is absent (a plan without the key keeps no
+    key, Q12). A list is parsed entry by entry through
+    ``Postcondition.from_json`` and stored in canonical form; a
+    malformed entry or a duplicate subject is rejected fail-closed
+    — the same rule as ``normalize_plan_step`` and
+    ``compile_plan_to_task_packet``.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("expected_postconditions должен быть списком.")
+    seen: set[tuple[str, str]] = set()
+    canonical: list[JSONValue] = []
+    for entry in raw:
+        try:
+            pc = Postcondition.from_json(entry).with_revision()
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ValueError(
+                f"expected_postconditions содержит некорректную запись: {exc}"
+            ) from exc
+        key = (pc.kind.value, check_identity(pc))
+        if key in seen:
+            raise ValueError(
+                "expected_postconditions содержит повторяющийся subject: "
+                f"{pc.kind.value}:{check_identity(pc)}."
+            )
+        seen.add(key)
+        canonical.append(pc.to_json())
+    return canonical
 
 
 def plan_mark_step(
@@ -96,6 +136,7 @@ def normalize_plan_step_insert(
         "inputs",
         "expected_outputs",
         "acceptance_checks",
+        "expected_postconditions",
         "status",
         "evidence",
     }
@@ -123,7 +164,7 @@ def normalize_plan_step_insert(
     validate_text_limit_fn(step_id_raw.strip(), "step.step_id")
     validate_text_limit_fn(title_raw.strip(), "step.title")
     validate_text_limit_fn(description, "step.description")
-    return {
+    step: dict[str, JSONValue] = {
         "step_id": step_id_raw.strip(),
         "title": title_raw.strip(),
         "description": description,
@@ -142,6 +183,14 @@ def normalize_plan_step_insert(
             else None
         ),
     }
+    if "expected_postconditions" in raw:
+        # Key present only when supplied: a plan without the field
+        # keeps no key (Q12 — the field enters the plan hash only
+        # when present/non-empty).
+        expected = _normalize_expected_postconditions(raw.get("expected_postconditions"))
+        if expected is not None:
+            step["expected_postconditions"] = expected
+    return step
 
 
 def normalize_plan_step_changes(
@@ -162,6 +211,7 @@ def normalize_plan_step_changes(
         "inputs",
         "expected_outputs",
         "acceptance_checks",
+        "expected_postconditions",
         "status",
         "evidence",
     }
@@ -195,6 +245,10 @@ def normalize_plan_step_changes(
         normalized["expected_outputs"] = normalize_string_list_fn(raw.get("expected_outputs"))
     if "acceptance_checks" in raw:
         normalized["acceptance_checks"] = normalize_string_list_fn(raw.get("acceptance_checks"))
+    if "expected_postconditions" in raw:
+        # None clears the bar; a list sets it (validated above).
+        expected = _normalize_expected_postconditions(raw.get("expected_postconditions"))
+        normalized["expected_postconditions"] = expected if expected is not None else None
     if "status" in raw:
         status_raw = raw.get("status")
         if not isinstance(status_raw, str) or status_raw not in plan_step_statuses:
@@ -337,6 +391,13 @@ def plan_apply_edit_operation(
             candidate = dict(item)
             if candidate.get("step_id") == step_id_raw.strip():
                 candidate.update(changes)
+                if (
+                    "expected_postconditions" in changes
+                    and changes.get("expected_postconditions") is None
+                ):
+                    # None clears the bar: the key is removed, not
+                    # left as a None stub (absent == no bar, Q12).
+                    candidate.pop("expected_postconditions", None)
                 updated = True
             next_steps.append(candidate)
         if not updated:
