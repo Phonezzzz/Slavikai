@@ -7,13 +7,22 @@ detector, never the thing being tuned.
 
 What the profile is (verified live on the host 2026-11-26, systemd 259):
 
-- 9 active settings, each proven to apply behaviourally AND to keep the
-  enforcement probe green: NoNewPrivileges, RestrictAddressFamilies=
-  AF_UNIX, SystemCallFilter=@system-service, SystemCallArchitectures=
-  native, MemoryDenyWriteExecute, RestrictRealtime, RestrictSUIDSGID,
-  LockPersonality, UMask=0077. ``systemd-analyze security --user``:
-  6.5 MEDIUM (26 checks green, analyzed in user-manager context);
-  exposure is an auxiliary metric, not the goal.
+- 9 active settings. Eight are proven to apply BEHAVIOURALLY (a
+  refused/killed operation under the profile that succeeds — or fails
+  differently — without it, baseline-vs-profile):
+  NoNewPrivileges, RestrictAddressFamilies=AF_UNIX,
+  SystemCallFilter=@system-service, SystemCallArchitectures=native,
+  MemoryDenyWriteExecute, RestrictSUIDSGID, LockPersonality,
+  UMask=0077. RestrictRealtime is the exception: it is verified by
+  the analyzer gate only (setting present, systemd-analyze green),
+  NOT behaviourally — a behavioural probe would need CAP_SYS_NICE in
+  the initial user namespace, which the unprivileged harness cannot
+  obtain: sched_setscheduler/sched_setattr for a realtime policy
+  return the same EPERM with and without the profile (verified live
+  2026-11-30), and RLIMIT_RTPRIO is 0/0 in both.
+  ``systemd-analyze security --user``: 6.5 MEDIUM (26 checks green,
+  analyzed in user-manager context); exposure is an auxiliary
+  metric, not the goal.
 - Mount settings are DELIBERATELY ABSENT: they do not apply for user
   services on this host AND each of them breaks the enforcement probe
   (fresh user namespace -> spawn helper's
@@ -40,7 +49,17 @@ Directors' verdict adjustments over schema rev. 1 (all in this file):
 - Condition 2 (behavioural controls): address-family, NoNewPrivileges,
   memory-protection and UMask controls are checked by BEHAVIOUR
   (a refused socket, a refused WX mmap, a 0600 file, a set flag),
-  not by ``Seccomp: 2`` or analyzer output alone.
+  not by ``Seccomp: 2`` or analyzer output alone. Round-3 finding 1
+  extends the same rule to the remaining settings: SystemCallFilter
+  (a mount outside @system-service is killed by SIGSYS under the
+  profile, EACCES without it), SystemCallArchitectures (a 32-bit
+  syscall via int 0x80 is killed by SIGSYS under the profile,
+  succeeds without it), LockPersonality (personality() is refused
+  under the profile, succeeds without it), RestrictSUIDSGID (the
+  directive alone sets NoNewPrivileges — a variant run with only
+  RestrictSUIDSGID proves it). RestrictRealtime is the one setting
+  with no behavioural probe (see above); its wording is weakened
+  to analyzer-only instead of faking coverage.
 - Condition 3 (SystemCallArchitectures=native): included ONLY after
   live runtime tests passed under it (daemon starts, probe green,
   spawn/STOP work, all behavioural checks identical) — verified
@@ -921,6 +940,10 @@ Runs under the profile via a transient service. Prints one
 ``name:ok:<value>`` or ``name:refused:<errno>`` line per check, then
 the namespace facts. The unshare check runs LAST: it moves this
 process into a new user namespace, so namespace reads come first.
+The syscall probes (mount, compat getpid, personality) run in
+forked children: a blocked syscall may kill the process (SIGSYS,
+the seccomp default), so the child reports through a pipe and the
+parent prints ``name:killed:<signo>`` instead of dying with it.
 """
 import ctypes
 import mmap
@@ -992,6 +1015,127 @@ def unshare_combo():
     return "ok"
 
 
+def rep_fork(name, fn):
+    """Run fn in a forked child; report how the child ended.
+
+    A blocked syscall may KILL the process (SIGSYS, the seccomp
+    default) instead of returning an errno, so calling it directly
+    would take the whole helper down. The child reports through a
+    pipe; the parent prints one line: ok / refused:<errno> /
+    killed:<signo> / error:<what>. The parent never crashes: every
+    risky call lives in a child.
+    """
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(r)
+            os.write(w, ("ok:" + str(fn())).encode())
+        except OSError as e:
+            try:
+                os.write(w, ("refused:%d" % e.errno).encode())
+            except OSError:
+                pass
+        except Exception as e:  # noqa: BLE001 - report, do not crash
+            try:
+                os.write(w, ("error:%s:%s" % (type(e).__name__, e)).encode())
+            except OSError:
+                pass
+        finally:
+            os._exit(0)
+    os.close(w)
+    _, status = os.waitpid(pid, 0)
+    data = os.read(r, 512)
+    os.close(r)
+    if os.WIFSIGNALED(status):
+        print(f"{name}:killed:{os.WTERMSIG(status)}")
+    elif data:
+        print(f"{name}:{data.decode(errors='replace')}")
+    else:
+        print(f"{name}:error:no-output status={status}")
+
+
+def syscall_mount(probe_dir):
+    """mount(2) is outside @system-service: the seccomp filter kills it.
+
+    The child unshares a user+mount namespace and mounts tmpfs. The
+    uid_map self-write is denied by the host's AppArmor
+    unprivileged-userns mediation (verified 2026-11-30: the write
+    fails with EPERM), so the child stays uid 65534 with no
+    capabilities and the mount fails with EACCES without the profile.
+    Under the profile the seccomp filter kills the process with SIGSYS
+    before the syscall executes. The discrimination is the kill, not
+    the mount outcome: baseline is never killed, profile always is.
+    """
+    target = os.path.join(probe_dir, "mnt")
+    os.makedirs(target, exist_ok=True)
+
+    def child():
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        if libc.unshare(0x10000000 | 0x00020000) != 0:  # NEWUSER|NEWNS
+            raise OSError(ctypes.get_errno(), "unshare failed")
+        if libc.mount(b"tmpfs", target.encode(), b"tmpfs", 0, b"") != 0:
+            raise OSError(ctypes.get_errno(), "mount failed")
+        libc.umount(target.encode())
+        return "mounted"
+
+    rep_fork("syscall_mount", child)
+
+
+def compat_getpid(probe_dir):
+    """A 32-bit syscall via int 0x80: SystemCallArchitectures=native kills it.
+
+    The trampoline is built from a FILE (probe_dir/trampoline.bin
+    mapped PROT_READ|PROT_EXEC), never from a writable mapping:
+    building it from anonymous memory needs a W->X transition, which
+    MemoryDenyWriteExecute blocks with EACCES before the compat
+    syscall is even reached (verified 2026-11-30, first attempt).
+    Trampoline bytes: mov $20,%eax (getpid); int $0x80; ret.
+    """
+    path = os.path.join(probe_dir, "trampoline.bin")
+    with open(path, "wb") as f:
+        f.write(bytes([0xB8, 0x14, 0x00, 0x00, 0x00, 0xCD, 0x80, 0xC3]))
+
+    def child():
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_long]
+        libc.munmap.restype = ctypes.c_int
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            addr = libc.mmap(None, 4096, 0x1 | 0x4, 0x02, fd, 0)
+            if not addr:
+                raise OSError(ctypes.get_errno(), "mmap failed")
+            ret = ctypes.CFUNCTYPE(ctypes.c_int)(addr)()
+            libc.munmap(addr, 4096)
+            if ret <= 0:
+                raise OSError(38, "compat getpid failed")
+            return f"pid={ret}"
+        finally:
+            os.close(fd)
+
+    rep_fork("compat_getpid", child)
+
+
+def personality_set():
+    """personality(ADDR_NO_RANDOMIZE): LockPersonality refuses it.
+
+    personality(2) IS in @system-service, so the syscall filter
+    allows it — the refusal under the profile is LockPersonality's
+    own filter (EPERM, not a kill). Baseline succeeds.
+    """
+    def child():
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        ret = libc.personality(0x0040000)  # ADDR_NO_RANDOMIZE
+        if ret < 0:
+            raise OSError(ctypes.get_errno(), "personality failed")
+        return f"prev={ret}"
+
+    rep_fork("personality_set", child)
+
+
 probe_dir = sys.argv[1]
 rep("af_inet", af_inet)
 rep("mmap_wx", mmap_wx)
@@ -1004,21 +1148,34 @@ rep("dev_ptmx", lambda: dev("/dev/ptmx"))
 rep("dev_kvm", lambda: dev("/dev/kvm"))
 print("mount_ns:" + os.readlink("/proc/self/ns/mnt"))
 print("user_ns:" + os.readlink("/proc/self/ns/user"))
+syscall_mount(probe_dir)
+compat_getpid(probe_dir)
+personality_set()
 rep("unshare_combo", unshare_combo)
 '''
 
 
-def _run_behavioural(tmp_path: Path) -> dict[str, str]:
-    """Run the behavioural helper under the profile; parse its lines."""
+def _run_behavioural(tmp_path: Path, settings: dict[str, str] | None = None) -> dict[str, str]:
+    """Run the behavioural helper under a transient service; parse its lines.
+
+    ``settings=None`` means the profile from the example file;
+    ``settings={}`` means a plain service with no hardening at all
+    (the baseline every round-3 behavioural test is compared against);
+    any other dict is a variant profile (e.g. only RestrictSUIDSGID,
+    to attribute one directive's effect). The helper must exit 0 in
+    every mode: a blocked syscall kills only the forked probe child,
+    never the helper itself.
+    """
     if not _user_manager_available():
         pytest.skip("no systemd user manager on this machine")
     helper = tmp_path / "behavioural.py"
     helper.write_text(_BEHAVIOURAL_HELPER, encoding="utf-8")
     probe_dir = tmp_path / "probe"
     probe_dir.mkdir(exist_ok=True)
-    settings = _parse_service_settings()
-    settings.pop("WorkingDirectory", None)
-    settings.pop("ExecStart", None)
+    if settings is None:
+        settings = _parse_service_settings()
+        settings.pop("WorkingDirectory", None)
+        settings.pop("ExecStart", None)
     props = [f"--property={key}={value}" for key, value in settings.items()]
     props.append(f"--property=WorkingDirectory={REPO}")
     unit = f"t09-behav-{uuid.uuid4().hex[:12]}"
@@ -1039,7 +1196,7 @@ def _run_behavioural(tmp_path: Path) -> dict[str, str]:
     )
     _stop_service(unit)
     assert out.returncode == 0, (
-        f"behavioural helper failed under the profile: {out.stdout} {out.stderr[:500]}"
+        f"behavioural helper failed (settings={settings!r}): {out.stdout} {out.stderr[:500]}"
     )
     result: dict[str, str] = {}
     for line in out.stdout.splitlines():
@@ -1052,8 +1209,36 @@ def _run_behavioural(tmp_path: Path) -> dict[str, str]:
 
 @pytest.fixture(scope="module")
 def behavioural(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
-    """One behavioural run shared by the condition-2/4 tests."""
+    """One behavioural run under the profile, shared by the condition-2/4 tests."""
     return _run_behavioural(tmp_path_factory.mktemp("behavioural"))
+
+
+@pytest.fixture(scope="module")
+def behavioural_baseline(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
+    """Same helper, no profile at all: the discrimination baseline.
+
+    Every round-3 behavioural test asserts profile-vs-baseline: the
+    profile value must differ from the baseline value in the direction
+    the setting claims. A probe that reads the same in both proves
+    nothing and must not be added as coverage.
+    """
+    return _run_behavioural(tmp_path_factory.mktemp("behavioural-baseline"), settings={})
+
+
+@pytest.fixture(scope="module")
+def behavioural_suidsgid_only(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
+    """Variant run: ONLY RestrictSUIDSGID, to attribute its effect.
+
+    The full profile sets NoNewPrivs via two directives
+    (NoNewPrivileges and RestrictSUIDSGID — systemd implements the
+    latter by setting no_new_privs), so the full-profile nnp:1 check
+    cannot attribute the flag to RestrictSUIDSGID. This variant run
+    isolates it: if the directive applies, the flag is set here too.
+    """
+    return _run_behavioural(
+        tmp_path_factory.mktemp("behavioural-suidsgid-only"),
+        settings={"RestrictSUIDSGID": "true"},
+    )
 
 
 def test_af_inet_socket_is_refused(behavioural: dict[str, str]) -> None:
@@ -1079,6 +1264,72 @@ def test_no_new_privileges_flag_is_set(behavioural: dict[str, str]) -> None:
 def test_seccomp_filter_is_active(behavioural: dict[str, str]) -> None:
     """Seccomp: 2 under the profile (necessary, never sufficient alone)."""
     assert behavioural["seccomp"] == "ok:2", behavioural
+
+
+def test_syscall_filter_blocks_mount_outside_system_service(
+    behavioural: dict[str, str], behavioural_baseline: dict[str, str]
+) -> None:
+    """Round-3 finding 1: SystemCallFilter=@system-service binds mount.
+
+    mount(2) is outside @system-service (it is in @mount). Under the
+    profile the seccomp filter kills the process with SIGSYS before
+    the syscall executes; without the profile the mount reaches the
+    kernel and fails with EACCES — the child has no uid mapping (the
+    uid_map self-write is denied by the host's AppArmor
+    unprivileged-userns mediation, verified 2026-11-30) and hence no
+    CAP_SYS_ADMIN. The discrimination is the kill: baseline is never
+    killed, profile always is. If the mediation ever changes and the
+    baseline mount succeeds, the test still passes (ok, not killed).
+    """
+    assert not behavioural_baseline["syscall_mount"].startswith("killed:"), behavioural_baseline
+    assert behavioural["syscall_mount"] == "killed:31", behavioural
+
+
+def test_native_arch_only_blocks_compat_syscall(
+    behavioural: dict[str, str], behavioural_baseline: dict[str, str]
+) -> None:
+    """Round-3 finding 1: SystemCallArchitectures=native binds compat syscalls.
+
+    A 32-bit getpid via int 0x80 succeeds without the profile and is
+    killed by SIGSYS under it. The trampoline is built from a file
+    mapped PROT_READ|PROT_EXEC (never from a writable mapping: a W->X
+    transition is blocked by MemoryDenyWriteExecute with EACCES before
+    the compat syscall is reached — verified 2026-11-30).
+    """
+    assert behavioural_baseline["compat_getpid"].startswith("ok:pid="), behavioural_baseline
+    assert behavioural["compat_getpid"] == "killed:31", behavioural
+
+
+def test_personality_change_is_refused(
+    behavioural: dict[str, str], behavioural_baseline: dict[str, str]
+) -> None:
+    """Round-3 finding 1: LockPersonality refuses personality().
+
+    personality(2) is IN @system-service, so the syscall filter
+    allows it — the EPERM under the profile is LockPersonality's own
+    filter, not the syscall filter. Baseline succeeds.
+    """
+    assert behavioural_baseline["personality_set"].startswith("ok:"), behavioural_baseline
+    assert behavioural["personality_set"].startswith("refused:"), behavioural
+
+
+def test_restrict_suidsgid_sets_no_new_privileges(
+    behavioural_suidsgid_only: dict[str, str],
+) -> None:
+    """Round-3 finding 1: RestrictSUIDSGID sets no_new_privs by itself.
+
+    The directive's observable effect is the no_new_privs flag:
+    set*id syscalls are NOT blocked (same-uid and different-uid
+    setuid/setgid/setresuid return the same EPERM with and without
+    the profile — verified live 2026-11-30) and securebits are 0 in
+    both profiles, so the flag is the only thing to check. The full
+    profile sets the flag via two directives (NoNewPrivileges and
+    RestrictSUIDSGID), so this variant run — only RestrictSUIDSGID —
+    attributes it to this directive: systemd implements
+    RestrictSUIDSGID by setting no_new_privs, which makes execve
+    ignore setuid/setgid bits.
+    """
+    assert behavioural_suidsgid_only["nnp"] == "ok:1", behavioural_suidsgid_only
 
 
 def test_spawn_helper_unshare_works(behavioural: dict[str, str]) -> None:

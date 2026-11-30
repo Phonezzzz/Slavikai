@@ -1356,7 +1356,7 @@ T07→T08→T09 — НЕ жёсткая последовательность: T0
 никто); acceptance-тесты SEQ после T06 (требуют стабильного lifecycle; PR #203
 MERGED, main 658a638). Merge unit-file допустим раньше T07/T08.
 
-**Открытый gap (E03-T09, вердикт директоров 26.11.2026, ACCEPT WITH CONDITIONS).** Исходный acceptance тикета — daemon физически не способен обратиться к запрещённым roots (OS-level filesystem isolation) — НЕ выполнен ограниченным hardening-профилем и НЕ достижим через unit-файл user-сервиса на этом хосте (mount-изоляция не применяется для user-сервисов; любая mount-настройка ломает enforcement probe). Профиль T09 (9 проверенных настроек, exposure 6.5 MEDIUM, анализ systemd-analyze security --user) реализован, но filesystem-граница остаётся в коде демона (RootsRegistry + `fs.py`). Gap остаётся открытым архитектурным требованием и переносится в acceptance T11; отдельного тикета isolated FS view в каноне нет — эта запись и есть его фиксация. System service не означает root daemon: альтернативные deployment models — отдельный архитектурный вопрос.
+**Открытый gap (E03-T09, вердикт директоров 26.11.2026, ACCEPT WITH CONDITIONS).** Исходный acceptance тикета — daemon физически не способен обратиться к запрещённым roots (OS-level filesystem isolation) — НЕ выполнен ограниченным hardening-профилем и НЕ достижим через unit-файл user-сервиса на этом хосте (mount-изоляция не применяется для user-сервисов; любая mount-настройка ломает enforcement probe). Профиль T09 (9 проверенных настроек, exposure 6.5 MEDIUM, анализ systemd-analyze security --user) реализован, но filesystem-граница остаётся в коде демона (RootsRegistry + `fs.py`). Gap остаётся открытым архитектурным требованием и переносится в acceptance T11 — явный критерий его закрытия записан в §E03-T11 (OS-isolation acceptance); отдельного тикета isolated FS view в каноне нет — эта запись и есть его фиксация. System service не означает root daemon: альтернативные deployment models — отдельный архитектурный вопрос.
 
 #### E03-T10 — optional desktop observation/control split
 
@@ -1378,10 +1378,22 @@ MERGED, main 658a638). Merge unit-file допустим раньше T07/T08.
 4. Запускает safe process.
 5. Poll получает exit code.
 6. Проверяет file postcondition.
-7. Попытка `/etc/shadow` отвергнута.
+7. Попытка `/etc/shadow` отвергнута — отказ RootsRegistry/`fs.py`
+   (не OS-level невозможность; см. acceptance FS-gap ниже).
 8. Symlink escape отвергнут.
 9. STOP long process подтверждён.
 10. Restart bridge → old finished effects не повторяются.
+
+**Acceptance (FS-gap closure — ТРЕБОВАНИЕ ДЛЯ REFINEMENT T11, не
+утверждённое поведение).** Процесс демона сам, прямыми вызовами
+(минуя bridge API), не способен открыть/прочитать запрещённый root
+(OS-level filesystem isolation — исходный acceptance E03-T09):
+проба, запущенная как дочерний процесс демона, получает отказ
+операционной системы (EPERM/отсутствие доступа), а не только отказ
+RootsRegistry/`fs.py`. Deliverable шага 9 — §6.1 map (см.
+«Зависимость» ниже). Claim `runtime.host_bridge.daemon` остаётся
+partial, пока этот acceptance не пройден; обычный T11 E2E (шаги
+1–10) сам по себе claim из partial не переводит.
 
 **Зависимость (уточнение 2026-11-25).** Refinement T11 называет §6.1 map
 (`process_id → (principal_id, run_id, final_observed_at)` в ToolGateway/RunPolicy

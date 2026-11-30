@@ -11,9 +11,21 @@
 # Without XDG_RUNTIME_DIR it refuses to start.
 #
 # Hardening profile (E03-T09, verified on the host 2026-11-26, systemd 259):
-# only the active settings in this file are set. Every one of them was
-# proven to (a) apply (seccomp/AF/umask layers, checked behaviourally,
-# not just by the analyzer) and (b) keep the enforcement probe green
+# only the active settings in this file are set. Eight of them were
+# proven to apply BEHAVIOURALLY (baseline-vs-profile: a refused/killed
+# operation under the profile that succeeds — or fails differently —
+# without it): NoNewPrivileges, RestrictAddressFamilies=AF_UNIX,
+# SystemCallFilter=@system-service (mount outside the set is killed
+# by SIGSYS), SystemCallArchitectures=native (a 32-bit syscall via
+# int 0x80 is killed by SIGSYS), MemoryDenyWriteExecute,
+# RestrictSUIDSGID (the directive alone sets NoNewPrivileges),
+# LockPersonality (personality() is refused), UMask=0077. The ninth,
+# RestrictRealtime, is verified by the analyzer gate only, NOT
+# behaviourally: a behavioural probe would need CAP_SYS_NICE in the
+# initial user namespace, which the unprivileged harness cannot
+# obtain (sched_setscheduler/sched_setattr for a realtime policy
+# return the same EPERM with and without the profile — verified
+# live 2026-11-30). All nine keep the enforcement probe green
 # (host.process.* available). systemd-analyze security --user: 6.5 MEDIUM
 # (26 checks green); exposure is an auxiliary metric, not the goal
 # (directors' verdict Q5 — re-measure after any profile change).
