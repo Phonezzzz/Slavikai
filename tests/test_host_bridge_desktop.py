@@ -2948,6 +2948,16 @@ def test_host_a18_coordinate_mapping_live(host_service: HostDesktopService) -> N
     if reason is not None:
         pytest.skip(reason)
     window = _host_editor_window(host_service)
+    # Move the caret away from the click's target first: the click at
+    # 1/4,1/4 lands below the single text line and maps to end-of-text
+    # (caret 43); if the caret is already there it does not move and
+    # the caret-moved assertion is vacuous. One Left puts it at 42.
+    # DIALOG (keyboard, no picker): Share + toggle ON.
+    _call(
+        host_service,
+        "host.desktop.press_key",
+        {"window_id": window["window_id"], "key": "Left"},
+    )
     observed = _host_observe_editor(host_service)
     textbox = next(
         (
@@ -2965,6 +2975,11 @@ def test_host_a18_coordinate_mapping_live(host_service: HostDesktopService) -> N
     screen_y = bounds["y"] + bounds["height"] // 4
     image_x = round(screen_x * float(meta["scale"]))
     image_y = round(screen_y * float(meta["scale"]))
+    # Longer token than the 30 s default: the click_at includes a human
+    # portal-dialog wait (Share) AND a post-click re-observation. A
+    # timeout inside the re-observation kills the CUL backend (cul_mcp
+    # _call kills the tree on timeout), which breaks the test's own
+    # post-click observe with "run_stopped".
     result = _call(
         host_service,
         "host.desktop.click_at",
@@ -2974,6 +2989,7 @@ def test_host_a18_coordinate_mapping_live(host_service: HostDesktopService) -> N
             "x": image_x,
             "y": image_y,
         },
+        token=_token(seconds=120.0),
     )
     assert result["route"] == "portal"
     observed_after = _host_observe_editor(host_service)
