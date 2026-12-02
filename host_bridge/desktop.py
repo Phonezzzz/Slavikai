@@ -1610,10 +1610,11 @@ class HostDesktopService:
 
         Order: run stop -> fresh window -> elevation -> allowlist ->
         portal route (gate 1) -> fresh tree (password/focus baseline).
-        Every check is fresh, immediately before dispatch (gate 2's
+        Every check is fresh, immediately before the call (gate 2's
         achievable half: the post-grant re-check is impossible via MCP,
-        so the pre-dispatch checks are the last ones before the call and
-        re-observation follows it)."""
+        so the pre-dispatch checks are the last ones before the call;
+        re-observation after the action only detects a window change,
+        it cannot undo an executed action)."""
         if self._is_run_stopped(principal_id, run_id):
             raise DesktopError(
                 "run_stopped",
