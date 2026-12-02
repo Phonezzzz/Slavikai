@@ -16,7 +16,12 @@ SHA-256 ``daeb115f36deb6099c7bc4a4fe913f8454d541c40e5d3506571dadf8ecf87d2d``):
   (own process group) + ``PDEATHSIG`` via a ``python3 -c`` trampoline
   that sets it with ``ctypes`` and then execs the binary with
   ``os.execv`` — never ``preexec_fn`` from the multithreaded daemon
-  (same discipline as ``host_bridge.spawn_helper``). Handshake: ``initialize``
+  (same discipline as ``host_bridge.spawn_helper``). The binary is
+  re-verified at EVERY spawn, not only at service build: spawn opens
+  the binary, hashes it over that fd against ``config.sha256``, and
+  the trampoline execs the SAME fd with ``fexecve`` — a binary
+  replaced at the path after the daemon started (or between the check
+  and the exec) is never executed. Handshake: ``initialize``
   (``protocolVersion`` ``2025-03-26``, ``clientInfo`` name =
   ``config.client_name``, version = pinned ``0.7.62``), then
   ``notifications/initialized``. The server's ``serverInfo.version``
@@ -120,6 +125,7 @@ from __future__ import annotations
 import ast
 import base64
 import binascii
+import hashlib
 import json
 import os
 import queue
@@ -212,17 +218,38 @@ _DOCTOR_READY_FLAGS: Final[tuple[str, ...]] = (
 _DBUS_SERVICE: Final[str] = "dev.avifenesh.ComputerUseLinux.WindowControl"
 _DBUS_OBJECT_PATH: Final[str] = "/dev/avifenesh/ComputerUseLinux/WindowControl"
 
-# PDEATHSIG trampoline: runs as ``python3 -c <src> <binary> mcp``.
+# PDEATHSIG trampoline: runs as ``python3 -c <src> <binary> mcp [<fd>]``.
 # Sets PDEATHSIG (SIGTERM if the daemon dies) in the trampoline, which
 # survives the exec into CUL, and refuses to exec if the parent is
 # already gone (reparented to init). Never preexec_fn: the daemon is
 # multithreaded and preexec_fn is documented-unsafe there.
+# With a third argument (an fd opened + SHA-256-verified by spawn, see
+# ``_open_verified_binary``) the binary is exec'd from THAT fd with
+# ``fexecve`` — the hash and the exec name one file object, so a
+# binary replaced at the path after verification is never executed
+# (verified live: a rename-over replacement still runs the old inode).
+# Without the fd argument it execs the path as before (kept for the
+# direct-invocation unit test; spawn always passes the fd).
 _TRAMPOLINE_SRC: Final[str] = (
     "import ctypes, os, signal, sys\n"
     "libc = ctypes.CDLL(None, use_errno=True)\n"
     "if libc.prctl(1, signal.SIGTERM) != 0:\n"
     "    raise OSError('prctl PR_SET_PDEATHSIG failed')\n"
     "if os.getppid() == 1:\n"
+    "    sys.exit(1)\n"
+    "if len(sys.argv) > 3:\n"
+    "    fd = int(sys.argv[3])\n"
+    "    argv = (ctypes.c_char_p * 3)(sys.argv[1].encode(), sys.argv[2].encode(), None)\n"
+    "    env = [f'{k}={v}'.encode() for k, v in os.environ.items()]\n"
+    "    envp = (ctypes.c_char_p * (len(env) + 1))(*env, None)\n"
+    "    fexecve = getattr(libc, 'fexecve', None)\n"
+    "    if fexecve is None:\n"
+    "        raise OSError('fexecve is not available on this libc')\n"
+    "    _ptr = ctypes.POINTER(ctypes.c_char_p)\n"
+    "    fexecve.argtypes = [ctypes.c_int, _ptr, _ptr]\n"
+    "    fexecve.restype = ctypes.c_int\n"
+    "    if fexecve(fd, argv, envp) != 0:\n"
+    "        raise OSError(ctypes.get_errno(), 'fexecve failed')\n"
     "    sys.exit(1)\n"
     "os.execv(sys.argv[1], sys.argv[1:])\n"
 )
@@ -408,13 +435,60 @@ class CulMcpBackend(DesktopBackend):
         with self._state_lock:
             return self._stopped
 
+    def _open_verified_binary(self) -> int:
+        """Open the pinned binary and verify its SHA-256 over that fd.
+
+        Returns the open fd (the caller owns it and must close it after
+        the child has it). The trampoline execs this SAME fd with
+        ``fexecve``, so the check and the exec name one file object:
+        a binary updated/replaced at ``config.binary`` after the daemon
+        started — or between the check and the exec — is never run.
+        ``build_desktop_service`` checks the same pin once at load
+        (``_check_binary``); this repeats it at every spawn, because a
+        backend is spawned per run, long after load. Any failure is
+        ``desktop_unavailable``; the fd is closed on failure.
+        """
+        binary = str(self.config.binary)
+        try:
+            fd = os.open(binary, os.O_RDONLY)
+        except OSError as exc:
+            raise DesktopError(
+                "desktop_unavailable",
+                f"desktop backend binary is unreadable: {binary} ({exc})",
+            ) from exc
+        try:
+            digest = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        except OSError as exc:
+            os.close(fd)
+            raise DesktopError(
+                "desktop_unavailable",
+                f"desktop backend binary is unreadable: {binary} ({exc})",
+            ) from exc
+        actual = digest.hexdigest()
+        if actual != self.config.sha256:
+            os.close(fd)
+            raise DesktopError(
+                "desktop_unavailable",
+                f"desktop backend binary SHA-256 mismatch: {binary} "
+                f"(expected {self.config.sha256}, got {actual})",
+            )
+        return fd
+
     def spawn(self) -> None:
         """Start a fresh CUL subprocess and run the MCP handshake.
 
         ``desktop_subprocess_env`` raises ``desktop_unavailable`` when
         the daemon is not in a Wayland session. Idempotent only in the
         sense that ``spawn`` after ``stop`` works; spawning while a
-        process is already live is refused.
+        process is already live is refused. The binary is re-verified
+        against ``config.sha256`` over an open fd immediately before
+        the exec (see ``_open_verified_binary``): a spawn after the
+        daemon started never runs a binary replaced since load.
         """
         with self._call_lock:
             with self._state_lock:
@@ -429,9 +503,10 @@ class CulMcpBackend(DesktopBackend):
                 self._stderr_tail = []
                 self._stderr_chars = 0
                 self._next_id = 0
+                verified_fd = self._open_verified_binary()
                 try:
                     proc = subprocess.Popen(
-                        [sys.executable, "-c", _TRAMPOLINE_SRC, binary, "mcp"],
+                        [sys.executable, "-c", _TRAMPOLINE_SRC, binary, "mcp", str(verified_fd)],
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
@@ -441,12 +516,17 @@ class CulMcpBackend(DesktopBackend):
                         bufsize=1,
                         env=env,
                         start_new_session=True,
+                        pass_fds=(verified_fd,),
                     )
                 except OSError as exc:
                     raise DesktopError(
                         "desktop_unavailable",
                         f"could not spawn the CUL backend {binary!r}: {exc}",
                     ) from exc
+                finally:
+                    # The child holds its own dup of the fd past the
+                    # exec; the parent copy is closed here.
+                    os.close(verified_fd)
                 self._proc = proc
                 self._stopped = False
             try:
@@ -1077,7 +1157,10 @@ class CulMcpBackend(DesktopBackend):
         — the tree still returns). Text-ish nodes are enriched with
         the true AT-SPI role enum (see ``_enrich_password_roles``):
         a node whose enum says PASSWORD_TEXT gets role "password
-        text" even when the tree name does not say so.
+        text" even when the tree name does not say so. If that
+        enrichment cannot be completed for a text-ish node, the call
+        is refused with ``password_role_unverified`` instead of
+        returning a tree whose password-ness is unknown.
         """
         self._ensure_live()
         if app_id is None and pid is None and window_id is None:
@@ -1127,7 +1210,20 @@ class CulMcpBackend(DesktopBackend):
             truncated = not complete
         _recompute_depths(nodes_flat)
         nodes: list[TreeNode] = [_node_from_raw(item) for item in nodes_flat]
-        self._enrich_password_roles(nodes, token)
+        if not self._enrich_password_roles(nodes, token):
+            # Fail-closed: the AT-SPI bus was unavailable, or a role
+            # lookup failed, so at least one text-ish node may be a
+            # password field whose enum could not be read — and the
+            # service's pre-dispatch password check keys on the role
+            # NAME this tree carries. An unverified tree must never
+            # reach a control decision as if it were verified.
+            raise DesktopError(
+                "password_role_unverified",
+                "AT-SPI password-role enrichment failed: a text field "
+                "in this tree could not be checked for PASSWORD_TEXT, "
+                "so the tree cannot be trusted for control decisions; "
+                "observe the app again once the AT-SPI bus answers",
+            )
         window_raw = structured.get("window_context")
         window: WindowInfo | None = (
             _window_from_raw(cast("dict[str, object]", window_raw))
@@ -1286,16 +1382,35 @@ class CulMcpBackend(DesktopBackend):
 
         The ``screenshot`` tool returns NO ``structuredContent``: the
         metadata is a JSON caption in the text block and the bytes are
-        the image block. ``raise_window`` is left at the CUL default
-        (true): a targeted screenshot of an unfocused window fails
-        otherwise (verified live: ``raise_window=false requires the
-        requested window to already be focused``).
+        the image block. ``raise_window=false`` is passed explicitly:
+        a read-only screenshot must never raise/activate the target
+        window — that is a control action and belongs on the control
+        path (allowlist + grant + mandatory indicator + effect
+        record). A targeted screenshot of a window that is not already
+        focused (or is hidden/minimized) is therefore refused with the
+        typed ``window_not_focused`` error; raise it through the
+        control path first (``activate_window``) and retry. CUL's
+        default is ``raise_window=true`` (``server.rs``
+        ``resolve_screenshot_window``), which is what used to make
+        this observe-family call activate windows.
         """
         self._ensure_live()
-        arguments: dict[str, object] = {"full_screen": full_screen}
+        arguments: dict[str, object] = {"full_screen": full_screen, "raise_window": False}
         if window_id is not None:
             arguments["window_id"] = window_id
-        result = self._call_tool("screenshot", arguments, token=token)
+        try:
+            result = self._call_tool("screenshot", arguments, token=token)
+        except DesktopError as exc:
+            detail = str(exc)
+            if exc.code == "backend_error" and (
+                "raise_window=false requires" in detail or "hidden or minimized" in detail
+            ):
+                raise DesktopError(
+                    "window_not_focused",
+                    "screenshot refused: the target window is not focused "
+                    "(raise it through the control path first): " + detail,
+                ) from exc
+            raise
         caption = self._structured(result)
         image = self._image_block(result)
         if image is None:
@@ -1311,10 +1426,11 @@ class CulMcpBackend(DesktopBackend):
     def _a11y_bus_address_for(self, token: CancelToken | None) -> str | None:
         """Address of the AT-SPI bus (``org.a11y.Bus.GetAddress``), cached.
 
-        Best-effort: None on any failure (the caller then skips the
-        password-role enrichment and the tree keeps the role NAME CUL
-        reported). A failed lookup is NOT retried: the backend lives
-        for one run, and a fresh run re-tries.
+        Best-effort: None on any failure (the caller —
+        ``_enrich_password_roles`` — then reports the tree unverified
+        and ``get_app_state`` refuses it, rather than trusting the
+        reported role names). A failed lookup is NOT retried: the
+        backend lives for one run, and a fresh run re-tries.
         """
         if self._a11y_bus_address_tried:
             return self._a11y_bus_address
@@ -1361,8 +1477,9 @@ class CulMcpBackend(DesktopBackend):
         """AT-SPI role ENUM of one node, via ``Accessible.GetRole``.
 
         ``object_ref`` is ``"<bus>/<path>"``. None on any failure
-        (bus gone, node gone, timeout): the caller keeps the
-        reported role.
+        (bus gone, node gone, timeout): the caller treats the node as
+        unverified — it must NOT keep the reported role as if the enum
+        had confirmed it.
         """
         # object_ref is ":bus/path"; partition() consumes the "/",
         # so rebuild the object path with its leading slash (gdbus
@@ -1409,7 +1526,7 @@ class CulMcpBackend(DesktopBackend):
         except ValueError:
             return None
 
-    def _enrich_password_roles(self, nodes: list[TreeNode], token: CancelToken | None) -> None:
+    def _enrich_password_roles(self, nodes: list[TreeNode], token: CancelToken | None) -> bool:
         """Rewrite ``role`` to "password text" where the AT-SPI enum says so.
 
         The tree CUL reports USUALLY names a password field already
@@ -1422,27 +1539,41 @@ class CulMcpBackend(DesktopBackend):
         atspi_tree.rs:1098) keys on the name. The enum is the ground
         truth (Atspi.Role.PASSWORD_TEXT == 40, verified live
         2026-12-02); a node whose role NAME already says "password
-        text" is left alone. Best-effort and silent: any failure
-        leaves the reported role as-is, and the service's name
-        check still applies. Only text-ish nodes are queried (in
+        text" is left alone. Only text-ish nodes are queried (in
         practice 1-2 per tree), so the extra gdbus calls cost
         ~10-30 ms each.
+
+        Returns True only when EVERY text-ish node that carries an
+        ``object_ref`` had its enum positively read (password or
+        not). Returns False when the enrichment could not be
+        completed for at least one such node — the AT-SPI bus address
+        could not be obtained, or a ``GetRole`` lookup failed — and
+        the caller (``get_app_state``) must then refuse the tree:
+        an unknown password-role is a refusal, never permission.
+        A node without an ``object_ref`` cannot be enum-checked at
+        all; CUL always provides one (the service's identity binding
+        relies on the same), so such nodes are out of scope here.
         """
         candidates = [
             node for node in nodes if node.role in _ATSPI_TEXT_ROLES and node.object_ref is not None
         ]
         if not candidates:
-            return
+            return True
         address = self._a11y_bus_address_for(token)
         if address is None:
-            return
+            return False
+        verified = True
         for node in candidates:
             ref = node.object_ref
             if ref is None:
                 continue
             role = self._atspi_role(address, ref, token)
+            if role is None:
+                verified = False
+                continue
             if role == _ATSPI_PASSWORD_ROLE:
                 node.role = PASSWORD_ROLE
+        return verified
 
     def get_indicator_state(self, *, token: CancelToken | None = None) -> dict[str, object]:
         """Parsed ``GetIndicatorState`` JSON from the extension D-Bus interface.
