@@ -370,6 +370,9 @@ class RootsRegistry:
     home: Path
     config_path: Path | None = None
     socket_dir: Path | None = None
+    # Raw "desktop" section (E03-T10); validated by
+    # host_bridge.desktop, never interpreted here.
+    desktop_raw: dict[str, object] | None = None
 
     def by_id(self, root_id: str) -> Root | None:
         for root in self.roots:
@@ -500,7 +503,7 @@ def load_registry(
         raise BridgeConfigError(f"cannot read host bridge config {config_path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise BridgeConfigError(f"host bridge config must be a JSON object: {config_path}")
-    unknown = sorted(set(payload) - {"roots", "write_excluded", "process_profiles"})
+    unknown = sorted(set(payload) - {"roots", "write_excluded", "process_profiles", "desktop"})
     if unknown:
         raise BridgeConfigError(f"host bridge config has unknown field(s): {', '.join(unknown)}")
     raw_roots = payload.get("roots")
@@ -548,12 +551,16 @@ def load_registry(
     ):
         raise BridgeConfigError("host bridge config write_excluded must be a list of paths")
     write_excluded = tuple(_canonical(item.strip(), resolved_home) for item in raw_excluded)
+    raw_desktop = payload.get("desktop")
+    if raw_desktop is not None and not isinstance(raw_desktop, dict):
+        raise BridgeConfigError("host bridge config desktop must be an object")
     return RootsRegistry(
         roots=tuple(roots),
         write_excluded=write_excluded,
         home=resolved_home,
         config_path=config_path,
         socket_dir=socket_dir,
+        desktop_raw=raw_desktop,
     )
 
 

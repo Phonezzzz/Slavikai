@@ -27,6 +27,7 @@ from typing import Final
 from host_bridge.effect import EFFECT_KINDS, validate_effect_shape
 from host_bridge.protocol import (
     CAPABILITY_CAPABILITIES,
+    CAPABILITY_DESKTOP_HEALTH,
     CAPABILITY_DIAG_DISK,
     CAPABILITY_DIAG_HOST,
     CAPABILITY_DIAG_PROCESS_LIST,
@@ -300,3 +301,35 @@ def disk(
 def host(socket_path: Path, *, timeout: float | None = None) -> dict[str, object]:
     """Read-only host facts (E03-T07)."""
     return call(socket_path, CAPABILITY_DIAG_HOST, timeout=timeout)
+
+
+def desktop_call(
+    socket_path: Path,
+    capability: str,
+    *,
+    params: dict[str, object] | None = None,
+    timeout: float | None = None,
+    request_id: str | None = None,
+    principal_id: str | None = None,
+    run_id: str | None = None,
+) -> dict[str, object]:
+    """One desktop capability call (E03-T10).
+
+    The per-capability timeout comes from the shared deadline
+    map (control calls wait on the portal dialog, up to 120 s),
+    so callers pass an explicit timeout only to shorten it.
+    """
+    return call(
+        socket_path,
+        capability,
+        params=params,
+        timeout=timeout,
+        request_id=request_id,
+        principal_id=principal_id,
+        run_id=run_id,
+    )
+
+
+def desktop_health(socket_path: Path, *, timeout: float | None = None) -> dict[str, object]:
+    """DesktopBackend health (E03-T10): CUL doctor result + availability."""
+    return call(socket_path, CAPABILITY_DESKTOP_HEALTH, timeout=timeout)

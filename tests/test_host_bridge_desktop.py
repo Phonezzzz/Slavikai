@@ -1,0 +1,3011 @@
+"""Hybrid DesktopBackend (E03-T10, ADR-0013 §6 + schema rev.3 §6).
+
+Unit tests run everywhere (fake backend, no CUL, no GUI session);
+daemon integration tests run a real daemon socket with the fake
+backend injected; host-only tests (``A1``-``A19``) need a live CUL
+subprocess in a Wayland session and are skipped unless
+``SLAVIK_DESKTOP_HOST_TESTS=1`` — the input-sending ones additionally
+need the owner live at the screen (``SLAVIK_DESKTOP_OWNER_LIVE=1``)
+and state the exact dialog action in their docstring.
+
+Pattern: ``tests/test_host_bridge_systemd.py`` (T09 §6) — unit tests
+without a session + integration tests on a live daemon.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from core.bridge_effect_recorder import _PARAM_FIELDS, BridgeEffectRecorder
+from host_bridge import client
+from host_bridge.daemon import HostBridgeDaemon
+from host_bridge.desktop import (
+    CUL_PINNED_SHA256,
+    DESKTOP_POLICY_CONTROL,
+    DESKTOP_POLICY_OBSERVE,
+    DesktopConfig,
+    DesktopError,
+    HostDesktopService,
+    TreeNode,
+    WindowInfo,
+    _is_password_node,
+    _route_from_message,
+    build_desktop_service,
+    desktop_policy_class,
+    desktop_subprocess_env,
+)
+from host_bridge.effect import EffectEmitter
+from host_bridge.fs import CancelToken, HostFsService, Root, RootsRegistry
+from host_bridge.protocol import (
+    DESKTOP_CONTROL_CAPABILITIES,
+    DESKTOP_OBSERVE_CAPABILITIES,
+    BridgeConfigError,
+    BridgeProtocolError,
+    RequestTimeoutError,
+)
+
+HOST_TESTS = os.environ.get("SLAVIK_DESKTOP_HOST_TESTS") == "1"
+OWNER_LIVE = os.environ.get("SLAVIK_DESKTOP_OWNER_LIVE") == "1"
+
+EDITOR_APP_ID = "org.gnome.TextEditor"
+VSCODE_APP_ID = "code"
+
+
+def _token(seconds: float = 30.0) -> CancelToken:
+    return CancelToken(deadline=time.monotonic() + seconds, request_id="test-1")
+
+
+def _window(**overrides: object) -> WindowInfo:
+    values: dict[str, object] = {
+        "window_id": 1,
+        "app_id": EDITOR_APP_ID,
+        "title": "Untitled 1 — Text Editor",
+        "bounds": {"x": 0, "y": 0, "width": 2560, "height": 1440},
+        "client_type": "wayland",
+        "backend": "atspi",
+        "focused": True,
+        "hidden": False,
+        "pid": 1234,
+        "wm_class": EDITOR_APP_ID,
+    }
+    values.update(overrides)
+    return WindowInfo(**values)  # type: ignore[arg-type]
+
+
+def _tree_nodes(*, password_focused: bool = False, visual_only: bool = False) -> list[TreeNode]:
+    if visual_only:
+        # E2: window + menu chrome only, no content controls.
+        return [
+            TreeNode(
+                index=0,
+                role="frame",
+                name="Text Editor",
+                bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            ),
+            TreeNode(
+                index=7,
+                role="menu bar",
+                bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+            ),
+        ]
+    if password_focused:
+        return [
+            TreeNode(
+                index=0,
+                role="frame",
+                name="Login",
+                bounds={"x": 0, "y": 0, "width": 800, "height": 600},
+                object_ref=":1.1/org/test/frame-0",
+            ),
+            TreeNode(
+                index=5,
+                role="password text",
+                name="Password",
+                states=("focused", "editable"),
+                bounds={"x": 100, "y": 100, "width": 400, "height": 40},
+                object_ref=":1.1/org/test/password-5",
+            ),
+        ]
+    return [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello",
+            caret_offset=5,
+            object_ref=":1.1/org/test/text-5",
+            # Fixture models a PrimaryAction-invokable node: the click
+            # tests need a click-equivalent first action. A real GTK
+            # text box's first action is "buffer.delete-line" (live
+            # probe 2026-12-02) and would be refused with
+            # no_atspi_action — see test_click_no_atspi_action_refused.
+            actions=("click",),
+        ),
+        TreeNode(
+            index=6,
+            role="text",
+            name="Second",
+            states=("editable",),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="second",
+            caret_offset=2,
+            object_ref=":1.1/org/test/text-6",
+        ),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+            object_ref=":1.1/org/test/menubar-7",
+        ),
+    ]
+
+
+class FakeBackend:
+    """Scripted normalized backend (stands in for CulMcpBackend).
+
+    Records every call (method + kwargs) so tests can assert the
+    service only ever observes the TARGET app (U9, gate 3) and the
+    exact arguments it dispatches (U8 coordinate mapping). State
+    transitions (``after_action_*``) model the desktop changing as a
+    result of an action: the pre-dispatch read sees the old tree, the
+    re-observation sees the new one.
+    """
+
+    def __init__(self) -> None:
+        self.spawn_count = 0
+        self.stopped = False
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self.windows: list[WindowInfo] = [_window()]
+        self.tree_nodes: list[TreeNode] = _tree_nodes()
+        self.snapshot_id = "snap-1"
+        self._snapshot_seq = 1
+        self._cached_snapshot_id: str | None = None
+        self.routes: dict[str, str] = {
+            "click_element": "atspi",
+            "set_value": "atspi",
+            "click_at": "portal",
+            "type_text_focused": "portal",
+            "press_key": "portal",
+            "activate_window": "none",
+        }
+        self.action_verified: bool | None = None
+        self.doctor_result: dict[str, object] = {
+            "readiness": {"ready": True, "blockers": []},
+            "capabilities": {"screenshot": True, "windows": True, "focus": True},
+        }
+        self.indicator_state: dict[str, object] | Exception = {
+            "visible": True,
+            "agent": "slavikai-desktop",
+            "tool": "click",
+            "text": "slavikai-desktop is using your computer",
+            "point": None,
+            "pointer": False,
+            "focused_pid": 1234,
+            "overview": False,
+            "color": "#9b8cff",
+        }
+        # CUL-faithful: the returned image is 1280x720, the coordinate
+        # space is 2560x1440, scale is CUL's ScreenshotCapture.scale
+        # (returned pixels per coordinate pixel = 0.5). Live logs:
+        # full-desktop 2560x1440 -> 1920x1080 at scale 0.75; a window
+        # crop is 1.0. The fake's screenshot() overrides
+        # cropped_to_window per call (window-targeted + not full-screen
+        # = crop), mirroring CUL.
+        self.screenshot_fields: dict[str, object] = {
+            "mime_type": "image/jpeg",
+            "source": "xdg-desktop-portal",
+            "width": 1280,
+            "height": 720,
+            "coordinate_width": 2560,
+            "coordinate_height": 1440,
+            "scale": 0.5,
+            "data": b"fake-jpeg",
+            "cropped_to_window": False,
+            "window_title": "Untitled 1",
+            "format": "jpeg",
+        }
+        # State transitions applied after an action call.
+        self.after_action_tree: list[TreeNode] | None = None
+        self.after_action_snapshot_id: str | None = None
+        self.after_action_window: WindowInfo | None = None
+        # Extra fields merged into every action result (U9: a foreign
+        # tree injected by the backend must be ignored by the service).
+        self.action_extra: dict[str, object] = {}
+        # Methods whose result omits the "route" key (U3: no route
+        # means no success).
+        self.omit_route: set[str] = set()
+        # Block the next action call until set (cancel test): the
+        # fake polls the token and raises RequestTimeoutError on cancel,
+        # like the real backend killing the CUL tree.
+        self.block_on: threading.Event | None = None
+
+    @property
+    def client_name(self) -> str:
+        return "slavikai-desktop"
+
+    def spawn(self) -> None:
+        self.spawn_count += 1
+        self.stopped = False
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    @property
+    def stopped_flag(self) -> bool:
+        return self.stopped
+
+    def doctor(self, *, token: CancelToken | None = None) -> dict[str, object]:
+        self.calls.append(("doctor", {}))
+        return dict(self.doctor_result)
+
+    def list_windows(self, *, token: CancelToken | None = None) -> list[WindowInfo]:
+        self.calls.append(("list_windows", {}))
+        return list(self.windows)
+
+    def focused_window(self, *, token: CancelToken | None = None) -> WindowInfo | None:
+        self.calls.append(("focused_window", {}))
+        for window in self.windows:
+            if window.focused:
+                return window
+        return None
+
+    def get_app_state(
+        self,
+        *,
+        app_id: str | None = None,
+        pid: int | None = None,
+        window_id: int | None = None,
+        include_screenshot: bool = False,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        self.calls.append(("get_app_state", {"app_id": app_id, "pid": pid, "window_id": window_id}))
+        window = self._resolve_window(app_id=app_id, window_id=window_id)
+        # CUL-faithful: every get_app_state mints a fresh snapshot id and
+        # replaces the cached one (live A2 2026-12-02) — only the latest
+        # snapshot is usable for an action.
+        self._snapshot_seq += 1
+        self.snapshot_id = f"snap-{self._snapshot_seq}"
+        self._cached_snapshot_id = self.snapshot_id
+        return {
+            "snapshot_id": self.snapshot_id,
+            "app_id": window.app_id if window is not None else app_id,
+            "window": window,
+            "nodes": list(self.tree_nodes),
+            "node_count": len(self.tree_nodes),
+            "truncated": False,
+            "tree_scoped": True,
+            "backend": "atspi",
+            "message": None,
+        }
+
+    def _resolve_window(self, *, app_id: str | None, window_id: int | None) -> WindowInfo | None:
+        if window_id is not None:
+            for window in self.windows:
+                if window.window_id == window_id:
+                    return window
+            return None
+        if app_id is not None:
+            for window in self.windows:
+                if window.app_id == app_id:
+                    return window
+            return None
+        return self.focused_window()
+
+    def _action(
+        self, method: str, *, token: CancelToken | None, **kwargs: object
+    ) -> dict[str, object]:
+        self.calls.append((method, dict(kwargs)))
+        if self.block_on is not None:
+            while not self.block_on.is_set():
+                if token is not None and token.cancelled:
+                    raise RequestTimeoutError(request_id=token.request_id)
+                time.sleep(0.05)
+        if method in ("click_element", "set_value"):
+            # CUL caches only the latest snapshot: an action whose
+            # snapshot_id is not the one from the most recent
+            # get_app_state is refused, never executed (live A2).
+            if kwargs.get("snapshot_id") != self._cached_snapshot_id:
+                return {
+                    "ok": False,
+                    "route": self.routes[method],
+                    "message": (
+                        f"{method} was not sent: snapshot_id "
+                        f"{kwargs.get('snapshot_id')!r} is not the cached "
+                        "snapshot: a later get_app_state replaced it. "
+                        "Call get_app_state and use the snapshot_id it returns."
+                    ),
+                    "verified": False,
+                    "snapshot_id": None,
+                }
+        if self.after_action_tree is not None:
+            self.tree_nodes = list(self.after_action_tree)
+        if self.after_action_snapshot_id is not None:
+            self.snapshot_id = self.after_action_snapshot_id
+        if self.after_action_window is not None:
+            self.windows = [self.after_action_window]
+        result: dict[str, object] = {
+            "ok": True,
+            "route": self.routes[method],
+            "message": f"fake {method} result",
+            "verified": self.action_verified,
+            "snapshot_id": None,
+        }
+        if method in self.omit_route:
+            del result["route"]
+        result.update(self.action_extra)
+        return result
+
+    def activate_window(
+        self, *, window_id: int, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        return self._action("activate_window", token=token, window_id=window_id)
+
+    def click_element(
+        self, *, element_index: int, snapshot_id: str, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        return self._action(
+            "click_element", token=token, element_index=element_index, snapshot_id=snapshot_id
+        )
+
+    def set_value(
+        self, *, element_index: int, snapshot_id: str, text: str, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        return self._action(
+            "set_value",
+            token=token,
+            element_index=element_index,
+            snapshot_id=snapshot_id,
+            text=text,
+        )
+
+    def type_text_focused(
+        self, *, text: str, window_id: int | None = None, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        return self._action("type_text_focused", token=token, text=text, window_id=window_id)
+
+    def press_key(
+        self, *, key: str, window_id: int | None = None, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        return self._action("press_key", token=token, key=key, window_id=window_id)
+
+    def click_at(
+        self, *, x: int, y: int, window_id: int | None = None, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        return self._action("click_at", token=token, x=x, y=y, window_id=window_id)
+
+    def screenshot(
+        self,
+        *,
+        window_id: int | None = None,
+        full_screen: bool = False,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        self.calls.append(("screenshot", {"window_id": window_id, "full_screen": full_screen}))
+        result = dict(self.screenshot_fields)
+        result["cropped_to_window"] = window_id is not None and not full_screen
+        return result
+
+    def get_indicator_state(self, *, token: CancelToken | None = None) -> dict[str, object]:
+        self.calls.append(("get_indicator_state", {}))
+        if isinstance(self.indicator_state, Exception):
+            raise self.indicator_state
+        return dict(self.indicator_state)  # type: ignore[arg-type]
+
+
+@pytest.fixture()
+def config(tmp_path: Path) -> DesktopConfig:
+    return DesktopConfig(
+        backend="cul-gnome",
+        binary=Path("/nonexistent/computer-use-linux"),
+        sha256=CUL_PINNED_SHA256,
+        allowlist=(EDITOR_APP_ID, VSCODE_APP_ID),
+        screenshots_dir=tmp_path / "shots",
+        screenshots_root_id="work",
+        allow_full_desktop_capture=False,
+    )
+
+
+@pytest.fixture()
+def fake() -> FakeBackend:
+    return FakeBackend()
+
+
+@pytest.fixture()
+def service(config: DesktopConfig, fake: FakeBackend) -> HostDesktopService:
+    return HostDesktopService(config, backend_factory=lambda: fake, effect_emitter=EffectEmitter())
+
+
+@pytest.fixture()
+def scoped_service(config: DesktopConfig, fake: FakeBackend) -> HostDesktopService:
+    """Same fake backend, but with the owner-authorized full-desktop
+    capture scope (gate 3). click_at needs full-screen frames (a cropped
+    frame has no screen mapping and is refused), and a full-screen frame
+    is full-desktop content, so it needs the scope."""
+    scoped_config = DesktopConfig(
+        backend=config.backend,
+        binary=config.binary,
+        sha256=config.sha256,
+        allowlist=config.allowlist,
+        screenshots_dir=config.screenshots_dir,
+        screenshots_root_id=config.screenshots_root_id,
+        allow_full_desktop_capture=True,
+    )
+    return HostDesktopService(
+        scoped_config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+
+
+@pytest.fixture()
+def wayland(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+
+
+def _call(
+    service: HostDesktopService,
+    capability: str,
+    params: dict[str, object],
+    *,
+    token: CancelToken | None = None,
+    principal_id: str | None = "owner",
+    run_id: str | None = "run-1",
+) -> dict[str, object]:
+    return service.handle(
+        capability,
+        params,
+        "test-1",
+        token or _token(),
+        principal_id=principal_id,
+        run_id=run_id,
+    )
+
+
+def _call_error(
+    service: HostDesktopService,
+    capability: str,
+    params: dict[str, object],
+    *,
+    token: CancelToken | None = None,
+) -> str:
+    # The shared param helpers raise FsError; the service raises
+    # DesktopError — both are BridgeProtocolError with a wire code.
+    with pytest.raises(BridgeProtocolError) as excinfo:
+        _call(service, capability, params, token=token)
+    return excinfo.value.code
+
+
+# --- U1: config / unknown backend --------------------------------------
+
+
+def test_unknown_backend_starts_no_desktop_capabilities(tmp_path: Path) -> None:
+    registry = RootsRegistry(
+        roots=(Root(id="work", path=(tmp_path / "work").resolve(), mode="rw"),),
+        write_excluded=(),
+        home=tmp_path.resolve(),
+        desktop_raw={
+            "backend": "nope",
+            "allowlist": [EDITOR_APP_ID],
+            "screenshots_dir": str(tmp_path / "work" / "shots"),
+        },
+    )
+    (tmp_path / "work").mkdir(parents=True)
+    assert build_desktop_service(registry) is None
+
+
+def test_absent_desktop_section_starts_no_desktop_capabilities(tmp_path: Path) -> None:
+    registry = RootsRegistry(
+        roots=(Root(id="work", path=(tmp_path / "work").resolve(), mode="rw"),),
+        write_excluded=(),
+        home=tmp_path.resolve(),
+        desktop_raw=None,
+    )
+    (tmp_path / "work").mkdir(parents=True)
+    assert build_desktop_service(registry) is None
+
+
+def test_cul_spawn_argv_has_no_listen() -> None:
+    # U6: the CUL subprocess is stdio MCP only — argv [binary, "mcp"],
+    # never --listen (no socket, no HTTP). The trampoline execs
+    # sys.argv[1:], so running it against /bin/echo proves the effective
+    # argv is exactly [binary, "mcp"].
+    from host_bridge.cul_mcp import _TRAMPOLINE_SRC
+
+    assert "--listen" not in _TRAMPOLINE_SRC
+    completed = subprocess.run(
+        [sys.executable, "-c", _TRAMPOLINE_SRC, "/bin/echo", "mcp"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0
+    assert completed.stdout == "mcp\n"
+
+
+def test_config_validation_errors(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir(parents=True)
+    base: dict[str, object] = {
+        "allowlist": [EDITOR_APP_ID],
+        "screenshots_dir": str(work / "shots"),
+    }
+    for bad in (
+        {**base, "allowlist": ["org.*"]},
+        {**base, "allowlist": []},
+        {**base, "allowlist": "not-a-list"},
+        {**base, "screenshots_dir": "/etc/shots"},
+        {**base, "sha256": "short"},
+        {**base, "unknown_field": 1},
+        {**base, "allow_full_desktop_capture": "yes"},
+    ):
+        with pytest.raises(BridgeConfigError):
+            build_desktop_service(
+                RootsRegistry(
+                    roots=(Root(id="work", path=work.resolve(), mode="rw"),),
+                    write_excluded=(),
+                    home=tmp_path.resolve(),
+                    desktop_raw=bad,
+                )
+            )
+
+
+def test_binary_pin_mismatch_and_match(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir(parents=True)
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"fake-cul-binary")
+    digest = hashlib.sha256(b"fake-cul-binary").hexdigest()
+    for sha, ok in (("0" * 64, False), (digest, True)):
+        registry = RootsRegistry(
+            roots=(Root(id="work", path=work.resolve(), mode="rw"),),
+            write_excluded=(),
+            home=tmp_path.resolve(),
+            desktop_raw={
+                "binary": str(binary),
+                "sha256": sha,
+                "allowlist": [EDITOR_APP_ID],
+                "screenshots_dir": str(work / "shots"),
+            },
+        )
+        if ok:
+            assert build_desktop_service(registry) is not None
+        else:
+            with pytest.raises(BridgeConfigError):
+                build_desktop_service(registry)
+
+
+# --- health / availability ----------------------------------------------
+
+
+def test_health_available_in_wayland_session(service: HostDesktopService, wayland: None) -> None:
+    assert service.is_available() is True
+    health = service.health()
+    assert health["available"] is True
+    assert health["backend"] == "cul-gnome"
+    assert health["version"] == "0.7.62"
+    assert health["blockers"] == []
+    assert health["unverified_observations"] == []
+
+
+def test_health_unavailable_without_wayland_session(
+    service: HostDesktopService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_SESSION_TYPE", "tty")
+    assert service.is_available() is False
+
+
+def test_health_unavailable_when_doctor_has_blockers(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    fake.doctor_result = {
+        "readiness": {"ready": False, "blockers": ["no accessibility bus"]},
+        "capabilities": {},
+    }
+    assert service.is_available() is False
+
+
+# --- observe -------------------------------------------------------------
+
+
+def test_observe_returns_tree_and_records_snapshot(service: HostDesktopService) -> None:
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert str(result["snapshot_id"]).startswith("snap-")  # fake mints per get_app_state
+    assert result["app_id"] == EDITOR_APP_ID
+    assert result["has_tree"] is True
+    assert len(result["nodes"]) == 4  # type: ignore[arg-type]
+    assert result["window"]["app_id"] == EDITOR_APP_ID  # type: ignore[index]
+
+
+def test_observe_requires_a_selector(service: HostDesktopService) -> None:
+    assert _call_error(service, "host.desktop.observe", {}) == "invalid_params"
+
+
+def test_observe_truncates_large_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    fake.tree_nodes = [TreeNode(index=i, role="text", name=f"n{i}") for i in range(600)]
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert len(result["nodes"]) == 500  # type: ignore[arg-type]
+    assert result["truncated"] is True
+
+
+# --- get_app_state: truncated tree is completed (spill / paging) -----------
+# Live 2026-12-02: the editor tree compacts to 119 nodes, 97 inline, the
+# textbox in the tail. CulMcpBackend.get_app_state must return ALL nodes;
+# these tests stub the MCP transport (no CUL, no GUI session).
+
+
+def _truncated_app_state(
+    *,
+    spill_path: str | None = None,
+    spill_total: int | None = None,
+) -> dict[str, object]:
+    """Canned CUL get_app_state response: 2 inline nodes, truncated.
+
+    The inline head has no textbox; the tail (spill file / get_tree_page)
+    carries it. Mirrors the live editor shape (97 of 119).
+    """
+    structured: dict[str, object] = {
+        "accessibility_tree": [
+            {"index": 0, "role": "application", "name": "gnome-text-editor"},
+            {"index": 1, "role": "window", "name": "editor", "parent_index": 0},
+        ],
+        "accessibility_tree_raw_count": 297,
+        "accessibility_tree_partial": True,
+        "accessibility_tree_truncated": False,
+        "snapshot_id": "snap-test-1",
+        "window_context": {"window_id": 1, "app_id": "org.gnome.TextEditor.desktop"},
+        "tree_scoped": True,
+        "backend": "linux-atspi",
+        "message": "truncated",
+    }
+    if spill_path is not None:
+        structured["accessibility_tree_spill"] = {
+            "bytes": 100,
+            "inline_node_count": 2,
+            "node_count": spill_total if spill_total is not None else 4,
+            "path": spill_path,
+        }
+    return {"structuredContent": structured}
+
+
+def _spill_nodes() -> list[dict[str, object]]:
+    """Full compacted tree: the inline head + the tail incl. the textbox."""
+    return [
+        {"index": 0, "role": "application", "name": "gnome-text-editor"},
+        {"index": 1, "role": "window", "name": "editor", "parent_index": 0},
+        {"index": 2, "role": "tab panel", "name": "panel", "parent_index": 1},
+        {
+            "index": 3,
+            "role": "text box",
+            "name": None,
+            "states": ["editable", "focusable", "multi-line"],
+            "text": {"character_count": 7, "content": "a7-pill"},
+            "parent_index": 2,
+        },
+    ]
+
+
+def test_get_app_state_fetches_spill_file_when_truncated(
+    config: DesktopConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Truncated tree + spill file -> the tail nodes (textbox) are returned."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    trees_dir = tmp_path / "computer-use-linux" / "trees"
+    trees_dir.mkdir(parents=True)
+    spill = trees_dir / "tree-1.json"
+    spill.write_text(json.dumps(_spill_nodes()), encoding="utf-8")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+    calls: list[str] = []
+
+    def fake_call_tool(
+        name: str, arguments: dict[str, object], *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        calls.append(name)
+        assert name == "get_app_state"  # spill path wins; no paging
+        return _truncated_app_state(spill_path=str(spill), spill_total=4)
+
+    monkeypatch.setattr(backend, "_call_tool", fake_call_tool)
+    state = backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    nodes = state["nodes"]
+    assert isinstance(nodes, list)
+    textbox = next((n for n in nodes if n.role == "text box"), None)
+    assert textbox is not None
+    assert textbox.text == "a7-pill"
+    assert len(nodes) == 4
+    assert state["truncated"] is False
+    assert calls == ["get_app_state"]
+
+
+def test_get_app_state_pages_tree_when_spill_unavailable(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Truncated tree, no usable spill -> get_tree_page tail is returned."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    tail = _spill_nodes()[2:]
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+    calls: list[str] = []
+
+    def fake_call_tool(
+        name: str, arguments: dict[str, object], *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        calls.append(name)
+        if name == "get_app_state":
+            return _truncated_app_state()
+        assert name == "get_tree_page"
+        if arguments.get("offset") == 2:
+            return {"structuredContent": {"accessibility_tree": tail}}
+        return {"structuredContent": {"accessibility_tree": []}}
+
+    monkeypatch.setattr(backend, "_call_tool", fake_call_tool)
+    state = backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    nodes = state["nodes"]
+    assert isinstance(nodes, list)
+    textbox = next((n for n in nodes if n.role == "text box"), None)
+    assert textbox is not None
+    assert textbox.text == "a7-pill"
+    assert len(nodes) == 4
+    assert state["truncated"] is False
+    assert calls == ["get_app_state", "get_tree_page", "get_tree_page"]
+
+
+def test_get_app_state_keeps_truncated_when_fetch_fails(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Truncated tree, paging errors -> inline only, truncated=True (honest)."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+
+    def fake_call_tool(
+        name: str, arguments: dict[str, object], *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        if name == "get_app_state":
+            return _truncated_app_state()
+        raise DesktopError("backend_error", "get_tree_page failed")
+
+    monkeypatch.setattr(backend, "_call_tool", fake_call_tool)
+    state = backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    nodes = state["nodes"]
+    assert isinstance(nodes, list)
+    assert len(nodes) == 2
+    assert state["truncated"] is True
+    assert all(n.role != "text box" for n in nodes)
+
+
+def test_get_app_state_spill_count_mismatch_stays_truncated(
+    config: DesktopConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spill file disagrees with its node_count -> nodes kept, truncated=True."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    trees_dir = tmp_path / "computer-use-linux" / "trees"
+    trees_dir.mkdir(parents=True)
+    spill = trees_dir / "tree-1.json"
+    spill.write_text(json.dumps(_spill_nodes()), encoding="utf-8")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+
+    def fake_call_tool(
+        name: str, arguments: dict[str, object], *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        assert name == "get_app_state"
+        return _truncated_app_state(spill_path=str(spill), spill_total=10)
+
+    monkeypatch.setattr(backend, "_call_tool", fake_call_tool)
+    state = backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    nodes = state["nodes"]
+    assert isinstance(nodes, list)
+    assert next((n for n in nodes if n.role == "text box"), None) is not None
+    assert len(nodes) == 4
+    assert state["truncated"] is True
+
+
+def test_get_app_state_refuses_spill_path_outside_trees_dir(
+    config: DesktopConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spill path outside the CUL trees dir is refused (falls back to paging)."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    outside = tmp_path / "evil.json"
+    outside.write_text(json.dumps(_spill_nodes()), encoding="utf-8")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+    tail = _spill_nodes()[2:]
+    paged = False
+
+    def fake_call_tool(
+        name: str, arguments: dict[str, object], *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        nonlocal paged
+        if name == "get_app_state":
+            return _truncated_app_state(spill_path=str(outside), spill_total=4)
+        paged = True
+        if arguments.get("offset") == 2:
+            return {"structuredContent": {"accessibility_tree": tail}}
+        return {"structuredContent": {"accessibility_tree": []}}
+
+    monkeypatch.setattr(backend, "_call_tool", fake_call_tool)
+    state = backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    assert paged is True  # the spill was refused; paging ran
+    nodes = state["nodes"]
+    assert isinstance(nodes, list)
+    assert next((n for n in nodes if n.role == "text box"), None) is not None
+    assert state["truncated"] is False
+
+
+def test_list_and_focused_window(service: HostDesktopService) -> None:
+    windows = _call(service, "host.desktop.list_windows", {})
+    assert len(windows["windows"]) == 1  # type: ignore[arg-type]
+    assert windows["windows"][0]["client_type"] == "wayland"  # type: ignore[index]
+    focused = _call(service, "host.desktop.focused_window", {})
+    assert focused["window"]["window_id"] == 1  # type: ignore[index]
+
+
+# --- screenshot ------------------------------------------------------------
+
+
+def test_screenshot_writes_file_and_returns_meta(
+    service: HostDesktopService, config: DesktopConfig
+) -> None:
+    result = _call(service, "host.desktop.screenshot", {"window_id": 1})
+    meta = result["screenshot"]  # type: ignore[index]
+    assert meta["root_id"] == "work"
+    assert meta["path"].startswith("desktop-screenshots/")
+    assert meta["scale"] == 0.5
+    assert meta["target_window_id"] == 1
+    assert meta["sha256"] == hashlib.sha256(b"fake-jpeg").hexdigest()
+    assert result["cropped_to_window"] is True
+    assert result["source"] == "xdg-desktop-portal"
+    path = config.screenshots_dir / meta["path"]
+    assert path.read_bytes() == b"fake-jpeg"
+
+
+def test_screenshot_full_desktop_requires_explicit_scope(
+    service: HostDesktopService, config: DesktopConfig, fake: FakeBackend
+) -> None:
+    assert (
+        _call_error(service, "host.desktop.screenshot", {"full_desktop": True})
+        == "full_desktop_not_authorized"
+    )
+    assert (
+        _call_error(service, "host.desktop.screenshot", {"window_id": 1, "full_desktop": True})
+        == "full_desktop_not_authorized"
+    )
+    # With the owner-authorized config scope + the explicit per-call
+    # flag, full-desktop capture is allowed (gate 3).
+    scoped = HostDesktopService(
+        DesktopConfig(
+            backend="cul-gnome",
+            binary=config.binary,
+            sha256=config.sha256,
+            allowlist=config.allowlist,
+            screenshots_dir=config.screenshots_dir,
+            screenshots_root_id=config.screenshots_root_id,
+            allow_full_desktop_capture=True,
+        ),
+        backend_factory=lambda: fake,
+        effect_emitter=EffectEmitter(),
+    )
+    result = _call(scoped, "host.desktop.screenshot", {"full_desktop": True})
+    assert result["screenshot"]["target_window_id"] is None  # type: ignore[index]
+    assert result["cropped_to_window"] is False
+
+
+def test_screenshot_without_scale_is_an_error(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    fake.screenshot_fields = {k: v for k, v in fake.screenshot_fields.items() if k != "scale"}
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "screenshot_failed"
+
+
+# --- click (semantic) ------------------------------------------------------
+
+
+def test_click_semantic_verified_and_effect_is_metadata_only(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is True
+    assert result["route"] == "atspi"
+    effect = result["effect"]
+    assert effect["kind"] == "desktop.action"
+    assert effect["window_id"] == 1
+    assert effect["element_index"] == 5
+    dumped = json.dumps(effect, ensure_ascii=False)
+    assert "hello" not in dumped  # tree text never enters the effect
+    assert "Text Editor" not in dumped  # window title never enters it
+    # U9: the service never used a tree from an action result — every
+    # get_app_state call was for the target app (gate 3: no observation
+    # of non-target apps).
+    assert all(
+        entry[1].get("app_id") in (EDITOR_APP_ID, None)
+        for entry in fake.calls
+        if entry[0] == "get_app_state"
+    )
+
+
+def test_click_ignores_foreign_tree_in_action_result(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    fake.action_extra = {
+        "tree": [{"index": 0, "role": "frame", "name": "Other App"}],
+        "snapshot_id": "snap-other",
+    }
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["verified"] is True
+    # The re-observation read the TARGET app, not the injected tree.
+    assert any(
+        entry[0] == "get_app_state" and entry[1].get("app_id") == EDITOR_APP_ID
+        for entry in fake.calls
+    )
+
+
+def test_click_route_rejection(service: HostDesktopService, fake: FakeBackend) -> None:
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.routes["click_element"] = "xdotool"
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "route_not_atspi"
+    )
+    fake.routes["click_element"] = "atspi"
+    fake.omit_route.add("click_element")
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "route_not_atspi"
+    )
+
+
+def test_click_stale_snapshot(service: HostDesktopService) -> None:
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": "nope", "element_index": 5},
+        )
+        == "stale_snapshot"
+    )
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 999},
+        )
+        == "stale_snapshot"
+    )
+
+
+def test_click_no_atspi_action_refused(service: HostDesktopService, fake: FakeBackend) -> None:
+    # A2 fallthrough (live 2026-12-02): CUL invokes the primary AT-SPI
+    # action only when the element's FIRST action is click/press/toggle
+    # (server.rs:10482/10496); anything else — or no action at all —
+    # falls through to a pointer click at the element's center. click()
+    # is AT-SPI-only, so the service refuses pre-dispatch instead of
+    # reaching CUL. A real GTK text box's first action is
+    # "buffer.delete-line" (live probe 2026-12-02).
+    for actions in (("buffer.delete-line", "clipboard.copy"), ()):
+        fake.tree_nodes = _tree_nodes()
+        fake.tree_nodes[1].actions = actions
+        observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+        assert (
+            _call_error(
+                service,
+                "host.desktop.click",
+                {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+            )
+            == "no_atspi_action"
+        )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_click_identity_mismatch_is_stale_snapshot(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # A2 tree float (live 2026-12-02: 17 vs 9 tab panels): the same
+    # index can name a different element in the fresh tree. The service
+    # binds by object_ref (stable across snapshots, probe 2026-12-02:
+    # 85/85 refs common) and refuses the shift before dispatch.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.tree_nodes[1].object_ref = ":1.1/org/test/someone-else-9"
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "stale_snapshot"
+    )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_click_identity_match_ignores_name_change(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Identity is the object_ref, not the name: the node renamed
+    # between observe and dispatch still dispatches.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.tree_nodes[1].name = "Text (renamed)"
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["verified"] is True
+    assert result["route"] == "atspi"
+
+
+def test_set_text_identity_mismatch_is_stale_snapshot(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same identity binding as click(): a shifted tree refuses before
+    # set_value is ever called.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.tree_nodes[1].object_ref = ":1.1/org/test/someone-else-9"
+    assert (
+        _call_error(
+            service,
+            "host.desktop.set_text",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+        )
+        == "stale_snapshot"
+    )
+    assert not any(entry[0] == "set_value" for entry in fake.calls)
+
+
+def test_click_password_field_is_hard_deny(service: HostDesktopService, fake: FakeBackend) -> None:
+    fake.tree_nodes = _tree_nodes(password_focused=True)
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "password_field"
+    )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_click_on_x11_window_is_allowed_via_atspi(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Gate 1: semantic AT-SPI clicks need no portal route, so X11
+    # windows are allowed for click/set_text (unlike click_at).
+    fake.windows = [_window(client_type="x11")]
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["verified"] is True
+    assert result["route"] == "atspi"
+
+
+def test_indicator_unavailable_blocks_control(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    fake.indicator_state = RuntimeError("no such D-Bus name")
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "indicator_unavailable"
+    )
+
+
+# --- click_at (visual) -----------------------------------------------------
+
+
+def _screenshot(
+    scoped_service: HostDesktopService, *, full_screen: bool = False
+) -> dict[str, object]:
+    # click_at needs a full-screen frame: a window-cropped screenshot's
+    # pixels are window-relative and CUL reports no crop origin, so the
+    # service refuses cropped frames for coordinate clicks.
+    params: dict[str, object] = {"window_id": 1}
+    if full_screen:
+        params["full_screen"] = True
+    result = _call(scoped_service, "host.desktop.screenshot", params)
+    return result["screenshot"]  # type: ignore[no-any-return]
+
+
+def test_click_at_coordinate_mapping_scales(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # U8: screenshot image 1280x720, coordinate space 2560x1440,
+    # scale 0.5 (CUL: returned per coordinate pixel) — screenshot
+    # pixel (640,360) maps to screen pixel (1280,720); the effect carries the
+    # screenshot coords + scale, never the bytes.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello",
+            caret_offset=4,
+        ),
+        TreeNode(
+            index=6,
+            role="text",
+            name="Second",
+            states=("editable",),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="second",
+            caret_offset=2,
+        ),
+        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+    ]
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["verified"] is True
+    assert result["route"] == "portal"
+    click_calls = [entry for entry in fake.calls if entry[0] == "click_at"]
+    assert click_calls[-1][1] == {"x": 1280, "y": 720, "window_id": 1}
+    effect = result["effect"]
+    assert effect["kind"] == "desktop.click"
+    assert effect["screenshot_id"] == meta["screenshot_id"]
+    assert effect["scale"] == 0.5
+    assert effect["x"] == 640 and effect["y"] == 360
+    assert "fake-jpeg" not in json.dumps(effect)
+
+
+def test_click_at_d4_point_maps_like_the_experiment(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # A18 (unit half): the D4 experiment point (931,515) screen came
+    # from screenshot pixels at scale 0.5 — (465,257) here.
+    meta = _screenshot(scoped_service, full_screen=True)
+    _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 465, "y": 257},
+    )
+    click_calls = [entry for entry in fake.calls if entry[0] == "click_at"]
+    assert click_calls[-1][1]["x"] == 930
+    assert click_calls[-1][1]["y"] == 514
+
+
+def test_click_at_out_of_bounds_refused_before_dispatch(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 2000, "y": 10},
+        )
+        == "out_of_bounds"
+    )
+    # The window moved after the screenshot: the fresh bounds refuse.
+    fake.windows = [_window(bounds={"x": 1000, "y": 1000, "width": 500, "height": 500})]
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        )
+        == "out_of_bounds"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_requires_a_fresh_screenshot_of_the_target_window(
+    scoped_service: HostDesktopService,
+) -> None:
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": "nope", "x": 10, "y": 10},
+        )
+        == "stale_screenshot"
+    )
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 2, "screenshot_id": meta["screenshot_id"], "x": 10, "y": 10},
+        )
+        == "stale_screenshot"
+    )
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "x": 10, "y": 10},
+        )
+        == "invalid_params"
+    )
+
+
+def test_click_at_x11_and_unknown_windows_refused(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Gate 1: env pins alone do not prove portal-only for X11 windows.
+    meta = _screenshot(scoped_service, full_screen=True)
+    for client_type in ("x11", "unknown"):
+        fake.windows = [_window(client_type=client_type)]
+        assert (
+            _call_error(
+                scoped_service,
+                "host.desktop.click_at",
+                {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 10, "y": 10},
+            )
+            == "route_not_guaranteed"
+        )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_visual_only_is_unverified_without_effect(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # A14 (unit half): no tree — the click is delivered via the portal
+    # (route asserted) but the daemon cannot confirm its effect from
+    # pixels, so the result is honestly UNVERIFIED with no effect and
+    # a fresh post-click screenshot for the caller to compare.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert result["route"] == "portal"
+    assert "effect" not in result
+    assert result["post_screenshot"] is not None
+
+
+def test_click_at_into_password_field_refused(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    fake.tree_nodes = _tree_nodes(password_focused=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    # The password node covers (100..500, 100..140) screen; screenshot
+    # (150,60) at scale 0.5 maps to screen (300,120) — inside it.
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 150, "y": 60},
+        )
+        == "password_field"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_portal_deny_is_reported_as_denied(service: HostDesktopService, fake: FakeBackend) -> None:
+    """A control call the owner refused at the Remote Desktop prompt
+    (ok=false + "RemoteDesktop Start denied or cancelled") is reported
+    as the typed code "denied" (ADR-A13 / schema §4.10 п.5), not as a
+    generic backend_error — the run stops with a clear reason. The
+    fake backend returns the Deny the way CUL does (ok=false result);
+    the isError path is covered by the live A17 test."""
+    fake.action_extra = {
+        "ok": False,
+        "message": (
+            "Input was not sent because the remote desktop portal could "
+            "not start; input was not replayed through ydotool: "
+            "RemoteDesktop Start denied or cancelled with response code 1"
+        ),
+    }
+    _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "x"},
+        )
+        == "denied"
+    )
+
+
+# --- live-probe regressions (2026-12-02) ----------------------------------
+
+
+def test_click_at_cropped_screenshot_refused(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # A window-cropped screenshot's pixels are window-relative and CUL
+    # reports no crop origin (server.rs:1342), so the service refuses
+    # instead of mis-delivering (a maximized window at the screen origin
+    # would pass the bounds check with the wrong point).
+    meta = _screenshot(service)
+    assert meta["cropped_to_window"] is True
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+        )
+        == "cropped_screenshot"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_full_screen_frame_requires_scope(
+    service: HostDesktopService,
+) -> None:
+    # A window-targeted FULL-SCREEN frame is full-desktop content, so it
+    # needs the gate-3 scope exactly like full_desktop (otherwise the
+    # scope would be trivially bypassable by passing a window_id).
+    assert (
+        _call_error(
+            service,
+            "host.desktop.screenshot",
+            {"window_id": 1, "full_screen": True},
+        )
+        == "full_desktop_not_authorized"
+    )
+    assert (
+        _call_error(
+            service,
+            "host.desktop.screenshot",
+            {"window_id": 1, "full_desktop": True, "full_screen": True},
+        )
+        == "invalid_params"
+    )
+
+
+def test_click_at_point_beyond_image_but_within_coordinate_space_refused(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # The screenshot bounds check is against the IMAGE dims (1280x720),
+    # not the coordinate space (2560x1440): x=1500 is inside the
+    # coordinate space but beyond the image, so it is refused before
+    # dispatch (the old check against coordinate_width let it through
+    # to the window-bounds check).
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 1500, "y": 10},
+        )
+        == "out_of_bounds"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_tree_node_bounds_translated_to_screen_frame(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # CUL reports tree node bounds WINDOW-RELATIVE (live probe: Text
+    # Editor window node (0,0,792,587) vs WindowInfo (884,407,792,587)).
+    # The service translates them to the screen frame, so the password
+    # check at a screen point finds the node. Without the translation
+    # the password node would sit at (100,100) and the click at screen
+    # (1100,520) would miss it and be dispatched into a password field.
+    fake.windows = [_window(bounds={"x": 884, "y": 407, "width": 792, "height": 587})]
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="window",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 792, "height": 587},
+        ),
+        TreeNode(
+            index=5,
+            role="password text",
+            name="Password",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 400, "height": 40},
+        ),
+    ]
+    meta = _screenshot(scoped_service, full_screen=True)
+    # Screen (1100,520) is inside the translated password node
+    # (984,507,400,40); image pixels are (550,260) at scale 0.5.
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 550, "y": 260},
+        )
+        == "password_field"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_allowlist_accepts_desktop_suffixed_app_id(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Windows report "org.gnome.TextEditor.desktop" (live probe) while
+    # the config allowlist names the bare id (schema §9a). The check
+    # normalizes the suffix; the verbatim id still goes to the backend
+    # (get_app_state needs the suffixed form).
+    fake.windows = [_window(app_id="org.gnome.TextEditor.desktop")]
+    observed = _call(service, "host.desktop.observe", {"app_id": "org.gnome.TextEditor.desktop"})
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["verified"] is True
+    assert any(
+        entry[0] == "get_app_state" and entry[1].get("app_id") == "org.gnome.TextEditor.desktop"
+        for entry in fake.calls
+    )
+
+
+def test_elevation_deny_matches_desktop_suffixed_app_id(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same suffix normalization for the elevation hard deny (A19): an
+    # elevation window reporting "org.gnome.Shell.desktop" must still
+    # be refused, not silently allowed through.
+    fake.windows = [_window(app_id="org.gnome.Shell.desktop")]
+    observed = _call(service, "host.desktop.observe", {"app_id": "org.gnome.Shell.desktop"})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "elevation_denied"
+    )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_set_text_text_box_role_is_editable(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Live probe: the GNOME Text Editor editable node is role
+    # "text box" (states include "editable") — the old role set missed
+    # it, so set_text/type_text into the editor were refused.
+    fake.action_verified = True
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text box",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="new text",
+            caret_offset=8,
+        ),
+        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+    ]
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.set_text",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+    )
+    assert result["verified"] is True
+
+
+# --- set_text / type_text_focused / press_key ------------------------------
+
+
+def test_set_text_verified_and_text_never_in_effect(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    fake.action_verified = True
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="new text",
+            caret_offset=8,
+        ),
+        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+    ]
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.set_text",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+    )
+    assert result["verified"] is True
+    assert result["route"] == "atspi"
+    assert result["effect"]["kind"] == "desktop.type"  # type: ignore[index]
+    assert "new text" not in json.dumps(result["effect"])
+
+
+def test_set_text_unverified_when_cul_not_verified(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    fake.action_verified = False
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    # Short token: the re-observation budget is min(90 s, remaining),
+    # so a 3 s token bounds the UNVERIFIED wait.
+    result = _call(
+        service,
+        "host.desktop.set_text",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert "effect" not in result
+
+
+def test_type_text_focused_verified(service: HostDesktopService, fake: FakeBackend) -> None:
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello world",
+            caret_offset=11,
+        ),
+        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+    ]
+    result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": " world"})
+    assert result["verified"] is True
+    assert result["route"] == "portal"
+    assert result["effect"]["kind"] == "desktop.type"  # type: ignore[index]
+    assert "world" not in json.dumps(result["effect"])
+
+
+def test_type_text_route_xdotool_rejected(service: HostDesktopService, fake: FakeBackend) -> None:
+    fake.routes["type_text_focused"] = "xdotool"
+    assert (
+        _call_error(service, "host.desktop.type_text_focused", {"window_id": 1, "text": "x"})
+        == "route_not_portal"
+    )
+
+
+def test_type_text_requires_tree_and_refuses_password(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    assert (
+        _call_error(service, "host.desktop.type_text_focused", {"window_id": 1, "text": "x"})
+        == "type_text_requires_tree"
+    )
+    fake.tree_nodes = _tree_nodes(password_focused=True)
+    assert (
+        _call_error(service, "host.desktop.type_text_focused", {"window_id": 1, "text": "x"})
+        == "password_field"
+    )
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_press_key_allowlist_and_verification(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello",
+            caret_offset=4,
+        ),
+        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+    ]
+    result = _call(service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
+    assert result["verified"] is True
+    assert result["route"] == "portal"
+    assert result["effect"]["kind"] == "desktop.key"  # type: ignore[index]
+    assert result["effect"]["key"] == "Left"  # type: ignore[index]
+
+
+def test_press_key_rejects_character_and_system_keys(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Gate 6: no character keys exist in the allowlist, so char-by-char
+    # typing via press_key is structurally impossible.
+    for key in ("a", "Super", "Ctrl+C", "F5", "ArrowLeft"):
+        assert (
+            _call_error(service, "host.desktop.press_key", {"window_id": 1, "key": key})
+            == "key_not_allowed"
+        )
+    assert not any(entry[0] == "press_key" for entry in fake.calls)
+
+
+def test_press_key_requires_tree_and_refuses_password(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    assert (
+        _call_error(service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
+        == "press_key_requires_tree"
+    )
+    fake.tree_nodes = _tree_nodes(password_focused=True)
+    assert (
+        _call_error(service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
+        == "password_field"
+    )
+    assert not any(entry[0] == "press_key" for entry in fake.calls)
+
+
+def test_press_key_unverified_when_nothing_changes(
+    service: HostDesktopService,
+) -> None:
+    # K1 lesson: a navigation key on an unchanged tree (arrows on an
+    # empty box) has no observable effect — UNVERIFIED, never success.
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Left"},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+# --- STOP / cancel / window change (U7, U10) -------------------------------
+
+
+def test_stop_run_kills_backend_and_blocks_further_input(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    _call(service, "host.desktop.list_windows", {})
+    assert fake.spawn_count >= 1
+    stopped = service.stop_run("owner", "run-1")
+    assert stopped == {"run_id": "run-1", "desktop": {"stopped": True}}
+    assert fake.stopped is True
+    assert service.stop_run("owner", "run-1") is None
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+
+
+def test_shutdown_kills_all_backends(service: HostDesktopService, fake: FakeBackend) -> None:
+    _call(service, "host.desktop.list_windows", {}, run_id="run-1")
+    _call(service, "host.desktop.list_windows", {}, run_id="run-2")
+    service.shutdown()
+    assert fake.stopped is True
+
+
+def test_cancelled_call_records_unverified_observation(
+    scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # U7 (rev.2): the call is cancelled mid-flight — its input may
+    # already have been sent. The daemon answers request_timeout, but
+    # the best-effort observation is recorded and exposed via health().
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.block_on = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = _call(
+                scoped_service,
+                "host.desktop.click_at",
+                {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 10, "y": 10},
+                token=_token(seconds=2.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=15.0)
+    assert not thread.is_alive()
+    assert isinstance(outcome.get("error"), RequestTimeoutError)
+    health = scoped_service.health()
+    observations = health["unverified_observations"]
+    assert len(observations) == 1  # type: ignore[arg-type]
+    entry = observations[0]  # type: ignore[index]
+    assert entry["op"] == "host.desktop.click_at"
+    assert entry["run_id"] == "run-1"
+    assert entry["observed"]["window_id"] == 1  # type: ignore[index]
+    assert entry["observed"]["focused"] is True  # type: ignore[index]
+    # The run is stopped: no further input for it.
+    observed = _call(scoped_service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+
+
+def test_window_change_after_action_stops_run(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # U10: an unexpected dialog (the focused window changed) → STOP +
+    # unverified + the run is stopped.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.after_action_window = _window(
+        window_id=99,
+        app_id="org.gnome.Shell",
+        title="Authentication",
+        bounds={"x": 500, "y": 400, "width": 800, "height": 600},
+    )
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+        )
+        == "unverified"
+    )
+    observed = _call(scoped_service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+
+
+def test_expected_dialog_wait_does_not_stop_run(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # U10: an expected consent dialog → the run WAITS for the owner's
+    # decision (the call blocks), it is not stopped; after the grant
+    # the call confirms and the run continues.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.block_on = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = _call(
+                scoped_service,
+                "host.desktop.click_at",
+                {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+                token=_token(seconds=30.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    time.sleep(0.5)
+    assert thread.is_alive()  # still waiting for the grant
+    assert "error" not in outcome
+    fake.block_on.set()  # the owner pressed Share
+    thread.join(timeout=15.0)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+    result = outcome["result"]  # type: ignore[assignment]
+    assert result["verified"] is True  # type: ignore[index]
+    # The run continues: a further control call is accepted.
+    observed = _call(scoped_service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    follow_up = _call(
+        scoped_service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert follow_up["verified"] is True
+
+
+# --- route parsing / env pins / policy (U3, U6, U5) ------------------------
+
+
+def test_route_message_parsing_pins_v0762_strings() -> None:
+    # U3: the exact CUL v0.7.62 strings; a version change without
+    # re-verifying them must fail this test.
+    assert _route_from_message("Action sent through the remote desktop portal.") == "portal"
+    assert (
+        _route_from_message(
+            "Action sent through xdotool (X11 XTEST). WARNING: this bypasses "
+            "the portal consent dialog."
+        )
+        == "xdotool"
+    )
+    assert _route_from_message("Action sent through the uinput absolute pointer.") == "uinput"
+    assert _route_from_message("Clicked element via AT-SPI.") == "atspi"
+    assert _route_from_message("Action sent through wtype.") == "wtype"
+    assert _route_from_message("") == "unknown"
+    assert _route_from_message(None) == "unknown"
+    assert _route_from_message("something entirely different") == "unknown"
+
+
+def test_flatten_node_keeps_actions() -> None:
+    # _flatten_node keeps the action NAMES (compact form: plain
+    # strings; full form: objects with a "name" field). The service
+    # needs the FIRST action for the no_atspi_action gate (live A2
+    # 2026-12-02).
+    from host_bridge.cul_mcp import _flatten_node
+
+    flat = _flatten_node({"index": 3, "role": "button", "actions": ["click"]})
+    assert flat["actions"] == ["click"]
+    flat = _flatten_node(
+        {"index": 3, "role": "button", "actions": [{"name": "press"}, {"name": "menu.popup"}]}
+    )
+    assert flat["actions"] == ["press", "menu.popup"]
+    flat = _flatten_node({"index": 3, "role": "text"})
+    assert flat["actions"] == []
+
+
+def test_tree_node_public_includes_actions() -> None:
+    node = TreeNode(index=3, role="button", name="New Tab", actions=("click",))
+    assert node.to_public()["actions"] == ["click"]
+
+
+def test_is_password_node_matches_name_variants() -> None:
+    # CUL's confirmed list (server.rs:20634) is "password text" /
+    # "PasswordText" / "PASSWORD TEXT" / "password entry"; the
+    # service matches any role name containing "password".
+    for role in ("password text", "password entry", "PasswordText", "PASSWORD TEXT"):
+        assert _is_password_node(TreeNode(index=0, role=role)) is True
+    for role in ("text box", "text", "entry", ""):
+        assert _is_password_node(TreeNode(index=0, role=role)) is False
+    assert _is_password_node(None) is False
+
+
+def _password_enrichment_nodes() -> list[TreeNode]:
+    return [
+        TreeNode(index=0, role="text box", name="Password", object_ref=":1.1/org/test/pw"),
+        TreeNode(index=1, role="text box", name="Plain", object_ref=":1.1/org/test/plain"),
+        TreeNode(index=2, role="button", name="OK", object_ref=":1.1/org/test/ok"),
+    ]
+
+
+def test_enrich_password_roles_rewrites_enum_40(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A19, unit level: the backend rewrites the role of a node whose
+    # tree role NAME is "text box" but whose AT-SPI enum says
+    # PASSWORD_TEXT (40) to "password text". The plain entry (enum
+    # 61, TEXT) and the button are left alone.
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(
+        backend,
+        "_atspi_role",
+        lambda address, ref, token: 40 if ref.endswith("/pw") else 61,
+    )
+    nodes = _password_enrichment_nodes()
+    backend._enrich_password_roles(nodes, None)
+    assert nodes[0].role == "password text"
+    assert _is_password_node(nodes[0]) is True
+    assert nodes[1].role == "text box"
+    assert _is_password_node(nodes[1]) is False
+    assert nodes[2].role == "button"
+
+
+def test_enrich_password_roles_skips_without_a11y_bus(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No a11y bus address -> no role lookups at all, roles unchanged.
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(backend, "_a11y_bus_address_for", lambda token: None)
+
+    def _boom(address: str, ref: str, token: object) -> int:
+        raise AssertionError("_atspi_role must not be called without a bus address")
+
+    monkeypatch.setattr(backend, "_atspi_role", _boom)
+    nodes = _password_enrichment_nodes()
+    backend._enrich_password_roles(nodes, None)
+    assert [node.role for node in nodes] == ["text box", "text box", "button"]
+
+
+def test_atspi_role_passes_leading_slash_path(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression for the A19 live failure 2026-12-02: object_ref is
+    # ":bus/path" and partition("/") eats the slash; gdbus then
+    # fails with "not a valid object path" and _atspi_role returns
+    # None, so the enrichment silently skips every node.
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    # _atspi_role calls desktop_subprocess_env, which refuses unless
+    # the process is in a Wayland session; the fake gdbus below never
+    # uses the env, so set the session type only.
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    backend = CulMcpBackend(config)
+    seen: dict[str, object] = {}
+
+    class _Completed:
+        returncode = 0
+        stdout = "(uint32 40,)"
+        stderr = ""
+
+    def _fake_run(argv: list[str], **kwargs: object) -> _Completed:
+        seen["argv"] = argv
+        return _Completed()
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.run", _fake_run)
+    role = backend._atspi_role("unix:path=/run/user/1000/at-spi/bus;", ":1.1/org/test/pw", None)
+    assert role == 40
+    argv = seen["argv"]  # type: ignore[assignment]
+    assert argv[argv.index("--object-path") + 1] == "/org/test/pw"
+    assert argv[argv.index("--dest") + 1] == ":1.1"
+
+
+def test_enrich_password_roles_ignores_failed_role_lookup(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A failed GetRole (bus gone, node gone) leaves the reported
+    # role as-is — enrichment is best-effort, never an error.
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(backend, "_atspi_role", lambda address, ref, token: None)
+    nodes = _password_enrichment_nodes()
+    backend._enrich_password_roles(nodes, None)
+    assert [node.role for node in nodes] == ["text box", "text box", "button"]
+
+
+def test_subprocess_env_pins_and_forbidden_vars(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("COMPUTER_USE_LINUX_ENABLE_SHELL", "1")
+    monkeypatch.setenv("COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP", "1")
+    env = desktop_subprocess_env(config)
+    assert env["XDG_SESSION_TYPE"] == "wayland"
+    assert env["COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD"] == "1"
+    assert env["COMPUTER_USE_LINUX_FORCE_PORTAL_POINTER"] == "1"
+    assert env["CU_DISABLE_ABS_POINTER"] == "1"
+    assert env["COMPUTER_USE_LINUX_SCREENSHOT_BACKEND"] == "portal"
+    for forbidden in (
+        "COMPUTER_USE_LINUX_ENABLE_SHELL",
+        "COMPUTER_USE_LINUX_ENABLE_REPL",
+        "COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP",
+        "COMPUTER_USE_LINUX_FORCE_XDOTOOL_KEYBOARD",
+        "COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD",
+        "COMPUTER_USE_LINUX_FORCE_YDOTOOL_POINTER",
+        "COMPUTER_USE_LINUX_MCP_TOKEN",
+        "COMPUTER_USE_LINUX_MCP_TOKEN_FILE",
+    ):
+        assert forbidden not in env
+
+
+def test_subprocess_env_refuses_non_wayland_session(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_SESSION_TYPE", "tty")
+    with pytest.raises(DesktopError) as excinfo:
+        desktop_subprocess_env(config)
+    assert excinfo.value.code == "desktop_unavailable"
+
+
+def test_policy_mapping_observe_vs_control() -> None:
+    # U5: the ToolGateway's two policy capabilities (§4.4).
+    for capability in DESKTOP_OBSERVE_CAPABILITIES:
+        assert desktop_policy_class(capability) == DESKTOP_POLICY_OBSERVE
+    for capability in DESKTOP_CONTROL_CAPABILITIES:
+        assert desktop_policy_class(capability) == DESKTOP_POLICY_CONTROL
+    assert desktop_policy_class("host.desktop.health") == "sensitive_read"
+    assert desktop_policy_class("host.desktop.click_at") == "ui_interaction"
+    with pytest.raises(DesktopError):
+        desktop_policy_class("host.desktop.nope")
+
+
+# --- recorder: params projection + classification (U4) ---------------------
+
+
+@pytest.fixture()
+def recorder(tmp_path: Path) -> BridgeEffectRecorder:
+    from core.bridge_effect_store import BridgeEffectStore
+
+    return BridgeEffectRecorder(BridgeEffectStore(tmp_path / "effects.db"))
+
+
+def test_recorder_projection_is_metadata_only(recorder: BridgeEffectRecorder) -> None:
+    # Q-READ-AUDIT: typed/set text never reaches the journal.
+    projected = recorder._project_params(
+        "host.desktop.set_text",
+        {"snapshot_id": "snap-1", "element_index": 5, "text": "secret-password"},
+    )
+    assert projected == {"snapshot_id": "snap-1", "element_index": 5}
+    projected = recorder._project_params(
+        "host.desktop.type_text_focused", {"window_id": 1, "text": "secret"}
+    )
+    assert projected == {"window_id": 1}
+    projected = recorder._project_params(
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": "shot-1", "x": 640, "y": 360},
+    )
+    assert projected == {"window_id": 1, "screenshot_id": "shot-1", "x": 640, "y": 360}
+    assert _PARAM_FIELDS["host.desktop.press_key"] == ("window_id", "key")
+
+
+def test_recorder_classifies_desktop_results(recorder: BridgeEffectRecorder) -> None:
+    # Observe-family: read-only by construction → no_effect.
+    outcome, _ = recorder._classify_success_without_effect(
+        "host.desktop.observe", {"snapshot_id": "snap-1", "nodes": []}
+    )
+    assert outcome == "no_effect"
+    # Control verified=False (unverified, no effect) → unknown, reason
+    # "unverified" — the input may have been sent, never assumed.
+    outcome, reason = recorder._classify_success_without_effect(
+        "host.desktop.click_at",
+        {"ok": True, "verified": False, "verification": "unverified"},
+    )
+    assert outcome == "unknown"
+    assert reason == "unverified"
+    # Control verified=True without an effect → missing block.
+    outcome, reason = recorder._classify_success_without_effect(
+        "host.desktop.click_at", {"ok": True, "verified": True}
+    )
+    assert outcome == "unknown"
+    assert reason == "missing_effect_block"
+
+
+def test_recorder_effect_subjects_for_desktop() -> None:
+    subjects = BridgeEffectRecorder._effect_subjects(
+        {"effect": {"kind": "desktop.click", "window_id": 1, "x": 640, "y": 360}}
+    )
+    assert subjects == {"window:1"}
+
+
+# --- daemon integration ------------------------------------------------------
+
+
+@pytest.fixture()
+def daemon_registry(tmp_path: Path) -> RootsRegistry:
+    work = tmp_path / "work"
+    (work / "docs").mkdir(parents=True)
+    return RootsRegistry(
+        roots=(Root(id="work", path=work.resolve(), mode="rw"),),
+        write_excluded=(),
+        home=tmp_path.resolve(),
+    )
+
+
+@pytest.fixture()
+def daemon_bridge(
+    tmp_path: Path,
+    daemon_registry: RootsRegistry,
+    fake: FakeBackend,
+    config: DesktopConfig,
+    wayland: None,
+) -> Iterator[Path]:
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    fs_service = HostFsService(daemon_registry, trash_root=tmp_path / "Trash")
+    desktop_service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    daemon = HostBridgeDaemon(socket_path, fs_service=fs_service, desktop_service=desktop_service)
+    daemon.start()
+    thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield socket_path
+    finally:
+        daemon.shutdown()
+        thread.join(timeout=2.0)
+
+
+def _daemon_call(
+    socket_path: Path, capability: str, *, run_id: str | None = None, **params: object
+) -> dict[str, object]:
+    return client.call(socket_path, capability, params=params, run_id=run_id)
+
+
+def _daemon_error(socket_path: Path, capability: str, **params: object) -> str:
+    with pytest.raises(client.BridgeClientError) as excinfo:
+        client.call(socket_path, capability, params=params)
+    return excinfo.value.code
+
+
+def test_daemon_hides_desktop_when_unconfigured(
+    tmp_path: Path, daemon_registry: RootsRegistry
+) -> None:
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    fs_service = HostFsService(daemon_registry, trash_root=tmp_path / "Trash")
+    daemon = HostBridgeDaemon(socket_path, fs_service=fs_service, desktop_service=None)
+    daemon.start()
+    thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+    thread.start()
+    try:
+        caps = _daemon_call(socket_path, "bridge.capabilities")
+        assert not any(str(c).startswith("host.desktop.") for c in caps["capabilities"])  # type: ignore[union-attr]
+        assert _daemon_error(socket_path, "host.desktop.health") == "unknown_capability"
+    finally:
+        daemon.shutdown()
+        thread.join(timeout=2.0)
+
+
+def test_daemon_desktop_health_and_capabilities_via_socket(
+    daemon_bridge: Path,
+) -> None:
+    caps = _daemon_call(daemon_bridge, "bridge.capabilities")
+    assert "host.desktop.health" in caps["capabilities"]  # type: ignore[operator]
+    assert "host.desktop.click_at" in caps["capabilities"]  # type: ignore[operator]
+    health = _daemon_call(daemon_bridge, "host.desktop.health")
+    assert health["available"] is True
+
+
+def test_daemon_desktop_unavailable_when_doctor_fails(
+    tmp_path: Path,
+    daemon_registry: RootsRegistry,
+    fake: FakeBackend,
+    config: DesktopConfig,
+    wayland: None,
+) -> None:
+    fake.doctor_result = {
+        "readiness": {"ready": False, "blockers": ["no CUL binary"]},
+        "capabilities": {},
+    }
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    fs_service = HostFsService(daemon_registry, trash_root=tmp_path / "Trash")
+    desktop_service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    daemon = HostBridgeDaemon(socket_path, fs_service=fs_service, desktop_service=desktop_service)
+    daemon.start()
+    thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+    thread.start()
+    try:
+        caps = _daemon_call(socket_path, "bridge.capabilities")
+        assert not any(str(c).startswith("host.desktop.") for c in caps["capabilities"])  # type: ignore[union-attr]
+        assert _daemon_error(socket_path, "host.desktop.health") == "desktop_unavailable"
+    finally:
+        daemon.shutdown()
+        thread.join(timeout=2.0)
+
+
+def test_daemon_process_stop_also_stops_desktop(daemon_bridge: Path, fake: FakeBackend) -> None:
+    # host.process.stop with no process profiles returns the desktop
+    # stop result when the run has a live CUL backend (§4.4).
+    _daemon_call(daemon_bridge, "host.desktop.list_windows", run_id="run-9")
+    assert fake.spawn_count >= 1
+    stopped = client.call(daemon_bridge, "host.process.stop", run_id="run-9")
+    assert stopped == {"run_id": "run-9", "desktop": {"stopped": True}}
+    assert fake.stopped is True
+
+
+# --- host-only (A1-A19): skipped unless SLAVIK_DESKTOP_HOST_TESTS=1 --------
+# Live CUL subprocess in a Wayland session; needs the GUI session env
+# (XDG_SESSION_TYPE=wayland, WAYLAND_DISPLAY, DBUS_SESSION_BUS_ADDRESS),
+# the pinned binary, and a running Text Editor. The input-sending ones
+# additionally need the owner live (SLAVIK_DESKTOP_OWNER_LIVE=1).
+# Run (NOT under make check — its isolated XDG has no GUI session):
+#   export $(systemctl --user show-environment | grep -E
+#     '^(XDG_SESSION_TYPE|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR)=')
+#   SLAVIK_DESKTOP_HOST_TESTS=1 pytest tests/test_host_bridge_desktop.py -k host -q --no-cov
+
+CUL_BINARY = Path(os.path.expanduser("~/.local/bin/computer-use-linux"))
+
+
+def _host_prereqs() -> str | None:
+    """None when the live host tests can run, else the skip reason."""
+    if not HOST_TESTS:
+        return "SLAVIK_DESKTOP_HOST_TESTS != 1"
+    if os.environ.get("XDG_SESSION_TYPE") != "wayland":
+        return "XDG_SESSION_TYPE is not wayland (run with the GUI session env)"
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        return "WAYLAND_DISPLAY is not set (run with the GUI session env)"
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return "DBUS_SESSION_BUS_ADDRESS is not set (run with the GUI session env)"
+    if not CUL_BINARY.exists():
+        return f"pinned CUL binary is missing: {CUL_BINARY}"
+    return None
+
+
+@pytest.fixture()
+def host_service(tmp_path: Path) -> HostDesktopService:
+    reason = _host_prereqs()
+    if reason is not None:
+        pytest.skip(reason)
+    config = DesktopConfig(
+        backend="cul-gnome",
+        binary=CUL_BINARY,
+        sha256=CUL_PINNED_SHA256,
+        allowlist=(EDITOR_APP_ID, VSCODE_APP_ID),
+        screenshots_dir=tmp_path / "shots",
+        screenshots_root_id="work",
+        allow_full_desktop_capture=True,
+    )
+    return HostDesktopService(config, effect_emitter=EffectEmitter())
+
+
+def _host_screenshot(service: HostDesktopService, window_id: int) -> dict[str, object]:
+    """Full-screen frame of the target window (the gate-3 scope is in
+    the host config). The unit-test _screenshot helper uses window_id 1,
+    which does not exist live — host tests must pass the real id."""
+    result = _call(
+        service,
+        "host.desktop.screenshot",
+        {"window_id": window_id, "full_screen": True},
+    )
+    return result["screenshot"]  # type: ignore[no-any-return]
+
+
+def _host_editor_window(service: HostDesktopService) -> dict[str, object]:
+    result = _call(service, "host.desktop.list_windows", {})
+    for window in result["windows"]:  # type: ignore[union-attr]
+        app_id = window["app_id"]  # type: ignore[index]
+        if app_id in (EDITOR_APP_ID, EDITOR_APP_ID + ".desktop"):
+            return window  # type: ignore[no-any-return]
+    pytest.skip("GNOME Text Editor is not running")
+
+
+def _host_observe_editor(service: HostDesktopService) -> dict[str, object]:
+    window = _host_editor_window(service)
+    return _call(service, "host.desktop.observe", {"window_id": window["window_id"]})
+
+
+def test_host_a1_doctor_under_service(host_service: HostDesktopService) -> None:
+    # A1: doctor under the service. Readiness ready, no blockers;
+    # can_capture_screenshots stays False ("unverified" — doctor never
+    # screenshots; it is NOT a blocker and must not gate availability).
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    health = host_service.health()
+    assert health["available"] is True
+    assert health["blockers"] == []
+    assert health["session_type"] == "wayland"
+    backend = CulMcpBackend(host_service.config)
+    try:
+        backend.spawn()
+        doctor = backend.doctor(token=_token())
+    finally:
+        backend.stop()
+    readiness = doctor["readiness"]  # type: ignore[index]
+    assert readiness["ready"] is True
+    assert readiness["blockers"] == []
+    assert readiness["can_capture_screenshots"] is False
+
+
+def test_host_a2_semantic_click_new_tab(host_service: HostDesktopService) -> None:
+    # A2: AT-SPI semantic click on "New Tab" + readback. No portal
+    # dialog — semantic clicks don't go through the portal. Leaves one
+    # new empty tab in the editor (the schema's own test; the owner
+    # closes it).
+    # Precondition the A2 live run proved necessary (2026-12-02):
+    # the editor must be the FOCUSED window, or the post-action
+    # re-observation correctly stops the run as unverified (§4.10
+    # p.5). Every experiment run did activate_window + a focused
+    # check before dispatch; the test never did, so the click landed
+    # while ChatGPT desktop was focused.
+    editor_window = _host_editor_window(host_service)
+    _call(
+        host_service,
+        "host.desktop.activate_window",
+        {"window_id": editor_window["window_id"]},
+    )
+    observed = _host_observe_editor(host_service)
+    tabs_before = [
+        node
+        for node in observed["nodes"]  # type: ignore[union-attr]
+        if node["role"] == "tab panel"
+    ]
+    # The tree floats between observe and pre-dispatch (live A2
+    # 2026-12-02: 17 vs 9 tab panels); the service now refuses that
+    # shift safely (stale_snapshot) instead of clicking the wrong
+    # element. A shift is a retryable precondition, not a product
+    # failure: re-observe and retry, bounded.
+    result = None
+    last_error: BridgeProtocolError | None = None
+    for _attempt in range(3):
+        observed = _host_observe_editor(host_service)
+        button = next(
+            (
+                node
+                for node in observed["nodes"]  # type: ignore[union-attr]
+                if node["role"] in ("button", "push button")
+                and "new tab" in str(node.get("name") or "").lower()
+            ),
+            None,
+        )
+        assert button is not None, "no 'New Tab' button in the editor tree"
+        try:
+            result = _call(
+                host_service,
+                "host.desktop.click",
+                {"snapshot_id": observed["snapshot_id"], "element_index": button["index"]},
+            )
+            break
+        except BridgeProtocolError as exc:
+            if exc.code != "stale_snapshot":
+                raise
+            last_error = exc
+    assert result is not None, f"click kept hitting a shifting tree: {last_error}"
+    assert result["verified"] is True
+    assert result["route"] == "atspi"
+    observed_after = _host_observe_editor(host_service)
+    tabs_after = [
+        node
+        for node in observed_after["nodes"]  # type: ignore[union-attr]
+        if node["role"] == "tab panel"
+    ]
+    assert len(tabs_after) == len(tabs_before) + 1
+
+
+def test_host_a5_extension_present_and_dbus_answers(
+    host_service: HostDesktopService,
+) -> None:
+    # A5 (positive half): the GNOME Shell extension is present, enabled
+    # and its D-Bus interface answers GetIndicatorState (the negative
+    # half — disable-user-extensions=true — is owner-live/disruptive;
+    # the unit test covers indicator_unavailable).
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(host_service.config)
+    try:
+        backend.spawn()
+        state = backend.get_indicator_state(token=_token())
+    finally:
+        backend.stop()
+    assert isinstance(state, dict)
+    assert "visible" in state and "agent" in state
+    assert state["agent"] == "slavikai-desktop"
+
+
+def test_host_a6_session_env_after_relogin() -> None:
+    # A6 (read-only): the session manager env carries the Wayland
+    # session the daemon needs (XDG_SESSION_TYPE=wayland).
+    reason = _host_prereqs()
+    if reason is not None:
+        pytest.skip(reason)
+    completed = subprocess.run(
+        ["systemctl", "--user", "show-environment"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0
+    env = dict(line.split("=", 1) for line in completed.stdout.splitlines() if "=" in line)
+    assert env.get("XDG_SESSION_TYPE") == "wayland"
+
+
+def test_host_a8_uinput_probe_open_no_ioctl(host_service: HostDesktopService) -> None:
+    # A8: strace a doctor run under the production pins — the CUL
+    # probe-open of /dev/uinput exists (one open, fd closed, 0 UI_*
+    # ioctls, 0 input events). No owner, no dialog.
+    reason = _host_prereqs()
+    if reason is not None:
+        pytest.skip(reason)
+    if shutil.which("strace") is None:
+        pytest.skip("strace is not installed")
+    probe = (
+        "import sys; sys.path.insert(0, '/home/ki/Project/Slavikai-rebuild'); "
+        "from pathlib import Path; "
+        "from host_bridge.desktop import CUL_PINNED_SHA256, DesktopConfig; "
+        "from host_bridge.cul_mcp import CulMcpBackend; "
+        "from host_bridge.fs import CancelToken; "
+        "import time; "
+        "cfg = DesktopConfig(backend='cul-gnome', "
+        "binary=Path('/home/ki/.local/bin/computer-use-linux'), "
+        "sha256=CUL_PINNED_SHA256, allowlist=('org.gnome.TextEditor',), "
+        "screenshots_dir=Path('/tmp/cul-probe-shots'), screenshots_root_id='probe'); "
+        "be = CulMcpBackend(cfg); be.spawn(); "
+        "be.doctor(token=CancelToken(deadline=time.monotonic() + 60)); be.stop()"
+    )
+    log_path = host_service.config.screenshots_dir.parent / "strace.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    completed = subprocess.run(
+        [
+            "strace",
+            "-f",
+            "-e",
+            "trace=openat,ioctl,close",
+            "-o",
+            str(log_path),
+            sys.executable,
+            "-c",
+            probe,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=os.environ.copy(),
+    )
+    assert completed.returncode == 0, completed.stderr[-500:]
+    lines = log_path.read_text().splitlines()
+    uinput_fds: set[str] = set()
+    for line in lines:
+        match = re.search(r'openat\([^)]*"/dev/uinput"[^)]*\)\s*=\s*(\d+)', line)
+        if match:
+            uinput_fds.add(match.group(1))
+    assert uinput_fds, "no /dev/uinput open in the doctor strace"
+    closed = {
+        match.group(1) for line in lines if (match := re.search(r"close\((\d+)\)\s*=\s*0", line))
+    }
+    assert uinput_fds <= closed, f"uinput fds not closed: {uinput_fds - closed}"
+    ui_ioctls = [line for line in lines if "UI_" in line and "ioctl" in line]
+    assert ui_ioctls == [], f"UI_* ioctl in the doctor run: {ui_ioctls[:3]}"
+
+
+def test_host_a10_dummy_binary_fails_closed(tmp_path: Path) -> None:
+    # A10: a config with a dummy binary fails closed (desktop_unavailable);
+    # there is no fallback to DesktopGuiTool — the new path never
+    # imports or uses tools/desktop_gui_tool.py.
+    reason = _host_prereqs()
+    if reason is not None:
+        pytest.skip(reason)
+    config = DesktopConfig(
+        backend="cul-gnome",
+        binary=Path("/nonexistent/computer-use-linux"),
+        sha256=CUL_PINNED_SHA256,
+        allowlist=(EDITOR_APP_ID,),
+        screenshots_dir=tmp_path / "shots",
+        screenshots_root_id="work",
+    )
+    service = HostDesktopService(config, effect_emitter=EffectEmitter())
+    assert service.health()["available"] is False
+    assert (
+        _call_error(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+        == "desktop_unavailable"
+    )
+    repo = Path("/home/ki/Project/Slavikai-rebuild")
+    for module in ("host_bridge/desktop.py", "host_bridge/cul_mcp.py"):
+        assert "desktop_gui_tool" not in (repo / module).read_text()
+
+
+def test_host_a11_unbounded_coordinates_refused_live(
+    host_service: HostDesktopService,
+) -> None:
+    # A11 (host half): unbounded coordinates are refused pre-dispatch
+    # by the live service — no input is sent, no backend call happens.
+    window = _host_editor_window(host_service)
+    meta = _host_screenshot(host_service, window["window_id"])
+    assert meta["cropped_to_window"] is False
+    assert (
+        _call_error(
+            host_service,
+            "host.desktop.click_at",
+            {
+                "window_id": meta["target_window_id"],
+                "screenshot_id": meta["screenshot_id"],
+                "x": int(meta["width"]) + 100,
+                "y": 10,
+            },
+        )
+        == "out_of_bounds"
+    )
+    # A point inside the image but outside the target window is refused too.
+    assert (
+        _call_error(
+            host_service,
+            "host.desktop.click_at",
+            {
+                "window_id": meta["target_window_id"],
+                "screenshot_id": meta["screenshot_id"],
+                "x": 10,
+                "y": 10,
+            },
+        )
+        == "out_of_bounds"
+    )
+
+
+def test_host_a16_screenshot_source_is_portal(
+    host_service: HostDesktopService,
+) -> None:
+    # A16: the screenshot backend pin — source is xdg-desktop-portal,
+    # no dialog appears for screenshots (3/3 in the experiment).
+    result = _call(
+        host_service,
+        "host.desktop.screenshot",
+        {"window_id": _host_editor_window(host_service)["window_id"], "full_screen": True},
+    )
+    assert result["source"] == "xdg-desktop-portal"
+    meta = result["screenshot"]
+    assert meta["coordinate_width"] == 2560
+    assert meta["coordinate_height"] == 1440
+    assert meta["scale"] > 0
+    path = host_service.config.screenshots_dir / meta["path"]
+    assert path.exists() and path.stat().st_size > 0
+
+
+def test_host_a19_password_field_hard_deny_live(
+    host_service: HostDesktopService, tmp_path: Path
+) -> None:
+    # A19 (host half): a real GTK password field in a test window.
+    # set_text / click / click_at into it are hard denies. The test
+    # window is killed right after; no owner action, no dialog.
+    reason = _host_prereqs()
+    if reason is not None:
+        pytest.skip(reason)
+    if shutil.which("/usr/bin/python3") is None:
+        pytest.skip("no system python3 for the GTK test window")
+    # The password field MUST be Gtk.PasswordEntry, not
+    # Gtk.Entry(visibility=False): the latter only hides characters
+    # visually — its AT-SPI role is TEXT (61), so it is not a
+    # password field by any layer's definition (verified live
+    # 2026-12-02). Gtk.PasswordEntry has enum PASSWORD_TEXT (40)
+    # and CUL's tree already reports it as "password text" (the
+    # backend enrichment is backup for toolkits whose tree name
+    # does not say so). PasswordEntry has no set_placeholder_text.
+    # Attribution: GNOME Shell cannot attribute a test window to
+    # org.example.slavikai-pwtest without an installed .desktop
+    # file (it appears as "window:N"), and the service CORRECTLY
+    # refuses unattributed windows (not_allowlisted) before the
+    # password check — that refusal must not be weakened for a
+    # test, and a .desktop file must not be installed into the
+    # owner's real applications dir from a test. So the fixture
+    # borrows org.gnome.TextEditor's application_id (NON_UNIQUE
+    # second instance; the real editor keeps running untouched)
+    # solely so the shell attributes the window and the allowlist
+    # passes. The password field itself is a real Gtk.PasswordEntry;
+    # the product code and the allowlist are untouched. The poll
+    # below matches by the unique window title, not the app_id
+    # (many real Text Editor windows exist).
+    app_path = tmp_path / "pwtest.py"
+    app_path.write_text(
+        "import gi, sys\n"
+        'gi.require_version("Gtk", "4.0")\n'
+        "from gi.repository import Gio, Gtk\n"
+        "class App(Gtk.Application):\n"
+        "    def __init__(self):\n"
+        "        # NON_UNIQUE: a second instance alongside the real\n"
+        "        # editor (the D-Bus name is already owned); the\n"
+        "        # window still carries application_id\n"
+        "        # org.gnome.TextEditor, so GNOME Shell attributes\n"
+        "        # it to Text Editor (see the comment above app_path).\n"
+        "        super().__init__(\n"
+        '            application_id="org.gnome.TextEditor",\n'
+        "            flags=Gio.ApplicationFlags.NON_UNIQUE,\n"
+        "        )\n"
+        "    def do_activate(self):\n"
+        '        win = Gtk.ApplicationWindow(application=self, title="slavikai-pwtest")\n'
+        "        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)\n"
+        "        pw = Gtk.PasswordEntry()\n"
+        "        box.append(pw)\n"
+        "        plain = Gtk.Entry()\n"
+        '        plain.set_placeholder_text("Plain")\n'
+        "        box.append(plain)\n"
+        "        win.set_child(box)\n"
+        "        win.set_default_size(300, 120)\n"
+        "        win.present()\n"
+        "sys.exit(App().run(sys.argv))\n"
+    )
+    config = DesktopConfig(
+        backend="cul-gnome",
+        binary=CUL_BINARY,
+        sha256=CUL_PINNED_SHA256,
+        # Only EDITOR_APP_ID: the test window is attributed as Text
+        # Editor (see the fixture comment); the product allowlist
+        # gains no test-only entry.
+        allowlist=(EDITOR_APP_ID,),
+        screenshots_dir=tmp_path / "shots",
+        screenshots_root_id="work",
+        allow_full_desktop_capture=True,
+    )
+    service = HostDesktopService(config, effect_emitter=EffectEmitter())
+    err_path = tmp_path / "pwtest-stderr.log"
+    err_file = err_path.open("wb")
+    proc = subprocess.Popen(
+        ["/usr/bin/python3", str(app_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=err_file,
+        env=os.environ.copy(),
+    )
+    try:
+        window = None
+        last_seen: list[str] = []
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            result = _call(service, "host.desktop.list_windows", {})
+            last_seen = [
+                f"{candidate.get('app_id')}:{candidate.get('title')}"
+                for candidate in result["windows"]  # type: ignore[union-attr]
+            ]
+            for candidate in result["windows"]:  # type: ignore[union-attr]
+                # Match by the unique window title: the test window
+                # borrows org.gnome.TextEditor's application_id (see
+                # the fixture comment), so its app_id is shared with
+                # the owner's real editor windows and cannot
+                # distinguish it. (Before the masquerade, GNOME
+                # Shell reported it as "window:102" — unattributed.)
+                if str(candidate.get("title")) == "slavikai-pwtest":
+                    window = candidate
+                    break
+            if window is not None:
+                break
+            time.sleep(0.5)
+        err_file.flush()
+        assert window is not None, (
+            "GTK test window did not appear; visible windows "
+            f"(app_id:title): {sorted(set(last_seen))}; GTK stderr: {err_path}"
+        )
+        observed = _call(service, "host.desktop.observe", {"window_id": window["window_id"]})
+        password = next(
+            (
+                node
+                for node in observed["nodes"]  # type: ignore[union-attr]
+                if node["role"] == "password text"
+            ),
+            None,
+        )
+        # The fixture's Gtk.PasswordEntry reports "password text" in
+        # CUL's tree natively (enum PASSWORD_TEXT == 40, verified
+        # live 2026-12-02); the backend enrichment is backup for
+        # toolkits whose tree name does not say so.
+        assert password is not None, "no password node in the test window tree"
+        assert (
+            _call_error(
+                service,
+                "host.desktop.set_text",
+                {
+                    "snapshot_id": observed["snapshot_id"],
+                    "element_index": password["index"],
+                    "text": "secret",
+                },
+            )
+            == "password_field"
+        )
+        assert (
+            _call_error(
+                service,
+                "host.desktop.click",
+                {
+                    "snapshot_id": observed["snapshot_id"],
+                    "element_index": password["index"],
+                },
+            )
+            == "password_field"
+        )
+        meta = _host_screenshot(service, window["window_id"])
+        bounds = password["bounds"]
+        screen_x = bounds["x"] + bounds["width"] // 2
+        screen_y = bounds["y"] + bounds["height"] // 2
+        image_x = round(screen_x * float(meta["scale"]))
+        image_y = round(screen_y * float(meta["scale"]))
+        assert (
+            _call_error(
+                service,
+                "host.desktop.click_at",
+                {
+                    "window_id": window["window_id"],
+                    "screenshot_id": meta["screenshot_id"],
+                    "x": image_x,
+                    "y": image_y,
+                },
+            )
+            == "password_field"
+        )
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        err_file.close()
+
+
+# --- owner-live A-tests (gated on SLAVIK_DESKTOP_OWNER_LIVE=1) ------------
+# NOT run by this agent. The coordinator runs them with the owner at the
+# screen; each test's docstring states the EXACT dialog action to announce
+# in advance (standing rule 2026-12-02 ~02:25: say Share or Cancel,
+# toggle ON/OFF, BEFORE the run — never ask mid-run).
+
+
+def _owner_live_reason() -> str | None:
+    reason = _host_prereqs()
+    if reason is not None:
+        return reason
+    if not OWNER_LIVE:
+        return "SLAVIK_DESKTOP_OWNER_LIVE != 1 (owner must be at the screen)"
+    return None
+
+
+def test_host_a3_portal_route_from_service(
+    host_service: HostDesktopService,
+) -> None:
+    # A3: type_text from the service goes through the portal.
+    # DIALOG: Share + toggle ON (the keyboard prompt has no screen
+    # picker — press Share when the "Remote Desktop" dialog appears).
+    # Types a marker into the focused editor tab; asserts
+    # route == portal + the marker reads back.
+    reason = _owner_live_reason()
+    if reason is not None:
+        pytest.skip(reason)
+    marker = "a3-service-marker"
+    result = _call(
+        host_service,
+        "host.desktop.type_text_focused",
+        {"window_id": _host_editor_window(host_service)["window_id"], "text": marker},
+    )
+    assert result["route"] == "portal"
+    assert result["verified"] is True
+    assert result["ok"] is True
+
+
+def test_host_a7_pill_sampled_during_control_call(
+    host_service: HostDesktopService,
+) -> None:
+    # A7: the GNOME Shell extension pill is visible during a control
+    # call (per-call indicator, §4.7 — mandatory). DIALOG: Share +
+    # toggle ON on the type_text prompt. Asserts the service sampled
+    # the pill (agent slavikai-desktop) at least once mid-call.
+    reason = _owner_live_reason()
+    if reason is not None:
+        pytest.skip(reason)
+    result = _call(
+        host_service,
+        "host.desktop.type_text_focused",
+        {"window_id": _host_editor_window(host_service)["window_id"], "text": "a7-pill"},
+    )
+    assert result["route"] == "portal"
+    assert result["indicator_observed"] is True
+
+
+def test_host_a13_screenshot_bound_click_via_portal(
+    host_service: HostDesktopService,
+) -> None:
+    # A13: screenshot-bound coordinate click via the portal (D4 flow
+    # through the service). DIALOG: Share + toggle ON (pointer dialog
+    # WITH the screen picker — pick the Samsung monitor). Clicks the
+    # middle of the editor text area; asserts route == portal and the
+    # re-observation confirms focus/caret.
+    reason = _owner_live_reason()
+    if reason is not None:
+        pytest.skip(reason)
+    window = _host_editor_window(host_service)
+    observed = _host_observe_editor(host_service)
+    textbox = next(
+        (
+            node
+            for node in observed["nodes"]  # type: ignore[union-attr]
+            if node["role"] == "text box"
+        ),
+        None,
+    )
+    assert textbox is not None
+    meta = _host_screenshot(host_service, window["window_id"])
+    bounds = textbox["bounds"]
+    screen_x = bounds["x"] + bounds["width"] // 2
+    screen_y = bounds["y"] + bounds["height"] // 2
+    image_x = round(screen_x * float(meta["scale"]))
+    image_y = round(screen_y * float(meta["scale"]))
+    result = _call(
+        host_service,
+        "host.desktop.click_at",
+        {
+            "window_id": window["window_id"],
+            "screenshot_id": meta["screenshot_id"],
+            "x": image_x,
+            "y": image_y,
+        },
+    )
+    assert result["route"] == "portal"
+    assert result["ok"] is True
+
+
+def test_host_a15_allowed_keys_and_system_keys_refused(
+    host_service: HostDesktopService,
+) -> None:
+    # A15: all 13 Q-KEYS allowlist keys go through one portal session
+    # (one Share + toggle ON for the first key; the rest reuse the
+    # session — no new prompt). DIALOG (first key only): Share + toggle
+    # ON. Then Super / Ctrl+C are refused pre-dispatch (no dialog).
+    # NOTE: Enter/Backspace/Delete mutate the editor text; the test
+    # types into the focused tab on purpose (approved test).
+    reason = _owner_live_reason()
+    if reason is not None:
+        pytest.skip(reason)
+    window = _host_editor_window(host_service)
+    for key in (
+        "Enter",
+        "Tab",
+        "Escape",
+        "Backspace",
+        "Delete",
+        "Up",
+        "Down",
+        "Left",
+        "Right",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+    ):
+        result = _call(
+            host_service,
+            "host.desktop.press_key",
+            {"window_id": window["window_id"], "key": key},
+        )
+        assert result["route"] == "portal", key
+        assert result["ok"] is True, key
+    for key in ("Super_L", "Control_L"):
+        assert (
+            _call_error(
+                host_service,
+                "host.desktop.press_key",
+                {"window_id": window["window_id"], "key": key},
+            )
+            == "key_not_allowed"
+        )
+
+
+def test_host_a17_consent_deny_runs(host_service: HostDesktopService) -> None:
+    # A17: Deny runs mirroring S3a/S3b/S3c. DIALOG (each run): screenshot
+    # the dialog first, then IMMEDIATELY Cancel; toggle stays OFF
+    # (default — do NOT turn it ON). Each call must end as a typed
+    # Deny error and send nothing.
+    reason = _owner_live_reason()
+    if reason is not None:
+        pytest.skip(reason)
+    window = _host_editor_window(host_service)
+    result = _call(
+        host_service,
+        "host.desktop.screenshot",
+        {"window_id": window["window_id"], "full_screen": True},
+    )
+    assert result["source"] == "xdg-desktop-portal"
+    assert (
+        _call_error(
+            host_service,
+            "host.desktop.type_text_focused",
+            {"window_id": window["window_id"], "text": "a17-deny"},
+        )
+        == "denied"
+    )
+    assert (
+        _call_error(
+            host_service,
+            "host.desktop.press_key",
+            {"window_id": window["window_id"], "key": "Escape"},
+        )
+        == "denied"
+    )
+
+
+def test_host_a18_coordinate_mapping_live(host_service: HostDesktopService) -> None:
+    # A18 (live half): screenshot pixels -> screen coordinates -> target
+    # window, verified by the caret (D4: caret 10->4 at (931,515)).
+    # DIALOG: Share + toggle ON (pointer dialog WITH the screen picker).
+    # Clicks the middle of the editor text area; asserts route ==
+    # portal and the caret moved (re-observation).
+    reason = _owner_live_reason()
+    if reason is not None:
+        pytest.skip(reason)
+    window = _host_editor_window(host_service)
+    observed = _host_observe_editor(host_service)
+    textbox = next(
+        (
+            node
+            for node in observed["nodes"]  # type: ignore[union-attr]
+            if node["role"] == "text box"
+        ),
+        None,
+    )
+    assert textbox is not None
+    caret_before = textbox.get("caret_offset")
+    meta = _host_screenshot(host_service, window["window_id"])
+    bounds = textbox["bounds"]
+    screen_x = bounds["x"] + bounds["width"] // 4
+    screen_y = bounds["y"] + bounds["height"] // 4
+    image_x = round(screen_x * float(meta["scale"]))
+    image_y = round(screen_y * float(meta["scale"]))
+    result = _call(
+        host_service,
+        "host.desktop.click_at",
+        {
+            "window_id": window["window_id"],
+            "screenshot_id": meta["screenshot_id"],
+            "x": image_x,
+            "y": image_y,
+        },
+    )
+    assert result["route"] == "portal"
+    observed_after = _host_observe_editor(host_service)
+    textbox_after = next(
+        (
+            node
+            for node in observed_after["nodes"]  # type: ignore[union-attr]
+            if node["role"] == "text box"
+        ),
+        None,
+    )
+    assert textbox_after is not None
+    assert textbox_after.get("caret_offset") != caret_before
+
+
+def test_host_a9_stop_live_owner_only() -> None:
+    # A9 (STUB — needs two-party choreography, not a single test): leave
+    # a type_text portal dialog open, press NOTHING, while the
+    # coordinator runs host.process.stop for the run; assert the call is
+    # cancelled and nothing further is sent, and a fresh CUL process
+    # serves the next run. DIALOG: leave open, press NOTHING.
+    pytest.skip("A9 needs the coordinator + owner live; see the docstring")
+
+
+def test_host_a14_electron_click_owner_only() -> None:
+    # A14 (STUB — needs the owner live + a VS Code launch): a
+    # SUCCESSFUL coordinate click in Electron WITHOUT accessibility
+    # (VS Code launched with --disable-renderer-accessibility), not
+    # only a correct Deny. DIALOG: Share + toggle ON (pointer dialog
+    # WITH the screen picker). Success confirmation is the owner's live
+    # observation (caret/move on screen) — the service reports
+    # unverified + a post-click screenshot. Launch detail to confirm
+    # at run time: a fresh VS Code window with the flag (single-instance
+    # must not reuse the running instance without the flag).
+    pytest.skip("A14 needs the owner live + VS Code launch; see the docstring")

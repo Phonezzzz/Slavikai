@@ -50,6 +50,16 @@ EFFECT_KINDS: Final[dict[str, str]] = {
     "host.process.run": "process.run",
     "host.process.kill": "process.kill",
     "host.process.stop": "process.stop",
+    # Hybrid DesktopBackend (E03-T10, schema §4.4): semantic
+    # element invoke is desktop.action (an action on a control),
+    # coordinate click is desktop.click (a pointer click); the
+    # split is what lets an auditor tell them apart in the journal.
+    "host.desktop.click": "desktop.action",
+    "host.desktop.click_at": "desktop.click",
+    "host.desktop.set_text": "desktop.type",
+    "host.desktop.type_text_focused": "desktop.type",
+    "host.desktop.press_key": "desktop.key",
+    "host.desktop.activate_window": "desktop.window",
 }
 
 # Worst-case placeholders for the pre-mutation frame check. The
