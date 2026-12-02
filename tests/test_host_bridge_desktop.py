@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -60,7 +61,12 @@ HOST_TESTS = os.environ.get("SLAVIK_DESKTOP_HOST_TESTS") == "1"
 OWNER_LIVE = os.environ.get("SLAVIK_DESKTOP_OWNER_LIVE") == "1"
 
 EDITOR_APP_ID = "org.gnome.TextEditor"
-VSCODE_APP_ID = "code"
+# The .deb installs com.microsoft.VSCode.desktop, so the window's
+# app_id is com.microsoft.VSCode.desktop and the bare id the service
+# compares against the allowlist is com.microsoft.VSCode. The old
+# "code" value never matched, so every control op on a VS Code window
+# was refused with not_allowlisted (probe 2026-12-02).
+VSCODE_APP_ID = "com.microsoft.VSCode"
 
 
 def _token(seconds: float = 30.0) -> CancelToken:
@@ -2320,6 +2326,103 @@ def _host_observe_editor(service: HostDesktopService) -> dict[str, object]:
     return _call(service, "host.desktop.observe", {"window_id": window["window_id"]})
 
 
+def _host_window_by_id(service: HostDesktopService, window_id: int) -> dict[str, object]:
+    """Re-fetch one window by id from a fresh list_windows."""
+    windows = _call(service, "host.desktop.list_windows", {})["windows"]
+    assert isinstance(windows, list)
+    for window in windows:
+        if not isinstance(window, dict):
+            continue
+        if window.get("window_id") == window_id:
+            return window
+    raise AssertionError(f"window {window_id} disappeared from list_windows")
+
+
+def _host_vscode_window(
+    service: HostDesktopService,
+    before_ids: set[int],
+    proc: subprocess.Popen[bytes],
+    *,
+    timeout: float = 60.0,
+) -> dict[str, object]:
+    """Wait for a NEW VS Code window (launched by this test) to appear
+    in list_windows. Matches by app_id containing "code" (the .deb
+    reports com.microsoft.VSCode.desktop) and a window_id not present
+    before the launch, so a pre-existing owner instance is never
+    mistaken for the test instance. Fails fast if the launcher exits
+    non-zero; the launcher exiting 0 is normal (VS Code daemonizes).
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        windows = _call(service, "host.desktop.list_windows", {})["windows"]
+        assert isinstance(windows, list)
+        for window in windows:
+            if not isinstance(window, dict):
+                continue
+            app_id = window.get("app_id")
+            window_id = window.get("window_id")
+            if (
+                isinstance(window_id, int)
+                and window_id not in before_ids
+                and isinstance(app_id, str)
+                and "code" in app_id.lower()
+            ):
+                return window
+        if proc.poll() is not None and proc.returncode != 0:
+            raise AssertionError(f"VS Code launcher exited early rc={proc.returncode}")
+        time.sleep(2)
+    raise AssertionError("no new VS Code window appeared within 60 s")
+
+
+def _close_vscode_window(
+    service: HostDesktopService,
+    window: dict[str, object] | None,
+    proc: subprocess.Popen[bytes],
+) -> None:
+    """Best-effort teardown for the test-launched VS Code instance:
+    SIGTERM the window pid, wait for the window to disappear, SIGKILL
+    if it lingers; terminate the launcher if it is still alive. Never
+    raises — a teardown failure must not fail the test.
+    """
+    if window is not None:
+        pid = window.get("pid")
+        window_id = window.get("window_id")
+        gone = False
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+            for _ in range(5):
+                time.sleep(2)
+                try:
+                    result = _call(service, "host.desktop.list_windows", {})
+                except Exception:
+                    break
+                windows = result["windows"]
+                assert isinstance(windows, list)
+                present = any(
+                    isinstance(w, dict) and w.get("window_id") == window_id for w in windows
+                )
+                if not present:
+                    gone = True
+                    break
+            if not gone:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=10)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def test_host_a1_doctor_under_service(host_service: HostDesktopService) -> None:
     # A1: doctor under the service. Readiness ready, no blockers;
     # can_capture_screenshots stays False ("unverified" — doctor never
@@ -3014,14 +3117,135 @@ def test_host_a9_stop_live_owner_only() -> None:
     pytest.skip("A9 needs the coordinator + owner live; see the docstring")
 
 
-def test_host_a14_electron_click_owner_only() -> None:
-    # A14 (STUB — needs the owner live + a VS Code launch): a
-    # SUCCESSFUL coordinate click in Electron WITHOUT accessibility
-    # (VS Code launched with --disable-renderer-accessibility), not
-    # only a correct Deny. DIALOG: Share + toggle ON (pointer dialog
-    # WITH the screen picker). Success confirmation is the owner's live
-    # observation (caret/move on screen) — the service reports
-    # unverified + a post-click screenshot. Launch detail to confirm
-    # at run time: a fresh VS Code window with the flag (single-instance
-    # must not reuse the running instance without the flag).
-    pytest.skip("A14 needs the owner live + VS Code launch; see the docstring")
+def test_host_a14_electron_click_owner_only(
+    host_service: HostDesktopService, tmp_path: Path
+) -> None:
+    # A14: a SUCCESSFUL coordinate click in Electron WITHOUT an
+    # accessibility tree (VS Code 1.148.0 launched with
+    # --disable-renderer-accessibility, native Wayland via
+    # --ozone-platform=wayland, temp --user-data-dir), not only a
+    # correct Deny. DIALOG: Share + toggle ON (pointer dialog WITH
+    # the screen picker — pick the Samsung monitor). The click is
+    # confirmed by the focus moving into the VS Code window (the click
+    # lands in the target window) + route == portal; the service's
+    # `verified` flag is reported, not asserted — the 2-node chrome
+    # tree (application + frame) leaves has_tree True, so the service
+    # confirms via the frame node only when it reports focused, and
+    # the test's own focus assertion is the independent confirmation.
+    # The owner also confirms live (the window takes focus on screen).
+    reason = _owner_live_reason()
+    if reason is not None:
+        pytest.skip(reason)
+    code = shutil.which("code") or "/usr/bin/code"
+    if not Path(code).exists():
+        pytest.skip(f"VS Code binary is missing: {code}")
+    user_data_dir = tmp_path / "a14-vscode-ud"
+    test_file = tmp_path / "a14-vscode-test.txt"
+    test_file.write_text("", encoding="utf-8")
+    windows_before = _call(host_service, "host.desktop.list_windows", {})["windows"]
+    assert isinstance(windows_before, list)
+    before_ids: set[int] = set()
+    for w in windows_before:
+        if not isinstance(w, dict):
+            continue
+        wid = w.get("window_id")
+        if isinstance(wid, int):
+            before_ids.add(wid)
+    with open(tmp_path / "a14-vscode.log", "w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [
+                code,
+                "--user-data-dir",
+                str(user_data_dir),
+                "--disable-renderer-accessibility",
+                "--ozone-platform=wayland",
+                "--new-window",
+                str(test_file),
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        window = None
+        try:
+            window = _host_vscode_window(host_service, before_ids, proc)
+            window_id = window["window_id"]
+            assert isinstance(window_id, int)
+            client_type = window["client_type"]
+            assert isinstance(client_type, str)
+            # Native Wayland Electron (gate 1): the portal route is only
+            # guaranteed for wayland windows. If the flag did not take
+            # effect, the test fails (a real setup failure, not a skip).
+            assert client_type == "wayland", (
+                f"VS Code window is client_type={client_type!r}, "
+                "expected 'wayland' (--ozone-platform=wayland did not take effect)"
+            )
+            # No accessibility tree: no text box, no editable element, no
+            # caret anywhere (E2: 2 chrome nodes). has_tree is NOT
+            # asserted — the root 'application' node is not in
+            # CHROME_ROLES, so the service reports has_tree True for the
+            # chrome-only tree.
+            observed = _call(host_service, "host.desktop.observe", {"window_id": window_id})
+            nodes = observed["nodes"]
+            assert isinstance(nodes, list)
+            assert not any(
+                isinstance(node, dict) and node.get("role") == "text box" for node in nodes
+            ), "VS Code has a text box node (accessibility is on?)"
+            assert not any(
+                isinstance(node, dict) and "editable" in (node.get("states") or [])
+                for node in nodes
+            ), "VS Code has an editable node (accessibility is on?)"
+            assert not any(
+                isinstance(node, dict) and node.get("caret_offset") is not None for node in nodes
+            ), "VS Code has a caret node (accessibility is on?)"
+            # Move focus away first (A2's activate_window, no dialog), so
+            # the post-click focus assertion is non-vacuous.
+            editor_window = _host_editor_window(host_service)
+            editor_id = editor_window["window_id"]
+            assert isinstance(editor_id, int)
+            _call(
+                host_service,
+                "host.desktop.activate_window",
+                {"window_id": editor_id},
+            )
+            focused_before = _call(host_service, "host.desktop.focused_window", {})["window"]
+            assert isinstance(focused_before, dict), "no focused window before the click"
+            assert focused_before["window_id"] == editor_id, (
+                "editor did not take focus before the click"
+            )
+            # Fresh screenshot + fresh bounds, then click the window centre.
+            meta = _host_screenshot(host_service, window_id)
+            fresh = _host_window_by_id(host_service, window_id)
+            bounds = fresh["bounds"]
+            assert isinstance(bounds, dict), "VS Code window has no bounds"
+            screen_x = bounds["x"] + bounds["width"] // 2
+            screen_y = bounds["y"] + bounds["height"] // 2
+            scale = meta["scale"]
+            assert isinstance(scale, (int, float))
+            image_x = round(screen_x * scale)
+            image_y = round(screen_y * scale)
+            # Longer token than the 30 s default: the click_at includes a
+            # human portal-dialog wait (Share) AND a post-click
+            # re-observation (A18's token note).
+            result = _call(
+                host_service,
+                "host.desktop.click_at",
+                {
+                    "window_id": window_id,
+                    "screenshot_id": meta["screenshot_id"],
+                    "x": image_x,
+                    "y": image_y,
+                },
+                token=_token(120.0),
+            )
+            assert result["route"] == "portal"
+            assert result["ok"] is True
+            # The click landed in the target window: focus moved into it.
+            focused_after = _call(host_service, "host.desktop.focused_window", {})["window"]
+            assert isinstance(focused_after, dict), "no focused window after the click"
+            assert focused_after["window_id"] == window_id, (
+                f"focus did not move into VS Code after the click: {focused_after['window_id']}"
+            )
+        finally:
+            _close_vscode_window(host_service, window, proc)
+            shutil.rmtree(user_data_dir, ignore_errors=True)
