@@ -48,7 +48,7 @@ from typing import IO, Any, Final
 
 from host_bridge.desktop import DesktopError, HostDesktopService, build_desktop_service
 from host_bridge.diag import HostDiagService
-from host_bridge.effect import EffectEmitter
+from host_bridge.effect import EFFECT_BUILD_FAILED, EFFECT_KINDS, EffectEmitter
 from host_bridge.fs import CancelToken, HostFsService
 from host_bridge.process import HostProcessService, ProcessError, build_process_service
 from host_bridge.protocol import (
@@ -59,6 +59,8 @@ from host_bridge.protocol import (
     CAPABILITY_PROCESS_STOP,
     CAPABILITY_VERSION,
     DESKTOP_CAPABILITIES,
+    DESKTOP_CONTROL_CAPABILITIES,
+    DESKTOP_OBSERVE_CAPABILITIES,
     DIAG_CAPABILITIES,
     FS_CAPABILITIES,
     MAX_FRAME_BYTES,
@@ -528,6 +530,123 @@ class HostBridgeDaemon:
             )
         return result
 
+    def _desktop_availability(self) -> tuple[bool, bool]:
+        """(observe_available, control_available) for the desktop service.
+
+        The service exposes split readiness via
+        ``is_observe_available`` / ``is_control_available``
+        (E03-T10 Codex fix-pass; computed in
+        ``host_bridge/desktop.py`` from the doctor readiness
+        flags). A service without the split methods falls back
+        to the single ``is_available()`` bool for both families,
+        preserving the old hide-everything behaviour.
+        """
+        service = self._desktop_service
+        if service is None:
+            return False, False
+        observe_fn = getattr(service, "is_observe_available", None)
+        control_fn = getattr(service, "is_control_available", None)
+        if callable(observe_fn) and callable(control_fn):
+            try:
+                return bool(observe_fn()), bool(control_fn())
+            except Exception:  # noqa: BLE001 - fall back to the single bool
+                pass
+        available = service.is_available()
+        return available, available
+
+    def _process_stop(self, request: BridgeRequest, token: CancelToken) -> dict[str, object]:
+        """Run-scoped STOP (E03-T10 §4.4) as one accounted operation.
+
+        The desktop backend used to be stopped BEFORE the
+        process-service checks, so a STOP could mutate the
+        desktop and still answer without an effect: with no
+        profiles the bare ``desktop_stop`` result carried no
+        effect block (the recorder stored a real mutation as
+        ``unknown``), and with a failed enforcement probe the
+        ``process_unavailable`` error was classified
+        ``no_effect`` even though the desktop was already
+        stopped. Now no desktop mutation happens before the
+        final response is decided, and every path that does
+        stop the desktop returns a ``process.stop`` effect:
+        - no profiles: the daemon emits the effect itself
+          (frame-budgeted BEFORE the mutation, owner
+          condition 5); no live backend means no mutation
+          and the capability is unknown, as before.
+        - probe failed: the whole STOP is refused before any
+          mutation, so ``process_unavailable`` truthfully
+          means ``no_effect``.
+        - profiles + probe OK: the process service stops
+          first (its refusals happen before the desktop is
+          touched) and emits the effect; the desktop stop
+          then rides on the same answer, best-effort and
+          never masking the process answer, annotated into
+          the effect as ``desktop_stopped``.
+        """
+        if not self._process_service.has_profiles():
+            if self._desktop_service is None:
+                raise UnknownCapabilityError(request.capability, request_id=request.request_id)
+            projection = self._effect_emitter.build_projection(
+                kind=EFFECT_KINDS[CAPABILITY_PROCESS_STOP],
+                principal_id=request.principal_id,
+                run_id=request.run_id,
+                fields={
+                    "run_id": request.run_id,
+                    "processes": [],
+                    "all_final": True,
+                    "desktop_stopped": True,
+                },
+            )
+            projected_result: dict[str, object] = {
+                "run_id": request.run_id,
+                "desktop": {"stopped": True},
+                "effect": projection,
+            }
+            if not self._effect_emitter.frame_fits(projected_result, request.request_id):
+                raise ProcessError(
+                    EFFECT_BUILD_FAILED,
+                    "effect does not fit the response frame budget",
+                    request_id=request.request_id,
+                )
+            desktop_stop = self._desktop_service.stop_run(request.principal_id, request.run_id)
+            if desktop_stop is None:
+                # No live backend: nothing mutated, and the
+                # process API does not exist on this daemon —
+                # unknown, not unavailable.
+                raise UnknownCapabilityError(request.capability, request_id=request.request_id)
+            result = dict(desktop_stop)
+            result["effect"] = self._effect_emitter.finalize(projection)
+            return result
+        if not self._process_service.is_available():
+            raise ProcessError(
+                "process_unavailable",
+                "process execution is unavailable: the enforcement probe failed",
+                request_id=request.request_id,
+            )
+        result = self._process_service.handle(
+            request.capability,
+            request.params,
+            request.request_id,
+            token,
+            principal_id=request.principal_id,
+            run_id=request.run_id,
+        )
+        if self._desktop_service is not None:
+            try:
+                desktop_stop = self._desktop_service.stop_run(request.principal_id, request.run_id)
+            except Exception:  # noqa: BLE001 - best-effort, never masks the answer
+                desktop_stop = None
+            if desktop_stop is not None:
+                result["desktop"] = {"stopped": True}
+                effect = result.get("effect")
+                if isinstance(effect, dict):
+                    # The finalized effect already reserved far
+                    # more frame budget than this flag needs
+                    # (the process.stop projection budgets 64
+                    # placeholder process entries), so annotating
+                    # it cannot overflow the response frame.
+                    effect["desktop_stopped"] = True
+        return result
+
     def _dispatch(self, request: BridgeRequest, token: CancelToken) -> dict[str, object]:
         if request.capability == CAPABILITY_PING:
             return {"pong": True}
@@ -543,12 +662,28 @@ class HostBridgeDaemon:
                 # the enforcement probe failed (or no profiles exist),
                 # the client must not see them at all.
                 capabilities = [c for c in capabilities if c not in PROCESS_CAPABILITIES]
-            if self._desktop_service is None or not self._desktop_service.is_available():
+            if self._desktop_service is None:
                 # Desktop capabilities are hidden, not degraded:
-                # when the desktop section is absent or the CUL
-                # doctor check failed, the client must not see
-                # them at all.
+                # when the desktop section is absent, the client
+                # must not see them at all.
                 capabilities = [c for c in capabilities if c not in DESKTOP_CAPABILITIES]
+            else:
+                # Observe/control readiness is tracked separately
+                # (E03-T10 Codex fix-pass): a control-only blocker
+                # (input, GNOME control extension) hides the
+                # control family but leaves the observe family —
+                # and a separately granted sensitive-read grant —
+                # usable. Each family is hidden only when its own
+                # readiness fails.
+                observe_available, control_available = self._desktop_availability()
+                if not observe_available:
+                    capabilities = [
+                        c for c in capabilities if c not in DESKTOP_OBSERVE_CAPABILITIES
+                    ]
+                if not control_available:
+                    capabilities = [
+                        c for c in capabilities if c not in DESKTOP_CONTROL_CAPABILITIES
+                    ]
             return {
                 "capabilities": capabilities,
                 "roots": self._fs_service.roots_description(),
@@ -565,18 +700,12 @@ class HostBridgeDaemon:
                 run_id=request.run_id,
             )
         if request.capability in PROCESS_CAPABILITIES:
-            # Run-scoped STOP (E03-T10 §4.4): the run's CUL
-            # subprocess is killed with the same stop call.
-            # Best-effort and never masks the process-service
-            # answer; when the process service has no profiles,
-            # a desktop-only stop still answers with the
-            # desktop stop result.
-            desktop_stop: dict[str, object] | None = None
-            if request.capability == CAPABILITY_PROCESS_STOP and self._desktop_service is not None:
-                desktop_stop = self._desktop_service.stop_run(request.principal_id, request.run_id)
+            if request.capability == CAPABILITY_PROCESS_STOP:
+                # Run-scoped STOP (E03-T10 §4.4): one accounted
+                # operation — the process stop and the desktop
+                # stop share a single effect (see _process_stop).
+                return self._process_stop(request, token)
             if not self._process_service.has_profiles():
-                if desktop_stop is not None:
-                    return desktop_stop
                 # No profiles configured: the process API does not
                 # exist on this daemon at all — it is unknown, not
                 # unavailable. (A daemon without profiles must answer
@@ -619,14 +748,26 @@ class HostBridgeDaemon:
             # Hybrid DesktopBackend (E03-T10): unconfigured
             # means the capability does not exist (unknown, not
             # unavailable — same discipline as the process
-            # branch); configured but doctor-failed means a
-            # typed desktop_unavailable, never a degraded answer.
+            # branch); configured but not ready means a typed
+            # desktop_unavailable, never a degraded answer.
+            # Readiness is per-family (observe vs control): a
+            # control-only blocker refuses control calls but
+            # leaves observe (and health, the diagnostic that
+            # reports the blocker) usable.
             if self._desktop_service is None:
                 raise UnknownCapabilityError(request.capability, request_id=request.request_id)
-            if not self._desktop_service.is_available():
+            observe_available, control_available = self._desktop_availability()
+            if request.capability in DESKTOP_CONTROL_CAPABILITIES:
+                if not control_available:
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "desktop control is unavailable: the CUL doctor check failed",
+                        request_id=request.request_id,
+                    )
+            elif not observe_available:
                 raise DesktopError(
                     "desktop_unavailable",
-                    "desktop control is unavailable: the CUL doctor check failed",
+                    "desktop observe is unavailable: the CUL doctor check failed",
                     request_id=request.request_id,
                 )
             return self._desktop_service.handle(

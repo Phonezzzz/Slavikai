@@ -933,3 +933,223 @@ def test_long_dest_path_survives_sanitize_as_preview(recorder: BridgeEffectRecor
     assert isinstance(kept, str)
     assert kept.startswith("nested/nested/nested")
     assert kept.endswith("…[truncated]")
+
+
+# --- E03-T10 Codex fix-pass (P2): record the actual desktop-read scope ---
+# --- focused_window / list_windows / observe result metadata + both
+# --- full-capture flags on screenshot.
+
+
+def _window(
+    window_id: int,
+    app_id: str | None = "org.gnome.TextEditor",
+    *,
+    title: str = "Secret doc title",
+) -> dict[str, object]:
+    return {
+        "window_id": window_id,
+        "app_id": app_id,
+        "title": title,
+        "bounds": {"x": 0, "y": 0, "width": 800, "height": 600},
+        "client_type": "wayland",
+        "backend": "cul",
+        "focused": window_id == 3,
+        "hidden": False,
+        "pid": 1234,
+        "wm_class": "text-editor",
+    }
+
+
+def _stored_params(recorder: BridgeEffectRecorder, seq: int) -> dict[str, object]:
+    record = recorder._store.get_record(seq)
+    assert record is not None
+    params = record["params"]
+    assert isinstance(params, dict)
+    return params
+
+
+def test_screenshot_projection_keeps_both_full_capture_flags(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.screenshot",
+        request_id="req-shot-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 7, "full_screen": True},
+        result={
+            "screenshot": {
+                "screenshot_id": "shot-1",
+                "width": 1280,
+                "height": 720,
+                "coordinate_width": 2560,
+                "coordinate_height": 1440,
+                "scale": 0.5,
+                "source": "xdg-desktop-portal",
+                "bytes": 1234,
+                "sha256": "a" * 64,
+                "root_id": "work",
+                "path": "shots/shot-1",
+                "target_window_id": 7,
+                "cropped_to_window": False,
+            },
+            "cropped_to_window": False,
+            "source": "xdg-desktop-portal",
+        },
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    # Both spellings of the full-capture flag are request metadata: a
+    # full-desktop capture with a window_id must not look window-targeted.
+    assert params["window_id"] == 7
+    assert params["full_screen"] is True
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["screenshot_id"] == "shot-1"
+    assert result["target_window_id"] == 7
+    assert result["cropped_to_window"] is False
+
+
+def test_screenshot_full_desktop_flag_still_projected(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.screenshot",
+        request_id="req-shot-2",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"full_desktop": True},
+        result={
+            "screenshot": {
+                "screenshot_id": "shot-2",
+                "source": "xdg-desktop-portal",
+                "target_window_id": None,
+                "cropped_to_window": False,
+            },
+            "cropped_to_window": False,
+            "source": "xdg-desktop-portal",
+        },
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    assert params["full_desktop"] is True
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["target_window_id"] is None
+
+
+def test_focused_window_records_actual_window_without_title(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.focused_window",
+        request_id="req-fw-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"window": _window(3)},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["window_id"] == 3
+    assert result["app_id"] == "org.gnome.TextEditor"
+    assert result["focused"] is True
+    assert result["client_type"] == "wayland"
+    assert json.dumps(params).find("Secret doc title") == -1
+
+
+def test_focused_window_none_records_no_window(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.focused_window",
+        request_id="req-fw-2",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"window": None},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["window_id"] is None
+
+
+def test_list_windows_records_bounded_window_list_without_titles(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    windows = [_window(i, app_id=f"org.example.App{i}") for i in range(1, 41)]
+    outcome = recorder.record_success(
+        capability="host.desktop.list_windows",
+        request_id="req-lw-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"windows": windows},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["window_count"] == 40
+    listed = result["windows"]
+    assert isinstance(listed, list)
+    assert len(listed) == 32
+    assert listed[0]["window_id"] == 1
+    assert listed[0]["app_id"] == "org.example.App1"
+    assert json.dumps(params).find("Secret doc title") == -1
+
+
+def test_observe_records_actual_window_and_tree_size_without_content(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.observe",
+        request_id="req-obs-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 3},
+        result={
+            "snapshot_id": "snap-1",
+            "app_id": "org.gnome.TextEditor",
+            "window": _window(3),
+            "nodes": [
+                {
+                    "index": 0,
+                    "role": "text box",
+                    "name": "Secret field name",
+                    "text": "TOP-SECRET-TEXT",
+                    "value": "TOP-SECRET-VALUE",
+                }
+            ],
+            "node_count": 1,
+            "truncated": False,
+            "has_tree": True,
+            "tree_scoped": True,
+            "backend": "cul",
+            "screenshot": {
+                "screenshot_id": "shot-9",
+                "source": "xdg-desktop-portal",
+                "target_window_id": 3,
+            },
+        },
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    assert params["window_id"] == 3
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["snapshot_id"] == "snap-1"
+    assert result["app_id"] == "org.gnome.TextEditor"
+    assert result["window_id"] == 3
+    assert result["node_count"] == 1
+    assert result["truncated"] is False
+    assert result["screenshot_id"] == "shot-9"
+    stored = json.dumps(params)
+    assert stored.find("Secret field name") == -1
+    assert stored.find("TOP-SECRET-TEXT") == -1
+    assert stored.find("TOP-SECRET-VALUE") == -1
+    assert stored.find("Secret doc title") == -1

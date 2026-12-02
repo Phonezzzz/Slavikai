@@ -498,3 +498,347 @@ def test_main_exits_nonzero_when_sweep_fails(
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(2.0)
             conn.connect(str(socket_path))
+
+
+# --- E03-T10 Codex fix-pass: desktop STOP as one accounted operation (P1),
+# --- observe/control split readiness (P2). Direct _dispatch with injected
+# --- fake services (no socket, no CUL, no GUI session).
+
+from host_bridge.desktop import DesktopError  # noqa: E402
+from host_bridge.effect import validate_effect_shape  # noqa: E402
+from host_bridge.fs import CancelToken  # noqa: E402
+from host_bridge.process import ProcessError  # noqa: E402
+from host_bridge.protocol import (  # noqa: E402
+    DESKTOP_CONTROL_CAPABILITIES,
+    DESKTOP_OBSERVE_CAPABILITIES,
+    BridgeRequest,
+    UnknownCapabilityError,
+)
+
+
+class _FakeFs:
+    def bind_effect_emitter(self, emitter: object) -> None:
+        self.emitter = emitter
+
+    def roots_description(self) -> list[dict[str, object]]:
+        return []
+
+
+class _FakeDiag:
+    def handle(
+        self,
+        capability: str,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        return {}
+
+
+class _FakeProcess:
+    """Process service stand-in: records call order, returns a canned
+    process.stop answer (with a real-shaped effect) or raises."""
+
+    def __init__(
+        self,
+        *,
+        profiles: bool = True,
+        available: bool = True,
+        handle_error: Exception | None = None,
+    ) -> None:
+        self._profiles = profiles
+        self._available = available
+        self.handle_error = handle_error
+        self.calls: list[str] = []
+
+    def bind_effect_emitter(self, emitter: object) -> None:
+        self.emitter = emitter
+
+    def has_profiles(self) -> bool:
+        return self._profiles
+
+    def is_available(self) -> bool:
+        return self._available
+
+    def profiles_description(self) -> list[dict[str, object]]:
+        return [{"id": "sleep"}] if self._profiles else []
+
+    def handle(
+        self,
+        capability: str,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None = None,
+        run_id: str | None = None,
+    ) -> dict[str, object]:
+        self.calls.append(f"process:{capability}")
+        if self.handle_error is not None:
+            raise self.handle_error
+        return {
+            "run_id": run_id,
+            "processes": [],
+            "all_final": True,
+            "effect": {
+                "seq": 7,
+                "boot_id": "b" * 32,
+                "kind": "process.stop",
+                "at": "2026-12-02T00:00:00+00:00",
+                "principal_id": principal_id,
+                "run_id": run_id,
+                "processes": [],
+                "all_final": True,
+                "mark_set": True,
+            },
+        }
+
+
+class _FakeDesktop:
+    """Desktop service stand-in with split observe/control readiness."""
+
+    def __init__(
+        self,
+        *,
+        live: bool = True,
+        observe: bool = True,
+        control: bool = True,
+        split: bool = True,
+        handle_result: dict[str, object] | None = None,
+    ) -> None:
+        self._live = live
+        self._observe = observe
+        self._control = control
+        self._split = split
+        self.handle_result = handle_result if handle_result is not None else {"windows": []}
+        self.calls: list[str] = []
+        self.stop_calls: list[tuple[str | None, str | None]] = []
+
+    def bind_effect_emitter(self, emitter: object) -> None:
+        self.emitter = emitter
+
+    def is_available(self) -> bool:
+        return self._observe and self._control
+
+    def is_observe_available(self) -> bool:
+        if not self._split:
+            raise AttributeError("no split readiness")
+        return self._observe
+
+    def is_control_available(self) -> bool:
+        if not self._split:
+            raise AttributeError("no split readiness")
+        return self._control
+
+    def probe(self) -> bool:
+        return self.is_available()
+
+    def shutdown(self) -> None:
+        pass
+
+    def stop_run(self, principal_id: str | None, run_id: str | None) -> dict[str, object] | None:
+        self.stop_calls.append((principal_id, run_id))
+        self.calls.append("desktop:stop_run")
+        if not self._live:
+            return None
+        return {"run_id": run_id, "desktop": {"stopped": True}}
+
+    def handle(
+        self,
+        capability: str,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        self.calls.append(f"desktop:{capability}")
+        return dict(self.handle_result)
+
+
+class _FakeDesktopLegacy(_FakeDesktop):
+    """Old-shape service: only the single is_available() bool."""
+
+    def is_observe_available(self) -> bool:  # type: ignore[override]
+        raise AttributeError("legacy service has no split readiness")
+
+    def is_control_available(self) -> bool:  # type: ignore[override]
+        raise AttributeError("legacy service has no split readiness")
+
+
+def _stop_daemon(
+    tmp_path: Path,
+    *,
+    process: _FakeProcess,
+    desktop: _FakeDesktop,
+) -> HostBridgeDaemon:
+    daemon = HostBridgeDaemon(
+        tmp_path / "slavikai" / "host-bridge.sock",
+        fs_service=_FakeFs(),  # type: ignore[arg-type]
+        process_service=process,  # type: ignore[arg-type]
+        diag_service=_FakeDiag(),  # type: ignore[arg-type]
+        desktop_service=desktop,  # type: ignore[arg-type]
+    )
+    return daemon
+
+
+def _request(
+    capability: str,
+    *,
+    request_id: str = "r-1",
+    principal_id: str | None = "owner",
+    run_id: str | None = "run-1",
+    params: dict[str, object] | None = None,
+) -> BridgeRequest:
+    return BridgeRequest(
+        version=1,
+        request_id=request_id,
+        capability=capability,
+        principal_id=principal_id,
+        run_id=run_id,
+        params=params if params is not None else {},
+    )
+
+
+def _dispatch(daemon: HostBridgeDaemon, request: BridgeRequest) -> dict[str, object]:
+    return daemon._dispatch(request, CancelToken())
+
+
+# --- finding 1 (P1): one accounted effect for desktop STOP ---
+
+
+def test_process_stop_no_profiles_desktop_stop_carries_effect(tmp_path: Path) -> None:
+    process = _FakeProcess(profiles=False)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
+    assert result["desktop"] == {"stopped": True}
+    assert desktop.stop_calls == [("owner", "run-1")]
+    effect = result.get("effect")
+    assert isinstance(effect, dict)
+    assert validate_effect_shape(effect) is None
+    assert effect["kind"] == "process.stop"
+    assert effect["run_id"] == "run-1"
+    assert effect.get("desktop_stopped") is True
+
+
+def test_process_stop_probe_failed_does_not_stop_desktop(tmp_path: Path) -> None:
+    process = _FakeProcess(profiles=True, available=False)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    with pytest.raises(ProcessError) as excinfo:
+        _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
+    assert excinfo.value.code == "process_unavailable"
+    assert desktop.stop_calls == []
+
+
+def test_process_stop_invalid_params_does_not_stop_desktop(tmp_path: Path) -> None:
+    process = _FakeProcess(
+        profiles=True,
+        available=True,
+        handle_error=ProcessError("invalid_params", "params.run_id is required"),
+    )
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    with pytest.raises(ProcessError) as excinfo:
+        _dispatch(daemon, _request("host.process.stop", params={}))
+    assert excinfo.value.code == "invalid_params"
+    assert desktop.stop_calls == []
+
+
+def test_process_stop_happy_path_stops_desktop_after_process_effect(
+    tmp_path: Path,
+) -> None:
+    process = _FakeProcess(profiles=True, available=True)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    order: list[str] = []
+    process.calls = order
+    desktop.calls = order
+    result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
+    assert order == ["process:host.process.stop", "desktop:stop_run"]
+    assert result["desktop"] == {"stopped": True}
+    effect = result.get("effect")
+    assert isinstance(effect, dict)
+    assert validate_effect_shape(effect) is None
+    assert effect["kind"] == "process.stop"
+    assert effect["seq"] == 7
+    assert effect.get("desktop_stopped") is True
+
+
+def test_process_stop_no_profiles_no_backend_is_unknown(tmp_path: Path) -> None:
+    process = _FakeProcess(profiles=False)
+    desktop = _FakeDesktop(live=False)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    with pytest.raises(UnknownCapabilityError) as excinfo:
+        _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
+    assert excinfo.value.code == "unknown_capability"
+
+
+# --- finding 2 (P2): observe stays visible when only control is down ---
+
+
+def test_capabilities_keep_observe_when_only_control_unavailable(
+    tmp_path: Path,
+) -> None:
+    desktop = _FakeDesktop(observe=True, control=False)
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("bridge.capabilities"))
+    caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
+    for cap in DESKTOP_OBSERVE_CAPABILITIES:
+        assert cap in caps
+    for cap in DESKTOP_CONTROL_CAPABILITIES:
+        assert cap not in caps
+
+
+def test_capabilities_hide_all_desktop_when_observe_unavailable(
+    tmp_path: Path,
+) -> None:
+    desktop = _FakeDesktop(observe=False, control=False)
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("bridge.capabilities"))
+    caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
+    assert not any(c.startswith("host.desktop.") for c in caps)
+
+
+def test_observe_call_succeeds_when_only_control_unavailable(tmp_path: Path) -> None:
+    desktop = _FakeDesktop(observe=True, control=False, handle_result={"windows": []})
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("host.desktop.list_windows"))
+    assert result == {"windows": []}
+    assert desktop.calls == ["desktop:host.desktop.list_windows"]
+
+
+def test_health_answers_when_only_control_unavailable(tmp_path: Path) -> None:
+    desktop = _FakeDesktop(
+        observe=True,
+        control=False,
+        handle_result={"available": False, "blockers": ["no input"]},
+    )
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("host.desktop.health"))
+    assert result["available"] is False
+
+
+def test_control_call_refused_when_only_control_unavailable(tmp_path: Path) -> None:
+    desktop = _FakeDesktop(observe=True, control=False)
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    with pytest.raises(DesktopError) as excinfo:
+        _dispatch(daemon, _request("host.desktop.click", params={}))
+    assert excinfo.value.code == "desktop_unavailable"
+    assert desktop.calls == []
+
+
+def test_legacy_desktop_service_falls_back_to_single_availability(
+    tmp_path: Path,
+) -> None:
+    desktop = _FakeDesktopLegacy(observe=False, control=False, split=False)
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("bridge.capabilities"))
+    caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
+    assert not any(c.startswith("host.desktop.") for c in caps)
+    with pytest.raises(DesktopError) as excinfo:
+        _dispatch(daemon, _request("host.desktop.list_windows"))
+    assert excinfo.value.code == "desktop_unavailable"

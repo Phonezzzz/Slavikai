@@ -179,7 +179,12 @@ _PARAM_FIELDS: Final[dict[str, tuple[str, ...]]] = {
     "host.desktop.observe": ("app_id", "pid", "window_id", "include_screenshot"),
     "host.desktop.list_windows": (),
     "host.desktop.focused_window": (),
-    "host.desktop.screenshot": ("window_id", "full_desktop"),
+    # Both spellings of the full-capture flag (E03-T10 Codex
+    # fix-pass): screenshot takes either full_desktop or
+    # full_screen, and full_screen=true with a window_id is a
+    # full-desktop capture — projecting only one spelling made it
+    # look like an ordinary window-targeted read.
+    "host.desktop.screenshot": ("window_id", "full_desktop", "full_screen"),
     "host.desktop.health": (),
     "host.desktop.activate_window": ("window_id",),
     "host.desktop.click": ("snapshot_id", "element_index"),
@@ -189,6 +194,13 @@ _PARAM_FIELDS: Final[dict[str, tuple[str, ...]]] = {
     "host.desktop.press_key": ("window_id", "key"),
 }
 _MAX_PARAM_STRING_CHARS: Final[int] = 4096
+# Desktop read-audit (E03-T10 Codex fix-pass): at most this many
+# windows are listed in a list_windows result projection; the full
+# count is always recorded. Window metadata follows
+# WindowInfo.to_audit (id/app/client_type/focused) — titles, pids,
+# bounds and tree content never enter the journal.
+_MAX_RESULT_WINDOWS: Final[int] = 32
+_MAX_RESULT_ID_CHARS: Final[int] = 128
 # sanitize_record's default max_bytes (4 KiB) would truncate a
 # projection with two long paths; the whitelist already bounds
 # the projection (~8.5 KiB worst case), so the regex pass runs
@@ -233,6 +245,9 @@ class BridgeEffectRecorder:
         result: dict[str, object],
     ) -> RecordOutcome:
         effect = result.get("effect")
+        # Desktop reads carry no effect block; their disclosure is
+        # recorded from the result itself (see _project_desktop_result).
+        result_meta = self._project_desktop_result(capability, result)
         if isinstance(effect, dict) and validate_effect_shape(effect) is None:
             expected_kind = EFFECT_KINDS.get(capability)
             if expected_kind is not None and effect.get("kind") == expected_kind:
@@ -248,6 +263,7 @@ class BridgeEffectRecorder:
                     outcome=OUTCOME_EFFECT,
                     error_code=None,
                     unknown_reason=None,
+                    result_meta=result_meta,
                 )
         # No (valid) effect block: the result must prove no
         # mutation happened, or the outcome is unknown.
@@ -264,6 +280,7 @@ class BridgeEffectRecorder:
             outcome=outcome,
             error_code=None,
             unknown_reason=unknown_reason,
+            result_meta=result_meta,
         )
 
     def _classify_success_without_effect(
@@ -512,6 +529,109 @@ class BridgeEffectRecorder:
                 subjects.add(f"window:{window_id}")
         return subjects
 
+    # -- desktop read-audit -------------------------------------------------
+
+    @staticmethod
+    def _window_audit(raw: object) -> dict[str, JSONValue] | None:
+        """Metadata-only window identity (``WindowInfo.to_audit``
+        fields only): no title, pid, bounds or wm_class ever
+        reaches the journal."""
+        if not isinstance(raw, dict):
+            return None
+        window_id = raw.get("window_id")
+        if isinstance(window_id, bool) or not isinstance(window_id, int):
+            return None
+        audit: dict[str, JSONValue] = {"window_id": window_id}
+        app_id = raw.get("app_id")
+        if isinstance(app_id, str):
+            audit["app_id"] = app_id[:_MAX_RESULT_ID_CHARS]
+        focused = raw.get("focused")
+        if isinstance(focused, bool):
+            audit["focused"] = focused
+        client_type = raw.get("client_type")
+        if isinstance(client_type, str):
+            audit["client_type"] = client_type[:_MAX_RESULT_ID_CHARS]
+        return audit
+
+    @classmethod
+    def _project_desktop_result(
+        cls, capability: str, result: dict[str, object]
+    ) -> dict[str, JSONValue] | None:
+        """Bounded metadata of what a desktop READ actually disclosed.
+
+        The params projection only records what was ASKED for; for
+        ``focused_window`` / ``list_windows`` it was empty, and for
+        ``screenshot`` the capture-scope flags alone do not say
+        which window the frame shows. This projection records the
+        resolved window/app ids — never titles, tree names/text,
+        or screenshot bytes — so the read-audit shows the disclosed
+        on-screen content. Non-observe capabilities return None.
+        """
+        if capability == "host.desktop.focused_window":
+            window = result.get("window")
+            if window is None:
+                return {"window_id": None}
+            return cls._window_audit(window)
+        if capability == "host.desktop.list_windows":
+            windows = result.get("windows")
+            if not isinstance(windows, list):
+                return None
+            listed = [
+                audit
+                for item in windows[:_MAX_RESULT_WINDOWS]
+                if (audit := cls._window_audit(item)) is not None
+            ]
+            return {"window_count": len(windows), "windows": listed}
+        if capability == "host.desktop.observe":
+            meta: dict[str, JSONValue] = {}
+            app_id = result.get("app_id")
+            if isinstance(app_id, str):
+                meta["app_id"] = app_id[:_MAX_RESULT_ID_CHARS]
+            window_audit = cls._window_audit(result.get("window"))
+            if window_audit is not None:
+                meta.update(window_audit)
+            snapshot_id = result.get("snapshot_id")
+            if isinstance(snapshot_id, str):
+                meta["snapshot_id"] = snapshot_id[:_MAX_RESULT_ID_CHARS]
+            node_count = result.get("node_count")
+            if isinstance(node_count, int) and not isinstance(node_count, bool):
+                meta["node_count"] = node_count
+            for flag in ("truncated", "tree_scoped", "has_tree"):
+                value = result.get(flag)
+                if isinstance(value, bool):
+                    meta[flag] = value
+            shot = result.get("screenshot")
+            if isinstance(shot, dict):
+                shot_id = shot.get("screenshot_id")
+                if isinstance(shot_id, str):
+                    meta["screenshot_id"] = shot_id[:_MAX_RESULT_ID_CHARS]
+                target = shot.get("target_window_id")
+                if isinstance(target, int) and not isinstance(target, bool):
+                    meta["screenshot_target_window_id"] = target
+                elif target is None:
+                    meta["screenshot_target_window_id"] = None
+            return meta or None
+        if capability == "host.desktop.screenshot":
+            shot_meta: dict[str, JSONValue] = {}
+            shot = result.get("screenshot")
+            if isinstance(shot, dict):
+                shot_id = shot.get("screenshot_id")
+                if isinstance(shot_id, str):
+                    shot_meta["screenshot_id"] = shot_id[:_MAX_RESULT_ID_CHARS]
+                target = shot.get("target_window_id")
+                if isinstance(target, int) and not isinstance(target, bool):
+                    shot_meta["target_window_id"] = target
+                elif target is None:
+                    shot_meta["target_window_id"] = None
+                source = shot.get("source")
+                if isinstance(source, str):
+                    shot_meta["source"] = source[:_MAX_RESULT_ID_CHARS]
+            cropped = result.get("cropped_to_window")
+            if isinstance(cropped, bool):
+                shot_meta["cropped_to_window"] = cropped
+            return shot_meta or None
+        return None
+
     # -- persistence ---------------------------------------------------------
 
     def _project_params(
@@ -566,10 +686,18 @@ class BridgeEffectRecorder:
         outcome: str,
         error_code: str | None,
         unknown_reason: str | None,
+        result_meta: dict[str, JSONValue] | None = None,
     ) -> RecordOutcome:
-        params_json = json.dumps(
-            self._project_params(capability, params), ensure_ascii=False, sort_keys=True
-        )
+        projected = self._project_params(capability, params)
+        if result_meta is not None:
+            # The result projection rides under the "result" key of
+            # the same params_json column (no store schema change):
+            # it is already bounded primitives by construction, and
+            # gets the same defense-in-depth sanitize pass.
+            sanitized_result = sanitize_record(result_meta, max_bytes=_SANITIZE_MAX_BYTES)
+            if isinstance(sanitized_result, dict):
+                projected["result"] = sanitized_result
+        params_json = json.dumps(projected, ensure_ascii=False, sort_keys=True)
         try:
             stored = self._store.record_call(
                 capability=capability,

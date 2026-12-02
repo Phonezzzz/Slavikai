@@ -1,0 +1,563 @@
+"""CulMcpBackend fix-pass tests (E03-T10, PR #213, cul_mcp group).
+
+Covers the three Codex P1 findings owned by this file:
+
+- password-role enrichment is fail-closed: a tree whose text fields
+  could not be enum-checked for PASSWORD_TEXT is refused with
+  ``password_role_unverified`` instead of reaching a control decision
+  with the reported role names;
+- the pinned binary is re-verified (SHA-256 over an open fd) at every
+  spawn and exec'd from that fd with ``fexecve`` — a binary replaced
+  after the daemon started is never executed;
+- ``screenshot`` passes ``raise_window=false`` and refuses an
+  unfocused/hidden target with the typed ``window_not_focused`` error
+  instead of raising the window from an observe-family call.
+
+Unit tests run everywhere (stubbed MCP transport, no CUL, no GUI
+session); they follow the pattern of ``tests/test_host_bridge_desktop.py``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from host_bridge.cul_mcp import _TRAMPOLINE_SRC, CulMcpBackend
+from host_bridge.desktop import (
+    CUL_PINNED_SHA256,
+    CUL_PINNED_VERSION,
+    DesktopConfig,
+    DesktopError,
+)
+from host_bridge.fs import CancelToken
+
+EDITOR_APP_ID = "org.gnome.TextEditor"
+VSCODE_APP_ID = "com.microsoft.VSCode"
+
+# 1x1 transparent PNG (screenshot image block payload).
+_PNG_1X1_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+)
+
+
+@pytest.fixture()
+def config(tmp_path: Path) -> DesktopConfig:
+    return DesktopConfig(
+        backend="cul-gnome",
+        binary=Path("/nonexistent/computer-use-linux"),
+        sha256=CUL_PINNED_SHA256,
+        allowlist=(EDITOR_APP_ID, VSCODE_APP_ID),
+        screenshots_dir=tmp_path / "shots",
+        screenshots_root_id="work",
+        allow_full_desktop_capture=False,
+    )
+
+
+@pytest.fixture()
+def wayland(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+
+
+def _backend_with_config(config: DesktopConfig, *, binary: Path, sha256: str) -> CulMcpBackend:
+    return CulMcpBackend(
+        DesktopConfig(
+            backend=config.backend,
+            binary=binary,
+            sha256=sha256,
+            allowlist=config.allowlist,
+            screenshots_dir=config.screenshots_dir,
+            screenshots_root_id=config.screenshots_root_id,
+            allow_full_desktop_capture=False,
+        )
+    )
+
+
+def _app_state_nodes() -> list[dict[str, object]]:
+    return [
+        {"index": 0, "role": "frame", "name": "Login"},
+        {
+            "index": 1,
+            "role": "text box",
+            "name": "Password",
+            "object_ref": ":1.1/org/test/pw",
+            "parent_index": 0,
+        },
+        {
+            "index": 2,
+            "role": "text box",
+            "name": "Plain",
+            "object_ref": ":1.1/org/test/plain",
+            "parent_index": 0,
+        },
+    ]
+
+
+def _app_state_result(nodes: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "structuredContent": {
+            "accessibility_tree": nodes,
+            "accessibility_tree_raw_count": len(nodes),
+            "snapshot_id": "snap-test-1",
+            "window_context": {"window_id": 1, "app_id": "org.gnome.TextEditor.desktop"},
+            "tree_scoped": True,
+            "backend": "linux-atspi",
+            "message": "ok",
+        }
+    }
+
+
+def _stub_call_tool(
+    backend: CulMcpBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    result: dict[str, object],
+    calls: list[dict[str, object]] | None = None,
+) -> None:
+    monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+
+    def fake_call_tool(
+        name: str, arguments: dict[str, object], *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        if calls is not None:
+            calls.append({"name": name, "arguments": dict(arguments)})
+        assert name == "get_app_state"
+        return result
+
+    monkeypatch.setattr(backend, "_call_tool", fake_call_tool)
+
+
+# --- finding 1: password-role enrichment is fail-closed -------------------
+
+
+def test_get_app_state_refuses_tree_when_a11y_bus_unavailable(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AT-SPI bus down + text fields with refs -> password_role_unverified.
+
+    The early return used to leave the hidden password field with the
+    ordinary role "text box", and the service's name-only check would
+    then permit input into it.
+    """
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    _stub_call_tool(backend, monkeypatch, _app_state_result(_app_state_nodes()))
+    monkeypatch.setattr(backend, "_a11y_bus_address_for", lambda token: None)
+    with pytest.raises(DesktopError) as excinfo:
+        backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    assert excinfo.value.code == "password_role_unverified"
+
+
+def test_get_app_state_refuses_tree_when_role_lookup_fails(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bus answers, but a GetRole lookup fails -> same refusal.
+
+    Sweep of the same class: the per-node ``None`` from ``_atspi_role``
+    used to be silently ignored, node by node.
+    """
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    _stub_call_tool(backend, monkeypatch, _app_state_result(_app_state_nodes()))
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(backend, "_atspi_role", lambda address, ref, token: None)
+    with pytest.raises(DesktopError) as excinfo:
+        backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    assert excinfo.value.code == "password_role_unverified"
+
+
+def test_get_app_state_returns_tree_when_password_roles_verified(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every text node enum-checked: the password node is rewritten, the tree returns."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    _stub_call_tool(backend, monkeypatch, _app_state_result(_app_state_nodes()))
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(
+        backend, "_atspi_role", lambda address, ref, token: 40 if ref.endswith("/pw") else 61
+    )
+    state = backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    nodes = state["nodes"]
+    assert isinstance(nodes, list)
+    assert nodes[1].role == "password text"
+    assert nodes[2].role == "text box"
+
+
+def test_get_app_state_returns_tree_without_text_candidates_when_bus_down(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No text-ish nodes -> nothing to verify, so a down bus does not block observe."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    nodes = [
+        {"index": 0, "role": "frame", "name": "Text Editor"},
+        {"index": 7, "role": "menu bar", "parent_index": 0},
+    ]
+    _stub_call_tool(backend, monkeypatch, _app_state_result(nodes))
+    monkeypatch.setattr(backend, "_a11y_bus_address_for", lambda token: None)
+    state = backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    assert len(state["nodes"]) == 2  # type: ignore[arg-type]
+
+
+def test_enrich_password_roles_reports_unverified_without_bus(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct check: the helper returns False (not a silent skip) without a bus."""
+    from host_bridge.cul_mcp import CulMcpBackend
+    from host_bridge.desktop import TreeNode
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(backend, "_a11y_bus_address_for", lambda token: None)
+    nodes = [TreeNode(index=1, role="text box", name="P", object_ref=":1.1/org/test/pw")]
+    assert backend._enrich_password_roles(nodes, None) is False
+    assert nodes[0].role == "text box"
+
+
+def test_enrich_password_roles_reports_verified_when_all_lookups_succeed(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct check: the helper returns True when every candidate enum was read."""
+    from host_bridge.cul_mcp import CulMcpBackend
+    from host_bridge.desktop import TreeNode
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(
+        backend, "_atspi_role", lambda address, ref, token: 40 if ref.endswith("/pw") else 61
+    )
+    nodes = [
+        TreeNode(index=1, role="text box", name="P", object_ref=":1.1/org/test/pw"),
+        TreeNode(index=2, role="text box", name="T", object_ref=":1.1/org/test/plain"),
+    ]
+    assert backend._enrich_password_roles(nodes, None) is True
+    assert nodes[0].role == "password text"
+    assert nodes[1].role == "text box"
+
+
+# --- finding 2: SHA-256 re-verified at every spawn, exec from the fd -----
+
+
+def test_open_verified_binary_returns_fd_for_matching_hash(
+    config: DesktopConfig, tmp_path: Path
+) -> None:
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"fake-cul-binary")
+    backend = _backend_with_config(
+        config, binary=binary, sha256=hashlib.sha256(b"fake-cul-binary").hexdigest()
+    )
+    fd = backend._open_verified_binary()
+    try:
+        assert os.fstat(fd).st_ino == os.stat(binary).st_ino
+    finally:
+        os.close(fd)
+
+
+def test_open_verified_binary_refuses_mismatched_hash(
+    config: DesktopConfig, tmp_path: Path
+) -> None:
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"fake-cul-binary")
+    backend = _backend_with_config(config, binary=binary, sha256="0" * 64)
+    with pytest.raises(DesktopError) as excinfo:
+        backend._open_verified_binary()
+    assert excinfo.value.code == "desktop_unavailable"
+
+
+def test_open_verified_binary_refuses_missing_binary(config: DesktopConfig) -> None:
+    backend = _backend_with_config(
+        config, binary=Path("/nonexistent/computer-use-linux"), sha256="0" * 64
+    )
+    with pytest.raises(DesktopError) as excinfo:
+        backend._open_verified_binary()
+    assert excinfo.value.code == "desktop_unavailable"
+
+
+def test_spawn_refuses_replaced_binary_without_exec(
+    config: DesktopConfig, tmp_path: Path, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A binary replaced after load (hash mismatch) refuses before any exec.
+
+    The red case for the finding as written: spawn used to exec the
+    file at the saved path without re-checking.
+    """
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"replaced-cul-binary")
+    backend = _backend_with_config(config, binary=binary, sha256="0" * 64)
+
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("Popen must not run for an unverified binary")
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.Popen", _boom)
+    with pytest.raises(DesktopError) as excinfo:
+        backend.spawn()
+    assert excinfo.value.code == "desktop_unavailable"
+
+
+def test_spawn_execs_the_verified_fd(
+    config: DesktopConfig, tmp_path: Path, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spawn passes the verified fd (same inode) to the trampoline via pass_fds."""
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"fake-cul-binary")
+    digest = hashlib.sha256(b"fake-cul-binary").hexdigest()
+    backend = _backend_with_config(config, binary=binary, sha256=digest)
+    seen: dict[str, object] = {}
+
+    class _FakeProc:
+        pid = 4242
+        stdin = io.StringIO()
+        stdout = io.StringIO("")
+        stderr = io.StringIO("")
+
+        def poll(self) -> int:
+            # Already exited: stop() then just reaps it, no kill wait.
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _fake_popen(*args: object, **kwargs: object) -> _FakeProc:
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.Popen", _fake_popen)
+    monkeypatch.setattr(
+        backend,
+        "_call",
+        lambda method, params, **kwargs: {"serverInfo": {"version": CUL_PINNED_VERSION}},
+    )
+    monkeypatch.setattr(backend, "_notify", lambda method, params=None: None)
+    try:
+        backend.spawn()
+    finally:
+        backend.stop()
+    args = seen["args"]
+    assert isinstance(args, tuple)
+    argv = args[0]
+    assert argv[0] == sys.executable
+    assert argv[1] == "-c"
+    assert argv[2] == _TRAMPOLINE_SRC
+    assert argv[3] == str(binary)
+    assert argv[4] == "mcp"
+    assert len(argv) == 6  # the verified fd is argv[5]
+    fd = int(argv[5])
+    kwargs = seen["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["pass_fds"] == (fd,)
+    # The parent copy of the verified fd is closed after spawn (the
+    # child holds its own dup past the exec); that the fd names the
+    # verified inode is proven by test_trampoline_fexecve below.
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_trampoline_fexecve_executes_the_verified_inode(tmp_path: Path) -> None:
+    """The trampoline runs the fd's inode, not the current file at the path.
+
+    The old script is opened + verified, the path is then replaced by
+    rename-over (a CUL update), and the trampoline must still run the
+    OLD inode. Without the fd branch the new script would run.
+    """
+    old = tmp_path / "old.sh"
+    new = tmp_path / "new.sh"
+    path = tmp_path / "bin.sh"
+    old.write_text("#!/bin/sh\necho OLD-INODE-RAN\n", encoding="utf-8")
+    new.write_text("#!/bin/sh\necho NEW-INODE-RAN\n", encoding="utf-8")
+    os.chmod(old, 0o755)
+    os.chmod(new, 0o755)
+    os.link(old, path)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.rename(new, path)  # replace the path with a different inode
+        assert os.stat(path).st_ino != os.fstat(fd).st_ino
+        completed = subprocess.run(
+            [sys.executable, "-c", _TRAMPOLINE_SRC, str(path), "mcp", str(fd)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            pass_fds=(fd,),
+        )
+    finally:
+        os.close(fd)
+    assert completed.returncode == 0, completed.stderr[-500:]
+    assert completed.stdout == "OLD-INODE-RAN\n"
+
+
+def test_trampoline_without_fd_still_execs_by_path() -> None:
+    """No-fd invocation keeps the old behaviour (argv [binary, "mcp"])."""
+    assert "--listen" not in _TRAMPOLINE_SRC
+    completed = subprocess.run(
+        [sys.executable, "-c", _TRAMPOLINE_SRC, "/bin/echo", "mcp"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0
+    assert completed.stdout == "mcp\n"
+
+
+# --- finding 3: screenshot never raises the window ------------------------
+
+
+def _screenshot_result() -> dict[str, object]:
+    caption = {
+        "width": 1920,
+        "height": 1080,
+        "coordinate_width": 1920,
+        "coordinate_height": 1080,
+        "scale": 1.0,
+        "source": "portal",
+        "cropped_to_window": True,
+        "window_title": "Untitled 1 — Text Editor",
+        "format": "png",
+    }
+    return {
+        "content": [
+            {"type": "image", "data": _PNG_1X1_B64, "mimeType": "image/png"},
+            {"type": "text", "text": json.dumps(caption)},
+        ]
+    }
+
+
+def _stub_screenshot_call(
+    backend: CulMcpBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    behaviour: object,
+    calls: list[dict[str, object]] | None = None,
+) -> None:
+    monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+
+    def fake_call_tool(
+        name: str, arguments: dict[str, object], *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        if calls is not None:
+            calls.append({"name": name, "arguments": dict(arguments)})
+        assert name == "screenshot"
+        if isinstance(behaviour, Exception):
+            raise behaviour
+        assert isinstance(behaviour, dict)
+        return behaviour
+
+    monkeypatch.setattr(backend, "_call_tool", fake_call_tool)
+
+
+def test_screenshot_passes_raise_window_false(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A window-targeted screenshot is requested with raise_window=false."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    calls: list[dict[str, object]] = []
+    _stub_screenshot_call(backend, monkeypatch, _screenshot_result(), calls)
+    shot = backend.screenshot(window_id=1)
+    assert calls[0]["arguments"]["raise_window"] is False
+    assert calls[0]["arguments"]["window_id"] == 1
+    assert shot["width"] == 1920
+    assert shot["scale"] == 1.0
+
+
+def test_screenshot_full_screen_without_target_passes_raise_window_false(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full-desktop capture also passes raise_window=false (CUL ignores it without a target)."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    calls: list[dict[str, object]] = []
+    _stub_screenshot_call(backend, monkeypatch, _screenshot_result(), calls)
+    backend.screenshot(full_screen=True)
+    assert calls[0]["arguments"]["raise_window"] is False
+    assert "window_id" not in calls[0]["arguments"]
+
+
+def test_screenshot_unfocused_window_is_typed_window_not_focused(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CUL's raise_window=false refusal surfaces as window_not_focused, not backend_error."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    _stub_screenshot_call(
+        backend,
+        monkeypatch,
+        DesktopError(
+            "backend_error",
+            "tool screenshot failed: raise_window=false requires the requested "
+            "window to already be focused",
+        ),
+    )
+    with pytest.raises(DesktopError) as excinfo:
+        backend.screenshot(window_id=1)
+    assert excinfo.value.code == "window_not_focused"
+
+
+def test_screenshot_hidden_window_is_typed_window_not_focused(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hidden/minimized target is the same typed refusal (it also needs a raise)."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    _stub_screenshot_call(
+        backend,
+        monkeypatch,
+        DesktopError(
+            "backend_error",
+            "tool screenshot failed: the requested window is hidden or minimized",
+        ),
+    )
+    with pytest.raises(DesktopError) as excinfo:
+        backend.screenshot(window_id=1)
+    assert excinfo.value.code == "window_not_focused"
+
+
+def test_screenshot_other_backend_errors_pass_through(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the unfocused/hidden refusal is remapped; other backend errors are untouched."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    _stub_screenshot_call(
+        backend,
+        monkeypatch,
+        DesktopError("backend_error", "tool screenshot failed: portal blew up"),
+    )
+    with pytest.raises(DesktopError) as excinfo:
+        backend.screenshot(window_id=1)
+    assert excinfo.value.code == "backend_error"
+
+
+def test_screenshot_portal_denial_still_denied(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A portal denial keeps its own code (it is not a focus refusal)."""
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    _stub_screenshot_call(
+        backend,
+        monkeypatch,
+        DesktopError("denied", "tool screenshot failed: portal denied the capture"),
+    )
+    with pytest.raises(DesktopError) as excinfo:
+        backend.screenshot(window_id=1)
+    assert excinfo.value.code == "denied"

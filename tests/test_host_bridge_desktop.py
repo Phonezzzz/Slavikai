@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -33,9 +34,13 @@ from core.bridge_effect_recorder import _PARAM_FIELDS, BridgeEffectRecorder
 from host_bridge import client
 from host_bridge.daemon import HostBridgeDaemon
 from host_bridge.desktop import (
+    BACKEND_IDLE_TTL_S,
     CUL_PINNED_SHA256,
+    DEFAULT_ELEVATION_APP_IDS,
     DESKTOP_POLICY_CONTROL,
     DESKTOP_POLICY_OBSERVE,
+    MAX_LIVE_BACKENDS,
+    SCREENSHOT_TTL_S,
     DesktopConfig,
     DesktopError,
     HostDesktopService,
@@ -197,7 +202,21 @@ class FakeBackend:
         }
         self.action_verified: bool | None = None
         self.doctor_result: dict[str, object] = {
-            "readiness": {"ready": True, "blockers": []},
+            # CUL-faithful: a healthy real doctor always reports the
+            # six can_* readiness flags (verified:
+            # /tmp/cul-doctor-stage0.json). The observe/control split
+            # (is_observe_available / is_control_available) reads them;
+            # a doctor without them would report observe down.
+            "readiness": {
+                "ready": True,
+                "blockers": [],
+                "can_register_mcp_tools": True,
+                "can_build_accessibility_tree": True,
+                "can_query_windows": True,
+                "can_focus_apps": True,
+                "can_focus_windows": True,
+                "can_send_development_input": True,
+            },
             "capabilities": {"screenshot": True, "windows": True, "focus": True},
         }
         self.indicator_state: dict[str, object] | Exception = {
@@ -491,12 +510,21 @@ def _call_error(
     capability: str,
     params: dict[str, object],
     *,
+    principal_id: str | None = "owner",
+    run_id: str | None = "run-1",
     token: CancelToken | None = None,
 ) -> str:
     # The shared param helpers raise FsError; the service raises
     # DesktopError — both are BridgeProtocolError with a wire code.
     with pytest.raises(BridgeProtocolError) as excinfo:
-        _call(service, capability, params, token=token)
+        _call(
+            service,
+            capability,
+            params,
+            token=token,
+            principal_id=principal_id,
+            run_id=run_id,
+        )
     return excinfo.value.code
 
 
@@ -937,6 +965,12 @@ def test_click_semantic_verified_and_effect_is_metadata_only(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    # The click must have a real observable effect to confirm: it moves
+    # the caret to the start of the text (Codex #213 wave 1, P2 4764730594
+    # — focus that was already there before the call proves nothing).
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
     result = _call(
         service,
         "host.desktop.click",
@@ -970,6 +1004,12 @@ def test_click_ignores_foreign_tree_in_action_result(
         "snapshot_id": "snap-other",
     }
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    # The click must have a real observable effect to confirm: it moves
+    # the caret to the start of the text (Codex #213 wave 1, P2 4764730594
+    # — focus that was already there before the call proves nothing).
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
     result = _call(
         service,
         "host.desktop.click",
@@ -994,6 +1034,9 @@ def test_click_route_rejection(service: HostDesktopService, fake: FakeBackend) -
         )
         == "route_not_atspi"
     )
+    # A route rejection stops its run (Codex #213 wave 1, P1 4764730586),
+    # so the second rejection needs its own run (same run would fail
+    # as run_stopped before reaching the route assertion).
     fake.routes["click_element"] = "atspi"
     fake.omit_route.add("click_element")
     assert (
@@ -1001,6 +1044,7 @@ def test_click_route_rejection(service: HostDesktopService, fake: FakeBackend) -
             service,
             "host.desktop.click",
             {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+            run_id="run-2",
         )
         == "route_not_atspi"
     )
@@ -1076,6 +1120,14 @@ def test_click_identity_match_ignores_name_change(
     # between observe and dispatch still dispatches.
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
     fake.tree_nodes[1].name = "Text (renamed)"
+    # The click must have a real observable effect to confirm: it moves
+    # the caret to the start of the text (Codex #213 wave 1, P2 4764730594
+    # — focus that was already there before the call proves nothing).
+    # Built from the renamed tree (replace() copies, so the pre-call
+    # tree keeps caret 4 and the rename rides into the re-observation).
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in fake.tree_nodes
+    ]
     result = _call(
         service,
         "host.desktop.click",
@@ -1124,6 +1176,12 @@ def test_click_on_x11_window_is_allowed_via_atspi(
     # windows are allowed for click/set_text (unlike click_at).
     fake.windows = [_window(client_type="x11")]
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    # The click must have a real observable effect to confirm: it moves
+    # the caret to the start of the text (Codex #213 wave 1, P2 4764730594
+    # — focus that was already there before the call proves nothing).
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
     result = _call(
         service,
         "host.desktop.click",
@@ -1222,6 +1280,12 @@ def test_click_at_d4_point_maps_like_the_experiment(
     # A18 (unit half): the D4 experiment point (931,515) screen came
     # from screenshot pixels at scale 0.5 — (465,257) here.
     meta = _screenshot(scoped_service, full_screen=True)
+    # The click must have a real observable effect to confirm (Codex
+    # #213 wave 1, P2 4764730594): the caret moves into the text.
+    # Without it the re-observation polls to the token deadline (30 s).
+    fake.after_action_tree = [
+        replace(node, caret_offset=2) if node.index == 5 else node for node in _tree_nodes()
+    ]
     _call(
         scoped_service,
         "host.desktop.click_at",
@@ -1244,7 +1308,12 @@ def test_click_at_out_of_bounds_refused_before_dispatch(
         )
         == "out_of_bounds"
     )
-    # The window moved after the screenshot: the fresh bounds refuse.
+    # The window moved after the screenshot: the geometry binding
+    # (Codex #213 wave 1, P1 4764730588) refuses with the more precise
+    # stale_screenshot — the fresh bounds no longer equal the bounds
+    # captured at screenshot time — before any point check runs.
+    # (The point would also be outside the moved bounds; the bounds
+    # mismatch is diagnosed first because it is the cause.)
     fake.windows = [_window(bounds={"x": 1000, "y": 1000, "width": 500, "height": 500})]
     assert (
         _call_error(
@@ -1252,7 +1321,7 @@ def test_click_at_out_of_bounds_refused_before_dispatch(
             "host.desktop.click_at",
             {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
         )
-        == "out_of_bounds"
+        == "stale_screenshot"
     )
     assert not any(entry[0] == "click_at" for entry in fake.calls)
 
@@ -1486,6 +1555,12 @@ def test_allowlist_accepts_desktop_suffixed_app_id(
     # (get_app_state needs the suffixed form).
     fake.windows = [_window(app_id="org.gnome.TextEditor.desktop")]
     observed = _call(service, "host.desktop.observe", {"app_id": "org.gnome.TextEditor.desktop"})
+    # The click must have a real observable effect to confirm: it moves
+    # the caret to the start of the text (Codex #213 wave 1, P2 4764730594
+    # — focus that was already there before the call proves nothing).
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
     result = _call(
         service,
         "host.desktop.click",
@@ -1840,6 +1915,13 @@ def test_expected_dialog_wait_does_not_stop_run(
     # decision (the call blocks), it is not stopped; after the grant
     # the call confirms and the run continues.
     meta = _screenshot(scoped_service, full_screen=True)
+    # The click must have a real observable effect to confirm: it moves
+    # the caret to the start of the text (Codex #213 wave 1, P2 4764730594
+    # — focus that was already there before the call proves nothing).
+    # The click at the textbox top-left moves the caret to 0.
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
     fake.block_on = threading.Event()
     outcome: dict[str, object] = {}
 
@@ -1863,10 +1945,16 @@ def test_expected_dialog_wait_does_not_stop_run(
     thread.join(timeout=15.0)
     assert not thread.is_alive()
     assert "error" not in outcome
-    result = outcome["result"]  # type: ignore[assignment]
+    result = outcome["result"]
     assert result["verified"] is True  # type: ignore[index]
     # The run continues: a further control call is accepted.
     observed = _call(scoped_service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    # The follow-up click moves the caret again (0 -> 2); the post
+    # click_at tree already has caret 0, so a new post-action tree
+    # is needed for a real observable change.
+    fake.after_action_tree = [
+        replace(node, caret_offset=2) if node.index == 5 else node for node in fake.tree_nodes
+    ]
     follow_up = _call(
         scoped_service,
         "host.desktop.click",
@@ -2247,12 +2335,873 @@ def test_daemon_desktop_unavailable_when_doctor_fails(
 
 def test_daemon_process_stop_also_stops_desktop(daemon_bridge: Path, fake: FakeBackend) -> None:
     # host.process.stop with no process profiles returns the desktop
-    # stop result when the run has a live CUL backend (§4.4).
+    # stop result when the run has a live CUL backend (§4.4). The
+    # desktop stop is accounted: the answer carries the process.stop
+    # effect (Codex #213 fix-pass: the bare desktop-stop answer left
+    # the recorder storing a real mutation as "unknown").
     _daemon_call(daemon_bridge, "host.desktop.list_windows", run_id="run-9")
     assert fake.spawn_count >= 1
     stopped = client.call(daemon_bridge, "host.process.stop", run_id="run-9")
-    assert stopped == {"run_id": "run-9", "desktop": {"stopped": True}}
+    assert stopped["run_id"] == "run-9"
+    assert stopped["desktop"] == {"stopped": True}
+    effect = stopped["effect"]
+    assert isinstance(effect, dict)
+    assert effect["kind"] == "process.stop"
+    assert effect["run_id"] == "run-9"
+    assert effect["processes"] == []
+    assert effect["all_final"] is True
+    assert effect.get("desktop_stopped") is True
     assert fake.stopped is True
+
+
+# --- Codex #213 fix-pass regressions (groups 1-5) ---------------------------
+
+
+def _desktop_raw(
+    tmp_path: Path,
+    *,
+    screenshots_dir: Path,
+    sha256: str = "0" * 64,
+    elevation: list[str] | None = None,
+) -> dict[str, object]:
+    raw: dict[str, object] = {
+        "backend": "cul-gnome",
+        "binary": str(tmp_path / "cul"),
+        "sha256": sha256,
+        "allowlist": [EDITOR_APP_ID],
+        "screenshots_dir": str(screenshots_dir),
+    }
+    if elevation is not None:
+        raw["elevation_app_ids"] = elevation
+    return raw
+
+
+def _desktop_registry(
+    tmp_path: Path,
+    *,
+    mode: str = "rw",
+    write_excluded: tuple[Path, ...] = (),
+    desktop_raw: dict[str, object] | None = None,
+) -> RootsRegistry:
+    work = tmp_path / "work"
+    (work / "docs").mkdir(parents=True, exist_ok=True)
+    return RootsRegistry(
+        roots=(Root(id="work", path=work.resolve(), mode=mode),),  # type: ignore[arg-type]
+        write_excluded=write_excluded,
+        home=tmp_path.resolve(),
+        desktop_raw=desktop_raw,
+    )
+
+
+def test_elevation_user_list_augments_defaults(tmp_path: Path) -> None:
+    # P1 4764730606: a user elevation_app_ids list AUGMENTS the deny
+    # defaults — it must never be able to open elevation windows.
+    registry = _desktop_registry(tmp_path)
+    work = tmp_path / "work"
+    config = DesktopConfig.from_raw(
+        _desktop_raw(tmp_path, screenshots_dir=work / "shots", elevation=[]),
+        home=tmp_path,
+        registry=registry,
+    )
+    assert config is not None
+    assert set(DEFAULT_ELEVATION_APP_IDS) <= set(config.elevation_app_ids)
+    config2 = DesktopConfig.from_raw(
+        _desktop_raw(
+            tmp_path,
+            screenshots_dir=work / "shots",
+            elevation=["org.example.Elev", "org.gnome.Shell"],
+        ),
+        home=tmp_path,
+        registry=registry,
+    )
+    assert config2 is not None
+    assert "org.example.Elev" in config2.elevation_app_ids
+    assert config2.elevation_app_ids.count("org.gnome.Shell") == 1
+
+
+def test_screenshots_dir_in_readonly_root_refused(tmp_path: Path) -> None:
+    # P2 4764781987: screenshots must land in a writable root.
+    registry = _desktop_registry(tmp_path, mode="ro")
+    with pytest.raises(BridgeConfigError):
+        DesktopConfig.from_raw(
+            _desktop_raw(tmp_path, screenshots_dir=tmp_path / "work" / "shots"),
+            home=tmp_path,
+            registry=registry,
+        )
+
+
+def test_screenshots_dir_in_write_excluded_refused(tmp_path: Path) -> None:
+    # P2 4764781987: a write-excluded prefix is not a screenshots dir,
+    # even inside an otherwise writable root.
+    work = tmp_path / "work"
+    registry = _desktop_registry(tmp_path, write_excluded=(work.resolve() / "shots",))
+    with pytest.raises(BridgeConfigError):
+        DesktopConfig.from_raw(
+            _desktop_raw(tmp_path, screenshots_dir=work / "shots"),
+            home=tmp_path,
+            registry=registry,
+        )
+
+
+def test_screenshot_path_is_relative_to_root(tmp_path: Path, fake: FakeBackend) -> None:
+    # P1 4764782007: the public screenshot path is relative to the
+    # CONTAINING ROOT — a consumer resolving root_id + path must land
+    # on the file, not on screenshots_dir + path (double prefix).
+    work = tmp_path / "work"
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"fake-cul-binary")
+    digest = hashlib.sha256(b"fake-cul-binary").hexdigest()
+    registry = _desktop_registry(
+        tmp_path,
+        desktop_raw=_desktop_raw(tmp_path, screenshots_dir=work / "shots", sha256=digest),
+    )
+    service = build_desktop_service(
+        registry, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    assert service is not None
+    meta = _call(service, "host.desktop.screenshot", {"window_id": 1})["screenshot"]
+    assert isinstance(meta, dict)
+    assert meta["root_id"] == "work"
+    assert meta["path"].startswith("shots/desktop-screenshots/")
+    assert (work / meta["path"]).is_file()
+    assert (work / meta["path"]).read_bytes() == b"fake-jpeg"
+
+
+def test_invalid_screenshot_leaves_no_file(
+    service: HostDesktopService, fake: FakeBackend, config: DesktopConfig
+) -> None:
+    # P2 4764730555: metadata is validated BEFORE the file is written —
+    # an invalid screenshot result must not leave an orphan file.
+    shots_dir = config.screenshots_dir / "desktop-screenshots"
+    before = list(shots_dir.glob("*.jpg")) if shots_dir.exists() else []
+    fake.screenshot_fields = {k: v for k, v in fake.screenshot_fields.items() if k != "scale"}
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "screenshot_failed"
+    after = list(shots_dir.glob("*.jpg")) if shots_dir.exists() else []
+    assert after == before
+
+
+def test_screenshot_ttl_eviction_deletes_file(
+    service: HostDesktopService, config: DesktopConfig
+) -> None:
+    # P2 4764730555: TTL eviction deletes the FILE, not just the registry
+    # entry — otherwise screenshots accumulate on disk forever.
+    meta = _call(service, "host.desktop.screenshot", {"window_id": 1})["screenshot"]
+    assert isinstance(meta, dict)
+    old_sid = str(meta["screenshot_id"])
+    old_file = config.screenshots_dir / meta["path"]
+    assert old_file.is_file()
+    service._screenshots[old_sid].created_at_mono = time.monotonic() - (SCREENSHOT_TTL_S + 1)
+    _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert not old_file.exists()
+    assert old_sid not in service._screenshots
+
+
+def test_screenshot_cap_eviction_deletes_oldest_file(
+    service: HostDesktopService, config: DesktopConfig
+) -> None:
+    # P2 4764730555: past the 32-screenshot cap the OLDEST file is
+    # deleted with its entry (keep-newest-32, not just newest-32-metas).
+    first = _call(service, "host.desktop.screenshot", {"window_id": 1})["screenshot"]
+    assert isinstance(first, dict)
+    first_sid = str(first["screenshot_id"])
+    first_file = config.screenshots_dir / first["path"]
+    assert first_file.is_file()
+    for _ in range(32):
+        _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert not first_file.exists()
+    assert first_sid not in service._screenshots
+    shots_dir = config.screenshots_dir / "desktop-screenshots"
+    assert len(list(shots_dir.glob("*.jpg"))) == 32
+
+
+def test_click_at_refuses_moved_and_resized_window(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764730588: click_at is bound to the screenshot geometry — a
+    # window that moved or resized after the capture refuses with
+    # stale_screenshot even when the point is still inside both bounds.
+    meta = _screenshot(scoped_service, full_screen=True)
+    params = {
+        "window_id": 1,
+        "screenshot_id": meta["screenshot_id"],
+        "x": 200,
+        "y": 200,
+    }
+    fake.windows = [_window(bounds={"x": 100, "y": 100, "width": 2560, "height": 1440})]
+    assert _call_error(scoped_service, "host.desktop.click_at", params) == "stale_screenshot"
+    fake.windows = [_window(bounds={"x": 0, "y": 0, "width": 1280, "height": 720})]
+    assert _call_error(scoped_service, "host.desktop.click_at", params) == "stale_screenshot"
+
+
+def test_click_at_refuses_frame_without_capture_bounds(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764730588: a frame whose capture bounds are unknown (the
+    # backend's list_windows failed at capture time) refuses
+    # fail-closed — the point must never be trusted blindly.
+    meta = _screenshot(scoped_service, full_screen=True)
+    scoped_service._screenshots[str(meta["screenshot_id"])].capture_bounds = {}
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 200,
+                "y": 200,
+            },
+        )
+        == "stale_screenshot"
+    )
+
+
+def test_control_requires_run_attribution(service: HostDesktopService) -> None:
+    # P1 4764730622: a control call without principal + run attribution
+    # is refused before any backend use.
+    assert (
+        _call_error(
+            service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "x"},
+            principal_id=None,
+            run_id=None,
+        )
+        == "missing_run_attribution"
+    )
+    # Observe without attribution still works (read-only, shared backend).
+    observed = _call(
+        service,
+        "host.desktop.observe",
+        {"app_id": EDITOR_APP_ID},
+        principal_id=None,
+        run_id=None,
+    )
+    assert observed["snapshot_id"]
+
+
+def test_desktop_error_carries_request_id(service: HostDesktopService) -> None:
+    # P1 4764782016: a DesktopError raised through handle() is bound to
+    # the request that caused it (the daemon journals by request_id).
+    with pytest.raises(DesktopError) as excinfo:
+        service.handle(
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "x"},
+            "test-1",
+            _token(),
+            principal_id=None,
+            run_id=None,
+        )
+    assert excinfo.value.code == "missing_run_attribution"
+    assert excinfo.value.request_id == "test-1"
+
+
+def test_unknown_capability_error_carries_request_id(
+    service: HostDesktopService,
+) -> None:
+    # P1 4764782016: the unknown_capability error carries request_id too.
+    with pytest.raises(BridgeProtocolError) as excinfo:
+        service.handle(
+            "host.desktop.nope",
+            {},
+            "test-1",
+            _token(),
+            principal_id="owner",
+            run_id="run-1",
+        )
+    assert excinfo.value.code == "unknown_capability"
+    assert excinfo.value.request_id == "test-1"
+
+
+def test_read_app_state_rejects_mismatched_window(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764730613: the window the backend returns must be the window
+    # that was requested — a backend that resolves a different window
+    # (stale focus, app-level resolve) must not silently retarget the op.
+    original = fake.get_app_state
+
+    def mismatched_window(**kwargs: object) -> dict[str, object]:
+        state = original(**kwargs)  # type: ignore[arg-type]
+        state["window"] = _window(window_id=99, app_id=EDITOR_APP_ID)
+        return state
+
+    fake.get_app_state = mismatched_window  # type: ignore[method-assign]
+    assert _call_error(service, "host.desktop.observe", {"window_id": 1}) == "window_mismatch"
+
+    def mismatched_app(**kwargs: object) -> dict[str, object]:
+        state = original(**kwargs)  # type: ignore[arg-type]
+        state["app_id"] = "org.other.App"
+        return state
+
+    fake.get_app_state = mismatched_app  # type: ignore[method-assign]
+    assert (
+        _call_error(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID}) == "window_mismatch"
+    )
+
+
+def test_observe_with_missing_window_succeeds(
+    service: HostDesktopService,
+) -> None:
+    # P1 4764730613, the other side: a missing window (None) is NOT a
+    # mismatch — _reobserve detects a missing window as window_changed,
+    # and observe itself must not raise for it.
+    observed = _call(service, "host.desktop.observe", {"window_id": 99})
+    assert observed["snapshot_id"]
+    assert observed["window"] is None
+
+
+def test_idle_backends_are_reaped(service: HostDesktopService, fake: FakeBackend) -> None:
+    # P1 4764730628: a backend idle past BACKEND_IDLE_TTL_S is reaped on
+    # the next create — a finished run's backend does not live forever.
+    _call(service, "host.desktop.list_windows", {}, run_id="run-1")
+    assert fake.spawn_count == 1
+    service._backend_last_used[("owner", "run-1")] = time.monotonic() - (BACKEND_IDLE_TTL_S + 1)
+    _call(service, "host.desktop.list_windows", {}, run_id="run-2")
+    assert fake.spawn_count == 2
+    assert ("owner", "run-1") not in service._backends
+    # The reaped run spawns fresh on its next use.
+    _call(service, "host.desktop.list_windows", {}, run_id="run-1")
+    assert fake.spawn_count == 3
+
+
+def test_backend_cap_evicts_lru_idle_backend(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764730628: at the cap, the LRU backend idle past the grace is
+    # evicted for the new run — the live set stays bounded at 16.
+    for i in range(MAX_LIVE_BACKENDS):
+        _call(service, "host.desktop.list_windows", {}, run_id=f"run-{i}")
+    assert fake.spawn_count == MAX_LIVE_BACKENDS
+    now = time.monotonic()
+    for i in range(MAX_LIVE_BACKENDS):
+        # run-0 oldest, run-15 newest; all past the grace, none past TTL.
+        service._backend_last_used[("owner", f"run-{i}")] = now - (
+            BACKEND_IDLE_TTL_S - i * 10 - 100
+        )
+    _call(service, "host.desktop.list_windows", {}, run_id="run-16")
+    assert fake.spawn_count == MAX_LIVE_BACKENDS + 1
+    assert len(service._backends) == MAX_LIVE_BACKENDS
+    assert ("owner", "run-0") not in service._backends
+    assert ("owner", "run-16") in service._backends
+
+
+def test_backend_cap_refuses_when_no_idle_backend(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764730628: at the cap with no backend idle past the grace,
+    # the 17th run is refused fail-closed (too_many_backends), never
+    # silently unbounded.
+    for i in range(MAX_LIVE_BACKENDS):
+        _call(service, "host.desktop.list_windows", {}, run_id=f"run-{i}")
+    assert (
+        _call_error(service, "host.desktop.list_windows", {}, run_id="run-16")
+        == "too_many_backends"
+    )
+
+
+def test_backend_for_control_refuses_stopped_run(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764782001: a control fetch after a concurrent STOP refuses
+    # INSIDE _backend_for (under the lock) — no backend is created
+    # after the stop. A read fetch still works (the run's final state
+    # stays observable); a later control call still fails, from
+    # _pre_dispatch.
+    _call(service, "host.desktop.list_windows", {}, run_id="run-1")
+    assert fake.spawn_count == 1
+    service.stop_run("owner", "run-1")
+    with pytest.raises(DesktopError) as excinfo:
+        service._backend_for("owner", "run-1", for_control=True)
+    assert excinfo.value.code == "run_stopped"
+    assert fake.spawn_count == 1
+    backend = service._backend_for("owner", "run-1")
+    assert backend is fake
+    assert (
+        _call_error(
+            service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "x"},
+        )
+        == "run_stopped"
+    )
+
+
+# --- Codex #213 fix-pass regressions (groups 3/6/7) ------------------------
+
+
+def test_portal_deny_stops_run(service: HostDesktopService, fake: FakeBackend) -> None:
+    # P1 4764730582: a portal Deny ends the run — a second control call
+    # on the same run is refused as run_stopped, not denied again.
+    fake.action_extra = {
+        "ok": False,
+        "message": (
+            "Input was not sent because the remote desktop portal could "
+            "not start; input was not replayed through ydotool: "
+            "RemoteDesktop Start denied or cancelled with response code 1"
+        ),
+    }
+    _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "x"},
+        )
+        == "denied"
+    )
+    assert (
+        _call_error(
+            service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "y"},
+        )
+        == "run_stopped"
+    )
+    # A fresh run is NOT stopped: a forbidden key is refused as
+    # key_not_allowed (pre-dispatch), not run_stopped.
+    fake.action_extra = {}
+    assert (
+        _call_error(
+            service,
+            "host.desktop.press_key",
+            {"window_id": 1, "key": "Super_L"},
+            run_id="run-2",
+        )
+        == "key_not_allowed"
+    )
+
+
+def test_route_rejection_stops_run(service: HostDesktopService, fake: FakeBackend) -> None:
+    # P1 4764730586: an unexpected route ends the run (same choke point
+    # as Deny) — a second control call on the same run is run_stopped.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.routes["click_element"] = "xdotool"
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "route_not_atspi"
+    )
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+
+
+def test_indicator_visible_wrong_agent_refused(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764730546: when a pill IS visible it must name THIS agent — a
+    # pill from another agent's event must not satisfy the check.
+    fake.indicator_state = {
+        "visible": True,
+        "agent": "someone-else",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "indicator_unavailable"
+    )
+
+
+def test_indicator_malformed_state_refused(service: HostDesktopService, fake: FakeBackend) -> None:
+    # P1 4764730546: a state without "visible", or with a non-bool
+    # visible flag, is not a well-formed indicator — refuse.
+    fake.indicator_state = {"agent": "slavikai-desktop", "tool": "click"}
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "indicator_unavailable"
+    )
+    fake.indicator_state = {
+        "visible": "yes",
+        "agent": "slavikai-desktop",
+        "tool": "click",
+    }
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "indicator_unavailable"
+    )
+
+
+def test_indicator_hidden_passes_precheck(service: HostDesktopService, fake: FakeBackend) -> None:
+    # P1 4764730546: a hidden pill is NORMAL (the extension auto-hides
+    # it 8 s after an event) — the pre-call check proves the mechanism
+    # answers, and the call proceeds past it (here to an honest
+    # UNVERIFIED: the click targets the already-focused textbox and
+    # changes nothing).
+    fake.indicator_state = {
+        "visible": False,
+        "agent": "slavikai-desktop",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+
+
+def test_indicator_visible_wrong_tool_passes_precheck(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764730546 AS WRITTEN is a false positive on the op match: the
+    # pill at pre-call time shows the LAST tool that emitted an event,
+    # never the op about to run (CUL server.rs:943/:2084 — the action's
+    # event is emitted only when the action executes). Requiring
+    # tool == op pre-call would refuse legitimate calls whose
+    # pre-dispatch screenshot happened within the last 8 s. The op
+    # match belongs to the sampler DURING the call. A type_text call
+    # whose pill still shows the previous "click" must proceed past the
+    # check (here to an honest UNVERIFIED — the fake changes nothing).
+    fake.indicator_state = {
+        "visible": True,
+        "agent": "slavikai-desktop",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    result = _call(
+        service,
+        "host.desktop.type_text_focused",
+        {"window_id": 1, "text": "z"},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    # The sampler never saw the current op during the call, so the pill
+    # was not observed for THIS op — recorded, not a failure.
+    assert result["indicator_observed"] is False
+
+
+def test_click_unverified_when_already_focused_and_nothing_changes(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P2 4764730594: focus that was already there before the call proves
+    # nothing — a click on the already-focused textbox with no other
+    # observable change is UNVERIFIED, never success.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+
+
+def test_click_verified_when_focus_moves(service: HostDesktopService, fake: FakeBackend) -> None:
+    # P2 4764730594, the positive: the same click with focus genuinely
+    # moving to the clicked element verifies. Node 6 has no
+    # click-equivalent AT-SPI action in the default tree (live A2: such
+    # a click is refused pre-dispatch), so the fixture gives it one.
+    fake.tree_nodes = [
+        replace(node, actions=("click",)) if node.index == 6 else node for node in _tree_nodes()
+    ]
+    fake.after_action_tree = [
+        replace(node, states=("focused", "editable"))
+        if node.index == 6
+        else (replace(node, states=("editable",)) if node.index == 5 else node)
+        for node in fake.tree_nodes
+    ]
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 6},
+    )
+    assert result["verified"] is True
+
+
+def test_type_text_unverified_without_caret_baseline(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P2 4764781994: with no caret baseline the expected text is None —
+    # a substring of the existing text must NOT count as confirmation.
+    # (The old code fell back to `typed in text` and would confirm
+    # typing "ell" into a box already containing "hello".)
+    fake.tree_nodes = [
+        replace(node, caret_offset=None) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    result = _call(
+        service,
+        "host.desktop.type_text_focused",
+        {"window_id": 1, "text": "ell"},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+
+
+def test_indicator_sampler_observes_matching_tool(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764730546: during the call the pill must show the CURRENT op
+    # — the sampler (0.5 s poll) records indicator_observed=True when
+    # the pill names our agent and the "click" tool while click_at runs.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    fake.indicator_state = {
+        "visible": True,
+        "agent": "slavikai-desktop",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    fake.block_on = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = _call(
+                scoped_service,
+                "host.desktop.click_at",
+                {
+                    "window_id": 1,
+                    "screenshot_id": meta["screenshot_id"],
+                    "x": 100,
+                    "y": 100,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    time.sleep(1.2)
+    assert thread.is_alive()
+    fake.block_on.set()
+    thread.join(timeout=15.0)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+    result = outcome["result"]
+    assert result["verified"] is True  # type: ignore[index]
+    assert result["indicator_observed"] is True  # type: ignore[index]
+
+
+def test_indicator_sampler_mismatch_is_recorded_not_fatal(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # P1 4764730546: a pill showing a DIFFERENT tool during the call is
+    # recorded as indicator_observed=False — sampling is best-effort
+    # and never fails the call; the click is still judged by
+    # re-observation.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    fake.indicator_state = {
+        "visible": True,
+        "agent": "slavikai-desktop",
+        "tool": "type_text",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    fake.block_on = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = _call(
+                scoped_service,
+                "host.desktop.click_at",
+                {
+                    "window_id": 1,
+                    "screenshot_id": meta["screenshot_id"],
+                    "x": 100,
+                    "y": 100,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    time.sleep(1.2)
+    assert thread.is_alive()
+    fake.block_on.set()
+    thread.join(timeout=15.0)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+    result = outcome["result"]
+    assert result["verified"] is True  # type: ignore[index]
+    assert result["indicator_observed"] is False  # type: ignore[index]
+
+
+# --- Codex #213 fix-pass regressions (group 9: DOT A14 points) --------------
+
+
+def _fake_proc(tmp_path: Path, entries: dict[int, tuple[bytes, int]]) -> Path:
+    """Fake /proc tree: pid -> (cmdline bytes, ppid)."""
+    proc_root = tmp_path / "proc"
+    for pid, (cmdline, ppid) in entries.items():
+        pid_dir = proc_root / str(pid)
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "cmdline").write_bytes(cmdline)
+        (pid_dir / "status").write_text(f"Name:\tcode\nPPid:\t{ppid}\n", encoding="utf-8")
+    return proc_root
+
+
+def test_vscode_pid_matches_user_data_dir_direct(tmp_path: Path) -> None:
+    # The test instance's own cmdline carries the temp --user-data-dir.
+    ud = tmp_path / "a14-vscode-ud"
+    proc_root = _fake_proc(
+        tmp_path,
+        {1234: (b"code\0--user-data-dir\0" + str(ud).encode() + b"\0", 1)},
+    )
+    assert _vscode_pid_matches_user_data_dir(1234, ud, _proc_root=proc_root) is True
+
+
+def test_vscode_pid_matches_user_data_dir_owner(tmp_path: Path) -> None:
+    # The owner's VS Code (a different user-data-dir) never matches.
+    ud = tmp_path / "a14-vscode-ud"
+    proc_root = _fake_proc(
+        tmp_path,
+        {3000: (b"/usr/share/code/code\0--new-window\0", 1)},
+    )
+    assert _vscode_pid_matches_user_data_dir(3000, ud, _proc_root=proc_root) is False
+
+
+def test_vscode_pid_matches_user_data_dir_ancestor(tmp_path: Path) -> None:
+    # The window pid is a child (renderer): its own cmdline is clean,
+    # but its parent's cmdline carries the temp --user-data-dir.
+    ud = tmp_path / "a14-vscode-ud"
+    proc_root = _fake_proc(
+        tmp_path,
+        {
+            1234: (b"code\0--user-data-dir\0" + str(ud).encode() + b"\0", 1),
+            2000: (b"code\0--type=renderer\0", 1234),
+        },
+    )
+    assert _vscode_pid_matches_user_data_dir(2000, ud, _proc_root=proc_root) is True
+
+
+def test_vscode_pid_matches_user_data_dir_missing_pid(tmp_path: Path) -> None:
+    # A missing pid (or an unreadable /proc entry) never matches.
+    ud = tmp_path / "a14-vscode-ud"
+    proc_root = _fake_proc(tmp_path, {})
+    assert _vscode_pid_matches_user_data_dir(9999, ud, _proc_root=proc_root) is False
+
+
+def test_host_vscode_window_ignores_owner_window(
+    tmp_path: Path, service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT finding, selection level: with the owner's VS Code window AND
+    # the test instance both present, only the test instance is returned.
+    ud = tmp_path / "a14-vscode-ud"
+    proc_root = _fake_proc(
+        tmp_path,
+        {
+            1234: (b"code\0--user-data-dir\0" + str(ud).encode() + b"\0", 1),
+            3000: (b"/usr/share/code/code\0--new-window\0", 1),
+        },
+    )
+    fake.windows = [
+        _window(window_id=2, app_id="com.microsoft.VSCode", pid=3000),
+        _window(window_id=3, app_id="com.microsoft.VSCode", pid=1234),
+    ]
+    launcher = subprocess.Popen(["true"])
+    launcher.wait()
+    window = _host_vscode_window(
+        service,
+        {1},
+        launcher,
+        user_data_dir=ud,
+        _proc_root=proc_root,
+    )
+    assert window["window_id"] == 3
+
+
+def test_close_vscode_window_never_kills_non_matching_pid(
+    tmp_path: Path, service: HostDesktopService
+) -> None:
+    # DOT finding, teardown level: a window whose pid does not belong
+    # to the test process tree is left alone (the owner's session).
+    victim = subprocess.Popen(["sleep", "30"])
+    launcher = subprocess.Popen(["true"])
+    launcher.wait()
+    try:
+        _close_vscode_window(
+            service,
+            {"pid": victim.pid, "window_id": 1},
+            launcher,
+            user_data_dir=tmp_path / "a14-vscode-ud",
+            _proc_root=tmp_path / "proc",  # does not exist: no match
+        )
+        assert victim.poll() is None
+    finally:
+        victim.terminate()
+        victim.wait(timeout=5)
+
+
+def test_close_vscode_window_kills_matching_pid(
+    tmp_path: Path, service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # The positive: a process whose cmdline carries the temp
+    # --user-data-dir IS killed (real /proc, real SIGTERM).
+    ud = tmp_path / "a14-vscode-ud"
+    ud.mkdir()
+    victim = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+            "--user-data-dir",
+            str(ud),
+        ]
+    )
+    launcher = subprocess.Popen(["true"])
+    launcher.wait()
+    fake.windows = []
+    try:
+        _close_vscode_window(
+            service,
+            {"pid": victim.pid, "window_id": 1},
+            launcher,
+            user_data_dir=ud,
+        )
+        assert victim.poll() is not None
+    finally:
+        if victim.poll() is None:
+            victim.terminate()
+            victim.wait(timeout=5)
 
 
 # --- host-only (A1-A19): skipped unless SLAVIK_DESKTOP_HOST_TESTS=1 --------
@@ -2312,6 +3261,16 @@ def _host_screenshot(service: HostDesktopService, window_id: int) -> dict[str, o
     return result["screenshot"]  # type: ignore[no-any-return]
 
 
+def _host_full_desktop_screenshot(service: HostDesktopService) -> dict[str, object]:
+    """Full-desktop frame (gate-3 scope is in the host config). Unlike
+    _host_screenshot it names NO target window, so CUL raises nothing —
+    the focus baseline for A14 holds (DOT finding: a window-targeted
+    screenshot of an unfocused window raises it before the click, so
+    the post-click focus assertion could not prove the click)."""
+    result = _call(service, "host.desktop.screenshot", {"full_desktop": True})
+    return result["screenshot"]  # type: ignore[no-any-return]
+
+
 def _host_editor_window(service: HostDesktopService) -> dict[str, object]:
     result = _call(service, "host.desktop.list_windows", {})
     for window in result["windows"]:  # type: ignore[union-attr]
@@ -2338,19 +3297,60 @@ def _host_window_by_id(service: HostDesktopService, window_id: int) -> dict[str,
     raise AssertionError(f"window {window_id} disappeared from list_windows")
 
 
+def _vscode_pid_matches_user_data_dir(
+    pid: int, user_data_dir: Path, *, _proc_root: Path = Path("/proc")
+) -> bool:
+    """True when pid is the test-launched VS Code (or its descendant):
+    its own cmdline, or an ancestor's (up to 8 levels), contains the
+    temp --user-data-dir. False on any read failure or a missing pid —
+    never guess (DOT finding on A14: teardown must not kill the owner's
+    session — VS Code's main process is shared per user-data-dir, so an
+    app_id/window match alone cannot prove ownership)."""
+    target = str(user_data_dir).encode()
+    current = pid
+    for _ in range(8):
+        try:
+            cmdline = (_proc_root / str(current) / "cmdline").read_bytes()
+        except OSError:
+            return False
+        if target in cmdline:
+            return True
+        try:
+            status = (_proc_root / str(current) / "status").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        ppid: int | None = None
+        for line in status.splitlines():
+            if line.startswith("PPid:"):
+                try:
+                    ppid = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    return False
+                break
+        if ppid is None or ppid <= 0:
+            return False
+        current = ppid
+    return False
+
+
 def _host_vscode_window(
     service: HostDesktopService,
     before_ids: set[int],
     proc: subprocess.Popen[bytes],
     *,
+    user_data_dir: Path,
     timeout: float = 60.0,
+    _proc_root: Path = Path("/proc"),
 ) -> dict[str, object]:
     """Wait for a NEW VS Code window (launched by this test) to appear
     in list_windows. Matches by app_id containing "code" (the .deb
     reports com.microsoft.VSCode.desktop) and a window_id not present
-    before the launch, so a pre-existing owner instance is never
-    mistaken for the test instance. Fails fast if the launcher exits
-    non-zero; the launcher exiting 0 is normal (VS Code daemonizes).
+    before the launch — AND the window's pid must belong to the
+    test-launched process tree (its cmdline carries the temp
+    --user-data-dir; DOT finding on A14). A window whose pid does not
+    match is skipped: if the owner opens his own VS Code mid-test, it
+    is never selected. Fails fast if the launcher exits non-zero; the
+    launcher exiting 0 is normal (VS Code daemonizes).
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -2361,11 +3361,14 @@ def _host_vscode_window(
                 continue
             app_id = window.get("app_id")
             window_id = window.get("window_id")
+            pid = window.get("pid")
             if (
                 isinstance(window_id, int)
                 and window_id not in before_ids
                 and isinstance(app_id, str)
                 and "code" in app_id.lower()
+                and isinstance(pid, int)
+                and _vscode_pid_matches_user_data_dir(pid, user_data_dir, _proc_root=_proc_root)
             ):
                 return window
         if proc.poll() is not None and proc.returncode != 0:
@@ -2378,17 +3381,30 @@ def _close_vscode_window(
     service: HostDesktopService,
     window: dict[str, object] | None,
     proc: subprocess.Popen[bytes],
+    *,
+    user_data_dir: Path,
+    _proc_root: Path = Path("/proc"),
 ) -> None:
     """Best-effort teardown for the test-launched VS Code instance:
     SIGTERM the window pid, wait for the window to disappear, SIGKILL
     if it lingers; terminate the launcher if it is still alive. Never
-    raises — a teardown failure must not fail the test.
+    raises — a teardown failure must not fail the test. The pid is
+    RE-VALIDATED against the temp --user-data-dir before killing (DOT
+    finding on A14): the window dict could be stale, and killing a
+    non-matching pid would kill the owner's VS Code session. A
+    non-matching pid is left alone — the test instance then leaks, and
+    the owner closes that window himself (it is a separate
+    --user-data-dir instance, clearly identifiable).
     """
     if window is not None:
         pid = window.get("pid")
         window_id = window.get("window_id")
         gone = False
-        if isinstance(pid, int) and pid > 0:
+        if (
+            isinstance(pid, int)
+            and pid > 0
+            and _vscode_pid_matches_user_data_dir(pid, user_data_dir, _proc_root=_proc_root)
+        ):
             try:
                 os.kill(pid, signal.SIGTERM)
             except Exception:
@@ -3012,7 +4028,9 @@ def test_host_a17_consent_deny_runs(host_service: HostDesktopService) -> None:
     # A17: Deny runs mirroring S3a/S3b/S3c. DIALOG (each run): screenshot
     # the dialog first, then IMMEDIATELY Cancel; toggle stays OFF
     # (default — do NOT turn it ON). Each call must end as a typed
-    # Deny error and send nothing.
+    # Deny error and send nothing. Each Deny is its own run: a Deny
+    # stops its run (Codex #213 wave 1, P1 4764730582), so the second
+    # Deny cannot reuse the first run (it would fail as run_stopped).
     reason = _owner_live_reason()
     if reason is not None:
         pytest.skip(reason)
@@ -3028,6 +4046,7 @@ def test_host_a17_consent_deny_runs(host_service: HostDesktopService) -> None:
             host_service,
             "host.desktop.type_text_focused",
             {"window_id": window["window_id"], "text": "a17-deny"},
+            run_id="run-a17-type",
         )
         == "denied"
     )
@@ -3036,6 +4055,7 @@ def test_host_a17_consent_deny_runs(host_service: HostDesktopService) -> None:
             host_service,
             "host.desktop.press_key",
             {"window_id": window["window_id"], "key": "Escape"},
+            run_id="run-a17-key",
         )
         == "denied"
     )
@@ -3132,6 +4152,15 @@ def test_host_a14_electron_click_owner_only(
     # tree (application + frame) leaves has_tree True, so the service
     # confirms via the frame node only when it reports focused, and
     # the test's own focus assertion is the independent confirmation.
+    # The frame is FULL-DESKTOP (DOT finding): a window-targeted
+    # screenshot raises the unfocused target before the click, so the
+    # post-click focus assertion could not prove the click — with a
+    # full-desktop frame the focus baseline holds (asserted mid-test:
+    # focus is still on the editor after the screenshot). The file
+    # holds 5 numbered lines so the owner can record live WHICH line
+    # the caret lands on (the click-specific observable — the service
+    # cannot read the caret without a tree); the test itself cannot
+    # assert the caret line.
     # The owner also confirms live (the window takes focus on screen).
     reason = _owner_live_reason()
     if reason is not None:
@@ -3141,7 +4170,10 @@ def test_host_a14_electron_click_owner_only(
         pytest.skip(f"VS Code binary is missing: {code}")
     user_data_dir = tmp_path / "a14-vscode-ud"
     test_file = tmp_path / "a14-vscode-test.txt"
-    test_file.write_text("", encoding="utf-8")
+    test_file.write_text(
+        "a14-line-1\na14-line-2\na14-line-3\na14-line-4\na14-line-5\n",
+        encoding="utf-8",
+    )
     windows_before = _call(host_service, "host.desktop.list_windows", {})["windows"]
     assert isinstance(windows_before, list)
     before_ids: set[int] = set()
@@ -3168,7 +4200,9 @@ def test_host_a14_electron_click_owner_only(
         )
         window = None
         try:
-            window = _host_vscode_window(host_service, before_ids, proc)
+            window = _host_vscode_window(
+                host_service, before_ids, proc, user_data_dir=user_data_dir
+            )
             window_id = window["window_id"]
             assert isinstance(window_id, int)
             client_type = window["client_type"]
@@ -3213,8 +4247,18 @@ def test_host_a14_electron_click_owner_only(
             assert focused_before["window_id"] == editor_id, (
                 "editor did not take focus before the click"
             )
-            # Fresh screenshot + fresh bounds, then click the window centre.
-            meta = _host_screenshot(host_service, window_id)
+            # Fresh FULL-DESKTOP screenshot + fresh bounds, then click
+            # the window centre. Full-desktop names no target window, so
+            # it raises nothing — focus must still be on the editor
+            # afterwards, or the post-click focus assertion is vacuous
+            # (DOT finding on A14).
+            meta = _host_full_desktop_screenshot(host_service)
+            focused_mid = _call(host_service, "host.desktop.focused_window", {})["window"]
+            assert isinstance(focused_mid, dict), "no focused window after the screenshot"
+            assert focused_mid["window_id"] == editor_id, (
+                "the screenshot moved focus off the editor — "
+                "the post-click focus assertion would prove nothing"
+            )
             fresh = _host_window_by_id(host_service, window_id)
             bounds = fresh["bounds"]
             assert isinstance(bounds, dict), "VS Code window has no bounds"
@@ -3247,5 +4291,5 @@ def test_host_a14_electron_click_owner_only(
                 f"focus did not move into VS Code after the click: {focused_after['window_id']}"
             )
         finally:
-            _close_vscode_window(host_service, window, proc)
+            _close_vscode_window(host_service, window, proc, user_data_dir=user_data_dir)
             shutil.rmtree(user_data_dir, ignore_errors=True)
