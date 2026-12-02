@@ -9,6 +9,7 @@ import threading
 import types
 
 from host_bridge.daemon import BridgeConfigError, HostBridgeDaemon, resolve_socket_path
+from host_bridge.desktop import build_desktop_service
 from host_bridge.fs import HostFsService, load_registry
 from host_bridge.process import build_process_service
 
@@ -32,7 +33,20 @@ def main() -> int:
         # roots section: the daemon refuses to start (fail-closed).
         print(f"host-bridge: {exc}", file=sys.stderr)
         return 2
-    daemon = HostBridgeDaemon(socket_path, fs_service=fs_service, process_service=process_service)
+    try:
+        desktop_service = build_desktop_service(registry)
+    except BridgeConfigError as exc:
+        # A bad desktop section is a config error like a bad
+        # roots or profiles section: the daemon refuses to
+        # start (fail-closed).
+        print(f"host-bridge: {exc}", file=sys.stderr)
+        return 2
+    daemon = HostBridgeDaemon(
+        socket_path,
+        fs_service=fs_service,
+        process_service=process_service,
+        desktop_service=desktop_service,
+    )
     stop = threading.Event()
 
     def _request_stop(signum: int, frame: types.FrameType | None) -> None:

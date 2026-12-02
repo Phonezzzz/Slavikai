@@ -91,6 +91,24 @@ CAPABILITY_DIAG_PROCESS_LIST: Final[str] = "host.diag.process_list"
 CAPABILITY_DIAG_DISK: Final[str] = "host.diag.disk"
 CAPABILITY_DIAG_HOST: Final[str] = "host.diag.host"
 
+# Hybrid DesktopBackend (E03-T10, ADR-0013 §6). Wire schema for the
+# params of each capability lives in host_bridge.desktop; the envelope
+# is unchanged. Two policy capabilities (schema §4.4): observe-family
+# (sensitive_read) and control-family (ui_interaction); the wire has
+# one capability per operation so deadlines and effect kinds stay
+# per-operation (like host.fs.* / host.diag.*).
+CAPABILITY_DESKTOP_OBSERVE: Final[str] = "host.desktop.observe"
+CAPABILITY_DESKTOP_LIST_WINDOWS: Final[str] = "host.desktop.list_windows"
+CAPABILITY_DESKTOP_FOCUSED_WINDOW: Final[str] = "host.desktop.focused_window"
+CAPABILITY_DESKTOP_SCREENSHOT: Final[str] = "host.desktop.screenshot"
+CAPABILITY_DESKTOP_HEALTH: Final[str] = "host.desktop.health"
+CAPABILITY_DESKTOP_ACTIVATE_WINDOW: Final[str] = "host.desktop.activate_window"
+CAPABILITY_DESKTOP_CLICK: Final[str] = "host.desktop.click"
+CAPABILITY_DESKTOP_CLICK_AT: Final[str] = "host.desktop.click_at"
+CAPABILITY_DESKTOP_SET_TEXT: Final[str] = "host.desktop.set_text"
+CAPABILITY_DESKTOP_TYPE_TEXT_FOCUSED: Final[str] = "host.desktop.type_text_focused"
+CAPABILITY_DESKTOP_PRESS_KEY: Final[str] = "host.desktop.press_key"
+
 CAPABILITIES: Final[tuple[str, ...]] = (
     CAPABILITY_PING,
     CAPABILITY_VERSION,
@@ -111,6 +129,17 @@ CAPABILITIES: Final[tuple[str, ...]] = (
     CAPABILITY_DIAG_PROCESS_LIST,
     CAPABILITY_DIAG_DISK,
     CAPABILITY_DIAG_HOST,
+    CAPABILITY_DESKTOP_OBSERVE,
+    CAPABILITY_DESKTOP_LIST_WINDOWS,
+    CAPABILITY_DESKTOP_FOCUSED_WINDOW,
+    CAPABILITY_DESKTOP_SCREENSHOT,
+    CAPABILITY_DESKTOP_HEALTH,
+    CAPABILITY_DESKTOP_ACTIVATE_WINDOW,
+    CAPABILITY_DESKTOP_CLICK,
+    CAPABILITY_DESKTOP_CLICK_AT,
+    CAPABILITY_DESKTOP_SET_TEXT,
+    CAPABILITY_DESKTOP_TYPE_TEXT_FOCUSED,
+    CAPABILITY_DESKTOP_PRESS_KEY,
 )
 
 # Per-capability daemon deadlines (E03-T04): tree walks and moves over
@@ -118,10 +147,25 @@ CAPABILITIES: Final[tuple[str, ...]] = (
 # these; the client uses the same map for its default timeout so the
 # two sides stay aligned.
 DEFAULT_CAPABILITY_DEADLINE_S: Final[float] = 5.0
+# Desktop deadlines (E03-T10): control calls wait on the portal
+# consent dialog (4-87 s observed in the 2026-12-02 experiment)
+# so they get 120 s, mirroring the process cap; observe-family
+# calls are fast reads (screenshot ~1-3 s) and get 30 s.
 CAPABILITY_DEADLINES: Final[dict[str, float]] = {
     CAPABILITY_FS_SEARCH: 30.0,
     CAPABILITY_FS_MOVE: 30.0,
     CAPABILITY_FS_DELETE: 30.0,
+    CAPABILITY_DESKTOP_OBSERVE: 30.0,
+    CAPABILITY_DESKTOP_LIST_WINDOWS: 30.0,
+    CAPABILITY_DESKTOP_FOCUSED_WINDOW: 30.0,
+    CAPABILITY_DESKTOP_SCREENSHOT: 30.0,
+    CAPABILITY_DESKTOP_HEALTH: 30.0,
+    CAPABILITY_DESKTOP_ACTIVATE_WINDOW: 120.0,
+    CAPABILITY_DESKTOP_CLICK: 120.0,
+    CAPABILITY_DESKTOP_CLICK_AT: 120.0,
+    CAPABILITY_DESKTOP_SET_TEXT: 120.0,
+    CAPABILITY_DESKTOP_TYPE_TEXT_FOCUSED: 120.0,
+    CAPABILITY_DESKTOP_PRESS_KEY: 120.0,
 }
 
 
@@ -162,6 +206,46 @@ DIAG_CAPABILITIES: Final[frozenset[str]] = frozenset(
         CAPABILITY_DIAG_PROCESS_LIST,
         CAPABILITY_DIAG_DISK,
         CAPABILITY_DIAG_HOST,
+    }
+)
+
+# Hybrid DesktopBackend (E03-T10): observe-family is read-only
+# (no effect block); control-family mutates the desktop and
+# carries an effect (see host_bridge.effect.EFFECT_KINDS).
+DESKTOP_CAPABILITIES: Final[frozenset[str]] = frozenset(
+    {
+        CAPABILITY_DESKTOP_OBSERVE,
+        CAPABILITY_DESKTOP_LIST_WINDOWS,
+        CAPABILITY_DESKTOP_FOCUSED_WINDOW,
+        CAPABILITY_DESKTOP_SCREENSHOT,
+        CAPABILITY_DESKTOP_HEALTH,
+        CAPABILITY_DESKTOP_ACTIVATE_WINDOW,
+        CAPABILITY_DESKTOP_CLICK,
+        CAPABILITY_DESKTOP_CLICK_AT,
+        CAPABILITY_DESKTOP_SET_TEXT,
+        CAPABILITY_DESKTOP_TYPE_TEXT_FOCUSED,
+        CAPABILITY_DESKTOP_PRESS_KEY,
+    }
+)
+
+DESKTOP_OBSERVE_CAPABILITIES: Final[frozenset[str]] = frozenset(
+    {
+        CAPABILITY_DESKTOP_OBSERVE,
+        CAPABILITY_DESKTOP_LIST_WINDOWS,
+        CAPABILITY_DESKTOP_FOCUSED_WINDOW,
+        CAPABILITY_DESKTOP_SCREENSHOT,
+        CAPABILITY_DESKTOP_HEALTH,
+    }
+)
+
+DESKTOP_CONTROL_CAPABILITIES: Final[frozenset[str]] = frozenset(
+    {
+        CAPABILITY_DESKTOP_ACTIVATE_WINDOW,
+        CAPABILITY_DESKTOP_CLICK,
+        CAPABILITY_DESKTOP_CLICK_AT,
+        CAPABILITY_DESKTOP_SET_TEXT,
+        CAPABILITY_DESKTOP_TYPE_TEXT_FOCUSED,
+        CAPABILITY_DESKTOP_PRESS_KEY,
     }
 )
 

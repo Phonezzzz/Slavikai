@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Final
 
+from host_bridge.desktop import DesktopError, HostDesktopService, build_desktop_service
 from host_bridge.diag import HostDiagService
 from host_bridge.effect import EffectEmitter
 from host_bridge.fs import CancelToken, HostFsService
@@ -55,7 +56,9 @@ from host_bridge.protocol import (
     CAPABILITIES,
     CAPABILITY_CAPABILITIES,
     CAPABILITY_PING,
+    CAPABILITY_PROCESS_STOP,
     CAPABILITY_VERSION,
+    DESKTOP_CAPABILITIES,
     DIAG_CAPABILITIES,
     FS_CAPABILITIES,
     MAX_FRAME_BYTES,
@@ -158,6 +161,7 @@ class HostBridgeDaemon:
         fs_service: HostFsService | None = None,
         process_service: HostProcessService | None = None,
         diag_service: HostDiagService | None = None,
+        desktop_service: HostDesktopService | None = None,
         capability_deadlines: Mapping[str, float] | None = None,
     ) -> None:
         self._socket_path = socket_path
@@ -206,6 +210,21 @@ class HostBridgeDaemon:
                 daemon_pid=os.getpid(),
             )
         )
+        # Hybrid DesktopBackend (E03-T10): built from the
+        # registry's desktop section by default; injectable
+        # for tests (same pattern as fs/process/diag).
+        # None when the config has no desktop section: the
+        # desktop capabilities are hidden, not degraded.
+        self._desktop_service = (
+            desktop_service
+            if desktop_service is not None
+            else build_desktop_service(
+                self._fs_service.registry,
+                effect_emitter=self._effect_emitter,
+            )
+        )
+        if self._desktop_service is not None:
+            self._desktop_service.bind_effect_emitter(self._effect_emitter)
         self._listener: socket.socket | None = None
         self._socket_identity: tuple[int, int] | None = None
         # Exclusive-ownership lock file (E03-T06): held from start()
@@ -323,6 +342,17 @@ class HostBridgeDaemon:
                 self._process_service.probe()
             except BaseException:
                 pass
+        # Eager desktop health check (E03-T10): when the desktop
+        # section exists, verify the CUL doctor check now, in
+        # this daemon's context. A failure does not stop the
+        # daemon — it hides the desktop capabilities
+        # (fail-closed) and any direct desktop call answers
+        # desktop_unavailable.
+        if self._desktop_service is not None:
+            try:
+                self._desktop_service.probe()
+            except BaseException:
+                pass
 
     def serve_forever(self) -> None:
         if self._listener is None:
@@ -340,6 +370,10 @@ class HostBridgeDaemon:
     def shutdown(self) -> None:
         self._stop.set()
         self._process_service.shutdown()
+        # E03-T10: kill every live CUL subprocess, so a daemon shutdown
+        # cannot orphan a process that keeps sending desktop input.
+        if self._desktop_service is not None:
+            self._desktop_service.shutdown()
         if self._listener is not None:
             self._listener.close()
             self._listener = None
@@ -509,6 +543,12 @@ class HostBridgeDaemon:
                 # the enforcement probe failed (or no profiles exist),
                 # the client must not see them at all.
                 capabilities = [c for c in capabilities if c not in PROCESS_CAPABILITIES]
+            if self._desktop_service is None or not self._desktop_service.is_available():
+                # Desktop capabilities are hidden, not degraded:
+                # when the desktop section is absent or the CUL
+                # doctor check failed, the client must not see
+                # them at all.
+                capabilities = [c for c in capabilities if c not in DESKTOP_CAPABILITIES]
             return {
                 "capabilities": capabilities,
                 "roots": self._fs_service.roots_description(),
@@ -525,7 +565,18 @@ class HostBridgeDaemon:
                 run_id=request.run_id,
             )
         if request.capability in PROCESS_CAPABILITIES:
+            # Run-scoped STOP (E03-T10 §4.4): the run's CUL
+            # subprocess is killed with the same stop call.
+            # Best-effort and never masks the process-service
+            # answer; when the process service has no profiles,
+            # a desktop-only stop still answers with the
+            # desktop stop result.
+            desktop_stop: dict[str, object] | None = None
+            if request.capability == CAPABILITY_PROCESS_STOP and self._desktop_service is not None:
+                desktop_stop = self._desktop_service.stop_run(request.principal_id, request.run_id)
             if not self._process_service.has_profiles():
+                if desktop_stop is not None:
+                    return desktop_stop
                 # No profiles configured: the process API does not
                 # exist on this daemon at all — it is unknown, not
                 # unavailable. (A daemon without profiles must answer
@@ -563,5 +614,27 @@ class HostBridgeDaemon:
                 request.request_id,
                 token,
                 principal_id=request.principal_id,
+            )
+        if request.capability in DESKTOP_CAPABILITIES:
+            # Hybrid DesktopBackend (E03-T10): unconfigured
+            # means the capability does not exist (unknown, not
+            # unavailable — same discipline as the process
+            # branch); configured but doctor-failed means a
+            # typed desktop_unavailable, never a degraded answer.
+            if self._desktop_service is None:
+                raise UnknownCapabilityError(request.capability, request_id=request.request_id)
+            if not self._desktop_service.is_available():
+                raise DesktopError(
+                    "desktop_unavailable",
+                    "desktop control is unavailable: the CUL doctor check failed",
+                    request_id=request.request_id,
+                )
+            return self._desktop_service.handle(
+                request.capability,
+                request.params,
+                request.request_id,
+                token,
+                principal_id=request.principal_id,
+                run_id=request.run_id,
             )
         raise UnknownCapabilityError(request.capability, request_id=request.request_id)

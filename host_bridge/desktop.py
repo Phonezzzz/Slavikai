@@ -1,0 +1,2719 @@
+"""Hybrid DesktopBackend (E03-T10, ADR-0013 §6 + schema rev.3).
+
+Semantic AT-SPI + visual screenshot/coordinate control via the EXISTING
+pinned CUL backend (v0.7.62) inside the Owner Host Bridge, behind
+ToolGateway (permissions, audit, STOP). The daemon-side contract is the
+schema (``~/workspace/slavikai-e03-t10/t10-schema-proposal.md`` rev.3,
+implementation fixes for gates 5/7 + source re-verification F1-F6).
+
+Design points (schema §4.1-§4.12, ADR-0013 amendment ADR-A1..ADR-A14):
+
+- One fresh CUL subprocess per run (portal session cache dies with the
+  process, ``server.rs:7055``); the daemon owns its lifecycle and kills
+  the whole tree on STOP/timeout (SIGTERM then SIGKILL, 4 s discipline
+  as T06). A run whose CUL process was stopped refuses further control
+  calls (``run_stopped``).
+- Route enforcement is PRE-DISPATCH: env pins at spawn + the daemon's
+  own ``XDG_SESSION_TYPE=wayland`` assert (a daemon not running as a
+  service does not offer ``desktop.control``) + the target window's
+  ``client_type`` (gate 1: portal-routed ops require a Wayland window;
+  ``x11``/``unknown`` is refused, never attempted). Post-action route
+  assertion is a detector only: route is message text, never a
+  structured field (``PointerRoute`` is internal-only, ``server.rs:353``,
+  never serialized; only ``BackgroundReport.route`` is structured).
+- Two-phase grant -> re-check -> dispatch is IMPOSSIBLE via MCP (gate 2,
+  verified 2026-12-02: no tool starts/inspects a portal session without
+  sending input). Enforcement is: fresh pre-dispatch checks immediately
+  before the call, CUL's in-call exact-focus verification (asserted from
+  the result), and daemon post-action re-observation (§4.9) with
+  UNVERIFIED + run stop on window change. The residual "dialog in the
+  gap" (§4.10 p.6) stays disclosed.
+- Screenshot bytes never ride a bridge frame (64 KiB limit): the daemon
+  writes them to a file inside an allowed root and returns metadata
+  (``ScreenshotMeta`` + root_id/relative path). Screenshot bytes never
+  enter the effect journal.
+- Read-audit is metadata-only: effects and observations carry app/window/
+  snapshot/screenshot ids, coordinates, scale, route — never element
+  names, window titles, typed text, or screenshot bytes.
+- Visual-only mode (no accessibility tree): clicks only. Text input
+  without a tree is forbidden, and ``press_key`` is NOT a backdoor for
+  it (gate 6): in visual-only mode ``press_key`` is refused, and with a
+  tree it checks the focused element for password state first.
+- Password fields (AT-SPI role ``password text``) and elevation dialogs
+  are a hard deny on both layers (test A19). The backend rewrites the
+  role of a text-ish node from the AT-SPI enum (GetRole == 40,
+  Atspi.Role.PASSWORD_TEXT) before the service ever sees the tree
+  (cul_mcp._enrich_password_roles, verified live 2026-12-02) — the
+  enum is ground truth where a toolkit's tree name hides the
+  password-ness; the service additionally matches any role name
+  containing "password".
+- Semantic click binds the element by identity and action (live A2
+  2026-12-02): the observed snapshot stores each node's ``object_ref``
+  (stable across snapshots — probe 2026-12-02: 85/85 refs common, 0
+  moved); ``click``/``set_text`` refuse ``stale_snapshot`` when the
+  fresh node at the same index carries a different ``object_ref`` —
+  an index alone can name a different element after the tree floats.
+  ``click`` additionally refuses ``no_atspi_action`` unless the fresh
+  node's FIRST action is click/press/toggle (CUL's own rule,
+  ``server.rs:10482``/``:10496``): otherwise CUL falls through to a
+  pointer click at the element's center, and a semantic click must
+  never become a pointer click.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import threading
+import time
+import typing
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final, Protocol
+
+from host_bridge.effect import EffectEmitter
+from host_bridge.fs import (
+    CancelToken,
+    RootsRegistry,
+    _bool_param,
+    _check_params,
+    _int_param,
+    _str_param,
+)
+from host_bridge.protocol import (
+    DESKTOP_CONTROL_CAPABILITIES,
+    DESKTOP_OBSERVE_CAPABILITIES,
+    BridgeConfigError,
+    BridgeProtocolError,
+    RequestTimeoutError,
+)
+
+if typing.TYPE_CHECKING:  # typing only; avoids a runtime import cycle (desktop <- daemon)
+    pass
+
+# MCP client name: shown in the GNOME Shell extension pill
+# ("<agent> is using your computer · <operation>").
+DESKTOP_CLIENT_NAME: Final[str] = "slavikai-desktop"
+
+# Pinned CUL backend (schema §4.2): binary + SHA256, verified at load.
+CUL_PINNED_VERSION: Final[str] = "0.7.62"
+CUL_PINNED_SHA256: Final[str] = "daeb115f36deb6099c7bc4a4fe913f8454d541c40e5d3506571dadf8ecf87d2d"
+CUL_DEFAULT_BINARY: Final[str] = "~/.local/bin/computer-use-linux"
+
+# Q-KEYS allowlist (owner decision 2026-12-02 01:30, binding): Enter, Tab,
+# Escape, Backspace, Delete, arrows, Home, End, PageUp, PageDown. No
+# modifiers, no system shortcuts, no F-keys. These are the exact CUL
+# press_key key names (K1 experiment); anything else is refused
+# pre-dispatch with key_not_allowed. No character keys exist in the
+# list, so char-by-char typing via press_key is structurally impossible.
+KEY_ALLOWLIST: Final[frozenset[str]] = frozenset(
+    {
+        "Enter",
+        "Tab",
+        "Escape",
+        "Backspace",
+        "Delete",
+        "Up",
+        "Down",
+        "Left",
+        "Right",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+    }
+)
+
+# Route strings pinned from CUL v0.7.62 sources (re-verified 2026-12-02,
+# F1): route is MESSAGE TEXT only. The backend normalizes these to a
+# route enum; the service asserts on the enum, never on raw text.
+ROUTE_PORTAL_MSG: Final[str] = "Action sent through the remote desktop portal."
+ROUTE_XDOTOOL_MSG_PREFIX: Final[str] = "Action sent through xdotool (X11 XTEST)"
+ROUTE_UINPUT_MSG: Final[str] = "Action sent through the uinput absolute pointer."
+ROUTE_PORTAL: Final[str] = "portal"
+ROUTE_XDOTOOL: Final[str] = "xdotool"
+ROUTE_UINPUT: Final[str] = "uinput"
+ROUTE_ATSPI: Final[str] = "atspi"
+ROUTE_WTYPE: Final[str] = "wtype"
+ROUTE_UNKNOWN: Final[str] = "unknown"
+
+# Env pins at CUL spawn (schema §4.3 / ADR-A12): portal-first, no uinput
+# abs pointer, portal-only screenshot. NEVER set: FORCE_XDOTOOL_*,
+# FORCE_YDOTOOL_*, ENABLE_SHELL, ENABLE_REPL, PERSIST_REMOTE_DESKTOP,
+# MCP token vars (they would enable the HTTP --listen mode).
+CUL_ENV_PINS: Final[dict[str, str]] = {
+    "COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD": "1",
+    "COMPUTER_USE_LINUX_FORCE_PORTAL_POINTER": "1",
+    "CU_DISABLE_ABS_POINTER": "1",
+    "COMPUTER_USE_LINUX_SCREENSHOT_BACKEND": "portal",
+}
+CUL_ENV_FORBIDDEN: Final[frozenset[str]] = frozenset(
+    {
+        "COMPUTER_USE_LINUX_ENABLE_SHELL",
+        "COMPUTER_USE_LINUX_ENABLE_REPL",
+        "COMPUTER_USE_LINUX_REPL_ONLY",
+        "COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP",
+        "COMPUTER_USE_LINUX_FORCE_XDOTOOL_KEYBOARD",
+        "COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD",
+        "COMPUTER_USE_LINUX_FORCE_YDOTOOL_POINTER",
+        "COMPUTER_USE_LINUX_MCP_TOKEN",
+        "COMPUTER_USE_LINUX_MCP_TOKEN_FILE",
+        "COMPUTER_USE_LINUX_NOTIFY_ON_COMPLETE",
+    }
+)
+# Minimal env inherited into the CUL subprocess (allowlist, never full
+# inheritance — same discipline as _desktop_subprocess_env).
+CUL_ENV_INHERIT: Final[frozenset[str]] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+    }
+)
+
+# Observation caps (same bounds as DesktopGuiTool): a tree larger than
+# this is truncated, never unbounded.
+MAX_OBSERVE_NODES: Final[int] = 500
+MAX_OBSERVE_DEPTH: Final[int] = 8
+MAX_TREE_BYTES: Final[int] = 32000
+# Screenshot/snapshot bindings expire (stale -> refuse before input).
+SCREENSHOT_TTL_S: Final[float] = 300.0
+SNAPSHOT_TTL_S: Final[float] = 300.0
+# Post-action re-observation budget (schema §4.9); bounded further by
+# the request token's remaining time.
+REOBSERVE_BUDGET_S: Final[float] = 90.0
+REOBSERVE_POLL_S: Final[float] = 2.0
+# STOP kill discipline (T06): SIGTERM, then SIGKILL after this long.
+CUL_STOP_WAIT_S: Final[float] = 4.0
+# Stopped-run marks expire (same discipline as the process service).
+STOPPED_RUN_MARK_TTL_S: Final[float] = 600.0
+# Doctor availability cache: a doctor run is a subprocess spawn; the
+# cached result is refreshed by health() and by probe().
+DOCTOR_CACHE_TTL_S: Final[float] = 30.0
+
+# AT-SPI role that marks a password field (verified: atspi_tree.rs,
+# AccessibilityNode has no boolean; role == "password text" is the
+# indicator). Elevation dialogs are matched by app_id (config deny-list).
+# The backend rewrites the role of a text-ish node to "password text"
+# when the AT-SPI role enum says PASSWORD_TEXT (GetRole == 40;
+# cul_mcp._enrich_password_roles, verified live 2026-12-02) — the
+# enum is ground truth for toolkits whose tree name does not say
+# password. (GTK4's Gtk.PasswordEntry already reports "password
+# text" natively; Gtk.Entry with visibility=False is NOT a password
+# field — its enum is TEXT.) The service check below additionally
+# matches any role name containing "password" (CUL's confirmed list
+# also includes "password entry").
+PASSWORD_ROLE: Final[str] = "password text"
+DEFAULT_ELEVATION_APP_IDS: Final[tuple[str, ...]] = (
+    "org.gnome.Shell",
+    "polkit-gnome-authentication-agent-1",
+    "org.freedesktop.PolicyKit1",
+)
+# Node roles that are window chrome, not content: a tree with only
+# these has NO content controls (E2: 2 nodes, window + menu) and the
+# window is visual-only.
+CHROME_ROLES: Final[frozenset[str]] = frozenset(
+    {"frame", "window", "menu bar", "menu", "menu item", "separator"}
+)
+
+
+class DesktopError(BridgeProtocolError):
+    """Typed desktop failure; ``code`` is the wire error code."""
+
+    def __init__(self, code: str, message: str, *, request_id: str | None = None) -> None:
+        super().__init__(code, message, request_id=request_id)
+
+
+def _invalid_params(message: str) -> DesktopError:
+    return DesktopError("invalid_params", message)
+
+
+# ToolGateway policy classes (schema section 4.4, U5): the bridge
+# exposes exactly two policy capabilities — observe-family is
+# sensitive_read, control-family is ui_interaction. The daemon-side
+# enforcement is the capability split itself (protocol.py); this
+# mapping is the testable statement of it for the agent-side policy.
+DESKTOP_POLICY_OBSERVE: Final[str] = "sensitive_read"
+DESKTOP_POLICY_CONTROL: Final[str] = "ui_interaction"
+
+
+def desktop_policy_class(capability: str) -> str:
+    """Policy class of a desktop capability; unknown capabilities fail
+    closed (a capability with no policy class is not offered)."""
+    if capability in DESKTOP_OBSERVE_CAPABILITIES:
+        return DESKTOP_POLICY_OBSERVE
+    if capability in DESKTOP_CONTROL_CAPABILITIES:
+        return DESKTOP_POLICY_CONTROL
+    raise DesktopError("unknown_capability", f"desktop capability is unknown: {capability}")
+
+
+def _is_portal_denied(message: str) -> bool:
+    """The portal's Deny text (CUL v0.7.62, pinned from the D-series
+    experiment logs): "RemoteDesktop Start denied or cancelled". A
+    control call the owner refused at the Remote Desktop prompt —
+    the input was not sent. Reported as the typed code "denied"
+    (ADR-A13 / schema §4.10 п.5), not as a generic backend_error,
+    so the run stops with a clear reason and a Deny is
+    distinguishable from other backend failures. Shared by the
+    service (ok=false result) and the backend (isError) paths."""
+    return "denied or cancelled" in message.lower()
+
+
+def _route_from_message(message: str | None) -> str:
+    """Normalize a CUL action result message to a route enum (U3).
+
+    Route is message text only (F1: ``PointerRoute`` is internal-only,
+    never serialized). Pinned strings from CUL v0.7.62; a version
+    change without re-verifying these strings must fail the U3 parsing
+    test (the test pins the exact strings)."""
+    text = message or ""
+    if text.startswith(ROUTE_PORTAL_MSG):
+        return ROUTE_PORTAL
+    if text.startswith(ROUTE_XDOTOOL_MSG_PREFIX):
+        return ROUTE_XDOTOOL
+    if text.startswith(ROUTE_UINPUT_MSG):
+        return ROUTE_UINPUT
+    lowered = text.lower()
+    if "at-spi" in lowered or "atspi" in lowered:
+        return ROUTE_ATSPI
+    if "wtype" in lowered:
+        return ROUTE_WTYPE
+    return ROUTE_UNKNOWN
+
+
+@dataclass(frozen=True)
+class DesktopConfig:
+    """Validated desktop section of the host-bridge config (ADR-A4/A5).
+
+    Owner-managed, deny-all: the allowlist names exact app_ids, no
+    wildcards. ``screenshots_dir`` must live inside an allowed root.
+    ``allow_full_desktop_capture`` is False by default (gate 3):
+    full-desktop capture needs this explicit owner authorization AND an
+    explicit per-call ``full_desktop: true`` flag.
+    """
+
+    backend: str
+    binary: Path
+    sha256: str
+    allowlist: tuple[str, ...]
+    screenshots_dir: Path
+    screenshots_root_id: str
+    client_name: str = DESKTOP_CLIENT_NAME
+    allow_full_desktop_capture: bool = False
+    elevation_app_ids: tuple[str, ...] = DEFAULT_ELEVATION_APP_IDS
+
+    @classmethod
+    def from_raw(
+        cls, raw: dict[str, object] | None, *, home: Path, registry: RootsRegistry
+    ) -> DesktopConfig | None:
+        """Validate the raw ``desktop`` config section; None = absent.
+
+        Fail-closed: any malformed section raises BridgeConfigError and
+        the daemon refuses to start (same discipline as roots/profiles).
+        """
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise BridgeConfigError("host bridge config desktop must be an object")
+        unknown = sorted(
+            set(raw)
+            - {
+                "backend",
+                "binary",
+                "sha256",
+                "allowlist",
+                "screenshots_dir",
+                "client_name",
+                "allow_full_desktop_capture",
+                "elevation_app_ids",
+            }
+        )
+        if unknown:
+            raise BridgeConfigError(
+                f"host bridge config desktop has unknown field(s): {', '.join(unknown)}"
+            )
+        backend = raw.get("backend", "cul-gnome")
+        if backend != "cul-gnome":
+            # U1: an unknown backend starts NO desktop capabilities (the
+            # daemon runs without them). A malformed section still fails
+            # the daemon, but an unsupported backend name is a
+            # capability-absence, not a config error.
+            return None
+        binary_raw = raw.get("binary", CUL_DEFAULT_BINARY)
+        if not isinstance(binary_raw, str) or not binary_raw.strip():
+            raise BridgeConfigError("host bridge config desktop.binary must be a path")
+        binary = Path(os.path.expanduser(binary_raw.strip())).expanduser()
+        if not binary.is_absolute():
+            binary = home / binary
+        sha256 = raw.get("sha256", CUL_PINNED_SHA256)
+        if not isinstance(sha256, str) or len(sha256) != 64:
+            raise BridgeConfigError(
+                "host bridge config desktop.sha256 must be a SHA-256 hex digest"
+            )
+        allowlist_raw = raw.get("allowlist")
+        if not isinstance(allowlist_raw, list) or not allowlist_raw:
+            raise BridgeConfigError(
+                "host bridge config desktop.allowlist must be a non-empty list of app ids"
+            )
+        allowlist: list[str] = []
+        for entry in allowlist_raw:
+            if not isinstance(entry, str) or not entry.strip() or "*" in entry:
+                raise BridgeConfigError(
+                    "host bridge config desktop.allowlist entries must be exact "
+                    f"app ids, no wildcards: {entry!r}"
+                )
+            allowlist.append(entry.strip())
+        screenshots_raw = raw.get("screenshots_dir")
+        if not isinstance(screenshots_raw, str) or not screenshots_raw.strip():
+            raise BridgeConfigError("host bridge config desktop.screenshots_dir must be a path")
+        screenshots_dir = Path(os.path.expanduser(screenshots_raw.strip())).expanduser()
+        if not screenshots_dir.is_absolute():
+            screenshots_dir = home / screenshots_dir
+        screenshots_dir = screenshots_dir.resolve()
+        screenshots_root_id = _root_id_for_path(registry, screenshots_dir)
+        if screenshots_root_id is None:
+            raise BridgeConfigError(
+                "host bridge config desktop.screenshots_dir must be inside an allowed root: "
+                f"{screenshots_dir}"
+            )
+        client_name = raw.get("client_name", DESKTOP_CLIENT_NAME)
+        if not isinstance(client_name, str) or not client_name.strip():
+            raise BridgeConfigError(
+                "host bridge config desktop.client_name must be a non-empty string"
+            )
+        allow_full = raw.get("allow_full_desktop_capture", False)
+        if not isinstance(allow_full, bool):
+            raise BridgeConfigError(
+                "host bridge config desktop.allow_full_desktop_capture must be a boolean"
+            )
+        elevation_raw = raw.get("elevation_app_ids", list(DEFAULT_ELEVATION_APP_IDS))
+        if not isinstance(elevation_raw, list) or not all(
+            isinstance(item, str) and item.strip() for item in elevation_raw
+        ):
+            raise BridgeConfigError(
+                "host bridge config desktop.elevation_app_ids must be a list of app ids"
+            )
+        return cls(
+            backend=str(backend),
+            binary=binary,
+            sha256=str(sha256),
+            allowlist=tuple(allowlist),
+            screenshots_dir=screenshots_dir,
+            screenshots_root_id=screenshots_root_id,
+            client_name=str(client_name.strip()),
+            allow_full_desktop_capture=bool(allow_full),
+            elevation_app_ids=tuple(str(item).strip() for item in elevation_raw),
+        )
+
+
+def _root_id_for_path(registry: RootsRegistry, path: Path) -> str | None:
+    """Root id whose root contains ``path`` (canonical, resolved)."""
+    for root in registry.roots:
+        if path == root.path or path.is_relative_to(root.path):
+            return root.id
+    return None
+
+
+def _check_binary(config: DesktopConfig) -> None:
+    """Verify the pinned CUL binary exists and matches its SHA-256.
+
+    The pin is load-bearing (schema §4.2, ADR-A12): a missing binary or
+    a hash mismatch is a config error, never a silent fallback.
+    """
+    try:
+        digest = hashlib.sha256(config.binary.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise BridgeConfigError(
+            f"desktop backend binary is unreadable: {config.binary} ({exc})"
+        ) from exc
+    if digest != config.sha256:
+        raise BridgeConfigError(
+            f"desktop backend binary SHA-256 mismatch: {config.binary} "
+            f"(expected {config.sha256}, got {digest})"
+        )
+
+
+@dataclass
+class WindowInfo:
+    """Normalized window (service-facing). ``title`` is for the caller
+    only and NEVER enters effects or the journal (metadata-only audit).
+    ``client_type`` is the X11-vs-Wayland discriminator (gate 1):
+    ``wayland`` | ``x11`` | ``unknown`` (CUL WindowInfo.client_type,
+    windowing/types.rs:30)."""
+
+    window_id: int
+    app_id: str | None
+    title: str | None
+    bounds: dict[str, int]
+    client_type: str
+    backend: str
+    focused: bool
+    hidden: bool
+    pid: int | None = None
+    wm_class: str | None = None
+
+    def to_public(self) -> dict[str, object]:
+        return {
+            "window_id": self.window_id,
+            "app_id": self.app_id,
+            "title": self.title,
+            "bounds": dict(self.bounds),
+            "client_type": self.client_type,
+            "backend": self.backend,
+            "focused": self.focused,
+            "hidden": self.hidden,
+            "pid": self.pid,
+            "wm_class": self.wm_class,
+        }
+
+    def to_audit(self) -> dict[str, object]:
+        """Metadata-only projection for effects/journal (no title)."""
+        return {
+            "window_id": self.window_id,
+            "app_id": self.app_id,
+            "client_type": self.client_type,
+            "focused": self.focused,
+        }
+
+
+@dataclass
+class TreeNode:
+    """Normalized accessibility node (service-facing). ``name``/``text``/
+    ``value`` are caller data only and NEVER enter effects or the journal."""
+
+    index: int
+    role: str
+    name: str | None = None
+    states: tuple[str, ...] = ()
+    bounds: dict[str, int] | None = None
+    value: str | None = None
+    text: str | None = None
+    caret_offset: int | None = None
+    object_ref: str | None = None
+    parent_index: int | None = None
+    depth: int = 0
+    # AT-SPI action names, in order (CUL compact form: plain strings).
+    # The FIRST action decides a semantic click: only click/press/toggle
+    # are invoked as the primary action (server.rs:10482/:10496).
+    actions: tuple[str, ...] = ()
+
+    def to_public(self) -> dict[str, object]:
+        return {
+            "index": self.index,
+            "role": self.role,
+            "name": self.name,
+            "states": list(self.states),
+            "bounds": dict(self.bounds) if self.bounds is not None else None,
+            "value": self.value,
+            "text": self.text,
+            "caret_offset": self.caret_offset,
+            "object_ref": self.object_ref,
+            "parent_index": self.parent_index,
+            "depth": self.depth,
+            "actions": list(self.actions),
+        }
+
+
+@dataclass
+class ScreenshotMeta:
+    """Screenshot metadata (schema §4.1). Bytes live in a file inside an
+    allowed root (``root_id`` + relative ``path``); the bridge result
+    carries this metadata only, never the bytes."""
+
+    screenshot_id: str
+    width: int
+    height: int
+    coordinate_width: int
+    coordinate_height: int
+    scale: float
+    source: str
+    byte_count: int
+    sha256: str
+    root_id: str
+    path: str
+    target_window_id: int | None
+    cropped_to_window: bool
+    created_at_mono: float = field(default_factory=time.monotonic)
+
+    def to_public(self) -> dict[str, object]:
+        return {
+            "screenshot_id": self.screenshot_id,
+            "width": self.width,
+            "height": self.height,
+            "coordinate_width": self.coordinate_width,
+            "coordinate_height": self.coordinate_height,
+            "scale": self.scale,
+            "source": self.source,
+            "bytes": self.byte_count,
+            "sha256": self.sha256,
+            "root_id": self.root_id,
+            "path": self.path,
+            "target_window_id": self.target_window_id,
+            "cropped_to_window": self.cropped_to_window,
+        }
+
+    def to_audit(self) -> dict[str, object]:
+        return {
+            "screenshot_id": self.screenshot_id,
+            "scale": self.scale,
+            "source": self.source,
+            "target_window_id": self.target_window_id,
+        }
+
+
+class DesktopBackend(Protocol):
+    """CUL backend: one instance = one fresh CUL subprocess for one run.
+
+    Implemented by ``host_bridge.cul_mcp`` (stdio MCP client to the
+    pinned binary). All methods take the request's CancelToken and must
+    kill the CUL subprocess tree when it fires, so a timed-out control
+    call can never deliver input late (R1). Results are NORMALIZED dicts
+    (see each method): the service asserts on the normalized ``route``
+    enum, never on raw CUL message text.
+    """
+
+    @property
+    def client_name(self) -> str: ...
+
+    def spawn(self) -> None: ...
+    def stop(self) -> None: ...
+    @property
+    def stopped(self) -> bool: ...
+
+    def doctor(self, *, token: CancelToken | None = None) -> dict[str, object]:
+        """Raw doctor result: readiness + blockers + capabilities."""
+
+    def list_windows(self, *, token: CancelToken | None = None) -> list[WindowInfo]: ...
+    def focused_window(self, *, token: CancelToken | None = None) -> WindowInfo | None: ...
+    def get_app_state(
+        self,
+        *,
+        app_id: str | None = None,
+        pid: int | None = None,
+        window_id: int | None = None,
+        include_screenshot: bool = False,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        """Normalized: snapshot_id, app_id, window (WindowInfo|None),
+        nodes (list[TreeNode]), node_count, truncated, tree_scoped,
+        backend, message."""
+
+    def activate_window(
+        self, *, window_id: int, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        """Normalized action result: ok, route, message, snapshot_id."""
+
+    def click_element(
+        self, *, element_index: int, snapshot_id: str, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        """Semantic AT-SPI invoke. Normalized action result."""
+
+    def set_value(
+        self, *, element_index: int, snapshot_id: str, text: str, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        """Semantic AT-SPI set. Normalized action result (+verified)."""
+
+    def type_text_focused(
+        self, *, text: str, window_id: int | None = None, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        """Portal (or AT-SPI fallback, F6) text input. Normalized action result."""
+
+    def press_key(
+        self, *, key: str, window_id: int | None = None, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        """Portal-chord key press. Normalized action result."""
+
+    def click_at(
+        self, *, x: int, y: int, window_id: int | None = None, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        """Coordinate click (portal pointer session). Normalized action result."""
+
+    def screenshot(
+        self,
+        *,
+        window_id: int | None = None,
+        full_screen: bool = False,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        """Normalized: mime_type, source, width, height,
+        coordinate_width, coordinate_height, scale, data (bytes),
+        cropped_to_window, window_title, format."""
+
+    def get_indicator_state(self, *, token: CancelToken | None = None) -> dict[str, object]:
+        """Parsed GetIndicatorState JSON from the GNOME Shell extension
+        D-Bus interface (visible, agent, tool, text, pointer, ...)."""
+
+
+def _normalize_client_type(raw: object) -> str:
+    """Map CUL's WindowInfo.client_type to wayland|x11|unknown."""
+    value = str(raw or "").strip().lower()
+    if value in ("wayland", "x11"):
+        return value
+    return "unknown"
+
+
+def _normalize_app_id(app_id: str | None) -> str | None:
+    """Bare app_id for comparison: CUL/extension windows report a
+    trailing '.desktop' suffix (live probe 2026-12-02: list_windows
+    returns 'org.gnome.TextEditor.desktop'), while the config
+    allowlist/elevation lists name the bare id (schema §9a). Strip one
+    trailing '.desktop' for COMPARISON only — the verbatim id is still
+    passed to the backend (get_app_state needs the suffixed form; a
+    bare app_id poisons the call to 0 nodes, probe 2026-12-02)."""
+    if app_id is None:
+        return None
+    if app_id.endswith(".desktop"):
+        return app_id[: -len(".desktop")]
+    return app_id
+
+
+def _as_int(value: object, default: int = 0) -> int:
+    """Coerce an untyped mapping value to int (a bool is not an int here)."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return default
+    return default
+
+
+def _as_float(value: object, default: float = 0.0) -> float:
+    """Coerce an untyped mapping value to float (a bool is not a number here)."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return default
+    return default
+
+
+def _window_from_raw(raw: dict[str, object]) -> WindowInfo:
+    bounds_raw = raw.get("bounds")
+    bounds: dict[str, int] = {"x": 0, "y": 0, "width": 0, "height": 0}
+    if isinstance(bounds_raw, dict):
+        for key in ("x", "y", "width", "height"):
+            value = bounds_raw.get(key)
+            if isinstance(value, (int, float)):
+                bounds[key] = int(value)
+    pid = raw.get("pid")
+    return WindowInfo(
+        window_id=_as_int(raw.get("window_id", 0)),
+        app_id=(str(raw["app_id"]) if raw.get("app_id") is not None else None),
+        title=(str(raw["title"]) if raw.get("title") is not None else None),
+        bounds=bounds,
+        client_type=_normalize_client_type(raw.get("client_type")),
+        backend=str(raw.get("backend", "") or ""),
+        focused=bool(raw.get("focused", False)),
+        hidden=bool(raw.get("hidden", False)),
+        pid=int(pid) if isinstance(pid, (int, float)) else None,
+        wm_class=(str(raw["wm_class"]) if raw.get("wm_class") is not None else None),
+    )
+
+
+def _node_from_raw(raw: dict[str, object]) -> TreeNode:
+    bounds_raw = raw.get("bounds")
+    bounds: dict[str, int] | None = None
+    if isinstance(bounds_raw, dict):
+        bounds = {}
+        for key in ("x", "y", "width", "height"):
+            value = bounds_raw.get(key)
+            if isinstance(value, (int, float)):
+                bounds[key] = int(value)
+    states_raw = raw.get("states") or []
+    states = tuple(str(item) for item in states_raw) if isinstance(states_raw, list) else ()
+    caret = raw.get("caret_offset")
+    parent = raw.get("parent_index")
+    depth = raw.get("depth")
+    actions_raw = raw.get("actions")
+    actions: tuple[str, ...] = ()
+    if isinstance(actions_raw, list):
+        parsed: list[str] = []
+        for item in actions_raw:
+            if isinstance(item, str) and item:
+                parsed.append(item)
+            elif isinstance(item, dict):
+                name = item.get("name")
+                if isinstance(name, str) and name:
+                    parsed.append(name)
+        actions = tuple(parsed)
+    return TreeNode(
+        index=_as_int(raw.get("index", 0)),
+        role=str(raw.get("role", "") or ""),
+        name=(str(raw["name"]) if raw.get("name") is not None else None),
+        states=states,
+        bounds=bounds,
+        value=(str(raw["value"]) if raw.get("value") is not None else None),
+        text=(str(raw["text"]) if raw.get("text") is not None else None),
+        caret_offset=int(caret) if isinstance(caret, (int, float)) else None,
+        object_ref=(str(raw["object_ref"]) if raw.get("object_ref") is not None else None),
+        parent_index=int(parent) if isinstance(parent, (int, float)) else None,
+        depth=int(depth) if isinstance(depth, (int, float)) else 0,
+        actions=actions,
+    )
+
+
+def _has_content_tree(nodes: list[TreeNode]) -> bool:
+    """True when the tree exposes content controls, not just chrome.
+
+    E2 (VS Code with accessibility off): 2 nodes, window + menu — no
+    content. A window whose tree has only CHROME_ROLES is visual-only.
+    """
+    return any(node.role not in CHROME_ROLES for node in nodes)
+
+
+def _focused_node(nodes: list[TreeNode]) -> TreeNode | None:
+    for node in nodes:
+        if "focused" in node.states:
+            return node
+    return None
+
+
+# CUL's own click rule (server.rs:10482/10496, pinned v0.7.62):
+# the element's FIRST AT-SPI action decides. Only click/press/toggle
+# are invoked as the primary action; anything else (activate,
+# clipboard.copy, buffer.delete-line, ...) — or no action at all —
+# falls through to a POINTER click at the element's center. The
+# service's semantic click is AT-SPI-only, so a node without a
+# click-equivalent first action is refused pre-dispatch
+# (``no_atspi_action``) instead of reaching CUL.
+CLICK_EQUIVALENT_ACTIONS: Final = frozenset({"click", "press", "toggle"})
+
+
+def _has_click_equivalent_action(node: TreeNode) -> bool:
+    return bool(node.actions) and node.actions[0].lower() in CLICK_EQUIVALENT_ACTIONS
+
+
+def _is_password_node(node: TreeNode | None) -> bool:
+    # Any role name containing "password" is a password field: CUL's
+    # own confirmed list is "password text" / "PasswordText" /
+    # "PASSWORD TEXT" / "password entry" (server.rs:20634), and the
+    # role vocabulary has no non-password role with "password" in
+    # its name. The backend additionally rewrites the role of real
+    # GTK4 password entries to "password text" (their role NAME is
+    # "text box"; only the AT-SPI enum says password).
+    return node is not None and "password" in node.role.lower()
+
+
+def _is_elevation_window(window: WindowInfo, elevation_app_ids: tuple[str, ...]) -> bool:
+    normalized = _normalize_app_id(window.app_id)
+    return normalized is not None and normalized in {
+        _normalize_app_id(entry) for entry in elevation_app_ids
+    }
+
+
+class HostDesktopService:
+    """Daemon-side hybrid DesktopBackend (schema §4, ADR-A1..A14).
+
+    Owns the CUL subprocess lifecycle (one fresh process per run),
+    pre-dispatch gates (allowlist, route, window, indicator, snapshot/
+    screenshot binding, password/elevation hard deny), post-action route
+    assertion + re-observation (§4.9), metadata-only effects, and STOP.
+    """
+
+    def __init__(
+        self,
+        config: DesktopConfig,
+        *,
+        backend_factory: typing.Callable[[], DesktopBackend] | None = None,
+        effect_emitter: EffectEmitter | None = None,
+    ) -> None:
+        self.config = config
+        self._effect_emitter = effect_emitter
+        self._lock = threading.RLock()
+        # run_key (principal_id, run_id) -> backend (one CUL process each)
+        self._backends: dict[tuple[str | None, str | None], DesktopBackend] = {}
+        # screenshot_id -> ScreenshotMeta (bounded registry, TTL)
+        self._screenshots: dict[str, ScreenshotMeta] = {}
+        # snapshot_id -> (app_id, window_id, created_at_mono, identities)
+        # identities: element_index -> object_ref of the OBSERVED tree
+        # (fail-closed identity binding for click/set_text, live A2).
+        self._snapshots: dict[str, tuple[str | None, int | None, float, dict[int, str | None]]] = {}
+        # run_key -> expiry_mono for runs stopped by UNVERIFIED/window change
+        self._stopped_runs: dict[tuple[str | None, str | None], float] = {}
+        # Doctor availability cache (probe()).
+        self._doctor_cache: dict[str, object] | None = None
+        self._doctor_cache_at: float = 0.0
+        # Cancelled-but-possibly-sent calls (U7 rev.2): the daemon
+        # answers request_timeout and closes the connection before the
+        # best-effort re-observe finishes, so the observed state is
+        # recorded here (metadata-only, bounded) and exposed via
+        # health() instead of riding the (already sent) response.
+        self._unverified_observations: list[dict[str, object]] = []
+        if backend_factory is None:
+            backend_factory = self._default_backend_factory
+        self._backend_factory = backend_factory
+
+    # -- lifecycle -----------------------------------------------------
+
+    def _default_backend_factory(self) -> DesktopBackend:
+        # Lazy import: cul_mcp imports DesktopError/DesktopBackend from
+        # this module, so a top-level import would cycle.
+        from host_bridge.cul_mcp import CulMcpBackend
+
+        return CulMcpBackend(self.config)
+
+    def bind_effect_emitter(self, emitter: EffectEmitter | None) -> None:
+        self._effect_emitter = emitter
+
+    def _backend_for(self, principal_id: str | None, run_id: str | None) -> DesktopBackend:
+        """The run's CUL backend; spawn a fresh process on first use."""
+        run_key = (principal_id, run_id)
+        with self._lock:
+            backend = self._backends.get(run_key)
+            if backend is None:
+                backend = self._backend_factory()
+                backend.spawn()
+                self._backends[run_key] = backend
+            return backend
+
+    def stop_run(self, principal_id: str | None, run_id: str | None) -> dict[str, object] | None:
+        """Kill the run's CUL process tree (STOP semantics: "nothing more
+        is sent"). Mirrors the process service's stop result shape."""
+        run_key = (principal_id, run_id)
+        with self._lock:
+            backend = self._backends.pop(run_key, None)
+            self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
+        if backend is None:
+            return None
+        backend.stop()
+        return {"run_id": run_id, "desktop": {"stopped": True}}
+
+    def shutdown(self) -> None:
+        """Kill every live CUL subprocess (daemon shutdown path)."""
+        with self._lock:
+            backends = list(self._backends.values())
+            self._backends.clear()
+        for backend in backends:
+            try:
+                backend.stop()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+
+    def _is_run_stopped(self, principal_id: str | None, run_id: str | None) -> bool:
+        run_key = (principal_id, run_id)
+        with self._lock:
+            expiry = self._stopped_runs.get(run_key)
+            if expiry is None:
+                return False
+            if time.monotonic() > expiry:
+                del self._stopped_runs[run_key]
+                return False
+            return True
+
+    def _mark_run_stopped(self, principal_id: str | None, run_id: str | None) -> None:
+        with self._lock:
+            self._stopped_runs[(principal_id, run_id)] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
+            backend = self._backends.pop((principal_id, run_id), None)
+        if backend is not None:
+            backend.stop()
+
+    # -- availability --------------------------------------------------
+
+    def probe(self) -> bool:
+        """Eager availability check (daemon start()): doctor via a
+        transient CUL process, plus the daemon-session assert. The
+        result is cached; health() refreshes it."""
+        available, _ = self._doctor_cached(force=True)
+        return available
+
+    def is_available(self) -> bool:
+        """Cached availability (the daemon's start() eager-probes; a
+        never-probed service probes lazily on first use)."""
+        available, _ = self._doctor_cached(force=False)
+        return available
+
+    def _doctor_cached(self, *, force: bool) -> tuple[bool, dict[str, object]]:
+        with self._lock:
+            now = time.monotonic()
+            if (
+                not force
+                and self._doctor_cache is not None
+                and now - self._doctor_cache_at < DOCTOR_CACHE_TTL_S
+            ):
+                return self._doctor_from_cache()
+            cached: dict[str, object] = {}
+            try:
+                backend = self._backend_factory()
+                backend.spawn()
+                try:
+                    cached = backend.doctor()
+                finally:
+                    backend.stop()
+                self._doctor_cache = cached
+                self._doctor_cache_at = time.monotonic()
+            except Exception as exc:  # noqa: BLE001 - availability is a bool
+                self._doctor_cache = {"error": str(exc)}
+                self._doctor_cache_at = time.monotonic()
+                return False, dict(self._doctor_cache)
+            return self._doctor_from_cache()
+
+    def _doctor_from_cache(self) -> tuple[bool, dict[str, object]]:
+        cached = dict(self._doctor_cache or {})
+        # The daemon itself must be in a Wayland session: a daemon run
+        # from SSH (XDG_SESSION_TYPE=tty) cannot prove a portal route,
+        # so desktop.control is unavailable (fail-closed, §4.3).
+        if os.environ.get("XDG_SESSION_TYPE") != "wayland":
+            cached["session_type"] = os.environ.get("XDG_SESSION_TYPE")
+            return False, cached
+        if "error" in cached:
+            return False, cached
+        readiness = cached.get("readiness")
+        if not isinstance(readiness, dict):
+            return False, cached
+        ready = bool(readiness.get("ready", False))
+        blockers = readiness.get("blockers")
+        if blockers:
+            return False, cached
+        return ready, cached
+
+    # -- dispatch ------------------------------------------------------
+
+    def handle(
+        self,
+        capability: str,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        """Dispatch one desktop call (daemon calls this from the desktop
+        branch; every operation is recorded in the journal upstream)."""
+        if capability == "host.desktop.health":
+            _check_params(params, frozenset())
+            return self.health()
+        if capability == "host.desktop.observe":
+            return self.observe(params, token, principal_id=principal_id, run_id=run_id)
+        if capability == "host.desktop.list_windows":
+            _check_params(params, frozenset())
+            return self.list_windows(token, principal_id=principal_id, run_id=run_id)
+        if capability == "host.desktop.focused_window":
+            _check_params(params, frozenset())
+            return self.focused_window(token, principal_id=principal_id, run_id=run_id)
+        if capability == "host.desktop.screenshot":
+            return self.screenshot(params, token, principal_id=principal_id, run_id=run_id)
+        if capability in DESKTOP_CONTROL_CAPABILITIES:
+            try:
+                return self._dispatch_control(
+                    capability,
+                    params,
+                    request_id,
+                    token,
+                    principal_id=principal_id,
+                    run_id=run_id,
+                )
+            except RequestTimeoutError:
+                # U7 (rev.2): the call was cancelled mid-flight — its
+                # input may already have been sent. Record the
+                # best-effort observation, then re-raise (the daemon
+                # has already answered request_timeout).
+                self._record_cancelled_call(capability, params, principal_id, run_id)
+                raise
+        raise BridgeProtocolError(
+            "unknown_capability", f"desktop capability is unknown: {capability}"
+        )
+
+    def _dispatch_control(
+        self,
+        capability: str,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        if capability == "host.desktop.activate_window":
+            return self.activate_window(
+                params, request_id, token, principal_id=principal_id, run_id=run_id
+            )
+        if capability == "host.desktop.click":
+            return self.click(params, request_id, token, principal_id=principal_id, run_id=run_id)
+        if capability == "host.desktop.click_at":
+            return self.click_at(
+                params, request_id, token, principal_id=principal_id, run_id=run_id
+            )
+        if capability == "host.desktop.set_text":
+            return self.set_text(
+                params, request_id, token, principal_id=principal_id, run_id=run_id
+            )
+        if capability == "host.desktop.type_text_focused":
+            return self.type_text_focused(
+                params, request_id, token, principal_id=principal_id, run_id=run_id
+            )
+        if capability == "host.desktop.press_key":
+            return self.press_key(
+                params, request_id, token, principal_id=principal_id, run_id=run_id
+            )
+        raise BridgeProtocolError(
+            "unknown_capability", f"desktop capability is unknown: {capability}"
+        )
+
+    def _record_cancelled_call(
+        self,
+        capability: str,
+        params: dict[str, object],
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> None:
+        """Best-effort observation after a cancelled control call (U7
+        rev.2). The run is stopped (its state is unknown; no further
+        input), and the observed state is recorded metadata-only for
+        the coordinator to read via health(). Never raises."""
+        window_id: int | None = None
+        app_id: str | None = None
+        raw_window = params.get("window_id")
+        if isinstance(raw_window, int) and not isinstance(raw_window, bool):
+            window_id = raw_window
+        if window_id is None:
+            snapshot_id = params.get("snapshot_id")
+            if isinstance(snapshot_id, str):
+                with self._lock:
+                    entry = self._snapshots.get(snapshot_id)
+                if entry is not None:
+                    app_id, window_id, _, _ = entry
+        if window_id is None:
+            return
+        self._mark_run_stopped(principal_id, run_id)
+        observed = self._best_effort_observe(app_id=app_id, window_id=window_id)
+        with self._lock:
+            self._unverified_observations.append(
+                {
+                    "op": capability,
+                    "principal_id": principal_id,
+                    "run_id": run_id,
+                    "window_id": window_id,
+                    "app_id": app_id,
+                    "observed": observed,
+                    "at": datetime.now(UTC).isoformat(),
+                }
+            )
+            del self._unverified_observations[: max(0, len(self._unverified_observations) - 8)]
+
+    def _best_effort_observe(self, *, app_id: str | None, window_id: int) -> dict[str, object]:
+        """One best-effort read after a cancelled control call, with a
+        fresh short token and a transient backend (never the run's —
+        it is dead). Metadata-only; failures are recorded, never raised."""
+        token = CancelToken(deadline=time.monotonic() + 10.0, request_id=None)
+        backend: DesktopBackend | None = None
+        try:
+            backend = self._backend_factory()
+            backend.spawn()
+            state = backend.get_app_state(app_id=app_id, window_id=window_id, token=token)
+            state_window = state.get("window")
+            if isinstance(state_window, WindowInfo):
+                return {
+                    "window_id": state_window.window_id,
+                    "app_id": state_window.app_id,
+                    "focused": state_window.focused,
+                    "snapshot_id": str(state.get("snapshot_id", "") or ""),
+                }
+            return {
+                "window_id": window_id,
+                "app_id": app_id,
+                "focused": None,
+                "snapshot_id": str(state.get("snapshot_id", "") or ""),
+            }
+        except Exception as exc:  # noqa: BLE001 - best-effort: record, never raise
+            return {
+                "window_id": window_id,
+                "app_id": app_id,
+                "focused": None,
+                "snapshot_id": None,
+                "error": str(exc),
+            }
+        finally:
+            if backend is not None:
+                try:
+                    backend.stop()
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+
+    def health(self) -> dict[str, object]:
+        available, doctor = self._doctor_cached(force=True)
+        readiness = doctor.get("readiness") if isinstance(doctor, dict) else None
+        blockers: list[object] = []
+        if isinstance(readiness, dict) and isinstance(readiness.get("blockers"), list):
+            blockers = list(readiness["blockers"])
+        capabilities = doctor.get("capabilities") if isinstance(doctor, dict) else None
+        can_screenshot = bool(
+            isinstance(capabilities, dict) and capabilities.get("screenshot", False)
+        )
+        return {
+            "available": available,
+            "backend": self.config.backend,
+            "version": CUL_PINNED_VERSION,
+            "session_type": os.environ.get("XDG_SESSION_TYPE"),
+            "allowlist": list(self.config.allowlist),
+            "allow_full_desktop_capture": self.config.allow_full_desktop_capture,
+            "blockers": blockers,
+            "can_capture_screenshots": can_screenshot,
+            "indicator": {"extension": "computer-use-linux@avifenesh.dev"},
+            "unverified_observations": list(self._unverified_observations),
+        }
+
+    # -- read-only operations ------------------------------------------
+
+    def observe(
+        self,
+        params: dict[str, object],
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        _check_params(params, frozenset({"app_id", "pid", "window_id", "include_screenshot"}))
+        app_id = _str_param(params, "app_id", required=False)
+        pid = _int_param(params, "pid", default=0, minimum=0, maximum=2**31 - 1) or None
+        window_id = _int_param(params, "window_id", default=0, minimum=0, maximum=2**31 - 1) or None
+        include_screenshot = _bool_param(params, "include_screenshot", default=False)
+        if app_id is None and pid is None and window_id is None:
+            raise _invalid_params("observe requires app_id, pid or window_id")
+        state = self._read_app_state(
+            token,
+            principal_id,
+            run_id,
+            app_id=app_id,
+            pid=pid,
+            window_id=window_id,
+            include_screenshot=include_screenshot,
+        )
+        return self._app_state_public(state, include_screenshot=include_screenshot)
+
+    def list_windows(
+        self, token: CancelToken, *, principal_id: str | None, run_id: str | None
+    ) -> dict[str, object]:
+        backend = self._backend_for(principal_id, run_id)
+        windows = backend.list_windows(token=token)
+        return {"windows": [window.to_public() for window in windows]}
+
+    def focused_window(
+        self, token: CancelToken, *, principal_id: str | None, run_id: str | None
+    ) -> dict[str, object]:
+        backend = self._backend_for(principal_id, run_id)
+        window = backend.focused_window(token=token)
+        return {"window": window.to_public() if window is not None else None}
+
+    def screenshot(
+        self,
+        params: dict[str, object],
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        _check_params(params, frozenset({"window_id", "full_desktop", "full_screen"}))
+        window_id = _int_param(params, "window_id", default=0, minimum=0, maximum=2**31 - 1) or None
+        full_desktop = _bool_param(params, "full_desktop", default=False)
+        full_screen = _bool_param(params, "full_screen", default=False)
+        if full_desktop and full_screen:
+            raise _invalid_params("screenshot takes either full_desktop or full_screen, not both")
+        if full_desktop or full_screen:
+            # Gate 3: a full-screen frame shows the whole desktop, so it
+            # needs the explicit owner-authorized scope (config) AND an
+            # explicit per-call flag — whether or not it is bound to a
+            # target window (a window-targeted full frame without the
+            # scope would make the scope trivially bypassable).
+            if not self.config.allow_full_desktop_capture:
+                raise DesktopError(
+                    "full_desktop_not_authorized",
+                    "full-desktop capture is not authorized: config "
+                    "allow_full_desktop_capture is false (owner scope required)",
+                )
+            if full_desktop and window_id is not None:
+                raise _invalid_params("screenshot with full_desktop=true takes no window_id")
+        backend = self._backend_for(principal_id, run_id)
+        shot = backend.screenshot(
+            window_id=window_id, full_screen=(full_desktop or full_screen), token=token
+        )
+        data = shot.get("data")
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise DesktopError("screenshot_failed", "CUL returned an empty screenshot")
+        meta = self._store_screenshot(
+            shot,
+            data=bytes(data),
+            target_window_id=None if full_desktop else window_id,
+        )
+        return {
+            "screenshot": meta.to_public(),
+            "cropped_to_window": bool(shot.get("cropped_to_window", False)),
+            "source": meta.source,
+        }
+
+    def _store_screenshot(
+        self, shot: dict[str, object], *, data: bytes, target_window_id: int | None
+    ) -> ScreenshotMeta:
+        """Write the bytes to a file inside the screenshots root and
+        register the metadata (bytes never ride a bridge frame)."""
+        mime = str(shot.get("mime_type", "image/jpeg") or "image/jpeg")
+        suffix = ".png" if "png" in mime else ".jpg"
+        screenshot_id = uuid.uuid4().hex
+        relative = f"desktop-screenshots/{screenshot_id}{suffix}"
+        path = (self.config.screenshots_dir / relative).resolve()
+        if not path.is_relative_to(self.config.screenshots_dir):
+            raise DesktopError("screenshot_failed", "screenshot path escaped the screenshots dir")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        # U8: scale mapping is load-bearing — a screenshot result
+        # without scale / coordinate dims is an error, never a silent
+        # default (scale=1.0 would mis-map every coordinate).
+        for field_name in ("width", "height", "coordinate_width", "coordinate_height", "scale"):
+            if shot.get(field_name) is None:
+                raise DesktopError(
+                    "screenshot_failed",
+                    f"screenshot result has no {field_name} (scale mapping requires it)",
+                )
+        width = _as_int(shot.get("width", 0))
+        height = _as_int(shot.get("height", 0))
+        coord_w = _as_int(shot.get("coordinate_width", 0))
+        coord_h = _as_int(shot.get("coordinate_height", 0))
+        scale = _as_float(shot.get("scale", 0))
+        if width <= 0 or height <= 0 or coord_w <= 0 or coord_h <= 0 or scale <= 0:
+            raise DesktopError(
+                "screenshot_failed",
+                "screenshot result has non-positive dimensions or scale",
+            )
+        meta = ScreenshotMeta(
+            screenshot_id=screenshot_id,
+            width=width,
+            height=height,
+            coordinate_width=coord_w,
+            coordinate_height=coord_h,
+            scale=scale,
+            source=str(shot.get("source", "") or ""),
+            byte_count=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+            root_id=self.config.screenshots_root_id,
+            path=relative,
+            target_window_id=target_window_id,
+            cropped_to_window=bool(shot.get("cropped_to_window", False)),
+        )
+        with self._lock:
+            self._screenshots[screenshot_id] = meta
+            self._evict_stale_screenshots_locked()
+        return meta
+
+    def _evict_stale_screenshots_locked(self) -> None:
+        now = time.monotonic()
+        stale = [
+            sid
+            for sid, meta in self._screenshots.items()
+            if now - meta.created_at_mono > SCREENSHOT_TTL_S
+        ]
+        for sid in stale:
+            del self._screenshots[sid]
+        # Bound the registry: keep the newest 32.
+        if len(self._screenshots) > 32:
+            ordered = sorted(self._screenshots.items(), key=lambda item: item[1].created_at_mono)
+            for sid, _ in ordered[: len(self._screenshots) - 32]:
+                del self._screenshots[sid]
+
+    def _screenshot_meta(self, screenshot_id: str) -> ScreenshotMeta:
+        with self._lock:
+            meta = self._screenshots.get(screenshot_id)
+            if meta is None:
+                raise DesktopError(
+                    "stale_screenshot",
+                    f"unknown or expired screenshot_id: {screenshot_id} "
+                    "(take a fresh screenshot and use its id)",
+                )
+            if time.monotonic() - meta.created_at_mono > SCREENSHOT_TTL_S:
+                del self._screenshots[screenshot_id]
+                raise DesktopError(
+                    "stale_screenshot",
+                    f"screenshot_id expired: {screenshot_id} (take a fresh screenshot)",
+                )
+            return meta
+
+    def _record_snapshot(
+        self,
+        snapshot_id: str,
+        app_id: str | None,
+        window_id: int | None,
+        identities: dict[int, str | None] | None = None,
+    ) -> None:
+        with self._lock:
+            self._snapshots[snapshot_id] = (
+                app_id,
+                window_id,
+                time.monotonic(),
+                dict(identities) if identities is not None else {},
+            )
+            if len(self._snapshots) > 64:
+                ordered = sorted(self._snapshots.items(), key=lambda item: item[1][2])
+                for sid, _ in ordered[: len(self._snapshots) - 64]:
+                    del self._snapshots[sid]
+
+    def _check_snapshot(self, snapshot_id: str) -> tuple[str | None, int | None]:
+        with self._lock:
+            entry = self._snapshots.get(snapshot_id)
+            if entry is None:
+                raise DesktopError(
+                    "stale_snapshot",
+                    f"unknown or expired snapshot_id: {snapshot_id} "
+                    "(observe the app again and use the fresh snapshot id)",
+                )
+            app_id, window_id, created_at, _identities = entry
+            if time.monotonic() - created_at > SNAPSHOT_TTL_S:
+                del self._snapshots[snapshot_id]
+                raise DesktopError(
+                    "stale_snapshot",
+                    f"snapshot_id expired: {snapshot_id} (observe the app again)",
+                )
+            return app_id, window_id
+
+    def _check_element_identity(
+        self, snapshot_id: str, element_index: int, fresh_node: TreeNode
+    ) -> None:
+        """Bind the fresh node to the OBSERVED element by ``object_ref``.
+
+        Indices float: the tree compacts differently between two
+        get_app_state calls (live A2 2026-12-02: 17 vs 9 tab panels),
+        so the same index can name a different element. ``object_ref``
+        is stable across snapshots for the same element (live probe
+        2026-12-02: 85/85 refs common, 0 index-changed). A mismatch —
+        or an index the observed snapshot never had — is
+        ``stale_snapshot``: refuse, never dispatch at the wrong
+        element. When the observed node carried no ``object_ref`` the
+        backend gave no identity anchor and the check is skipped (CUL
+        always provides one; the skip exists for backends that do not
+        — the index-only resolution then stands, as before).
+        """
+        with self._lock:
+            entry = self._snapshots.get(snapshot_id)
+            if entry is None:
+                raise DesktopError(
+                    "stale_snapshot",
+                    f"unknown or expired snapshot_id: {snapshot_id} "
+                    "(observe the app again and use the fresh snapshot id)",
+                )
+            identities = entry[3]
+        if element_index not in identities:
+            raise DesktopError(
+                "stale_snapshot",
+                f"element {element_index} was not in the observed snapshot "
+                f"{snapshot_id} (observe the app again and use the fresh snapshot id)",
+            )
+        observed_ref = identities[element_index]
+        if observed_ref is None:
+            return
+        if fresh_node.object_ref != observed_ref:
+            raise DesktopError(
+                "stale_snapshot",
+                f"element {element_index} changed between observe and dispatch "
+                f"(object_ref {observed_ref!r} -> {fresh_node.object_ref!r}); "
+                "the tree shifted — observe the app again and use the fresh snapshot id",
+            )
+
+    # -- internal reads ------------------------------------------------
+
+    def _read_app_state(
+        self,
+        token: CancelToken,
+        principal_id: str | None,
+        run_id: str | None,
+        *,
+        app_id: str | None = None,
+        pid: int | None = None,
+        window_id: int | None = None,
+        include_screenshot: bool = False,
+    ) -> dict[str, object]:
+        """Fresh get_app_state, normalized + capped, snapshot recorded.
+
+        Only ever called for the TARGET app/window (gate 3: no tree or
+        observation of non-target apps)."""
+        backend = self._backend_for(principal_id, run_id)
+        raw = backend.get_app_state(
+            app_id=app_id,
+            pid=pid,
+            window_id=window_id,
+            include_screenshot=include_screenshot,
+            token=token,
+        )
+        nodes_raw = raw.get("nodes")
+        nodes: list[TreeNode] = []
+        truncated = bool(raw.get("truncated", False))
+        if isinstance(nodes_raw, list):
+            for item in nodes_raw:
+                # The backend normalizes to TreeNode (Protocol); raw
+                # dicts are accepted too (defense-in-depth).
+                if isinstance(item, TreeNode):
+                    node = item
+                elif isinstance(item, dict):
+                    node = _node_from_raw(item)
+                else:
+                    continue
+                if node.depth > MAX_OBSERVE_DEPTH:
+                    truncated = True
+                    continue
+                nodes.append(node)
+                if len(nodes) >= MAX_OBSERVE_NODES:
+                    truncated = True
+                    break
+        window_raw = raw.get("window")
+        window: WindowInfo | None = None
+        if isinstance(window_raw, WindowInfo):
+            window = window_raw
+        elif isinstance(window_raw, dict):
+            window = _window_from_raw(window_raw)
+        # CUL reports tree node bounds WINDOW-RELATIVE (live probe
+        # 2026-12-02: Text Editor window node (0,0,792,587) vs WindowInfo
+        # (884,407,792,587)). _node_at_point/_caret_at_point compare
+        # SCREEN coords (password check, caret tracking), so translate
+        # the nodes into the screen frame when the tree's top container
+        # sits at (0,0) with the window's size. A window at the screen
+        # origin needs no translation; a tree already in the screen
+        # frame (top node matches the WindowInfo bounds) is left alone.
+        if window is not None and (window.bounds["x"] != 0 or window.bounds["y"] != 0):
+            for top in nodes:
+                if (
+                    top.role in ("window", "frame")
+                    and top.bounds is not None
+                    and top.bounds.get("x") == 0
+                    and top.bounds.get("y") == 0
+                    and top.bounds.get("width") == window.bounds["width"]
+                    and top.bounds.get("height") == window.bounds["height"]
+                ):
+                    origin_x = window.bounds["x"]
+                    origin_y = window.bounds["y"]
+                    for node in nodes:
+                        if node.bounds is not None and "x" in node.bounds and "y" in node.bounds:
+                            node.bounds = {
+                                **node.bounds,
+                                "x": node.bounds["x"] + origin_x,
+                                "y": node.bounds["y"] + origin_y,
+                            }
+                    break
+        snapshot_id = str(raw.get("snapshot_id", "") or "")
+        state_app_id = raw.get("app_id")
+        if snapshot_id:
+            # Identity binding for click/set_text: the observed tree's
+            # index -> object_ref map. Indices float between snapshots
+            # (live A2: 17 vs 9 tab panels); object_ref is stable for
+            # the same element (probe 2026-12-02: 85/85 refs common).
+            self._record_snapshot(
+                snapshot_id,
+                str(state_app_id) if state_app_id is not None else app_id,
+                window.window_id if window is not None else window_id,
+                identities={node.index: node.object_ref for node in nodes},
+            )
+        state: dict[str, object] = {
+            "snapshot_id": snapshot_id,
+            "app_id": state_app_id if state_app_id is not None else app_id,
+            "window": window,
+            "nodes": nodes,
+            "node_count": _as_int(raw.get("node_count", len(nodes)) or len(nodes), len(nodes)),
+            "truncated": truncated,
+            "tree_scoped": bool(raw.get("tree_scoped", False)),
+            "backend": str(raw.get("backend", "") or ""),
+            "has_tree": _has_content_tree(nodes),
+            "screenshot": None,
+        }
+        shot = raw.get("screenshot")
+        if include_screenshot and isinstance(shot, dict):
+            data = shot.get("data")
+            if isinstance(data, (bytes, bytearray)) and data:
+                state["screenshot"] = self._store_screenshot(
+                    shot,
+                    data=bytes(data),
+                    target_window_id=window.window_id if window is not None else window_id,
+                )
+        return state
+
+    def _app_state_public(
+        self, state: dict[str, object], *, include_screenshot: bool
+    ) -> dict[str, object]:
+        nodes = state["nodes"]
+        assert isinstance(nodes, list)
+        window = state["window"]
+        assert window is None or isinstance(window, WindowInfo)
+        screenshot = state.get("screenshot")
+        result: dict[str, object] = {
+            "snapshot_id": state["snapshot_id"],
+            "app_id": state["app_id"],
+            "window": window.to_public() if window is not None else None,
+            "nodes": [node.to_public() for node in nodes],
+            "node_count": state["node_count"],
+            "truncated": state["truncated"],
+            "has_tree": state["has_tree"],
+            "tree_scoped": state["tree_scoped"],
+            "backend": state["backend"],
+        }
+        if include_screenshot:
+            result["screenshot"] = (
+                screenshot.to_public() if isinstance(screenshot, ScreenshotMeta) else None
+            )
+        return result
+
+    # -- pre-dispatch gates --------------------------------------------
+
+    def _check_allowlist(self, app_id: str | None) -> None:
+        normalized = _normalize_app_id(app_id)
+        allowed = {_normalize_app_id(entry) for entry in self.config.allowlist}
+        if normalized is None or normalized not in allowed:
+            raise DesktopError(
+                "not_allowlisted",
+                f"app {app_id!r} is not in the desktop allowlist "
+                f"(owner-managed, deny-all; allowed: {list(self.config.allowlist)})",
+            )
+
+    def _resolve_window(
+        self,
+        token: CancelToken,
+        principal_id: str | None,
+        run_id: str | None,
+        *,
+        window_id: int | None,
+    ) -> WindowInfo:
+        """Fresh window list; the target must be present and identified
+        by id. A window that is not in the fresh list is refused."""
+        backend = self._backend_for(principal_id, run_id)
+        if window_id is not None:
+            for window in backend.list_windows(token=token):
+                if window.window_id == window_id:
+                    return window
+            raise DesktopError(
+                "window_not_found",
+                f"window {window_id} is not in the current window list (closed or moved)",
+            )
+        focused = backend.focused_window(token=token)
+        if focused is None:
+            raise DesktopError("window_not_found", "no focused window")
+        return focused
+
+    def _pre_dispatch(
+        self,
+        token: CancelToken,
+        principal_id: str | None,
+        run_id: str | None,
+        *,
+        window_id: int | None,
+        require_portal: bool,
+    ) -> tuple[WindowInfo, dict[str, object]]:
+        """Shared pre-dispatch gate (schema §4.4/§4.7, gates 1/6).
+
+        Order: run stop -> fresh window -> elevation -> allowlist ->
+        portal route (gate 1) -> fresh tree (password/focus baseline).
+        Every check is fresh, immediately before dispatch (gate 2's
+        achievable half: the post-grant re-check is impossible via MCP,
+        so the pre-dispatch checks are the last ones before the call and
+        re-observation follows it)."""
+        if self._is_run_stopped(principal_id, run_id):
+            raise DesktopError(
+                "run_stopped",
+                "this run was stopped after an unverified window change; "
+                "no further desktop control calls are accepted for it",
+            )
+        window = self._resolve_window(token, principal_id, run_id, window_id=window_id)
+        if _is_elevation_window(window, self.config.elevation_app_ids):
+            raise DesktopError(
+                "elevation_denied",
+                f"window {window.window_id} belongs to an elevation agent "
+                f"({window.app_id}); interaction with elevation dialogs is a hard deny (test A19)",
+            )
+        self._check_allowlist(window.app_id)
+        if require_portal and window.client_type != "wayland":
+            # Gate 1: env pins alone do NOT prove portal-only for X11
+            # windows. A window whose route cannot be proven portal is
+            # refused pre-dispatch, never attempted.
+            raise DesktopError(
+                "route_not_guaranteed",
+                f"window {window.window_id} client_type={window.client_type!r}: "
+                "the portal route cannot be guaranteed before dispatch; "
+                "X11/unknown windows are refused, not attempted (gate 1)",
+            )
+        state = self._read_app_state(
+            token,
+            principal_id,
+            run_id,
+            app_id=window.app_id,
+            window_id=window.window_id,
+        )
+        return window, state
+
+    def _check_indicator(self, backend: DesktopBackend, token: CancelToken) -> dict[str, object]:
+        """Pre-call indicator check (§4.7): the GNOME Shell extension
+        pill mechanism must be live. The check proves the mechanism
+        ANSWERS; whether the pill was visible during the call is
+        sampled separately and recorded in the result."""
+        try:
+            state = backend.get_indicator_state(token=token)
+        except Exception as exc:  # noqa: BLE001 - any failure is unavailable
+            raise DesktopError(
+                "indicator_unavailable",
+                f"GNOME Shell extension indicator is not reachable: {exc}",
+            ) from exc
+        if not isinstance(state, dict) or "visible" not in state:
+            raise DesktopError(
+                "indicator_unavailable",
+                "GNOME Shell extension indicator returned no state",
+            )
+        return state
+
+    def _run_with_indicator_sampling(
+        self,
+        backend: DesktopBackend,
+        fn: typing.Callable[[], dict[str, object]],
+        token: CancelToken,
+    ) -> tuple[dict[str, object], bool]:
+        """Run a portal call while sampling the extension pill every
+        0.5 s. Returns (result, indicator_observed): whether the pill
+        was visible with our client name at any sample. The pill is
+        mandatory as a mechanism (pre-call check) and best-effort as
+        observation: a call whose pill was never sampled is still
+        judged by re-observation, and the sampling result is recorded."""
+        done = threading.Event()
+        samples: dict[str, object] = {"observed": False}
+        client_name = self.config.client_name
+
+        def sampler() -> None:
+            while not done.wait(0.5):
+                try:
+                    state = backend.get_indicator_state(token=token)
+                except Exception:  # noqa: BLE001 - mid-call sampling never fails the call
+                    continue
+                if (
+                    isinstance(state, dict)
+                    and state.get("visible")
+                    and state.get("agent") == client_name
+                ):
+                    samples["observed"] = True
+
+        thread = threading.Thread(target=sampler, daemon=True, name="desktop-indicator-sampler")
+        thread.start()
+        try:
+            result = fn()
+        finally:
+            done.set()
+            thread.join(timeout=2.0)
+        return result, bool(samples["observed"])
+
+    # -- result handling -----------------------------------------------
+
+    @staticmethod
+    def _check_result_ok(result: dict[str, object], op: str) -> None:
+        if not result.get("ok"):
+            message = str(result.get("message", "") or "")
+            code = "denied" if _is_portal_denied(message) else "backend_error"
+            raise DesktopError(code, f"{op} failed: {message!r}")
+
+    def _assert_route(
+        self, result: dict[str, object], *, expected: tuple[str, ...], op: str
+    ) -> str:
+        """Post-action route assertion (detector only — the guarantee is
+        pre-dispatch). Route is message text, never a structured field
+        (F1); the backend normalizes it to an enum."""
+        route = str(result.get("route", ROUTE_UNKNOWN) or ROUTE_UNKNOWN)
+        if route not in expected:
+            code = "route_not_portal" if ROUTE_PORTAL in expected else "route_not_atspi"
+            raise DesktopError(
+                code,
+                f"{op}: route was {route!r}, expected one of {sorted(expected)}; "
+                f"result: {result.get('message', '')!r}",
+            )
+        return route
+
+    def _build_effect_projection(
+        self,
+        *,
+        kind: str,
+        fields: dict[str, object],
+        request_id: str,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object] | None:
+        """Pre-dispatch effect projection + frame check (schema §4.4).
+        Built BEFORE dispatch; finalized only after verification. A
+        projection that does not fit raises effect_build_failed and the
+        call is never dispatched."""
+        if self._effect_emitter is None:
+            return None
+        projection = self._effect_emitter.build_projection(
+            kind=kind, principal_id=principal_id, run_id=run_id, fields=fields
+        )
+        if not self._effect_emitter.frame_fits({"ok": True, "effect": projection}, request_id):
+            raise DesktopError(
+                "effect_build_failed",
+                f"effect projection for {kind} does not fit the response frame",
+            )
+        return projection
+
+    def _finalize_effect(
+        self,
+        projection: dict[str, object] | None,
+        *,
+        fields: dict[str, object],
+    ) -> dict[str, object] | None:
+        if projection is None or self._effect_emitter is None:
+            return None
+        return self._effect_emitter.finalize(projection, fields=fields)
+
+    def _reobserve(
+        self,
+        token: CancelToken,
+        principal_id: str | None,
+        run_id: str | None,
+        *,
+        app_id: str | None,
+        window_id: int,
+        check: typing.Callable[[dict[str, object]], bool],
+    ) -> tuple[bool, bool, dict[str, object] | None]:
+        """Post-action re-observation (§4.9): poll the target app's
+        state until ``check`` holds, the budget (90 s, bounded by the
+        request token) ends, or the focused window changes.
+
+        Returns (confirmed, window_changed, last_state). A window
+        change is a safety event (the run stops); an unconfirmed effect
+        with the window unchanged is UNVERIFIED, never success."""
+        budget = min(REOBSERVE_BUDGET_S, token.remaining_s)
+        deadline = time.monotonic() + budget
+        last_state: dict[str, object] | None = None
+        while True:
+            if time.monotonic() >= deadline:
+                # The re-observation budget expired: UNVERIFIED, never
+                # a timeout — the input may or may not have landed.
+                return False, False, last_state
+            try:
+                token.check()
+            except RequestTimeoutError:
+                # The request deadline fired while the budget was still
+                # open: an explicit cancel (STOP) — unless the token's
+                # own deadline has also passed (remaining_s == 0),
+                # which is the budget expiring, not a cancel.
+                if token.remaining_s <= 0:
+                    return False, False, last_state
+                raise
+            try:
+                state = self._read_app_state(
+                    token, principal_id, run_id, app_id=app_id, window_id=window_id
+                )
+            except Exception:  # noqa: BLE001 - a transient read failure retries until the budget ends
+                state = None
+            if state is not None:
+                last_state = state
+                window = state.get("window")
+                if not isinstance(window, WindowInfo):
+                    return False, True, state
+                if window.window_id != window_id or not window.focused:
+                    return False, True, state
+                if check(state):
+                    return True, False, state
+            if time.monotonic() >= deadline:
+                return False, False, last_state
+            time.sleep(min(REOBSERVE_POLL_S, max(0.0, deadline - time.monotonic())))
+
+    def _fail_window_changed(
+        self, principal_id: str | None, run_id: str | None, op: str
+    ) -> typing.NoReturn:
+        """Window change after an action (§4.10 p.5): the run stops and
+        no further input is sent for it."""
+        self._mark_run_stopped(principal_id, run_id)
+        raise DesktopError(
+            "unverified",
+            f"{op}: the focused window changed after the action; the run is "
+            "stopped and no further desktop input will be sent for it",
+        )
+
+    # -- control operations --------------------------------------------
+
+    def activate_window(
+        self,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        _check_params(params, frozenset({"window_id"}))
+        if params.get("window_id") is None:
+            raise _invalid_params("params.window_id is required")
+        window_id = _int_param(params, "window_id", default=0, minimum=1, maximum=2**31 - 1)
+        window, _state = self._pre_dispatch(
+            token, principal_id, run_id, window_id=window_id, require_portal=False
+        )
+        backend = self._backend_for(principal_id, run_id)
+        self._check_indicator(backend, token)
+        projection = self._build_effect_projection(
+            kind="desktop.window",
+            fields={"window_id": window.window_id, "app_id": window.app_id},
+            request_id=request_id,
+            principal_id=principal_id,
+            run_id=run_id,
+        )
+        result = backend.activate_window(window_id=window.window_id, token=token)
+        self._check_result_ok(result, "activate_window")
+        confirmed, window_changed, _ = self._reobserve(
+            token,
+            principal_id,
+            run_id,
+            app_id=window.app_id,
+            window_id=window.window_id,
+            check=lambda state: True,
+        )
+        if window_changed or not confirmed:
+            self._fail_window_changed(principal_id, run_id, "activate_window")
+        effect = self._finalize_effect(projection, fields={"route": "none", "verified": True})
+        answer: dict[str, object] = {
+            "ok": True,
+            "verified": True,
+            "route": "none",
+            "window_id": window.window_id,
+            "app_id": window.app_id,
+        }
+        if effect is not None:
+            answer["effect"] = effect
+        return answer
+
+    def click(
+        self,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        """Semantic AT-SPI click on an element of a fresh snapshot."""
+        _check_params(params, frozenset({"snapshot_id", "element_index"}))
+        snapshot_id = _str_param(params, "snapshot_id")
+        if params.get("element_index") is None:
+            raise _invalid_params("params.element_index is required")
+        element_index = _int_param(params, "element_index", default=0, minimum=0, maximum=100000)
+        if snapshot_id is None:
+            raise _invalid_params("params.snapshot_id is required")
+        _app_id, window_id = self._check_snapshot(snapshot_id)
+        window, pre_state = self._pre_dispatch(
+            token, principal_id, run_id, window_id=window_id, require_portal=False
+        )
+        target = self._target_node(pre_state, element_index, "click")
+        self._check_element_identity(snapshot_id, element_index, target)
+        if _is_password_node(target):
+            raise DesktopError(
+                "password_field",
+                f"element {element_index} is a password field; interaction with "
+                "password fields is a hard deny (test A19)",
+            )
+        if not _has_click_equivalent_action(target):
+            first = target.actions[0] if target.actions else None
+            raise DesktopError(
+                "no_atspi_action",
+                f"element {element_index} (role {target.role!r}) exposes no "
+                "click-equivalent AT-SPI action "
+                f"(first action: {first!r}); CUL would fall through to a "
+                "pointer click at the element's center — refused "
+                "pre-dispatch (live A2 2026-12-02)",
+            )
+        # CUL caches only the LATEST snapshot: _pre_dispatch's fresh
+        # get_app_state replaced the caller's snapshot in the cache, so
+        # dispatching with the caller's id is rejected ("not the cached
+        # snapshot", live A2 2026-12-02). The element index was resolved
+        # against the fresh tree by _target_node AND bound to the
+        # observed element by _check_element_identity (object_ref), so
+        # the fresh snapshot id is the consistent pair — and the effect
+        # records it.
+        pre_snapshot_id = str(pre_state.get("snapshot_id", "") or "")
+        backend = self._backend_for(principal_id, run_id)
+        self._check_indicator(backend, token)
+        projection = self._build_effect_projection(
+            kind="desktop.action",
+            fields={
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+                "snapshot_id": pre_snapshot_id,
+                "element_index": element_index,
+            },
+            request_id=request_id,
+            principal_id=principal_id,
+            run_id=run_id,
+        )
+        result = backend.click_element(
+            element_index=element_index, snapshot_id=pre_snapshot_id, token=token
+        )
+        self._check_result_ok(result, "click")
+        route = self._assert_route(result, expected=(ROUTE_ATSPI,), op="click")
+        confirmed, window_changed, _ = self._reobserve(
+            token,
+            principal_id,
+            run_id,
+            app_id=window.app_id,
+            window_id=window.window_id,
+            check=lambda state: self._click_confirmed(
+                state,
+                element_index,
+                self._tree_fingerprint(pre_state["nodes"]),  # type: ignore[arg-type]
+            ),
+        )
+        if window_changed:
+            self._fail_window_changed(principal_id, run_id, "click")
+        if not confirmed:
+            return {
+                "ok": True,
+                "verified": False,
+                "verification": "unverified",
+                "route": route,
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+            }
+        effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
+        answer: dict[str, object] = {
+            "ok": True,
+            "verified": True,
+            "route": route,
+            "window_id": window.window_id,
+            "app_id": window.app_id,
+        }
+        if effect is not None:
+            answer["effect"] = effect
+        return answer
+
+    def click_at(
+        self,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        """Coordinate click from a fresh screenshot (visual mode).
+
+        x/y are SCREENSHOT coordinates (pixels of the returned image);
+        the service maps them to screen coordinates by DIVIDING by the
+        screenshot's scale (schema §4.1: scale is CUL's
+        ScreenshotCapture.scale, returned pixels per coordinate pixel)
+        and asserts the mapped point is inside the target window's FRESH
+        bounds (A18: screenshot pixels -> screen coordinates -> target
+        window). A window-cropped screenshot is refused: CUL does not
+        report the crop origin, so its pixels have no screen mapping.
+        """
+        _check_params(params, frozenset({"window_id", "screenshot_id", "x", "y"}))
+        if params.get("window_id") is None:
+            raise _invalid_params("params.window_id is required")
+        window_id = _int_param(params, "window_id", default=0, minimum=1, maximum=2**31 - 1)
+        screenshot_id = _str_param(params, "screenshot_id")
+        if params.get("x") is None or params.get("y") is None:
+            raise _invalid_params("params.x and params.y are required")
+        x = _int_param(params, "x", default=0, minimum=0, maximum=100000)
+        y = _int_param(params, "y", default=0, minimum=0, maximum=100000)
+        if screenshot_id is None:
+            raise _invalid_params("params.screenshot_id is required")
+        meta = self._screenshot_meta(screenshot_id)
+        if meta.target_window_id is not None and meta.target_window_id != window_id:
+            raise DesktopError(
+                "stale_screenshot",
+                f"screenshot {screenshot_id} belongs to window {meta.target_window_id}, "
+                f"not window {window_id} (take a fresh screenshot of the target window)",
+            )
+        if meta.cropped_to_window:
+            # CUL does not report the crop origin (server.rs:1342: "The
+            # crop origin is not reported; use relative=true on click ...
+            # for window-relative input"). This contract has no
+            # relative-click surface (schema §4.1 defines absolute
+            # capture coords only), so a cropped frame cannot be mapped:
+            # refuse instead of mis-delivering (a maximized window at
+            # the screen origin would pass the bounds check with the
+            # wrong point). Take a full-screen frame for coordinate
+            # clicks (screenshot with full_screen=true).
+            raise DesktopError(
+                "cropped_screenshot",
+                f"screenshot {screenshot_id} is cropped to its window; "
+                "coordinate clicks need a full-screen frame "
+                "(screenshot with full_screen=true) — crop pixels have no screen origin",
+            )
+        if not (0 <= x < meta.width and 0 <= y < meta.height):
+            raise DesktopError(
+                "out_of_bounds",
+                f"point ({x},{y}) is outside the screenshot image ({meta.width}x{meta.height})",
+            )
+        # Schema §4.1: image -> coordinate is a DIVISION by CUL's scale.
+        screen_x = round(x / meta.scale)
+        screen_y = round(y / meta.scale)
+        window, pre_state = self._pre_dispatch(
+            token, principal_id, run_id, window_id=window_id, require_portal=True
+        )
+        if meta.target_window_id is None:
+            # Full-desktop frame (gate 3): the point must be inside the
+            # target window's fresh bounds (the frame shows the whole
+            # desktop; the click must still land in the target window).
+            if not self._point_in_bounds(screen_x, screen_y, window.bounds):
+                raise DesktopError(
+                    "out_of_bounds",
+                    f"point ({screen_x},{screen_y}) is outside the target window's "
+                    f"fresh bounds {window.bounds} (the window moved since the screenshot)",
+                )
+        elif not self._point_in_bounds(screen_x, screen_y, window.bounds):
+            raise DesktopError(
+                "out_of_bounds",
+                f"point ({screen_x},{screen_y}) is outside the target window's "
+                f"fresh bounds {window.bounds} (the window moved since the screenshot)",
+            )
+        if pre_state.get("has_tree"):
+            node = self._node_at_point(pre_state, screen_x, screen_y)
+            if _is_password_node(node):
+                raise DesktopError(
+                    "password_field",
+                    f"point ({screen_x},{screen_y}) is inside a password field; "
+                    "interaction with password fields is a hard deny (test A19)",
+                )
+        pre_caret = self._caret_at_point(pre_state, screen_x, screen_y)
+        backend = self._backend_for(principal_id, run_id)
+        self._check_indicator(backend, token)
+        projection = self._build_effect_projection(
+            kind="desktop.click",
+            fields={
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+                "screenshot_id": screenshot_id,
+                "x": x,
+                "y": y,
+                "scale": meta.scale,
+            },
+            request_id=request_id,
+            principal_id=principal_id,
+            run_id=run_id,
+        )
+        result, indicator_observed = self._run_with_indicator_sampling(
+            backend,
+            lambda: backend.click_at(
+                x=screen_x, y=screen_y, window_id=window.window_id, token=token
+            ),
+            token,
+        )
+        self._check_result_ok(result, "click_at")
+        route = self._assert_route(result, expected=(ROUTE_PORTAL,), op="click_at")
+        if not pre_state.get("has_tree"):
+            # Visual-only (no tree): the daemon cannot confirm a click's
+            # effect from pixels. The click was delivered via the portal
+            # (route asserted), a fresh post-click screenshot is taken
+            # for the caller to compare, and the result is honestly
+            # UNVERIFIED with no effect. A14's success confirmation is
+            # the owner's live observation (caret/move on screen).
+            post = backend.screenshot(window_id=window.window_id, full_screen=False, token=token)
+            post_data = post.get("data")
+            post_meta = None
+            if isinstance(post_data, (bytes, bytearray)) and post_data:
+                post_meta = self._store_screenshot(
+                    post, data=bytes(post_data), target_window_id=window.window_id
+                )
+            return {
+                "ok": True,
+                "verified": False,
+                "verification": "unverified",
+                "route": route,
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+                "indicator_observed": indicator_observed,
+                "post_screenshot": post_meta.to_public() if post_meta is not None else None,
+            }
+        confirmed, window_changed, _ = self._reobserve(
+            token,
+            principal_id,
+            run_id,
+            app_id=window.app_id,
+            window_id=window.window_id,
+            check=lambda state: self._click_at_confirmed(state, screen_x, screen_y, pre_caret),
+        )
+        if window_changed:
+            self._fail_window_changed(principal_id, run_id, "click_at")
+        if not confirmed:
+            return {
+                "ok": True,
+                "verified": False,
+                "verification": "unverified",
+                "route": route,
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+                "indicator_observed": indicator_observed,
+            }
+        effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
+        answer: dict[str, object] = {
+            "ok": True,
+            "verified": True,
+            "route": route,
+            "window_id": window.window_id,
+            "app_id": window.app_id,
+            "indicator_observed": indicator_observed,
+        }
+        if effect is not None:
+            answer["effect"] = effect
+        return answer
+
+    def set_text(
+        self,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        """Semantic AT-SPI set (whole text of an editable element)."""
+        _check_params(params, frozenset({"snapshot_id", "element_index", "text"}))
+        snapshot_id = _str_param(params, "snapshot_id")
+        if params.get("element_index") is None:
+            raise _invalid_params("params.element_index is required")
+        element_index = _int_param(params, "element_index", default=0, minimum=0, maximum=100000)
+        text = _str_param(params, "text")
+        if snapshot_id is None:
+            raise _invalid_params("params.snapshot_id is required")
+        if text is None:
+            raise _invalid_params("params.text is required")
+        _app_id, window_id = self._check_snapshot(snapshot_id)
+        window, pre_state = self._pre_dispatch(
+            token, principal_id, run_id, window_id=window_id, require_portal=False
+        )
+        target = self._target_node(pre_state, element_index, "set_text")
+        self._check_element_identity(snapshot_id, element_index, target)
+        if _is_password_node(target):
+            raise DesktopError(
+                "password_field",
+                f"element {element_index} is a password field; setting text in a "
+                "password field is a hard deny (test A19)",
+            )
+        if not _is_editable_node(target):
+            raise _invalid_params(f"element {element_index} (role {target.role!r}) is not editable")
+        # CUL caches only the LATEST snapshot: _pre_dispatch's fresh
+        # get_app_state replaced the caller's snapshot in the cache, so
+        # dispatching with the caller's id is rejected ("not the cached
+        # snapshot", live A2 2026-12-02). The element index was resolved
+        # against the fresh tree by _target_node AND bound to the
+        # observed element by _check_element_identity (object_ref), so
+        # the fresh snapshot id is the consistent pair — and the effect
+        # records it.
+        pre_snapshot_id = str(pre_state.get("snapshot_id", "") or "")
+        backend = self._backend_for(principal_id, run_id)
+        self._check_indicator(backend, token)
+        projection = self._build_effect_projection(
+            kind="desktop.type",
+            fields={
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+                "snapshot_id": pre_snapshot_id,
+                "element_index": element_index,
+            },
+            request_id=request_id,
+            principal_id=principal_id,
+            run_id=run_id,
+        )
+        result = backend.set_value(
+            element_index=element_index, snapshot_id=pre_snapshot_id, text=text, token=token
+        )
+        self._check_result_ok(result, "set_text")
+        route = self._assert_route(result, expected=(ROUTE_ATSPI,), op="set_text")
+        cul_verified = result.get("verified")
+        confirmed, window_changed, post_state = self._reobserve(
+            token,
+            principal_id,
+            run_id,
+            app_id=window.app_id,
+            window_id=window.window_id,
+            check=lambda state: self._text_matches(state, element_index, text),
+        )
+        if window_changed:
+            self._fail_window_changed(principal_id, run_id, "set_text")
+        if not confirmed or cul_verified is not True:
+            return {
+                "ok": True,
+                "verified": False,
+                "verification": "unverified",
+                "route": route,
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+            }
+        effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
+        answer: dict[str, object] = {
+            "ok": True,
+            "verified": True,
+            "route": route,
+            "window_id": window.window_id,
+            "app_id": window.app_id,
+        }
+        if effect is not None:
+            answer["effect"] = effect
+        return answer
+
+    def type_text_focused(
+        self,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        """Portal (or AT-SPI fallback, F6) text input into the focused
+        element. Requires a tree (visual-only text input is forbidden)."""
+        _check_params(params, frozenset({"window_id", "text"}))
+        window_id = _int_param(params, "window_id", default=0, minimum=0, maximum=2**31 - 1) or None
+        text = _str_param(params, "text")
+        if text is None or not text:
+            raise _invalid_params("params.text is required and must be non-empty")
+        window, pre_state = self._pre_dispatch(
+            token, principal_id, run_id, window_id=window_id, require_portal=True
+        )
+        if not pre_state.get("has_tree"):
+            # Gate 6 / §4.10 p.1: text input without a tree is forbidden.
+            raise DesktopError(
+                "type_text_requires_tree",
+                "type_text_focused requires an accessibility tree (visual-only "
+                "text input is forbidden); use click_at + observe, or a window with a tree",
+            )
+        focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
+        if _is_password_node(focused):
+            raise DesktopError(
+                "password_field",
+                "the focused element is a password field; typing into a "
+                "password field is a hard deny (test A19)",
+            )
+        if focused is not None and not _is_editable_node(focused):
+            raise _invalid_params(f"the focused element (role {focused.role!r}) is not editable")
+        pre_text = focused.text if focused is not None else None
+        pre_caret = focused.caret_offset if focused is not None else None
+        backend = self._backend_for(principal_id, run_id)
+        self._check_indicator(backend, token)
+        projection = self._build_effect_projection(
+            kind="desktop.type",
+            fields={"window_id": window.window_id, "app_id": window.app_id},
+            request_id=request_id,
+            principal_id=principal_id,
+            run_id=run_id,
+        )
+        result, indicator_observed = self._run_with_indicator_sampling(
+            backend,
+            lambda: backend.type_text_focused(text=text, window_id=window.window_id, token=token),
+            token,
+        )
+        self._check_result_ok(result, "type_text_focused")
+        # F6: CUL's AT-SPI fallback inside the portal branch is an
+        # accepted route for type_text (recorded as route=atspi).
+        route = self._assert_route(
+            result, expected=(ROUTE_PORTAL, ROUTE_ATSPI), op="type_text_focused"
+        )
+        expected_text = self._expected_typed_text(pre_text, pre_caret, text)
+        confirmed, window_changed, _ = self._reobserve(
+            token,
+            principal_id,
+            run_id,
+            app_id=window.app_id,
+            window_id=window.window_id,
+            check=lambda state: self._typed_text_confirmed(state, expected_text, text),
+        )
+        if window_changed:
+            self._fail_window_changed(principal_id, run_id, "type_text_focused")
+        if not confirmed:
+            return {
+                "ok": True,
+                "verified": False,
+                "verification": "unverified",
+                "route": route,
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+                "indicator_observed": indicator_observed,
+            }
+        effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
+        answer: dict[str, object] = {
+            "ok": True,
+            "verified": True,
+            "route": route,
+            "window_id": window.window_id,
+            "app_id": window.app_id,
+            "indicator_observed": indicator_observed,
+        }
+        if effect is not None:
+            answer["effect"] = effect
+        return answer
+
+    def press_key(
+        self,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        """Portal-chord key press from the Q-KEYS allowlist (gate 6).
+
+        Visual-only (no tree): refused — press_key is not a backdoor
+        for typing (no character keys exist in the allowlist, and a key
+        sent into an unseen password field or elevation dialog would be
+        invisible input). With a tree, the focused element's password
+        state is checked first."""
+        _check_params(params, frozenset({"window_id", "key"}))
+        window_id = _int_param(params, "window_id", default=0, minimum=0, maximum=2**31 - 1) or None
+        key = _str_param(params, "key")
+        if key is None or not key:
+            raise _invalid_params("params.key is required")
+        if key not in KEY_ALLOWLIST:
+            raise DesktopError(
+                "key_not_allowed",
+                f"key {key!r} is not in the Q-KEYS allowlist "
+                f"({sorted(KEY_ALLOWLIST)}); no modifiers, no system shortcuts, no character keys",
+            )
+        window, pre_state = self._pre_dispatch(
+            token, principal_id, run_id, window_id=window_id, require_portal=True
+        )
+        if not pre_state.get("has_tree"):
+            raise DesktopError(
+                "press_key_requires_tree",
+                "press_key requires an accessibility tree (visual-only "
+                "press_key is forbidden: it must not become a backdoor for "
+                "typing into a password field or an elevation dialog)",
+            )
+        focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
+        if _is_password_node(focused):
+            raise DesktopError(
+                "password_field",
+                "the focused element is a password field; sending keys into a "
+                "password field is a hard deny (test A19)",
+            )
+        pre_focused_index = focused.index if focused is not None else None
+        pre_caret = focused.caret_offset if focused is not None else None
+        pre_node_count = _as_int(pre_state.get("node_count", 0))
+        backend = self._backend_for(principal_id, run_id)
+        self._check_indicator(backend, token)
+        projection = self._build_effect_projection(
+            kind="desktop.key",
+            fields={"window_id": window.window_id, "app_id": window.app_id, "key": key},
+            request_id=request_id,
+            principal_id=principal_id,
+            run_id=run_id,
+        )
+        result, indicator_observed = self._run_with_indicator_sampling(
+            backend,
+            lambda: backend.press_key(key=key, window_id=window.window_id, token=token),
+            token,
+        )
+        self._check_result_ok(result, "press_key")
+        route = self._assert_route(result, expected=(ROUTE_PORTAL,), op="press_key")
+        confirmed, window_changed, _ = self._reobserve(
+            token,
+            principal_id,
+            run_id,
+            app_id=window.app_id,
+            window_id=window.window_id,
+            check=lambda state: self._key_confirmed(
+                state,
+                pre_focused_index,
+                pre_caret,
+                pre_node_count,
+                self._tree_fingerprint(pre_state["nodes"]),  # type: ignore[arg-type]
+            ),
+        )
+        if window_changed:
+            self._fail_window_changed(principal_id, run_id, "press_key")
+        if not confirmed:
+            # Honest UNVERIFIED: a navigation/edit key on an unchanged
+            # tree (e.g. arrows on an empty box, K1) has no observable
+            # effect to confirm — never claim success.
+            return {
+                "ok": True,
+                "verified": False,
+                "verification": "unverified",
+                "route": route,
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+                "indicator_observed": indicator_observed,
+            }
+        effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
+        answer: dict[str, object] = {
+            "ok": True,
+            "verified": True,
+            "route": route,
+            "window_id": window.window_id,
+            "app_id": window.app_id,
+            "indicator_observed": indicator_observed,
+        }
+        if effect is not None:
+            answer["effect"] = effect
+        return answer
+
+    # -- re-observation checks -----------------------------------------
+
+    @staticmethod
+    def _target_node(state: dict[str, object], element_index: int, op: str) -> TreeNode:
+        nodes = state["nodes"]
+        assert isinstance(nodes, list)
+        for node in nodes:
+            if node.index == element_index:
+                assert isinstance(node, TreeNode)
+                return node
+        raise DesktopError(
+            "stale_snapshot",
+            f"{op}: element {element_index} is not in the fresh tree "
+            "(observe the app again and use the fresh snapshot id)",
+        )
+
+    @staticmethod
+    def _tree_fingerprint(nodes: list[TreeNode]) -> tuple[tuple[object, ...], ...]:
+        """Hashable summary of a tree for change detection (in-memory
+        only, never logged). CUL mints a fresh snapshot id per
+        get_app_state even when nothing changed (live A2 2026-12-02),
+        so comparing snapshot ids cannot detect a tree change — compare
+        the nodes instead. Names/text are excluded on purpose (they can
+        carry sensitive content); role + bounds + states + caret is
+        enough to see a menu/dialog open or close and a focus move."""
+        fingerprint: list[tuple[object, ...]] = []
+        for node in nodes:
+            bounds = node.bounds
+            fingerprint.append(
+                (
+                    node.index,
+                    node.role,
+                    tuple(sorted(bounds.items())) if bounds else None,
+                    tuple(node.states),
+                    node.caret_offset,
+                )
+            )
+        return tuple(fingerprint)
+
+    @staticmethod
+    def _click_confirmed(
+        state: dict[str, object],
+        element_index: int,
+        pre_fingerprint: tuple[tuple[object, ...], ...],
+    ) -> bool:
+        """A semantic click is confirmed when the clicked element is
+        the focused node, or the tree changed (the click did something)."""
+        nodes = state["nodes"]
+        assert isinstance(nodes, list)
+        if HostDesktopService._tree_fingerprint(nodes) != pre_fingerprint:
+            return True
+        focused = _focused_node(nodes)
+        return focused is not None and focused.index == element_index
+
+    @staticmethod
+    def _node_at_point(state: dict[str, object], screen_x: int, screen_y: int) -> TreeNode | None:
+        nodes = state["nodes"]
+        assert isinstance(nodes, list)
+        best: TreeNode | None = None
+        for node in nodes:
+            bounds = node.bounds
+            if bounds is None:
+                continue
+            if (
+                bounds["x"] <= screen_x < bounds["x"] + bounds["width"]
+                and bounds["y"] <= screen_y < bounds["y"] + bounds["height"]
+            ):
+                # Deepest (smallest) node wins: the most specific element.
+                if best is None or (
+                    bounds["width"] * bounds["height"]
+                    < (best.bounds or {"width": 1 << 30, "height": 1 << 30})["width"]
+                    * (best.bounds or {"width": 1 << 30, "height": 1 << 30})["height"]
+                ):
+                    best = node
+        return best
+
+    @staticmethod
+    def _caret_at_point(state: dict[str, object], screen_x: int, screen_y: int) -> int | None:
+        node = HostDesktopService._node_at_point(state, screen_x, screen_y)
+        return node.caret_offset if node is not None else None
+
+    @staticmethod
+    def _click_at_confirmed(
+        state: dict[str, object], screen_x: int, screen_y: int, pre_caret: int | None
+    ) -> bool:
+        """A coordinate click is confirmed when the element under the
+        point is focused, or (for text elements) the caret moved."""
+        node = HostDesktopService._node_at_point(state, screen_x, screen_y)
+        if node is None:
+            return False
+        if "focused" in node.states:
+            return True
+        if node.caret_offset is not None and pre_caret is not None:
+            return node.caret_offset != pre_caret
+        return False
+
+    @staticmethod
+    def _text_matches(state: dict[str, object], element_index: int, expected: str) -> bool:
+        nodes = state["nodes"]
+        assert isinstance(nodes, list)
+        for node in nodes:
+            if node.index == element_index:
+                assert isinstance(node, TreeNode)
+                return node.text == expected or node.value == expected
+        return False
+
+    @staticmethod
+    def _expected_typed_text(pre_text: str | None, pre_caret: int | None, typed: str) -> str | None:
+        """Expected text after typing at the caret (exact when the
+        caret is known; None when only a substring check is possible)."""
+        if pre_text is None:
+            return None
+        if pre_caret is None:
+            return None
+        caret = max(0, min(pre_caret, len(pre_text)))
+        return pre_text[:caret] + typed + pre_text[caret:]
+
+    @staticmethod
+    def _typed_text_confirmed(
+        state: dict[str, object], expected_text: str | None, typed: str
+    ) -> bool:
+        nodes = state["nodes"]
+        assert isinstance(nodes, list)
+        focused = _focused_node(nodes)
+        if focused is None:
+            return False
+        text = focused.text if focused.text is not None else focused.value
+        if text is None:
+            return False
+        if expected_text is not None:
+            return text == expected_text
+        return typed in text
+
+    @staticmethod
+    def _key_confirmed(
+        state: dict[str, object],
+        pre_focused_index: int | None,
+        pre_caret: int | None,
+        pre_node_count: int,
+        pre_fingerprint: tuple[tuple[object, ...], ...],
+    ) -> bool:
+        """A key press is confirmed when something observable changed:
+        focus moved, the caret moved, or the tree changed (a menu/dialog
+        closed). Nothing changed = UNVERIFIED. (The old "snapshot is
+        new" branch was wrong: CUL mints a fresh snapshot id per
+        get_app_state even when nothing changed, live A2 2026-12-02.)"""
+        nodes = state["nodes"]
+        assert isinstance(nodes, list)
+        if HostDesktopService._tree_fingerprint(nodes) != pre_fingerprint:
+            return True
+        if _as_int(state.get("node_count", 0)) != pre_node_count:
+            return True
+        focused = _focused_node(nodes)
+        focused_index = focused.index if focused is not None else None
+        if focused_index != pre_focused_index:
+            return True
+        if focused is not None and focused.caret_offset is not None and pre_caret is not None:
+            return focused.caret_offset != pre_caret
+        return False
+
+    @staticmethod
+    def _point_in_bounds(x: int, y: int, bounds: dict[str, int]) -> bool:
+        return (
+            bounds["x"] <= x < bounds["x"] + bounds["width"]
+            and bounds["y"] <= y < bounds["y"] + bounds["height"]
+        )
+
+
+def _is_editable_role(role: str) -> bool:
+    """AT-SPI roles that accept text input (set_value / type_text)."""
+    return role in {
+        "text",
+        "text box",
+        "entry",
+        "document",
+        "paragraph",
+        "editable text",
+        "text field",
+        "combo box",
+        "spin button",
+        "terminal",
+    }
+
+
+def _is_editable_node(node: TreeNode) -> bool:
+    """A node accepts text input: its role is editable, or AT-SPI marks
+    it "editable" (the live Text Editor node is role "text box" with
+    the editable state — the role set alone missed it, probe
+    2026-12-02). The password check runs before this in both call
+    sites, so a password node never reaches here."""
+    return _is_editable_role(node.role) or "editable" in node.states
+
+
+def desktop_subprocess_env(config: DesktopConfig) -> dict[str, str]:
+    """Clean env for the CUL subprocess (schema §4.3, ADR-A12).
+
+    Allowlisted inheritance only (never the full daemon env) + the
+    portal pins; forbidden vars are removed even if the daemon's env
+    somehow contains them. The daemon's own ``XDG_SESSION_TYPE`` must
+    be ``wayland`` — a daemon run from SSH (tty) cannot prove a portal
+    route, so spawning refuses (fail-closed) instead of lying to CUL
+    about the session type."""
+    if os.environ.get("XDG_SESSION_TYPE") != "wayland":
+        raise DesktopError(
+            "desktop_unavailable",
+            "desktop.control is unavailable: the daemon is not in a "
+            f"Wayland session (XDG_SESSION_TYPE={os.environ.get('XDG_SESSION_TYPE')!r}); "
+            "run the daemon as a service to offer desktop control",
+        )
+    env: dict[str, str] = {}
+    for name in CUL_ENV_INHERIT:
+        value = os.environ.get(name)
+        if value:
+            env[name] = value
+    env.update(CUL_ENV_PINS)
+    for name in CUL_ENV_FORBIDDEN:
+        env.pop(name, None)
+    return env
+
+
+def build_desktop_service(
+    registry: RootsRegistry,
+    *,
+    effect_emitter: EffectEmitter | None = None,
+    backend_factory: typing.Callable[[], DesktopBackend] | None = None,
+) -> HostDesktopService | None:
+    """Build the desktop service from the registry's raw ``desktop``
+    section; None when the section is absent (no desktop capabilities).
+
+    Fail-closed: a malformed section, a missing binary, or a SHA-256
+    mismatch raises BridgeConfigError and the daemon refuses to start."""
+    config = DesktopConfig.from_raw(registry.desktop_raw, home=registry.home, registry=registry)
+    if config is None:
+        return None
+    _check_binary(config)
+    config.screenshots_dir.mkdir(parents=True, exist_ok=True)
+    return HostDesktopService(
+        config, backend_factory=backend_factory, effect_emitter=effect_emitter
+    )
+
+
+__all__ = [
+    "CUL_ENV_FORBIDDEN",
+    "CUL_ENV_INHERIT",
+    "CUL_ENV_PINS",
+    "CUL_PINNED_SHA256",
+    "CUL_PINNED_VERSION",
+    "DESKTOP_CLIENT_NAME",
+    "KEY_ALLOWLIST",
+    "MAX_OBSERVE_DEPTH",
+    "MAX_OBSERVE_NODES",
+    "MAX_TREE_BYTES",
+    "PASSWORD_ROLE",
+    "ROUTE_ATSPI",
+    "ROUTE_PORTAL",
+    "ROUTE_UINPUT",
+    "ROUTE_UNKNOWN",
+    "ROUTE_WTYPE",
+    "ROUTE_XDOTOOL",
+    "DESKTOP_POLICY_CONTROL",
+    "DESKTOP_POLICY_OBSERVE",
+    "DesktopBackend",
+    "DesktopConfig",
+    "DesktopError",
+    "HostDesktopService",
+    "ScreenshotMeta",
+    "TreeNode",
+    "WindowInfo",
+    "build_desktop_service",
+    "desktop_policy_class",
+    "desktop_subprocess_env",
+]

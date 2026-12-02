@@ -19,8 +19,9 @@ of the third case):
   Fail-closed: anything not proven ``no_effect`` is ``unknown``.
 
 Classification rules are checked handler-by-handler against
-``host_bridge/fs.py`` and ``host_bridge/process.py`` on main
-``67c4e81`` — a code is ``no_effect`` only when its handler
+``host_bridge/fs.py``, ``host_bridge/process.py`` and (E03-T10)
+``host_bridge/desktop.py`` on main ``67c4e81`` — a code is
+``no_effect`` only when its handler
 raises it before any publish syscall / spawn / signal. The table
 is exhaustive by construction: an unlisted code is ``unknown``.
 
@@ -64,6 +65,7 @@ from typing import Final, cast
 
 from core.bridge_effect_store import BridgeEffectStore
 from host_bridge.effect import EFFECT_KINDS, validate_effect_shape
+from host_bridge.protocol import DESKTOP_CONTROL_CAPABILITIES, DESKTOP_OBSERVE_CAPABILITIES
 from shared.models import JSONValue
 from shared.sanitize import sanitize_record
 
@@ -77,6 +79,9 @@ OUTCOME_UNKNOWN: Final[str] = "unknown"
 REASON_TIMEOUT: Final[str] = "timeout"
 REASON_TRANSPORT: Final[str] = "transport_error"
 REASON_MISSING_EFFECT: Final[str] = "missing_effect_block"
+# E03-T10: a desktop control call whose input may have been sent but
+# whose effect is unconfirmed (verified=False, no effect block).
+REASON_UNVERIFIED: Final[str] = "unverified"
 REASON_INTERNAL_ERROR: Final[str] = "internal_error"
 REASON_SPAWN_FAILED: Final[str] = "spawn_failed"
 REASON_IO_ERROR: Final[str] = "io_error"
@@ -167,6 +172,21 @@ _PARAM_FIELDS: Final[dict[str, tuple[str, ...]]] = {
     "host.process.run": ("profile_id", "timeout_s"),
     "host.process.kill": ("process_id",),
     "host.process.stop": ("run_id",),
+    # E03-T10 (Q-READ-AUDIT): metadata only. `text` is absent from
+    # set_text / type_text_focused on purpose — typed text never
+    # reaches the journal. snapshot_id / screenshot_id are opaque ids;
+    # x/y are coordinates; key is an allowlist key name.
+    "host.desktop.observe": ("app_id", "pid", "window_id", "include_screenshot"),
+    "host.desktop.list_windows": (),
+    "host.desktop.focused_window": (),
+    "host.desktop.screenshot": ("window_id", "full_desktop"),
+    "host.desktop.health": (),
+    "host.desktop.activate_window": ("window_id",),
+    "host.desktop.click": ("snapshot_id", "element_index"),
+    "host.desktop.click_at": ("window_id", "screenshot_id", "x", "y"),
+    "host.desktop.set_text": ("snapshot_id", "element_index"),
+    "host.desktop.type_text_focused": ("window_id",),
+    "host.desktop.press_key": ("window_id", "key"),
 }
 _MAX_PARAM_STRING_CHARS: Final[int] = 4096
 # sanitize_record's default max_bytes (4 KiB) would truncate a
@@ -296,6 +316,18 @@ class BridgeEffectRecorder:
             # STOP always emits an effect, even for an unknown run
             # (processes: [], mark_set: true). Its absence is a
             # missing block.
+            return OUTCOME_UNKNOWN, REASON_MISSING_EFFECT
+        if capability in DESKTOP_OBSERVE_CAPABILITIES:
+            # Read-only by construction (observe / list / screenshot /
+            # health): the result proves no mutation happened.
+            return OUTCOME_NO_EFFECT, None
+        if capability in DESKTOP_CONTROL_CAPABILITIES:
+            if result.get("verification") == "unverified":
+                # The input may have been sent but the effect is
+                # unconfirmed — unknown, never assumed applied.
+                return OUTCOME_UNKNOWN, REASON_UNVERIFIED
+            # verified=True without an effect is a missing block (a
+            # verified control MUST carry its effect).
             return OUTCOME_UNKNOWN, REASON_MISSING_EFFECT
         return OUTCOME_UNKNOWN, REASON_MISSING_EFFECT
 
@@ -468,6 +500,16 @@ class BridgeEffectRecorder:
                         process_id = entry.get("process_id")
                         if isinstance(process_id, str):
                             subjects.add(process_id)
+        elif kind in (
+            "desktop.action",
+            "desktop.click",
+            "desktop.type",
+            "desktop.key",
+            "desktop.window",
+        ):
+            window_id = effect.get("window_id")
+            if isinstance(window_id, int):
+                subjects.add(f"window:{window_id}")
         return subjects
 
     # -- persistence ---------------------------------------------------------
