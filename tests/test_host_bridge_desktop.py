@@ -1598,8 +1598,15 @@ def test_click_at_coordinate_mapping_scales(
 ) -> None:
     # U8: screenshot image 1280x720, coordinate space 2560x1440,
     # scale 0.5 (CUL: returned per coordinate pixel) — screenshot
-    # pixel (640,360) maps to screen pixel (1280,720); the effect carries the
-    # screenshot coords + scale, never the bytes.
+    # pixel (640,360) maps to screen pixel (1280,720).
+    # DOT [FINDING] 2026-12-03 15:29: the post-tree nodes carry no
+    # object_ref, so the click's effect cannot be confirmed — the
+    # positional index is not identity. The coordinate mapping is
+    # checked separately from effect confirmation: the backend must
+    # still receive the scaled screen coordinates, but the effect
+    # stays unverified. (The effect-shape assertions moved to
+    # test_click_at_verified_when_focus_moves_to_different_element,
+    # where confirmation carries refs.)
     meta = _screenshot(scoped_service, full_screen=True)
     fake.after_action_tree = [
         TreeNode(
@@ -1633,16 +1640,11 @@ def test_click_at_coordinate_mapping_scales(
         "host.desktop.click_at",
         {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
     )
-    assert result["verified"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
     assert result["route"] == "portal"
     click_calls = [entry for entry in fake.calls if entry[0] == "click_at"]
     assert click_calls[-1][1] == {"x": 1280, "y": 720, "window_id": 1}
-    effect = result["effect"]
-    assert effect["kind"] == "desktop.click"
-    assert effect["screenshot_id"] == meta["screenshot_id"]
-    assert effect["scale"] == 0.5
-    assert effect["x"] == 640 and effect["y"] == 360
-    assert "fake-jpeg" not in json.dumps(effect)
 
 
 def test_click_at_d4_point_maps_like_the_experiment(
@@ -7059,10 +7061,8 @@ def test_click_at_unverified_when_same_element_reindexed() -> None:
             1280,
             720,
             5,
-            5,
             ":1.1/org/test/text-5",
             pre_point_ref=":1.1/org/test/text-5",
-            pre_point_index=5,
         )
         is False
     )
@@ -7086,10 +7086,8 @@ def test_click_at_confirmed_when_focus_moves_to_different_element() -> None:
             1280,
             720,
             5,
-            5,
             ":1.1/org/test/text-5",
             pre_point_ref=":1.1/org/test/text-5",
-            pre_point_index=5,
         )
         is True
     )
@@ -7109,9 +7107,7 @@ def test_click_at_confirmed_when_nothing_was_focused_before() -> None:
             720,
             5,
             None,
-            None,
             pre_point_ref=":1.1/org/test/text-5",
-            pre_point_index=5,
         )
         is True
     )
@@ -7131,9 +7127,7 @@ def test_click_at_unverified_when_focus_unknown_before() -> None:
             720,
             5,
             None,
-            None,
             pre_point_ref=None,
-            pre_point_index=None,
         )
         is False
     )
@@ -7151,17 +7145,17 @@ def test_click_at_confirmed_by_caret_when_focus_unknown_before() -> None:
             720,
             4,
             None,
-            None,
             pre_point_ref=":1.1/org/test/text-5",
-            pre_point_index=5,
         )
         is True
     )
 
 
-def test_click_at_falls_back_to_index_without_refs() -> None:
-    # Codex #213 wave 9, P1 4784432260: a backend that reports no refs
-    # keeps the index comparison (mirroring _target_in_fresh_tree).
+def test_click_at_unverified_without_refs() -> None:
+    # DOT [FINDING] 2026-12-03 15:29: a backend that reports no refs
+    # cannot confirm by index — indexes float between snapshots, so
+    # the index is not identity. Ref-less click_at confirmation is
+    # unverified, whether the index moved or stayed.
     reindexed = [
         replace(node, index=9, object_ref=None)
         if node.index == 5
@@ -7174,12 +7168,10 @@ def test_click_at_falls_back_to_index_without_refs() -> None:
             1280,
             720,
             5,
-            5,
             None,
             pre_point_ref=None,
-            pre_point_index=None,
         )
-        is True
+        is False
     )
     same_index = [replace(node, object_ref=None) for node in _tree_nodes()]
     assert (
@@ -7188,10 +7180,53 @@ def test_click_at_falls_back_to_index_without_refs() -> None:
             1280,
             720,
             5,
+            None,
+            pre_point_ref=None,
+        )
+        is False
+    )
+
+
+def test_click_at_unverified_when_caret_moves_but_no_refs() -> None:
+    # DOT [FINDING] 2026-12-03 15:29: a moved caret on a ref-less node
+    # proves nothing — without a stable identity the pre- and post-call
+    # nodes at the same coordinates may be different elements. The
+    # index fallback (pre_point_index) is not identity: same index,
+    # moved caret, still unverified.
+    nodes = [
+        replace(node, object_ref=None, caret_offset=4)
+        if node.index == 5
+        else replace(node, object_ref=None)
+        for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            1280,
+            720,
             5,
             None,
             pre_point_ref=None,
-            pre_point_index=None,
+        )
+        is False
+    )
+
+
+def test_click_at_unverified_when_focus_appears_but_no_refs() -> None:
+    # DOT [FINDING] 2026-12-03 15:29: the both-Nones focus branch must
+    # not confirm through the index fallback either. Nothing was
+    # focused pre-call (both Nones) and the post node is focused at
+    # the same index — but with no refs on either side the pre- and
+    # post-call nodes may be different elements: unverified.
+    nodes = [replace(node, object_ref=None) for node in _tree_nodes()]
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            1280,
+            720,
+            5,
+            None,
+            pre_point_ref=None,
         )
         is False
     )
@@ -7240,6 +7275,16 @@ def test_click_at_verified_when_focus_moves_to_different_element(
         token=_token(4.0),
     )
     assert result["verified"] is True
+    # Effect shape (moved from test_click_at_coordinate_mapping_scales,
+    # DOT [FINDING] 2026-12-03 15:29): the effect carries the
+    # screenshot coords + scale, never the bytes — asserted here, where
+    # confirmation carries refs.
+    effect = result["effect"]
+    assert effect["kind"] == "desktop.click"
+    assert effect["screenshot_id"] == meta["screenshot_id"]
+    assert effect["scale"] == 0.5
+    assert effect["x"] == 640 and effect["y"] == 360
+    assert "fake-jpeg" not in json.dumps(effect)
 
 
 def test_click_at_unverified_when_point_element_absent_before(
@@ -7317,9 +7362,7 @@ def test_click_at_unverified_when_parent_observed_but_child_focused_after() -> N
             720,
             5,
             None,
-            None,
             pre_point_ref=":1.1/org/test/frame-0",
-            pre_point_index=0,
         )
         is False
     )
@@ -7341,9 +7384,7 @@ def test_click_at_unverified_when_caret_belongs_to_different_node() -> None:
             720,
             5,
             None,
-            None,
             pre_point_ref=":1.1/org/test/frame-0",
-            pre_point_index=0,
         )
         is False
     )
@@ -7364,9 +7405,7 @@ def test_click_at_confirmed_by_caret_for_same_node_when_focus_unknown_before() -
             720,
             5,
             None,
-            None,
             pre_point_ref=":1.1/org/test/text-5",
-            pre_point_index=5,
         )
         is True
     )
