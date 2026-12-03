@@ -43,6 +43,7 @@ from host_bridge.desktop import (
     DEFAULT_ELEVATION_APP_IDS,
     DESKTOP_POLICY_CONTROL,
     DESKTOP_POLICY_OBSERVE,
+    DOCTOR_PROBE_TIMEOUT_S,
     MAX_LIVE_BACKENDS,
     SCREENSHOT_TTL_S,
     DesktopConfig,
@@ -225,7 +226,12 @@ class FakeBackend:
             },
             "capabilities": {"screenshot": True, "windows": True, "focus": True},
         }
-        self.indicator_state: dict[str, object] | Exception = {
+        # Indicator state is a property (see below): a test that assigns
+        # fake.indicator_state pins it explicitly (mismatch / unavailable
+        # scenarios); the default reports the tool of the action
+        # currently running (or the last one — the pill outlives the
+        # call), which is how the real CUL extension behaves.
+        self._indicator_state: dict[str, object] | Exception = {
             "visible": True,
             "agent": "slavikai-desktop",
             "tool": "click",
@@ -236,6 +242,8 @@ class FakeBackend:
             "overview": False,
             "color": "#9b8cff",
         }
+        self._indicator_state_explicit = False
+        self._last_action_tool: str | None = None
         # CUL-faithful: the returned image is 1280x720, the coordinate
         # space is 2560x1440, scale is CUL's ScreenshotCapture.scale
         # (returned pixels per coordinate pixel = 0.5). Live logs:
@@ -343,10 +351,36 @@ class FakeBackend:
             return None
         return self.focused_window()
 
+    # Tool the extension pill shows for each action (Codex #213 wave 5,
+    # P1 4780801570): CUL emits the action event when the action
+    # executes, and the pill keeps showing that tool ~8 s after.
+    _ACTION_INDICATOR_TOOLS: dict[str, str] = {
+        "activate_window": "activate_window",
+        "click_element": "click",
+        "set_value": "set_text",
+        "type_text_focused": "type_text",
+        "press_key": "press_key",
+        "click_at": "click",
+    }
+
+    @property
+    def indicator_state(self) -> dict[str, object] | Exception:
+        return self._indicator_state
+
+    @indicator_state.setter
+    def indicator_state(self, value: dict[str, object] | Exception) -> None:
+        self._indicator_state = value
+        self._indicator_state_explicit = True
+
     def _action(
         self, method: str, *, token: CancelToken | None, **kwargs: object
     ) -> dict[str, object]:
         self.calls.append((method, dict(kwargs)))
+        # The pill shows the tool of the action being executed (and
+        # keeps showing it after the call — sticky, like the real
+        # extension). Only used when the test did not pin an explicit
+        # indicator_state (see get_indicator_state).
+        self._last_action_tool = self._ACTION_INDICATOR_TOOLS.get(method)
         if self.block_on is not None:
             while not self.block_on.is_set():
                 if token is not None and token.cancelled:
@@ -441,7 +475,14 @@ class FakeBackend:
         self.calls.append(("get_indicator_state", {}))
         if isinstance(self.indicator_state, Exception):
             raise self.indicator_state
-        return dict(self.indicator_state)  # type: ignore[arg-type]
+        state = dict(self.indicator_state)  # type: ignore[arg-type]
+        # Unless the test pinned an explicit state, the pill shows the
+        # tool of the action in flight (or the last one — it outlives
+        # the call). This is what the sampler observes during the call
+        # and in its final synchronous sample.
+        if not self._indicator_state_explicit and self._last_action_tool is not None:
+            state["tool"] = self._last_action_tool
+        return state
 
 
 @pytest.fixture()
@@ -2371,12 +2412,15 @@ def test_doctor_does_not_block_stop_run(
     assert outcome.get("available") is True
 
 
-def test_doctor_keeps_first_finished_result(
+def test_doctor_coalesces_concurrent_probes(
     config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, wayland: None
 ) -> None:
-    # Codex #213 wave 3, P1 4765426205: two concurrent doctors — the first
-    # to finish wins; the slower one discards its result instead of
-    # clobbering the newer one.
+    # Codex #213 wave 5, P1 4780801546: two concurrent doctors share ONE
+    # in-flight probe — the second waits for the first's result instead
+    # of spawning its own transient backend (unbounded processes on
+    # repeated health()). This replaces the wave-3 first-finisher-wins
+    # semantics: there is no race anymore, the single prober's result
+    # is the shared one.
     a_started = threading.Event()
     a_release = threading.Event()
     call_count = 0
@@ -2418,16 +2462,19 @@ def test_doctor_keeps_first_finished_result(
     assert a_started.wait(timeout=10.0)
     t2 = threading.Thread(target=run, args=(1,), daemon=True)
     t2.start()
-    # B is fast: after the fix it finishes and stores its result while A
-    # is still blocked. Before the fix it blocks on the lock behind A.
-    t2.join(timeout=5.0)
+    # B waits for A's probe: it does NOT finish while A is blocked, and
+    # no second backend is spawned (the coalescing proof).
+    t2.join(timeout=2.0)
+    assert t2.is_alive()
+    assert call_count == 1
     a_release.set()
     t1.join(timeout=10.0)
     t2.join(timeout=10.0)
     assert not t1.is_alive() and not t2.is_alive()
-    # The cache holds B's result (observe up); A's slower result did not
-    # clobber it.
-    assert service.is_observe_available() is True
+    # Both callers share A's result (observe down); only one probe ran.
+    assert call_count == 1
+    assert outcomes[0] == outcomes[1]
+    assert service.is_observe_available() is False
 
 
 def test_cancelled_call_records_unverified_observation(
@@ -3697,9 +3744,10 @@ def test_indicator_sampler_mismatch_is_recorded_not_fatal(
     scoped_service: HostDesktopService, fake: FakeBackend
 ) -> None:
     # P1 4764730546: a pill showing a DIFFERENT tool during the call is
-    # recorded as indicator_observed=False — sampling is best-effort
-    # and never fails the call; the click is still judged by
-    # re-observation.
+    # recorded as indicator_observed=False. Wave 5, P1 4780801570: the
+    # call is then NEVER confirmed — an unobserved pill leaves the call
+    # unverified even when re-observation agrees (the wave-1
+    # "still judged by re-observation" no longer holds).
     meta = _screenshot(scoped_service, full_screen=True)
     fake.after_action_tree = [
         replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
@@ -3739,7 +3787,8 @@ def test_indicator_sampler_mismatch_is_recorded_not_fatal(
     assert not thread.is_alive()
     assert "error" not in outcome
     result = outcome["result"]
-    assert result["verified"] is True  # type: ignore[index]
+    assert result["verified"] is False  # type: ignore[index]
+    assert result["verification"] == "unverified"  # type: ignore[index]
     assert result["indicator_observed"] is False  # type: ignore[index]
 
 
@@ -5132,3 +5181,357 @@ def test_host_a14_electron_click_owner_only(
         finally:
             _close_vscode_window(host_service, window, proc, user_data_dir=user_data_dir)
             shutil.rmtree(user_data_dir, ignore_errors=True)
+
+
+# --- Codex #213 fix-pass wave 5 (2026-12-03) --------------------------------
+
+
+def test_focused_window_is_bounded_by_frame(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Codex #213 wave 5, P2 4780801533: focused_window returned the window
+    # verbatim, so one very long title overflowed the 64 KiB bridge frame
+    # (backstop -> internal_error). The single-window answer is bounded
+    # like list_windows.
+    fake.windows = [
+        _window(
+            window_id=1,
+            app_id="à" * 20000,
+            title="é" * 20000,
+            wm_class="ü" * 20000,
+            focused=True,
+        )
+    ]
+    result = _call(service, "host.desktop.focused_window", {})
+    window = result["window"]
+    assert isinstance(window, dict)
+    assert len(str(window["title"])) <= 128
+    assert len(str(window["app_id"])) <= 64
+    assert len(str(window["wm_class"])) <= 64
+    from host_bridge.effect import EffectEmitter
+
+    assert EffectEmitter.frame_fits(result, "test-1")
+
+
+def test_observe_window_is_bounded_by_frame(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Codex #213 wave 5, P2 4780801533: observe's window record had the
+    # same unbounded-title hole as focused_window.
+    # The window must be findable by observe (app_id is the lookup key),
+    # so only the title / wm_class are over-long here; the app_id bound
+    # is covered by the focused_window test above.
+    fake.windows = [
+        _window(
+            window_id=1,
+            app_id=EDITOR_APP_ID,
+            title="é" * 20000,
+            wm_class="ü" * 20000,
+            focused=True,
+        )
+    ]
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    window = result["window"]
+    assert isinstance(window, dict)
+    assert len(str(window["title"])) <= 128
+    assert len(str(window["app_id"])) <= 64
+    assert len(str(window["wm_class"])) <= 64
+    from host_bridge.effect import EffectEmitter
+
+    assert EffectEmitter.frame_fits(result, "test-1")
+
+
+def test_backend_spawn_does_not_publish_after_shutdown(
+    config: DesktopConfig, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 5, P1 4780801540: a spawn in Phase 2 during shutdown
+    # published after it, handing a live backend to a caller after the
+    # service was closed. The closed flag refuses the publish (and the
+    # finally stops the spawned backend).
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    started = threading.Event()
+    release = threading.Event()
+    _blocking_spawn(monkeypatch, started=started, release=release)
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["backend"] = service._backend_for("owner", "run-9", for_control=True)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert started.wait(timeout=10.0)
+    service.shutdown()
+    release.set()
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    error = outcome.get("error")
+    assert isinstance(error, DesktopError)
+    assert error.code == "desktop_unavailable"
+    # The spawned backend was stopped, never published.
+    assert fake.stopped is True
+    assert fake.spawn_count == 1
+    # A later fetch is refused too (Phase 1 closed check).
+    with pytest.raises(DesktopError) as excinfo:
+        service._backend_for("owner", "run-10", for_control=True)
+    assert excinfo.value.code == "desktop_unavailable"
+
+
+def test_doctor_probe_is_bounded_by_token(config: DesktopConfig, wayland: None) -> None:
+    # Codex #213 wave 5, P1 4780801546: the probe ran with token=None, so
+    # a hung doctor could block for the 300 s tool default. The probe's
+    # doctor() call gets a bounded token.
+    captured: dict[str, object] = {}
+
+    class TokenCapturingBackend(FakeBackend):
+        def doctor(self, *, token: CancelToken | None = None) -> dict[str, object]:
+            captured["token"] = token
+            return super().doctor(token=token)
+
+    backend = TokenCapturingBackend()
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    assert service.probe() is True
+    token = captured.get("token")
+    assert isinstance(token, CancelToken)
+    assert token.remaining_s != float("inf")
+    assert token.remaining_s <= DOCTOR_PROBE_TIMEOUT_S
+
+
+def test_doctor_probe_counts_against_live_backend_cap(config: DesktopConfig, wayland: None) -> None:
+    # Codex #213 wave 5, P1 4780801546: transient doctor backends ran
+    # outside _backend_for, so they never counted against
+    # MAX_LIVE_BACKENDS. A probe at a full cap spawns nothing.
+    created: list[FakeBackend] = []
+
+    def factory() -> FakeBackend:
+        backend = FakeBackend()
+        created.append(backend)
+        return backend
+
+    service = HostDesktopService(config, backend_factory=factory, effect_emitter=EffectEmitter())
+    for i in range(MAX_LIVE_BACKENDS):
+        service._backend_for("owner", f"run-{i}", for_control=False)
+    assert len(created) == MAX_LIVE_BACKENDS
+    before = len(created)
+    available, doctor = service._doctor_cached(force=True)
+    assert len(created) == before
+    assert available is False
+    assert "too_many_backends" in str(doctor.get("error", ""))
+
+
+def test_shutdown_deletes_registered_screenshots(
+    service: HostDesktopService, config: DesktopConfig
+) -> None:
+    # Codex #213 wave 5, P2 4780801560: shutdown() left the registered
+    # screenshot files on disk; restarts accumulated sensitive frames.
+    result = _call(service, "host.desktop.screenshot", {"window_id": 1})
+    meta = result["screenshot"]
+    assert isinstance(meta, dict)
+    path = config.screenshots_dir / str(meta["path"])
+    assert path.exists()
+    service.shutdown()
+    assert not path.exists()
+    assert service._screenshots == {}
+
+
+def test_startup_gc_deletes_stale_screenshots(config: DesktopConfig) -> None:
+    # Codex #213 wave 5, P2 4780801560: a crashed daemon never runs
+    # shutdown, so its screenshots survive. Startup deletes files older
+    # than the screenshot TTL; fresh files are kept.
+    subdir = config.screenshots_dir / "desktop-screenshots"
+    subdir.mkdir(parents=True, exist_ok=True)
+    stale = subdir / "stale-1.jpg"
+    stale.write_bytes(b"old")
+    old_mtime = time.time() - SCREENSHOT_TTL_S - 60.0
+    os.utime(stale, (old_mtime, old_mtime))
+    fresh = subdir / "fresh-1.jpg"
+    fresh.write_bytes(b"new")
+    HostDesktopService(
+        config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
+    )
+    assert not stale.exists()
+    assert fresh.exists()
+
+
+def test_activate_window_unobserved_pill_is_unverified(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 5, P1 4780801570: activate_window bypassed the
+    # sampler (only _check_indicator). A pill that never shows this op
+    # leaves the call unverified.
+    fake.indicator_state = {
+        "visible": False,
+        "agent": "slavikai-desktop",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    result = _call(service, "host.desktop.activate_window", {"window_id": 1})
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert result["indicator_observed"] is False
+
+
+def test_activate_window_observed_pill_is_verified(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # The pill shows the activate_window op during the call.
+    fake.indicator_state = {
+        "visible": True,
+        "agent": "slavikai-desktop",
+        "tool": "activate_window",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    result = _call(service, "host.desktop.activate_window", {"window_id": 1})
+    assert result["verified"] is True
+    assert result["indicator_observed"] is True
+
+
+def test_click_unobserved_pill_is_unverified(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 5, P1 4780801570: semantic click bypassed the
+    # sampler. A pill that never shows this op leaves the call
+    # unverified even when re-observation confirms the click.
+    fake.indicator_state = {
+        "visible": False,
+        "agent": "slavikai-desktop",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert result["indicator_observed"] is False
+
+
+def test_set_text_unobserved_pill_is_unverified(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 5, P1 4780801570: set_text bypassed the sampler.
+    # A pill that never shows this op leaves the call unverified even
+    # when re-observation confirms the new text.
+    fake.indicator_state = {
+        "visible": False,
+        "agent": "slavikai-desktop",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    fake.action_verified = True
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="new text",
+            caret_offset=8,
+        ),
+        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+    ]
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.set_text",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert result["indicator_observed"] is False
+
+
+def test_click_at_refuses_frame_with_single_measurement_bounds(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT residual PD-005 (Codex #213 wave 5): a frame whose geometry was
+    # measured only ONCE (here the post-capture read failed) is viewable
+    # but must not be clicked — its pixels and its bounds may come from
+    # different window positions.
+    orig_list_windows = FakeBackend.list_windows
+    calls = {"n": 0}
+
+    def flaky_list_windows(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> list[WindowInfo]:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            # Only the post-capture read fails: later reads (e.g. the
+            # click_at _pre_dispatch window resolve) must succeed.
+            raise RuntimeError("list_windows failed")
+        return orig_list_windows(self, token=token)
+
+    monkeypatch.setattr(FakeBackend, "list_windows", flaky_list_windows)
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert meta["screenshot_id"]
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 200,
+                "y": 200,
+            },
+        )
+        == "stale_screenshot"
+    )
+
+
+def test_click_at_refuses_frame_with_post_only_bounds(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT residual PD-005 (Codex #213 wave 5): the same single-measurement
+    # refusal when only the POST-capture read survived (the pre-capture
+    # read failed).
+    orig_list_windows = FakeBackend.list_windows
+    calls = {"n": 0}
+
+    def flaky_list_windows(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> list[WindowInfo]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("list_windows failed")
+        return orig_list_windows(self, token=token)
+
+    monkeypatch.setattr(FakeBackend, "list_windows", flaky_list_windows)
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert meta["screenshot_id"]
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 200,
+                "y": 200,
+            },
+        )
+        == "stale_screenshot"
+    )

@@ -204,6 +204,15 @@ STOPPED_RUN_MARK_TTL_S: Final[float] = 600.0
 # Doctor availability cache: a doctor run is a subprocess spawn; the
 # cached result is refreshed by health() and by probe().
 DOCTOR_CACHE_TTL_S: Final[float] = 30.0
+# Bound for one doctor probe (Codex #213 wave 5, P1 4780801546):
+# the probe's doctor() call gets a CancelToken with this deadline
+# (spawn itself is bounded by _SPAWN_TIMEOUT_S), and a waiter for
+# an in-flight probe waits at most this long for the shared result.
+DOCTOR_PROBE_TIMEOUT_S: Final[float] = 60.0
+# Reservation key for a transient doctor probe in _pending_spawns
+# (Codex #213 wave 5, P1 4780801546): the probe backend counts
+# against MAX_LIVE_BACKENDS like any live backend.
+_DOCTOR_RESERVATION_KEY: Final[tuple[str | None, str | None]] = ("__doctor_probe__", None)
 # Live-backend bound (Codex #213 wave 1, P1 4764730628): one CUL
 # process per live run, reaped after BACKEND_IDLE_TTL_S of inactivity
 # (a finished run backend goes idle and is reaped — this IS the
@@ -665,6 +674,15 @@ class ScreenshotMeta:
     # wave 2 P1 4764782007 / P2 4764730555).
     file_path: Path | None = None
     capture_bounds: dict[int, tuple[int, int, int, int]] = field(default_factory=dict)
+    # Window ids whose captured bounds are trustworthy for a
+    # coordinate click (Codex #213 wave 5, DOT residual PD-005):
+    # either the bounds were read on BOTH sides of the capture and
+    # agree, or they were obtained in the same backend call as the
+    # frame. A frame whose target is not in this set was bound to
+    # geometry from a single measurement and must not be clicked
+    # (its pixels and its bounds may come from different window
+    # positions).
+    bounds_two_sided: frozenset[int] = field(default_factory=frozenset)
 
     def to_public(self) -> dict[str, object]:
         return {
@@ -1044,6 +1062,9 @@ class HostDesktopService:
         self.config = config
         self._effect_emitter = effect_emitter
         self._lock = threading.RLock()
+        # Set by shutdown(): no new backend may be published after
+        # this service is closed (Codex #213 wave 5, P1 4780801540).
+        self._closed = False
         # run_key (principal_id, run_id) -> backend (one CUL process each)
         self._backends: dict[tuple[str | None, str | None], DesktopBackend] = {}
         # run_key -> last-use monotonic time, for the idle reap / LRU
@@ -1064,6 +1085,11 @@ class HostDesktopService:
         # Doctor availability cache (probe()).
         self._doctor_cache: dict[str, object] | None = None
         self._doctor_cache_at: float = 0.0
+        # In-flight doctor probe (Codex #213 wave 5, P1 4780801546):
+        # (event, cache_at) of the probe currently running, or None.
+        # Concurrent health()/probe() callers wait on the event and
+        # share the result instead of spawning a backend each.
+        self._doctor_inflight: tuple[threading.Event, float] | None = None
         # Cancelled-but-possibly-sent calls (U7 rev.2): the daemon
         # answers request_timeout and closes the connection before the
         # best-effort re-observe finishes, so the observed state is
@@ -1073,6 +1099,9 @@ class HostDesktopService:
         if backend_factory is None:
             backend_factory = self._default_backend_factory
         self._backend_factory = backend_factory
+        # Delete stale screenshot files left by a previous run
+        # (Codex #213 wave 5, P2 4780801560 — see _gc_startup_screenshots).
+        self._gc_startup_screenshots()
 
     # -- lifecycle -----------------------------------------------------
 
@@ -1119,6 +1148,15 @@ class HostDesktopService:
         try:
             # Phase 1 — reserve the slot under the lock (fast; no spawn).
             with self._lock:
+                # Codex #213 wave 5, P1 4780801540: a closed service
+                # publishes no new backend — a spawn racing shutdown
+                # must not hand a live backend to a caller after the
+                # service was closed.
+                if self._closed:
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "desktop service is shut down; no new backend is started",
+                    )
                 backend = self._backends.get(run_key)
                 if backend is not None:
                     # Codex #213 wave 4, P1 4780436823: a read-spawn that
@@ -1167,6 +1205,16 @@ class HostDesktopService:
             # state (a STOP may have landed while we spawned).
             with self._lock:
                 self._discard_pending(run_key)
+                # Codex #213 wave 5, P1 4780801540: re-check the
+                # closed flag atomically with the publish — a shutdown
+                # that landed while we spawned must refuse the
+                # publish (the finally below stops the spawned
+                # backend, so it never serves a caller).
+                if self._closed:
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "desktop service is shut down; no new backend is started",
+                    )
                 if for_control and self._is_run_stopped_locked(run_key):
                     raise DesktopError(
                         "run_stopped",
@@ -1258,14 +1306,28 @@ class HostDesktopService:
     def shutdown(self) -> None:
         """Kill every live CUL subprocess (daemon shutdown path)."""
         with self._lock:
+            # Codex #213 wave 5, P1 4780801540: close the service
+            # FIRST, under the same lock as the publish re-check — a
+            # spawn in flight sees the flag in Phase 3 and is refused
+            # instead of publishing after shutdown. (In-flight spawns
+            # release their own _pending_spawns reservation in Phase 3.)
+            self._closed = True
             backends = list(self._backends.values())
             self._backends.clear()
             self._backend_last_used.clear()
+            # Codex #213 wave 5, P2 4780801560: delete the registered
+            # screenshot files — a persistent screenshots dir would
+            # otherwise accumulate sensitive frames across restarts.
+            # Best-effort; shutdown must not raise.
+            screenshots = list(self._screenshots.values())
+            self._screenshots.clear()
         for backend in backends:
             try:
                 backend.stop()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
+        for meta in screenshots:
+            self._delete_screenshot_file(meta)
 
     def _is_run_stopped(self, principal_id: str | None, run_id: str | None) -> bool:
         with self._lock:
@@ -1342,26 +1404,81 @@ class HostDesktopService:
                 and now - self._doctor_cache_at < DOCTOR_CACHE_TTL_S
             ):
                 return self._doctor_from_cache()
-            started_at = self._doctor_cache_at
-        # Probe outside the lock. A concurrent doctor may finish first;
-        # the store below keeps the first finished result.
+            # Codex #213 wave 5, P1 4780801546: coalesce concurrent
+            # probes — one in-flight probe, shared result. A caller
+            # that finds a probe already running waits for it instead
+            # of spawning another transient backend (unbounded
+            # processes when health() is called repeatedly).
+            if self._doctor_inflight is not None:
+                event, _ = self._doctor_inflight
+                join = True
+            else:
+                # Become the prober: reserve a cap slot for the
+                # transient backend (it counts against
+                # MAX_LIVE_BACKENDS) and publish the in-flight event
+                # for waiters.
+                pending = sum(self._pending_spawns.values())
+                if len(self._backends) + pending >= MAX_LIVE_BACKENDS:
+                    # No room to probe: report the best available
+                    # state (stale cache) rather than spawning past
+                    # the cap.
+                    if self._doctor_cache is not None:
+                        return self._doctor_from_cache()
+                    return False, {
+                        "error": "too_many_backends: cannot probe doctor; "
+                        "too many live desktop backends"
+                    }
+                self._pending_spawns[_DOCTOR_RESERVATION_KEY] = (
+                    self._pending_spawns.get(_DOCTOR_RESERVATION_KEY, 0) + 1
+                )
+                event = threading.Event()
+                self._doctor_inflight = (event, self._doctor_cache_at)
+                join = False
+        if join:
+            # Wait for the in-flight probe (bounded: the probe itself
+            # is bounded by its token, so the event fires within the
+            # timeout). On timeout fall back to the best available
+            # state instead of spawning a second probe.
+            if event.wait(timeout=DOCTOR_PROBE_TIMEOUT_S):
+                with self._lock:
+                    return self._doctor_from_cache()
+            with self._lock:
+                if self._doctor_cache is not None:
+                    return self._doctor_from_cache()
+                return False, {"error": "doctor probe timed out"}
+        # Prober: run the probe outside the lock. The doctor() call
+        # gets a bounded token (spawn itself is bounded by
+        # _SPAWN_TIMEOUT_S); a token-less probe could hang up to the
+        # 300 s tool default.
         cached: dict[str, object] = {}
         try:
             backend = self._backend_factory()
             backend.spawn()
             try:
-                cached = backend.doctor()
+                probe_token = CancelToken(
+                    deadline=time.monotonic() + DOCTOR_PROBE_TIMEOUT_S,
+                    request_id="doctor",
+                )
+                cached = backend.doctor(token=probe_token)
             finally:
                 backend.stop()
         except Exception as exc:  # noqa: BLE001 - availability is a bool
             cached = {"error": str(exc)}
-        # Store only if no newer result landed while we probed (a
-        # concurrent doctor that finished first wins; ours is discarded).
         with self._lock:
-            if self._doctor_cache_at > started_at:
-                return self._doctor_from_cache()
+            # Release the cap reservation.
+            remaining = self._pending_spawns.get(_DOCTOR_RESERVATION_KEY, 0) - 1
+            if remaining <= 0:
+                self._pending_spawns.pop(_DOCTOR_RESERVATION_KEY, None)
+            else:
+                self._pending_spawns[_DOCTOR_RESERVATION_KEY] = remaining
+            # Store the result and wake the waiters. Coalescing
+            # guarantees a single prober, so there is no newer result
+            # to protect against (the wave-3 first-finisher-wins
+            # store is replaced by the shared in-flight probe).
             self._doctor_cache = cached
             self._doctor_cache_at = time.monotonic()
+            event.set()
+            self._doctor_inflight = None
             if "error" in cached:
                 return False, dict(cached)
             return self._doctor_from_cache()
@@ -1679,7 +1796,10 @@ class HostDesktopService:
     ) -> dict[str, object]:
         backend = self._backend_for(principal_id, run_id)
         window = backend.focused_window(token=token)
-        return {"window": window.to_public() if window is not None else None}
+        # Codex #213 wave 5, P2 4780801533: the single-window answer
+        # must be bounded like list_windows — a verbatim title could
+        # overflow the 64 KiB bridge frame (backstop -> internal_error).
+        return {"window": _bounded_window_public(window) if window is not None else None}
 
     def screenshot(
         self,
@@ -1710,16 +1830,18 @@ class HostDesktopService:
             if full_desktop and window_id is not None:
                 raise _invalid_params("screenshot with full_desktop=true takes no window_id")
         backend = self._backend_for(principal_id, run_id)
-        # Geometry binding (Codex #213 wave 4, P1 4780436809): the
-        # bounds must be read on BOTH sides of the capture. Reading
-        # them only after the shot stored NEW geometry against OLD
-        # pixels when a window moved in between, and click_at then
-        # trusted the frame. A window whose bounds differ across the
-        # capture makes the frame untrustworthy — refuse it
-        # (fail-closed, take a fresh screenshot). Best-effort: if a
-        # read fails, that side's map is empty; the surviving side is
-        # used, and click_at still refuses a frame with no bounds for
-        # the target window.
+        # Geometry binding (Codex #213 wave 4, P1 4780436809; wave 5,
+        # DOT residual PD-005): the bounds must be read on BOTH sides
+        # of the capture. Reading them only after the shot stored NEW
+        # geometry against OLD pixels when a window moved in between,
+        # and click_at then trusted the frame. A window whose bounds
+        # differ across the capture makes the frame untrustworthy —
+        # refuse it (fail-closed, take a fresh screenshot).
+        # Best-effort: if a read fails, that side's map is empty; the
+        # surviving side is used for VIEWING, but the frame is only
+        # clickable for windows whose bounds agree on both sides
+        # (bounds_two_sided below) — a single measurement never binds
+        # pixels to coordinates.
         pre_bounds = _read_capture_bounds(backend, token)
         shot = backend.screenshot(
             window_id=window_id, full_screen=(full_desktop or full_screen), token=token
@@ -1743,6 +1865,15 @@ class HostDesktopService:
         # appeared after the pre read are absent (fail-closed: click_at
         # refuses a frame with no captured bounds for its target).
         capture_bounds = pre_bounds or post_bounds
+        # Two-sided confirmation (DOT residual PD-005): only a window
+        # whose bounds agree on BOTH sides of the capture is
+        # trustworthy for a coordinate click. A window seen on one
+        # side only was bound to geometry from a single measurement.
+        bounds_two_sided = frozenset(
+            wid
+            for wid in pre_bounds.keys() & post_bounds.keys()
+            if pre_bounds[wid] == post_bounds[wid]
+        )
         data = shot.get("data")
         if not isinstance(data, (bytes, bytearray)) or not data:
             raise DesktopError("screenshot_failed", "CUL returned an empty screenshot")
@@ -1751,6 +1882,7 @@ class HostDesktopService:
             data=bytes(data),
             target_window_id=None if full_desktop else window_id,
             capture_bounds=capture_bounds,
+            bounds_two_sided=bounds_two_sided,
         )
         return {
             "screenshot": meta.to_public(),
@@ -1765,6 +1897,7 @@ class HostDesktopService:
         data: bytes,
         target_window_id: int | None,
         capture_bounds: dict[int, tuple[int, int, int, int]] | None = None,
+        bounds_two_sided: frozenset[int] | None = None,
     ) -> ScreenshotMeta:
         """Write the bytes to a file inside the screenshots root and
         register the metadata (bytes never ride a bridge frame).
@@ -1856,11 +1989,42 @@ class HostDesktopService:
             cropped_to_window=bool(shot.get("cropped_to_window", False)),
             file_path=path,
             capture_bounds=dict(capture_bounds) if capture_bounds else {},
+            bounds_two_sided=frozenset(bounds_two_sided) if bounds_two_sided else frozenset(),
         )
         with self._lock:
             self._screenshots[screenshot_id] = meta
             self._evict_stale_screenshots_locked()
         return meta
+
+    def _gc_startup_screenshots(self) -> None:
+        """Delete stale screenshot files left by a previous run.
+
+        Codex #213 wave 5, P2 4780801560: shutdown() deletes the
+        registered files, but a daemon that crashed never runs
+        shutdown — its screenshots would accumulate across restarts.
+        At startup, delete files older than the screenshot TTL (they
+        are stale by the service's own TTL) in the screenshots
+        subdirectory. Best-effort and bounded; never raises.
+        """
+        subdir = self.config.screenshots_dir / "desktop-screenshots"
+        try:
+            entries = list(subdir.iterdir())
+        except OSError:
+            return
+        cutoff = time.time() - SCREENSHOT_TTL_S
+        deleted = 0
+        for entry in entries:
+            if deleted >= 256:
+                break
+            try:
+                if not entry.is_file() or entry.suffix.lower() not in (".jpg", ".png"):
+                    continue
+                if entry.stat().st_mtime >= cutoff:
+                    continue
+                entry.unlink(missing_ok=True)
+                deleted += 1
+            except OSError:
+                continue
 
     def _delete_screenshot_file(self, meta: ScreenshotMeta) -> None:
         """Best-effort delete of an evicted/expired screenshot file.
@@ -2137,6 +2301,13 @@ class HostDesktopService:
                         if window is not None
                         else None
                     ),
+                    # The bounds come from the SAME get_app_state call
+                    # as the frame (DOT residual PD-005: "obtained
+                    # together with the frame") — they bind the pixels
+                    # to the window's position at capture time.
+                    bounds_two_sided=(
+                        frozenset({window.window_id}) if window is not None else frozenset()
+                    ),
                 )
         return state
 
@@ -2152,7 +2323,9 @@ class HostDesktopService:
         result: dict[str, object] = {
             "snapshot_id": state["snapshot_id"],
             "app_id": state["app_id"],
-            "window": window.to_public() if window is not None else None,
+            # Codex #213 wave 5, P2 4780801533: bounded like
+            # list_windows (see focused_window above).
+            "window": _bounded_window_public(window) if window is not None else None,
             "nodes": nodes_public,
             "node_count": state["node_count"],
             "truncated": bool(state["truncated"]) or nodes_trimmed,
@@ -2301,6 +2474,23 @@ class HostDesktopService:
             )
         return state
 
+    def _sample_indicator(self, backend: DesktopBackend, token: CancelToken, *, op: str) -> bool:
+        """One pill observation: visible + our agent + this op's tool.
+
+        A sample that fails (extension unreachable mid-call) is not an
+        observation — it returns False, never raises.
+        """
+        try:
+            state = backend.get_indicator_state(token=token)
+        except Exception:  # noqa: BLE001 - sampling never fails the call
+            return False
+        return (
+            isinstance(state, dict)
+            and bool(state.get("visible"))
+            and state.get("agent") == self.config.client_name
+            and state.get("tool") == op
+        )
+
     def _run_with_indicator_sampling(
         self,
         backend: DesktopBackend,
@@ -2314,26 +2504,23 @@ class HostDesktopService:
         was visible with our client name AND this operation tool at any
         sample (Codex #213 wave 1, P1 4764730546: the op match belongs
         HERE — during the call the pill must show the current op, since
-        CUL emits the action event when the action executes). The pill
-        is mandatory as a mechanism (pre-call check) and best-effort as
-        observation: a call whose pill was never sampled is still
-        judged by re-observation, and the sampling result is recorded."""
+        CUL emits the action event when the action executes). A final
+        synchronous sample runs right after the call returns: a fast
+        call can finish before the first 0.5 s poll, but the pill stays
+        visible ~8 s after the event, so a pill showing this op right
+        after the call still proves the call was indicated. The pill
+        is mandatory as a mechanism (pre-call check) and as
+        observation (Codex #213 wave 5, P1 4780801570): a call whose
+        pill was never observed is never confirmed (unverified), even
+        when re-observation agrees. Full fail-closed (refusing the
+        call on an unobserved pill) is a DOT decision, not
+        implemented here."""
         done = threading.Event()
         samples: dict[str, object] = {"observed": False}
-        client_name = self.config.client_name
 
         def sampler() -> None:
             while not done.wait(0.5):
-                try:
-                    state = backend.get_indicator_state(token=token)
-                except Exception:  # noqa: BLE001 - mid-call sampling never fails the call
-                    continue
-                if (
-                    isinstance(state, dict)
-                    and state.get("visible")
-                    and state.get("agent") == client_name
-                    and state.get("tool") == op
-                ):
+                if self._sample_indicator(backend, token, op=op):
                     samples["observed"] = True
 
         thread = threading.Thread(target=sampler, daemon=True, name="desktop-indicator-sampler")
@@ -2343,6 +2530,10 @@ class HostDesktopService:
         finally:
             done.set()
             thread.join(timeout=2.0)
+            # Final synchronous sample (see the docstring): a fast
+            # call can finish before the first poll.
+            if not samples["observed"] and self._sample_indicator(backend, token, op=op):
+                samples["observed"] = True
         return result, bool(samples["observed"])
 
     # -- result handling -----------------------------------------------
@@ -2528,7 +2719,14 @@ class HostDesktopService:
             window_id=window.window_id,
             app_id=window.app_id,
         )
-        result = backend.activate_window(window_id=window.window_id, token=token)
+        # Codex #213 wave 5, P1 4780801570: activate_window runs under
+        # the indicator sampler like the other control ops.
+        result, indicator_observed = self._run_with_indicator_sampling(
+            backend,
+            lambda: backend.activate_window(window_id=window.window_id, token=token),
+            token,
+            op="activate_window",
+        )
         self._check_result_ok(result, "activate_window")
         confirmed, window_changed, _ = self._reobserve(
             token,
@@ -2540,6 +2738,18 @@ class HostDesktopService:
         )
         if window_changed or not confirmed:
             self._fail_window_changed(principal_id, run_id, "activate_window")
+        if not indicator_observed:
+            # Unobserved pill: never confirm the call (wave 5
+            # minimum), even though re-observation agrees.
+            return {
+                "ok": True,
+                "verified": False,
+                "verification": "unverified",
+                "route": "none",
+                "window_id": window.window_id,
+                "app_id": window.app_id,
+                "indicator_observed": indicator_observed,
+            }
         effect = self._finalize_effect(projection, fields={"route": "none", "verified": True})
         answer: dict[str, object] = {
             "ok": True,
@@ -2547,6 +2757,7 @@ class HostDesktopService:
             "route": "none",
             "window_id": window.window_id,
             "app_id": window.app_id,
+            "indicator_observed": indicator_observed,
         }
         if effect is not None:
             answer["effect"] = effect
@@ -2616,8 +2827,15 @@ class HostDesktopService:
             window_id=window.window_id,
             app_id=window.app_id,
         )
-        result = backend.click_element(
-            element_index=element_index, snapshot_id=pre_snapshot_id, token=token
+        # Codex #213 wave 5, P1 4780801570: semantic click runs under
+        # the indicator sampler like the other control ops.
+        result, indicator_observed = self._run_with_indicator_sampling(
+            backend,
+            lambda: backend.click_element(
+                element_index=element_index, snapshot_id=pre_snapshot_id, token=token
+            ),
+            token,
+            op="click",
         )
         self._check_result_ok(result, "click")
         route = self._assert_route(result, expected=(ROUTE_ATSPI,), op="click")
@@ -2638,7 +2856,9 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "click")
-        if not confirmed:
+        if not confirmed or not indicator_observed:
+            # Codex #213 wave 5, P1 4780801570: an unobserved pill
+            # is never confirmed, even when re-observation agrees.
             return {
                 "ok": True,
                 "verified": False,
@@ -2646,6 +2866,7 @@ class HostDesktopService:
                 "route": route,
                 "window_id": window.window_id,
                 "app_id": window.app_id,
+                "indicator_observed": indicator_observed,
             }
         effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
         answer: dict[str, object] = {
@@ -2654,6 +2875,7 @@ class HostDesktopService:
             "route": route,
             "window_id": window.window_id,
             "app_id": window.app_id,
+            "indicator_observed": indicator_observed,
         }
         if effect is not None:
             answer["effect"] = effect
@@ -2740,6 +2962,19 @@ class HostDesktopService:
                 f"screenshot {screenshot_id} has no captured bounds for window "
                 f"{window.window_id} (take a fresh screenshot)",
             )
+        if window.window_id not in meta.bounds_two_sided:
+            # DOT residual PD-005 (Codex #213 wave 5): the captured
+            # bounds come from a single measurement — the frame's
+            # pixels and the bounds may be from different window
+            # positions, so the coordinate-to-pixel binding is
+            # unproven. Refuse the click; the screenshot stays
+            # viewable, only the click is blocked.
+            raise DesktopError(
+                "stale_screenshot",
+                f"screenshot {screenshot_id} has no two-sided bounds for window "
+                f"{window.window_id}: the geometry was measured only once "
+                "(take a fresh screenshot)",
+            )
         fresh_bounds = _bounds_tuple(window.bounds)
         if fresh_bounds != captured_bounds:
             raise DesktopError(
@@ -2816,6 +3051,16 @@ class HostDesktopService:
             # error — that journaled a real click as no_effect. The
             # answer stays unverified, with no post screenshot. A
             # request cancel (STOP) still propagates.
+            # Two-sided bounds around the post-click capture (DOT
+            # residual PD-005): the pre-dispatch bounds are from
+            # BEFORE the click, so they cannot bind this frame — the
+            # window may have moved during the click. Read the bounds
+            # on both sides of the capture instead; only a window
+            # whose bounds agree on both sides is clickable on this
+            # frame. Best-effort (the whole post-click screenshot
+            # is): a failed read leaves that side empty and the frame
+            # stays viewable but unclickable.
+            post_pre_bounds = _read_capture_bounds(backend, token)
             try:
                 post = backend.screenshot(
                     window_id=window.window_id, full_screen=False, token=token
@@ -2824,6 +3069,7 @@ class HostDesktopService:
                 raise
             except Exception:  # noqa: BLE001 - post-click evidence is best-effort (see above)
                 post = None
+            post_post_bounds = _read_capture_bounds(backend, token) if post is not None else {}
             post_data = post.get("data") if post is not None else None
             post_meta = None
             if post is not None and isinstance(post_data, (bytes, bytearray)) and post_data:
@@ -2831,11 +3077,12 @@ class HostDesktopService:
                     post,
                     data=bytes(post_data),
                     target_window_id=window.window_id,
-                    # Pre-dispatch bounds: the window may have moved
-                    # during the click; a later click_at against this
-                    # frame re-checks against fresh bounds and refuses
-                    # on mismatch (fail-closed).
-                    capture_bounds={window.window_id: _bounds_tuple(window.bounds)},
+                    capture_bounds=post_pre_bounds or post_post_bounds,
+                    bounds_two_sided=frozenset(
+                        wid
+                        for wid in post_pre_bounds.keys() & post_post_bounds.keys()
+                        if post_pre_bounds[wid] == post_post_bounds[wid]
+                    ),
                 )
             return {
                 "ok": True,
@@ -2859,7 +3106,7 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "click_at")
-        if not confirmed:
+        if not confirmed or not indicator_observed:
             return {
                 "ok": True,
                 "verified": False,
@@ -2941,8 +3188,15 @@ class HostDesktopService:
             window_id=window.window_id,
             app_id=window.app_id,
         )
-        result = backend.set_value(
-            element_index=element_index, snapshot_id=pre_snapshot_id, text=text, token=token
+        # Codex #213 wave 5, P1 4780801570: set_text runs under the
+        # indicator sampler like the other control ops.
+        result, indicator_observed = self._run_with_indicator_sampling(
+            backend,
+            lambda: backend.set_value(
+                element_index=element_index, snapshot_id=pre_snapshot_id, text=text, token=token
+            ),
+            token,
+            op="set_text",
         )
         self._check_result_ok(result, "set_text")
         route = self._assert_route(result, expected=(ROUTE_ATSPI,), op="set_text")
@@ -2957,7 +3211,9 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "set_text")
-        if not confirmed or cul_verified is not True:
+        if not confirmed or cul_verified is not True or not indicator_observed:
+            # Codex #213 wave 5, P1 4780801570: an unobserved pill
+            # is never confirmed, even when re-observation agrees.
             return {
                 "ok": True,
                 "verified": False,
@@ -2965,6 +3221,7 @@ class HostDesktopService:
                 "route": route,
                 "window_id": window.window_id,
                 "app_id": window.app_id,
+                "indicator_observed": indicator_observed,
             }
         effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
         answer: dict[str, object] = {
@@ -2973,6 +3230,7 @@ class HostDesktopService:
             "route": route,
             "window_id": window.window_id,
             "app_id": window.app_id,
+            "indicator_observed": indicator_observed,
         }
         if effect is not None:
             answer["effect"] = effect
@@ -3049,7 +3307,7 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "type_text_focused")
-        if not confirmed:
+        if not confirmed or not indicator_observed:
             return {
                 "ok": True,
                 "verified": False,
@@ -3154,7 +3412,7 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "press_key")
-        if not confirmed:
+        if not confirmed or not indicator_observed:
             # Honest UNVERIFIED: a navigation/edit key on an unchanged
             # tree (e.g. arrows on an empty box, K1) has no observable
             # effect to confirm — never claim success.
