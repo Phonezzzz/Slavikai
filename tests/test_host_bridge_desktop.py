@@ -272,6 +272,13 @@ class FakeBackend:
         # caps) — get_app_state returns it so the service must refuse
         # focused input on it.
         self.tree_truncated: bool = False
+        # Codex #213 wave 11, P1 4787993784: the backend may report the
+        # tree unscoped to the requested window (CUL returns
+        # tree_scoped=false for a whole-desktop tree) — get_app_state
+        # returns it so the service must refuse control on it. The
+        # default stays True: the real CUL scopes every service call
+        # site, and the fake models that.
+        self.tree_scoped: bool = True
         # Codex #213 wave 6, P2 4781425017: spawn() records whether the
         # read spawn path was used (for_read=True), and optionally
         # enforces the real Wayland gate (off by default: most tests
@@ -394,7 +401,7 @@ class FakeBackend:
             "nodes": list(self.tree_nodes),
             "node_count": len(self.tree_nodes),
             "truncated": self.tree_truncated,
-            "tree_scoped": True,
+            "tree_scoped": self.tree_scoped,
             "backend": "atspi",
             "message": None,
         }
@@ -8740,3 +8747,453 @@ def test_shutdown_records_spawn_wait_timeout(
     assert not worker.is_alive()
     assert backend.stopped is True
     assert outcome.get("done") is True
+
+
+# --- Codex #213 fix-pass wave 11 (red first; fixes land after) ------------
+
+
+def test_click_refuses_unscoped_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Codex #213 wave 11, P1 4787993784: _read_app_state stored the
+    # tree_scoped flag but no control path checked it — click resolved
+    # element_index against whatever tree _pre_dispatch returned. A tree
+    # the backend does not scope to the requested window is refused
+    # before dispatch now (typed error, no dispatch).
+    fake.tree_scoped = False
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_set_text_refuses_unscoped_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Same finding, same class as click: set_text resolves element_index
+    # against the pre-dispatch tree — an unscoped tree must refuse
+    # before dispatch, not after set_value.
+    fake.tree_scoped = False
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.set_text",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+        )
+        == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "set_value" for entry in fake.calls)
+
+
+def test_type_text_focused_refuses_unscoped_tree(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding: type_text_focused dispatches on the unique focused
+    # node of the pre-dispatch tree.
+    fake.tree_scoped = False
+    assert (
+        _call_error(
+            service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "x"},
+        )
+        == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_press_key_refuses_unscoped_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Same finding: press_key dispatches on the unique focused node of
+    # the pre-dispatch tree.
+    fake.tree_scoped = False
+    assert (
+        _call_error(
+            service,
+            "host.desktop.press_key",
+            {"window_id": 1, "key": "Enter"},
+        )
+        == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "press_key" for entry in fake.calls)
+
+
+def test_click_at_refuses_unscoped_tree(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding: click_at's point-check reads the pre-dispatch tree
+    # (_node_at_point) — an unscoped tree refuses before the point is
+    # mapped or any portal click is sent.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.tree_scoped = False
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 100,
+                "y": 100,
+            },
+        )
+        == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_activate_window_refuses_unscoped_tree(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, choke-point sweep: activate_window dispatches no
+    # node index, but it is a control dispatch through _pre_dispatch —
+    # an unscoped tree refuses it too, like the other five branches.
+    fake.tree_scoped = False
+    assert (
+        _call_error(service, "host.desktop.activate_window", {"window_id": 1}) == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "activate_window" for entry in fake.calls)
+
+
+def test_observe_returns_unscoped_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Reads are unaffected by the refusal: an unscoped tree is still
+    # returned for observe (the finding explicitly allows unscoped
+    # trees for read).
+    fake.tree_scoped = False
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert observed["tree_scoped"] is False
+    assert observed["nodes"]
+
+
+def test_click_at_visual_only_unscoped_tree_still_clicks(
+    scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Boundary of the tree_not_scoped refusal (F1/PD-002 shape): with NO
+    # content tree there is no tree-based check to be wrong — the
+    # visual-only click proceeds as before. The refusal applies only
+    # where a tree is consulted for a dispatch decision.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    fake.tree_scoped = False
+    meta = _screenshot(scoped_service, full_screen=True)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+    )
+    assert result["ok"] is True
+
+
+def test_click_dispatches_with_scoped_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Positive control: tree_scoped=True (the default) dispatches as before.
+    fake.tree_scoped = True
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["verified"] is True
+    assert any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_type_text_focused_unverified_when_focus_moves_to_matching_node(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 11, P1 4787993793: _typed_text_confirmed checked
+    # only the CURRENT focused node — if focus moved after dispatch to
+    # another editable node already holding the expected text, ignored
+    # input confirmed verified: true with a finalized effect. The
+    # confirmation is bound to the pre-call focused node now
+    # (object_ref, index fallback for ref-less backends, as
+    # _key_confirmed does).
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("editable",),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello",
+            caret_offset=5,
+            object_ref=":1.1/org/test/text-5",
+        ),
+        TreeNode(
+            index=6,
+            role="text",
+            name="Second",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="hello world",
+            caret_offset=11,
+            object_ref=":1.1/org/test/text-6",
+        ),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+            object_ref=":1.1/org/test/menubar-7",
+        ),
+    ]
+    result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": " world"})
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_type_text_focused_unverified_when_focus_moves_without_refs(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, ref-less backends: no object_ref anywhere — the
+    # index fallback must still bind the confirmation to the ORIGINAL
+    # node (index 5), not the currently focused one (index 6).
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello",
+            caret_offset=5,
+        ),
+        TreeNode(
+            index=6,
+            role="text",
+            name="Second",
+            states=("editable",),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="second",
+            caret_offset=2,
+        ),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+        ),
+    ]
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("editable",),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello",
+            caret_offset=5,
+        ),
+        TreeNode(
+            index=6,
+            role="text",
+            name="Second",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="hello world",
+            caret_offset=11,
+        ),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+        ),
+    ]
+    result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": " world"})
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_type_text_focused_verified_when_focus_stays_without_refs(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Positive control for the index fallback: focus stays on the
+    # original ref-less node and its text becomes the expected text.
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello",
+            caret_offset=5,
+        ),
+        TreeNode(
+            index=6,
+            role="text",
+            name="Second",
+            states=("editable",),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="second",
+            caret_offset=2,
+        ),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+        ),
+    ]
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello world",
+            caret_offset=11,
+        ),
+        TreeNode(
+            index=6,
+            role="text",
+            name="Second",
+            states=("editable",),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="second",
+            caret_offset=2,
+        ),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+        ),
+    ]
+    result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": " world"})
+    assert result["verified"] is True
+
+
+def test_stop_prunes_expired_marks_for_dead_runs(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex #213 wave 11, P2 4787993801: every stop added a mark but an
+    # expired entry was deleted only on a same-key lookup — with unique
+    # run IDs a long-lived daemon accumulated marks without limit past
+    # the 600 s TTL. Expired marks with no live backend or pending
+    # spawn are pruned on STOP now (mirror of the process service's
+    # _prune_stopped_marks_locked).
+    monkeypatch.setattr("host_bridge.desktop.STOPPED_RUN_MARK_TTL_S", 0.0)
+    service.stop_run("owner", "run-1")
+    service.stop_run("owner", "run-2")
+    service.stop_run("owner", "run-3")
+    assert list(service._stopped_runs) == [("owner", "run-3")]
+
+
+def test_mark_run_stopped_prunes_expired_marks(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same finding, second insert site: _mark_run_stopped (window-changed
+    # paths) prunes at insert too, so neither creation path can grow
+    # the dict without bound.
+    monkeypatch.setattr("host_bridge.desktop.STOPPED_RUN_MARK_TTL_S", 0.0)
+    service._mark_run_stopped("owner", "run-1")
+    service._mark_run_stopped("owner", "run-2")
+    assert list(service._stopped_runs) == [("owner", "run-2")]
+
+
+def test_stop_keeps_mark_for_run_with_live_backend(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression guard (wave-10 P1 4786068858): a stopped run WITH a live
+    # backend keeps its mark past TTL — the prune drops only marks with
+    # no run-bound resource left (same condition as
+    # _is_run_stopped_locked). The second observe re-creates the run's
+    # backend (reads keep working on a stopped run by design, wave 4).
+    monkeypatch.setattr("host_bridge.desktop.STOPPED_RUN_MARK_TTL_S", 0.0)
+    _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    service.stop_run("owner", "run-1")
+    _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    service.stop_run("owner", "run-2")
+    assert ("owner", "run-1") in service._stopped_runs
+    assert ("owner", "run-2") in service._stopped_runs
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_stop_keeps_mark_for_run_with_pending_spawn(
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Regression guard: same live-resource rule for a spawn in flight —
+    # _pending_spawns holds the run, so the prune must not drop its
+    # mark. The spawn settles after the stops (Phase 3 refuses the
+    # publish for the stopped run, run_stopped).
+    monkeypatch.setattr("host_bridge.desktop.STOPPED_RUN_MARK_TTL_S", 0.0)
+    backend = _BlockingSpawnBackend()
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    outcome: dict[str, object] = {}
+
+    def run_fetch() -> None:
+        try:
+            outcome["backend"] = service._backend_for("owner", "run-1", for_control=True)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_fetch, daemon=True)
+    worker.start()
+    assert backend.spawn_started.wait(timeout=10.0)
+    service.stop_run("owner", "run-1")
+    service.stop_run("owner", "run-2")
+    assert ("owner", "run-1") in service._stopped_runs
+    backend.spawn_release.set()
+    worker.join(timeout=10.0)
+    assert not worker.is_alive()
+    # No run_stopped expected here: TTL 0.0 expired the mark before
+    # Phase 3, and Phase 3 discards the pending reservation before the
+    # stopped re-check — so the expired mark no longer refuses and the
+    # spawn publishes. That is the documented expiry semantic (after
+    # expiry the run may be started again); the guard above — the mark
+    # surviving the prune while the spawn was pending — is what this
+    # test pins.
+    assert outcome.get("backend") is backend
