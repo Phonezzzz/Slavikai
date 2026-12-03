@@ -2301,6 +2301,128 @@ def test_press_key_unverified_when_nothing_changes(
     assert "effect" not in result
 
 
+def test_focus_addressed_ops_serialize_per_run(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 7, P1 4782114055: two concurrent connections for
+    # one run must not interleave the check -> dispatch interval of the
+    # focus-addressed ops. press_key(Tab) moves focus to a password
+    # field; a type_text_focused that passed its pre-dispatch check on
+    # the normal field must not dispatch after that — its check has to
+    # run after the Tab completes, and then it refuses password_field.
+    fake.after_action_tree = _tree_nodes(password_focused=True)
+    fake.block_on = threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def run_tab() -> None:
+        try:
+            outcomes["tab"] = _call(
+                service,
+                "host.desktop.press_key",
+                {"window_id": 1, "key": "Tab"},
+                token=_token(seconds=15.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["tab_error"] = exc
+
+    def run_type() -> None:
+        try:
+            outcomes["type"] = _call(
+                service,
+                "host.desktop.type_text_focused",
+                {"window_id": 1, "text": "should-not-type"},
+                token=_token(seconds=15.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["type_error"] = exc
+
+    tab_thread = threading.Thread(target=run_tab, daemon=True)
+    tab_thread.start()
+    deadline = time.monotonic() + 5.0
+    while not any(entry[0] == "press_key" for entry in fake.calls):
+        assert time.monotonic() < deadline, "press_key never reached dispatch"
+        time.sleep(0.05)
+    # The Tab is in flight (blocked in dispatch). Start the type call:
+    # without per-run serialization it runs its pre-dispatch check NOW,
+    # while the Tab is still in flight — and then dispatches into the
+    # password field once the Tab lands.
+    type_thread = threading.Thread(target=run_type, daemon=True)
+    type_thread.start()
+    time.sleep(0.5)
+    pre_dispatch_reads = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    assert pre_dispatch_reads == 1, (
+        "type_text_focused ran its pre-dispatch check while the Tab "
+        f"transaction was in flight ({pre_dispatch_reads} get_app_state calls)"
+    )
+    fake.block_on.set()
+    tab_thread.join(timeout=20.0)
+    type_thread.join(timeout=20.0)
+    assert not tab_thread.is_alive()
+    assert not type_thread.is_alive()
+    tab_result = outcomes.get("tab")
+    assert isinstance(tab_result, dict)
+    assert tab_result["verified"] is True
+    type_error = outcomes.get("type_error")
+    assert isinstance(type_error, BridgeProtocolError)
+    assert type_error.code == "password_field"
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_stop_not_blocked_by_in_flight_control_transaction(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 7, P1 4782114055, lock scope vs STOP: the per-run
+    # transaction lock serializes control calls, but STOP must never
+    # wait on it — _mark_run_stopped takes only self._lock, never the
+    # transaction lock, so a run can always be stopped mid-transaction.
+    fake.after_action_tree = [
+        replace(node, text="helloXYZ", caret_offset=8) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    fake.block_on = threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def run_type() -> None:
+        try:
+            outcomes["type"] = _call(
+                service,
+                "host.desktop.type_text_focused",
+                {"window_id": 1, "text": "XYZ"},
+                token=_token(seconds=15.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["type_error"] = exc
+
+    thread = threading.Thread(target=run_type, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5.0
+    while not any(entry[0] == "type_text_focused" for entry in fake.calls):
+        assert time.monotonic() < deadline, "type_text_focused never reached dispatch"
+        time.sleep(0.05)
+    # The call holds the run's transaction lock (blocked in dispatch).
+    # Stopping the run must return promptly, not wait for the lock.
+    stopped: dict[str, object] = {}
+
+    def run_stop() -> None:
+        service._mark_run_stopped("owner", "run-1")
+        stopped["done"] = True
+
+    stop_thread = threading.Thread(target=run_stop, daemon=True)
+    stop_thread.start()
+    stop_thread.join(timeout=5.0)
+    assert not stop_thread.is_alive(), "STOP blocked on the in-flight control transaction"
+    assert stopped.get("done") is True
+    fake.block_on.set()
+    thread.join(timeout=20.0)
+    assert not thread.is_alive()
+    # The in-flight call completes (its input was already sent); the
+    # NEXT call for the stopped run is refused.
+    assert (
+        _call_error(service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
+        == "run_stopped"
+    )
+
+
 # --- STOP / cancel / window change (U7, U10) -------------------------------
 
 
@@ -3249,6 +3371,55 @@ def test_screenshots_dir_in_write_excluded_refused(tmp_path: Path) -> None:
         )
 
 
+def test_screenshots_dir_inside_checkout_refused(tmp_path: Path) -> None:
+    # Codex #213 wave 7, P2 4782114073: a screenshots dir inside a
+    # SlavikAI checkout must be refused even when the checkout is not
+    # listed in the config write exclusions — HostFsService refuses
+    # every write there by structural detection (owner correction
+    # 2026-11-23), and the desktop validation must apply the same
+    # write policy. A wide rw root (~/Project) must not admit
+    # ~/Project/Slavikai/shots.
+    checkout = tmp_path / "Slavikai"
+    (checkout / "host_bridge").mkdir(parents=True)
+    (checkout / "host_bridge" / "daemon.py").write_text("")
+    (checkout / "docs").mkdir(parents=True)
+    (checkout / "docs" / "runtime_contract_claims.json").write_text("{}")
+    registry = RootsRegistry(
+        roots=(Root(id="proj", path=tmp_path.resolve(), mode="rw"),),  # type: ignore[arg-type]
+        write_excluded=(),
+        home=tmp_path.resolve(),
+        desktop_raw=None,
+    )
+    with pytest.raises(BridgeConfigError) as excinfo:
+        DesktopConfig.from_raw(
+            _desktop_raw(tmp_path, screenshots_dir=checkout / "shots"),
+            home=tmp_path,
+            registry=registry,
+        )
+    assert "checkout" in str(excinfo.value)
+
+
+def test_screenshots_dir_inside_builtin_exclusion_refused(tmp_path: Path) -> None:
+    # Codex #213 wave 7, P2 4782114073: a screenshots dir inside a
+    # built-in write exclusion (here ~/.local/state/slavikai, the
+    # runtime state dir) must be refused even when the config does not
+    # list it — the same layer HostFsService applies to every host write.
+    registry = RootsRegistry(
+        roots=(Root(id="proj", path=tmp_path.resolve(), mode="rw"),),  # type: ignore[arg-type]
+        write_excluded=(),
+        home=tmp_path.resolve(),
+        desktop_raw=None,
+    )
+    shots = tmp_path / ".local" / "state" / "slavikai" / "shots"
+    with pytest.raises(BridgeConfigError) as excinfo:
+        DesktopConfig.from_raw(
+            _desktop_raw(tmp_path, screenshots_dir=shots),
+            home=tmp_path,
+            registry=registry,
+        )
+    assert "write-excluded" in str(excinfo.value)
+
+
 def test_screenshot_path_is_relative_to_root(tmp_path: Path, fake: FakeBackend) -> None:
     # P1 4764782007: the public screenshot path is relative to the
     # CONTAINING ROOT — a consumer resolving root_id + path must land
@@ -3300,6 +3471,38 @@ def test_screenshot_ttl_eviction_deletes_file(
     _call(service, "host.desktop.screenshot", {"window_id": 1})
     assert not old_file.exists()
     assert old_sid not in service._screenshots
+
+
+def test_screenshot_after_shutdown_is_refused_and_leaves_no_file(
+    service: HostDesktopService, config: DesktopConfig
+) -> None:
+    # Codex #213 wave 7, P2 4782114068: a screenshot whose bytes were
+    # captured must not be REGISTERED after shutdown() already ran —
+    # shutdown cleared the registry under the same lock, so the file
+    # would otherwise stay on disk unregistered (and un-deleted) until
+    # a restart more than SCREENSHOT_TTL_S later. The lost race deletes
+    # the just-written file instead of publishing it.
+    meta = _call(service, "host.desktop.screenshot", {"window_id": 1})["screenshot"]
+    assert isinstance(meta, dict)
+    shots_dir = config.screenshots_dir / "desktop-screenshots"
+    assert list(shots_dir.glob("*.jpg"))
+    service.shutdown()
+    assert list(shots_dir.glob("*.jpg")) == []
+    assert service._screenshots == {}
+    shot = {
+        "width": 1280,
+        "height": 720,
+        "coordinate_width": 2560,
+        "coordinate_height": 1440,
+        "scale": 0.5,
+        "mime_type": "image/jpeg",
+        "source": "xdg-desktop-portal",
+    }
+    with pytest.raises(DesktopError) as excinfo:
+        service._store_screenshot(shot, data=b"fake-jpeg-2", target_window_id=1)
+    assert excinfo.value.code == "desktop_unavailable"
+    assert list(shots_dir.glob("*.jpg")) == []
+    assert service._screenshots == {}
 
 
 def test_screenshot_cap_eviction_deletes_oldest_file(
@@ -3769,6 +3972,120 @@ def test_click_verified_when_focus_moves(service: HostDesktopService, fake: Fake
         "host.desktop.click",
         {"snapshot_id": observed["snapshot_id"], "element_index": 6},
     )
+    assert result["verified"] is True
+
+
+def test_click_not_confirmed_by_unrelated_tree_change(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 7, P1 4782114092: confirmation must be tied to
+    # the TARGET element — a change to an unrelated node (here node 6's
+    # bounds move while the clicked node 5 is byte-identical) must not
+    # confirm the click. The old global fingerprint treated ANY tree
+    # change as confirmation, so an independent spinner/progress-bar
+    # update during the re-observation window verified a dead click.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [
+        replace(node, bounds={"x": 500, "y": 900, "width": 2000, "height": 400})
+        if node.index == 6
+        else node
+        for node in _tree_nodes()
+    ]
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_click_not_confirmed_by_tree_reindexing(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 7, P1 4782114092, mechanism (a): CUL compacts an
+    # UNCHANGED tree with different indices (live A2: 17 vs 9 tab
+    # panels) — the old fingerprint included volatile node.index, so a
+    # mere re-indexing confirmed the click. The target is bound by its
+    # stable object_ref now; an index change alone proves nothing.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [replace(node, index=node.index + 100) for node in _tree_nodes()]
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_press_key_not_confirmed_by_unrelated_tree_change(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 7, P1 4782114092: the same any-change flaw in
+    # _key_confirmed — a bounds move on node 6 while the focused node 5
+    # is untouched must not confirm the key press.
+    fake.after_action_tree = [
+        replace(node, bounds={"x": 500, "y": 900, "width": 2000, "height": 400})
+        if node.index == 6
+        else node
+        for node in _tree_nodes()
+    ]
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Left"},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_press_key_tab_confirmed_when_focus_moves(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 7, P1 4782114092, per-key expectation: Tab moves
+    # focus off the pre-call element — the focused node losing "focused"
+    # confirms the key even though its caret/bounds are unchanged.
+    fake.after_action_tree = [
+        replace(node, states=("editable",))
+        if node.index == 5
+        else (replace(node, states=("focused", "editable")) if node.index == 6 else node)
+        for node in _tree_nodes()
+    ]
+    result = _call(service, "host.desktop.press_key", {"window_id": 1, "key": "Tab"})
+    assert result["verified"] is True
+
+
+def test_click_confirmed_when_target_disappears(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 7, P1 4782114092: a clicked element that is GONE
+    # from the fresh tree (menu item consumed, dialog closed) is a
+    # concrete effect on the target itself — that confirms the click.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [node for node in _tree_nodes() if node.index != 5]
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["verified"] is True
+
+
+def test_press_key_enter_confirmed_when_focused_node_disappears(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 7, P1 4782114092, per-key expectation: Enter/Escape
+    # closing a dialog removes the focused element — the target being
+    # gone confirms the key.
+    fake.after_action_tree = [node for node in _tree_nodes() if node.index != 5]
+    result = _call(service, "host.desktop.press_key", {"window_id": 1, "key": "Enter"})
     assert result["verified"] is True
 
 

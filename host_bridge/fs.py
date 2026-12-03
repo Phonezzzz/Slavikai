@@ -689,6 +689,38 @@ def _entry_dict(name: str, st: os.stat_result) -> dict[str, object]:
     }
 
 
+def is_slavikai_checkout(directory: Path) -> bool:
+    """Pure structural checkout probe (no cache): a directory is a
+    SlavikAI checkout when it carries the daemon source marker and the
+    contract claims file. Callers that check repeatedly keep their own
+    cache (``HostFsService._is_slavikai_checkout``); config-load callers
+    use this directly (Codex #213 wave 7, P2 4782114073)."""
+    return (directory / "host_bridge" / "daemon.py").is_file() and (
+        directory / "docs" / "runtime_contract_claims.json"
+    ).is_file()
+
+
+def compute_builtin_exclusions(registry: RootsRegistry) -> tuple[Path, ...]:
+    """Built-in write exclusions for a roots registry (no service
+    needed): runtime state, bridge config, the service unit file, the
+    daemon's own checkout tree, and the configured config/socket paths.
+    The same list ``HostFsService`` enforces for every host write;
+    reused by ``DesktopConfig.from_raw`` so the screenshots dir passes
+    the same write policy (Codex #213 wave 7, P2 4782114073)."""
+    home = registry.home
+    excluded: list[Path] = [
+        home / ".local" / "state" / "slavikai",  # runtime state (ADR §9)
+        home / ".config" / "slavikai",  # bridge config dir (launch files)
+        home / ".config" / "systemd" / "user" / "slavikai-host-bridge.service",
+        Path(__file__).resolve().parents[1],  # the daemon's own checkout tree
+    ]
+    if registry.config_path is not None:
+        excluded.append(registry.config_path.resolve())
+    if registry.socket_dir is not None:
+        excluded.append(registry.socket_dir.resolve())
+    return tuple(dict.fromkeys(excluded))
+
+
 class HostFsService:
     """Daemon-side ``host.fs.*`` capability handlers (E03-T04)."""
 
@@ -803,18 +835,7 @@ class HostFsService:
     # --- built-in write exclusions & checkout detection ---
 
     def _compute_builtin_exclusions(self) -> tuple[Path, ...]:
-        home = self._registry.home
-        excluded: list[Path] = [
-            home / ".local" / "state" / "slavikai",  # runtime state (ADR §9)
-            home / ".config" / "slavikai",  # bridge config dir (launch files)
-            home / ".config" / "systemd" / "user" / "slavikai-host-bridge.service",
-            Path(__file__).resolve().parents[1],  # the daemon's own checkout tree
-        ]
-        if self._registry.config_path is not None:
-            excluded.append(self._registry.config_path.resolve())
-        if self._registry.socket_dir is not None:
-            excluded.append(self._registry.socket_dir.resolve())
-        return tuple(dict.fromkeys(excluded))
+        return compute_builtin_exclusions(self._registry)
 
     def _is_slavikai_checkout(self, directory: Path) -> bool:
         # Only positive results are cached: a directory that was not a
@@ -823,9 +844,7 @@ class HostFsService:
         # restart. A cached positive stays excluded (fail-closed).
         if self._checkout_cache.get(directory):
             return True
-        result = (directory / "host_bridge" / "daemon.py").is_file() and (
-            directory / "docs" / "runtime_contract_claims.json"
-        ).is_file()
+        result = is_slavikai_checkout(directory)
         if result:
             self._checkout_cache[directory] = True
         return result
