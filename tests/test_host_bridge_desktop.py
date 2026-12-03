@@ -1250,6 +1250,152 @@ def test_screenshot_refuses_when_window_moves_during_capture(
     assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "stale_screenshot"
 
 
+def test_windowed_screenshot_survives_unrelated_window_move(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 13, P2 4791390063: the moved refusal read the
+    # bounds of ALL windows, so a windowed screenshot (cropped to its
+    # target) was invalidated by another window moving mid-capture.
+    # The refusal is scoped to the target window only when the frame
+    # is cropped to it.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 100, "y": 100, "width": 800, "height": 600},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    orig_list_windows = FakeBackend.list_windows
+    calls = {"n": 0}
+
+    def moving_list_windows(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> list[WindowInfo]:
+        calls["n"] += 1
+        windows = orig_list_windows(self, token=token)
+        if calls["n"] >= 2:
+            # Window 2 moved between the pre- and post-capture reads;
+            # window 1 (the target) did not.
+            windows = [
+                w
+                if w.window_id == 1
+                else _window(
+                    window_id=2,
+                    app_id="org.gnome.Calculator",
+                    title="Calculator",
+                    bounds={"x": 200, "y": 100, "width": 800, "height": 600},
+                    focused=False,
+                    pid=2345,
+                )
+                for w in windows
+            ]
+        return windows
+
+    monkeypatch.setattr(FakeBackend, "list_windows", moving_list_windows)
+    result = _call(service, "host.desktop.screenshot", {"window_id": 1})
+    meta = result["screenshot"]  # type: ignore[index]
+    assert meta["target_window_id"] == 1
+    assert result["cropped_to_window"] is True
+    # The target's bounds were read on both sides and agree, so the
+    # frame stays two-sided for its window (the moved window drops
+    # out of the set — it does not poison the frame).
+    stored = service._screenshot_meta(meta["screenshot_id"])  # type: ignore[index]
+    assert stored.bounds_two_sided == frozenset({1})
+
+
+def test_full_desktop_screenshot_still_refuses_any_window_move(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding, regression guard: a full-desktop frame is NOT
+    # cropped to any window, so ANY window moving mid-capture still
+    # refuses it — the scoping applies only to cropped frames.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 100, "y": 100, "width": 800, "height": 600},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    orig_list_windows = FakeBackend.list_windows
+    calls = {"n": 0}
+
+    def moving_list_windows(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> list[WindowInfo]:
+        calls["n"] += 1
+        windows = orig_list_windows(self, token=token)
+        if calls["n"] >= 2:
+            windows = [
+                w
+                if w.window_id == 1
+                else _window(
+                    window_id=2,
+                    app_id="org.gnome.Calculator",
+                    title="Calculator",
+                    bounds={"x": 200, "y": 100, "width": 800, "height": 600},
+                    focused=False,
+                    pid=2345,
+                )
+                for w in windows
+            ]
+        return windows
+
+    monkeypatch.setattr(FakeBackend, "list_windows", moving_list_windows)
+    assert (
+        _call_error(scoped_service, "host.desktop.screenshot", {"full_screen": True})
+        == "stale_screenshot"
+    )
+
+
+def test_windowed_screenshot_still_refuses_when_target_moves(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding, regression guard: scoping the refusal to the
+    # target window does not weaken it — when the TARGET moves, the
+    # cropped frame is still refused. (The wave-4 test covers the
+    # single-window case; this one pins the choice of window with a
+    # second window present and still.)
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 100, "y": 100, "width": 800, "height": 600},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    orig_list_windows = FakeBackend.list_windows
+    calls = {"n": 0}
+
+    def moving_list_windows(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> list[WindowInfo]:
+        calls["n"] += 1
+        windows = orig_list_windows(self, token=token)
+        if calls["n"] >= 2:
+            # Window 1 (the target) moved; window 2 stayed put.
+            windows = [
+                _window(bounds={"x": 10, "y": 0, "width": 2560, "height": 1440})
+                if w.window_id == 1
+                else w
+                for w in windows
+            ]
+        return windows
+
+    monkeypatch.setattr(FakeBackend, "list_windows", moving_list_windows)
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "stale_screenshot"
+
+
 def test_screenshot_file_and_dir_are_private(
     service: HostDesktopService, config: DesktopConfig
 ) -> None:
@@ -2501,6 +2647,130 @@ def test_press_key_unverified_when_nothing_changes(
     assert "effect" not in result
 
 
+def test_press_key_delete_confirms_ref_bound_text_change(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 13, P2 4791390053: Delete's only observable
+    # effect in an editable field is the text change — hello -> helo
+    # at caret=2 — and the node signature (role/bounds/states/caret)
+    # is blind to it, so the call stayed unverified and polled the
+    # tree up to the request deadline holding the tx lock. The
+    # confirmation is a ref-bound text postcondition in the confirmer
+    # only: the pre-text is held in memory for the comparison and
+    # never reaches the effect journal.
+    fake.tree_nodes = [
+        replace(node, text="hello", caret_offset=2) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    fake.after_action_tree = [
+        replace(node, text="helo", caret_offset=2) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Delete"},
+        token=_token(5.0),
+    )
+    assert result["verified"] is True
+    assert result["route"] == "portal"
+    assert result["indicator_observed"] is True
+    assert result["effect"]["kind"] == "desktop.key"  # type: ignore[index]
+    assert result["effect"]["key"] == "Delete"  # type: ignore[index]
+    # No field contents anywhere in the answer: the text
+    # postcondition lives in the confirmer only.
+    assert "hello" not in json.dumps(result) and "helo" not in json.dumps(result)
+
+
+def test_press_key_delete_unverified_at_end_of_text(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, edge case: Delete at end-of-text changes nothing
+    # (caret 5 is the end of "hello") — the text postcondition has no
+    # change to confirm, so the result stays unverified, never a false
+    # success.
+    fake.after_action_tree = list(_tree_nodes())
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Delete"},
+        token=_token(2.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_press_key_delete_unverified_without_pre_text(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, edge case: the focused node reports neither text
+    # nor value before the key, so there is no baseline to compare
+    # against — a text appearing afterwards (on whatever node) must
+    # not confirm the Delete.
+    fake.tree_nodes = [
+        replace(node, text=None, value=None) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    fake.after_action_tree = [
+        replace(node, text="hello", caret_offset=5) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Delete"},
+        token=_token(2.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_press_key_delete_unverified_when_other_node_text_changes(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, edge case: the text change must be bound to the
+    # ORIGINAL focused node by object_ref — a change on a different
+    # node (index 6, "second" -> "seconx") while the focused node is
+    # untouched confirms nothing.
+    fake.tree_nodes = [
+        replace(node, text="hello", caret_offset=2) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    fake.after_action_tree = [
+        replace(node, text="seconx") if node.index == 6 else node for node in fake.tree_nodes
+    ]
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Delete"},
+        token=_token(2.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_press_key_backspace_still_confirms_on_signature(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, regression guard: Backspace is NOT in the
+    # text-postcondition shape — it moves the caret, so it keeps
+    # confirming exactly as today, on the matched ref + changed
+    # signature (caret 5 -> 4, text untouched in the model).
+    fake.after_action_tree = [
+        replace(node, caret_offset=4) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Backspace"},
+        token=_token(5.0),
+    )
+    assert result["verified"] is True
+    assert result["effect"]["key"] == "Backspace"  # type: ignore[index]
+
+
 def test_focus_addressed_ops_serialize_per_run(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
@@ -3153,10 +3423,12 @@ def _blocking_spawn(
     """
     orig_spawn = FakeBackend.spawn
 
-    def blocking_spawn(self: FakeBackend, *, for_read: bool = False) -> None:
+    def blocking_spawn(
+        self: FakeBackend, *, for_read: bool = False, token: CancelToken | None = None
+    ) -> None:
         started.set()
         release.wait(timeout=timeout)
-        orig_spawn(self, for_read=for_read)
+        orig_spawn(self, for_read=for_read, token=token)
 
     monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
 
@@ -3218,14 +3490,16 @@ def test_concurrent_same_run_spawn_publishes_one_backend(
     release = threading.Event()
     orig_spawn = FakeBackend.spawn
 
-    def blocking_spawn(self: FakeBackend, *, for_read: bool = False) -> None:
+    def blocking_spawn(
+        self: FakeBackend, *, for_read: bool = False, token: CancelToken | None = None
+    ) -> None:
         nonlocal entered_count
         with entered_lock:
             entered_count += 1
             if entered_count == 2:
                 entered.set()
         assert release.wait(timeout=10.0)
-        orig_spawn(self, for_read=for_read)
+        orig_spawn(self, for_read=for_read, token=token)
 
     monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
 
@@ -3494,6 +3768,60 @@ def test_doctor_token_defaults_to_probe_timeout_without_request_token(
     doctor_token = seen[0]
     assert doctor_token is not None
     assert doctor_token.remaining_s == pytest.approx(60.0, abs=1.0)
+
+
+def test_run_backend_spawn_receives_request_token(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Codex #213 wave 13, P2 4791390036: the run's own backend spawn
+    # got token=None — a fresh 30 s wait beside the request deadline —
+    # even though the request token was in scope at every _backend_for
+    # call site. If the availability check or the tx-lock wait already
+    # consumed most of the deadline, the daemon answered
+    # request_timeout while the worker and CUL kept handshaking,
+    # holding a backend slot.
+    token = _token(30.0)
+    result = _call(service, "host.desktop.list_windows", {}, token=token)
+    assert result["count"] == 1
+    assert fake.spawn_tokens == [token]
+
+
+def test_control_backend_spawn_receives_request_token(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Same finding, control path: the first control access of a run
+    # spawns through _backend_for(for_control=True) — it must carry
+    # the request token too, not a fresh one.
+    fake.after_action_tree = [
+        replace(node, caret_offset=4) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    token = _token(30.0)
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Left"},
+        token=token,
+    )
+    assert result["verified"] is True
+    assert fake.spawn_tokens == [token]
+
+
+def test_recovery_spawn_receives_its_own_token(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Same finding, sweep: the recovery spawn in _best_effort_observe
+    # has its own fresh 10 s token in scope and did not pass it
+    # either — same class as the run's spawn.
+    service._record_cancelled_call(
+        "host.desktop.click_at",
+        {"window_id": 1, "app_id": EDITOR_APP_ID},
+        "owner",
+        "run-1",
+    )
+    assert len(fake.spawn_tokens) == 1
+    token = fake.spawn_tokens[0]
+    assert token is not None
+    assert 0.0 < token.remaining_s <= 10.0
 
 
 def test_cancelled_call_records_unverified_observation(
@@ -7420,6 +7748,99 @@ def test_key_unverified_when_different_ref_at_index() -> None:
             _state_with_nodes(nodes, truncated=False),
             ":1.1/org/test/text-5",
             pre_signature,
+        )
+        is False
+    )
+
+
+def test_key_confirmed_when_delete_changes_text_only() -> None:
+    # Codex #213 wave 13, P2 4791390053 (unit): Delete's only
+    # observable effect is the text change (hello -> helo, caret
+    # unmoved) — the signature is identical, so only the ref-bound
+    # text postcondition confirms it.
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [replace(node, text="helo") if node.index == 5 else node for node in _tree_nodes()]
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+            key="Delete",
+            pre_text="hello",
+        )
+        is True
+    )
+
+
+def test_key_unverified_when_delete_changes_nothing() -> None:
+    # Same finding (unit): Delete at end-of-text — the text is
+    # unchanged, the signature is unchanged — nothing confirms.
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(_tree_nodes(), truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+            key="Delete",
+            pre_text="hello",
+        )
+        is False
+    )
+
+
+def test_key_unverified_when_delete_has_no_pre_text() -> None:
+    # Same finding (unit): no pre-text baseline — a text appearing
+    # afterwards must not confirm the Delete.
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(_tree_nodes(), truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+            key="Delete",
+            pre_text=None,
+        )
+        is False
+    )
+
+
+def test_key_unverified_when_delete_changes_other_node_text() -> None:
+    # Same finding (unit): the text change is on a DIFFERENT node
+    # (index 6) — the focused node's text is unchanged, so the Delete
+    # does not confirm.
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [replace(node, text="seconx") if node.index == 6 else node for node in _tree_nodes()]
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+            key="Delete",
+            pre_text="hello",
+        )
+        is False
+    )
+
+
+def test_key_text_postcondition_applies_only_to_delete() -> None:
+    # Same finding (unit): the text postcondition is Delete-only.
+    # Backspace with an unchanged signature and a changed text must
+    # NOT confirm through the text path — Backspace moves the caret,
+    # and only the signature confirms it.
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [replace(node, text="hell") if node.index == 5 else node for node in _tree_nodes()]
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+            key="Backspace",
+            pre_text="hello",
         )
         is False
     )
