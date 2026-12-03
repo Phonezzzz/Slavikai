@@ -6410,15 +6410,20 @@ def test_shutdown_deletes_registered_screenshots(
     assert service._screenshots == {}
 
 
-def test_startup_gc_deletes_stale_screenshots(config: DesktopConfig) -> None:
+def test_startup_gc_keeps_unregistered_files_without_trusted_record(
+    config: DesktopConfig,
+) -> None:
     # Codex #213 wave 5, P2 4780801560: a crashed daemon never runs
-    # shutdown, so its screenshots survive. Startup deletes files older
-    # than the screenshot TTL; fresh files are kept.
-    # DOT [FINDING] 2026-12-03 17:22 (P1): the GC deletes only files
-    # proving service-issued identity, so both files here are planted
-    # exactly as _store_screenshot writes them (uuid name, mode 0600,
-    # valid JPEG magic) — the stale one by identity + age, the fresh
-    # one kept by age alone.
+    # shutdown, so its screenshots survive.
+    # DOT [FINDING] 2026-12-03 17:49 (P1, same P1 as 17:22): the GC
+    # no longer deletes previous-run files — the 17:22 identity
+    # conjunction (uuid name, mode 0600, valid JPEG magic, same
+    # device, stale) only describes a file, it does not prove
+    # SlavikAI created it, and no trusted creation record exists for
+    # unregistered files. Both files here are planted exactly as
+    # _store_screenshot writes them — the stale one included — and
+    # both must survive; only registered files are cleaned, at TTL
+    # eviction and shutdown.
     subdir = config.screenshots_dir / "desktop-screenshots"
     subdir.mkdir(parents=True, exist_ok=True)
     stale = _plant_service_screenshot(subdir, suffix=".jpg", stale=True)
@@ -6426,7 +6431,7 @@ def test_startup_gc_deletes_stale_screenshots(config: DesktopConfig) -> None:
     HostDesktopService(
         config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
     )
-    assert not stale.exists()
+    assert stale.exists(), "stale unregistered file must not be deleted"
     assert fresh.exists()
 
 
@@ -7638,17 +7643,17 @@ def test_startup_gc_streams_scandir_without_iterdir(
     assert len(seen) == _GC_STARTUP_SCAN_LIMIT
 
 
-def test_startup_gc_still_deletes_up_to_cap_with_huge_directory(
+def test_startup_gc_keeps_all_unregistered_files_with_huge_directory(
     config: DesktopConfig,
 ) -> None:
-    # Codex #213 wave 9, P2 4784432239 (guard): the 256-deletion cap
-    # and the TTL policy survive the streaming fix — 5000 stale files
-    # still lose exactly 256 of them at startup.
-    # DOT [FINDING] 2026-12-03 17:22 (P1): the GC deletes only files
-    # proving service-issued identity, so the 5000 files are planted
-    # exactly as _store_screenshot writes them (uuid name, mode 0600,
-    # valid JPEG magic, stale) — otherwise the cap would delete
-    # nothing at all.
+    # Codex #213 wave 9, P2 4784432239 (guard): the bounded streaming
+    # scan survives — but the 256-deletion cap is gone with the
+    # deletion itself.
+    # DOT [FINDING] 2026-12-03 17:49 (P1, same P1 as 17:22): the GC
+    # deletes no previous-run file without a trusted creation record,
+    # so all 5000 stale service-shaped files must remain — the scan
+    # only counts them (see test_startup_gc_streams_scandir_without_iterdir
+    # for the 1024-record read bound).
     subdir = config.screenshots_dir / "desktop-screenshots"
     subdir.mkdir(parents=True, exist_ok=True)
     for _ in range(5000):
@@ -7656,7 +7661,7 @@ def test_startup_gc_still_deletes_up_to_cap_with_huge_directory(
     HostDesktopService(
         config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
     )
-    assert len(list(subdir.glob("*.jpg"))) == 5000 - 256
+    assert len(list(subdir.glob("*.jpg"))) == 5000
 
 
 def test_observe_serializes_with_click_snapshot(
@@ -8366,17 +8371,17 @@ def test_cleanup_skips_delete_when_mount_topology_unavailable(
     assert old_sid not in service._screenshots
 
 
-def test_startup_gc_skips_delete_when_mount_topology_changes(
+def test_startup_gc_keeps_files_regardless_of_mount_topology(
     config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Same finding, startup-GC path: it unlinks previous-run leftovers
-    # by directory scan — the mount-aware boundary still applies: when
-    # the topology fails validation, delete nothing.
-    # DOT [FINDING] 2026-12-03 17:22 (P1): the planted file is
-    # service-shaped (uuid name, mode 0600, valid JPEG magic, stale)
-    # so that the mount topology is the ONLY reason it survives — a
-    # foreign-shaped file would be skipped on identity alone and the
-    # test would prove nothing about the topology check.
+    # DOT [FINDING] 2026-12-03 17:49 (P1, same P1 as 17:22): the GC
+    # deletes no previous-run file at all, so deletion no longer
+    # depends on the mount topology in either direction — the stale
+    # service-shaped file survives whether the topology check would
+    # pass or fail. (The mount policy still guards the paths that
+    # mutate: writes and registered deletes. The healthy-topology
+    # case is covered by
+    # test_startup_gc_keeps_unregistered_files_without_trusted_record.)
     subdir = config.screenshots_dir / "desktop-screenshots"
     subdir.mkdir(parents=True, exist_ok=True)
     stale = _plant_service_screenshot(subdir, suffix=".jpg", stale=True)
@@ -8541,8 +8546,11 @@ def test_shutdown_returns_promptly_without_inflight_spawn(
 def _plant_service_screenshot(subdir: Path, *, suffix: str = ".jpg", stale: bool = True) -> Path:
     """Write a file exactly as _store_screenshot would: the service's
     filename scheme (uuid4 hex + suffix), mode 0600, valid image magic,
-    owned by this UID. The startup GC may delete only files proving
-    this service-issued identity.
+    owned by this UID. Since DOT [FINDING] 2026-12-03 17:49 the
+    startup GC deletes no unregistered file — these markers only
+    describe a file, they do not prove SlavikAI created it — so the
+    helper plants the hardest case: a file that looks exactly like
+    ours and must still survive the GC.
     """
     name = f"{uuid.uuid4().hex}{suffix}"
     path = subdir / name
@@ -8555,17 +8563,17 @@ def _plant_service_screenshot(subdir: Path, *, suffix: str = ".jpg", stale: bool
     return path
 
 
-def test_startup_gc_skips_foreign_files_without_service_identity(
+def test_startup_gc_deletes_no_unregistered_files(
     config: DesktopConfig,
 ) -> None:
-    """DOT [FINDING] 2026-12-03 17:22 (P1, startup GC): the GC deleted
-    previous-run leftovers by name + age — a same-device bind mount of
-    a benign source over the scan dir passes the mount policy and the
-    device check, so a foreign file was deleted as if it were ours.
-    Auto-deletion must skip every record without provable belonging
-    to the snapshot store: the service's filename scheme (uuid4 hex +
-    suffix), mode 0600, this UID, valid image magic for the suffix,
-    same device, stale. Only the file proving all of them is deleted.
+    """DOT [FINDING] 2026-12-03 17:49 (P1, startup GC — the same P1 as
+    17:22): the 17:22 identity conjunction (service filename scheme,
+    mode 0600, this UID, valid image magic, same device, stale) only
+    describes a file — a foreign screenshot of the same user can
+    match it without deliberate forgery — so the GC deletes NO
+    previous-run file: without a trusted creation record, even the
+    genuine service-shaped stale file stays. Only registered files
+    are cleaned, at TTL eviction and shutdown.
     """
     subdir = config.screenshots_dir / "desktop-screenshots"
     subdir.mkdir(parents=True, exist_ok=True)
@@ -8588,7 +8596,8 @@ def test_startup_gc_skips_foreign_files_without_service_identity(
     target = subdir / f"{uuid.uuid4().hex}.jpg"
     os.symlink(subdir / "photo.jpg", target)  # symlink: never followed
     os.utime(target, (old_mtime, old_mtime), follow_symlinks=False)
-    # Genuine service file: all markers present, stale.
+    # Genuine service file: all 17:22 markers present, stale — it
+    # survives too now: the markers do not prove SlavikAI created it.
     genuine = _plant_service_screenshot(subdir, suffix=".jpg", stale=True)
     # Fresh genuine file: kept on age, not on identity.
     fresh = _plant_service_screenshot(subdir, suffix=".png", stale=False)
@@ -8599,7 +8608,7 @@ def test_startup_gc_skips_foreign_files_without_service_identity(
         assert path.exists(), f"foreign file was deleted: {path.name}"
     assert target.is_symlink(), "symlink must not be deleted"
     assert (subdir / "photo.jpg").exists()
-    assert not genuine.exists(), "genuine stale service file must be deleted"
+    assert genuine.exists(), "genuine stale service file must not be deleted either"
     assert fresh.exists(), "fresh service file must be kept"
 
 
