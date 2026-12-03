@@ -2484,33 +2484,45 @@ class HostDesktopService:
         cutoff = time.time() - SCREENSHOT_TTL_S
         deleted = 0
         examined = 0
-        # Codex #213 wave 9, P2 4784432239: stream the directory and
-        # bound the SCAN, not just the deletions — list() materialized
-        # the whole directory before the 256-deletion cap applied, so a
-        # huge directory stalled (or OOMed) daemon startup before the
-        # socket existed. The explicit next() loop is deliberate: a for
-        # loop pulls one entry past the limit before the check breaks.
+        # DOT [FINDING] 2026-12-03 14:37: the wave-9 bound counted
+        # iterations of the outer loop, but Path.iterdir() in CPython
+        # 3.14.4 first collects the whole scandir into a list
+        # (coordinator-measured: +12 MiB RSS on a 60k-entry directory
+        # after a single next(), vs 0 for os.scandir()) — so the scan
+        # bound never bounded the memory. Read through the streaming
+        # os.scandir() and count the records READ (examined), one at a
+        # time; nothing is retained per entry. The explicit next() loop
+        # is deliberate: a for loop pulls one entry past the limit
+        # before the check breaks.
         try:
-            iterator = iter(subdir.iterdir())
+            scandir_it = os.scandir(subdir)
         except OSError:
             return
-        while examined < _GC_STARTUP_SCAN_LIMIT and deleted < 256:
-            try:
-                entry = next(iterator)
-            except StopIteration:
-                break
-            except OSError:
-                return
-            examined += 1
-            try:
-                if not entry.is_file() or entry.suffix.lower() not in (".jpg", ".png"):
+        with scandir_it:
+            while examined < _GC_STARTUP_SCAN_LIMIT and deleted < 256:
+                try:
+                    entry = next(scandir_it)
+                except StopIteration:
+                    break
+                except OSError:
+                    return
+                examined += 1
+                try:
+                    if not entry.is_file():
+                        continue
+                    if os.path.splitext(entry.name)[1].lower() not in (".jpg", ".png"):
+                        continue
+                    if entry.stat().st_mtime >= cutoff:
+                        continue
+                except OSError:
                     continue
-                if entry.stat().st_mtime >= cutoff:
+                try:
+                    os.unlink(entry.path)
+                except FileNotFoundError:
+                    pass  # already gone: counts as deleted, like missing_ok=True
+                except OSError:
                     continue
-                entry.unlink(missing_ok=True)
                 deleted += 1
-            except OSError:
-                continue
 
     def _delete_screenshot_file(self, meta: ScreenshotMeta) -> None:
         """Best-effort delete of an evicted/expired screenshot file.
@@ -3624,6 +3636,21 @@ class HostDesktopService:
         pre_focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
         pre_focused_index = pre_focused.index if pre_focused is not None else None
         pre_focused_ref = pre_focused.object_ref if pre_focused is not None else None
+        # DOT [FINDING] 2026-12-03 14:37: "nothing focused pre-call" is
+        # only proven when the pre-tree actually observed the focus
+        # state. Two Nones can also mean the pre-dispatch read saw no
+        # tree data at the point at all (the element, or the tree, only
+        # became available after the call) — then an already-focused
+        # node in the post-tree proves nothing about a change. The flag
+        # is True when a focused node was observed pre-call, or the
+        # element under the point was present (unfocused) in the
+        # pre-tree; the pre-tree is complete here (refused otherwise by
+        # _require_complete_tree above), so presence is a real
+        # observation, not a guess.
+        pre_focus_known = (
+            pre_focused is not None
+            or self._node_at_point(pre_state, screen_x, screen_y) is not None
+        )
         backend = self._backend_for(principal_id, run_id, for_control=True)
         baseline = self._check_indicator(backend, token, op="click")
         projection = self._build_effect_projection(
@@ -3716,7 +3743,13 @@ class HostDesktopService:
             app_id=window.app_id,
             window_id=window.window_id,
             check=lambda state: self._click_at_confirmed(
-                state, screen_x, screen_y, pre_caret, pre_focused_index, pre_focused_ref
+                state,
+                screen_x,
+                screen_y,
+                pre_caret,
+                pre_focused_index,
+                pre_focused_ref,
+                pre_focus_known=pre_focus_known,
             ),
         )
         if window_changed:
@@ -4180,6 +4213,8 @@ class HostDesktopService:
         pre_caret: int | None,
         pre_focused_index: int | None,
         pre_focused_ref: str | None,
+        *,
+        pre_focus_known: bool,
     ) -> bool:
         """A coordinate click is confirmed when the element under the
         point BECAME focused (a different element is focused now than
@@ -4187,7 +4222,18 @@ class HostDesktopService:
         index, which floats between snapshots: Codex #213 wave 9,
         P1 4784432260), or (for text elements) the caret moved. A node
         that was already focused before the call proves nothing (Codex
-        #213 wave 1, P2 4764730594)."""
+        #213 wave 1, P2 4764730594).
+
+        ``pre_focus_known`` is True when the pre-dispatch read actually
+        observed the focus state: a focused node was present pre-call,
+        or the element under the point was present (unfocused) in the
+        pre-tree. When it is False, "nothing focused pre-call" is
+        unproven — the element, or the tree, may only have become
+        available after the call — so an already-focused node in the
+        post-tree must not confirm the effect (DOT [FINDING]
+        2026-12-03 14:37). The caret branch is unaffected: it needs a
+        pre-call caret value, which only exists when the element was
+        observed pre-call."""
         node = HostDesktopService._node_at_point(state, screen_x, screen_y)
         if node is None:
             return False
@@ -4198,14 +4244,24 @@ class HostDesktopService:
             # the already-focused element confirmed after any
             # re-indexing. Both refs present: the ref decides. Nothing
             # focused pre-call (ref and index both None): any focused
-            # node under the point became focused. Either side ref-less:
-            # fall back to the index, mirroring _target_in_fresh_tree.
+            # node under the point became focused — but only when the
+            # pre-tree actually observed the focus state (DOT
+            # [FINDING] 2026-12-03 14:37): with pre_focus_known False
+            # the element may only have become available after the
+            # call, already focused, so keep polling instead of
+            # confirming from AX data appearing alone. Either side
+            # ref-less: fall back to the index, mirroring
+            # _target_in_fresh_tree. The index branch is guarded on a
+            # pre-focused index existing: None means "no previous
+            # focus", which the branch above owns — an index can never
+            # differ from "no focus".
             if pre_focused_ref is not None and node.object_ref is not None:
                 if node.object_ref != pre_focused_ref:
                     return True
             elif pre_focused_ref is None and pre_focused_index is None:
-                return True
-            elif node.index != pre_focused_index:
+                if pre_focus_known:
+                    return True
+            elif pre_focused_index is not None and node.index != pre_focused_index:
                 return True
         if node.caret_offset is not None and pre_caret is not None:
             return node.caret_offset != pre_caret

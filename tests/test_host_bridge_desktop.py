@@ -7061,6 +7061,7 @@ def test_click_at_unverified_when_same_element_reindexed() -> None:
             5,
             5,
             ":1.1/org/test/text-5",
+            pre_focus_known=True,
         )
         is False
     )
@@ -7086,6 +7087,7 @@ def test_click_at_confirmed_when_focus_moves_to_different_element() -> None:
             5,
             5,
             ":1.1/org/test/text-5",
+            pre_focus_known=True,
         )
         is True
     )
@@ -7095,6 +7097,9 @@ def test_click_at_confirmed_when_nothing_was_focused_before() -> None:
     # Codex #213 wave 9, P1 4784432260: with nothing focused pre-call,
     # any focused node under the point became focused — it confirms.
     # (pre_focused_ref None means "no previous focus", not "same element".)
+    # DOT [FINDING] 2026-12-03 14:37: pre_focus_known=True here — the
+    # pre-tree observed the point's element (unfocused), so "nothing
+    # focused" is proven, not just unobserved.
     assert (
         HostDesktopService._click_at_confirmed(
             _state_with_nodes(_tree_nodes(), truncated=False),
@@ -7103,6 +7108,45 @@ def test_click_at_confirmed_when_nothing_was_focused_before() -> None:
             5,
             None,
             None,
+            pre_focus_known=True,
+        )
+        is True
+    )
+
+
+def test_click_at_unverified_when_focus_unknown_before() -> None:
+    # DOT [FINDING] 2026-12-03 14:37: two Nones can also mean the
+    # pre-dispatch read saw no tree data at the point at all (the
+    # element, or the tree, only became available after the call) —
+    # then an already-focused node in the post-tree is AX data
+    # appearing alone, not proof of a change: unverified.
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(_tree_nodes(), truncated=False),
+            1280,
+            720,
+            5,
+            None,
+            None,
+            pre_focus_known=False,
+        )
+        is False
+    )
+
+
+def test_click_at_confirmed_by_caret_when_focus_unknown_before() -> None:
+    # DOT [FINDING] 2026-12-03 14:37 (pin): when focus is unknown
+    # pre-call, the focus branch must not confirm — but a moved caret
+    # is independent value evidence and still confirms.
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(_tree_nodes(), truncated=False),
+            1280,
+            720,
+            4,
+            None,
+            None,
+            pre_focus_known=False,
         )
         is True
     )
@@ -7119,14 +7163,26 @@ def test_click_at_falls_back_to_index_without_refs() -> None:
     ]
     assert (
         HostDesktopService._click_at_confirmed(
-            _state_with_nodes(reindexed, truncated=False), 1280, 720, 5, 5, None
+            _state_with_nodes(reindexed, truncated=False),
+            1280,
+            720,
+            5,
+            5,
+            None,
+            pre_focus_known=True,
         )
         is True
     )
     same_index = [replace(node, object_ref=None) for node in _tree_nodes()]
     assert (
         HostDesktopService._click_at_confirmed(
-            _state_with_nodes(same_index, truncated=False), 1280, 720, 5, 5, None
+            _state_with_nodes(same_index, truncated=False),
+            1280,
+            720,
+            5,
+            5,
+            None,
+            pre_focus_known=True,
         )
         is False
     )
@@ -7173,6 +7229,47 @@ def test_click_at_verified_when_focus_moves_to_different_element(
         "host.desktop.click_at",
         {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
         token=_token(4.0),
+    )
+    assert result["verified"] is True
+
+
+def test_click_at_unverified_when_point_element_absent_before(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 14:37 (end-to-end): the pre-tree has
+    # content (has_tree) but no node covers the point and nothing is
+    # focused — the element under the point only becomes available
+    # after the call, already focused. That is AX data appearing
+    # alone, not proof the click moved focus: unverified.
+    meta = _screenshot(scoped_service, full_screen=True)
+    second = next(node for node in _tree_nodes() if node.index == 6)
+    fake.tree_nodes = [second]
+    fake.after_action_tree = _tree_nodes()
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+
+
+def test_click_at_verified_when_point_element_observed_unfocused_before(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 14:37 (guard): when the pre-tree DID
+    # observe the element under the point (unfocused) and nothing was
+    # focused, a focused node there after the click still confirms —
+    # the fix must not over-narrow to "never confirm from no focus".
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.tree_nodes = [
+        replace(node, states=("editable",)) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    fake.after_action_tree = _tree_nodes()
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
     )
     assert result["verified"] is True
 
@@ -7271,30 +7368,62 @@ def test_not_allowlisted_error_trims_huge_allowlist(tmp_path: Path, wayland: Non
     assert "com.example.app-4999" not in str(excinfo.value)
 
 
-def test_startup_gc_scans_bounded_entries(
+def test_startup_gc_streams_scandir_without_iterdir(
     config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Codex #213 wave 9, P2 4784432239: startup GC must stream the
-    # directory — 5000 fresh files must not be materialized before
-    # the 256-deletion cap applies.
+    # DOT [FINDING] 2026-12-03 14:37: the wave-9 scan bound counted
+    # iterations of the outer loop, but Path.iterdir() in CPython 3.14.4
+    # first collects the whole scandir into a list — so the bound never
+    # bounded the memory. The GC must read through the streaming
+    # os.scandir(), and the test counts the records READ from the
+    # directory (not the loop iterations): exactly the 1024-entry scan
+    # cap from a 5000-file directory, with Path.iterdir never touched.
     subdir = config.screenshots_dir / "desktop-screenshots"
     subdir.mkdir(parents=True, exist_ok=True)
     for i in range(5000):
         (subdir / f"fresh-{i}.png").write_bytes(b"new")
-    orig_iterdir = Path.iterdir
-    seen: list[Path] = []
 
-    def counting_iterdir(self: Path) -> Iterator[Path]:
-        for entry in orig_iterdir(self):
-            if entry.parent == subdir:
-                seen.append(entry)
-            yield entry
+    def no_iterdir(self: Path) -> object:
+        raise AssertionError("startup GC must use os.scandir, not Path.iterdir")
 
-    monkeypatch.setattr(Path, "iterdir", counting_iterdir)
+    monkeypatch.setattr(Path, "iterdir", no_iterdir)
+    orig_scandir = os.scandir
+    seen: list[str] = []
+
+    class CountingScandir:
+        """os.scandir wrapper recording every entry read from a directory."""
+
+        def __init__(self, path: str | os.PathLike[str]) -> None:
+            self._it = orig_scandir(path)
+            self._path = path
+
+        def __enter__(self) -> CountingScandir:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._it.close()
+
+        def __iter__(self) -> CountingScandir:
+            return self
+
+        def __next__(self) -> os.DirEntry[str]:
+            entry = next(self._it)
+            try:
+                same = os.fspath(self._path) == os.fspath(subdir)
+            except TypeError:
+                same = False
+            if same:
+                seen.append(entry.name)
+            return entry
+
+        def close(self) -> None:
+            self._it.close()
+
+    monkeypatch.setattr(os, "scandir", CountingScandir)
     HostDesktopService(
         config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
     )
-    assert len(seen) <= _GC_STARTUP_SCAN_LIMIT
+    assert len(seen) == _GC_STARTUP_SCAN_LIMIT
 
 
 def test_startup_gc_still_deletes_up_to_cap_with_huge_directory(
