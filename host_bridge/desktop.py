@@ -224,6 +224,15 @@ STOPPED_RUN_MARK_TTL_S: Final[float] = 600.0
 # Doctor availability cache: a doctor run is a subprocess spawn; the
 # cached result is refreshed by health() and by probe().
 DOCTOR_CACHE_TTL_S: Final[float] = 30.0
+# Bound for shutdown() waiting on in-flight spawns (DOT [FINDING]
+# 2026-12-03 16:51, P2, shutdown recovery): one spawn attempt is
+# bounded by the 30 s spawn timeout (cul_mcp _SPAWN_TIMEOUT_S) and
+# the stop of the just-spawned backend by CUL_STOP_WAIT_S (SIGTERM
+# wait + SIGKILL + reader joins); the bound covers both with margin.
+# A spawn that exceeds its own timeout is already violating its
+# contract — the wait then expires and shutdown proceeds (the spawn's
+# own finally still stops the backend).
+_SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S: Final[float] = 30.0 + 2 * CUL_STOP_WAIT_S + 10.0
 # Bound for one doctor probe (Codex #213 wave 5, P1 4780801546):
 # the probe's doctor() call gets a CancelToken with this deadline
 # (spawn itself is bounded by _SPAWN_TIMEOUT_S), and a waiter for
@@ -778,6 +787,16 @@ class ScreenshotMeta:
     # click_at geometry binding (Codex #213 wave 1 P1 4764730588,
     # wave 2 P1 4764782007 / P2 4764730555).
     file_path: Path | None = None
+    # Store binding recorded at write time (DOT [FINDING] 2026-12-03
+    # 16:51, P1): the device/inode of the file and the device of its
+    # parent directory. Deletion re-validates the binding — after a
+    # mount-topology change the same path may name a file on another
+    # store, so a delete must prove it removes the registered file.
+    # None = no binding recorded (never for _store_screenshot output);
+    # a delete that cannot establish the binding removes nothing.
+    file_dev: int | None = None
+    file_ino: int | None = None
+    file_parent_dev: int | None = None
     capture_bounds: dict[int, tuple[int, int, int, int]] = field(default_factory=dict)
     # Window ids whose captured bounds are trustworthy for a
     # coordinate click (Codex #213 wave 5, DOT residual PD-005):
@@ -1335,6 +1354,16 @@ class HostDesktopService:
         # shutdown racing the abandoned worker returns while a CUL
         # process is still alive.
         self._recovery_backends: set[DesktopBackend] = set()
+        # In-flight spawns (DOT [FINDING] 2026-12-03 16:51, P2):
+        # every spawn — _backend_for, doctor probe, recovery observe
+        # — reserves here before spawning outside the lock and
+        # releases only once the spawn attempt has settled (spawned
+        # backend stopped on the closed path, or published).
+        # shutdown() waits on the event (bounded, lock released) so
+        # no CUL process can start after shutdown() returns.
+        self._spawns_inflight: int = 0
+        self._spawns_settled: threading.Event = threading.Event()
+        self._spawns_settled.set()
         # Cancelled-but-possibly-sent calls (U7 rev.2): the daemon
         # answers request_timeout and closes the connection before the
         # best-effort re-observe finishes, so the observed state is
@@ -1390,6 +1419,7 @@ class HostDesktopService:
         victims: list[DesktopBackend] = []
         spawned: DesktopBackend | None = None
         published: DesktopBackend | None = None
+        spawn_reserved = False
         try:
             # Phase 1 — reserve the slot under the lock (fast; no spawn).
             with self._lock:
@@ -1454,6 +1484,14 @@ class HostDesktopService:
                         "wait for a run to finish and retry",
                     )
                 self._pending_spawns[run_key] = self._pending_spawns.get(run_key, 0) + 1
+                # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown
+                # recovery): the spawn reservation for shutdown() —
+                # released in the finally below, only after the
+                # unpublished backend is stopped, so shutdown()
+                # returns only once no process from this spawn can
+                # survive.
+                self._reserve_spawn_locked()
+                spawn_reserved = True
             # Phase 2 — spawn OUTSIDE the lock (up to 30 s); stop_run and
             # _mark_run_stopped stay unblocked while this runs. Read
             # fetches spawn through the read env (Codex #213 wave 6,
@@ -1513,6 +1551,15 @@ class HostDesktopService:
                     spawned.stop()
                 except Exception:  # noqa: BLE001 - same discipline as victims
                     pass
+            if spawn_reserved:
+                # Settle the reservation only after the unpublished
+                # backend above is stopped: shutdown() waiting on it
+                # returns only once this spawn cannot leave a live
+                # process behind. On the published path there is no
+                # stop — the backend is in _backends and shutdown()
+                # takes it from there.
+                with self._lock:
+                    self._release_spawn_locked()
 
     def _discard_pending(self, run_key: tuple[str | None, str | None]) -> None:
         """Decrement the pending-spawn count; caller holds the lock."""
@@ -1521,6 +1568,27 @@ class HostDesktopService:
             self._pending_spawns.pop(run_key, None)
         else:
             self._pending_spawns[run_key] = count - 1
+
+    def _reserve_spawn_locked(self) -> None:
+        """Mark one spawn in flight; caller holds self._lock.
+
+        DOT [FINDING] 2026-12-03 16:51 (P2, shutdown recovery): the
+        reservation covers the spawn window only — from the
+        pre-spawn closed check to the post-spawn check (and stop, on
+        the closed path). The doctor/recovery leg that follows runs
+        outside the reservation, so shutdown() waits at most one
+        spawn attempt, never a 60 s doctor leg or an observation.
+        """
+        self._spawns_inflight += 1
+        self._spawns_settled.clear()
+
+    def _release_spawn_locked(self) -> None:
+        """Mark one spawn settled; caller holds self._lock."""
+        if self._spawns_inflight <= 0:
+            return  # defensive: never negative; a double release is swallowed
+        self._spawns_inflight -= 1
+        if self._spawns_inflight == 0:
+            self._spawns_settled.set()
 
     def _reap_idle_backends_locked(self) -> list[DesktopBackend]:
         """Pop backends idle longer than BACKEND_IDLE_TTL_S; caller holds the lock."""
@@ -1631,6 +1699,18 @@ class HostDesktopService:
                 backend.stop()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
+        # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown recovery):
+        # stopping the collected set alone cannot guarantee no process
+        # starts after this returns — a spawn reserved before shutdown
+        # may still be in flight, its backend in no collected set yet
+        # (not published / registered pre-spawn), and spawn() restarts
+        # a stopped backend. Wait (bounded, lock released — the
+        # settling paths need the lock) until every reserved spawn has
+        # settled: spawned and stopped on the closed path, or published
+        # (then it was taken above). The stops above run first, so a
+        # spawn blocked on being stopped (doctor probe) settles at
+        # once instead of holding the wait.
+        self._spawns_settled.wait(timeout=_SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S)
         for meta in screenshots:
             self._delete_screenshot_file(meta)
 
@@ -1844,19 +1924,32 @@ class HostDesktopService:
                 if self._closed:
                     return self._refuse_doctor_probe_locked()
                 self._doctor_backend = backend
-            backend.spawn(for_read=True, token=request_token)
-            # The spawn ran after the check: a shutdown may have landed
-            # between them (stop() on the unspawned backend is a no-op,
-            # and spawn() after stop() restarts) — re-check before the
-            # doctor leg, and stop the just-spawned backend at once.
-            with self._lock:
-                closed_after_spawn = self._closed
-                if closed_after_spawn and self._doctor_backend is backend:
-                    self._doctor_backend = None
-            if closed_after_spawn:
-                backend.stop()
+                self._reserve_spawn_locked()
+            try:
+                backend.spawn(for_read=True, token=request_token)
+                # The spawn ran after the check: a shutdown may have landed
+                # between them (stop() on the unspawned backend is a no-op,
+                # and spawn() after stop() restarts) — re-check before the
+                # doctor leg, and stop the just-spawned backend at once.
                 with self._lock:
-                    return self._refuse_doctor_probe_locked()
+                    closed_after_spawn = self._closed
+                    if closed_after_spawn and self._doctor_backend is backend:
+                        self._doctor_backend = None
+                if closed_after_spawn:
+                    backend.stop()
+                    with self._lock:
+                        return self._refuse_doctor_probe_locked()
+            finally:
+                # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown
+                # recovery): the spawn has settled — spawned and
+                # stopped on the closed path, or spawned and cleared
+                # to run the doctor leg. Release here, before the (up
+                # to 60 s) doctor leg, so shutdown() waits only for
+                # the spawn, never for the leg. The finally runs on
+                # every path (spawn raised, closed after spawn,
+                # normal) and after the stop above.
+                with self._lock:
+                    self._release_spawn_locked()
             try:
                 # Cap the doctor leg at the request deadline left
                 # after the spawn, so spawn+doctor together stay
@@ -2188,18 +2281,31 @@ class HostDesktopService:
                 if self._closed:
                     return closed_record
                 self._recovery_backends.add(backend)
-            backend.spawn(for_read=True)
-            # The spawn ran after the check: a shutdown may have landed
-            # between them (stop() on the unspawned backend is a no-op,
-            # and spawn() after stop() restarts) — re-check before the
-            # observe leg, and stop the just-spawned backend at once.
-            with self._lock:
-                closed_after_spawn = self._closed
+                self._reserve_spawn_locked()
+            try:
+                backend.spawn(for_read=True)
+                # The spawn ran after the check: a shutdown may have landed
+                # between them (stop() on the unspawned backend is a no-op,
+                # and spawn() after stop() restarts) — re-check before the
+                # observe leg, and stop the just-spawned backend at once.
+                with self._lock:
+                    closed_after_spawn = self._closed
+                    if closed_after_spawn:
+                        self._recovery_backends.discard(backend)
                 if closed_after_spawn:
-                    self._recovery_backends.discard(backend)
-            if closed_after_spawn:
-                backend.stop()
-                return closed_record
+                    backend.stop()
+                    return closed_record
+            finally:
+                # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown
+                # recovery): the spawn has settled — spawned and
+                # stopped on the closed path, or spawned and cleared
+                # to run the observe leg. Release here, before the
+                # leg, so shutdown() waits only for the spawn, never
+                # for the observation. The finally runs on every path
+                # (spawn raised, closed after spawn, normal) and
+                # after the stop above.
+                with self._lock:
+                    self._release_spawn_locked()
             state = backend.get_app_state(app_id=app_id, window_id=window_id, token=token)
             state_window = state.get("window")
             if isinstance(state_window, WindowInfo):
@@ -2556,6 +2662,14 @@ class HostDesktopService:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
+                # DOT [FINDING] 2026-12-03 16:51 (P1): record the
+                # store binding while the fd is open — the exact file
+                # we created (fstat on the open fd, no path race) and
+                # its parent directory's device. Deletion re-validates
+                # it; a file whose binding cannot be confirmed is
+                # never deleted.
+                written_stat = os.fstat(fd)
+            parent_stat = os.stat(path.parent)
         except OSError:
             # The fd is already closed when the write failed inside the
             # `with` block; closing again only errors (EBADF) — this
@@ -2595,6 +2709,9 @@ class HostDesktopService:
             file_path=path,
             capture_bounds=dict(capture_bounds) if capture_bounds else {},
             bounds_two_sided=frozenset(bounds_two_sided) if bounds_two_sided else frozenset(),
+            file_dev=written_stat.st_dev,
+            file_ino=written_stat.st_ino,
+            file_parent_dev=parent_stat.st_dev,
         )
         with self._lock:
             # Codex #213 wave 7, P2 4782114068: check the closed flag
@@ -2628,6 +2745,25 @@ class HostDesktopService:
         cutoff = time.time() - SCREENSHOT_TTL_S
         deleted = 0
         examined = 0
+        # DOT [FINDING] 2026-12-03 16:51 (P1, file-mutation boundary):
+        # the GC unlinks previous-run leftovers by directory scan — no
+        # registered meta, so no per-file binding exists. The
+        # mount-aware boundary still applies: when the topology fails
+        # validation, delete nothing; and an entry whose device differs
+        # from the directory's (a mount swapped in under the scan) is
+        # skipped. Residual, stated honestly: a same-device bind mount
+        # of a benign source over the subdir passes both checks — the
+        # GC has no per-file identity to compare, so it deletes by
+        # name/age as before; only the mount policy stands between it
+        # and a foreign file.
+        try:
+            _check_screenshots_dir_mounts(subdir, home=self.config.home)
+        except (PermissionError, ValueError):
+            return
+        try:
+            subdir_dev = os.stat(subdir).st_dev
+        except OSError:
+            return
         # DOT [FINDING] 2026-12-03 14:37: the wave-9 bound counted
         # iterations of the outer loop, but Path.iterdir() in CPython
         # 3.14.4 first collects the whole scandir into a list
@@ -2658,6 +2794,8 @@ class HostDesktopService:
                         continue
                     if entry.stat().st_mtime >= cutoff:
                         continue
+                    if entry.stat(follow_symlinks=False).st_dev != subdir_dev:
+                        continue
                 except OSError:
                     continue
                 try:
@@ -2675,9 +2813,31 @@ class HostDesktopService:
         (Codex #213 wave 1, P2 4764730555). Deletion is
         containment-checked and never raises: a failed delete must not
         break the call that triggered the eviction.
+
+        DOT [FINDING] 2026-12-03 16:51 (P1, file-mutation boundary):
+        the old check proved only string nesting under
+        screenshots_dir — after a mount-topology change the same path
+        may name a file on another store, so cleanup could delete a
+        file that is not the registered snapshot. Deletion now proves
+        the store binding, the same boundary as the write path: the
+        mount-aware policy is re-validated, the parent directory is
+        pinned by file descriptor and its device compared with the
+        device recorded at write time, and the file's (device, inode)
+        is compared with the recorded one. Any mismatch, any failed
+        re-validation, or a missing binding skips the delete (the
+        registry entry is still dropped by the caller) — a delete
+        that cannot prove it removes the registered snapshot removes
+        nothing. The residual check-then-unlink window (a mount
+        appearing between the validation and the unlink) is closed
+        for the directory itself by the pinned dirfd; a same-directory
+        rename in that window would need write access to the 0700
+        screenshots dir, the same trust the write path already places
+        in it.
         """
         path = meta.file_path
         if path is None:
+            return
+        if meta.file_dev is None or meta.file_ino is None or meta.file_parent_dev is None:
             return
         try:
             resolved = path.resolve()
@@ -2686,9 +2846,28 @@ class HostDesktopService:
         if not resolved.is_relative_to(self.config.screenshots_dir):
             return
         try:
-            resolved.unlink(missing_ok=True)
+            _check_screenshots_dir_mounts(resolved.parent, home=self.config.home)
+        except (PermissionError, ValueError):
+            return
+        try:
+            dir_fd = os.open(resolved.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError:
-            pass
+            return
+        try:
+            if os.fstat(dir_fd).st_dev != meta.file_parent_dev:
+                return
+            try:
+                st = os.stat(resolved.name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                return
+            if st.st_dev != meta.file_dev or st.st_ino != meta.file_ino:
+                return
+            try:
+                os.unlink(resolved.name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        finally:
+            os.close(dir_fd)
 
     def _evict_stale_screenshots_locked(self) -> None:
         now = time.monotonic()
