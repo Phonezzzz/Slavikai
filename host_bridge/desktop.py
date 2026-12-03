@@ -1514,6 +1514,21 @@ class HostDesktopService:
                     if backend.stopped:
                         del self._backends[run_key]
                         self._backend_last_used.pop(run_key, None)
+                        # DOT [FINDING] 2026-12-03 22:05 (P1): dropping
+                        # the last run-bound resource of a stopped run
+                        # without refreshing its STOP-mark breaks the
+                        # retention deadline the reap/evict paths keep
+                        # (wave 10, P1 4786068858) — if the replacement
+                        # spawn fails, the mark would expire on its
+                        # original deadline and stop blocking input.
+                        # Same rule, under the same lock: refresh the
+                        # EXISTING mark by a full TTL, at drop time (so
+                        # the ban survives even a failed replacement).
+                        # Only an existing mark — a stopped backend of a
+                        # run that was never stopped creates none (a
+                        # read timeout must not ban a live run).
+                        if run_key in self._stopped_runs:
+                            self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
                     else:
                         self._backend_last_used[run_key] = time.monotonic()
                         return backend
@@ -1867,7 +1882,7 @@ class HostDesktopService:
         run. Mirror the process service (_prune_stopped_marks_locked):
         the mark is dropped only when no run-bound resource remains —
         a live backend or a pending spawn for the run keeps it (and the
-        reap/evict paths refresh the expiry when they drop such a
+        reap/evict/drop paths refresh the expiry when they drop such a
         backend, so the mark then lives a full TTL after the last
         resource disappeared).
         """
