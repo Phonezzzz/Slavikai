@@ -461,6 +461,86 @@ def test_spawn_execs_the_verified_fd(
         os.fstat(fd)
 
 
+def test_spawn_refuses_stopped_backend(
+    config: DesktopConfig, tmp_path: Path, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DOT [FINDING] 2026-12-03 17:22 (P2, shutdown recovery): shutdown()
+    must be able to guarantee that no CUL process starts after it
+    returns — so a backend stopped by shutdown must refuse to spawn
+    (a pre-fork cancellation), not restart. The check is serialized
+    against stop() on the backend lock, immediately before the exec:
+    Popen must never run for a stopped backend.
+    """
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"fake-cul-binary")
+    digest = hashlib.sha256(b"fake-cul-binary").hexdigest()
+    backend = _backend_with_config(config, binary=binary, sha256=digest)
+
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("Popen must not run for a stopped backend")
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.Popen", _boom)
+    monkeypatch.setattr(
+        backend,
+        "_call",
+        lambda method, params, **kwargs: {"serverInfo": {"version": CUL_PINNED_VERSION}},
+    )
+    monkeypatch.setattr(backend, "_notify", lambda method, params=None: None)
+    backend.stop()  # never spawned: stop() still marks it stopped
+    with pytest.raises(DesktopError) as excinfo:
+        backend.spawn()
+    assert excinfo.value.code == "desktop_unavailable"
+
+
+def test_spawn_refuses_after_spawn_then_stop(
+    config: DesktopConfig, tmp_path: Path, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same finding, the realistic sequence: spawn a live backend, stop
+    it, and a second spawn must refuse instead of restarting it (the
+    stopped backend is terminal — the service always uses a fresh
+    backend from the factory).
+    """
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"fake-cul-binary")
+    digest = hashlib.sha256(b"fake-cul-binary").hexdigest()
+    backend = _backend_with_config(config, binary=binary, sha256=digest)
+
+    class _FakeProc:
+        pid = 4242
+        stdin = io.StringIO()
+        stdout = io.StringIO("")
+        stderr = io.StringIO("")
+
+        def poll(self) -> int:
+            return 0  # already exited: stop() just reaps it, no kill wait
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _fake_popen(*args: object, **kwargs: object) -> _FakeProc:
+        return _FakeProc()
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.Popen", _fake_popen)
+    monkeypatch.setattr(
+        backend,
+        "_call",
+        lambda method, params, **kwargs: {"serverInfo": {"version": CUL_PINNED_VERSION}},
+    )
+    monkeypatch.setattr(backend, "_notify", lambda method, params=None: None)
+    try:
+        backend.spawn()
+    finally:
+        backend.stop()
+
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("Popen must not run for a stopped backend")
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.Popen", _boom)
+    with pytest.raises(DesktopError) as excinfo:
+        backend.spawn()
+    assert excinfo.value.code == "desktop_unavailable"
+
+
 def test_trampoline_fexecve_executes_the_verified_inode(tmp_path: Path) -> None:
     """The trampoline runs the fd's inode, not the current file at the path.
 

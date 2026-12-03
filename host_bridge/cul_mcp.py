@@ -520,8 +520,15 @@ class CulMcpBackend(DesktopBackend):
         read-spawned backend must never serve control: the service's
         _backend_for refuses control fetches in a non-Wayland session
         before returning any backend, and control spawns stay gated.
-        Idempotent only in the sense that ``spawn`` after ``stop``
-        works; spawning while a process is already live is refused.
+        A stopped backend never spawns again (DOT [FINDING] 2026-12-03
+        17:22, P2, shutdown recovery): ``stop`` marks the backend
+        stopped, and ``spawn`` refuses a stopped backend — checked
+        immediately before the exec, serialized against ``stop`` on
+        ``_state_lock``, so a shutdown that stops the backend before
+        the fork guarantees no process starts afterwards. A stopped
+        backend is terminal; the service always uses a fresh backend
+        from the factory. Spawning while a process is already live is
+        refused.
         The binary is re-verified against ``config.sha256`` over an
         open fd immediately before the exec (see
         ``_open_verified_binary``): a spawn after the daemon started
@@ -549,6 +556,23 @@ class CulMcpBackend(DesktopBackend):
                 self._stderr_chars = 0
                 self._next_id = 0
                 verified_fd = self._open_verified_binary()
+                # DOT [FINDING] 2026-12-03 17:22 (P2, shutdown
+                # recovery): the pre-fork cancellation. Checked
+                # immediately before the exec, under _state_lock —
+                # the same lock stop() takes to set the flag — so
+                # the check and the fork serialize against a
+                # concurrent stop(): either the stop ran first and
+                # the spawn refuses (no process), or the fork ran
+                # first and stop() kills the just-started process.
+                # Either way a backend stopped before this point
+                # never starts a process.
+                if self._stopped:
+                    os.close(verified_fd)
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "CUL backend is stopped; a stopped backend never "
+                        "spawns again (create a fresh backend)",
+                    )
                 try:
                     proc = subprocess.Popen(
                         [sys.executable, "-c", _TRAMPOLINE_SRC, binary, "mcp", str(verified_fd)],
@@ -620,8 +644,10 @@ class CulMcpBackend(DesktopBackend):
     def stop(self) -> None:
         """SIGTERM the process group, SIGKILL after ``CUL_STOP_WAIT_S``.
 
-        Idempotent. After ``stop`` the backend refuses further calls
-        until ``spawn`` starts a fresh process.
+        Idempotent. After ``stop`` the backend is terminal: it refuses
+        further calls, and ``spawn`` refuses a stopped backend (DOT
+        [FINDING] 2026-12-03 17:22, P2) — start a fresh backend from
+        the factory instead.
         """
         self._kill_tree()
 

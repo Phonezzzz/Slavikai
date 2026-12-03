@@ -6414,14 +6414,15 @@ def test_startup_gc_deletes_stale_screenshots(config: DesktopConfig) -> None:
     # Codex #213 wave 5, P2 4780801560: a crashed daemon never runs
     # shutdown, so its screenshots survive. Startup deletes files older
     # than the screenshot TTL; fresh files are kept.
+    # DOT [FINDING] 2026-12-03 17:22 (P1): the GC deletes only files
+    # proving service-issued identity, so both files here are planted
+    # exactly as _store_screenshot writes them (uuid name, mode 0600,
+    # valid JPEG magic) — the stale one by identity + age, the fresh
+    # one kept by age alone.
     subdir = config.screenshots_dir / "desktop-screenshots"
     subdir.mkdir(parents=True, exist_ok=True)
-    stale = subdir / "stale-1.jpg"
-    stale.write_bytes(b"old")
-    old_mtime = time.time() - SCREENSHOT_TTL_S - 60.0
-    os.utime(stale, (old_mtime, old_mtime))
-    fresh = subdir / "fresh-1.jpg"
-    fresh.write_bytes(b"new")
+    stale = _plant_service_screenshot(subdir, suffix=".jpg", stale=True)
+    fresh = _plant_service_screenshot(subdir, suffix=".jpg", stale=False)
     HostDesktopService(
         config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
     )
@@ -7643,13 +7644,15 @@ def test_startup_gc_still_deletes_up_to_cap_with_huge_directory(
     # Codex #213 wave 9, P2 4784432239 (guard): the 256-deletion cap
     # and the TTL policy survive the streaming fix — 5000 stale files
     # still lose exactly 256 of them at startup.
+    # DOT [FINDING] 2026-12-03 17:22 (P1): the GC deletes only files
+    # proving service-issued identity, so the 5000 files are planted
+    # exactly as _store_screenshot writes them (uuid name, mode 0600,
+    # valid JPEG magic, stale) — otherwise the cap would delete
+    # nothing at all.
     subdir = config.screenshots_dir / "desktop-screenshots"
     subdir.mkdir(parents=True, exist_ok=True)
-    old_mtime = time.time() - SCREENSHOT_TTL_S - 60.0
-    for i in range(5000):
-        stale = subdir / f"stale-{i}.jpg"
-        stale.write_bytes(b"old")
-        os.utime(stale, (old_mtime, old_mtime))
+    for _ in range(5000):
+        _plant_service_screenshot(subdir, suffix=".jpg", stale=True)
     HostDesktopService(
         config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
     )
@@ -8201,15 +8204,18 @@ def test_click_at_refuses_frame_evicted_by_parallel_screenshot(
 
 
 class _UncancellableSpawnBackend(FakeBackend):
-    """Fake backend whose spawn blocks until released, then always forks.
+    """Fake backend whose spawn forks, then blocks in the handshake.
 
-    Models the real CUL spawn (DOT [FINDING] 2026-12-03 16:51, P2
-    shutdown recovery): once spawn() is called the process starts — a
-    concurrent stop() does NOT cancel the fork (the real backend only
-    kills the process mid-handshake). Unlike _BlockingSpawnBackend
-    (whose poll loop models a pre-fork cancellation), this backend
-    proves shutdown() WAITS for an in-flight spawn to settle instead
-    of returning while a process is about to start.
+    Models the real CUL spawn already past the pre-fork check (DOT
+    [FINDING] 2026-12-03 16:51, P2 shutdown recovery; 17:22, P2): once
+    spawn() is called and the fork happened, a concurrent stop() does
+    NOT cancel the fork — it only kills the process (the real
+    backend's pre-fork refusal applies to a backend stopped BEFORE
+    spawn() is called, not to one already forking). Unlike
+    _BlockingSpawnBackend (whose poll loop models a pre-fork
+    cancellation), this backend proves shutdown() WAITS for an
+    in-flight spawn to settle instead of returning while a process is
+    about to start.
     """
 
     def __init__(self) -> None:
@@ -8218,9 +8224,17 @@ class _UncancellableSpawnBackend(FakeBackend):
         self.spawn_release = threading.Event()
 
     def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None:
+        # Fork FIRST, then block in the handshake: the process exists
+        # (spawn_count == 1) before the block, so a stop() during the
+        # block kills it but cannot un-fork it — the spawn settles
+        # only when the test releases it. (Previously the spawn
+        # blocked first and forked after release, which modelled a
+        # pre-fork stop cancelling the fork — the opposite of the
+        # 17:22 semantics, where the refusal happens only before the
+        # fork.)
+        super().spawn(for_read=for_read, token=token)
         self.spawn_started.set()
         assert self.spawn_release.wait(timeout=30.0), "spawn was never released"
-        super().spawn(for_read=for_read, token=token)
 
     def stop(self) -> None:
         # Deliberately does NOT release the spawn: a stop racing the
@@ -8356,15 +8370,16 @@ def test_startup_gc_skips_delete_when_mount_topology_changes(
     config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Same finding, startup-GC path: it unlinks previous-run leftovers
-    # by directory scan (no registered meta, so no per-file binding) —
-    # the mount-aware boundary still applies: when the topology fails
-    # validation, delete nothing.
+    # by directory scan — the mount-aware boundary still applies: when
+    # the topology fails validation, delete nothing.
+    # DOT [FINDING] 2026-12-03 17:22 (P1): the planted file is
+    # service-shaped (uuid name, mode 0600, valid JPEG magic, stale)
+    # so that the mount topology is the ONLY reason it survives — a
+    # foreign-shaped file would be skipped on identity alone and the
+    # test would prove nothing about the topology check.
     subdir = config.screenshots_dir / "desktop-screenshots"
     subdir.mkdir(parents=True, exist_ok=True)
-    stale = subdir / "stale-1.jpg"
-    stale.write_bytes(b"old")
-    old_mtime = time.time() - SCREENSHOT_TTL_S - 60.0
-    os.utime(stale, (old_mtime, old_mtime))
+    stale = _plant_service_screenshot(subdir, suffix=".jpg", stale=True)
     _mount_bindings_for(monkeypatch, config.screenshots_dir.resolve())
     HostDesktopService(
         config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
@@ -8518,3 +8533,201 @@ def test_shutdown_returns_promptly_without_inflight_spawn(
     started = time.monotonic()
     service.shutdown()
     assert time.monotonic() - started < 2.0
+
+
+# --- DOT [FINDING] 2026-12-03 17:22, wave-10 residuals round 2 (red first) ---
+
+
+def _plant_service_screenshot(subdir: Path, *, suffix: str = ".jpg", stale: bool = True) -> Path:
+    """Write a file exactly as _store_screenshot would: the service's
+    filename scheme (uuid4 hex + suffix), mode 0600, valid image magic,
+    owned by this UID. The startup GC may delete only files proving
+    this service-issued identity.
+    """
+    name = f"{uuid.uuid4().hex}{suffix}"
+    path = subdir / name
+    magic = b"\x89PNG\r\n\x1a\n" if suffix == ".png" else b"\xff\xd8\xff\xe0"
+    path.write_bytes(magic + b"fake-image-bytes")
+    os.chmod(path, 0o600)
+    if stale:
+        old_mtime = time.time() - SCREENSHOT_TTL_S - 60.0
+        os.utime(path, (old_mtime, old_mtime))
+    return path
+
+
+def test_startup_gc_skips_foreign_files_without_service_identity(
+    config: DesktopConfig,
+) -> None:
+    """DOT [FINDING] 2026-12-03 17:22 (P1, startup GC): the GC deleted
+    previous-run leftovers by name + age — a same-device bind mount of
+    a benign source over the scan dir passes the mount policy and the
+    device check, so a foreign file was deleted as if it were ours.
+    Auto-deletion must skip every record without provable belonging
+    to the snapshot store: the service's filename scheme (uuid4 hex +
+    suffix), mode 0600, this UID, valid image magic for the suffix,
+    same device, stale. Only the file proving all of them is deleted.
+    """
+    subdir = config.screenshots_dir / "desktop-screenshots"
+    subdir.mkdir(parents=True, exist_ok=True)
+    old_mtime = time.time() - SCREENSHOT_TTL_S - 60.0
+
+    def _plant(name: str, data: bytes, mode: int = 0o600) -> Path:
+        path = subdir / name
+        path.write_bytes(data)
+        os.chmod(path, mode)
+        os.utime(path, (old_mtime, old_mtime))
+        return path
+
+    jpeg = b"\xff\xd8\xff\xe0" + b"fake-image-bytes"
+    # Foreign shapes: each fails exactly one identity marker.
+    wrong_name = _plant("photo.jpg", jpeg)  # not the uuid scheme
+    wrong_mode = _plant(f"{uuid.uuid4().hex}.jpg", jpeg, mode=0o644)
+    wrong_magic = _plant(f"{uuid.uuid4().hex}.jpg", b"not-an-image")
+    wrong_suffix = _plant(f"{uuid.uuid4().hex}.JPG", jpeg)  # uppercase suffix
+    wrong_ext = _plant(f"{uuid.uuid4().hex}.txt", jpeg)
+    target = subdir / f"{uuid.uuid4().hex}.jpg"
+    os.symlink(subdir / "photo.jpg", target)  # symlink: never followed
+    os.utime(target, (old_mtime, old_mtime), follow_symlinks=False)
+    # Genuine service file: all markers present, stale.
+    genuine = _plant_service_screenshot(subdir, suffix=".jpg", stale=True)
+    # Fresh genuine file: kept on age, not on identity.
+    fresh = _plant_service_screenshot(subdir, suffix=".png", stale=False)
+    HostDesktopService(
+        config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
+    )
+    for path in (wrong_name, wrong_mode, wrong_magic, wrong_suffix, wrong_ext):
+        assert path.exists(), f"foreign file was deleted: {path.name}"
+    assert target.is_symlink(), "symlink must not be deleted"
+    assert (subdir / "photo.jpg").exists()
+    assert not genuine.exists(), "genuine stale service file must be deleted"
+    assert fresh.exists(), "fresh service file must be kept"
+
+
+def test_failed_write_cleanup_keeps_replaced_file(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same finding, failed-write path: _store_screenshot unlinked the
+    path unconditionally after a failed write — but the file at that
+    path is only provably ours while its (device, inode) still match
+    the file this call created with O_EXCL. A same-UID actor replacing
+    it between the create and the cleanup must keep its file.
+    """
+    shot = {
+        "width": 1280,
+        "height": 720,
+        "coordinate_width": 2560,
+        "coordinate_height": 1440,
+        "scale": 0.5,
+        "mime_type": "image/jpeg",
+    }
+    replaced: dict[str, object] = {}
+
+    def _replacing_fdopen(fd: int, *args: object, **kwargs: object) -> object:
+        # Replace the just-created file, then fail the write.
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        os.unlink(path)
+        path.write_bytes(b"someone-elses-file")
+        replaced["path"] = path
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(os, "fdopen", _replacing_fdopen)
+    with pytest.raises(OSError):
+        service._store_screenshot(shot, data=b"\xff\xd8\xff\xe0data", target_window_id=1)
+    assert isinstance(replaced.get("path"), Path)
+    assert replaced["path"].read_bytes() == b"someone-elses-file"
+
+
+def test_backend_for_spawn_cancelled_before_fork(
+    config: DesktopConfig, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DOT [FINDING] 2026-12-03 17:22 (P2, shutdown recovery): the
+    _backend_for spawn had no shutdown-reachable registration — its
+    backend was created by the factory but published nowhere, so
+    shutdown() could not stop it before the fork, and the spawn could
+    start a process after shutdown() returned. The pre-spawn backend
+    is now registered at reservation time, shutdown() stops it, and
+    spawn() refuses a stopped backend before exec — so no process
+    starts after shutdown() returns.
+    """
+    monkeypatch.setattr("host_bridge.desktop._SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S", 2.0)
+    backend = _BlockingSpawnBackend()
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    outcome: dict[str, object] = {}
+
+    def run_fetch() -> None:
+        try:
+            outcome["backend"] = service._backend_for("owner", "run-9", for_control=True)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_fetch, daemon=True)
+    worker.start()
+    assert backend.spawn_started.wait(timeout=10.0)
+    started = time.monotonic()
+    try:
+        service.shutdown()
+    finally:
+        # Red-run cleanup: on the unfixed code the spawn stays blocked
+        # (shutdown never stopped it) — release it so the worker dies.
+        backend.spawn_release.set()
+    elapsed = time.monotonic() - started
+    assert elapsed < 10.0, "shutdown() must not wait out the settle timeout"
+    assert service._shutdown_spawns_settled is True
+    worker.join(timeout=10.0)
+    assert not worker.is_alive()
+    assert backend.spawn_count == 0, "stopped before the fork: no process"
+    error = outcome.get("error")
+    assert isinstance(error, DesktopError)
+    assert error.code == "desktop_unavailable"
+
+
+def test_shutdown_records_spawn_wait_timeout(
+    config: DesktopConfig, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same finding, claim v16: shutdown() ignored the Event.wait()
+    result — a 48 s expiry and real completion were indistinguishable,
+    so the unconditional "no CUL process can start after shutdown()
+    returns" was not proven. The wait outcome is distinguished in code
+    and visible (health reports it): a spawn still in flight past the
+    (here shortened) timeout records False, and the late-settling
+    spawn is still stopped.
+    """
+    monkeypatch.setattr("host_bridge.desktop._SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S", 0.5)
+    backend = _UncancellableSpawnBackend()
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            service._record_cancelled_call(
+                "host.desktop.click_at",
+                {"window_id": 1, "app_id": EDITOR_APP_ID},
+                "owner",
+                "run-1",
+            )
+            outcome["done"] = True
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    assert backend.spawn_started.wait(timeout=10.0)
+    started = time.monotonic()
+    try:
+        service.shutdown()
+    finally:
+        backend.spawn_release.set()
+    elapsed = time.monotonic() - started
+    assert elapsed < 10.0, "bounded wait, not the full 48 s"
+    assert service._shutdown_spawns_settled is False
+    assert service.health()["shutdown_spawns_settled"] is False
+    worker.join(timeout=10.0)
+    assert not worker.is_alive()
+    assert backend.stopped is True
+    assert outcome.get("done") is True
