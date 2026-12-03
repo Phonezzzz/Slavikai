@@ -195,6 +195,17 @@ _MAX_NODE_TEXT_CHARS: Final[int] = 4096
 # Screenshot/snapshot bindings expire (stale -> refuse before input).
 SCREENSHOT_TTL_S: Final[float] = 300.0
 SNAPSHOT_TTL_S: Final[float] = 300.0
+# Screenshot payload bounds (Codex #213 wave 8, P2 4783631597):
+# _MAX_SCREENSHOT_BYTES is the disk-write seam of the same limit
+# cul_mcp._image_block enforces on the MCP surface (same value,
+# enforced independently — no shared import: cul_mcp already
+# imports desktop at module level, so desktop cannot import cul_mcp
+# back; test_store_screenshot_and_image_block_caps_agree pins the
+# two together). _MAX_SCREENSHOT_DIMENSION_PX caps the claimed
+# frame size (8K is 7680 wide; anything larger is a corrupt reply
+# that would poison the coordinate mapping).
+_MAX_SCREENSHOT_BYTES: Final[int] = 64 * 1024 * 1024
+_MAX_SCREENSHOT_DIMENSION_PX: Final[int] = 16384
 # Post-action re-observation budget (schema §4.9); bounded further by
 # the request token's remaining time.
 REOBSERVE_BUDGET_S: Final[float] = 90.0
@@ -210,6 +221,8 @@ DOCTOR_CACHE_TTL_S: Final[float] = 30.0
 # the probe's doctor() call gets a CancelToken with this deadline
 # (spawn itself is bounded by _SPAWN_TIMEOUT_S), and a waiter for
 # an in-flight probe waits at most this long for the shared result.
+# A request token caps both legs at its remaining time (Codex #213
+# wave 8, P2 4783631590); without one the probe keeps this 60 s budget.
 DOCTOR_PROBE_TIMEOUT_S: Final[float] = 60.0
 # Pre-dispatch indicator quiesce (Codex #213 wave 6, DEC-T11-F6-001
 # variant A): when the visible pill already names this agent and the
@@ -758,7 +771,7 @@ class DesktopBackend(Protocol):
     @property
     def client_name(self) -> str: ...
 
-    def spawn(self, *, for_read: bool = False) -> None: ...
+    def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None: ...
     def stop(self) -> None: ...
     @property
     def stopped(self) -> bool: ...
@@ -1103,6 +1116,52 @@ def _bounded_window_public(window: WindowInfo) -> dict[str, object]:
     return public
 
 
+class _RunTxLockEntry:
+    """One run's transaction lock + its live-reference count.
+
+    The count is the number of threads that fetched the lock and have
+    not released it yet (holders + waiters). The entry is deleted only
+    when the count reaches zero — so a thread that fetched the lock
+    while another held it never sees the entry vanish under it and
+    never creates a second lock for the same run (which would silently
+    break the wave-7 Option-A serialization).
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.refs = 0
+
+
+class _RunTxLockGuard:
+    """One fetch of a run's transaction lock (``with`` protocol).
+
+    Acquiring is the ``with`` entry; release + unref is the exit.
+    The guard holds the ENTRY (not just the key): if the entry was
+    already replaced in the map by the time this guard exits, the
+    unref lands on the orphaned entry and never deletes a live one.
+    """
+
+    def __init__(
+        self,
+        service: HostDesktopService,
+        key: tuple[str | None, str | None],
+        entry: _RunTxLockEntry,
+    ) -> None:
+        self._service = service
+        self._key = key
+        self._entry = entry
+
+    def __enter__(self) -> threading.Lock:
+        self._entry.lock.acquire()
+        return self._entry.lock
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        try:
+            self._entry.lock.release()
+        finally:
+            self._service._release_run_tx_lock(self._key, self._entry)
+
+
 class HostDesktopService:
     """Daemon-side hybrid DesktopBackend (schema §4, ADR-A1..A14).
 
@@ -1122,15 +1181,18 @@ class HostDesktopService:
         self.config = config
         self._effect_emitter = effect_emitter
         self._lock = threading.RLock()
-        # run_key -> lock serializing the whole control transaction
+        # run_key -> entry serializing the whole control transaction
         # (pre-dispatch check -> dispatch -> re-observation) of the
         # focus-addressed ops for one run (Codex #213 wave 7,
         # P1 4782114055). The lock is per (principal_id, run_id): two
         # concurrent connections for the SAME run serialize; different
         # runs proceed independently. STOP never takes this lock —
         # _mark_run_stopped / _is_run_stopped use only self._lock — so
-        # a run can always be stopped mid-transaction.
-        self._run_tx_locks: dict[tuple[str | None, str | None], threading.Lock] = {}
+        # a run can always be stopped mid-transaction. Entries are
+        # refcounted (Codex #213 wave 8, P2 4783631569): the entry is
+        # deleted when its last holder/waiter releases it, so the map
+        # holds only locks of live transactions, never finished runs.
+        self._run_tx_locks: dict[tuple[str | None, str | None], _RunTxLockEntry] = {}
         # Set by shutdown(): no new backend may be published after
         # this service is closed (Codex #213 wave 5, P1 4780801540).
         self._closed = False
@@ -1491,11 +1553,24 @@ class HostDesktopService:
             return False
         return all(readiness.get(flag) is True for flag in flags)
 
-    def _doctor_cached(self, *, force: bool) -> tuple[bool, dict[str, object]]:
+    def _doctor_cached(
+        self, *, force: bool, token: CancelToken | None = None
+    ) -> tuple[bool, dict[str, object]]:
+        # Codex #213 wave 8, P2 4783631590: the whole probe (spawn +
+        # doctor) is bounded by the request deadline when one exists.
+        # Without a request token (daemon-start probe) the probe keeps
+        # its own 60 s budget.
+        request_token = token
+        probe_budget = (
+            DOCTOR_PROBE_TIMEOUT_S
+            if request_token is None
+            else max(0.0, min(DOCTOR_PROBE_TIMEOUT_S, request_token.remaining_s))
+        )
         # Fast path (under the lock): a fresh cached result needs no probe.
         # The probe itself runs OUTSIDE the lock (Codex #213 wave 3,
-        # P1 4765426205): spawn+doctor take up to 300 s, and holding the
-        # lock that long blocked stop_run/_mark_run_stopped.
+        # P1 4765426205): spawn+doctor take up to 90 s (30 s spawn +
+        # 60 s doctor), and holding the lock that long blocked
+        # stop_run/_mark_run_stopped.
         with self._lock:
             now = time.monotonic()
             if (
@@ -1539,7 +1614,7 @@ class HostDesktopService:
             # is bounded by its token, so the event fires within the
             # timeout). On timeout fall back to the best available
             # state instead of spawning a second probe.
-            if event.wait(timeout=DOCTOR_PROBE_TIMEOUT_S):
+            if event.wait(timeout=probe_budget):
                 with self._lock:
                     return self._doctor_from_cache()
             with self._lock:
@@ -1548,8 +1623,9 @@ class HostDesktopService:
                 return False, {"error": "doctor probe timed out"}
         # Prober: run the probe outside the lock. The doctor() call
         # gets a bounded token (spawn itself is bounded by
-        # _SPAWN_TIMEOUT_S); a token-less probe could hang up to the
-        # 300 s tool default. The probe is a READ (Codex #213 wave 6,
+        # _SPAWN_TIMEOUT_S); a token-less probe is bounded by the 30 s
+        # spawn timeout plus its own 60 s doctor token. The probe is
+        # a READ (Codex #213 wave 6,
         # P2 4781425017): it spawns through the read env, so a healthy
         # doctor is visible from a non-Wayland session instead of
         # caching a spawn error — control availability is decided
@@ -1558,10 +1634,18 @@ class HostDesktopService:
         cached: dict[str, object] = {}
         try:
             backend = self._backend_factory()
-            backend.spawn(for_read=True)
+            backend.spawn(for_read=True, token=request_token)
             try:
+                # Cap the doctor leg at the request deadline left
+                # after the spawn, so spawn+doctor together stay
+                # inside it (Codex #213 wave 8, P2 4783631590).
+                doctor_budget = (
+                    DOCTOR_PROBE_TIMEOUT_S
+                    if request_token is None
+                    else max(0.0, min(DOCTOR_PROBE_TIMEOUT_S, request_token.remaining_s))
+                )
                 probe_token = CancelToken(
-                    deadline=time.monotonic() + DOCTOR_PROBE_TIMEOUT_S,
+                    deadline=time.monotonic() + doctor_budget,
                     request_id="doctor",
                 )
                 cached = backend.doctor(token=probe_token)
@@ -1650,7 +1734,11 @@ class HostDesktopService:
     ) -> dict[str, object]:
         if capability == "host.desktop.health":
             _check_params(params, frozenset())
-            return self.health(principal_id=principal_id)
+            # The request token bounds the doctor probe (Codex #213
+            # wave 8, P2 4783631590): a health call against a 30 s
+            # observe deadline must not spend up to 90 s probing.
+            health_token = token
+            return self.health(principal_id=principal_id, token=health_token)
         if capability == "host.desktop.observe":
             return self.observe(params, token, principal_id=principal_id, run_id=run_id)
         if capability == "host.desktop.list_windows":
@@ -1702,26 +1790,47 @@ class HostDesktopService:
             request_id=request_id,
         )
 
-    def _run_tx_lock(self, principal_id: str | None, run_id: str | None) -> threading.Lock:
+    def _run_tx_lock(self, principal_id: str | None, run_id: str | None) -> _RunTxLockGuard:
         """Per-run transaction lock (Codex #213 wave 7, P1 4782114055;
         extended to ALL control branches by the DOT F1 remainder
         fix-pass, 2026-12-03).
 
-        Created lazily under ``self._lock``; the returned lock is held
-        for the whole focus-addressed control transaction — from the
-        pre-dispatch check through dispatch — for EVERY focus-changing
-        control branch (activate_window, click, click_at, set_text,
-        type_text_focused, press_key), so no control op of the same run
-        can interleave and stale another's pre-dispatch focus/password
-        check. Never held while taking ``self._lock`` (the fetch above
-        releases it first), and never taken by the stop path.
+        Created lazily under ``self._lock``; the returned guard holds
+        the lock for the whole focus-addressed control transaction —
+        from the pre-dispatch check through dispatch — for EVERY
+        focus-changing control branch (activate_window, click,
+        click_at, set_text, type_text_focused, press_key), so no
+        control op of the same run can interleave and stale another's
+        pre-dispatch focus/password check. Never held while taking
+        ``self._lock`` (the fetch above releases it first), and never
+        taken by the stop path.
+
+        The fetch refcounts the entry (Codex #213 wave 8,
+        P2 4783631569): the entry is deleted when its last
+        holder/waiter releases it. A naive delete-after-release would
+        race — a fetcher that already holds the old lock would be
+        joined by a second lock for the same run — so deletion happens
+        only at refcount zero, under ``self._lock``.
         """
+        key = (principal_id, run_id)
         with self._lock:
-            lock = self._run_tx_locks.get((principal_id, run_id))
-            if lock is None:
-                lock = threading.Lock()
-                self._run_tx_locks[(principal_id, run_id)] = lock
-            return lock
+            entry = self._run_tx_locks.get(key)
+            if entry is None:
+                entry = _RunTxLockEntry()
+                self._run_tx_locks[key] = entry
+            entry.refs += 1
+            return _RunTxLockGuard(self, key, entry)
+
+    def _release_run_tx_lock(
+        self, key: tuple[str | None, str | None], entry: _RunTxLockEntry
+    ) -> None:
+        """Unref one fetch of a run's transaction lock; delete the
+        entry at zero refs. The identity check (``is entry``) keeps a
+        stale guard from deleting a live replacement entry."""
+        with self._lock:
+            entry.refs -= 1
+            if entry.refs <= 0 and self._run_tx_locks.get(key) is entry:
+                del self._run_tx_locks[key]
 
     def _dispatch_control(
         self,
@@ -1862,7 +1971,9 @@ class HostDesktopService:
                 except Exception:  # noqa: BLE001 - best-effort cleanup
                     pass
 
-    def health(self, *, principal_id: str | None = None) -> dict[str, object]:
+    def health(
+        self, *, principal_id: str | None = None, token: CancelToken | None = None
+    ) -> dict[str, object]:
         """Service health + the caller's own unverified observations.
 
         Codex #213 wave 6, P1 4781425024: the cancelled-call records
@@ -1876,8 +1987,13 @@ class HostDesktopService:
         owner-bypass. The coordinator reads its runs' records by
         calling health() under the same principal_id it attributes its
         runs to. Health without a principal returns no records.
+
+        ``token`` bounds the doctor probe (Codex #213 wave 8, P2
+        4783631590): a health call against a 30 s observe deadline
+        must not spend up to 90 s probing.
         """
-        available, doctor = self._doctor_cached(force=True)
+        request_token = token
+        available, doctor = self._doctor_cached(force=True, token=request_token)
         readiness = doctor.get("readiness") if isinstance(doctor, dict) else None
         blockers: list[object] = []
         if isinstance(readiness, dict) and isinstance(readiness.get("blockers"), list):
@@ -2087,6 +2203,26 @@ class HostDesktopService:
             raise DesktopError(
                 "screenshot_failed",
                 "screenshot result has non-positive dimensions or scale",
+            )
+        # Codex #213 wave 8, P2 4783631597: dimensions had only a
+        # lower bound, and the bytes had no bound at this seam at
+        # all — validate both BEFORE any file is created.
+        if (
+            width > _MAX_SCREENSHOT_DIMENSION_PX
+            or height > _MAX_SCREENSHOT_DIMENSION_PX
+            or coord_w > _MAX_SCREENSHOT_DIMENSION_PX
+            or coord_h > _MAX_SCREENSHOT_DIMENSION_PX
+        ):
+            raise DesktopError(
+                "screenshot_failed",
+                "screenshot result has absurd dimensions "
+                f"({width}x{height}, coord {coord_w}x{coord_h})",
+            )
+        if len(data) > _MAX_SCREENSHOT_BYTES:
+            raise DesktopError(
+                "screenshot_failed",
+                f"screenshot data exceeds the size limit "
+                f"({len(data)} bytes > {_MAX_SCREENSHOT_BYTES})",
             )
         mime = str(shot.get("mime_type", "image/jpeg") or "image/jpeg")
         suffix = ".png" if "png" in mime else ".jpg"

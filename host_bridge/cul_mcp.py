@@ -171,6 +171,22 @@ _DEFAULT_TOOL_TIMEOUT_S: Final[float] = 300.0
 # D-Bus indicator query budget.
 _DBUS_TIMEOUT_S: Final[float] = 10.0
 _ATSPI_ROLE_TIMEOUT_S: Final[float] = 5.0
+# Image payload bounds (Codex #213 wave 8, P2 4783631597): a CUL
+# screenshot was decoded whole from base64 and written to disk with
+# no size check — one anomalously large capture could exhaust memory
+# (and 32 unbounded files, disk). Measured worst case for a real 4K
+# capture (2026-12-03): a noise 4K RGB PNG is ~25 MB on disk
+# (~33.2M base64 chars); 4K RGBA pixels are 33,177,600 bytes. The
+# caps sit ~2x above that, so no legitimate capture is refused.
+# CUL is pinned local code, so this is defense-in-depth, not a
+# remote-exploit fix — the bounds are generous on purpose.
+_MAX_IMAGE_BYTES: Final[int] = 64 * 1024 * 1024
+_MAX_IMAGE_BASE64_CHARS: Final[int] = 96 * 1024 * 1024
+# Backstop for one MCP reply line (the reader thread's queue holds
+# whole lines): a legitimate line is an image block (<= the base64
+# cap above) + JSON + a bounded tree (MAX_TREE_BYTES), so 128 MiB
+# leaves headroom and still bounds the queue.
+_MAX_REPLY_LINE_CHARS: Final[int] = 128 * 1024 * 1024
 _ATSPI_PASSWORD_ROLE: Final[int] = 40
 # Atspi.Role.PASSWORD_TEXT == 40 (gi.repository.Atspi, verified live on
 # host ki 2026-12-02). NOT Atk's 39: Atk.Role.PASSWORD_TEXT == 39 — the
@@ -480,7 +496,7 @@ class CulMcpBackend(DesktopBackend):
             )
         return fd
 
-    def spawn(self, *, for_read: bool = False) -> None:
+    def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None:
         """Start a fresh CUL subprocess and run the MCP handshake.
 
         ``desktop_subprocess_env`` raises ``desktop_unavailable`` when
@@ -495,7 +511,10 @@ class CulMcpBackend(DesktopBackend):
         The binary is re-verified against ``config.sha256`` over an
         open fd immediately before the exec (see
         ``_open_verified_binary``): a spawn after the daemon started
-        never runs a binary replaced since load.
+        never runs a binary replaced since load. ``token`` (when
+        given) bounds the MCP initialize handshake: the doctor probe
+        passes the request token so spawn+doctor stay inside the
+        request deadline (Codex #213 wave 8, P2 4783631590).
         """
         with self._call_lock:
             with self._state_lock:
@@ -549,6 +568,13 @@ class CulMcpBackend(DesktopBackend):
                     target=self._drain_stderr, daemon=True, name="cul-mcp-stderr"
                 )
                 self._stderr_thread.start()
+                # The request token (when one exists) bounds the
+                # handshake: a probe against a 30 s observe deadline
+                # must not spend the full 30 s spawn budget and then a
+                # fresh 60 s doctor budget (Codex #213 wave 8, P2
+                # 4783631590). Callers without a token keep the plain
+                # 30 s spawn timeout.
+                handshake_token = token
                 result = self._call(
                     "initialize",
                     {
@@ -559,7 +585,7 @@ class CulMcpBackend(DesktopBackend):
                             "version": CUL_PINNED_VERSION,
                         },
                     },
-                    token=None,
+                    token=handshake_token,
                     default_timeout_s=_SPAWN_TIMEOUT_S,
                 )
                 server = result.get("serverInfo")
@@ -660,12 +686,31 @@ class CulMcpBackend(DesktopBackend):
         return True
 
     def _read_lines(self) -> None:
-        """Reader thread: stdout lines -> queue; None marks EOF."""
+        """Reader thread: stdout lines -> queue; None marks EOF.
+
+        Lines are read with a length limit (Codex #213 wave 8,
+        P2 4783631597): a misbehaving CUL streaming one unbounded
+        line must not grow the queue without limit. An overlong line
+        kills the tree — the backend is misbehaving, so the call
+        fails closed with ``desktop_unavailable`` instead of waiting
+        for a reply that will never arrive in one piece.
+        """
         proc = self._proc
         stream = proc.stdout if proc is not None else None
         try:
             if stream is not None:
-                for line in stream:
+                while True:
+                    line = stream.readline(_MAX_REPLY_LINE_CHARS + 1)
+                    if not line:
+                        break
+                    if len(line) == _MAX_REPLY_LINE_CHARS + 1 and not line.endswith("\n"):
+                        # The line continues past the cap (readline
+                        # returns at most the limit, without the
+                        # newline, when the line is longer). A line
+                        # that fits entirely in the limit — with or
+                        # without its newline — is queued as-is.
+                        self._kill_tree()
+                        return
                     self._lines.put(line)
         except (OSError, ValueError):
             pass
@@ -717,6 +762,17 @@ class CulMcpBackend(DesktopBackend):
         if remaining == float("inf"):
             return default_s
         return max(0.0, remaining)
+
+    def _dbus_timeout_for(self, token: CancelToken | None) -> float:
+        """D-Bus call budget (Codex #213 wave 8, P2 4783631561): the
+        local ``_DBUS_TIMEOUT_S`` cap, never the full remaining
+        request deadline. A hung gdbus must cost at most 10 s even
+        inside a 120 s control call — the request deadline still
+        bounds it from below via ``min``. This helper is for the
+        gdbus sites only; ``_call`` (JSON-RPC to CUL) keeps the full
+        remaining budget on purpose, so do NOT fold the cap into
+        ``_timeout_for`` itself."""
+        return min(self._timeout_for(token, _DBUS_TIMEOUT_S), _DBUS_TIMEOUT_S)
 
     def _call(
         self,
@@ -929,6 +985,17 @@ class CulMcpBackend(DesktopBackend):
                     "desktop_protocol",
                     "tool result image block has no base64 data",
                 )
+            # Codex #213 wave 8, P2 4783631597: bound the payload
+            # BEFORE allocating — the encoded length first (a
+            # too-long string is refused without decoding it), then
+            # the decoded bytes (base64 inflates by 4/3, so the
+            # encoded check alone cannot bound the allocation).
+            if len(data) > _MAX_IMAGE_BASE64_CHARS:
+                raise DesktopError(
+                    "screenshot_failed",
+                    f"tool result image block exceeds the size limit "
+                    f"({len(data)} base64 chars > {_MAX_IMAGE_BASE64_CHARS})",
+                )
             try:
                 raw = base64.b64decode(data, validate=True)
             except (binascii.Error, ValueError) as exc:
@@ -936,6 +1003,12 @@ class CulMcpBackend(DesktopBackend):
                     "desktop_protocol",
                     "tool result image block is not valid base64",
                 ) from exc
+            if len(raw) > _MAX_IMAGE_BYTES:
+                raise DesktopError(
+                    "screenshot_failed",
+                    f"tool result image block exceeds the size limit "
+                    f"({len(raw)} bytes > {_MAX_IMAGE_BYTES})",
+                )
             mime = block.get("mimeType")
             return raw, mime if isinstance(mime, str) and mime else "image/png"
         return None
@@ -1489,7 +1562,7 @@ class CulMcpBackend(DesktopBackend):
             env = desktop_subprocess_env_for_read(self.config)
         except DesktopError:
             return None
-        timeout_s = self._timeout_for(token, _DBUS_TIMEOUT_S)
+        timeout_s = self._dbus_timeout_for(token)
         try:
             completed = subprocess.run(
                 [
@@ -1545,7 +1618,7 @@ class CulMcpBackend(DesktopBackend):
             env = desktop_subprocess_env_for_read(self.config)
         except DesktopError:
             return None
-        timeout_s = min(self._timeout_for(token, _DBUS_TIMEOUT_S), _ATSPI_ROLE_TIMEOUT_S)
+        timeout_s = min(self._dbus_timeout_for(token), _ATSPI_ROLE_TIMEOUT_S)
         try:
             completed = subprocess.run(
                 [
@@ -1662,7 +1735,7 @@ class CulMcpBackend(DesktopBackend):
                 "indicator_unavailable",
                 f"GNOME Shell extension indicator is not reachable: {exc}",
             ) from exc
-        timeout_s = self._timeout_for(token, _DBUS_TIMEOUT_S)
+        timeout_s = self._dbus_timeout_for(token)
         try:
             completed = subprocess.run(
                 [

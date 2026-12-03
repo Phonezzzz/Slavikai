@@ -192,6 +192,7 @@ class FakeBackend:
 
     def __init__(self) -> None:
         self.spawn_count = 0
+        self.spawn_tokens: list[CancelToken | None] = []
         self.stopped = False
         self.calls: list[tuple[str, dict[str, object]]] = []
         self.windows: list[WindowInfo] = [_window()]
@@ -312,7 +313,7 @@ class FakeBackend:
     def client_name(self) -> str:
         return "slavikai-desktop"
 
-    def spawn(self, *, for_read: bool = False) -> None:
+    def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None:
         # Codex #213 wave 6, P2 4781425017: the read spawn path
         # (for_read=True) bypasses the Wayland gate — AT-SPI reads need
         # neither the input path nor the portal — while the control
@@ -321,6 +322,7 @@ class FakeBackend:
         # always via desktop_subprocess_env.
         self.spawn_count += 1
         self.spawn_read_flags.append(for_read)
+        self.spawn_tokens.append(token)
         self.stopped = False
         if (
             self.enforce_wayland_gate
@@ -2765,6 +2767,105 @@ def test_stop_not_blocked_by_in_flight_control_transaction(
     )
 
 
+def test_run_tx_locks_released_after_control_completes(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 8, P2 4783631569: the per-(principal, run) lock
+    # was never removed — every run left its lock behind forever. A
+    # completed transaction (and a refused one, whose entry was created
+    # before validation) must release its entry: the map holds only
+    # locks of live transactions, never finished runs.
+    fake.after_action_tree = _tree_nodes(password_focused=True)
+    fake.indicator_hide_after_s = 0.1
+    for run_id in ("run-1", "run-2", "run-3"):
+        result = _call(
+            service,
+            "host.desktop.press_key",
+            {"window_id": 1, "key": "Left"},
+            run_id=run_id,
+        )
+        assert isinstance(result, dict)
+        assert result["verified"] is True
+        assert service._run_tx_locks == {}, f"lock leaked for {run_id}"
+        # The action moved focus to the password field; restore the
+        # normal tree so the next run's pre-dispatch check sees a
+        # plain focused field instead of refusing password_field.
+        fake.tree_nodes = _tree_nodes()
+    # A refused request (key outside the Q-KEYS allowlist) creates its
+    # entry before validation — it must still be released.
+    assert (
+        _call_error(
+            service,
+            "host.desktop.press_key",
+            {"window_id": 1, "key": "F99"},
+            run_id="run-4",
+        )
+        == "key_not_allowed"
+    )
+    assert service._run_tx_locks == {}
+
+
+def test_run_tx_lock_fetches_share_one_lock_until_last_release(
+    service: HostDesktopService,
+) -> None:
+    # Two fetchers of the same run must get the SAME lock object, and
+    # the entry must survive until the LAST holder releases it — a
+    # naive delete-after-release would hand a second lock to the
+    # waiter and silently break the wave-7 Option-A serialization.
+    guard_a = service._run_tx_lock("owner", "run-1")
+    guard_b = service._run_tx_lock("owner", "run-1")
+    assert guard_a._entry is guard_b._entry
+    assert len(service._run_tx_locks) == 1
+    with guard_a:
+        # guard_b still references the entry: no deletion mid-flight.
+        assert len(service._run_tx_locks) == 1
+    assert len(service._run_tx_locks) == 1
+    with guard_b:
+        pass
+    assert service._run_tx_locks == {}
+
+
+def test_concurrent_fetchers_share_one_tx_lock(service: HostDesktopService) -> None:
+    # While one thread holds the run's transaction, a concurrent
+    # fetcher for the SAME run must receive the same lock (and block
+    # on it) — never a second lock for the same run.
+    entered = threading.Event()
+    release = threading.Event()
+    seen: dict[str, object] = {}
+
+    def holder() -> None:
+        with service._run_tx_lock("owner", "run-1") as lock:
+            seen["held"] = lock
+            entered.set()
+            # Longer than the main thread's join below: the holder
+            # must still be waiting when the main thread checks that
+            # the fetcher is blocked (both timeouts racing at 5 s
+            # made this test flaky).
+            assert release.wait(timeout=10.0)
+
+    def fetcher() -> None:
+        assert entered.wait(timeout=5.0)
+        guard = service._run_tx_lock("owner", "run-1")
+        with guard as lock:
+            seen["fetched"] = lock
+
+    holder_thread = threading.Thread(target=holder, daemon=True)
+    holder_thread.start()
+    fetcher_thread = threading.Thread(target=fetcher, daemon=True)
+    fetcher_thread.start()
+    fetcher_thread.join(timeout=2.0)
+    # The fetcher is blocked on the held lock, not finished.
+    assert fetcher_thread.is_alive()
+    assert seen["held"] is not None
+    release.set()
+    holder_thread.join(timeout=10.0)
+    fetcher_thread.join(timeout=10.0)
+    assert not holder_thread.is_alive()
+    assert not fetcher_thread.is_alive()
+    assert seen["held"] is seen["fetched"]
+    assert service._run_tx_locks == {}
+
+
 # --- STOP / cancel / window change (U7, U10) -------------------------------
 
 
@@ -3032,6 +3133,129 @@ def test_doctor_coalesces_concurrent_probes(
     assert call_count == 1
     assert outcomes[0] == outcomes[1]
     assert service.is_observe_available() is False
+
+
+def test_doctor_probe_budget_bounded_by_request_deadline(
+    config: DesktopConfig,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Codex #213 wave 8, P2 4783631590: the probe took up to 30 s in
+    # spawn() and then a FRESH 60 s token for doctor() — up to 90 s of
+    # probe work against a 30 s observe deadline. The doctor token
+    # must be capped by the request token's remaining time, and the
+    # spawn must receive the request token (its handshake is the other
+    # leg of the budget).
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    seen_doctor_tokens: list[CancelToken | None] = []
+    orig_doctor = FakeBackend.doctor
+
+    def capturing_doctor(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        seen_doctor_tokens.append(token)
+        tok = token
+        return orig_doctor(self, token=tok)
+
+    monkeypatch.setattr(FakeBackend, "doctor", capturing_doctor)
+    token = CancelToken(deadline=time.monotonic() + 5.0, request_id="req-health")
+    result = service.health(token=token)
+    assert result["available"] is True
+    assert len(seen_doctor_tokens) == 1
+    doctor_token = seen_doctor_tokens[0]
+    assert doctor_token is not None
+    assert doctor_token is not token
+    assert 0.0 < doctor_token.remaining_s <= 5.0
+    # The spawn handshake is the other leg: it gets the request token.
+    assert fake.spawn_tokens == [token]
+
+
+def test_doctor_waiter_bounded_by_request_deadline(
+    config: DesktopConfig,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Same finding, waiter path: a caller that finds a probe already
+    # running waited the fixed 60 s for the shared result. It must
+    # wait at most the remaining request deadline.
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    started = threading.Event()
+    orig_doctor = FakeBackend.doctor
+
+    def blocking_doctor(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        started.set()
+        # A hung backend that never answers: poll the token like the
+        # real backend does (its _call kills the tree on expiry) and
+        # raise when it fires; never return on its own.
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline:
+            if token is not None and token.cancelled:
+                raise RequestTimeoutError(request_id=token.request_id)
+            time.sleep(0.05)
+        tok = token
+        return orig_doctor(self, token=tok)
+
+    monkeypatch.setattr(FakeBackend, "doctor", blocking_doctor)
+    token = CancelToken(deadline=time.monotonic() + 2.0, request_id="req-health")
+    outcomes: list[dict[str, object]] = [{}, {}]
+
+    def run(i: int) -> None:
+        try:
+            outcomes[i]["result"] = service.health(token=token)  # type: ignore[assignment]
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes[i]["error"] = exc
+
+    t1 = threading.Thread(target=run, args=(0,), daemon=True)
+    t1.start()
+    assert started.wait(timeout=10.0)
+    t2 = threading.Thread(target=run, args=(1,), daemon=True)
+    t2.start()
+    started_t = time.monotonic()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+    elapsed = time.monotonic() - started_t
+    assert not t1.is_alive() and not t2.is_alive()
+    # Both callers are back within the request budget, not after the
+    # old 60 s waiter timeout (the hung probe outlives them both).
+    assert elapsed < 10.0, f"doctor probe outlived the request deadline ({elapsed:.1f}s)"
+    assert outcomes[0]["result"]["available"] is False  # type: ignore[index]
+    assert outcomes[1]["result"]["available"] is False  # type: ignore[index]
+
+
+def test_doctor_token_defaults_to_probe_timeout_without_request_token(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # No request token (daemon-start probe): the probe keeps its own
+    # 60 s doctor budget — the cap only applies when a request
+    # deadline exists to cap against.
+    seen: list[CancelToken | None] = []
+    orig_doctor = FakeBackend.doctor
+
+    def capturing_doctor(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        seen.append(token)
+        tok = token
+        return orig_doctor(self, token=tok)
+
+    monkeypatch.setattr(FakeBackend, "doctor", capturing_doctor)
+    result = service.health()
+    assert result["available"] is True
+    assert len(seen) == 1
+    doctor_token = seen[0]
+    assert doctor_token is not None
+    assert doctor_token.remaining_s == pytest.approx(60.0, abs=1.0)
 
 
 def test_cancelled_call_records_unverified_observation(
@@ -3863,6 +4087,77 @@ def test_screenshot_cap_eviction_deletes_oldest_file(
     assert first_sid not in service._screenshots
     shots_dir = config.screenshots_dir / "desktop-screenshots"
     assert len(list(shots_dir.glob("*.jpg"))) == 32
+
+
+def test_store_screenshot_refuses_oversized_bytes(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex #213 wave 8, P2 4783631597: the disk-write boundary refuses
+    # bytes over the cap (the _image_block cap is the first seam; this
+    # is the second — a caller that bypassed it must not fill the disk).
+    monkeypatch.setattr("host_bridge.desktop._MAX_SCREENSHOT_BYTES", 4)
+    shot = {
+        "width": 1280,
+        "height": 720,
+        "coordinate_width": 2560,
+        "coordinate_height": 1440,
+        "scale": 0.5,
+        "mime_type": "image/jpeg",
+        "source": "xdg-desktop-portal",
+    }
+    with pytest.raises(DesktopError) as excinfo:
+        service._store_screenshot(shot, data=b"12345", target_window_id=1)
+    assert excinfo.value.code == "screenshot_failed"
+    assert list((config.screenshots_dir / "desktop-screenshots").glob("*")) == []
+
+
+@pytest.mark.parametrize("field", ["width", "height", "coordinate_width", "coordinate_height"])
+def test_store_screenshot_refuses_absurd_dimensions(
+    service: HostDesktopService, field: str
+) -> None:
+    # Dimensions had only a lower bound: a corrupt CUL reply could
+    # claim a gigapixel frame and poison the coordinate mapping.
+    shot = {
+        "width": 1280,
+        "height": 720,
+        "coordinate_width": 2560,
+        "coordinate_height": 1440,
+        "scale": 0.5,
+        "mime_type": "image/jpeg",
+        "source": "xdg-desktop-portal",
+    }
+    shot[field] = 99999
+    with pytest.raises(DesktopError) as excinfo:
+        service._store_screenshot(shot, data=b"fake-jpeg", target_window_id=1)
+    assert excinfo.value.code == "screenshot_failed"
+
+
+def test_store_screenshot_accepts_max_dimension(service: HostDesktopService) -> None:
+    # The dimension cap sits above any real monitor (8K is 7680 wide).
+    shot = {
+        "width": 16384,
+        "height": 16384,
+        "coordinate_width": 16384,
+        "coordinate_height": 16384,
+        "scale": 0.5,
+        "mime_type": "image/jpeg",
+        "source": "xdg-desktop-portal",
+    }
+    meta = service._store_screenshot(shot, data=b"fake-jpeg", target_window_id=1)
+    assert meta.width == 16384
+
+
+def test_store_screenshot_and_image_block_caps_agree() -> None:
+    # The two seams enforce the same byte limit independently (no
+    # shared import: cul_mcp already imports desktop at module level,
+    # so desktop cannot import cul_mcp back). If one moves, this pins
+    # the other to move with it.
+    from host_bridge.cul_mcp import _MAX_IMAGE_BYTES
+    from host_bridge.desktop import _MAX_SCREENSHOT_BYTES
+
+    assert _MAX_SCREENSHOT_BYTES == _MAX_IMAGE_BYTES
 
 
 def test_click_at_refuses_moved_and_resized_window(
