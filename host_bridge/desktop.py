@@ -4748,32 +4748,37 @@ class HostDesktopService:
         19:18) and _text_matches (this commit)).
 
         Returns the node carrying ``target_ref``, or None when no node
-        carries it — on a complete tree that PROVES the target is gone
-        (the wave-7 rule, P1 4782114092: a node at the old index whose
-        ref names a DIFFERENT element proves the target is gone — it is
-        never the target — and the same holds when the old index is
-        empty or holds a ref-less node). The caller applies the
-        truncated-tree rule to the None case.
+        carries it. None proves NOTHING about disappearance: the target
+        may sit in a branch the walk silently dropped (DOT [FINDING]
+        2026-12-03 20:41, P1 — see _click_confirmed). The wave-7 rule
+        (P1 4782114092) survives only in the negative sense: a node at
+        the old index whose ref names a DIFFERENT element is never the
+        target — but that no longer proves the target is gone, so it
+        yields no confirmation either. The caller treats None as
+        UNKNOWN (return False, keep polling).
 
-        Ref-exhaustiveness (DOT [FINDING] 2026-12-03 20:21): the None
-        case proves disappearance only because every node in a tree
-        the pinned CUL returns carries a non-empty ``object_ref`` — so
-        the ref scan above is exhaustive over identities and a missing
-        ref cannot hide the target among ref-less nodes. The guarantee
-        is pinned CUL v0.7.62 (tag a3c5543): the only production node
-        constructor is ``read_node`` (atspi_tree.rs), which sets
-        ``object_ref`` from the opened AT-SPI object (``object_ref_id``
-        = bus name + object path, never empty); null refs fail to open
-        (``as_accessible_proxy`` returns Err on Null, atspi-proxies
-        0.13.0) and are skipped, never emitted; both encodings
-        serialize ``object_ref`` unconditionally (``AccessibilityNode``,
-        ``CompactNode``); the tree code is identical between the tag
-        and the clone HEAD, and the service enforces the pin at spawn
-        (SHA-256 + ``serverInfo.version`` check, cul_mcp.py).
-        ``truncated=false`` alone does NOT prove this — it proves only
-        that the tree is complete. The guarantee is pin-scoped:
-        re-verify it on any CUL re-pin before relying on disappearance
-        confirmation again.
+        Ref-exhaustiveness (DOT [FINDING] 2026-12-03 20:21, scoped by
+        DOT [FINDING] 2026-12-03 20:41): every node in a tree the
+        pinned CUL returns carries a non-empty ``object_ref`` — so the
+        ref scan above is exhaustive over the identities the walk
+        ISSUED. That guarantee is pinned CUL v0.7.62 (tag a3c5543):
+        the only production node constructor is ``read_node``
+        (atspi_tree.rs), which sets ``object_ref`` from the opened
+        AT-SPI object (``object_ref_id`` = bus name + object path,
+        never empty); null refs fail to open (``as_accessible_proxy``
+        returns Err on Null, atspi-proxies 0.13.0) and are skipped,
+        never emitted; both encodings serialize ``object_ref``
+        unconditionally (``AccessibilityNode``, ``CompactNode``); the
+        tree code is identical between the tag and the clone HEAD, and
+        the service enforces the pin at spawn (SHA-256 +
+        ``serverInfo.version`` check, cul_mcp.py). It makes a matched
+        ref a real node (the presence-based checks still rely on it),
+        but it does NOT prove walk completeness — a read error can
+        silently drop a whole branch (atspi_tree.rs:441-501) and the
+        adapter's ``truncated`` flag describes collected nodes only
+        (cul_mcp.py:1404-1417) — so absence by ref scan never proves
+        disappearance. The guarantee is pin-scoped: re-verify it on
+        any CUL re-pin.
 
         A None ref is a programming error here, not "not found": with
         no identity anchor neither presence nor absence can be
@@ -4798,19 +4803,27 @@ class HostDesktopService:
         pre_signature: tuple[object, ...],
     ) -> bool:
         """A semantic click is confirmed only by a concrete change to
-        the TARGET element: the target disappeared (menu item consumed,
-        dialog closed) or its own signature changed (role, bounds,
-        states, caret — e.g. it became focused, or the caret moved).
-        A change to any OTHER node — or a mere re-indexing of the tree —
-        proves nothing about this click (Codex #213 wave 7,
+        the TARGET element itself: its own signature changed (role,
+        bounds, states, caret — e.g. it became focused, or the caret
+        moved). A change to any OTHER node — or a mere re-indexing of
+        the tree — proves nothing about this click (Codex #213 wave 7,
         P1 4782114092: the old global fingerprint confirmed a click on
         any tree change, including an unrelated node's update). Focus
         that was already there before the call proves nothing (Codex
-        #213 wave 1, P2 4764730594). Disappearance confirms only on a
-        complete tree (Codex #213 wave 9, P1 4784432253). Unknown
-        identity confirms nothing either (DOT [FINDING] 2026-12-03
-        19:51, P1 follow-up): with no object_ref anchor the target can
-        be neither found nor proven gone — the check stays unconfirmed."""
+        #213 wave 1, P2 4764730594). Absence NEVER confirms (DOT
+        [FINDING] 2026-12-03 20:41, P1): a target missing from the
+        fresh tree may sit in a branch the CUL walk silently dropped —
+        there is no positive proof of walk completeness (a read error
+        drops a branch without truncated=true, atspi_tree.rs:441-501;
+        the adapter's truncated flag describes collected nodes only,
+        cul_mcp.py:1404-1417) — so a disappeared target (menu item
+        consumed, dialog closed) stays UNVERIFIED; only a matched ref
+        with a changed signature confirms. The wave-7
+        different-ref-at-index rule no longer yields confirmation
+        either, for the same reason. Unknown identity confirms nothing
+        either (DOT [FINDING] 2026-12-03 19:51, P1 follow-up): with no
+        object_ref anchor the target can be neither found nor proven
+        gone — the check stays unconfirmed."""
         if target_ref is None:
             # DOT [FINDING] 2026-12-03 19:51 (P1 follow-up): unknown
             # identity is not proven disappearance. With no identity
@@ -4828,18 +4841,21 @@ class HostDesktopService:
         assert isinstance(nodes, list)
         target = HostDesktopService._target_in_fresh_tree(nodes, target_ref)
         if target is None:
-            # Codex #213 wave 9, P1 4784432253: absence proves the
-            # click only in a COMPLETE tree — on a truncated tree the
-            # target may sit in the dropped tail (spill/page read
-            # failed), so an ignored click would confirm from a paging
-            # failure alone. Unverified: the re-observation keeps
-            # polling to the budget.
-            # (DOT [FINDING] 2026-12-03 20:21: completeness alone does
-            # not prove absence — the ref scan must also be exhaustive,
-            # i.e. every node must carry a ref. That half is the
-            # pinned-CUL v0.7.62 guarantee, recorded on
-            # _target_in_fresh_tree; re-verify it on any CUL re-pin.)
-            return not bool(state.get("truncated"))
+            # DOT [FINDING] 2026-12-03 20:41 (P1): absence NEVER
+            # confirms — not even on a complete tree. The wave-9 rule
+            # (Codex #213 wave 9, P1 4784432253: absence proves the
+            # click only in a COMPLETE tree) is withdrawn: truncated
+            # describes collected nodes only, and a read error can
+            # silently drop a whole branch from the CUL walk
+            # (atspi_tree.rs:441-501), so the target may sit in a
+            # dropped branch instead of being consumed. Unverified:
+            # the re-observation keeps polling to the budget — the
+            # absence may be a transient walk drop, and a later
+            # re-observation may include the target again, letting
+            # signature comparison confirm. (The 20:21 pinned-CUL
+            # guarantee still stands, but scoped to issued nodes — see
+            # _target_in_fresh_tree; it cannot prove disappearance.)
+            return False
         return HostDesktopService._node_signature(target) != pre_signature
 
     @staticmethod
@@ -5000,9 +5016,11 @@ class HostDesktopService:
         already removed from click_at (DOT 15:29). Without a stable ref
         match the result stays UNVERIFIED, never no_effect (the input
         was sent; the caller returns before _finalize_effect).
-        Unlike _click_confirmed/_key_confirmed there is no
-        "disappearance confirms" rule here: a gone target is simply
-        unconfirmed."""
+        There is no "disappearance confirms" rule anywhere: a gone
+        target is simply unconfirmed (DOT [FINDING] 2026-12-03 20:41
+        withdrew it from _click_confirmed/_key_confirmed too — absence
+        never proves the effect, the target may sit in a
+        silently-dropped walk branch)."""
         if focused_ref is None:
             return False
         nodes = state["nodes"]
@@ -5026,16 +5044,23 @@ class HostDesktopService:
         """A key press is confirmed only by a concrete change to the
         pre-call FOCUSED element. Per-key expectations (Codex #213 wave 7,
         P1 4782114092): Tab moves focus off it; arrows move its caret;
-        Enter/Escape close its dialog (the element disappears) or change
-        its states; a key with no observable effect on it (arrows on an
-        empty box) is UNVERIFIED, never success. Disappearance confirms
-        only on a complete tree (Codex #213 wave 9, P1 4784432253). A
-        change to any OTHER
-        node — or a mere re-indexing — proves nothing (the old global
-        fingerprint confirmed on any tree change). Unknown identity
-        confirms nothing either (DOT [FINDING] 2026-12-03 19:51, P1
-        follow-up): with no object_ref anchor the focused element can
-        be neither found nor proven gone — the check stays unconfirmed."""
+        Enter/Escape close its dialog (the element disappears —
+        UNVERIFIED, absence never confirms) or change its states; a key
+        with no observable effect on it (arrows on an empty box) is
+        UNVERIFIED, never success. Absence NEVER confirms (DOT
+        [FINDING] 2026-12-03 20:41, P1): a focused element missing
+        from the fresh tree may sit in a branch the CUL walk silently
+        dropped — there is no positive proof of walk completeness — so
+        a dialog closed by Enter/Escape stays UNVERIFIED; only a
+        matched ref with a changed signature (or focus moving off it)
+        confirms. The wave-9 complete-tree disappearance rule (Codex
+        #213 wave 9, P1 4784432253) is withdrawn for the same reason.
+        A change to any OTHER node — or a mere re-indexing — proves
+        nothing (the old global fingerprint confirmed on any tree
+        change). Unknown identity confirms nothing either (DOT
+        [FINDING] 2026-12-03 19:51, P1 follow-up): with no object_ref
+        anchor the focused element can be neither found nor proven
+        gone — the check stays unconfirmed."""
         if focused_ref is None:
             # DOT [FINDING] 2026-12-03 19:51 (P1 follow-up): same
             # unknown-identity rule as _click_confirmed — no anchor,
@@ -5047,13 +5072,12 @@ class HostDesktopService:
         assert isinstance(nodes, list)
         target = HostDesktopService._target_in_fresh_tree(nodes, focused_ref)
         if target is None:
-            # Codex #213 wave 9, P1 4784432253: same absence rule as
-            # _click_confirmed — on a truncated tree the focused
-            # element may only be in the dropped tail.
-            # (DOT [FINDING] 2026-12-03 20:21: same pinned-CUL v0.7.62
-            # guarantee as _click_confirmed — see _target_in_fresh_tree;
-            # re-verify it on any CUL re-pin.)
-            return not bool(state.get("truncated"))
+            # DOT [FINDING] 2026-12-03 20:41 (P1): same absence rule
+            # as _click_confirmed — absence NEVER confirms, not even
+            # on a complete tree (the wave-9 rule is withdrawn: no
+            # positive proof of walk completeness). Unverified: the
+            # re-observation keeps polling to the budget.
+            return False
         if "focused" not in target.states:
             return True
         return HostDesktopService._node_signature(target) != pre_signature

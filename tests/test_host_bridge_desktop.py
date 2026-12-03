@@ -2422,23 +2422,13 @@ def test_type_text_focused_refuses_without_unique_focused_node(
 def test_press_key_allowlist_and_verification(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
+    # DOT [FINDING] 2026-12-03 20:41 (P1): the post-action tree must
+    # carry object_refs (CUL always provides them) — a ref-less post
+    # tree can no longer confirm anything, not even via disappearance.
+    # Left moves the caret (5 -> 4) on the SAME node, so the key
+    # confirms via the matched ref + changed signature.
     fake.after_action_tree = [
-        TreeNode(
-            index=0,
-            role="frame",
-            name="Text Editor",
-            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
-        ),
-        TreeNode(
-            index=5,
-            role="text",
-            name="Text",
-            states=("focused", "editable"),
-            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
-            text="hello",
-            caret_offset=4,
-        ),
-        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+        replace(node, caret_offset=4) if node.index == 5 else node for node in _tree_nodes()
     ]
     result = _call(service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
     assert result["verified"] is True
@@ -2520,7 +2510,23 @@ def test_focus_addressed_ops_serialize_per_run(
     # field; a type_text_focused that passed its pre-dispatch check on
     # the normal field must not dispatch after that — its check has to
     # run after the Tab completes, and then it refuses password_field.
-    fake.after_action_tree = _tree_nodes(password_focused=True)
+    # DOT [FINDING] 2026-12-03 20:41 (P1): disappearance no longer
+    # confirms, so the Tab cannot rely on the focused text node being
+    # gone — it confirms here because focus moved off it (its
+    # signature changed) while a password field took focus, so the
+    # type call still refuses password_field.
+    fake.after_action_tree = [
+        replace(node, states=("editable",)) if node.index == 5 else node for node in _tree_nodes()
+    ] + [
+        TreeNode(
+            index=8,
+            role="password text",
+            name="Password",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 400, "height": 40},
+            object_ref=":1.1/org/test/password-8",
+        )
+    ]
     fake.block_on = threading.Event()
     outcomes: dict[str, object] = {}
 
@@ -2590,7 +2596,23 @@ def test_click_serializes_with_type_text_focused_per_run(
     # one run, whichever runs first.
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
     snapshot_id = observed["snapshot_id"]
-    fake.after_action_tree = _tree_nodes(password_focused=True)
+    # DOT [FINDING] 2026-12-03 20:41 (P1): disappearance no longer
+    # confirms, so the click cannot rely on the target being gone —
+    # it confirms here because the click moved focus off the target
+    # (its signature changed) while a password field took focus, so
+    # the type call still refuses password_field.
+    fake.after_action_tree = [
+        replace(node, states=("editable",)) if node.index == 5 else node for node in _tree_nodes()
+    ] + [
+        TreeNode(
+            index=8,
+            role="password text",
+            name="Password",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 400, "height": 40},
+            object_ref=":1.1/org/test/password-8",
+        )
+    ]
     fake.block_on = threading.Event()
     outcomes: dict[str, object] = {}
 
@@ -2851,10 +2873,13 @@ def test_control_serialization_is_per_run_not_global(
     # on window_id only — a click would carry a snapshot_id, and the
     # fake refuses a click whose snapshot a later get_app_state
     # replaced, which is a fake strictness, not a serialization
-    # failure. The press_key confirms at once because its target
-    # vanishes from the post-action tree; activate_window re-observes
-    # with check=True, so it confirms at once too.
-    fake.after_action_tree = _tree_nodes(password_focused=True)
+    # failure. The press_key confirms at once because focus moved
+    # off its target (its signature changed — DOT [FINDING] 2026-12-03
+    # 20:41: disappearance no longer confirms); activate_window
+    # re-observes with check=True, so it confirms at once too.
+    fake.after_action_tree = [
+        replace(node, states=("editable",)) if node.index == 5 else node for node in _tree_nodes()
+    ]
     fake.block_on = threading.Event()
     outcomes: dict[str, object] = {}
 
@@ -2983,7 +3008,12 @@ def test_run_tx_locks_released_after_control_completes(
     # completed transaction (and a refused one, whose entry was created
     # before validation) must release its entry: the map holds only
     # locks of live transactions, never finished runs.
-    fake.after_action_tree = _tree_nodes(password_focused=True)
+    # DOT [FINDING] 2026-12-03 20:41 (P1): disappearance no longer
+    # confirms, so the key confirms here because focus moved off the
+    # target (its signature changed), not because it vanished.
+    fake.after_action_tree = [
+        replace(node, states=("editable",)) if node.index == 5 else node for node in _tree_nodes()
+    ]
     fake.indicator_hide_after_s = 0.1
     for run_id in ("run-1", "run-2", "run-3"):
         result = _call(
@@ -2995,9 +3025,9 @@ def test_run_tx_locks_released_after_control_completes(
         assert isinstance(result, dict)
         assert result["verified"] is True
         assert service._run_tx_locks == {}, f"lock leaked for {run_id}"
-        # The action moved focus to the password field; restore the
+        # The action moved focus off the field; restore the
         # normal tree so the next run's pre-dispatch check sees a
-        # plain focused field instead of refusing password_field.
+        # focused field.
         fake.tree_nodes = _tree_nodes()
     # A refused request (key outside the Q-KEYS allowlist) creates its
     # entry before validation — it must still be released.
@@ -4907,31 +4937,49 @@ def test_press_key_tab_confirmed_when_focus_moves(
     assert result["verified"] is True
 
 
-def test_click_confirmed_when_target_disappears(
+def test_click_unverified_when_target_disappears(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
-    # Codex #213 wave 7, P1 4782114092: a clicked element that is GONE
-    # from the fresh tree (menu item consumed, dialog closed) is a
-    # concrete effect on the target itself — that confirms the click.
+    # DOT [FINDING] 2026-12-03 20:41 (P1): disappearance NEVER
+    # confirms — absence in the fresh tree does not prove the click
+    # landed. There is no positive proof of walk completeness: a read
+    # error can silently drop a branch from the CUL walk
+    # (atspi_tree.rs:441-501) and the adapter's truncated flag
+    # describes collected nodes only (cul_mcp.py:1404-1417), so the
+    # target may sit in a dropped branch instead of being consumed.
+    # (Was: Codex #213 wave 7, P1 4782114092 — a GONE element
+    # confirmed the click; the wave-9 complete-tree guard is withdrawn
+    # with it.) The short token bounds the re-observation budget
+    # (2 s polls).
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
     fake.after_action_tree = [node for node in _tree_nodes() if node.index != 5]
     result = _call(
         service,
         "host.desktop.click",
         {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        token=_token(2.0),
     )
-    assert result["verified"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
 
 
-def test_press_key_enter_confirmed_when_focused_node_disappears(
+def test_press_key_enter_unverified_when_focused_node_disappears(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
-    # Codex #213 wave 7, P1 4782114092, per-key expectation: Enter/Escape
-    # closing a dialog removes the focused element — the target being
-    # gone confirms the key.
+    # DOT [FINDING] 2026-12-03 20:41 (P1, press_key): same as the
+    # click case — Enter/Escape closing a dialog removes the focused
+    # element, but absence never proves the key landed (no positive
+    # proof of walk completeness), so the result stays UNVERIFIED.
+    # The short token bounds the re-observation budget (2 s polls).
     fake.after_action_tree = [node for node in _tree_nodes() if node.index != 5]
-    result = _call(service, "host.desktop.press_key", {"window_id": 1, "key": "Enter"})
-    assert result["verified"] is True
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Enter"},
+        token=_token(2.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
 
 
 def test_type_text_unverified_without_caret_baseline(
@@ -7156,11 +7204,15 @@ def _state_with_nodes(nodes: list[TreeNode], *, truncated: bool) -> dict[str, ob
     return {"nodes": nodes, "truncated": truncated}
 
 
-def test_click_unverified_when_target_absent_on_truncated_tree() -> None:
-    # Codex #213 wave 9, P1 4784432253: absence confirms the click only
-    # in a COMPLETE tree — on a truncated tree the target may sit in
-    # the dropped tail (spill/page read failed), so an ignored click
-    # would confirm from a paging failure alone.
+def test_click_unverified_when_target_absent() -> None:
+    # DOT [FINDING] 2026-12-03 20:41 (P1): absence NEVER confirms —
+    # not on a complete tree either. The wave-9 rule (Codex #213 wave 9,
+    # P1 4784432253: absence confirms only in a COMPLETE tree) is
+    # withdrawn: truncated describes collected nodes only, and a read
+    # error can silently drop a whole branch from the CUL walk
+    # (atspi_tree.rs:441-501), so the target may sit in a dropped
+    # branch instead of being consumed — on a truncated tree AND on a
+    # complete one.
     target = next(node for node in _tree_nodes() if node.index == 5)
     pre_signature = HostDesktopService._node_signature(target)
     nodes = [node for node in _tree_nodes() if node.index != 5]
@@ -7170,7 +7222,7 @@ def test_click_unverified_when_target_absent_on_truncated_tree() -> None:
             ":1.1/org/test/text-5",
             pre_signature,
         )
-        is True
+        is False
     )
     assert (
         HostDesktopService._click_confirmed(
@@ -7206,10 +7258,11 @@ def test_click_confirmed_when_target_present_and_changed_on_truncated_tree() -> 
     )
 
 
-def test_key_unverified_when_focused_node_absent_on_truncated_tree() -> None:
-    # Codex #213 wave 9, P1 4784432253: same absence rule for press_key
-    # (the focused element is gone — on a truncated tree it may only
-    # be in the dropped tail).
+def test_key_unverified_when_focused_node_absent() -> None:
+    # DOT [FINDING] 2026-12-03 20:41 (P1, press_key): same as the
+    # click case — the focused element being gone never confirms the
+    # key, on a complete tree or a truncated one (the wave-9 rule is
+    # withdrawn; see test_click_unverified_when_target_absent).
     target = next(node for node in _tree_nodes() if node.index == 5)
     pre_signature = HostDesktopService._node_signature(target)
     nodes = [node for node in _tree_nodes() if node.index != 5]
@@ -7219,7 +7272,7 @@ def test_key_unverified_when_focused_node_absent_on_truncated_tree() -> None:
             ":1.1/org/test/text-5",
             pre_signature,
         )
-        is True
+        is False
     )
     assert (
         HostDesktopService._key_confirmed(
@@ -7297,20 +7350,16 @@ def test_key_unverified_when_focused_ref_unknown() -> None:
     )
 
 
-def test_click_confirmed_when_target_gone_despite_ref_less_node_at_index() -> None:
-    # DOT [FINDING] 2026-12-03 19:51 (P1 follow-up), case (a): the
-    # target ref is known and NO node in the complete post tree
-    # carries it — the target is gone, so disappearance still
-    # confirms, even though a ref-less node now occupies its old
-    # index. (Honest guard: this passes on the old code too, but via
-    # signature comparison against the ref-less node; after the fix
-    # it confirms via proven disappearance instead.)
-    # DOT [FINDING] 2026-12-03 20:21: the post tree this builds (a
-    # ref-less node) cannot occur from pinned CUL v0.7.62 — every node
-    # it returns carries a non-empty object_ref (guarantee recorded
-    # on _target_in_fresh_tree) — so the branch confirms because the
-    # guarantee excludes ref-less nodes. The test locks the behavior;
-    # this comment records the reliance.
+def test_click_unverified_when_target_gone_despite_ref_less_node_at_index() -> None:
+    # DOT [FINDING] 2026-12-03 20:41 (P1): case (a) of the 19:51
+    # follow-up, re-decided — the target ref is known and NO node in
+    # the complete post tree carries it, but that no longer confirms:
+    # the target may sit in a branch the CUL walk silently dropped
+    # (atspi_tree.rs:441-501), not be consumed. (The 20:21 note still
+    # stands: a ref-less node cannot occur from pinned CUL v0.7.62 —
+    # every node it returns carries a non-empty object_ref — but that
+    # guarantee covers issued nodes only, not walk completeness, so it
+    # cannot rescue disappearance here.)
     target = next(node for node in _tree_nodes() if node.index == 5)
     pre_signature = HostDesktopService._node_signature(target)
     nodes = [
@@ -7323,15 +7372,18 @@ def test_click_confirmed_when_target_gone_despite_ref_less_node_at_index() -> No
             ":1.1/org/test/text-5",
             pre_signature,
         )
-        is True
+        is False
     )
 
 
-def test_click_confirmed_when_different_ref_at_index_still_means_gone() -> None:
-    # Wave 7, P1 4782114092, preserved: a node at the index whose ref
-    # names a DIFFERENT element proves the target is gone — it is
-    # never the target. (Honest guard: passes on the old code too;
-    # the ref-only helper reaches the same None via the ref scan.)
+def test_click_unverified_when_different_ref_at_index() -> None:
+    # DOT [FINDING] 2026-12-03 20:41 (P1): the wave-7 rule's
+    # confirmation outcome is WITHDRAWN. A node at the index whose ref
+    # names a DIFFERENT element proves the node at the index is not
+    # the target — but not that the target is gone: it may sit in a
+    # branch the CUL walk silently dropped (atspi_tree.rs:441-501).
+    # (Was: wave 7, P1 4782114092 — different ref at the index meant
+    # gone, and disappearance confirmed.)
     target = next(node for node in _tree_nodes() if node.index == 5)
     pre_signature = HostDesktopService._node_signature(target)
     nodes = [
@@ -7346,18 +7398,40 @@ def test_click_confirmed_when_different_ref_at_index_still_means_gone() -> None:
             ":1.1/org/test/text-5",
             pre_signature,
         )
-        is True
+        is False
     )
 
 
-def test_click_confirmed_when_target_absent_from_complete_all_ref_tree() -> None:
-    # DOT [FINDING] 2026-12-03 20:21 (control): the pure disappearance
-    # case at unit level — the target is absent by ref, the index slot
-    # is empty, and EVERY node in the complete post tree carries a
-    # ref, so the ref scan is exhaustive and absence proves
-    # disappearance. (Honest guard: passes on 26e2831 too — the 20:21
-    # fix is the pinned-CUL proof, not a behavior change; this test
-    # locks the control the proof relies on.)
+def test_key_unverified_when_different_ref_at_index() -> None:
+    # DOT [FINDING] 2026-12-03 20:41 (P1, press_key): same as the
+    # click case — a different ref at the focused element's old index
+    # proves that node is not the focused element, not that the
+    # focused element is gone.
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [
+        replace(node, object_ref=":1.1/org/test/other-5", states=("editable",))
+        if node.index == 5
+        else node
+        for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+        )
+        is False
+    )
+
+
+def test_click_unverified_when_target_absent_from_complete_all_ref_tree() -> None:
+    # DOT [FINDING] 2026-12-03 20:41 (P1): the 20:21 control,
+    # re-decided — the target is absent by ref, the index slot is
+    # empty, and EVERY node in the complete post tree carries a ref,
+    # and it STILL does not confirm: the pin guarantee covers issued
+    # nodes only, not walk completeness — the target may sit in a
+    # branch the walk silently dropped (atspi_tree.rs:441-501).
     target = next(node for node in _tree_nodes() if node.index == 5)
     pre_signature = HostDesktopService._node_signature(target)
     nodes = [node for node in _tree_nodes() if node.index != 5]
@@ -7368,16 +7442,15 @@ def test_click_confirmed_when_target_absent_from_complete_all_ref_tree() -> None
             ":1.1/org/test/text-5",
             pre_signature,
         )
-        is True
+        is False
     )
 
 
-def test_key_confirmed_when_focused_node_absent_from_complete_all_ref_tree() -> None:
-    # DOT [FINDING] 2026-12-03 20:21 (control): same pure
-    # disappearance case for press_key — the focused node is absent
-    # by ref from a complete all-ref tree, so disappearance confirms
-    # the key. (Honest guard: passes on 26e2831 too, same reason as
-    # the click control above.)
+def test_key_unverified_when_focused_node_absent_from_complete_all_ref_tree() -> None:
+    # DOT [FINDING] 2026-12-03 20:41 (P1, press_key): same as the
+    # click control — the focused node absent by ref from a complete
+    # all-ref tree still does not confirm the key (no positive proof
+    # of walk completeness).
     target = next(node for node in _tree_nodes() if node.index == 5)
     pre_signature = HostDesktopService._node_signature(target)
     nodes = [node for node in _tree_nodes() if node.index != 5]
@@ -7388,7 +7461,7 @@ def test_key_confirmed_when_focused_node_absent_from_complete_all_ref_tree() -> 
             ":1.1/org/test/text-5",
             pre_signature,
         )
-        is True
+        is False
     )
 
 
@@ -8036,7 +8109,14 @@ def test_observe_serializes_with_click_snapshot(
     # observe waits for the control transaction instead of replacing
     # CUL's cached snapshot mid-transaction.
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
-    fake.after_action_tree = [node for node in _tree_nodes() if node.index != 5]
+    # DOT [FINDING] 2026-12-03 20:41 (P1): disappearance no longer
+    # confirms, so this test's click cannot rely on the target being
+    # gone — it confirms here via the target's signature change
+    # instead. (This test is about observe serialization behind the
+    # control transaction, not about disappearance.)
+    fake.after_action_tree = [
+        replace(node, states=("editable",)) if node.index == 5 else node for node in _tree_nodes()
+    ]
     fake.block_on = threading.Event()
     outcomes: dict[str, object] = {}
 
