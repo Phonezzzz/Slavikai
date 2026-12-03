@@ -311,6 +311,10 @@ class FakeBackend:
         # arrive truncated (spill/page read failed) — applied together
         # with after_action_tree so the re-observation sees it.
         self.after_action_truncated: bool = False
+        # DOT [FINDING] 2026-12-03 19:18 (P1 follow-up): the post-action
+        # tree may arrive UNSCOPED — applied together with
+        # after_action_tree so the re-observation sees it.
+        self.after_action_tree_scoped: bool | None = None
         self.after_action_snapshot_id: str | None = None
         self.after_action_window: WindowInfo | None = None
         # Extra fields merged into every action result (U9: a foreign
@@ -484,6 +488,8 @@ class FakeBackend:
         if self.after_action_tree is not None:
             self.tree_nodes = list(self.after_action_tree)
             self.tree_truncated = self.after_action_truncated
+        if self.after_action_tree_scoped is not None:
+            self.tree_scoped = self.after_action_tree_scoped
         if self.after_action_snapshot_id is not None:
             self.snapshot_id = self.after_action_snapshot_id
         if self.after_action_window is not None:
@@ -2093,12 +2099,17 @@ def test_set_text_unverified_when_cul_not_verified(
 
 
 def test_type_text_focused_verified(service: HostDesktopService, fake: FakeBackend) -> None:
+    # DOT [FINDING] 2026-12-03 19:18 (P1 follow-up): the
+    # post-action tree must carry refs — _typed_text_confirmed is
+    # ref-only now, so a ref-less post-tree can never confirm. CUL
+    # always provides refs; the fixture models that.
     fake.after_action_tree = [
         TreeNode(
             index=0,
             role="frame",
             name="Text Editor",
             bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
         ),
         TreeNode(
             index=5,
@@ -2108,8 +2119,14 @@ def test_type_text_focused_verified(service: HostDesktopService, fake: FakeBacke
             bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
             text="hello world",
             caret_offset=11,
+            object_ref=":1.1/org/test/text-5",
         ),
-        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+            object_ref=":1.1/org/test/menubar-7",
+        ),
     ]
     result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": " world"})
     assert result["verified"] is True
@@ -8955,9 +8972,9 @@ def test_type_text_focused_unverified_when_focus_moves_to_matching_node(
 def test_type_text_focused_unverified_when_focus_moves_without_refs(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
-    # Same finding, ref-less backends: no object_ref anywhere — the
-    # index fallback must still bind the confirmation to the ORIGINAL
-    # node (index 5), not the currently focused one (index 6).
+    # Same finding, ref-less backends: no object_ref anywhere — with
+    # the index fallback gone (DOT 19:18, ref-only) there is no stable
+    # match at all, so the result stays UNVERIFIED.
     fake.tree_nodes = [
         TreeNode(
             index=0,
@@ -9026,11 +9043,15 @@ def test_type_text_focused_unverified_when_focus_moves_without_refs(
     assert "effect" not in result
 
 
-def test_type_text_focused_verified_when_focus_stays_without_refs(
+def test_type_text_focused_unverified_when_focus_stays_without_refs(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
-    # Positive control for the index fallback: focus stays on the
-    # original ref-less node and its text becomes the expected text.
+    # DOT [FINDING] 2026-12-03 19:18 (P1 follow-up): the index fallback
+    # is gone — _typed_text_confirmed is ref-only now. A ref-less
+    # backend offers no stable identity, so type_text can never confirm
+    # from it: even when focus stays on the original node and its text
+    # becomes the expected text, the result stays UNVERIFIED (never
+    # no_effect — the input was sent).
     fake.tree_nodes = [
         TreeNode(
             index=0,
@@ -9094,7 +9115,9 @@ def test_type_text_focused_verified_when_focus_stays_without_refs(
         ),
     ]
     result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": " world"})
-    assert result["verified"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
 
 
 def test_stop_prunes_expired_marks_for_dead_runs(
@@ -9197,3 +9220,223 @@ def test_stop_keeps_mark_for_run_with_pending_spawn(
     # surviving the prune while the spawn was pending — is what this
     # test pins.
     assert outcome.get("backend") is backend
+
+
+# --- DOT [FINDING] 2026-12-03 19:18 follow-up to wave 11 (red first) ------
+
+
+def _chrome_only_nodes(*, focused_menu_item: bool = False) -> list[TreeNode]:
+    # Chrome-only tree (has_tree=False): frame + menu item, no content
+    # controls, no object_refs — the accessibility-off shape, and the
+    # shape an unscoped tree can take. The menu item carries a
+    # click-equivalent action so the old code would actually dispatch a
+    # click on it (without the action the old code refuses with
+    # no_atspi_action and the red would be a wrong-error red, not a
+    # dispatch red).
+    states = ("focused",) if focused_menu_item else ()
+    return [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=7,
+            role="menu item",
+            name="File",
+            states=states,
+            bounds={"x": 0, "y": 0, "width": 200, "height": 30},
+            actions=("click",),
+        ),
+    ]
+
+
+def test_click_refuses_unscoped_chrome_only_tree(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 19:18 (P1, window boundary): the wave-11
+    # gate applied only when has_tree — but has_tree=False means
+    # chrome-only nodes, not no nodes. click resolved element_index
+    # against those nodes, and with no object_refs anywhere the
+    # _check_element_identity guard is skipped (observed ref None), so
+    # the old code DISPATCHED a click on a node from an unscoped tree.
+    # Scope is required wherever control uses nodes, regardless of
+    # has_tree.
+    fake.tree_nodes = _chrome_only_nodes()
+    fake.tree_scoped = False
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 7},
+        )
+        == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_press_key_refuses_unscoped_chrome_only_tree(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding: press_key dispatches on the unique focused node of
+    # the pre-dispatch tree and has no editable check to save it — a
+    # focused chrome node in an unscoped tree passed the password check
+    # and the key went out. The old code refused, but with the wrong
+    # error (press_key_requires_tree, the has_tree refusal) instead of
+    # the scope refusal; the scope gate must fire first.
+    fake.tree_nodes = _chrome_only_nodes(focused_menu_item=True)
+    fake.tree_scoped = False
+    assert (
+        _call_error(
+            service,
+            "host.desktop.press_key",
+            {"window_id": 1, "key": "Enter"},
+        )
+        == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "press_key" for entry in fake.calls)
+
+
+def test_set_text_refuses_unscoped_chrome_only_tree(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding: set_text resolves element_index against the
+    # pre-dispatch tree. The old code refused, but with the wrong error
+    # (invalid_params from the editable check — a chrome node is not
+    # editable) instead of the scope refusal; the scope gate must fire
+    # first, before any node-based check.
+    fake.tree_nodes = _chrome_only_nodes()
+    fake.tree_scoped = False
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.set_text",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 7, "text": "new text"},
+        )
+        == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "set_value" for entry in fake.calls)
+
+
+def test_type_text_focused_refuses_unscoped_chrome_only_tree(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding: type_text_focused dispatches on the unique focused
+    # node of the pre-dispatch tree. The old code refused, but with the
+    # wrong error (type_text_requires_tree, the has_tree refusal)
+    # instead of the scope refusal; the scope gate must fire first.
+    fake.tree_nodes = _chrome_only_nodes(focused_menu_item=True)
+    fake.tree_scoped = False
+    assert (
+        _call_error(
+            service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "x"},
+        )
+        == "tree_not_scoped"
+    )
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_click_dispatches_on_scoped_chrome_only_tree(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Positive control (guard, passes on the old code too): a SCOPED
+    # chrome-only tree still dispatches — the gate refuses unscoped
+    # trees, not chrome-only ones.
+    fake.tree_nodes = _chrome_only_nodes()
+    fake.tree_scoped = True
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 7},
+    )
+    assert result["ok"] is True
+    assert any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_click_unverified_when_reobservation_tree_unscoped(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 19:18 (P1, window boundary, second
+    # half): _reobserve confirmed target disappearance from whatever
+    # tree the fresh read returned. Here the target disappears AND the
+    # post-action tree is unscoped — disappearance in an unscoped tree
+    # proves nothing about the requested window, so the effect stays
+    # UNVERIFIED (never no_effect — the click was sent). The old code
+    # confirmed verified: true from the disappearance alone.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [node for node in _tree_nodes() if node.index != 5]
+    fake.after_action_tree_scoped = False
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_activate_window_confirms_when_reobservation_tree_unscoped(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Guard (passes on the old code too): activate_window's
+    # re-observation check consults no nodes (window focus only), so
+    # the _reobserve scope cutoff must not block it — an unscoped
+    # post-action tree still confirms the activation.
+    fake.after_action_tree_scoped = False
+    result = _call(service, "host.desktop.activate_window", {"window_id": 1})
+    assert result["verified"] is True
+
+
+def test_type_text_focused_unverified_when_post_tree_refs_missing(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 19:18 (P1, text confirmation):
+    # _typed_text_confirmed fell back to the positional index when no
+    # stable ref was available — the same proof defect already removed
+    # from click_at (DOT 15:29). Here the pre-call node HAS a ref, but
+    # the post-action tree carries no refs at all and the node at the
+    # pre-call index holds exactly the expected text: the old code
+    # confirmed via the index fallback, but without a stable match the
+    # result stays UNVERIFIED (never no_effect — the input was sent).
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("editable",),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello world",
+            caret_offset=11,
+        ),
+        TreeNode(
+            index=6,
+            role="text",
+            name="Second",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="second",
+            caret_offset=2,
+        ),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+        ),
+    ]
+    result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": " world"})
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result

@@ -3391,12 +3391,14 @@ class HostDesktopService:
         *,
         window_id: int | None,
         require_portal: bool,
+        require_tree_scope: bool = False,
     ) -> tuple[WindowInfo, dict[str, object]]:
         """Shared pre-dispatch gate (schema §4.4/§4.7, gates 1/6).
 
         Order: run stop -> fresh window -> elevation -> allowlist ->
         portal route (gate 1) -> fresh tree (password/focus baseline,
-        tree scope: an unscoped content tree is refused).
+        tree scope: an unscoped tree is refused wherever control
+        consults nodes (require_tree_scope per call site).
         Every check is fresh, immediately before the call (gate 2's
         achievable half: the post-grant re-check is impossible via MCP,
         so the pre-dispatch checks are the last ones before the call;
@@ -3433,19 +3435,24 @@ class HostDesktopService:
             app_id=window.app_id,
             window_id=window.window_id,
         )
-        if state.get("has_tree") and not state.get("tree_scoped"):
-            # Codex #213 wave 11, P1 4787993784: the tree_scoped flag
-            # was stored but never checked — click/set_text resolved
+        if (state.get("has_tree") or require_tree_scope) and not state.get("tree_scoped"):
+            # Codex #213 wave 11, P1 4787993784 + DOT [FINDING]
+            # 2026-12-03 19:18 (P1 follow-up): the tree_scoped flag was
+            # stored but never checked — click/set_text resolved
             # element_index against whatever tree this returned, so a
             # tree carrying another window's nodes passed the checks
             # run for the REQUESTED window. A tree the backend does
             # not scope to the requested window is refused before ANY
-            # control dispatch. Reads are unaffected (observe keeps
-            # returning unscoped trees), and a call with no content
-            # tree (visual-only click_at, activate_window on a
-            # chrome-only tree) has no tree to scope — the refusal
-            # applies only where a tree is consulted for a dispatch
-            # decision.
+            # control dispatch that consults nodes. Reads are unaffected
+            # (observe keeps returning unscoped trees). The wave-11
+            # gate applied only when the tree carried content, but
+            # has_tree=False means chrome-only nodes, not no nodes:
+            # a chrome-only tree still carries nodes (frame, menu bar,
+            # menu item) that semantic commands resolve targets from,
+            # so scope is required wherever control uses nodes,
+            # regardless of has_tree. Ops that consult no tree keep
+            # the has_tree-only gate: visual-only click_at (coordinates,
+            # no tree consulted) and activate_window (window_id only).
             raise DesktopError(
                 "tree_not_scoped",
                 f"the accessibility tree is not scoped to window "
@@ -3764,6 +3771,7 @@ class HostDesktopService:
         app_id: str | None,
         window_id: int,
         check: typing.Callable[[dict[str, object]], bool],
+        require_scoped_tree: bool = True,
     ) -> tuple[bool, bool, dict[str, object] | None]:
         """Post-action re-observation (§4.9): poll the target app's
         state until ``check`` holds, the budget (90 s, bounded by the
@@ -3771,7 +3779,21 @@ class HostDesktopService:
 
         Returns (confirmed, window_changed, last_state). A window
         change is a safety event (the run stops); an unconfirmed effect
-        with the window unchanged is UNVERIFIED, never success."""
+        with the window unchanged is UNVERIFIED, never success.
+
+        A fresh state whose tree is not scoped to the requested window
+        never confirms anything (require_scoped_tree, DOT [FINDING]
+        2026-12-03 19:18): its nodes may belong to another window, so
+        target disappearance (or any node-based change) in it proves
+        nothing about the requested window. Such a poll returns
+        UNVERIFIED at once — scope mismatch is a property of the
+        window/backend pairing, not a transient read failure, so
+        polling to the budget would hold the run's transaction lock
+        for up to 90 s for an outcome already determined. Callers
+        whose check consults no nodes (activate_window: the check is
+        trivially True, window focus only) pass
+        require_scoped_tree=False.
+        """
         budget = min(REOBSERVE_BUDGET_S, token.remaining_s)
         deadline = time.monotonic() + budget
         last_state: dict[str, object] | None = None
@@ -3803,6 +3825,19 @@ class HostDesktopService:
                     return False, True, state
                 if window.window_id != window_id or not window.focused:
                     return False, True, state
+                if require_scoped_tree and not state.get("tree_scoped"):
+                    # DOT [FINDING] 2026-12-03 19:18 (P1 follow-up to
+                    # wave 11): an unscoped tree must not confirm
+                    # anything — its nodes may belong to another window,
+                    # so target disappearance (or any node-based change)
+                    # in it proves nothing about the requested window.
+                    # Return UNVERIFIED at once (see the docstring):
+                    # the window-change check above still fires on
+                    # unscoped states — the window field is verified to
+                    # be the requested window by _read_app_state
+                    # (window_mismatch), so focus loss stays a safety
+                    # event even when the tree cannot be trusted.
+                    return False, False, state
                 if check(state):
                     return True, False, state
             if time.monotonic() >= deadline:
@@ -3837,7 +3872,12 @@ class HostDesktopService:
             raise _invalid_params("params.window_id is required")
         window_id = _int_param(params, "window_id", default=0, minimum=1, maximum=2**31 - 1)
         window, _state = self._pre_dispatch(
-            token, principal_id, run_id, window_id=window_id, require_portal=False
+            token,
+            principal_id,
+            run_id,
+            window_id=window_id,
+            require_portal=False,
+            require_tree_scope=False,
         )
         backend = self._backend_for(principal_id, run_id, for_control=True)
         baseline = self._check_indicator(backend, token, op="activate_window")
@@ -3867,6 +3907,11 @@ class HostDesktopService:
             app_id=window.app_id,
             window_id=window.window_id,
             check=lambda state: True,
+            # No tree-scope cutoff here: this check consults no nodes
+            # (window focus only), so an unscoped tree cannot
+            # mis-confirm it — DOT [FINDING] 2026-12-03 19:18 scopes
+            # the cutoff to node-based confirmations.
+            require_scoped_tree=False,
         )
         if window_changed or not confirmed:
             self._fail_window_changed(principal_id, run_id, "activate_window")
@@ -3914,7 +3959,12 @@ class HostDesktopService:
             raise _invalid_params("params.snapshot_id is required")
         _app_id, window_id = self._check_snapshot(snapshot_id)
         window, pre_state = self._pre_dispatch(
-            token, principal_id, run_id, window_id=window_id, require_portal=False
+            token,
+            principal_id,
+            run_id,
+            window_id=window_id,
+            require_portal=False,
+            require_tree_scope=True,
         )
         target = self._target_node(pre_state, element_index, "click")
         self._check_element_identity(snapshot_id, element_index, target)
@@ -4076,7 +4126,12 @@ class HostDesktopService:
         screen_x = round(x / meta.scale)
         screen_y = round(y / meta.scale)
         window, pre_state = self._pre_dispatch(
-            token, principal_id, run_id, window_id=window_id, require_portal=True
+            token,
+            principal_id,
+            run_id,
+            window_id=window_id,
+            require_portal=True,
+            require_tree_scope=False,
         )
         # Geometry binding (Codex #213 wave 1, P1 4764730588): the
         # mapped point is only valid for the window geometry the
@@ -4319,7 +4374,12 @@ class HostDesktopService:
             raise _invalid_params("params.text is required")
         _app_id, window_id = self._check_snapshot(snapshot_id)
         window, pre_state = self._pre_dispatch(
-            token, principal_id, run_id, window_id=window_id, require_portal=False
+            token,
+            principal_id,
+            run_id,
+            window_id=window_id,
+            require_portal=False,
+            require_tree_scope=True,
         )
         target = self._target_node(pre_state, element_index, "set_text")
         self._check_element_identity(snapshot_id, element_index, target)
@@ -4422,7 +4482,12 @@ class HostDesktopService:
         if text is None or not text:
             raise _invalid_params("params.text is required and must be non-empty")
         window, pre_state = self._pre_dispatch(
-            token, principal_id, run_id, window_id=window_id, require_portal=True
+            token,
+            principal_id,
+            run_id,
+            window_id=window_id,
+            require_portal=True,
+            require_tree_scope=True,
         )
         if not pre_state.get("has_tree"):
             # Gate 6 / §4.10 p.1: text input without a tree is forbidden.
@@ -4443,14 +4508,19 @@ class HostDesktopService:
             raise _invalid_params(f"the focused element (role {focused.role!r}) is not editable")
         pre_text = focused.text
         pre_caret = focused.caret_offset
-        # Codex #213 wave 11, P1 4787993793: the confirmation below
-        # must compare against THIS node — _typed_text_confirmed used
-        # to check only the CURRENT focused node, so a focus move to
+        # Codex #213 wave 11, P1 4787993793 + DOT [FINDING]
+        # 2026-12-03 19:18 (P1 follow-up): the confirmation below must
+        # compare against THIS node — _typed_text_confirmed used to
+        # check only the CURRENT focused node, so a focus move to
         # another editable node already holding the expected text
-        # confirmed ignored input. Bind the pre-call identity (ref +
-        # index fallback, as _key_confirmed does).
+        # confirmed ignored input. Bind the pre-call identity by
+        # object_ref ONLY: the positional index never substitutes for
+        # identity (an index between snapshots does not certify the
+        # same node — the same proof defect already removed from
+        # click_at, DOT 15:29), so a ref-less post-tree can never
+        # confirm type_text: without a stable ref match the result
+        # stays UNVERIFIED, never no_effect.
         pre_focused_ref = focused.object_ref
-        pre_focused_index = focused.index
         backend = self._backend_for(principal_id, run_id, for_control=True)
         baseline = self._check_indicator(backend, token, op="type_text")
         projection = self._build_effect_projection(
@@ -4482,9 +4552,7 @@ class HostDesktopService:
             run_id,
             app_id=window.app_id,
             window_id=window.window_id,
-            check=lambda state: self._typed_text_confirmed(
-                state, expected_text, pre_focused_ref, pre_focused_index
-            ),
+            check=lambda state: self._typed_text_confirmed(state, expected_text, pre_focused_ref),
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "type_text_focused")
@@ -4539,7 +4607,12 @@ class HostDesktopService:
                 f"({sorted(KEY_ALLOWLIST)}); no modifiers, no system shortcuts, no character keys",
             )
         window, pre_state = self._pre_dispatch(
-            token, principal_id, run_id, window_id=window_id, require_portal=True
+            token,
+            principal_id,
+            run_id,
+            window_id=window_id,
+            require_portal=True,
+            require_tree_scope=True,
         )
         if not pre_state.get("has_tree"):
             raise DesktopError(
@@ -4665,6 +4738,17 @@ class HostDesktopService:
         refs (CUL always provides one). A node at the index whose ref
         names a DIFFERENT element proves the target is gone — it is
         never the target (Codex #213 wave 7, P1 4782114092).
+
+        Residual (DOT [FINDING] 2026-12-03 19:18, P1 follow-up): the
+        index fallback is the same proof defect already removed from
+        click_at (DOT 15:29) and from _typed_text_confirmed (ref-only
+        since this commit) — an index between snapshots does not
+        certify the same node. It remains ONLY for _click_confirmed
+        and _key_confirmed, which still resolve through this helper;
+        their fallback use is a recorded residual for DOT to weigh,
+        not a fix in this commit. (Same class as the recorded
+        _text_matches residual: set_text confirmation by
+        element_index alone.)
         """
         if target_ref is not None:
             for node in nodes:
@@ -4838,7 +4922,6 @@ class HostDesktopService:
         state: dict[str, object],
         expected_text: str | None,
         focused_ref: str | None,
-        focused_index: int,
     ) -> bool:
         """Exact-match confirmation only, bound to the PRE-call focused
         node. With no caret baseline the exact expected text cannot be
@@ -4849,22 +4932,28 @@ class HostDesktopService:
         node's: if focus moved after dispatch to another editable node
         already holding the expected text, the ignored input would
         otherwise confirm from that node's text (Codex #213 wave 11,
-        P1 4787993793) — so the target is resolved by object_ref
-        (index fallback for ref-less backends, as _key_confirmed
-        does), and a missing or different target is UNVERIFIED.
+        P1 4787993793) — so the target is resolved by object_ref ONLY
+        (DOT [FINDING] 2026-12-03 19:18, P1 follow-up): the positional
+        index never substitutes for identity — an index between
+        snapshots does not certify the same node, the same proof defect
+        already removed from click_at (DOT 15:29). Without a stable ref
+        match the result stays UNVERIFIED, never no_effect (the input
+        was sent; the caller returns before _finalize_effect).
         Unlike _click_confirmed/_key_confirmed there is no
         "disappearance confirms" rule here: a gone target is simply
         unconfirmed."""
+        if focused_ref is None:
+            return False
         nodes = state["nodes"]
         assert isinstance(nodes, list)
-        target = HostDesktopService._target_in_fresh_tree(nodes, focused_ref, focused_index)
-        if target is None:
-            return False
-        text = target.text if target.text is not None else target.value
-        if text is None:
-            return False
-        if expected_text is not None:
-            return text == expected_text
+        for node in nodes:
+            if isinstance(node, TreeNode) and node.object_ref == focused_ref:
+                text = node.text if node.text is not None else node.value
+                if text is None:
+                    return False
+                if expected_text is not None:
+                    return text == expected_text
+                return False
         return False
 
     @staticmethod
