@@ -89,9 +89,12 @@ check`` uses per worktree. Roots live in a throwaway directory under
 
 from __future__ import annotations
 
+import ast
 import configparser
+import ctypes
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -1129,8 +1132,13 @@ def af_inet():
 
 def mmap_wx():
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.munmap.restype = ctypes.c_int
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     addr = libc.mmap(None, 4096, 0x1 | 0x2 | 0x4, 0x22, -1, 0)
-    if addr in (None, -1):
+    if addr is None or addr == ctypes.c_void_p(-1).value:
         raise OSError(ctypes.get_errno(), "mmap failed")
     libc.munmap(addr, 4096)
     return "mapped"
@@ -1503,6 +1511,56 @@ def test_af_inet_socket_is_refused(
     assert behavioural["af_inet"].startswith("refused:"), behavioural
 
 
+def _extract_helper_function(name: str) -> Any:
+    """Compile one probe function out of the _BEHAVIOURAL_HELPER source.
+
+    The behavioural probes live as source text (the helper runs as a
+    separate script under systemd-run), so a unit test cannot import
+    them — extract the function definition and exec it in isolation.
+    """
+    tree = ast.parse(_BEHAVIOURAL_HELPER)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            module = ast.Module(body=[node], type_ignores=[])
+            namespace: dict[str, object] = {"ctypes": ctypes}
+            exec(compile(module, "<behavioural-helper>", "exec"), namespace)
+            return namespace[name]
+    raise AssertionError(f"probe {name!r} not found in _BEHAVIOURAL_HELPER")
+
+
+def _rwx_anonymous_ranges() -> set[tuple[int, int]]:
+    """Anonymous rwx mappings of this process (the mmap_wx shape).
+
+    mmap_wx maps PROT_READ|PROT_WRITE|PROT_EXEC anonymously; a leaked
+    mapping shows up here as an extra rwxp range with no pathname.
+    """
+    ranges: set[tuple[int, int]] = set()
+    with open("/proc/self/maps", encoding="utf-8") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) == 5 and parts[1] == "rwxp":
+                start, _, end = parts[0].partition("-")
+                ranges.add((int(start, 16), int(end, 16)))
+    return ranges
+
+
+def test_mmap_wx_unmaps_the_mapping_it_created() -> None:
+    """MergeStorm #212 finding 1: mmap_wx must unmap what it mapped.
+
+    Without restype/argtypes ctypes truncates the 64-bit mmap address
+    to a C int, so munmap runs on a truncated address: the mapping
+    leaks (and munmap can hit the wrong region). The probe must set
+    restype=c_void_p / argtypes like compat_getpid does.
+    """
+    try:
+        before = _rwx_anonymous_ranges()
+    except OSError:
+        pytest.skip("no /proc/self/maps on this platform")
+    mmap_wx = _extract_helper_function("mmap_wx")
+    assert mmap_wx() == "mapped"
+    assert _rwx_anonymous_ranges() == before, "mmap_wx leaked its mapping"
+
+
 def test_writable_executable_mmap_is_refused(
     behavioural: dict[str, str], behavioural_baseline: dict[str, str]
 ) -> None:
@@ -1591,6 +1649,27 @@ def test_syscall_filter_blocks_mount_outside_system_service(
     assert behavioural["syscall_mount"] == "killed:31", behavioural
 
 
+def test_compat_probe_skips_when_baseline_probe_fails() -> None:
+    """MergeStorm #212 finding 2: a failed baseline compat probe skips, not fails.
+
+    On ARM64 the baseline gets SIGILL; without IA32 emulation int 0x80
+    has nothing to land on — either way the baseline cannot report
+    ok:pid=, so the test must skip instead of going red.
+    """
+    baseline = {"compat_getpid": "killed:4"}
+    with pytest.raises(pytest.skip.Exception):
+        test_native_arch_only_blocks_compat_syscall({}, baseline)
+
+
+def test_compat_probe_skips_on_non_x86(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MergeStorm #212 finding 2: the compat probe is x86-64 only."""
+    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    baseline = {"compat_getpid": "ok:pid=123"}
+    behavioural = {"compat_getpid": "killed:31"}
+    with pytest.raises(pytest.skip.Exception):
+        test_native_arch_only_blocks_compat_syscall(behavioural, baseline)
+
+
 def test_native_arch_only_blocks_compat_syscall(
     behavioural: dict[str, str], behavioural_baseline: dict[str, str]
 ) -> None:
@@ -1601,7 +1680,17 @@ def test_native_arch_only_blocks_compat_syscall(
     mapped PROT_READ|PROT_EXEC (never from a writable mapping: a W->X
     transition is blocked by MemoryDenyWriteExecute with EACCES before
     the compat syscall is reached — verified 2026-11-30).
+
+    MergeStorm #212 finding 2: the compat probe is x86 machine code,
+    so this test is x86-64 only — on ARM64 the baseline gets SIGILL,
+    and without IA32 emulation int 0x80 has nothing to land on. Skip
+    when the machine is not x86-64, and skip when the baseline compat
+    probe itself did not succeed, instead of going red.
     """
+    if platform.machine() not in ("x86_64", "AMD64"):
+        pytest.skip("compat probe is x86-64 only")
+    if not behavioural_baseline.get("compat_getpid", "").startswith("ok:pid="):
+        pytest.skip("baseline compat probe did not succeed")
     assert behavioural_baseline["compat_getpid"].startswith("ok:pid="), behavioural_baseline
     assert behavioural["compat_getpid"] == "killed:31", behavioural
 
