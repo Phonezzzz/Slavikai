@@ -1420,7 +1420,12 @@ class HostDesktopService:
         self._effect_emitter = emitter
 
     def _backend_for(
-        self, principal_id: str | None, run_id: str | None, *, for_control: bool = False
+        self,
+        principal_id: str | None,
+        run_id: str | None,
+        *,
+        for_control: bool = False,
+        token: CancelToken | None = None,
     ) -> DesktopBackend:
         """The run's CUL backend; spawn a fresh process on first use.
 
@@ -1433,7 +1438,14 @@ class HostDesktopService:
         and the live-backend cap count reservations), the process is
         spawned with no lock held, and at publish the stopped state is
         re-checked atomically — a STOP that landed mid-spawn refuses
-        the fresh backend instead of publishing it. A concurrent spawn
+        the fresh backend instead of publishing it. The spawn carries
+        the request's CancelToken (Codex #213 wave 13, P2 4791390036):
+        a spawn used to wait a fresh 30 s beside the request deadline,
+        so a request whose deadline already fired still forked a CUL
+        process and handshook while the daemon had answered
+        request_timeout — the token is passed through from every
+        call site that has one, and spawn() refuses a cancelled
+        token before the exec. A concurrent spawn
         for the same run publishes exactly one backend; the duplicate
         is stopped. Read paths (observe/list_windows/screenshot) keep
         working on a stopped run — they can only read, and the
@@ -1585,7 +1597,7 @@ class HostDesktopService:
                     )
                 self._pre_spawn_backends.add(spawned)
             try:
-                spawned.spawn(for_read=not for_control)
+                spawned.spawn(for_read=not for_control, token=token)
             except Exception:
                 with self._lock:
                     self._discard_pending(run_key)
@@ -2475,7 +2487,7 @@ class HostDesktopService:
                 self._recovery_backends.add(backend)
                 self._reserve_spawn_locked()
             try:
-                backend.spawn(for_read=True)
+                backend.spawn(for_read=True, token=token)
                 # The spawn ran after the check: a shutdown may have landed
                 # between them (stop() on the unspawned backend is a no-op,
                 # and spawn() after stop() restarts) — re-check before the
@@ -2656,7 +2668,7 @@ class HostDesktopService:
     def list_windows(
         self, token: CancelToken, *, principal_id: str | None, run_id: str | None
     ) -> dict[str, object]:
-        backend = self._backend_for(principal_id, run_id)
+        backend = self._backend_for(principal_id, run_id, token=token)
         windows = backend.list_windows(token=token)
         # Codex #213 wave 3, P2 4765426228: the unbounded list exceeds the
         # 64 KiB bridge frame with many windows or long titles, and the
@@ -2674,7 +2686,7 @@ class HostDesktopService:
     def focused_window(
         self, token: CancelToken, *, principal_id: str | None, run_id: str | None
     ) -> dict[str, object]:
-        backend = self._backend_for(principal_id, run_id)
+        backend = self._backend_for(principal_id, run_id, token=token)
         window = backend.focused_window(token=token)
         # Codex #213 wave 5, P2 4780801533: the single-window answer
         # must be bounded like list_windows — a verbatim title could
@@ -2709,7 +2721,7 @@ class HostDesktopService:
                 )
             if full_desktop and window_id is not None:
                 raise _invalid_params("screenshot with full_desktop=true takes no window_id")
-        backend = self._backend_for(principal_id, run_id)
+        backend = self._backend_for(principal_id, run_id, token=token)
         # Geometry binding (Codex #213 wave 4, P1 4780436809; wave 5,
         # DOT residual PD-005): the bounds must be read on BOTH sides
         # of the capture. Reading them only after the shot stored NEW
@@ -2727,11 +2739,28 @@ class HostDesktopService:
             window_id=window_id, full_screen=(full_desktop or full_screen), token=token
         )
         post_bounds = _read_capture_bounds(backend, token)
+        # Codex #213 wave 13, P2 4791390063: the moved refusal is
+        # scoped to the target window ONLY when the frame is cropped
+        # to it — the pixels show the target window alone, so another
+        # window moving mid-capture cannot corrupt them. A
+        # full-desktop / full-screen frame shows every window, so ANY
+        # window moving still refuses it. The condition is expressed in
+        # terms of the returned frame (cropped_to_window), not the
+        # request flags alone: only the backend knows whether the frame
+        # it returned is actually cropped. A cropped frame with no
+        # target window cannot arise from the pinned backend (it crops
+        # only to a requested window) and falls back to all-windows
+        # here. The target window itself moving still refuses a cropped
+        # frame, and a window absent from one side still refuses
+        # nothing (a single measurement never bound its pixels — it
+        # just drops out of bounds_two_sided below).
+        cropped_to_target = bool(shot.get("cropped_to_window", False)) and window_id is not None
         if pre_bounds and post_bounds:
             moved = [
                 wid
                 for wid in pre_bounds.keys() & post_bounds.keys()
                 if pre_bounds[wid] != post_bounds[wid]
+                and (not cropped_to_target or wid == window_id)
             ]
             if moved:
                 raise DesktopError(
@@ -3221,7 +3250,7 @@ class HostDesktopService:
 
         Only ever called for the TARGET app/window (gate 3: no tree or
         observation of non-target apps)."""
-        backend = self._backend_for(principal_id, run_id)
+        backend = self._backend_for(principal_id, run_id, token=token)
         raw = backend.get_app_state(
             app_id=app_id,
             pid=pid,
@@ -3420,7 +3449,7 @@ class HostDesktopService:
     ) -> WindowInfo:
         """Fresh window list; the target must be present and identified
         by id. A window that is not in the fresh list is refused."""
-        backend = self._backend_for(principal_id, run_id)
+        backend = self._backend_for(principal_id, run_id, token=token)
         if window_id is not None:
             for window in backend.list_windows(token=token):
                 if window.window_id == window_id:
@@ -3930,7 +3959,7 @@ class HostDesktopService:
             require_portal=False,
             require_tree_scope=False,
         )
-        backend = self._backend_for(principal_id, run_id, for_control=True)
+        backend = self._backend_for(principal_id, run_id, for_control=True, token=token)
         baseline = self._check_indicator(backend, token, op="activate_window")
         projection = self._build_effect_projection(
             kind="desktop.window",
@@ -4044,7 +4073,7 @@ class HostDesktopService:
         # the fresh snapshot id is the consistent pair — and the effect
         # records it.
         pre_snapshot_id = str(pre_state.get("snapshot_id", "") or "")
-        backend = self._backend_for(principal_id, run_id, for_control=True)
+        backend = self._backend_for(principal_id, run_id, for_control=True, token=token)
         baseline = self._check_indicator(backend, token, op="click")
         projection = self._build_effect_projection(
             kind="desktop.action",
@@ -4268,7 +4297,7 @@ class HostDesktopService:
         # unverified. This replaces the 14:37 pre_focus_known flag,
         # which any node under the point could set.
         pre_point_ref = pre_point_node.object_ref if pre_point_node is not None else None
-        backend = self._backend_for(principal_id, run_id, for_control=True)
+        backend = self._backend_for(principal_id, run_id, for_control=True, token=token)
         baseline = self._check_indicator(backend, token, op="click")
         projection = self._build_effect_projection(
             kind="desktop.click",
@@ -4462,7 +4491,7 @@ class HostDesktopService:
         # the fresh snapshot id is the consistent pair — and the effect
         # records it.
         pre_snapshot_id = str(pre_state.get("snapshot_id", "") or "")
-        backend = self._backend_for(principal_id, run_id, for_control=True)
+        backend = self._backend_for(principal_id, run_id, for_control=True, token=token)
         baseline = self._check_indicator(backend, token, op="set_text")
         projection = self._build_effect_projection(
             kind="desktop.type",
@@ -4583,7 +4612,7 @@ class HostDesktopService:
         # confirm type_text: without a stable ref match the result
         # stays UNVERIFIED, never no_effect.
         pre_focused_ref = focused.object_ref
-        backend = self._backend_for(principal_id, run_id, for_control=True)
+        backend = self._backend_for(principal_id, run_id, for_control=True, token=token)
         baseline = self._check_indicator(backend, token, op="type_text")
         projection = self._build_effect_projection(
             kind="desktop.type",
@@ -4692,7 +4721,15 @@ class HostDesktopService:
                 "password field is a hard deny (test A19)",
             )
         pre_signature = self._node_signature(focused)
-        backend = self._backend_for(principal_id, run_id, for_control=True)
+        # Codex #213 wave 13, P2 4791390053: Delete's only observable
+        # effect is the text change, and the signature above cannot see
+        # it (names/text are excluded on purpose). Capture the pre-text
+        # for the ref-bound text postcondition in _key_confirmed (both
+        # fields, mirroring _text_matches): it is held in memory for
+        # the comparison only and never reaches the effect journal —
+        # the projection below records window/app/key only.
+        pre_text = focused.text if focused.text is not None else focused.value
+        backend = self._backend_for(principal_id, run_id, for_control=True, token=token)
         baseline = self._check_indicator(backend, token, op="press_key")
         projection = self._build_effect_projection(
             kind="desktop.key",
@@ -4722,6 +4759,8 @@ class HostDesktopService:
                 state,
                 focused.object_ref,
                 pre_signature,
+                key=key,
+                pre_text=pre_text,
             ),
         )
         if window_changed:
@@ -4771,13 +4810,18 @@ class HostDesktopService:
     @staticmethod
     def _node_signature(node: TreeNode) -> tuple[object, ...]:
         """Stable identity of ONE node for confirmation: role, bounds,
-        states and caret — everything about this element that a control
-        action can observably change. The volatile ``node.index`` is
-        deliberately excluded: indices float between snapshots (live A2
-        2026-12-02: 17 vs 9 tab panels), so an index change alone proves
-        nothing about the target (Codex #213 wave 7, P1 4782114092).
-        Names/text are excluded on purpose (they can carry sensitive
-        content)."""
+        states and caret — everything EXCEPT text about this element
+        that a control action can observably change. The volatile
+        ``node.index`` is deliberately excluded: indices float between
+        snapshots (live A2 2026-12-02: 17 vs 9 tab panels), so an index
+        change alone proves nothing about the target (Codex #213 wave 7,
+        P1 4782114092). Names/text are excluded on purpose (they can
+        carry sensitive content) — so a text change is invisible to
+        this signature: Delete's only observable effect in an editable
+        field is a text change, and press_key confirms it through a
+        separate in-memory text postcondition bound to the same
+        object_ref (Codex #213 wave 13, P2 4791390053), never through
+        this signature and never in the effect journal."""
         bounds = node.bounds
         return (
             node.role,
@@ -5091,6 +5135,9 @@ class HostDesktopService:
         state: dict[str, object],
         focused_ref: str | None,
         pre_signature: tuple[object, ...],
+        *,
+        key: str | None = None,
+        pre_text: str | None = None,
     ) -> bool:
         """A key press is confirmed only by a concrete change to the
         pre-call FOCUSED element. Per-key expectations (Codex #213 wave 7,
@@ -5111,7 +5158,16 @@ class HostDesktopService:
         change). Unknown identity confirms nothing either (DOT
         [FINDING] 2026-12-03 19:51, P1 follow-up): with no object_ref
         anchor the focused element can be neither found nor proven
-        gone — the check stays unconfirmed."""
+        gone — the check stays unconfirmed. Delete is the one exception
+        to the signature path (Codex #213 wave 13, P2 4791390053): its
+        only observable effect in an editable field is the text change,
+        which the signature cannot see (names/text are excluded from it
+        on purpose) — so for Delete only, a ref-bound text change on
+        the same editable node also confirms. Every other allowlisted
+        key has a signature-visible effect (Backspace/Enter/arrows move
+        the caret, Tab moves focus, Escape closes a dialog), so they
+        never reach the text check. The pre-text is compared in memory
+        only; no field contents reach the effect journal."""
         if focused_ref is None:
             # DOT [FINDING] 2026-12-03 19:51 (P1 follow-up): same
             # unknown-identity rule as _click_confirmed — no anchor,
@@ -5131,7 +5187,25 @@ class HostDesktopService:
             return False
         if "focused" not in target.states:
             return True
-        return HostDesktopService._node_signature(target) != pre_signature
+        if HostDesktopService._node_signature(target) != pre_signature:
+            return True
+        # Codex #213 wave 13, P2 4791390053: Delete's only observable
+        # effect in an editable field is the text change — the
+        # signature above cannot see it (names/text are excluded from
+        # it on purpose, they can carry sensitive content). Confirm on
+        # a ref-bound text change, Delete only, on the SAME editable
+        # node the key was sent to: the target was resolved by
+        # object_ref above, so a change on any other node cannot
+        # confirm. Without a pre-text baseline (the node reported
+        # neither text nor value) there is nothing to compare against,
+        # and a Delete that changed nothing (end-of-text) stays
+        # unverified. The comparison is in memory only — no field
+        # contents reach the effect journal.
+        if key == "Delete" and pre_text is not None and _is_editable_node(target):
+            post_text = target.text if target.text is not None else target.value
+            if post_text is not None and post_text != pre_text:
+                return True
+        return False
 
     @staticmethod
     def _point_in_bounds(x: int, y: int, bounds: dict[str, int]) -> bool:

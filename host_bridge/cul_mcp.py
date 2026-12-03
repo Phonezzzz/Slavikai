@@ -556,6 +556,27 @@ class CulMcpBackend(DesktopBackend):
                 self._stderr_chars = 0
                 self._next_id = 0
                 verified_fd = self._open_verified_binary()
+                # Codex #213 wave 13, P2 4791390036: the same
+                # pre-fork cancellation for the request token, beside
+                # the stopped check above and under the same lock. A
+                # spawn used to get token=None — a fresh 30 s wait
+                # beside the request deadline — so a request whose
+                # deadline already fired still forked a CUL process
+                # and handshook while the daemon had answered
+                # request_timeout. The token is threaded through
+                # _backend_for from every call site that has one; a
+                # cancelled token refuses here, before the exec, and
+                # the verified fd is closed like in the stopped
+                # branch. The handshake below already honors the
+                # token (a 0 s budget for an expired one), so this
+                # check closes the fork gap only — a token that fires
+                # mid-handshake is still caught there.
+                if token is not None:
+                    try:
+                        token.check()
+                    except RequestTimeoutError:
+                        os.close(verified_fd)
+                        raise
                 # DOT [FINDING] 2026-12-03 17:22 (P2, shutdown
                 # recovery): the pre-fork cancellation. Checked
                 # immediately before the exec, under _state_lock —

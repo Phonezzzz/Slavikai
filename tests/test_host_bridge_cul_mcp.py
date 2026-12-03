@@ -44,6 +44,7 @@ from host_bridge.desktop import (
     _require_complete_tree,
 )
 from host_bridge.fs import CancelToken
+from host_bridge.protocol import RequestTimeoutError
 
 EDITOR_APP_ID = "org.gnome.TextEditor"
 VSCODE_APP_ID = "com.microsoft.VSCode"
@@ -491,6 +492,38 @@ def test_spawn_refuses_stopped_backend(
     with pytest.raises(DesktopError) as excinfo:
         backend.spawn()
     assert excinfo.value.code == "desktop_unavailable"
+
+
+def test_spawn_refuses_cancelled_token_before_fork(
+    config: DesktopConfig, tmp_path: Path, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex #213 wave 13, P2 4791390036: the run's backend spawn got
+    token=None, so a request whose deadline already fired still forked
+    a CUL process and handshook for up to 30 s. spawn() checks the
+    token immediately before the exec, beside the stopped check and
+    under the same lock: a cancelled request never forks. Popen must
+    never run for a cancelled token.
+    """
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"fake-cul-binary")
+    digest = hashlib.sha256(b"fake-cul-binary").hexdigest()
+    backend = _backend_with_config(config, binary=binary, sha256=digest)
+
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("Popen must not run for a cancelled token")
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.Popen", _boom)
+    monkeypatch.setattr(
+        backend,
+        "_call",
+        lambda method, params, **kwargs: {"serverInfo": {"version": CUL_PINNED_VERSION}},
+    )
+    monkeypatch.setattr(backend, "_notify", lambda method, params=None: None)
+    token = CancelToken(deadline=time.monotonic() - 1.0, request_id="test-cancelled")
+    with pytest.raises(RequestTimeoutError) as excinfo:
+        backend.spawn(token=token)
+    assert excinfo.value.code == "request_timeout"
+    assert excinfo.value.request_id == "test-cancelled"
 
 
 def test_spawn_refuses_after_spawn_then_stop(
