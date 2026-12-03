@@ -76,7 +76,7 @@ Defaults can be overridden via env:
 2. If a skill matches in Auto → Auto v1 executes it with per-run instructions; the MWV report
    records the selected skill and terminal status.
    - Deprecated or ambiguous skill → request is blocked with an explicit message.
-3. Verifier (`scripts/check.sh`) is the only success gate.
+3. Verifier (canonical check via the qualified executor) is the only success gate.
 4. If no skill matches for MWV‑type request → candidate draft is created.
 5. `_candidates` never participate in routing until promoted.
 

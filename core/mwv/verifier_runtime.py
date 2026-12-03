@@ -14,7 +14,6 @@ from core.mwv.models import RunContext, TaskPacket, VerificationResult, Verifica
 from core.mwv.verifier import (
     MAX_OUTPUT_CHARS,
     TRUNCATION_SUFFIX,
-    VerifierRunner,
     sandbox_verification_unavailable,
 )
 from core.postconditions import (
@@ -55,19 +54,9 @@ class CommandExecutorProtocol(Protocol):
     ) -> WorkspacePythonOutcome: ...
 
 
-class VerifierRunnerProtocol(Protocol):
-    def run(self) -> VerificationResult: ...
-
-
-def _default_runner() -> VerifierRunnerProtocol:
-    return VerifierRunner()
-
-
 _DEFAULT_TIMEOUT_SECONDS = 60 * 30
 CANONICAL_CHECK_COMMAND: tuple[str, ...] = ("make", "-B", "-r", "-f", "Makefile", "check")
 
-DEFAULT_FALLBACK_COMMANDS: tuple[tuple[str, ...], ...] = (CANONICAL_CHECK_COMMAND,)
-SCRIPT_NOT_FOUND_PREFIX = "Verifier script not found:"
 NON_REPO_VERIFIER_REQUIRED_ERROR = "verifier_command_required_for_non_repo_workspace"
 
 
@@ -323,8 +312,6 @@ def _result_string(result: ToolResult, key: str) -> str | None:
 
 @dataclass(frozen=True)
 class VerifierRuntime:
-    runner: VerifierRunnerProtocol = field(default_factory=_default_runner)
-    fallback_commands: tuple[tuple[str, ...], ...] = DEFAULT_FALLBACK_COMMANDS
     project_root: Path = field(default_factory=_default_project_root)
     # Штатный исполнитель canonical check. None — поведение без исполнителя:
     # run() возвращает sandbox_verification_unavailable, как раньше.

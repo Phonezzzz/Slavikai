@@ -8,23 +8,16 @@ from core.mwv.verifier_runtime import VerifierRuntime, is_repo_workspace
     "verifier",
     [{}, {"command": ["make", "check"]}, {"command": "python untrusted.py", "timeout_seconds": 1}],
 )
-def test_verifier_explicit_and_fallback_refuse_without_calling_runner(
-    tmp_path, monkeypatch, verifier
-):
+def test_verifier_explicit_and_fallback_refuse_without_executor(tmp_path, monkeypatch, verifier):
     calls = []
     monkeypatch.setattr("subprocess.run", lambda *a, **k: calls.append(a))
     monkeypatch.setattr("subprocess.Popen", lambda *a, **k: calls.append(a))
-
-    class Runner:
-        def run(self):
-            calls.append("runner")
-            raise AssertionError("unqualified fallback runner")
 
     task = TaskPacket(task_id="t", session_id="s", trace_id="x", goal="check", verifier=verifier)
     context = RunContext(
         session_id="s", trace_id="x", workspace_root=str(tmp_path), safe_mode=False
     )
-    result = VerifierRuntime(runner=Runner()).run(task, context)
+    result = VerifierRuntime().run(task, context)
     assert calls == []
     assert result.status == VerificationStatus.ERROR
     assert result.error == "sandbox_execution_unavailable"

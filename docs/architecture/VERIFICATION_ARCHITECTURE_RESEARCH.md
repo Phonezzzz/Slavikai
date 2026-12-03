@@ -20,10 +20,10 @@ assistant/UI response and lifecycle projection
 ```
 
 The current flow is distributed rather than a single authoritative gate. `TaskPacket`
-contains `acceptance_checks` and a `verifier` field. MWV has `WorkStatus.SUCCESS` and a
-`VerifierRunner` that executes `scripts/check.sh`/fallback commands, returning
-`passed`, `failed` or `error`. `VerifierRuntime` has deterministic desktop observation
-rules for files, processes, browser and GUI actions. `Auto` stores verifier state and
+contains `acceptance_checks` and a `verifier` field. MWV has `WorkStatus.SUCCESS`.
+`VerifierRuntime` runs the canonical check through the qualified executor and applies
+deterministic desktop observation rules for files, processes, browser and GUI actions,
+returning `passed`, `failed` or `error`. `Auto` stores verifier state and
 terminal statuses. `ToolResult.ok` records tool execution outcome.
 
 These are useful evidence/checking mechanisms, but the current runtime does not provide
@@ -37,7 +37,7 @@ passing check is therefore not universally equivalent to completed lifecycle sta
 | Abstraction | Current evidence | Target mismatch | Verdict |
 |---|---|---|---|
 | MWV `WorkResult` | Worker reports success/failure, changes and diagnostics | Producer result is not independent acceptance; no revisioned evidence package | reuse with modification |
-| `VerifierRunner` / `VerifierRuntime` | Deterministic command checks and desktop observations | Profile/outcome taxonomy and exact revision binding missing | reuse with modification |
+| `VerifierRuntime` | Deterministic command checks and desktop observations | Profile/outcome taxonomy and exact revision binding missing | reuse with modification |
 | `TaskPacket.acceptance_checks` | Step-level string criteria, packet hash/revision | Criteria versioning/ambiguity handling and authoritative gate absent | reuse with modification |
 | `RunContext` | Session/trace, retries, safe mode and attempt | Verification budget/evidence provenance not represented | reuse with modification |
 | `ToolGateway` / `ToolResult` | Policy-gated dispatch and `ok/error/meta` | Execution success does not prove post-condition; unknown side effects weakly modeled | reuse with modification |
@@ -135,6 +135,9 @@ thresholds, runners and retry counts remain implementation-defined.
 
 ## 8. Current-code confirmation (2026-09-24)
 
+> Historical: this section describes checkout `920d5f3` (2026-09-24), not current
+> main — `VerifierRunner` was removed in E05-T03 T-A.
+
 Production checkout `920d5f3` still defines `VerificationStatus` in
 `core/mwv/models.py` as exactly `PASSED = "passed"`, `FAILED = "failed"`,
 `ERROR = "error"`. `VerifierRunner`/`VerifierRuntime` return only those three
@@ -154,7 +157,7 @@ match `VERIFICATION_ARCHITECTURE_CONTRACT.md` §4:
 - add revision-bound evidence identity to `VerificationResult` (task/result/
   artifact/criteria revision references) without letting verifier prose become
   authoritative;
-- map `VerifierRunner`/`VerifierRuntime` terminations to the correct outcome:
+- map `VerifierRuntime` terminations to the correct outcome:
   nonzero subprocess → `failed`, timeout/unavailable → `verifier_error`, absent
   or non-applicable check → `not_applicable` with reason, contradictory evidence
   → `inconclusive`;

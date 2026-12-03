@@ -1,27 +1,32 @@
-from pathlib import Path
+"""Regression: VerifierRunner was removed in E05-T03 T-A (dead pseudo-verifier).
+
+The class never executed anything: its run() returned ERROR without spawning.
+The canonical check now runs only through the qualified executor via
+VerifierRuntime. These tests pin the removal: the name stays unimportable and
+VerifierRuntime takes no runner argument.
+
+The behavioral guarantee — with no executor the command is not executed and
+`sandbox_execution_unavailable` is returned — is pinned by
+test_verifier_without_executor_unchanged
+(tests/test_verifier_command_execution.py) and
+test_verifier_explicit_and_fallback_refuse_without_executor
+(tests/test_verifier_runtime.py).
+"""
 
 import pytest
 
-from core.mwv.models import VerificationStatus
-from core.mwv.verifier import VerifierRunner
+from core.mwv.verifier_runtime import VerifierRuntime
 
 
-@pytest.mark.parametrize("body", ["echo ok", "exit 7", "sleep 99"])
-def test_verifier_script_is_not_executed(tmp_path, monkeypatch, body):
-    script = tmp_path / "scripts" / "check.sh"
-    script.parent.mkdir()
-    script.write_text(body)
-    calls = []
-    monkeypatch.setattr("subprocess.run", lambda *a, **k: calls.append(a))
-    result = VerifierRunner(script_path=script).run()
-    assert calls == []
-    assert result.status == VerificationStatus.ERROR
-    assert result.error == "sandbox_execution_unavailable"
-    assert result.exit_code is None
-    assert result.stdout == ""
+def test_verifier_runner_import_is_removed():
+    with pytest.raises(ImportError):
+        from core.mwv.verifier import VerifierRunner  # noqa: F401
 
 
-def test_missing_script_retains_validation_error(tmp_path: Path):
-    result = VerifierRunner(script_path=tmp_path / "missing.sh").run()
-    assert result.status == VerificationStatus.ERROR
-    assert "not found" in result.error
+def test_verifier_runtime_rejects_runner_argument():
+    with pytest.raises(TypeError):
+        VerifierRuntime(runner=object())
+
+
+def test_verifier_runtime_has_no_runner_attribute():
+    assert not hasattr(VerifierRuntime(), "runner")

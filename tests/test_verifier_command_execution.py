@@ -343,12 +343,7 @@ def test_verifier_without_executor_unchanged(tmp_path, monkeypatch):
     monkeypatch.setattr("subprocess.run", lambda *a, **k: calls.append(a))
     monkeypatch.setattr("subprocess.Popen", lambda *a, **k: calls.append(a))
 
-    class Runner:
-        def run(self):
-            calls.append("runner")
-            raise AssertionError("unqualified fallback runner")
-
-    result = VerifierRuntime(runner=Runner()).run(
+    result = VerifierRuntime().run(
         _task(tmp_path, {"command": ["make", "-B", "-r", "-f", "Makefile", "check"]}),
         _context(tmp_path),
     )

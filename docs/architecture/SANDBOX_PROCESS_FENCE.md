@@ -11,7 +11,7 @@
 
 - native `shell`, `workspace_run`, `workspace_terminal_run`;
 - manual PTY create/reuse, input и resize;
-- process verifier: explicit packet command, default/fallback runner и Git repo probe — кроме узкого исключения штатного verifier ниже;
+- process verifier: explicit packet command и Git repo probe — кроме узкого исключения штатного verifier ниже;
 - manual workspace Git status/diff/stage/unstage/commit и GitHub clone/import;
 - command/check/tests/diff/process patch в `ContainerComputerBackend`, включая direct runner.
 
