@@ -1691,6 +1691,12 @@ class HostDesktopService:
         is sent"). Mirrors the process service's stop result shape."""
         run_key = (principal_id, run_id)
         with self._lock:
+            # Codex #213 wave 11, P2 4787993801: prune first — every
+            # STOP is an admission point, and with unique run IDs no
+            # later control call ever looks an old key up again, so
+            # without a prune the dict grows by one entry per STOP
+            # forever past the TTL.
+            self._prune_stopped_marks_locked(time.monotonic())
             backend = self._backends.pop(run_key, None)
             self._backend_last_used.pop(run_key, None)
             self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
@@ -1852,8 +1858,34 @@ class HostDesktopService:
             return False
         return True
 
+    def _prune_stopped_marks_locked(self, now_mono: float) -> None:
+        """Drop stopped-run marks that can no longer refuse a control
+        call (Codex #213 wave 11, P2 4787993801). Caller must hold
+        ``self._lock``. Mirror of the process service
+        (``_prune_stopped_marks_locked``): a mark is kept while a
+        run-bound resource remains — a live backend or a pending spawn
+        for the run keeps it (same condition as
+        ``_is_run_stopped_locked``) — and once the last resource is
+        gone the mark lives only until its stored expiry, so a STOP of
+        an unknown run (no records at all) does not pin the run
+        forever. Prune on the STORED expiry, not on raw age — the
+        reap/evict paths refresh the expiry by a full TTL when they
+        drop a stopped run's last backend (wave 10, P1 4786068858),
+        and pruning on age would undo that refresh.
+        """
+        for run_key, expiry in list(self._stopped_runs.items()):
+            if (
+                run_key not in self._backends
+                and run_key not in self._pending_spawns
+                and now_mono > expiry
+            ):
+                del self._stopped_runs[run_key]
+
     def _mark_run_stopped(self, principal_id: str | None, run_id: str | None) -> None:
         with self._lock:
+            # Codex #213 wave 11, P2 4787993801: same prune as
+            # stop_run — this is the other insert site.
+            self._prune_stopped_marks_locked(time.monotonic())
             self._stopped_runs[(principal_id, run_id)] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
             backend = self._backends.pop((principal_id, run_id), None)
             self._backend_last_used.pop((principal_id, run_id), None)
@@ -3363,7 +3395,8 @@ class HostDesktopService:
         """Shared pre-dispatch gate (schema §4.4/§4.7, gates 1/6).
 
         Order: run stop -> fresh window -> elevation -> allowlist ->
-        portal route (gate 1) -> fresh tree (password/focus baseline).
+        portal route (gate 1) -> fresh tree (password/focus baseline,
+        tree scope: an unscoped content tree is refused).
         Every check is fresh, immediately before the call (gate 2's
         achievable half: the post-grant re-check is impossible via MCP,
         so the pre-dispatch checks are the last ones before the call;
@@ -3400,6 +3433,26 @@ class HostDesktopService:
             app_id=window.app_id,
             window_id=window.window_id,
         )
+        if state.get("has_tree") and not state.get("tree_scoped"):
+            # Codex #213 wave 11, P1 4787993784: the tree_scoped flag
+            # was stored but never checked — click/set_text resolved
+            # element_index against whatever tree this returned, so a
+            # tree carrying another window's nodes passed the checks
+            # run for the REQUESTED window. A tree the backend does
+            # not scope to the requested window is refused before ANY
+            # control dispatch. Reads are unaffected (observe keeps
+            # returning unscoped trees), and a call with no content
+            # tree (visual-only click_at, activate_window on a
+            # chrome-only tree) has no tree to scope — the refusal
+            # applies only where a tree is consulted for a dispatch
+            # decision.
+            raise DesktopError(
+                "tree_not_scoped",
+                f"the accessibility tree is not scoped to window "
+                f"{window.window_id}: the backend returned nodes that "
+                f"are not proven to belong to the requested window, so "
+                f"no input is dispatched on this tree — observe the app again",
+            )
         return window, state
 
     def _read_indicator_state(
@@ -4390,6 +4443,14 @@ class HostDesktopService:
             raise _invalid_params(f"the focused element (role {focused.role!r}) is not editable")
         pre_text = focused.text
         pre_caret = focused.caret_offset
+        # Codex #213 wave 11, P1 4787993793: the confirmation below
+        # must compare against THIS node — _typed_text_confirmed used
+        # to check only the CURRENT focused node, so a focus move to
+        # another editable node already holding the expected text
+        # confirmed ignored input. Bind the pre-call identity (ref +
+        # index fallback, as _key_confirmed does).
+        pre_focused_ref = focused.object_ref
+        pre_focused_index = focused.index
         backend = self._backend_for(principal_id, run_id, for_control=True)
         baseline = self._check_indicator(backend, token, op="type_text")
         projection = self._build_effect_projection(
@@ -4421,7 +4482,9 @@ class HostDesktopService:
             run_id,
             app_id=window.app_id,
             window_id=window.window_id,
-            check=lambda state: self._typed_text_confirmed(state, expected_text),
+            check=lambda state: self._typed_text_confirmed(
+                state, expected_text, pre_focused_ref, pre_focused_index
+            ),
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "type_text_focused")
@@ -4771,18 +4834,33 @@ class HostDesktopService:
         return pre_text[:caret] + typed + pre_text[caret:]
 
     @staticmethod
-    def _typed_text_confirmed(state: dict[str, object], expected_text: str | None) -> bool:
-        """Exact-match confirmation only. With no caret baseline the
-        exact expected text cannot be computed, and a substring check
-        would confirm input that was ignored ("ell" is already in
-        "hello" — Codex #213 wave 2, P2 4764781994). Nothing
-        observable = UNVERIFIED, never a substring guess."""
+    def _typed_text_confirmed(
+        state: dict[str, object],
+        expected_text: str | None,
+        focused_ref: str | None,
+        focused_index: int,
+    ) -> bool:
+        """Exact-match confirmation only, bound to the PRE-call focused
+        node. With no caret baseline the exact expected text cannot be
+        computed, and a substring check would confirm input that was
+        ignored ("ell" is already in "hello" — Codex #213 wave 2,
+        P2 4764781994). Nothing observable = UNVERIFIED, never a
+        substring guess. And the observed text must be the ORIGINAL
+        node's: if focus moved after dispatch to another editable node
+        already holding the expected text, the ignored input would
+        otherwise confirm from that node's text (Codex #213 wave 11,
+        P1 4787993793) — so the target is resolved by object_ref
+        (index fallback for ref-less backends, as _key_confirmed
+        does), and a missing or different target is UNVERIFIED.
+        Unlike _click_confirmed/_key_confirmed there is no
+        "disappearance confirms" rule here: a gone target is simply
+        unconfirmed."""
         nodes = state["nodes"]
         assert isinstance(nodes, list)
-        focused = _focused_node(nodes)
-        if focused is None:
+        target = HostDesktopService._target_in_fresh_tree(nodes, focused_ref, focused_index)
+        if target is None:
             return False
-        text = focused.text if focused.text is not None else focused.value
+        text = target.text if target.text is not None else target.value
         if text is None:
             return False
         if expected_text is not None:

@@ -199,6 +199,13 @@ DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
         # wave 10, P2 4786068885). The code has no post-dispatch raise
         # site, so the set addition cannot misclassify one.
         "truncated_tree",
+        # _pre_dispatch tree-scope gate (Codex #213 wave 11, P1
+        # 4787993784): a content tree the backend does not scope to
+        # the requested window is refused before any backend input
+        # call, so the refusal proves no effect — same shape as
+        # truncated_tree above, and the code has no post-dispatch
+        # raise site for it.
+        "tree_not_scoped",
         # type_text_focused / press_key: no unique focused editable
         # node (Codex #213 wave 4, P1 4780436819) — refused before
         # any backend input call, so no effect is proven.

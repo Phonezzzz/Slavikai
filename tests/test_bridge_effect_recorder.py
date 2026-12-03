@@ -1483,3 +1483,35 @@ def test_truncated_tree_is_no_effect_on_control_capabilities(
         message="truncated_tree happened",
     )
     assert outcome.outcome == "no_effect", capability
+
+
+@pytest.mark.parametrize(
+    "capability",
+    [
+        "host.desktop.activate_window",
+        "host.desktop.click",
+        "host.desktop.click_at",
+        "host.desktop.set_text",
+        "host.desktop.type_text_focused",
+        "host.desktop.press_key",
+    ],
+)
+def test_tree_not_scoped_is_no_effect_on_control_capabilities(
+    recorder: BridgeEffectRecorder, capability: str
+) -> None:
+    """Codex #213 wave 11, P1 4787993784: tree_not_scoped is raised
+    strictly pre-dispatch (in _pre_dispatch itself, after the fresh
+    tree read, before any backend input call) on all six control
+    branches — a fail-closed refusal that proves no effect, so it
+    belongs in DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES instead of being
+    journaled as unknown."""
+    outcome = recorder.record_error(
+        capability=capability,
+        request_id=f"req-unscoped-{capability}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code="tree_not_scoped",
+        message="tree_not_scoped happened",
+    )
+    assert outcome.outcome == "no_effect", capability
