@@ -433,6 +433,71 @@ def test_desktop_pre_dispatch_code_on_other_capability_stays_unknown(
     assert outcome.outcome == "unknown", code
 
 
+@pytest.mark.parametrize(
+    "capability",
+    [
+        "host.desktop.observe",
+        "host.desktop.list_windows",
+        "host.desktop.focused_window",
+        "host.desktop.screenshot",
+        "host.desktop.health",
+    ],
+)
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Codex #213 wave 8, P2 4783631577: these read failures were
+        # classified unknown even though the observe handler sends no
+        # input by contract (and already classifies as no_effect on
+        # success without effect).
+        "window_not_focused",
+        "screenshot_failed",
+        "window_mismatch",
+        # Adjudicated boundary (same finding): even a timeout, a dead
+        # backend or an unavailable indicator cannot have mutated —
+        # the observe handler never dispatches input, so the error
+        # proves no effect whatever the code.
+        "request_timeout",
+        "desktop_unavailable",
+        "indicator_unavailable",
+    ],
+)
+def test_desktop_observe_error_is_no_effect(
+    recorder: BridgeEffectRecorder, capability: str, code: str
+) -> None:
+    """Any error on an observe capability is no_effect: the handler is
+    read-only by construction, so no code — not even a timeout — can
+    hide a desktop mutation."""
+    outcome = recorder.record_error(
+        capability=capability,
+        request_id=f"req-obs-{capability}-{code}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "no_effect", (capability, code)
+
+
+@pytest.mark.parametrize("code", ["window_not_focused", "screenshot_failed", "window_mismatch"])
+def test_desktop_observe_error_code_on_other_capability_stays_unknown(
+    recorder: BridgeEffectRecorder, code: str
+) -> None:
+    """The observe branch is capability-scoped too: the same code on a
+    non-desktop capability proves nothing about that handler."""
+    outcome = recorder.record_error(
+        capability="host.fs.write",
+        request_id=f"req-obs-other-{code}",
+        principal_id=_OWNER,
+        run_id=None,
+        params={"root_id": "work", "path": "a.txt"},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "unknown", code
+
+
 def test_unknown_write_id_retry_is_unknown(recorder: BridgeEffectRecorder) -> None:
     """The daemon raises invalid_params with the message
     'unknown write_id' (no distinct wire code exists — verified in

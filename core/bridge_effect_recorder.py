@@ -519,6 +519,19 @@ class BridgeEffectRecorder:
             and code in DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES
         ):
             return OUTCOME_NO_EFFECT, None
+        if capability in DESKTOP_OBSERVE_CAPABILITIES:
+            # Codex #213 wave 8, P2 4783631577: read-only by
+            # construction (mirror of the success path above) — the
+            # observe handler sends no input, so ANY error proves no
+            # effect: the cited read failures (window_not_focused,
+            # screenshot_failed, window_mismatch) as well as a
+            # timeout, a dead backend or an unavailable indicator.
+            # Capability-scoped, NOT a _NO_EFFECT_CODES entry:
+            # window_not_focused on a CONTROL capability is
+            # post-dispatch (post-click screenshot, recorder.py
+            # comment at DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES) and
+            # must stay unknown there.
+            return OUTCOME_NO_EFFECT, None
         reason = {
             "request_timeout": REASON_TIMEOUT,
             "connection_closed": REASON_TRANSPORT,

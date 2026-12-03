@@ -772,3 +772,175 @@ def test_kill_tree_kills_child_when_leader_dies_on_sigterm(
             os.kill(child_pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+
+# --- Codex #213 wave 8, P2 4783631561: D-Bus calls must not take the
+# full remaining request deadline ----------------------------------------
+
+
+def _fake_gdbus_run(monkeypatch: pytest.MonkeyPatch, stdout: str) -> dict[str, object]:
+    """Stub ``subprocess.run`` in cul_mcp; returns the captured kwargs."""
+    seen: dict[str, object] = {}
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(args=["gdbus"], returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.run", fake_run)
+    return seen
+
+
+def test_get_indicator_state_caps_gdbus_timeout_at_dbus_limit(
+    config: DesktopConfig, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With a 120 s control token the gdbus call waited the whole
+    # remaining deadline instead of the 10 s D-Bus budget.
+    seen = _fake_gdbus_run(monkeypatch, "('{\"visible\": false}',)")
+    backend = CulMcpBackend(config)
+    token = CancelToken(deadline=time.monotonic() + 120.0, request_id="req-1")
+    state = backend.get_indicator_state(token=token)
+    assert state == {"visible": False}
+    assert seen["timeout"] == 10.0
+
+
+def test_get_indicator_state_short_token_bounds_gdbus_timeout(
+    config: DesktopConfig, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The local cap is an upper bound: a shorter remaining deadline
+    # still wins.
+    seen = _fake_gdbus_run(monkeypatch, "('{\"visible\": false}',)")
+    backend = CulMcpBackend(config)
+    token = CancelToken(deadline=time.monotonic() + 5.0, request_id="req-1")
+    backend.get_indicator_state(token=token)
+    assert seen["timeout"] == pytest.approx(5.0, abs=0.05)
+
+
+def test_get_indicator_state_without_token_uses_dbus_default(
+    config: DesktopConfig, wayland: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _fake_gdbus_run(monkeypatch, "('{\"visible\": false}',)")
+    backend = CulMcpBackend(config)
+    backend.get_indicator_state(token=None)
+    assert seen["timeout"] == 10.0
+
+
+def test_a11y_bus_address_caps_gdbus_timeout_at_dbus_limit(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same defect as get_indicator_state, second gdbus site.
+    seen = _fake_gdbus_run(monkeypatch, "('unix:path=/run/user/1000/bus;',)")
+    backend = CulMcpBackend(config)
+    token = CancelToken(deadline=time.monotonic() + 120.0, request_id="req-1")
+    address = backend._a11y_bus_address_for(token)
+    assert address == "unix:path=/run/user/1000/bus;"
+    assert seen["timeout"] == 10.0
+
+
+def test_atspi_role_caps_gdbus_timeout_at_role_limit(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Already capped (min with _ATSPI_ROLE_TIMEOUT_S): pin the
+    # behaviour so a later refactor of the D-Bus helper cannot lift it.
+    seen = _fake_gdbus_run(monkeypatch, "(uint32 40,)")
+    backend = CulMcpBackend(config)
+    token = CancelToken(deadline=time.monotonic() + 120.0, request_id="req-1")
+    role = backend._atspi_role("unix:path=/run/user/1000/bus;", ":1.1/org/test/node", token)
+    assert role == 40
+    assert seen["timeout"] == 5.0
+
+
+# --- Codex #213 wave 8, P2 4783631597: bound snapshot image data -----
+
+
+def _image_result(data_b64: str) -> dict[str, object]:
+    return {
+        "content": [
+            {"type": "image", "data": data_b64, "mimeType": "image/png"},
+        ]
+    }
+
+
+def test_image_block_refuses_oversized_base64_before_decoding(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The length check runs BEFORE the decode: an overlong payload is
+    # refused even when it is not valid base64 at all (the decode
+    # itself is the allocation under attack).
+    monkeypatch.setattr("host_bridge.cul_mcp._MAX_IMAGE_BASE64_CHARS", 16)
+    backend = CulMcpBackend(config)
+    with pytest.raises(DesktopError) as excinfo:
+        backend._image_block(_image_result("!" * 17))
+    assert excinfo.value.code == "screenshot_failed"
+
+
+def test_image_block_refuses_oversized_decoded_bytes(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Encoded length is under the cap, decoded bytes over it: the
+    # post-decode check must catch what the pre-decode check cannot
+    # (base64 inflates by 4/3, so a short-looking string can still
+    # decode large — here the cap is shrunk to prove the check).
+    import base64
+
+    monkeypatch.setattr("host_bridge.cul_mcp._MAX_IMAGE_BYTES", 4)
+    backend = CulMcpBackend(config)
+    with pytest.raises(DesktopError) as excinfo:
+        backend._image_block(_image_result(base64.b64encode(b"12345").decode()))
+    assert excinfo.value.code == "screenshot_failed"
+
+
+def test_image_block_accepts_small_image(config: DesktopConfig) -> None:
+    backend = CulMcpBackend(config)
+    raw, mime = backend._image_block(_image_result(_PNG_1X1_B64)) or (None, None)
+    assert raw is not None and len(raw) > 0
+    assert mime == "image/png"
+
+
+def test_image_caps_cover_real_4k_capture() -> None:
+    # Measured worst case for a real 4K capture (2026-12-03): a noise
+    # 4K RGB PNG is ~25 MB on disk (~33.2M base64 chars); 4K RGBA
+    # pixels are 33,177,600 bytes. The caps must sit above that with
+    # margin, or a legitimate full-desktop screenshot is refused.
+    from host_bridge.cul_mcp import _MAX_IMAGE_BASE64_CHARS, _MAX_IMAGE_BYTES
+
+    assert _MAX_IMAGE_BYTES > 3840 * 2160 * 4
+    assert _MAX_IMAGE_BASE64_CHARS > 34_000_000
+
+
+def test_read_lines_kills_tree_on_overlong_line(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A misbehaving CUL streaming an unbounded single line must not
+    # grow the reply queue without limit: the reader kills the tree
+    # and the line is never queued.
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("host_bridge.cul_mcp._MAX_REPLY_LINE_CHARS", 10)
+    backend = CulMcpBackend(config)
+    backend._proc = SimpleNamespace(stdout=io.StringIO("x" * 11 + "\n" + "ok\n"))  # type: ignore[assignment]
+    killed: list[bool] = []
+    monkeypatch.setattr(backend, "_kill_tree", lambda: killed.append(True))
+    backend._read_lines()
+    assert killed == [True]
+    queued: list[object] = []
+    while not backend._lines.empty():
+        queued.append(backend._lines.get_nowait())
+    assert queued == [None]
+
+
+def test_read_lines_passes_normal_lines_through(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("host_bridge.cul_mcp._MAX_REPLY_LINE_CHARS", 10)
+    backend = CulMcpBackend(config)
+    backend._proc = SimpleNamespace(stdout=io.StringIO('{"a": 1}\n0123456789\n{"b": 2}\n'))  # type: ignore[assignment]
+    backend._read_lines()
+    queued: list[object] = []
+    while not backend._lines.empty():
+        queued.append(backend._lines.get_nowait())
+    # A line of exactly cap + newline fits the readline limit whole
+    # and is queued as-is — only a line that CONTINUES past the cap
+    # is killed.
+    assert queued == ['{"a": 1}\n', "0123456789\n", '{"b": 2}\n', None]
