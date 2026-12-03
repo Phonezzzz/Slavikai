@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from host_bridge.daemon import (
     PeerCred,
     resolve_socket_path,
 )
+from host_bridge.fs import CancelToken
 from host_bridge.process import scope_namespace_for, scope_unit_name
 from host_bridge.protocol import MAX_FRAME_BYTES
 
@@ -506,7 +508,6 @@ def test_main_exits_nonzero_when_sweep_fails(
 
 from host_bridge.desktop import DesktopError  # noqa: E402
 from host_bridge.effect import validate_effect_shape  # noqa: E402
-from host_bridge.fs import CancelToken  # noqa: E402
 from host_bridge.process import ProcessError  # noqa: E402
 from host_bridge.protocol import (  # noqa: E402
     DESKTOP_CONTROL_CAPABILITIES,
@@ -614,19 +615,26 @@ class _FakeDesktop:
         self.handle_result = handle_result if handle_result is not None else {"windows": []}
         self.calls: list[str] = []
         self.stop_calls: list[tuple[str | None, str | None]] = []
+        self.observe_tokens: list[CancelToken | None] = []
+        self.control_tokens: list[CancelToken | None] = []
+        self.available_tokens: list[CancelToken | None] = []
+        self.handle_tokens: list[CancelToken | None] = []
 
     def bind_effect_emitter(self, emitter: object) -> None:
         self.emitter = emitter
 
-    def is_available(self) -> bool:
+    def is_available(self, *, token: CancelToken | None = None) -> bool:
+        self.available_tokens.append(token)
         return self._observe and self._control
 
-    def is_observe_available(self) -> bool:
+    def is_observe_available(self, *, token: CancelToken | None = None) -> bool:
+        self.observe_tokens.append(token)
         if not self._split:
             raise AttributeError("no split readiness")
         return self._observe
 
-    def is_control_available(self) -> bool:
+    def is_control_available(self, *, token: CancelToken | None = None) -> bool:
+        self.control_tokens.append(token)
         if not self._split:
             raise AttributeError("no split readiness")
         return self._control
@@ -655,16 +663,21 @@ class _FakeDesktop:
         run_id: str | None,
     ) -> dict[str, object]:
         self.calls.append(f"desktop:{capability}")
+        self.handle_tokens.append(token)
         return dict(self.handle_result)
 
 
 class _FakeDesktopLegacy(_FakeDesktop):
     """Old-shape service: only the single is_available() bool."""
 
-    def is_observe_available(self) -> bool:  # type: ignore[override]
+    def is_observe_available(  # type: ignore[override]
+        self, *, token: CancelToken | None = None
+    ) -> bool:
         raise AttributeError("legacy service has no split readiness")
 
-    def is_control_available(self) -> bool:  # type: ignore[override]
+    def is_control_available(  # type: ignore[override]
+        self, *, token: CancelToken | None = None
+    ) -> bool:
         raise AttributeError("legacy service has no split readiness")
 
 
@@ -970,3 +983,39 @@ def test_legacy_desktop_service_falls_back_to_single_availability(
     with pytest.raises(DesktopError) as excinfo:
         _dispatch(daemon, _request("host.desktop.list_windows"))
     assert excinfo.value.code == "desktop_unavailable"
+
+
+# --- Codex #213 wave 12, P2 4790338034: the request token must reach the
+# desktop availability check. The daemon ran _desktop_availability()
+# (and through it _doctor_cached) WITHOUT a token before every handler,
+# so a stale doctor cache cost up to 30 s spawn + 60 s doctor against a
+# 30 s observe deadline — bypassing the wave-8 fix inside health().
+
+
+def test_desktop_availability_receives_request_token(tmp_path: Path) -> None:
+    # The pre-handler availability check (:797) must receive the same
+    # request token the handler gets — the token the daemon hands to
+    # _dispatch, not None.
+    desktop = _FakeDesktop(observe=True, control=True)
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("host.desktop.list_windows"))
+    assert result["windows"] == []
+    assert len(desktop.observe_tokens) == 1
+    assert len(desktop.handle_tokens) == 1
+    assert desktop.observe_tokens[0] is not None
+    assert desktop.observe_tokens[0] is desktop.handle_tokens[0]
+
+
+def test_capabilities_listing_passes_request_token_to_availability(
+    tmp_path: Path,
+) -> None:
+    # Same threading on the capabilities-listing site (:716): the token
+    # the caller hands to _dispatch must reach both availability calls.
+    desktop = _FakeDesktop(observe=True, control=True)
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    token = CancelToken(deadline=time.monotonic() + 30.0, request_id="r-cap")
+    result = daemon._dispatch(_request("bridge.capabilities"), token)
+    caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
+    assert any(c.startswith("host.desktop.") for c in caps)
+    assert desktop.observe_tokens == [token]
+    assert desktop.control_tokens == [token]

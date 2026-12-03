@@ -41,6 +41,7 @@ from host_bridge.desktop import (
     CUL_PINNED_VERSION,
     DesktopConfig,
     DesktopError,
+    _require_complete_tree,
 )
 from host_bridge.fs import CancelToken
 
@@ -1294,3 +1295,199 @@ def test_enrich_password_roles_spawns_nothing_with_expired_token(
     # The load-bearing assertion: no lookup was attempted at all (the
     # stub returns success, so a call would have made this True).
     assert calls == []
+
+
+# --- Codex #213 wave 12, P1 4790338019: keep the walk-incompleteness flag
+# after paging/spill. The adapter merged the WALK flag
+# (accessibility_tree_truncated — the AT-SPI walk stopped early, DOT 20:41)
+# with the TRANSFER flag (accessibility_tree_partial — the compacted tree
+# was too large inline) and then overwrote both with ``not complete``,
+# where ``complete`` means only "all already-collected nodes arrived".
+# A walk-truncated tree laundered to truncated=false and passed
+# _require_complete_tree. The fix latches the walk flag from the initial
+# response before the fetch: truncated = walk_truncated or not complete.
+
+
+def _walk_partial_state(
+    nodes: list[dict[str, object]],
+    *,
+    snapshot_id: str,
+    spill: dict[str, object] | None = None,
+    truncated: bool = True,
+    partial: bool = True,
+) -> dict[str, object]:
+    structured: dict[str, object] = {
+        "accessibility_tree": nodes,
+        "accessibility_tree_raw_count": len(nodes),
+        "accessibility_tree_truncated": truncated,
+        "accessibility_tree_partial": partial,
+        "snapshot_id": snapshot_id,
+        "window_context": {"window_id": 1, "app_id": "org.gnome.TextEditor.desktop"},
+        "tree_scoped": True,
+        "backend": "linux-atspi",
+        "message": "ok",
+    }
+    if spill is not None:
+        structured["accessibility_tree_spill"] = spill
+    return {"structuredContent": structured}
+
+
+def _paging_stub(
+    backend: CulMcpBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    first: dict[str, object],
+    pages: list[list[dict[str, object]]],
+    calls: list[str],
+) -> None:
+    """Stub _call_tool: one get_app_state, then get_tree_page per page.
+
+    ``pages`` is consumed in order; after it is exhausted the page comes
+    back empty (the cached snapshot is exhausted, ended=True).
+    """
+    monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+    remaining = list(pages)
+
+    def fake_call_tool(
+        name: str, arguments: dict[str, object], *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        calls.append(name)
+        if name == "get_app_state":
+            return first
+        assert name == "get_tree_page"
+        page = remaining.pop(0) if remaining else []
+        return {"structuredContent": {"accessibility_tree": page}}
+
+    monkeypatch.setattr(backend, "_call_tool", fake_call_tool)
+
+
+def test_get_app_state_keeps_walk_truncated_after_paging(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Walk stopped early AND the tree was too large inline; the next page
+    # is empty (the cached snapshot holds only the collected nodes).
+    # The transfer completed — the walk did not — so truncated stays True
+    # and the complete-tree gate refuses.
+    backend = CulMcpBackend(config)
+    calls: list[str] = []
+    _paging_stub(
+        backend,
+        monkeypatch,
+        _walk_partial_state(
+            [
+                {"index": 0, "role": "frame", "name": "Login"},
+                {"index": 1, "role": "menu bar", "parent_index": 0},
+            ],
+            snapshot_id="snap-wave12-paging",
+        ),
+        pages=[],
+        calls=calls,
+    )
+    state = backend.get_app_state(app_id=EDITOR_APP_ID, window_id=1)
+    assert calls == ["get_app_state", "get_tree_page"]
+    assert state["truncated"] is True
+    with pytest.raises(DesktopError) as excinfo:
+        _require_complete_tree(state, "type_text_focused")
+    assert excinfo.value.code == "truncated_tree"
+
+
+def test_get_app_state_keeps_walk_truncated_after_spill(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Same two flags, but the transfer completes via the spill file: the
+    # spill holds the whole COMPACTED (collected) tree, so
+    # len(merged) >= spill_total is satisfied by construction — it must
+    # not clear the walk flag either.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    trees_dir = tmp_path / "computer-use-linux" / "trees"
+    trees_dir.mkdir(parents=True)
+    spill_nodes = [
+        {"index": 0, "role": "frame", "name": "Login"},
+        {"index": 1, "role": "menu bar", "parent_index": 0},
+    ]
+    spill_path = trees_dir / "snap-wave12-spill.json"
+    spill_path.write_text(json.dumps(spill_nodes))
+    backend = CulMcpBackend(config)
+    calls: list[str] = []
+    _paging_stub(
+        backend,
+        monkeypatch,
+        _walk_partial_state(
+            [{"index": 0, "role": "frame", "name": "Login"}],
+            snapshot_id="snap-wave12-spill",
+            spill={"node_count": 2, "path": str(spill_path)},
+        ),
+        pages=[],
+        calls=calls,
+    )
+    state = backend.get_app_state(app_id=EDITOR_APP_ID, window_id=1)
+    # The spill path must not page at all.
+    assert calls == ["get_app_state"]
+    assert len(state["nodes"]) == 2
+    assert state["truncated"] is True
+    with pytest.raises(DesktopError) as excinfo:
+        _require_complete_tree(state, "press_key")
+    assert excinfo.value.code == "truncated_tree"
+
+
+def test_get_app_state_clears_truncated_when_only_transfer_truncated(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Positive control: the walk was COMPLETE (truncated=false) and only
+    # the transfer was partial. A successful page fetch completes the
+    # transfer, so truncated stays False — the latch must not refuse a
+    # complete walk.
+    backend = CulMcpBackend(config)
+    calls: list[str] = []
+    _paging_stub(
+        backend,
+        monkeypatch,
+        _walk_partial_state(
+            [{"index": 0, "role": "frame", "name": "Login"}],
+            snapshot_id="snap-wave12-transfer-only",
+            truncated=False,
+            partial=True,
+        ),
+        pages=[[{"index": 1, "role": "menu bar", "parent_index": 0}]],
+        calls=calls,
+    )
+    state = backend.get_app_state(app_id=EDITOR_APP_ID, window_id=1)
+    assert calls == ["get_app_state", "get_tree_page", "get_tree_page"]
+    assert len(state["nodes"]) == 2
+    assert state["truncated"] is False
+    _require_complete_tree(state, "type_text_focused")
+
+
+def test_get_app_state_keeps_walk_truncated_when_spill_succeeds_without_partial(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The latch pinned directly: truncated=true, partial=false, and the
+    # spill read succeeds. The walk flag alone must survive the fetch —
+    # the spill total can never prove the walk complete (it counts
+    # collected nodes), so a successful spill must not clear it.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    trees_dir = tmp_path / "computer-use-linux" / "trees"
+    trees_dir.mkdir(parents=True)
+    spill_nodes = [
+        {"index": 0, "role": "frame", "name": "Login"},
+        {"index": 1, "role": "menu bar", "parent_index": 0},
+    ]
+    spill_path = trees_dir / "snap-wave12-latch.json"
+    spill_path.write_text(json.dumps(spill_nodes))
+    backend = CulMcpBackend(config)
+    calls: list[str] = []
+    _paging_stub(
+        backend,
+        monkeypatch,
+        _walk_partial_state(
+            [{"index": 0, "role": "frame", "name": "Login"}],
+            snapshot_id="snap-wave12-latch",
+            spill={"node_count": 2, "path": str(spill_path)},
+            partial=False,
+        ),
+        pages=[],
+        calls=calls,
+    )
+    state = backend.get_app_state(app_id=EDITOR_APP_ID, window_id=1)
+    assert calls == ["get_app_state"]
+    assert len(state["nodes"]) == 2
+    assert state["truncated"] is True

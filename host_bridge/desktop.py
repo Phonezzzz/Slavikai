@@ -1116,13 +1116,15 @@ def _require_complete_tree(pre_state: dict[str, object], op: str) -> None:
     """Refuse a dispatch decision on a truncated tree (Codex #213 wave 6,
     P1 4781425030).
 
-    ``pre_state["truncated"]`` is set exactly on incomplete trees (the
-    CUL spill/page fetch failed, or the service caps
-    MAX_OBSERVE_DEPTH / MAX_OBSERVE_NODES dropped nodes) — but nothing
-    checked it before dispatch. A focused password node in the dropped
-    tail is invisible: the visible prefix yields exactly one focused
-    node, it passes the password/editable checks, and the input goes to
-    real OS focus. The same holds for click_at's point-check
+    ``pre_state["truncated"]`` is set on incomplete trees: the CUL walk
+    itself stopped early (Codex #213 wave 12, P1 4790338019 — the
+    adapter latches the walk flag, so a successful spill/page fetch
+    never clears it), the CUL spill/page fetch failed, or the service
+    caps MAX_OBSERVE_DEPTH / MAX_OBSERVE_NODES dropped nodes — but
+    nothing checked it before dispatch. A focused password node in the
+    dropped tail is invisible: the visible prefix yields exactly one
+    focused node, it passes the password/editable checks, and the input
+    goes to real OS focus. The same holds for click_at's point-check
     (_node_at_point sees only the truncated list). Refuse BEFORE
     dispatch (typed error, no dispatch). Visual-only calls (no tree at
     all) do not consult a tree and are unaffected — that boundary is
@@ -1492,8 +1494,29 @@ class HostDesktopService:
                             "run_stopped",
                             f"run {run_id!r} is stopped; no further desktop input is accepted",
                         )
-                    self._backend_last_used[run_key] = time.monotonic()
-                    return backend
+                    # Codex #213 wave 12, P2 4790338042: a cached backend
+                    # whose CUL tree was killed (a read timeout in
+                    # _call()) is terminal — spawn() refuses it and
+                    # _ensure_live() answers run_stopped for every call
+                    # — but the object stayed in _backends, wedging every
+                    # later read of the run AND refreshing
+                    # _backend_last_used on each refused fetch, so idle
+                    # reap / LRU eviction never fired. Drop it (and its
+                    # last-used entry) and fall through to the spawn
+                    # path: reads always get a fresh backend; control
+                    # only when the run is not stopped (the check above
+                    # and the Phase-3 publish re-check still refuse a
+                    # stopped run first). Race note: a backend can die
+                    # between this check and the call (an in-flight
+                    # _call timing out on another thread for the same
+                    # run) — the check closes the steady-state wedge,
+                    # not the concurrent case; the next fetch drops it.
+                    if backend.stopped:
+                        del self._backends[run_key]
+                        self._backend_last_used.pop(run_key, None)
+                    else:
+                        self._backend_last_used[run_key] = time.monotonic()
+                        return backend
                 if for_control and self._is_run_stopped_locked(run_key):
                     raise DesktopError(
                         "run_stopped",
@@ -1905,13 +1928,20 @@ class HostDesktopService:
         available, _ = self._doctor_cached(force=True)
         return available
 
-    def is_available(self) -> bool:
+    def is_available(self, *, token: CancelToken | None = None) -> bool:
         """Cached availability (the daemon's start() eager-probes; a
-        never-probed service probes lazily on first use)."""
-        available, _ = self._doctor_cached(force=False)
+        never-probed service probes lazily on first use).
+
+        ``token`` bounds the doctor probe (Codex #213 wave 12,
+        P2 4790338034): without it the daemon's pre-handler
+        availability check probed with the probe's own 60 s budget
+        plus a 30 s spawn — up to 90 s against a 30 s observe
+        deadline, before the handler even started.
+        """
+        available, _ = self._doctor_cached(force=False, token=token)
         return available
 
-    def is_observe_available(self) -> bool:
+    def is_observe_available(self, *, token: CancelToken | None = None) -> bool:
         """Observe-family readiness from the cached doctor result: no
         doctor error and all of OBSERVE_READY_FLAGS are True. Blockers
         and XDG_SESSION_TYPE do NOT gate observe: AT-SPI reads need
@@ -1922,15 +1952,21 @@ class HostDesktopService:
         so this is now true from a non-Wayland session when the doctor
         is healthy — verified live 2026-12-03: the pinned CUL server
         spawns and reports all six readiness flags True with
-        XDG_SESSION_TYPE unset and even without WAYLAND_DISPLAY."""
-        _, doctor = self._doctor_cached(force=False)
+        XDG_SESSION_TYPE unset and even without WAYLAND_DISPLAY.
+
+        ``token`` bounds the doctor probe (Codex #213 wave 12,
+        P2 4790338034) — see is_available."""
+        _, doctor = self._doctor_cached(force=False, token=token)
         return self._doctor_flags_ready(doctor, OBSERVE_READY_FLAGS)
 
-    def is_control_available(self) -> bool:
+    def is_control_available(self, *, token: CancelToken | None = None) -> bool:
         """Control-family readiness: the existing fail-closed
         definition (is_available — all doctor flags + no blockers +
-        Wayland session). Never weaker than is_available."""
-        return self.is_available()
+        Wayland session). Never weaker than is_available.
+
+        ``token`` bounds the doctor probe (Codex #213 wave 12,
+        P2 4790338034) — see is_available."""
+        return self.is_available(token=token)
 
     @staticmethod
     def _doctor_flags_ready(doctor: dict[str, object], flags: tuple[str, ...]) -> bool:

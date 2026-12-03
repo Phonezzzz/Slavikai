@@ -530,7 +530,7 @@ class HostBridgeDaemon:
             )
         return result
 
-    def _desktop_availability(self) -> tuple[bool, bool]:
+    def _desktop_availability(self, token: CancelToken | None = None) -> tuple[bool, bool]:
         """(observe_available, control_available) for the desktop service.
 
         The service exposes split readiness via
@@ -540,6 +540,15 @@ class HostBridgeDaemon:
         flags). A service without the split methods falls back
         to the single ``is_available()`` bool for both families,
         preserving the old hide-everything behaviour.
+
+        ``token`` bounds the doctor probe (Codex #213 wave 12,
+        P2 4790338034): the availability check runs BEFORE the
+        handler, so a token-less probe could spend up to 30 s
+        spawn + 60 s doctor against a 30 s observe deadline
+        before the handler even started. The legacy fallback
+        stays token-less on purpose: a service old enough to
+        lack the split methods predates the token parameter, and
+        the real service always takes the split path.
         """
         service = self._desktop_service
         if service is None:
@@ -548,7 +557,7 @@ class HostBridgeDaemon:
         control_fn = getattr(service, "is_control_available", None)
         if callable(observe_fn) and callable(control_fn):
             try:
-                return bool(observe_fn()), bool(control_fn())
+                return bool(observe_fn(token=token)), bool(control_fn(token=token))
             except Exception:  # noqa: BLE001 - fall back to the single bool
                 pass
         available = service.is_available()
@@ -713,7 +722,7 @@ class HostBridgeDaemon:
                 # and a separately granted sensitive-read grant —
                 # usable. Each family is hidden only when its own
                 # readiness fails.
-                observe_available, control_available = self._desktop_availability()
+                observe_available, control_available = self._desktop_availability(token)
                 if not observe_available:
                     capabilities = [
                         c for c in capabilities if c not in DESKTOP_OBSERVE_CAPABILITIES
@@ -794,7 +803,7 @@ class HostBridgeDaemon:
             # reports the blocker) usable.
             if self._desktop_service is None:
                 raise UnknownCapabilityError(request.capability, request_id=request.request_id)
-            observe_available, control_available = self._desktop_availability()
+            observe_available, control_available = self._desktop_availability(token)
             if request.capability in DESKTOP_CONTROL_CAPABILITIES:
                 if not control_available:
                     raise DesktopError(
