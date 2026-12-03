@@ -154,6 +154,7 @@ from host_bridge.desktop import (
     _route_from_message,
     _window_from_raw,
     desktop_subprocess_env,
+    desktop_subprocess_env_for_read,
 )
 from host_bridge.fs import CancelToken
 from host_bridge.protocol import RequestTimeoutError
@@ -479,16 +480,22 @@ class CulMcpBackend(DesktopBackend):
             )
         return fd
 
-    def spawn(self) -> None:
+    def spawn(self, *, for_read: bool = False) -> None:
         """Start a fresh CUL subprocess and run the MCP handshake.
 
         ``desktop_subprocess_env`` raises ``desktop_unavailable`` when
-        the daemon is not in a Wayland session. Idempotent only in the
-        sense that ``spawn`` after ``stop`` works; spawning while a
-        process is already live is refused. The binary is re-verified
-        against ``config.sha256`` over an open fd immediately before
-        the exec (see ``_open_verified_binary``): a spawn after the
-        daemon started never runs a binary replaced since load.
+        the daemon is not in a Wayland session; ``for_read=True`` uses
+        the read env instead (Codex #213 wave 6, P2 4781425017 — AT-SPI
+        reads work without Wayland, verified live 2026-12-03). A
+        read-spawned backend must never serve control: the service's
+        _backend_for refuses control fetches in a non-Wayland session
+        before returning any backend, and control spawns stay gated.
+        Idempotent only in the sense that ``spawn`` after ``stop``
+        works; spawning while a process is already live is refused.
+        The binary is re-verified against ``config.sha256`` over an
+        open fd immediately before the exec (see
+        ``_open_verified_binary``): a spawn after the daemon started
+        never runs a binary replaced since load.
         """
         with self._call_lock:
             with self._state_lock:
@@ -497,7 +504,11 @@ class CulMcpBackend(DesktopBackend):
                         "desktop_unavailable",
                         "CUL subprocess is already running; stop it first",
                     )
-                env = desktop_subprocess_env(self.config)
+                env = (
+                    desktop_subprocess_env_for_read(self.config)
+                    if for_read
+                    else desktop_subprocess_env(self.config)
+                )
                 binary = str(self.config.binary)
                 self._lines = queue.Queue()
                 self._stderr_tail = []
@@ -1471,7 +1482,11 @@ class CulMcpBackend(DesktopBackend):
             return self._a11y_bus_address
         self._a11y_bus_address_tried = True
         try:
-            env = desktop_subprocess_env(self.config)
+            # Read helper (Codex #213 wave 6, P2 4781425017): the AT-SPI
+            # bus address is needed for password-role enrichment on
+            # every get_app_state, including reads from a non-Wayland
+            # session — the read env, never the gated control env.
+            env = desktop_subprocess_env_for_read(self.config)
         except DesktopError:
             return None
         timeout_s = self._timeout_for(token, _DBUS_TIMEOUT_S)
@@ -1524,7 +1539,10 @@ class CulMcpBackend(DesktopBackend):
             return None
         path = "/" + rest
         try:
-            env = desktop_subprocess_env(self.config)
+            # Read helper (Codex #213 wave 6, P2 4781425017): same as
+            # _a11y_bus_address_for — the read env, never the gated
+            # control env.
+            env = desktop_subprocess_env_for_read(self.config)
         except DesktopError:
             return None
         timeout_s = min(self._timeout_for(token, _DBUS_TIMEOUT_S), _ATSPI_ROLE_TIMEOUT_S)
@@ -1634,6 +1652,10 @@ class CulMcpBackend(DesktopBackend):
             except RequestTimeoutError:
                 raise
         try:
+            # Control-path mechanism (pre-call check + sampler): the
+            # gated env stays — the indicator gates control, and a
+            # control call from a non-Wayland session is refused
+            # before this is ever read (service _backend_for).
             env = desktop_subprocess_env(self.config)
         except DesktopError as exc:
             raise DesktopError(

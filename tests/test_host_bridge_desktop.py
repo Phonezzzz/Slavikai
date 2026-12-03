@@ -228,11 +228,17 @@ class FakeBackend:
         }
         # Indicator state is a property (see below): a test that assigns
         # fake.indicator_state pins it explicitly (mismatch / unavailable
-        # scenarios); the default reports the tool of the action
-        # currently running (or the last one — the pill outlives the
-        # call), which is how the real CUL extension behaves.
+        # scenarios); the default models the real extension faithfully:
+        # the pill is hidden until an event is emitted (the extension
+        # auto-hides it 8 s after an event), and every emitting call
+        # shows its own tool. Control ops, screenshot, and get_app_state
+        # WITH a screenshot emit (CUL server.rs: get_app_state emits
+        # only when captures); get_app_state WITHOUT a screenshot emits
+        # nothing, so a pre-dispatch read leaves the previous pill in
+        # place. A test that pins an explicit state overrides all of
+        # this (see get_indicator_state).
         self._indicator_state: dict[str, object] | Exception = {
-            "visible": True,
+            "visible": False,
             "agent": "slavikai-desktop",
             "tool": "click",
             "text": "slavikai-desktop is using your computer",
@@ -244,6 +250,29 @@ class FakeBackend:
         }
         self._indicator_state_explicit = False
         self._last_action_tool: str | None = None
+        # Whether the pill is currently showing (set by an emitting
+        # call; a pinned explicit state overrides it in
+        # get_indicator_state).
+        self._pill_visible: bool = False
+        # Codex #213 wave 6, DEC-T11-F6-001: the real extension
+        # auto-hides the pill 8 s after an event (extension.js), so the
+        # fake hides it too, indicator_hide_after_s after the last
+        # emission (default 8.0). A test that needs the pill gone
+        # between two rapid same-op calls shortens it — that models
+        # >8 s passing, not a different extension.
+        self.indicator_hide_after_s: float = 8.0
+        self._last_indicator_event_at: float | None = None
+        # Codex #213 wave 6, P1 4781425030: the backend may report the
+        # tree truncated (CUL spill/page fetch failed, or the service
+        # caps) — get_app_state returns it so the service must refuse
+        # focused input on it.
+        self.tree_truncated: bool = False
+        # Codex #213 wave 6, P2 4781425017: spawn() records whether the
+        # read spawn path was used (for_read=True), and optionally
+        # enforces the real Wayland gate (off by default: most tests
+        # run without a session).
+        self.spawn_read_flags: list[bool] = []
+        self.enforce_wayland_gate: bool = False
         # CUL-faithful: the returned image is 1280x720, the coordinate
         # space is 2560x1440, scale is CUL's ScreenshotCapture.scale
         # (returned pixels per coordinate pixel = 0.5). Live logs:
@@ -283,9 +312,27 @@ class FakeBackend:
     def client_name(self) -> str:
         return "slavikai-desktop"
 
-    def spawn(self) -> None:
+    def spawn(self, *, for_read: bool = False) -> None:
+        # Codex #213 wave 6, P2 4781425017: the read spawn path
+        # (for_read=True) bypasses the Wayland gate — AT-SPI reads need
+        # neither the input path nor the portal — while the control
+        # spawn stays gated. The gate is enforced only when a test opts
+        # in (enforce_wayland_gate); the real CulMcpBackend enforces it
+        # always via desktop_subprocess_env.
         self.spawn_count += 1
+        self.spawn_read_flags.append(for_read)
         self.stopped = False
+        if (
+            self.enforce_wayland_gate
+            and not for_read
+            and os.environ.get("XDG_SESSION_TYPE") != "wayland"
+        ):
+            raise DesktopError(
+                "desktop_unavailable",
+                "desktop.control is unavailable: the daemon is not in a "
+                f"Wayland session (XDG_SESSION_TYPE={os.environ.get('XDG_SESSION_TYPE')!r}); "
+                "run the daemon as a service to offer desktop control",
+            )
 
     def stop(self) -> None:
         self.stopped = True
@@ -322,21 +369,28 @@ class FakeBackend:
         window = self._resolve_window(app_id=app_id, window_id=window_id)
         # CUL-faithful: every get_app_state mints a fresh snapshot id and
         # replaces the cached one (live A2 2026-12-02) — only the latest
-        # snapshot is usable for an action.
+        # snapshot is usable for an action. With a screenshot requested
+        # the call emits the indicator event (server.rs: get_app_state
+        # emits only when captures); without one it emits nothing.
         self._snapshot_seq += 1
         self.snapshot_id = f"snap-{self._snapshot_seq}"
         self._cached_snapshot_id = self.snapshot_id
-        return {
+        if include_screenshot:
+            self._emit_indicator("get_app_state")
+        state: dict[str, object] = {
             "snapshot_id": self.snapshot_id,
             "app_id": window.app_id if window is not None else app_id,
             "window": window,
             "nodes": list(self.tree_nodes),
             "node_count": len(self.tree_nodes),
-            "truncated": False,
+            "truncated": self.tree_truncated,
             "tree_scoped": True,
             "backend": "atspi",
             "message": None,
         }
+        if include_screenshot:
+            state["screenshot"] = dict(self.screenshot_fields)
+        return state
 
     def _resolve_window(self, *, app_id: str | None, window_id: int | None) -> WindowInfo | None:
         if window_id is not None:
@@ -372,15 +426,22 @@ class FakeBackend:
         self._indicator_state = value
         self._indicator_state_explicit = True
 
+    def _emit_indicator(self, tool: str | None) -> None:
+        """Record an indicator emission (extension event): the pill
+        shows this tool and stays visible indicator_hide_after_s."""
+        self._last_action_tool = tool
+        self._pill_visible = True
+        self._last_indicator_event_at = time.monotonic()
+
     def _action(
         self, method: str, *, token: CancelToken | None, **kwargs: object
     ) -> dict[str, object]:
         self.calls.append((method, dict(kwargs)))
         # The pill shows the tool of the action being executed (and
-        # keeps showing it after the call — sticky, like the real
-        # extension). Only used when the test did not pin an explicit
+        # keeps showing it ~8 s after — see indicator_hide_after_s).
+        # Only used when the test did not pin an explicit
         # indicator_state (see get_indicator_state).
-        self._last_action_tool = self._ACTION_INDICATOR_TOOLS.get(method)
+        self._emit_indicator(self._ACTION_INDICATOR_TOOLS.get(method))
         if self.block_on is not None:
             while not self.block_on.is_set():
                 if token is not None and token.cancelled:
@@ -467,6 +528,9 @@ class FakeBackend:
         token: CancelToken | None = None,
     ) -> dict[str, object]:
         self.calls.append(("screenshot", {"window_id": window_id, "full_screen": full_screen}))
+        # CUL emits the action event for a screenshot (server.rs) —
+        # the pill shows "screenshot" until the next event.
+        self._emit_indicator("screenshot")
         result = dict(self.screenshot_fields)
         result["cropped_to_window"] = window_id is not None and not full_screen
         return result
@@ -477,11 +541,22 @@ class FakeBackend:
             raise self.indicator_state
         state = dict(self.indicator_state)  # type: ignore[arg-type]
         # Unless the test pinned an explicit state, the pill shows the
-        # tool of the action in flight (or the last one — it outlives
-        # the call). This is what the sampler observes during the call
-        # and in its final synchronous sample.
-        if not self._indicator_state_explicit and self._last_action_tool is not None:
-            state["tool"] = self._last_action_tool
+        # tool of the last event that emitted one (or nothing at all:
+        # hidden until the first event). This is what the sampler
+        # observes during the call and in its final synchronous sample,
+        # and what the pre-call check sees as its baseline.
+        if not self._indicator_state_explicit:
+            if self._last_action_tool is not None:
+                state["tool"] = self._last_action_tool
+            # The extension auto-hides the pill 8 s after an event:
+            # visible only within indicator_hide_after_s of the last
+            # emission (agent/tool stay reported after the hide, like
+            # the extension's state()).
+            state["visible"] = bool(
+                self._pill_visible
+                and self._last_indicator_event_at is not None
+                and time.monotonic() - self._last_indicator_event_at < self.indicator_hide_after_s
+            )
         return state
 
 
@@ -504,12 +579,19 @@ def fake() -> FakeBackend:
 
 
 @pytest.fixture()
-def service(config: DesktopConfig, fake: FakeBackend) -> HostDesktopService:
+def service(config: DesktopConfig, fake: FakeBackend, wayland: None) -> HostDesktopService:
+    # Codex #213 wave 6, P2 4781425017: the service runs in a Wayland
+    # session by default (as the production daemon does) — control
+    # fetches refuse a non-Wayland session at the choke point
+    # (_backend_for), so tests exercising control must declare the
+    # session instead of silently relying on the fake bypassing the
+    # gate. Tests for the non-Wayland path set XDG_SESSION_TYPE=tty
+    # explicitly in the test body (monkeypatch runs after fixtures).
     return HostDesktopService(config, backend_factory=lambda: fake, effect_emitter=EffectEmitter())
 
 
 @pytest.fixture()
-def scoped_service(config: DesktopConfig, fake: FakeBackend) -> HostDesktopService:
+def scoped_service(config: DesktopConfig, fake: FakeBackend, wayland: None) -> HostDesktopService:
     """Same fake backend, but with the owner-authorized full-desktop
     capture scope (gate 3). click_at needs full-screen frames (a cropped
     frame has no screen mapping and is refused), and a full-screen frame
@@ -1310,9 +1392,13 @@ def test_click_route_rejection(service: HostDesktopService, fake: FakeBackend) -
     )
     # A route rejection stops its run (Codex #213 wave 1, P1 4764730586),
     # so the second rejection needs its own run (same run would fail
-    # as run_stopped before reaching the route assertion).
+    # as run_stopped before reaching the route assertion). The first
+    # click's pill is still showing "click" — the second click's
+    # pre-call quiesce (DEC-T11-F6-001) waits for it to hide; shorten
+    # the fake's auto-hide to model >8 s passing between the calls.
     fake.routes["click_element"] = "atspi"
     fake.omit_route.add("click_element")
+    fake.indicator_hide_after_s = 0.5
     assert (
         _call_error(
             service,
@@ -2031,7 +2117,9 @@ def _long_app_id_service(
     )
 
 
-def test_effect_projection_budgets_full_answer(config: DesktopConfig, fake: FakeBackend) -> None:
+def test_effect_projection_budgets_full_answer(
+    config: DesktopConfig, fake: FakeBackend, wayland: None
+) -> None:
     # Codex #213 wave 3, P1 4765426222: the projection alone fits the
     # frame, but the full answer repeats app_id/window_id and adds
     # route/verified — so a long app_id overflows the frame AFTER the
@@ -2048,7 +2136,9 @@ def test_effect_projection_budgets_full_answer(config: DesktopConfig, fake: Fake
     assert not any(call[0] == "type_text_focused" for call in fake.calls)
 
 
-def test_effect_projection_allows_moderate_app_id(config: DesktopConfig, fake: FakeBackend) -> None:
+def test_effect_projection_allows_moderate_app_id(
+    config: DesktopConfig, fake: FakeBackend, wayland: None
+) -> None:
     # Same shape with a 1000-char app_id: projection + full answer both
     # fit, so the call proceeds (unverified — the fake does not apply
     # the text) and the input IS sent. The fix must not over-refuse.
@@ -2260,16 +2350,19 @@ def _blocking_spawn(
     """
     orig_spawn = FakeBackend.spawn
 
-    def blocking_spawn(self: FakeBackend) -> None:
+    def blocking_spawn(self: FakeBackend, *, for_read: bool = False) -> None:
         started.set()
         release.wait(timeout=timeout)
-        orig_spawn(self)
+        orig_spawn(self, for_read=for_read)
 
     monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
 
 
 def test_backend_spawn_does_not_block_stop_run(
-    config: DesktopConfig, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+    config: DesktopConfig,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
 ) -> None:
     # Codex #213 wave 3, P1 4765426205: _backend_for held self._lock
     # during backend.spawn() (up to 30 s), so stop_run could not get the
@@ -2311,7 +2404,7 @@ def test_backend_spawn_does_not_block_stop_run(
 
 
 def test_concurrent_same_run_spawn_publishes_one_backend(
-    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, wayland: None
 ) -> None:
     # Codex #213 wave 3, P1 4765426205: two concurrent spawns for the same
     # run publish exactly one backend; the duplicate is stopped.
@@ -2322,14 +2415,14 @@ def test_concurrent_same_run_spawn_publishes_one_backend(
     release = threading.Event()
     orig_spawn = FakeBackend.spawn
 
-    def blocking_spawn(self: FakeBackend) -> None:
+    def blocking_spawn(self: FakeBackend, *, for_read: bool = False) -> None:
         nonlocal entered_count
         with entered_lock:
             entered_count += 1
             if entered_count == 2:
                 entered.set()
         assert release.wait(timeout=10.0)
-        orig_spawn(self)
+        orig_spawn(self, for_read=for_read)
 
     monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
 
@@ -2503,7 +2596,9 @@ def test_cancelled_call_records_unverified_observation(
     thread.join(timeout=15.0)
     assert not thread.is_alive()
     assert isinstance(outcome.get("error"), RequestTimeoutError)
-    health = scoped_service.health()
+    # Codex #213 wave 6, P1 4781425024: health() returns only the
+    # CALLER's records — the cancelled call ran as principal "owner".
+    health = scoped_service.health(principal_id="owner")
     observations = health["unverified_observations"]
     assert len(observations) == 1  # type: ignore[arg-type]
     entry = observations[0]  # type: ignore[index]
@@ -2635,8 +2730,14 @@ def test_expected_dialog_wait_does_not_stop_run(
     assert "error" not in outcome
     result = outcome["result"]
     assert result["verified"] is True  # type: ignore[index]
-    # The run continues: a further control call is accepted.
+    # The run continues: a further control call is accepted. The
+    # first click_at's pill is still showing "click" — the follow-up
+    # click's pre-call quiesce (DEC-T11-F6-001) waits for it to hide;
+    # shorten the fake's auto-hide to model >8 s passing between the
+    # calls (the first call's own verification already ran while the
+    # pill was up, so this does not weaken it).
     observed = _call(scoped_service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.indicator_hide_after_s = 0.5
     # The follow-up click moves the caret again (0 -> 2); the post
     # click_at tree already has caret 0, so a new post-action tree
     # is needed for a real observable change.
@@ -3701,14 +3802,9 @@ def test_indicator_sampler_observes_matching_tool(
     fake.after_action_tree = [
         replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
     ]
-    fake.indicator_state = {
-        "visible": True,
-        "agent": "slavikai-desktop",
-        "tool": "click",
-        "text": "x",
-        "point": None,
-        "pointer": False,
-    }
+    # No explicit pin: the pre-call pill shows the "screenshot" event
+    # from _screenshot (a different tool), so the call proceeds past
+    # the check; during the blocked call the pill shows "click".
     fake.block_on = threading.Event()
     outcome: dict[str, object] = {}
 
@@ -5238,7 +5334,10 @@ def test_observe_window_is_bounded_by_frame(service: HostDesktopService, fake: F
 
 
 def test_backend_spawn_does_not_publish_after_shutdown(
-    config: DesktopConfig, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+    config: DesktopConfig,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
 ) -> None:
     # Codex #213 wave 5, P1 4780801540: a spawn in Phase 2 during shutdown
     # published after it, handing a live backend to a caller after the
@@ -5378,15 +5477,9 @@ def test_activate_window_unobserved_pill_is_unverified(
 def test_activate_window_observed_pill_is_verified(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
-    # The pill shows the activate_window op during the call.
-    fake.indicator_state = {
-        "visible": True,
-        "agent": "slavikai-desktop",
-        "tool": "activate_window",
-        "text": "x",
-        "point": None,
-        "pointer": False,
-    }
+    # The pill shows the activate_window op during the call. No
+    # explicit pin: the pre-call pill is hidden (no event yet), so the
+    # call proceeds; the action emits the pill, which the sampler sees.
     result = _call(service, "host.desktop.activate_window", {"window_id": 1})
     assert result["verified"] is True
     assert result["indicator_observed"] is True
@@ -5535,3 +5628,333 @@ def test_click_at_refuses_frame_with_post_only_bounds(
         )
         == "stale_screenshot"
     )
+
+
+# --- Codex #213 wave 6 fix-pass ------------------------------------------
+
+
+def test_observe_available_without_wayland_session(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 6, P2 4781425017: the doctor/read probe spawned
+    # through desktop_subprocess_env, which refuses any
+    # XDG_SESSION_TYPE != "wayland", so is_observe_available() was
+    # False from SSH even though its contract claims a daemon run from
+    # SSH can still observe. Verified live 2026-12-03 (probe /tmp/
+    # probe_f2.py, as user ki, XDG_SESSION_TYPE unset, then also
+    # without WAYLAND_DISPLAY): the pinned CUL server spawns, the
+    # doctor reports all six readiness flags True with no blockers,
+    # list_windows returns the session's windows, and get_app_state
+    # returns the AT-SPI tree — AT-SPI reads need only the session
+    # bus. The read spawn path is separate; the control gate does not
+    # move (see test_control_still_refused_without_wayland_session).
+    fake.enforce_wayland_gate = True
+    monkeypatch.setenv("XDG_SESSION_TYPE", "tty")
+    assert service.is_observe_available() is True
+    assert service.is_available() is False
+    health = service.health()
+    assert health["observe_available"] is True
+    assert health["available"] is False
+    # The probe itself used the read spawn path.
+    assert fake.spawn_read_flags and all(fake.spawn_read_flags)
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert result["has_tree"] is True
+
+
+def test_control_still_refused_without_wayland_session(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 6, P2 4781425017: the Wayland refusal for
+    # control/input NEVER moves — only the read spawn path is separate.
+    # A control call from a non-Wayland session is refused with
+    # desktop_unavailable before any dispatch, even though the
+    # pre-dispatch read now succeeds.
+    fake.enforce_wayland_gate = True
+    monkeypatch.setenv("XDG_SESSION_TYPE", "tty")
+    assert (
+        _call_error(
+            service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "x"},
+        )
+        == "desktop_unavailable"
+    )
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_read_spawn_env_allows_non_wayland_session(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 6, P2 4781425017: the read env builder carries
+    # the same allowlist inheritance + pins + forbidden removals as
+    # the control builder, minus only the Wayland refusal.
+    from host_bridge.desktop import desktop_subprocess_env_for_read
+
+    monkeypatch.setenv("XDG_SESSION_TYPE", "tty")
+    env = desktop_subprocess_env_for_read(config)
+    assert env["COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD"] == "1"
+    assert env["COMPUTER_USE_LINUX_FORCE_PORTAL_POINTER"] == "1"
+    assert env["CU_DISABLE_ABS_POINTER"] == "1"
+    assert "COMPUTER_USE_LINUX_FORCE_XDOTOOL_KEYBOARD" not in env
+    with pytest.raises(DesktopError) as excinfo:
+        desktop_subprocess_env(config)
+    assert excinfo.value.code == "desktop_unavailable"
+
+
+def test_doctor_probe_uses_read_spawn(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 6, P2 4781425017: the doctor probe is a read — it
+    # spawns through the read path, so a healthy doctor is visible
+    # from a non-Wayland session instead of caching a spawn error.
+    fake.enforce_wayland_gate = True
+    monkeypatch.setenv("XDG_SESSION_TYPE", "tty")
+    assert service.is_observe_available() is True
+    assert fake.spawn_read_flags == [True]
+
+
+def test_health_returns_only_calling_principal_observations(
+    scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Codex #213 wave 6, P1 4781425024: health() returned the whole
+    # _unverified_observations list to any principal, so one principal
+    # could read another run's metadata (principal_id + run_id +
+    # app_id + window_id). Records are per-principal now. There is NO
+    # all-records view: principal_id is self-declared attribution
+    # (ADR-0013 §4 — the bridge never authorizes from request JSON),
+    # so no principal can claim another's records by naming "owner";
+    # the coordinator reads health() under the same principal_id it
+    # attributes its runs to. Health without a principal shows none.
+    outcome: dict[str, object] = {}
+
+    def run(principal_id: str, run_id: str) -> None:
+        try:
+            outcome["result"] = _call(
+                scoped_service,
+                "host.desktop.click_at",
+                {
+                    "window_id": 1,
+                    "screenshot_id": meta["screenshot_id"],
+                    "x": 10,
+                    "y": 10,
+                },
+                token=_token(seconds=2.0),
+                principal_id=principal_id,
+                run_id=run_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    meta = _screenshot(scoped_service, full_screen=True)
+    for principal_id, run_id in (("owner", "run-1"), ("member", "run-2")):
+        fake.block_on = threading.Event()
+        outcome.clear()
+        thread = threading.Thread(target=run, args=(principal_id, run_id), daemon=True)
+        thread.start()
+        thread.join(timeout=15.0)
+        assert not thread.is_alive()
+        assert isinstance(outcome.get("error"), RequestTimeoutError)
+
+    owner_obs = scoped_service.health(principal_id="owner")["unverified_observations"]
+    member_obs = scoped_service.health(principal_id="member")["unverified_observations"]
+    anon_obs = scoped_service.health()["unverified_observations"]
+    assert len(owner_obs) == 1  # type: ignore[arg-type]
+    assert owner_obs[0]["principal_id"] == "owner"  # type: ignore[index]
+    assert owner_obs[0]["run_id"] == "run-1"  # type: ignore[index]
+    assert len(member_obs) == 1  # type: ignore[arg-type]
+    assert member_obs[0]["principal_id"] == "member"  # type: ignore[index]
+    assert member_obs[0]["run_id"] == "run-2"  # type: ignore[index]
+    assert anon_obs == []
+
+
+def test_type_text_focused_refuses_truncated_tree(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 6, P1 4781425030: pre_state["truncated"] was set
+    # exactly on incomplete trees but never checked before dispatch —
+    # a focused password node in the dropped tail was invisible and
+    # input went to real OS focus. A truncated tree is refused before
+    # dispatch now (typed error, no dispatch).
+    fake.tree_truncated = True
+    assert (
+        _call_error(
+            service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "x"},
+        )
+        == "truncated_tree"
+    )
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_press_key_refuses_truncated_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Codex #213 wave 6, P1 4781425030: same class as
+    # type_text_focused — press_key dispatches on the unique focused
+    # node of the same possibly-truncated tree.
+    fake.tree_truncated = True
+    assert (
+        _call_error(
+            service,
+            "host.desktop.press_key",
+            {"window_id": 1, "key": "Enter"},
+        )
+        == "truncated_tree"
+    )
+    assert not any(entry[0] == "press_key" for entry in fake.calls)
+
+
+def test_click_at_refuses_truncated_tree(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 6, P1 4781425030 (sweep): click_at's point-check
+    # reads the same possibly-truncated tree — a password node in the
+    # dropped tail is invisible to _node_at_point, so the class is
+    # closed in all three places, not just focused input.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.tree_truncated = True
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 100,
+                "y": 100,
+            },
+        )
+        == "truncated_tree"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_visual_only_truncated_tree_still_clicks(
+    scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Boundary of the truncated-tree refusal (F1/PD-002): with NO tree
+    # there is no tree-based check to be wrong — the visual-only click
+    # proceeds as before. The refusal applies only where a tree is
+    # consulted for a dispatch decision.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    fake.tree_truncated = True
+    meta = _screenshot(scoped_service, full_screen=True)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+    )
+    assert result["ok"] is True
+
+
+def test_observe_screenshot_is_viewable_but_not_clickable(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT residual PD-005 (Codex #213 wave 6): _read_app_state marked
+    # the observe snapshot's bounds two-sided from a SINGLE
+    # get_app_state RPC, but in pinned CUL the window is determined
+    # before a separate frame capture — one RPC does not confirm the
+    # bounds relate to the frame's pixels. The frame stays viewable;
+    # only the click is blocked (take a dedicated screenshot for
+    # clicking — it reads bounds on both sides of the capture).
+    observed = _call(
+        service,
+        "host.desktop.observe",
+        {"app_id": EDITOR_APP_ID, "include_screenshot": True},
+    )
+    screenshot = observed["screenshot"]
+    assert isinstance(screenshot, dict)
+    assert screenshot["screenshot_id"]
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": screenshot["screenshot_id"],
+                "x": 100,
+                "y": 100,
+            },
+        )
+        == "stale_screenshot"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_indicator_stale_same_op_pill_refused_before_dispatch(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch, wayland: None
+) -> None:
+    # DEC-T11-F6-001 variant A: an old pill of the same agent and
+    # operation is NOT proof of a fresh pill for THIS call. The
+    # extension state carries no event id or timestamp (only agent +
+    # tool — extension.js state()), so a visible pill naming our agent
+    # and this op may be the previous call's. When it never hides
+    # within the quiesce bound, the call is refused before dispatch.
+    monkeypatch.setattr("host_bridge.desktop.INDICATOR_QUIESCE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr("host_bridge.desktop.INDICATOR_QUIESCE_POLL_S", 0.05)
+    fake.indicator_state = {
+        "visible": True,
+        "agent": "slavikai-desktop",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "indicator_unavailable"
+    )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_indicator_stale_same_op_pill_hides_then_proceeds(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch, wayland: None
+) -> None:
+    # DEC-T11-F6-001 variant A: the same stale pill, but it hides
+    # before the quiesce bound — the call proceeds, and only AFTER the
+    # hide (no dispatch on the stale pill). The 0.25 s check proves the
+    # call waited instead of dispatching immediately.
+    monkeypatch.setattr("host_bridge.desktop.INDICATOR_QUIESCE_TIMEOUT_S", 5.0)
+    monkeypatch.setattr("host_bridge.desktop.INDICATOR_QUIESCE_POLL_S", 0.05)
+    fake.indicator_state = {
+        "visible": True,
+        "agent": "slavikai-desktop",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = _call(
+                service,
+                "host.desktop.click",
+                {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+                token=_token(seconds=3.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    time.sleep(0.25)
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+    fake.indicator_state = {
+        "visible": False,
+        "agent": "slavikai-desktop",
+        "tool": "click",
+        "text": "x",
+        "point": None,
+        "pointer": False,
+    }
+    thread.join(timeout=15.0)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+    assert any(entry[0] == "click_element" for entry in fake.calls)
