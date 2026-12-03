@@ -1454,3 +1454,32 @@ def test_health_observations_capped_at_eight(
     assert len(projected) == 8
     assert projected[0]["run_id"] == "run-0"
     assert projected[7]["run_id"] == "run-7"
+
+
+@pytest.mark.parametrize(
+    "capability",
+    [
+        "host.desktop.click_at",
+        "host.desktop.type_text_focused",
+        "host.desktop.press_key",
+    ],
+)
+def test_truncated_tree_is_no_effect_on_control_capabilities(
+    recorder: BridgeEffectRecorder, capability: str
+) -> None:
+    """Codex #213 wave 10, P2 4786068885: truncated_tree is raised
+    strictly pre-dispatch (after _pre_dispatch reads, before any
+    backend input call) by _require_complete_tree on exactly these
+    three handlers — a fail-closed refusal that proves no effect, so
+    it belongs in DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES instead of
+    being journaled as unknown."""
+    outcome = recorder.record_error(
+        capability=capability,
+        request_id=f"req-truncated-{capability}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code="truncated_tree",
+        message="truncated_tree happened",
+    )
+    assert outcome.outcome == "no_effect", capability

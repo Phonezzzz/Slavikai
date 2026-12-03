@@ -1758,18 +1758,26 @@ class CulMcpBackend(DesktopBackend):
         address = self._a11y_bus_address_for(token)
         if address is None:
             return False
-        verified = True
         for node in candidates:
             ref = node.object_ref
             if ref is None:
                 continue
+            # Codex #213 wave 10, P2 4786068908: the result is
+            # all-or-nothing (get_app_state refuses the whole tree on
+            # False), so a first unverified role ends the loop — every
+            # further iteration only spawns another gdbus for a decided
+            # outcome. Likewise an exhausted token spawns with timeout
+            # 0.0 (subprocess.run still forks+execs) — check before
+            # spawning, never after the outcome is decided. The
+            # fail-closed outcome is unchanged (False either way).
+            if token is not None and token.remaining_s <= 0:
+                return False
             role = self._atspi_role(address, ref, token)
             if role is None:
-                verified = False
-                continue
+                return False
             if role == _ATSPI_PASSWORD_ROLE:
                 node.role = PASSWORD_ROLE
-        return verified
+        return True
 
     def get_indicator_state(self, *, token: CancelToken | None = None) -> dict[str, object]:
         """Parsed ``GetIndicatorState`` JSON from the extension D-Bus interface.

@@ -192,6 +192,13 @@ DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
         # after _pre_dispatch reads, before any backend input call.
         "type_text_requires_tree",
         "press_key_requires_tree",
+        # _require_complete_tree (click_at / type_text_focused /
+        # press_key): a truncated pre-dispatch tree is refused before
+        # any backend input call (Codex #213 wave 6), so the refusal
+        # proves no effect — it was journaled as unknown (Codex #213
+        # wave 10, P2 4786068885). The code has no post-dispatch raise
+        # site, so the set addition cannot misclassify one.
+        "truncated_tree",
         # type_text_focused / press_key: no unique focused editable
         # node (Codex #213 wave 4, P1 4780436819) — refused before
         # any backend input call, so no effect is proven.
