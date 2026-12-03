@@ -9860,3 +9860,237 @@ def test_type_text_focused_unverified_when_post_tree_refs_missing(
     assert result["verified"] is False
     assert result["verification"] == "unverified"
     assert "effect" not in result
+
+
+# --- Codex #213 wave 12, P2 4790338034: the request token must reach the
+# desktop availability check. The daemon ran _desktop_availability()
+# (and through it _doctor_cached) WITHOUT a token before every handler,
+# so a stale doctor cache cost up to 30 s spawn + 60 s doctor against a
+# 30 s observe deadline — bypassing the wave-8 fix inside health().
+
+
+def test_observe_availability_threads_request_token_to_doctor_probe(
+    config: DesktopConfig,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # The availability check must hand the request token to the probe:
+    # the spawn handshake gets the request token and the doctor token
+    # is capped by the request deadline — not the bare 60 s budget.
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    seen_doctor_tokens: list[CancelToken | None] = []
+    orig_doctor = FakeBackend.doctor
+
+    def capturing_doctor(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        seen_doctor_tokens.append(token)
+        return orig_doctor(self, token=token)
+
+    monkeypatch.setattr(FakeBackend, "doctor", capturing_doctor)
+    token = CancelToken(deadline=time.monotonic() + 5.0, request_id="test-1")
+    assert service.is_observe_available(token=token) is True
+    assert len(seen_doctor_tokens) == 1
+    doctor_token = seen_doctor_tokens[0]
+    assert doctor_token is not None
+    assert doctor_token is not token
+    assert 0.0 < doctor_token.remaining_s <= 5.0
+    # The spawn handshake is the other leg: it gets the request token.
+    assert fake.spawn_tokens == [token]
+
+
+def test_observe_availability_waiter_bounded_by_request_deadline(
+    config: DesktopConfig,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Waiter path: a caller that finds a probe already running must wait
+    # at most the remaining request deadline — not the old 60 s waiter
+    # timeout — when it asks through is_observe_available(token=...).
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    started = threading.Event()
+    orig_doctor = FakeBackend.doctor
+
+    def blocking_doctor(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        started.set()
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline:
+            if token is not None and token.cancelled:
+                raise RequestTimeoutError(request_id=token.request_id)
+            time.sleep(0.05)
+        return orig_doctor(self, token=token)
+
+    monkeypatch.setattr(FakeBackend, "doctor", blocking_doctor)
+    outcomes: list[dict[str, object]] = [{}, {}]
+
+    def run_health(i: int) -> None:
+        try:
+            token = CancelToken(deadline=time.monotonic() + 10.0, request_id="test-1")
+            outcomes[i]["result"] = service.health(token=token)  # type: ignore[assignment]
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes[i]["error"] = exc
+
+    def run_availability(i: int) -> None:
+        try:
+            token = CancelToken(deadline=time.monotonic() + 5.0, request_id="test-1")
+            outcomes[i]["result"] = service.is_observe_available(token=token)  # type: ignore[assignment]
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes[i]["error"] = exc
+
+    t1 = threading.Thread(target=run_health, args=(0,), daemon=True)
+    t1.start()
+    assert started.wait(timeout=10.0)
+    t2 = threading.Thread(target=run_availability, args=(1,), daemon=True)
+    t2.start()
+    started_t = time.monotonic()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+    elapsed = time.monotonic() - started_t
+    assert not t1.is_alive() and not t2.is_alive()
+    # Both callers are back within the request budgets, not after the
+    # old 60 s waiter timeout (the hung probe outlives them both).
+    assert elapsed < 12.0, f"doctor probe outlived the request deadline ({elapsed:.1f}s)"
+    assert outcomes[0]["result"]["available"] is False  # type: ignore[index]
+    assert outcomes[1]["result"] is False  # type: ignore[index]
+
+
+# --- Codex #213 wave 12, P2 4790338042: drop a stopped backend before
+# re-reading. After a read timeout _call() kills the CUL tree and the
+# backend is terminal, but the object stayed in _backends — every later
+# read of the run got run_stopped from _ensure_live(), and every refusal
+# refreshed _backend_last_used, so idle reap / LRU eviction never fired.
+# Phase 1 of _backend_for now drops a stopped cached backend (and its
+# last-used entry) and respawns; control on a stopped run still refuses
+# first and never gets a fresh backend.
+
+
+def _refuse_when_stopped(fake: FakeBackend, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model the real CulMcpBackend._ensure_live on the fake: a stopped
+    backend refuses every call with run_stopped (the real backend kills
+    its tree on timeout and never serves again)."""
+    orig_get_app_state = FakeBackend.get_app_state
+    orig_list_windows = FakeBackend.list_windows
+
+    def guarded_get_app_state(
+        self: FakeBackend,
+        *,
+        app_id: str | None = None,
+        pid: int | None = None,
+        window_id: int | None = None,
+        include_screenshot: bool = False,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        if self.stopped:
+            raise DesktopError(
+                "run_stopped",
+                "CUL subprocess is stopped; spawn a fresh backend for a new run",
+            )
+        return orig_get_app_state(
+            self,
+            app_id=app_id,
+            pid=pid,
+            window_id=window_id,
+            include_screenshot=include_screenshot,
+            token=token,
+        )
+
+    def guarded_list_windows(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> list[WindowInfo]:
+        if self.stopped:
+            raise DesktopError(
+                "run_stopped",
+                "CUL subprocess is stopped; spawn a fresh backend for a new run",
+            )
+        return orig_list_windows(self, token=token)
+
+    monkeypatch.setattr(FakeBackend, "get_app_state", guarded_get_app_state)
+    monkeypatch.setattr(FakeBackend, "list_windows", guarded_list_windows)
+
+
+def test_list_windows_replaces_stopped_backend_after_read_timeout(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One timed-out read kills the backend; the next read of the same run
+    # must get a FRESH backend, not run_stopped forever — and the
+    # replacement is published, so a further read reuses it.
+    _refuse_when_stopped(fake, monkeypatch)
+    result = _call(service, "host.desktop.list_windows", {})
+    assert result["count"] == 1
+    assert fake.spawn_count == 1
+    # The read timeout killed the tree (real CulMcpBackend._call sets
+    # _stopped and clears _proc; the fake models it with stopped=True).
+    fake.stopped = True
+    result = _call(service, "host.desktop.list_windows", {})
+    assert result["count"] == 1
+    assert fake.spawn_count == 2
+    result = _call(service, "host.desktop.list_windows", {})
+    assert result["count"] == 1
+    assert fake.spawn_count == 2
+
+
+def test_observe_replaces_stopped_backend_after_read_timeout(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same wedge, observe path: a dead backend must not wedge the run's
+    # reads — the next observe respawns and reads the fresh tree.
+    _refuse_when_stopped(fake, monkeypatch)
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert result["snapshot_id"] is not None
+    assert fake.spawn_count == 1
+    fake.stopped = True
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert result["snapshot_id"] is not None
+    assert fake.spawn_count == 2
+
+
+def test_backend_for_drops_stopped_backend_without_refreshing_last_used(
+    config: DesktopConfig, fake: FakeBackend, wayland: None
+) -> None:
+    # The drop must not refresh _backend_last_used: a fetch that only
+    # drops a dead backend (and then fails to spawn) leaves no fresh
+    # last-used behind, so idle reap still fires after the TTL when
+    # reads stop. Direct _backend_for check with a failing factory.
+    def failing_factory() -> FakeBackend:
+        raise DesktopError("desktop_unavailable", "spawn failed in test")
+
+    service = HostDesktopService(
+        config, backend_factory=failing_factory, effect_emitter=EffectEmitter()
+    )
+    run_key = ("owner", "run-1")
+    fake.stopped = True
+    service._backends[run_key] = fake
+    service._backend_last_used[run_key] = time.monotonic() - 700.0
+    with pytest.raises(DesktopError) as excinfo:
+        service._backend_for("owner", "run-1")
+    assert excinfo.value.code == "desktop_unavailable"
+    assert run_key not in service._backends
+    assert run_key not in service._backend_last_used
+
+
+def test_control_fetch_on_stopped_run_with_dead_backend_still_refuses(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Guard: the replacement never revives control for a stopped run.
+    # The stop mark lands first; a read fetch then publishes a backend
+    # (read publish has no stopped re-check by design — wave 4); that
+    # backend dies; a control fetch must still refuse run_stopped and
+    # must NOT spawn a fresh backend for control.
+    _refuse_when_stopped(fake, monkeypatch)
+    assert service.stop_run("owner", "run-1") is None
+    result = _call(service, "host.desktop.list_windows", {})
+    assert result["count"] == 1
+    assert fake.spawn_count == 1
+    fake.stopped = True
+    with pytest.raises(DesktopError) as excinfo:
+        service._backend_for("owner", "run-1", for_control=True)
+    assert excinfo.value.code == "run_stopped"
+    assert fake.spawn_count == 1

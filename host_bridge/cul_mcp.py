@@ -1314,9 +1314,13 @@ class CulMcpBackend(DesktopBackend):
         Returns (nodes, complete). ``complete`` is True only when the
         returned list holds the whole compacted tree (the spill file is
         the whole tree by construction, or paging ended on an empty
-        page). On any failure the inline list is returned unchanged
-        with complete=False — the caller keeps ``truncated=True``
-        rather than silently claiming completeness.
+        page) — it proves only the TRANSFER (all collected nodes
+        arrived), never the walk: the caller ORs it with the latched
+        walk flag (Codex #213 wave 12, P1 4790338019), so a successful
+        fetch never clears walk incompleteness. On any failure the
+        inline list is returned unchanged with complete=False — the
+        caller keeps ``truncated=True`` rather than silently claiming
+        completeness.
         """
         spill = structured.get("accessibility_tree_spill")
         spill_total: int | None = None
@@ -1401,8 +1405,16 @@ class CulMcpBackend(DesktopBackend):
             if isinstance(node_count_raw, int) and not isinstance(node_count_raw, bool)
             else len(nodes_flat)
         )
+        # Codex #213 wave 12, P1 4790338019: the walk flag and the
+        # transfer flag are different kinds of incompleteness (DOT
+        # 2026-12-03 20:41). accessibility_tree_truncated says the AT-SPI
+        # walk itself stopped early (a branch was dropped); a successful
+        # spill/page fetch proves only that all COLLECTED nodes arrived
+        # — it must never clear the walk signal. Latch the walk flag
+        # before the fetch; the final flag is the OR of the two.
+        walk_truncated = bool(structured.get("accessibility_tree_truncated", False))
         inline_truncated = (
-            bool(structured.get("accessibility_tree_truncated", False))
+            walk_truncated
             or bool(structured.get("accessibility_tree_partial", False))
             or raw_count > len(nodes_flat)
         )
@@ -1414,7 +1426,7 @@ class CulMcpBackend(DesktopBackend):
             # A13/A18 failed before any dialog). Fetch the full
             # compacted tree — spill file first, else get_tree_page.
             nodes_flat, complete = self._fetch_full_tree(structured, nodes_flat, token)
-            truncated = not complete
+            truncated = walk_truncated or not complete
         _recompute_depths(nodes_flat)
         nodes: list[TreeNode] = [_node_from_raw(item) for item in nodes_flat]
         if not self._enrich_password_roles(nodes, token):
