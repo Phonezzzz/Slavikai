@@ -57,6 +57,7 @@ from host_bridge.desktop import (
     WindowInfo,
     _is_password_node,
     _route_from_message,
+    _window_from_raw,
     build_desktop_service,
     desktop_policy_class,
     desktop_subprocess_env,
@@ -10610,3 +10611,343 @@ def test_failed_replacement_after_drop_still_refreshes_stop_mark(
     # The mark was refreshed by a full TTL at drop time even though the
     # replacement spawn failed.
     assert service._stopped_runs[run_key] > time.monotonic() + 590.0
+
+
+# --- Codex #213 wave 14 fix-pass (DOT DEC-W14-D41-001, strict D4-1) ------
+
+
+def test_screenshot_refuses_static_overlap(
+    service: HostDesktopService, fake: FakeBackend, tmp_path: Path
+) -> None:
+    # Codex #213 wave 14, P1 4792460302 (class 4, finding A): a STATIC
+    # overlap is invisible to the movement refusal — an overlapping
+    # window that does not move during the capture still leaves its
+    # pixels in the target's rectangle (a portal crop is a rectangle
+    # cut from a full-screen capture). A windowed screenshot must not
+    # publish the frame.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 200, "y": 200, "width": 500, "height": 400},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "overlapping_window"
+    # The frame is refused before _store_screenshot: no file is created.
+    shots_dir = tmp_path / "shots"
+    assert not shots_dir.exists() or not list(shots_dir.iterdir())
+
+
+def test_screenshot_publishes_disjoint_windows(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, negative: windows that do not intersect are not an
+    # overlap — the frame publishes.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 3000, "y": 0, "width": 800, "height": 600},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    result = _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert result["screenshot"]["screenshot_id"]
+
+
+def test_screenshot_publishes_hidden_overlap(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # A hidden window cannot cover the target's pixels — it is excluded
+    # from the overlap check.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 200, "y": 200, "width": 500, "height": 400},
+            focused=False,
+            hidden=True,
+            pid=2345,
+        ),
+    ]
+    result = _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert result["screenshot"]["screenshot_id"]
+
+
+def test_screenshot_publishes_other_workspace_overlap(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # An overlapping window on another workspace cannot cover the
+    # target's pixels on this one — excluded (same-workspace rule,
+    # CUL check_point_on_target semantics).
+    fake.windows = [
+        _window(workspace=0),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 200, "y": 200, "width": 500, "height": 400},
+            focused=False,
+            pid=2345,
+            workspace=2,
+        ),
+    ]
+    result = _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert result["screenshot"]["screenshot_id"]
+
+
+def test_screenshot_refuses_when_bounds_read_fails(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding, fail-closed: an unreadable window list is not a
+    # clean map — the overlap cannot be ruled out, so the windowed
+    # frame is refused instead of published view-only.
+    def failing_list_windows(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> list[WindowInfo]:
+        raise RuntimeError("list_windows failed")
+
+    monkeypatch.setattr(FakeBackend, "list_windows", failing_list_windows)
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "overlapping_window"
+
+
+def test_window_from_raw_keeps_workspace() -> None:
+    # Codex #213 wave 14 (class 4, prerequisite E2): the workspace
+    # index rides through WindowInfo so the overlap checks can apply
+    # the same-workspace rule; < 0 is sticky (on all workspaces).
+    base: dict[str, object] = {
+        "window_id": 1,
+        "app_id": "org.gnome.TextEditor",
+        "title": "Untitled 1",
+        "bounds": {"x": 0, "y": 0, "width": 800, "height": 600},
+        "client_type": "wayland",
+        "backend": "atspi",
+        "focused": True,
+        "hidden": False,
+    }
+    assert _window_from_raw({**base, "workspace": 0}).workspace == 0
+    assert _window_from_raw({**base, "workspace": 2}).workspace == 2
+    assert _window_from_raw({**base, "workspace": -1}).workspace == -1
+    assert _window_from_raw({**base, "workspace": None}).workspace is None
+
+
+def test_window_from_raw_workspace_missing_is_none() -> None:
+    # A backend that does not report a workspace (older CUL) yields
+    # None — the overlap checks then treat it as same-workspace
+    # (fail-closed), never as proof of a different workspace.
+    raw: dict[str, object] = {
+        "window_id": 1,
+        "app_id": "org.gnome.TextEditor",
+        "title": "Untitled 1",
+        "bounds": {"x": 0, "y": 0, "width": 800, "height": 600},
+        "client_type": "wayland",
+        "backend": "atspi",
+        "focused": True,
+        "hidden": False,
+    }
+    assert _window_from_raw(raw).workspace is None
+
+
+def test_click_at_refuses_point_under_overlay(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 14, P1 4792460302 (class 4, finding A): the bounds
+    # checks prove the point is inside the target's fresh bounds, but a
+    # static overlay on top of the target is invisible to them — the
+    # click would land in the other window. Screen point (400,400) is
+    # inside the overlay (200,200,500,400); screenshot pixels are
+    # (200,200) at scale 0.5.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 200, "y": 200, "width": 500, "height": 400},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 200, "y": 200},
+        )
+        == "overlapping_window"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_dispatches_point_outside_overlay(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, negative: a point outside every other window
+    # dispatches as before — the overlay at (200,200,500,400) does not
+    # cover screen (1280,720), screenshot pixels (640,360).
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 200, "y": 200, "width": 500, "height": 400},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    meta = _screenshot(scoped_service, full_screen=True)
+    # The click confirms fast (the caret moves into the text, as in the
+    # D4 test) — the assertion is the dispatch itself, not the
+    # confirmation mechanics.
+    fake.after_action_tree = [
+        replace(node, caret_offset=2) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    click_calls = [entry for entry in fake.calls if entry[0] == "click_at"]
+    assert click_calls[-1][1] == {"x": 1280, "y": 720, "window_id": 1}
+
+
+def test_click_at_refuses_when_window_list_fails(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding, fail-closed: an unverifiable point is not a free
+    # point. The overlap read is the module helper (patched here after
+    # the screenshot, so _pre_dispatch's own list_windows still works).
+    meta = _screenshot(scoped_service, full_screen=True)
+    monkeypatch.setattr(
+        "host_bridge.desktop._read_capture_windows",
+        lambda backend, token: [],
+    )
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 200, "y": 200},
+        )
+        == "overlapping_window"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_post_click_frame_overlapped_is_discarded(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 14, P1 4792460302 (class 4, finding A; DOT
+    # DEC-W14-D41-001): the audit's E4 (view-only + unclickable) was
+    # NOT approved — a view-only frame with foreign pixels is not
+    # published. The overlay at (2000,1000,500,400) intersects the
+    # target's rect but does NOT cover the click point (1280,720), so
+    # the click dispatches; the post-click frame is then DISCARDED
+    # and the answer stays honestly unverified (no effect rewritten).
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 2000, "y": 1000, "width": 500, "height": 400},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    meta = _screenshot(scoped_service, full_screen=True)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+    assert result["post_screenshot"] is None
+    assert any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_post_click_frame_clean_is_kept(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, negative: without a provable overlap the post-click
+    # frame is stored as before (visual-only evidence for the caller).
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["post_screenshot"] is not None
+
+
+def test_click_refuses_truncated_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Codex #213 wave 14 (class 2 sweep, E8): click() did not call
+    # _require_complete_tree — a truncated prefix with the target
+    # visible and a password node in the dropped tail passed the
+    # password check (the node is simply absent from the list).
+    fake.tree_truncated = True
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "truncated_tree"
+    )
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
+
+
+def test_set_text_refuses_truncated_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Same sweep, set_text(): the same truncated-tail hole — the
+    # editable target is visible while a password node may hide in
+    # the dropped tail.
+    fake.tree_truncated = True
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.set_text",
+            {
+                "snapshot_id": observed["snapshot_id"],
+                "element_index": 5,
+                "text": "new text",
+            },
+        )
+        == "truncated_tree"
+    )
+    assert not any(entry[0] == "set_value" for entry in fake.calls)
+
+
+def test_click_accepts_complete_tree(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Same sweep, negative: a complete tree clicks as before (the caret
+    # moves into the text, as in the semantic click test).
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is True

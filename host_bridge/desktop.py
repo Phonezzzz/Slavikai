@@ -679,6 +679,12 @@ class WindowInfo:
     hidden: bool
     pid: int | None = None
     wm_class: str | None = None
+    # Codex #213 wave 14, P1 4792460302 (class 4, finding A): the
+    # workspace index from CUL (windowing/types.rs:30-44; < 0 =
+    # sticky, on all workspaces). Internal only — it never enters
+    # to_public (the overlap checks need it, the public list does
+    # not).
+    workspace: int | None = None
 
     def to_public(self) -> dict[str, object]:
         return {
@@ -753,21 +759,128 @@ def _bounds_tuple(bounds: dict[str, int]) -> tuple[int, int, int, int]:
     return (bounds["x"], bounds["y"], bounds["width"], bounds["height"])
 
 
-def _read_capture_bounds(
-    backend: DesktopBackend, token: CancelToken
-) -> dict[int, tuple[int, int, int, int]]:
-    """Best-effort window-bounds map (window_id -> (x, y, w, h)).
+def _read_capture_windows(backend: DesktopBackend, token: CancelToken) -> list[WindowInfo]:
+    """Best-effort window list (Codex #213 wave 14, P1 4792460302).
 
-    A failed read returns an empty map (fail-closed downstream:
-    click_at refuses a frame with no captured bounds for its target).
+    A failed read returns an empty list. Callers that need a
+    trustworthy map treat an empty list as "unverifiable", not as
+    "no windows": the overlap checks refuse on it (fail-closed),
+    and click_at refuses a frame with no captured bounds for its
+    target (the bounds map below is empty then, as before).
     """
     try:
-        return {
-            window.window_id: _bounds_tuple(window.bounds)
-            for window in backend.list_windows(token=token)
-        }
+        return list(backend.list_windows(token=token))
     except Exception:
-        return {}
+        return []
+
+
+def _windows_to_bounds_map(
+    windows: list[WindowInfo],
+) -> dict[int, tuple[int, int, int, int]]:
+    """Window-bounds map (window_id -> (x, y, w, h)) for one capture side."""
+    return {window.window_id: _bounds_tuple(window.bounds) for window in windows}
+
+
+def _rects_intersect(first: tuple[int, int, int, int], second: tuple[int, int, int, int]) -> bool:
+    """True when two (x, y, w, h) rects share area (Codex #213 wave 14)."""
+    fx, fy, fw, fh = first
+    sx, sy, sw, sh = second
+    return fx < sx + sw and sx < fx + fw and fy < sy + sh and sy < fy + fh
+
+
+def _point_in_rect(x: int, y: int, rect: tuple[int, int, int, int]) -> bool:
+    """True when the point is inside the (x, y, w, h) rect (half-open)."""
+    rx, ry, rw, rh = rect
+    return rx <= x < rx + rw and ry <= y < ry + rh
+
+
+def _same_workspace(first: int | None, second: int | None) -> bool:
+    """Same-workspace test with CUL check_point_on_target semantics
+    (virtual_pen.rs:536-600): unknown (None) or sticky (< 0, on all
+    workspaces) counts as same (fail-closed); equal indices are same;
+    different known indices are different (excluded from the check)."""
+    if first is None or second is None or first < 0 or second < 0:
+        return True
+    return first == second
+
+
+def _overlapping_window_ids(
+    windows: list[WindowInfo],
+    *,
+    target_window_id: int,
+    target_rect: tuple[int, int, int, int],
+    target_workspace: int | None,
+) -> list[int]:
+    """Ids of other visible same-workspace windows intersecting target_rect.
+
+    The service has no stacking order (CUL sorts list_windows by
+    window_id), so ANY intersecting window counts — including one
+    below the target. That over-refuses by design (DOT
+    DEC-W14-D41-001, strict D4-1): false refusals are acceptable
+    until a precise stacking check exists.
+    """
+    found: list[int] = []
+    for other in windows:
+        if other.window_id == target_window_id or other.hidden:
+            continue
+        if not _same_workspace(other.workspace, target_workspace):
+            continue
+        if _rects_intersect(target_rect, _bounds_tuple(other.bounds)):
+            found.append(other.window_id)
+    return found
+
+
+def _check_rect_overlap_free(
+    windows: list[WindowInfo],
+    *,
+    target_window_id: int,
+    target_rect: tuple[int, int, int, int],
+    target_workspace: int | None,
+    context: str,
+) -> None:
+    """Refuse when another visible same-workspace window overlaps the target rect."""
+    overlapping = _overlapping_window_ids(
+        windows,
+        target_window_id=target_window_id,
+        target_rect=target_rect,
+        target_workspace=target_workspace,
+    )
+    if overlapping:
+        raise DesktopError(
+            "overlapping_window",
+            f"{context}: window(s) {sorted(overlapping)} overlap the target "
+            f"window {target_window_id} (a static overlap is invisible to the "
+            "movement check, and the service has no stacking order — "
+            "refusing fail-closed; take a fresh screenshot with the "
+            "overlapping window moved or closed)",
+        )
+
+
+def _check_point_uncovered(
+    windows: list[WindowInfo],
+    *,
+    x: int,
+    y: int,
+    target_window_id: int,
+    target_workspace: int | None,
+) -> None:
+    """Refuse when another visible same-workspace window covers the point."""
+    covering = [
+        other.window_id
+        for other in windows
+        if other.window_id != target_window_id
+        and not other.hidden
+        and _same_workspace(other.workspace, target_workspace)
+        and _point_in_rect(x, y, _bounds_tuple(other.bounds))
+    ]
+    if covering:
+        raise DesktopError(
+            "overlapping_window",
+            f"point ({x},{y}) is covered by window(s) {sorted(covering)} above "
+            f"the target window {target_window_id} (the click would land in "
+            "another window; the service has no stacking order — refusing "
+            "fail-closed)",
+        )
 
 
 @dataclass
@@ -986,6 +1099,12 @@ def _window_from_raw(raw: dict[str, object]) -> WindowInfo:
             if isinstance(value, (int, float)):
                 bounds[key] = int(value)
     pid = raw.get("pid")
+    workspace_raw = raw.get("workspace")
+    workspace = (
+        int(workspace_raw)
+        if isinstance(workspace_raw, (int, float)) and not isinstance(workspace_raw, bool)
+        else None
+    )
     return WindowInfo(
         window_id=_as_int(raw.get("window_id", 0)),
         app_id=(str(raw["app_id"]) if raw.get("app_id") is not None else None),
@@ -997,6 +1116,7 @@ def _window_from_raw(raw: dict[str, object]) -> WindowInfo:
         hidden=bool(raw.get("hidden", False)),
         pid=int(pid) if isinstance(pid, (int, float)) else None,
         wm_class=(str(raw["wm_class"]) if raw.get("wm_class") is not None else None),
+        workspace=workspace,
     )
 
 
@@ -2734,11 +2854,13 @@ class HostDesktopService:
         # clickable for windows whose bounds agree on both sides
         # (bounds_two_sided below) — a single measurement never binds
         # pixels to coordinates.
-        pre_bounds = _read_capture_bounds(backend, token)
+        pre_windows = _read_capture_windows(backend, token)
         shot = backend.screenshot(
             window_id=window_id, full_screen=(full_desktop or full_screen), token=token
         )
-        post_bounds = _read_capture_bounds(backend, token)
+        post_windows = _read_capture_windows(backend, token)
+        pre_bounds = _windows_to_bounds_map(pre_windows)
+        post_bounds = _windows_to_bounds_map(post_windows)
         # DOT [FINDING] 2026-12-03 23:37 (P1, on 9818fb8): the
         # wave-13 scoping of this refusal rested on a false premise —
         # "the pixels show the target window alone". A portal crop is
@@ -2748,14 +2870,11 @@ class HostDesktopService:
         # pixels may be inside the target's rectangle. Until pixel
         # isolation is proven independently, ANY window moving during
         # a portal-crop capture refuses the frame — the pre-wave-13
-        # behaviour is restored. Honest scope: this restores the
-        # movement refusal only — a STATIC overlap (an overlapping
-        # window that does not move during the capture) is still NOT
-        # detected by this check; checking the overlap itself
-        # (ADR-0013 gate 3) remains separate work. A window absent
-        # from one side still refuses nothing (a single measurement
-        # never bound its pixels — it just drops out of
-        # bounds_two_sided below).
+        # behaviour is restored. A window absent from one side still
+        # refuses nothing here (a single measurement never bound its
+        # pixels — it just drops out of bounds_two_sided below);
+        # the STATIC overlap is refused by the check after this one
+        # (Codex #213 wave 14, P1 4792460302).
         if pre_bounds and post_bounds:
             moved = [
                 wid
@@ -2769,6 +2888,59 @@ class HostDesktopService:
                     f"windows {sorted(moved)} moved or resized "
                     "(take a fresh screenshot)",
                 )
+        # Codex #213 wave 14, P1 4792460302 (class 4, finding A;
+        # DOT DEC-W14-D41-001, strict D4-1): a STATIC overlap is
+        # invisible to the movement refusal above — an overlapping
+        # window that does not move during the capture still leaves
+        # its pixels in the target's rectangle. For a windowed
+        # capture the frame must not be published when another
+        # visible same-workspace window intersects the target's rect
+        # on either side: refuse fail-closed. The service has no
+        # stacking order, so any intersection refuses — including a
+        # window below the target (false refusals are acceptable
+        # until a precise stacking check exists). Unknown or
+        # incomplete metadata is not a clean map: an unreadable
+        # window list, or a target absent from either side, refuses
+        # the same way. Full-desktop frames are not refused here —
+        # they show the whole desktop by design under the separate
+        # gate-3 scope; the click on them is guarded by the
+        # point-cover check in click_at. Residuals (not a refusal):
+        # shell-UI transients (notifications, OSD, the pill) are not
+        # windows and are invisible to this check, and a window that
+        # appears and disappears between the two reads is invisible
+        # to both — the same Q-VISUAL-RESIDUAL class as the movement
+        # check (ADR-0013:215).
+        if window_id is not None and not (full_desktop or full_screen):
+            if not pre_windows or not post_windows:
+                raise DesktopError(
+                    "overlapping_window",
+                    "windowed screenshot refused: the window list could not "
+                    "be read on one side of the capture, so a static overlap "
+                    "cannot be ruled out (take a fresh screenshot)",
+                )
+            pre_target = next((w for w in pre_windows if w.window_id == window_id), None)
+            post_target = next((w for w in post_windows if w.window_id == window_id), None)
+            if pre_target is None or post_target is None:
+                raise DesktopError(
+                    "overlapping_window",
+                    f"windowed screenshot refused: the target window "
+                    f"{window_id} is absent from one side of the capture, so "
+                    "a static overlap cannot be ruled out (take a fresh screenshot)",
+                )
+            _check_rect_overlap_free(
+                pre_windows,
+                target_window_id=window_id,
+                target_rect=_bounds_tuple(pre_target.bounds),
+                target_workspace=pre_target.workspace,
+                context="windowed screenshot (pre-capture)",
+            )
+            _check_rect_overlap_free(
+                post_windows,
+                target_window_id=window_id,
+                target_rect=_bounds_tuple(post_target.bounds),
+                target_workspace=post_target.workspace,
+                context="windowed screenshot (post-capture)",
+            )
         # The pre-capture map is the capture-time estimate; the post
         # map is only a fallback when the pre read failed. Windows that
         # appeared after the pre read are absent (fail-closed: click_at
@@ -4046,6 +4218,11 @@ class HostDesktopService:
             require_portal=False,
             require_tree_scope=True,
         )
+        # Codex #213 wave 14 (class 2 sweep, E8): a truncated tree may
+        # hide a password node in the dropped tail while the target
+        # is visible — refuse before dispatch, as type_text_focused,
+        # press_key and click_at already do.
+        _require_complete_tree(pre_state, "click")
         target = self._target_node(pre_state, element_index, "click")
         self._check_element_identity(snapshot_id, element_index, target)
         if _is_password_node(target):
@@ -4265,6 +4442,39 @@ class HostDesktopService:
                 f"point ({screen_x},{screen_y}) is outside the target window's "
                 f"fresh bounds {window.bounds} (the window moved since the screenshot)",
             )
+        # Codex #213 wave 14, P1 4792460302 (class 4, finding A;
+        # DOT DEC-W14-D41-001, strict D4-1): the bounds checks above
+        # prove the point is inside the TARGET's fresh bounds, but a
+        # static overlay on top of the target is invisible to them —
+        # the click would land in the other window. The service has
+        # no stacking order, so any other visible same-workspace
+        # window covering the point refuses the click (fail-closed).
+        # An unreadable window list refuses too: an unverifiable
+        # point is not a free point. Checked in BOTH branches (tree
+        # and visual-only — the point is dispatched in both).
+        overlap_backend = self._backend_for(principal_id, run_id, token=token)
+        overlap_windows = _read_capture_windows(overlap_backend, token)
+        if not overlap_windows:
+            raise DesktopError(
+                "overlapping_window",
+                f"click_at refused: the window list could not be read, so "
+                f"point ({screen_x},{screen_y}) cannot be proven free of an "
+                "overlay (take a fresh screenshot)",
+            )
+        if not any(w.window_id == window.window_id for w in overlap_windows):
+            raise DesktopError(
+                "overlapping_window",
+                f"click_at refused: the target window {window.window_id} is "
+                f"absent from the fresh window list, so point "
+                f"({screen_x},{screen_y}) cannot be proven free of an overlay",
+            )
+        _check_point_uncovered(
+            overlap_windows,
+            x=screen_x,
+            y=screen_y,
+            target_window_id=window.window_id,
+            target_workspace=window.workspace,
+        )
         # The node under the point in the PRE tree, observed once and
         # reused for the password check, the caret baseline and the
         # confirmation identity below (one _node_at_point scan).
@@ -4357,7 +4567,7 @@ class HostDesktopService:
             # frame. Best-effort (the whole post-click screenshot
             # is): a failed read leaves that side empty and the frame
             # stays viewable but unclickable.
-            post_pre_bounds = _read_capture_bounds(backend, token)
+            post_pre_windows = _read_capture_windows(backend, token)
             try:
                 post = backend.screenshot(
                     window_id=window.window_id, full_screen=False, token=token
@@ -4366,21 +4576,52 @@ class HostDesktopService:
                 raise
             except Exception:  # noqa: BLE001 - post-click evidence is best-effort (see above)
                 post = None
-            post_post_bounds = _read_capture_bounds(backend, token) if post is not None else {}
+            post_post_windows = _read_capture_windows(backend, token) if post is not None else []
+            post_pre_bounds = _windows_to_bounds_map(post_pre_windows)
+            post_post_bounds = _windows_to_bounds_map(post_post_windows)
             post_data = post.get("data") if post is not None else None
             post_meta = None
             if post is not None and isinstance(post_data, (bytes, bytearray)) and post_data:
-                post_meta = self._store_screenshot(
-                    post,
-                    data=bytes(post_data),
-                    target_window_id=window.window_id,
-                    capture_bounds=post_pre_bounds or post_post_bounds,
-                    bounds_two_sided=frozenset(
-                        wid
-                        for wid in post_pre_bounds.keys() & post_post_bounds.keys()
-                        if post_pre_bounds[wid] == post_post_bounds[wid]
-                    ),
+                # Codex #213 wave 14, P1 4792460302 (class 4, finding A;
+                # DOT DEC-W14-D41-001): the post-click frame is a
+                # windowed capture, and a static overlap leaves foreign
+                # pixels in it. The audit's E4 (view-only + unclickable)
+                # was NOT approved — a view-only frame with foreign
+                # pixels is not published. The click was already sent
+                # (route asserted above), so the frame is DISCARDED
+                # and the answer stays honestly unverified — the effect
+                # is never rewritten to no_effect. Without a provable
+                # overlap the frame is stored as before.
+                post_target = next(
+                    (w for w in post_pre_windows if w.window_id == window.window_id),
+                    None,
                 )
+                overlapped = post_target is not None and bool(
+                    _overlapping_window_ids(
+                        post_pre_windows,
+                        target_window_id=window.window_id,
+                        target_rect=_bounds_tuple(post_target.bounds),
+                        target_workspace=post_target.workspace,
+                    )
+                    or _overlapping_window_ids(
+                        post_post_windows,
+                        target_window_id=window.window_id,
+                        target_rect=_bounds_tuple(post_target.bounds),
+                        target_workspace=post_target.workspace,
+                    )
+                )
+                if not overlapped:
+                    post_meta = self._store_screenshot(
+                        post,
+                        data=bytes(post_data),
+                        target_window_id=window.window_id,
+                        capture_bounds=post_pre_bounds or post_post_bounds,
+                        bounds_two_sided=frozenset(
+                            wid
+                            for wid in post_pre_bounds.keys() & post_post_bounds.keys()
+                            if post_pre_bounds[wid] == post_post_bounds[wid]
+                        ),
+                    )
             return {
                 "ok": True,
                 "verified": False,
@@ -4460,6 +4701,10 @@ class HostDesktopService:
             require_portal=False,
             require_tree_scope=True,
         )
+        # Codex #213 wave 14 (class 2 sweep, E8): same truncated-tail
+        # hole as click() — a password node in the dropped tail is
+        # invisible while the target is visible; refuse before dispatch.
+        _require_complete_tree(pre_state, "set_text")
         target = self._target_node(pre_state, element_index, "set_text")
         self._check_element_identity(snapshot_id, element_index, target)
         # DOT [FINDING] 2026-12-03 19:51 (P1): the postcondition binds

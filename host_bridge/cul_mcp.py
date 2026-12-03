@@ -136,7 +136,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from typing import Final, cast
+from typing import IO, Final, cast
 
 from host_bridge.desktop import (
     CUL_PINNED_VERSION,
@@ -164,6 +164,13 @@ from host_bridge.protocol import RequestTimeoutError
 _MCP_PROTOCOL_VERSION: Final[str] = "2025-03-26"
 # Spawn handshake budget (local, no portal dialog can block it).
 _SPAWN_TIMEOUT_S: Final[float] = 30.0
+# Codex #213 wave 14, P2 4792460314 (class 3, finding B): how long the
+# main thread waits for a writer thread killed by _kill_tree to exit
+# after its pipe broke (EPIPE). Best-effort — the writer is a daemon
+# thread, so a thread that somehow survives this long never blocks a
+# request; it just leaks one thread on a path that already stopped
+# the backend.
+_WRITE_KILL_JOIN_S: Final[float] = 5.0
 # Backstop for a tool call with no request deadline (the daemon always
 # passes a token; a portal dialog can legitimately wait on the owner,
 # so this is generous on purpose).
@@ -657,7 +664,7 @@ class CulMcpBackend(DesktopBackend):
                         f"{CUL_PINNED_VERSION!r}, got {version!r} "
                         "(the message pins are version-specific)",
                     )
-                self._notify("notifications/initialized")
+                self._notify("notifications/initialized", token=token)
             except Exception:
                 self._kill_tree()
                 raise
@@ -876,6 +883,54 @@ class CulMcpBackend(DesktopBackend):
         ``_timeout_for`` itself."""
         return min(self._timeout_for(token, _DBUS_TIMEOUT_S), _DBUS_TIMEOUT_S)
 
+    def _write_line_with_deadline(
+        self,
+        stream: IO[str],
+        payload: str,
+        *,
+        token: CancelToken | None,
+        default_timeout_s: float,
+    ) -> None:
+        """Write one JSON-RPC line to CUL stdin, bounded by the request deadline.
+
+        Codex #213 wave 14, P2 4792460314 (class 3, finding B): the
+        synchronous write/flush blocked forever when CUL stopped
+        reading stdin and the payload exceeded the pipe buffer (the
+        production trigger is non-ASCII text — json.dumps with
+        ensure_ascii=True expands Cyrillic x6, so 20k chars are ~120 KB
+        on the wire against a 64 KiB pipe) — the token-check loop was
+        never entered, nothing killed the backend, and the next control
+        call wedged forever on the tx-lock. The write runs in a helper
+        thread joined on the remaining budget; on expiry the whole CUL
+        tree is killed first (the reader's death unblocks the writer
+        with EPIPE) and RequestTimeoutError is raised — the same error
+        the read loop raises, so _call's docstring ("on cancel/timeout
+        the whole CUL tree is killed first") now holds on the write
+        path too. A write error from the helper (OSError/ValueError)
+        is re-raised in the caller, which converts it exactly as the
+        old inline write did.
+        """
+        timeout_s = self._timeout_for(token, default_timeout_s)
+        outcome: dict[str, object] = {}
+
+        def _writer() -> None:
+            try:
+                stream.write(payload)
+                stream.flush()
+            except BaseException as exc:  # noqa: BLE001 - captured, re-raised below
+                outcome["error"] = exc
+
+        writer = threading.Thread(target=_writer, daemon=True, name="cul-mcp-stdin-writer")
+        writer.start()
+        writer.join(timeout_s)
+        if writer.is_alive():
+            self._kill_tree()
+            writer.join(timeout=_WRITE_KILL_JOIN_S)
+            raise RequestTimeoutError(request_id=token.request_id if token is not None else None)
+        error = outcome.get("error")
+        if isinstance(error, BaseException):
+            raise error
+
     def _call(
         self,
         method: str,
@@ -915,8 +970,14 @@ class CulMcpBackend(DesktopBackend):
             if params is not None:
                 message["params"] = dict(params)
             try:
-                proc.stdin.write(json.dumps(message) + "\n")
-                proc.stdin.flush()
+                self._write_line_with_deadline(
+                    proc.stdin,
+                    json.dumps(message) + "\n",
+                    token=token,
+                    default_timeout_s=default_timeout_s,
+                )
+            except RequestTimeoutError:
+                raise
             except (OSError, ValueError) as exc:
                 self._kill_tree()
                 raise DesktopError(
@@ -998,8 +1059,21 @@ class CulMcpBackend(DesktopBackend):
                     )
                 return result
 
-    def _notify(self, method: str, params: Mapping[str, object] | None = None) -> None:
-        """One JSON-RPC notification (no id, no reply expected)."""
+    def _notify(
+        self,
+        method: str,
+        params: Mapping[str, object] | None = None,
+        *,
+        token: CancelToken | None = None,
+    ) -> None:
+        """One JSON-RPC notification (no id, no reply expected).
+
+        The write is deadline-bounded like _call's (Codex #213 wave 14,
+        P2 4792460314, same class): a notification that cannot be
+        written within the token's remaining budget — or the spawn
+        budget when there is no token — kills the tree and raises
+        RequestTimeoutError instead of blocking the spawn forever.
+        """
         with self._state_lock:
             proc = self._proc
         if proc is None or proc.stdin is None:
@@ -1008,8 +1082,12 @@ class CulMcpBackend(DesktopBackend):
         if params is not None:
             message["params"] = dict(params)
         try:
-            proc.stdin.write(json.dumps(message) + "\n")
-            proc.stdin.flush()
+            self._write_line_with_deadline(
+                proc.stdin,
+                json.dumps(message) + "\n",
+                token=token,
+                default_timeout_s=_SPAWN_TIMEOUT_S,
+            )
         except (OSError, ValueError) as exc:
             raise DesktopError(
                 "desktop_unavailable",

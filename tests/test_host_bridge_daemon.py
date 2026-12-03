@@ -34,7 +34,7 @@ from host_bridge.daemon import (
 )
 from host_bridge.fs import CancelToken
 from host_bridge.process import scope_namespace_for, scope_unit_name
-from host_bridge.protocol import MAX_FRAME_BYTES
+from host_bridge.protocol import MAX_FRAME_BYTES, RequestTimeoutError
 
 
 def _start_daemon(daemon: HostBridgeDaemon) -> threading.Thread:
@@ -1019,3 +1019,79 @@ def test_capabilities_listing_passes_request_token_to_availability(
     assert any(c.startswith("host.desktop.") for c in caps)
     assert desktop.observe_tokens == [token]
     assert desktop.control_tokens == [token]
+
+
+# --- Codex #213 wave 14 fix-pass (DOT DEC-W14-D41-001, strict D4-1) ------
+
+
+class _BlockingDesktop(_FakeDesktop):
+    """A desktop service whose handle waits for the request token to
+    be cancelled — the stand-in for a handler wedged in a check-free
+    zone (finding B's blocked stdin write, which never returns)."""
+
+    def handle(
+        self,
+        capability: str,
+        params: dict[str, object],
+        request_id: str,
+        token: CancelToken,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+    ) -> dict[str, object]:
+        self.calls.append(f"desktop:{capability}")
+        self.handle_tokens.append(token)
+        while not token.cancelled:
+            time.sleep(0.05)
+        return dict(self.handle_result)
+
+
+def test_desktop_timeout_stops_stuck_run(tmp_path: Path) -> None:
+    # Codex #213 wave 14, P2 4792460314 (class 3, finding B; backstop
+    # E6): a daemon timeout only cancelled the token and abandoned
+    # the worker — when the worker was blocked in a check-free zone
+    # (the stdin write), it never returned, _record_cancelled_call
+    # never ran, the run was never marked stopped, and the next
+    # control call wedged forever on the unbounded tx-lock. The
+    # backstop stops the desktop run on the overrun path, so the
+    # backend's tree is killed and the run is marked stopped.
+    process = _FakeProcess(profiles=False)
+    desktop = _BlockingDesktop()
+    daemon = HostBridgeDaemon(
+        tmp_path / "slavikai" / "host-bridge.sock",
+        fs_service=_FakeFs(),  # type: ignore[arg-type]
+        process_service=process,  # type: ignore[arg-type]
+        diag_service=_FakeDiag(),  # type: ignore[arg-type]
+        desktop_service=desktop,  # type: ignore[arg-type]
+        capability_deadlines={"host.desktop.click": 0.5},
+    )
+    with pytest.raises(RequestTimeoutError):
+        daemon._dispatch_with_deadline(
+            _request("host.desktop.click", principal_id="owner", run_id="run-1")
+        )
+    assert desktop.stop_calls == [("owner", "run-1")]
+
+
+def test_non_desktop_timeout_does_not_stop_run(tmp_path: Path) -> None:
+    # Same backstop, boundary: a timeout on a NON-desktop capability
+    # must not stop any desktop run — the backstop is desktop-only.
+    process = _FakeProcess(profiles=False)
+    desktop = _FakeDesktop()
+    parked = threading.Event()
+
+    def _parked_dispatch(request: BridgeRequest) -> dict[str, object]:
+        parked.wait(10.0)
+        return {"parked": True}
+
+    daemon = HostBridgeDaemon(
+        tmp_path / "slavikai" / "host-bridge.sock",
+        dispatch_fn=_parked_dispatch,
+        fs_service=_FakeFs(),  # type: ignore[arg-type]
+        process_service=process,  # type: ignore[arg-type]
+        diag_service=_FakeDiag(),  # type: ignore[arg-type]
+        desktop_service=desktop,  # type: ignore[arg-type]
+        capability_deadlines={"host.fs.read": 0.5},
+    )
+    with pytest.raises(RequestTimeoutError):
+        daemon._dispatch_with_deadline(_request("host.fs.read"))
+    assert desktop.stop_calls == []

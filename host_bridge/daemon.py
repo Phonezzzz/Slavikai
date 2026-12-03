@@ -517,6 +517,7 @@ class HostBridgeDaemon:
         worker.join(deadline)
         if worker.is_alive():
             token.cancel()
+            self._stop_stuck_desktop_run(request)
             raise RequestTimeoutError(request_id=request.request_id)
         error = outcome.get("error")
         if isinstance(error, BaseException):
@@ -529,6 +530,33 @@ class HostBridgeDaemon:
                 request_id=request.request_id,
             )
         return result
+
+    def _stop_stuck_desktop_run(self, request: BridgeRequest) -> None:
+        """Best-effort STOP of a desktop run whose handler overran its deadline.
+
+        Codex #213 wave 14, P2 4792460314 (class 3, finding B; backstop
+        E6): a daemon timeout only cancelled the token and abandoned
+        the worker — when the worker was blocked in a check-free zone
+        (the stdin write), it never returned, _record_cancelled_call
+        never ran, the run was never marked stopped, and the next
+        control call wedged forever on the unbounded tx-lock. Stopping
+        the run here kills the backend's process tree (the blocked
+        write then fails with EPIPE and the worker exits, releasing
+        the locks), and marks the run stopped so the next control call
+        answers run_stopped instead of hanging. Only for desktop
+        capabilities, only on the overrun path; never raises — the
+        timeout error is the answer either way. The unbounded tx-lock
+        wait itself is unchanged (a recorded separate decision).
+        """
+        if request.capability not in DESKTOP_CAPABILITIES:
+            return
+        service = self._desktop_service
+        if service is None:
+            return
+        try:
+            service.stop_run(request.principal_id, request.run_id)
+        except Exception:  # noqa: BLE001 - best-effort backstop, never masks the timeout
+            pass
 
     def _desktop_availability(self, token: CancelToken | None = None) -> tuple[bool, bool]:
         """(observe_available, control_available) for the desktop service.
