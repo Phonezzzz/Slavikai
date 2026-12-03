@@ -3637,22 +3637,19 @@ class HostDesktopService:
                 )
         pre_caret = pre_point_node.caret_offset if pre_point_node is not None else None
         pre_focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
-        pre_focused_index = pre_focused.index if pre_focused is not None else None
         pre_focused_ref = pre_focused.object_ref if pre_focused is not None else None
-        # DOT [FINDING] 2026-12-03 15:02: the confirmation below must
-        # compare against the SAME node observed here. _node_at_point
+        # DOT [FINDING] 2026-12-03 15:02/15:29: the confirmation below
+        # must compare against the SAME node observed here. _node_at_point
         # picks the deepest node under the point, so the pre-call node
         # may be a PARENT and the post-call node its CHILD — the
         # parent's presence proves nothing about the child's prior
         # focus, and pre_caret is the parent's caret, not the child's.
-        # The stable identity is the binding — object_ref first, the
-        # node's index as the fallback when the post node reports no
-        # ref (the fallback discipline of _target_in_fresh_tree). When
-        # neither establishes the node, the effect stays unverified.
-        # This replaces the 14:37 pre_focus_known flag, which any node
-        # under the point could set.
+        # The stable identity is the binding — object_ref and nothing
+        # else. The positional index never substitutes for identity:
+        # a click_at without a stable identity on both sides stays
+        # unverified. This replaces the 14:37 pre_focus_known flag,
+        # which any node under the point could set.
         pre_point_ref = pre_point_node.object_ref if pre_point_node is not None else None
-        pre_point_index = pre_point_node.index if pre_point_node is not None else None
         backend = self._backend_for(principal_id, run_id, for_control=True)
         baseline = self._check_indicator(backend, token, op="click")
         projection = self._build_effect_projection(
@@ -3749,10 +3746,8 @@ class HostDesktopService:
                 screen_x,
                 screen_y,
                 pre_caret,
-                pre_focused_index,
                 pre_focused_ref,
                 pre_point_ref=pre_point_ref,
-                pre_point_index=pre_point_index,
             ),
         )
         if window_changed:
@@ -4209,11 +4204,9 @@ class HostDesktopService:
         screen_x: int,
         screen_y: int,
         pre_caret: int | None,
-        pre_focused_index: int | None,
         pre_focused_ref: str | None,
         *,
         pre_point_ref: str | None,
-        pre_point_index: int | None,
     ) -> bool:
         """A coordinate click is confirmed when the element under the
         point BECAME focused (a different element is focused now than
@@ -4223,66 +4216,64 @@ class HostDesktopService:
         that was already focused before the call proves nothing (Codex
         #213 wave 1, P2 4764730594).
 
-        ``pre_point_ref`` / ``pre_point_index`` identify the node the
-        pre-dispatch read observed under the point (both None when no
-        node was observed there). Both the "nothing focused" branch and
-        the caret branch compare against THIS node only: a different
-        node under the same coordinates proves nothing about it (DOT
-        [FINDING] 2026-12-03 15:02). Identity is the object_ref first;
-        when the post node reports no ref, the index decides — the
-        fallback discipline of _target_in_fresh_tree, with the same
-        known residual (a re-indexing that lands a different element
-        on the pre-call index can still confirm). When neither
-        establishes the node, the effect stays unverified; never infer
-        from the coordinate alone."""
+        ``pre_point_ref`` identifies the node the pre-dispatch read
+        observed under the point (None when no node was observed
+        there). Both the "nothing focused" branch and the caret branch
+        compare against THIS node only: a different node under the same
+        coordinates proves nothing about it (DOT [FINDING] 2026-12-03
+        15:02). Identity is the object_ref and nothing else (DOT
+        [FINDING] 2026-12-03 15:29): the positional index floats
+        between snapshots (live A2: 17 vs 9 tab panels), so it never
+        proves a focus change, a caret change, or that two nodes at
+        the same coordinates are the same element. A click_at without
+        a stable identity on both sides stays unverified; never infer
+        from the coordinate or the index alone."""
         node = HostDesktopService._node_at_point(state, screen_x, screen_y)
         if node is None:
             return False
-        # DOT [FINDING] 2026-12-03 15:02: the post-call node is the
-        # pre-call point node only when the stable identity matches.
-        # The rule mirrors _target_in_fresh_tree: a reported object_ref
-        # decides by equality; a post node reporting no ref falls back
-        # to the pre-call index (a ref only contradicts when it names
-        # a different element). A parent pre-call and its child
-        # post-call have different refs AND different indexes, so
-        # neither path confirms from the coordinate alone.
-        if node.object_ref is not None:
-            same_point_node = pre_point_ref is not None and node.object_ref == pre_point_ref
-        else:
-            same_point_node = pre_point_index is not None and node.index == pre_point_index
+        # DOT [FINDING] 2026-12-03 15:02/15:29: the post-call node is
+        # the pre-call point node only when the stable identity
+        # matches — object_ref equality and nothing else. A parent
+        # pre-call and its child post-call have different refs, so the
+        # parent's presence proves nothing about the child's prior
+        # focus; and when either side reports no ref, comparability
+        # is not established at all — the positional index never
+        # substitutes for identity, so the effect stays unverified.
+        same_point_node = (
+            pre_point_ref is not None
+            and node.object_ref is not None
+            and node.object_ref == pre_point_ref
+        )
         if "focused" in node.states:
             # Codex #213 wave 9, P1 4784432260: compare stable identity,
             # not the positional index — indexes float between snapshots
             # (live A2: 17 vs 9 tab panels), so an ignored click over
             # the already-focused element confirmed after any
             # re-indexing. Both refs present: the ref decides. Nothing
-            # focused pre-call (ref and index both None): the focused
-            # node under the point became focused — but only when it is
-            # the SAME node the pre-dispatch read observed there (DOT
+            # focused pre-call (no pre-focused ref): the focused node
+            # under the point became focused — but only when it is the
+            # SAME node the pre-dispatch read observed there (DOT
             # [FINDING] 2026-12-03 15:02): _node_at_point picks the
             # deepest node, so the pre-call node may be a PARENT and
             # this one its CHILD, and the parent's presence proves
             # nothing about the child's prior focus. Without an
             # established identity (same_point_node above), keep
             # polling instead of confirming from the same coordinate
-            # alone. Either side ref-less: fall back to the index,
-            # mirroring _target_in_fresh_tree.
-            # The index branch is guarded on a pre-focused index
-            # existing: None means "no previous focus", which the
-            # branch above owns — an index can never differ from
-            # "no focus".
+            # alone. DOT [FINDING] 2026-12-03 15:29: there is no index
+            # fallback — an index difference proves no focus change,
+            # so a ref-less click_at stays unverified.
             if pre_focused_ref is not None and node.object_ref is not None:
                 if node.object_ref != pre_focused_ref:
                     return True
-            elif pre_focused_ref is None and pre_focused_index is None:
+            elif pre_focused_ref is None:
                 if same_point_node:
                     return True
-            elif pre_focused_index is not None and node.index != pre_focused_index:
-                return True
-        # DOT [FINDING] 2026-12-03 15:02: the caret comparison is only
-        # meaningful for the SAME node — pre_caret is the caret of the
-        # pre-call point node. Offsets of a different node (parent
-        # pre-call, child post-call) prove no change.
+        # DOT [FINDING] 2026-12-03 15:02/15:29: the caret comparison is
+        # only meaningful for the SAME node — pre_caret is the caret of
+        # the pre-call point node, and same_point_node is ref-only now.
+        # Offsets of a different node (parent pre-call, child
+        # post-call) prove no change, and a ref-less node cannot
+        # establish sameness at all.
         if same_point_node and node.caret_offset is not None and pre_caret is not None:
             return node.caret_offset != pre_caret
         return False
