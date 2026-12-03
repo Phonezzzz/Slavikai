@@ -438,7 +438,7 @@ def test_spawn_execs_the_verified_fd(
         "_call",
         lambda method, params, **kwargs: {"serverInfo": {"version": CUL_PINNED_VERSION}},
     )
-    monkeypatch.setattr(backend, "_notify", lambda method, params=None: None)
+    monkeypatch.setattr(backend, "_notify", lambda method, params=None, token=None: None)
     try:
         backend.spawn()
     finally:
@@ -487,7 +487,7 @@ def test_spawn_refuses_stopped_backend(
         "_call",
         lambda method, params, **kwargs: {"serverInfo": {"version": CUL_PINNED_VERSION}},
     )
-    monkeypatch.setattr(backend, "_notify", lambda method, params=None: None)
+    monkeypatch.setattr(backend, "_notify", lambda method, params=None, token=None: None)
     backend.stop()  # never spawned: stop() still marks it stopped
     with pytest.raises(DesktopError) as excinfo:
         backend.spawn()
@@ -518,7 +518,7 @@ def test_spawn_refuses_cancelled_token_before_fork(
         "_call",
         lambda method, params, **kwargs: {"serverInfo": {"version": CUL_PINNED_VERSION}},
     )
-    monkeypatch.setattr(backend, "_notify", lambda method, params=None: None)
+    monkeypatch.setattr(backend, "_notify", lambda method, params=None, token=None: None)
     token = CancelToken(deadline=time.monotonic() - 1.0, request_id="test-cancelled")
     with pytest.raises(RequestTimeoutError) as excinfo:
         backend.spawn(token=token)
@@ -560,7 +560,7 @@ def test_spawn_refuses_after_spawn_then_stop(
         "_call",
         lambda method, params, **kwargs: {"serverInfo": {"version": CUL_PINNED_VERSION}},
     )
-    monkeypatch.setattr(backend, "_notify", lambda method, params=None: None)
+    monkeypatch.setattr(backend, "_notify", lambda method, params=None, token=None: None)
     try:
         backend.spawn()
     finally:
@@ -1524,3 +1524,169 @@ def test_get_app_state_keeps_walk_truncated_when_spill_succeeds_without_partial(
     assert calls == ["get_app_state"]
     assert len(state["nodes"]) == 2
     assert state["truncated"] is True
+
+
+# --- Codex #213 wave 14 fix-pass (DOT DEC-W14-D41-001, strict D4-1) ------
+
+_STUB_CUL_SRC = '''#!/usr/bin/env python3
+"""Minimal stub CUL for the wave-14 E5 tests: answers one initialize
+handshake, then stops reading stdin and sleeps — the next large write
+fills the 64 KiB pipe and blocks (the production trigger of finding
+B)."""
+import json
+import sys
+import time
+
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("method") == "initialize":
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id"),
+                    "result": {"serverInfo": {"version": "__CUL_PINNED_VERSION__"}},
+                }
+            )
+            + chr(10)
+        )
+        sys.stdout.flush()
+        break
+time.sleep(120)
+'''
+
+
+def _spawn_stub_cul(config: DesktopConfig, tmp_path: Path) -> CulMcpBackend:
+    """A real CulMcpBackend spawned from the stub above (real pipe,
+    real process group): the initialize handshake succeeds, then the
+    stub stops reading stdin."""
+    binary = tmp_path / "stub-cul"
+    binary.write_text(
+        _STUB_CUL_SRC.replace("__CUL_PINNED_VERSION__", CUL_PINNED_VERSION),
+        encoding="utf-8",
+    )
+    os.chmod(binary, 0o755)
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    backend = _backend_with_config(config, binary=binary, sha256=digest)
+    backend.spawn()
+    return backend
+
+
+def _call_in_worker(
+    backend: CulMcpBackend,
+    method: str,
+    params: dict[str, object],
+    token: CancelToken,
+) -> _CapturingThread:
+    """Run backend._call in a worker thread (bounded join in the
+    caller): if the fix regresses, the test fails instead of hanging
+    the suite on a blocked write."""
+    worker = _CapturingThread(
+        target=lambda: backend._call(method, params, token=token, default_timeout_s=30.0),
+        daemon=True,
+    )
+    worker.start()
+    return worker
+
+
+def test_call_kills_backend_on_blocked_write(
+    config: DesktopConfig, tmp_path: Path, wayland: None
+) -> None:
+    # Codex #213 wave 14, P2 4792460314 (class 3, finding B): the
+    # production trigger is non-ASCII text — json.dumps with
+    # ensure_ascii=True expands Cyrillic x6, so 20k chars are ~120 KB
+    # on the wire against a 64 KiB pipe, and the stub has stopped
+    # reading stdin. The write must not block past the deadline: the
+    # backend is killed, the call raises RequestTimeoutError, and the
+    # tx-lock is free for the next call (no wedge).
+    backend = _spawn_stub_cul(config, tmp_path)
+    proc = backend._proc
+    assert proc is not None
+    token = CancelToken(deadline=time.monotonic() + 2.0, request_id="wave14-b")
+    try:
+        worker = _call_in_worker(
+            backend,
+            "tools/call",
+            {"name": "type_text", "arguments": {"text": "ж" * 20000}},
+            token,
+        )
+        worker.join(timeout=30.0)
+        assert not worker.is_alive()
+        assert isinstance(worker.error, RequestTimeoutError)
+    finally:
+        backend.stop()
+        if proc.poll() is None:
+            proc.kill()
+    assert backend.stopped
+    assert proc.poll() is not None
+    assert backend._call_lock.acquire(blocking=False)
+    backend._call_lock.release()
+
+
+def test_call_ascii_text_times_out_via_read_loop(
+    config: DesktopConfig, tmp_path: Path, wayland: None
+) -> None:
+    # Same finding, control: ASCII never overflows the pipe — the same
+    # 20k chars are ~20 KB on the wire, the write completes at once,
+    # and the timeout comes from the read loop instead (the stub never
+    # answers). This pins that the write-deadline change did not break
+    # the small-payload path: same RequestTimeoutError, same killed
+    # backend (the read loop kills the tree on its own deadline), same
+    # free tx-lock.
+    backend = _spawn_stub_cul(config, tmp_path)
+    proc = backend._proc
+    assert proc is not None
+    token = CancelToken(deadline=time.monotonic() + 2.0, request_id="wave14-b-ascii")
+    try:
+        worker = _call_in_worker(
+            backend,
+            "tools/call",
+            {"name": "type_text", "arguments": {"text": "a" * 20000}},
+            token,
+        )
+        worker.join(timeout=30.0)
+        assert not worker.is_alive()
+        assert isinstance(worker.error, RequestTimeoutError)
+    finally:
+        backend.stop()
+        if proc.poll() is None:
+            proc.kill()
+    assert backend.stopped
+    assert proc.poll() is not None
+    assert backend._call_lock.acquire(blocking=False)
+    backend._call_lock.release()
+
+
+def test_notify_blocked_write_killed_on_deadline(
+    config: DesktopConfig, tmp_path: Path, wayland: None
+) -> None:
+    # Same finding, _notify: a notification is a write too — with a
+    # short token a large notification must die on the deadline
+    # instead of blocking the caller past it (spawn's own
+    # "notifications/initialized" is the live instance of this path).
+    backend = _spawn_stub_cul(config, tmp_path)
+    proc = backend._proc
+    assert proc is not None
+    token = CancelToken(deadline=time.monotonic() + 2.0, request_id="wave14-b-notify")
+    try:
+        worker = _CapturingThread(
+            target=lambda: backend._notify(
+                "notifications/cancelled",
+                {"text": "ж" * 20000},
+                token=token,
+            ),
+            daemon=True,
+        )
+        worker.start()
+        worker.join(timeout=30.0)
+        assert not worker.is_alive()
+        assert isinstance(worker.error, RequestTimeoutError)
+    finally:
+        backend.stop()
+        if proc.poll() is None:
+            proc.kill()
+    assert backend.stopped
+    assert proc.poll() is not None
