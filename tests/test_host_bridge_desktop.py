@@ -10094,3 +10094,98 @@ def test_control_fetch_on_stopped_run_with_dead_backend_still_refuses(
         service._backend_for("owner", "run-1", for_control=True)
     assert excinfo.value.code == "run_stopped"
     assert fake.spawn_count == 1
+
+
+def test_dropped_stopped_backend_refreshes_stop_mark_by_full_ttl(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # DOT [FINDING] 2026-12-03 22:05 (P1): the wave-12 drop branch deleted
+    # a stopped backend without refreshing the STOP-mark, while reap/evict
+    # refresh it by a full TTL when they drop the last run-bound resource
+    # of a stopped run. If the replacement never happens, the mark would
+    # expire on its original deadline and stop blocking input. The drop
+    # must apply the same rule: refresh the EXISTING mark at drop time.
+    monkeypatch.setattr("host_bridge.desktop.STOPPED_RUN_MARK_TTL_S", 5.0)
+    _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    service.stop_run("owner", "run-1")
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert fake.spawn_count == 2
+    time.sleep(2.5)
+    # The read timeout killed the tree; the next read drops the dead
+    # backend (and refreshes the mark) and respawns.
+    fake.stopped = True
+    result = _call(service, "host.desktop.list_windows", {})
+    assert result["count"] == 1
+    assert fake.spawn_count == 3
+    # The mark was refreshed at the drop: it must outlive its original
+    # expiry (stop + 5 s) by a full TTL.
+    run_key = ("owner", "run-1")
+    assert service._stopped_runs[run_key] > time.monotonic() + 4.0
+    time.sleep(2.6)
+    # Original expiry has passed; the control call must still refuse
+    # instead of spawning a fresh backend for the stopped run.
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+    assert not [call for call in fake.calls if call[0] == "click_element"]
+
+
+def test_dropped_stopped_backend_of_unstopped_run_creates_no_mark(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # DOT [FINDING] 2026-12-03 22:05 (P1): the refresh applies only to an
+    # EXISTING mark — a stopped backend can exist for a run that was
+    # never stopped (a read timeout), and dropping it must not create a
+    # mark that would wrongly ban a live run.
+    _refuse_when_stopped(fake, monkeypatch)
+    result = _call(service, "host.desktop.list_windows", {})
+    assert result["count"] == 1
+    assert fake.spawn_count == 1
+    fake.stopped = True
+    result = _call(service, "host.desktop.list_windows", {})
+    assert result["count"] == 1
+    assert fake.spawn_count == 2
+    run_key = ("owner", "run-1")
+    assert run_key not in service._stopped_runs
+    # Control is still allowed on the live run: the fetch returns the
+    # fresh backend instead of refusing.
+    assert service._backend_for("owner", "run-1", for_control=True) is fake
+
+
+def test_failed_replacement_after_drop_still_refreshes_stop_mark(
+    config: DesktopConfig, fake: FakeBackend, wayland: None
+) -> None:
+    # DOT [FINDING] 2026-12-03 22:05 (P1): the refresh happens AT DROP
+    # time, not after a successful respawn — if the spawn fails, the ban
+    # must still hold for a full TTL. Direct _backend_for check with a
+    # failing factory and a mark near expiry.
+    def failing_factory() -> FakeBackend:
+        raise DesktopError("desktop_unavailable", "spawn failed in test")
+
+    service = HostDesktopService(
+        config, backend_factory=failing_factory, effect_emitter=EffectEmitter()
+    )
+    run_key = ("owner", "run-1")
+    fake.stopped = True
+    service._backends[run_key] = fake
+    service._backend_last_used[run_key] = time.monotonic()
+    service._stopped_runs[run_key] = time.monotonic() + 5.0
+    with pytest.raises(DesktopError) as excinfo:
+        service._backend_for("owner", "run-1")
+    assert excinfo.value.code == "desktop_unavailable"
+    assert run_key not in service._backends
+    assert run_key not in service._backend_last_used
+    # The mark was refreshed by a full TTL at drop time even though the
+    # replacement spawn failed.
+    assert service._stopped_runs[run_key] > time.monotonic() + 590.0
