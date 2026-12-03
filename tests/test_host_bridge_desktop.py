@@ -7061,7 +7061,8 @@ def test_click_at_unverified_when_same_element_reindexed() -> None:
             5,
             5,
             ":1.1/org/test/text-5",
-            pre_focus_known=True,
+            pre_point_ref=":1.1/org/test/text-5",
+            pre_point_index=5,
         )
         is False
     )
@@ -7087,7 +7088,8 @@ def test_click_at_confirmed_when_focus_moves_to_different_element() -> None:
             5,
             5,
             ":1.1/org/test/text-5",
-            pre_focus_known=True,
+            pre_point_ref=":1.1/org/test/text-5",
+            pre_point_index=5,
         )
         is True
     )
@@ -7095,11 +7097,11 @@ def test_click_at_confirmed_when_focus_moves_to_different_element() -> None:
 
 def test_click_at_confirmed_when_nothing_was_focused_before() -> None:
     # Codex #213 wave 9, P1 4784432260: with nothing focused pre-call,
-    # any focused node under the point became focused — it confirms.
+    # the SAME node under the point becoming focused confirms it.
     # (pre_focused_ref None means "no previous focus", not "same element".)
-    # DOT [FINDING] 2026-12-03 14:37: pre_focus_known=True here — the
-    # pre-tree observed the point's element (unfocused), so "nothing
-    # focused" is proven, not just unobserved.
+    # DOT [FINDING] 2026-12-03 15:02: pre_point_ref is the ref of the
+    # point's element observed unfocused pre-call, so "nothing focused"
+    # is proven for THIS node, not just unobserved.
     assert (
         HostDesktopService._click_at_confirmed(
             _state_with_nodes(_tree_nodes(), truncated=False),
@@ -7108,18 +7110,20 @@ def test_click_at_confirmed_when_nothing_was_focused_before() -> None:
             5,
             None,
             None,
-            pre_focus_known=True,
+            pre_point_ref=":1.1/org/test/text-5",
+            pre_point_index=5,
         )
         is True
     )
 
 
 def test_click_at_unverified_when_focus_unknown_before() -> None:
-    # DOT [FINDING] 2026-12-03 14:37: two Nones can also mean the
+    # DOT [FINDING] 2026-12-03 14:37/15:02: two Nones can also mean the
     # pre-dispatch read saw no tree data at the point at all (the
     # element, or the tree, only became available after the call) —
     # then an already-focused node in the post-tree is AX data
-    # appearing alone, not proof of a change: unverified.
+    # appearing alone, not proof of a change: unverified
+    # (pre_point_ref None: no point node was observed pre-call).
     assert (
         HostDesktopService._click_at_confirmed(
             _state_with_nodes(_tree_nodes(), truncated=False),
@@ -7128,16 +7132,18 @@ def test_click_at_unverified_when_focus_unknown_before() -> None:
             5,
             None,
             None,
-            pre_focus_known=False,
+            pre_point_ref=None,
+            pre_point_index=None,
         )
         is False
     )
 
 
 def test_click_at_confirmed_by_caret_when_focus_unknown_before() -> None:
-    # DOT [FINDING] 2026-12-03 14:37 (pin): when focus is unknown
+    # DOT [FINDING] 2026-12-03 14:37/15:02 (pin): when focus is unknown
     # pre-call, the focus branch must not confirm — but a moved caret
-    # is independent value evidence and still confirms.
+    # on the SAME node (pre_point_ref is its ref) is independent value
+    # evidence and still confirms.
     assert (
         HostDesktopService._click_at_confirmed(
             _state_with_nodes(_tree_nodes(), truncated=False),
@@ -7146,7 +7152,8 @@ def test_click_at_confirmed_by_caret_when_focus_unknown_before() -> None:
             4,
             None,
             None,
-            pre_focus_known=False,
+            pre_point_ref=":1.1/org/test/text-5",
+            pre_point_index=5,
         )
         is True
     )
@@ -7169,7 +7176,8 @@ def test_click_at_falls_back_to_index_without_refs() -> None:
             5,
             5,
             None,
-            pre_focus_known=True,
+            pre_point_ref=None,
+            pre_point_index=None,
         )
         is True
     )
@@ -7182,7 +7190,8 @@ def test_click_at_falls_back_to_index_without_refs() -> None:
             5,
             5,
             None,
-            pre_focus_known=True,
+            pre_point_ref=None,
+            pre_point_index=None,
         )
         is False
     )
@@ -7266,6 +7275,159 @@ def test_click_at_verified_when_point_element_observed_unfocused_before(
         replace(node, states=("editable",)) if node.index == 5 else node for node in _tree_nodes()
     ]
     fake.after_action_tree = _tree_nodes()
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["verified"] is True
+
+
+def _parent_point_tree() -> list[TreeNode]:
+    # DOT [FINDING] 2026-12-03 15:02: pre-tree where the deepest node
+    # under the point is a PARENT (a document) — the child text node
+    # is not in the tree yet. The document's presence proves nothing
+    # about the child's prior focus.
+    frame = next(node for node in _tree_nodes() if node.index == 0)
+    second = next(node for node in _tree_nodes() if node.index == 6)
+    parent = TreeNode(
+        index=8,
+        role="document",
+        name="Doc",
+        states=("editable",),
+        bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+        text="doc",
+        caret_offset=5,
+        object_ref=":1.1/org/test/doc-8",
+        actions=("click",),
+    )
+    return [frame, parent, second]
+
+
+def test_click_at_unverified_when_parent_observed_but_child_focused_after() -> None:
+    # DOT [FINDING] 2026-12-03 15:02: the pre-call node under the
+    # point is a PARENT (frame ref), the post-call node is the CHILD
+    # (text-5 ref) — different elements at the same coordinates. The
+    # parent's presence proves nothing about the child's prior focus:
+    # an already-focused child must not confirm.
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(_tree_nodes(), truncated=False),
+            1280,
+            720,
+            5,
+            None,
+            None,
+            pre_point_ref=":1.1/org/test/frame-0",
+            pre_point_index=0,
+        )
+        is False
+    )
+
+
+def test_click_at_unverified_when_caret_belongs_to_different_node() -> None:
+    # DOT [FINDING] 2026-12-03 15:02: the caret branch compares
+    # offsets of the SAME node only. Here pre_caret (5) is the
+    # parent's caret and the post offset (7) is the child's — a
+    # difference across different nodes proves no change.
+    nodes = [
+        replace(node, states=("editable",), caret_offset=7) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            1280,
+            720,
+            5,
+            None,
+            None,
+            pre_point_ref=":1.1/org/test/frame-0",
+            pre_point_index=0,
+        )
+        is False
+    )
+
+
+def test_click_at_confirmed_by_caret_for_same_node_when_focus_unknown_before() -> None:
+    # DOT [FINDING] 2026-12-03 15:02 (pin): when focus is unknown
+    # pre-call, the caret still confirms — but only for the SAME node
+    # the caret was recorded from. Same ref, moved caret → confirmed.
+    nodes = [
+        replace(node, states=("editable",), caret_offset=7) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            1280,
+            720,
+            5,
+            None,
+            None,
+            pre_point_ref=":1.1/org/test/text-5",
+            pre_point_index=5,
+        )
+        is True
+    )
+
+
+def test_click_at_unverified_when_parent_observed_but_child_focused_after_e2e(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 15:02 (end-to-end): the pre-tree has
+    # content (has_tree) and a node covers the point — but it is the
+    # PARENT document, not the child text node, which only appears
+    # (already focused) after the call. The parent's presence proves
+    # nothing about the child's prior focus: unverified.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.tree_nodes = _parent_point_tree()
+    fake.after_action_tree = _tree_nodes()
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+
+
+def test_click_at_unverified_when_caret_belongs_to_different_node_e2e(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 15:02 (end-to-end): pre_caret is the
+    # parent document's caret (5); the post offset (7) belongs to the
+    # child text node. Offsets of different nodes prove no change.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.tree_nodes = _parent_point_tree()
+    fake.after_action_tree = [
+        replace(node, states=("editable",), caret_offset=7) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+
+
+def test_click_at_verified_by_caret_for_same_node_e2e(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 15:02 (guard, end-to-end): when the
+    # pre-tree observed the SAME text node (unfocused, caret 5) and
+    # the caret moved to 7 after the click, the caret still confirms
+    # — the fix must not over-narrow to "never confirm from caret".
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.tree_nodes = [
+        replace(node, states=("editable",)) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    fake.after_action_tree = [
+        replace(node, states=("editable",), caret_offset=7) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
     result = _call(
         scoped_service,
         "host.desktop.click_at",
