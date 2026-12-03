@@ -64,7 +64,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import re
+import stat
 import threading
 import time
 import typing
@@ -101,6 +104,8 @@ if typing.TYPE_CHECKING:  # typing only; avoids a runtime import cycle (desktop 
 # MCP client name: shown in the GNOME Shell extension pill
 # ("<agent> is using your computer · <operation>").
 DESKTOP_CLIENT_NAME: Final[str] = "slavikai-desktop"
+
+logger = logging.getLogger("SlavikAI.HostDesktopService")
 
 # Pinned CUL backend (schema §4.2): binary + SHA256, verified at load.
 CUL_PINNED_VERSION: Final[str] = "0.7.62"
@@ -201,6 +206,23 @@ SCREENSHOT_TTL_S: Final[float] = 300.0
 # examined — 4x the 256-deletion cap, so a directory of millions of
 # fresh files cannot hold daemon startup hostage either.
 _GC_STARTUP_SCAN_LIMIT: Final[int] = 1024
+# Service-issued screenshot identity (DOT [FINDING] 2026-12-03 17:22,
+# P1, startup GC): _store_screenshot is the only writer into
+# desktop-screenshots/, and it names files uuid4-hex + suffix
+# (".jpg" for image/jpeg, ".png" for image/png), mode 0600, owned by
+# the daemon UID, holding real image bytes. The startup GC deletes a
+# previous-run leftover only when the file proves this identity — the
+# name pattern below, mode 0600, this UID, image magic matching the
+# suffix, same device, stale. Anything else is skipped, never
+# deleted: a benign file bind-mounted over the scan dir cannot match
+# the conjunction. Honest boundary: a same-UID actor that deliberately
+# forges ALL markers can plant a deletable file — but that actor has
+# write access to the 0700 dir and could delete the files directly,
+# so it is outside the threat model (accidental deletion of foreign
+# files, not a malicious same-UID actor).
+_SERVICE_SCREENSHOT_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{32}\.(?:jpg|png)")
+_JPEG_MAGIC: Final[bytes] = b"\xff\xd8\xff"
+_PNG_MAGIC: Final[bytes] = b"\x89PNG\r\n\x1a\n"
 SNAPSHOT_TTL_S: Final[float] = 300.0
 # Screenshot payload bounds (Codex #213 wave 8, P2 4783631597):
 # _MAX_SCREENSHOT_BYTES is the disk-write seam of the same limit
@@ -225,13 +247,18 @@ STOPPED_RUN_MARK_TTL_S: Final[float] = 600.0
 # cached result is refreshed by health() and by probe().
 DOCTOR_CACHE_TTL_S: Final[float] = 30.0
 # Bound for shutdown() waiting on in-flight spawns (DOT [FINDING]
-# 2026-12-03 16:51, P2, shutdown recovery): one spawn attempt is
-# bounded by the 30 s spawn timeout (cul_mcp _SPAWN_TIMEOUT_S) and
-# the stop of the just-spawned backend by CUL_STOP_WAIT_S (SIGTERM
-# wait + SIGKILL + reader joins); the bound covers both with margin.
-# A spawn that exceeds its own timeout is already violating its
-# contract — the wait then expires and shutdown proceeds (the spawn's
-# own finally still stops the backend).
+# 2026-12-03 16:51, P2, shutdown recovery; 17:22, P2): one spawn
+# attempt is bounded by the 30 s spawn timeout (cul_mcp
+# _SPAWN_TIMEOUT_S) and the stop of the just-spawned backend by
+# CUL_STOP_WAIT_S (SIGTERM wait + SIGKILL + reader joins); the bound
+# covers both with margin. A spawn that exceeds its own timeout is
+# already violating its contract — the wait then expires, shutdown
+# records the timeout (_shutdown_spawns_settled is False, visible via
+# health()) and re-sweeps the registered backends. The launch ban
+# itself does not rest on the wait: every in-flight spawn's backend
+# is stopped before the fork (pre-spawn registration + spawn()
+# refusing a stopped backend), so no process can start after
+# shutdown() returns even when the wait times out.
 _SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S: Final[float] = 30.0 + 2 * CUL_STOP_WAIT_S + 10.0
 # Bound for one doctor probe (Codex #213 wave 5, P1 4780801546):
 # the probe's doctor() call gets a CancelToken with this deadline
@@ -1364,6 +1391,23 @@ class HostDesktopService:
         self._spawns_inflight: int = 0
         self._spawns_settled: threading.Event = threading.Event()
         self._spawns_settled.set()
+        # DOT [FINDING] 2026-12-03 17:22 (P2, shutdown recovery):
+        # the spawn-settle wait result — None until shutdown() runs,
+        # True when every reserved spawn settled inside the bounded
+        # wait, False when the wait timed out. Reported by health()
+        # so a timeout is distinguishable from completion instead of
+        # silently equated with it.
+        self._shutdown_spawns_settled: bool | None = None
+        # Pre-spawn backends (same finding): _backend_for creates its
+        # backend by factory but publishes it nowhere until Phase 3,
+        # so shutdown() could not reach it to stop it before the fork.
+        # The backend is registered here at reservation time (under
+        # the same lock, with a closed re-check) and discarded at
+        # settle, so the shutdown sweep stops it and spawn() refuses
+        # it before exec. The doctor/recovery backends need no set
+        # of their own — they are already registered (_doctor_backend
+        # / _recovery_backends) before spawning.
+        self._pre_spawn_backends: set[DesktopBackend] = set()
         # Cancelled-but-possibly-sent calls (U7 rev.2): the daemon
         # answers request_timeout and closes the connection before the
         # best-effort re-observe finishes, so the observed state is
@@ -1500,6 +1544,24 @@ class HostDesktopService:
             # already refused a non-Wayland session, so the gated spawn
             # is defense-in-depth here, not the only gate).
             spawned = self._backend_factory()
+            # DOT [FINDING] 2026-12-03 17:22 (P2, shutdown recovery):
+            # register the pre-spawn backend where shutdown() can
+            # reach it — the reserve above only counts the spawn, it
+            # names no backend. Check + register are atomic under the
+            # lock (same shape as the doctor/recovery paths): a
+            # shutdown that landed between the factory call and this
+            # check refuses the spawn here instead, so no process can
+            # start after shutdown() returns; a shutdown that lands
+            # after the registration stops the backend from the set,
+            # and spawn() refuses a stopped backend before exec.
+            with self._lock:
+                if self._closed:
+                    self._discard_pending(run_key)
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "desktop service is shut down; no new backend is started",
+                    )
+                self._pre_spawn_backends.add(spawned)
             try:
                 spawned.spawn(for_read=not for_control)
             except Exception:
@@ -1559,6 +1621,8 @@ class HostDesktopService:
                 # stop — the backend is in _backends and shutdown()
                 # takes it from there.
                 with self._lock:
+                    if spawned is not None:
+                        self._pre_spawn_backends.discard(spawned)
                     self._release_spawn_locked()
 
     def _discard_pending(self, run_key: tuple[str | None, str | None]) -> None:
@@ -1675,6 +1739,11 @@ class HostDesktopService:
             # an abandoned worker must stop them too.
             recovery_backends = list(self._recovery_backends)
             self._recovery_backends.clear()
+            # DOT [FINDING] 2026-12-03 17:22 (P2, shutdown recovery):
+            # same for the pre-spawn backends — _backend_for's backend
+            # registered at reservation time, published nowhere yet.
+            pre_spawn_backends = list(self._pre_spawn_backends)
+            self._pre_spawn_backends.clear()
             inflight = self._doctor_inflight
             if inflight is not None:
                 inflight[0].set()
@@ -1699,18 +1768,74 @@ class HostDesktopService:
                 backend.stop()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
-        # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown recovery):
-        # stopping the collected set alone cannot guarantee no process
-        # starts after this returns — a spawn reserved before shutdown
-        # may still be in flight, its backend in no collected set yet
-        # (not published / registered pre-spawn), and spawn() restarts
-        # a stopped backend. Wait (bounded, lock released — the
-        # settling paths need the lock) until every reserved spawn has
-        # settled: spawned and stopped on the closed path, or published
-        # (then it was taken above). The stops above run first, so a
-        # spawn blocked on being stopped (doctor probe) settles at
-        # once instead of holding the wait.
-        self._spawns_settled.wait(timeout=_SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S)
+        for backend in pre_spawn_backends:
+            try:
+                backend.stop()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+        # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown recovery),
+        # hardened 17:22: stopping the collected set alone cannot
+        # guarantee no process starts after this returns — a spawn
+        # reserved before shutdown may still be in flight, its backend
+        # in no collected set yet (not published / registered
+        # pre-spawn). The guarantee now has two halves: (1) the
+        # pre-spawn registration above + stop() before the fork —
+        # every in-flight spawn's backend is stopped here, and
+        # spawn() refuses a stopped backend before exec, so a spawn
+        # that settles after the sweep cannot fork; a spawn that
+        # registered before the sweep is stopped the same way; (2)
+        # wait (bounded, lock released — the settling paths need the
+        # lock) until every reserved spawn has settled: spawned and
+        # stopped on the closed path, or published (then it was taken
+        # above). The stops above run first, so a spawn blocked on
+        # being stopped (doctor probe) settles at once instead of
+        # holding the wait.
+        settled = self._spawns_settled.wait(timeout=_SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S)
+        with self._lock:
+            self._shutdown_spawns_settled = settled
+        if not settled:
+            # DOT [FINDING] 2026-12-03 17:22 (P2): the 16:51 code
+            # ignored the wait result, so a 48 s expiry and real
+            # completion were indistinguishable — and the claim said
+            # the ban was unconditional. The timeout is recorded
+            # (above + health()) and re-swept: a spawn that settles
+            # late is stopped here too. No spawn site today can
+            # register a backend after the first sweep without
+            # consulting _closed (all three re-check it under the
+            # lock), so the second sweep is defense-in-depth for a
+            # path that does not exist yet — it costs a few stop()
+            # calls and closes the window if one ever appears. The
+            # pre-fork refusal in (1) is what guarantees the ban,
+            # not the wait: the wait only bounds how long shutdown()
+            # blocks for the settle.
+            logger.warning(
+                "shutdown() spawn-settle wait timed out after %.1fs "
+                "with spawns still in flight; re-sweeping registered backends",
+                _SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S,
+            )
+            with self._lock:
+                late_backends = list(self._backends.values())
+                self._backends.clear()
+                self._backend_last_used.clear()
+                late_doctor = self._doctor_backend
+                self._doctor_backend = None
+                late_recovery = list(self._recovery_backends)
+                self._recovery_backends.clear()
+                late_pre_spawn = list(self._pre_spawn_backends)
+                self._pre_spawn_backends.clear()
+            late_all: list[DesktopBackend | None] = [
+                *late_backends,
+                late_doctor,
+                *late_recovery,
+                *late_pre_spawn,
+            ]
+            for late_backend in late_all:
+                if late_backend is None:
+                    continue
+                try:
+                    late_backend.stop()
+                except Exception:  # noqa: BLE001 - shutdown must not raise
+                    pass
         for meta in screenshots:
             self._delete_screenshot_file(meta)
 
@@ -2400,6 +2525,13 @@ class HostDesktopService:
             "blockers_truncated": blockers_truncated,
             "can_capture_screenshots": can_screenshot,
             "indicator": {"extension": "computer-use-linux@avifenesh.dev"},
+            # DOT [FINDING] 2026-12-03 17:22 (P2): the shutdown
+            # spawn-settle outcome — None until shutdown() runs, True
+            # when every reserved spawn settled inside the bounded
+            # wait, False when the wait timed out (a late-settling
+            # spawn is still stopped by the re-sweep, but the
+            # completion was not observed inside the bound).
+            "shutdown_spawns_settled": self._shutdown_spawns_settled,
             "unverified_observations": [
                 record
                 for record in self._unverified_observations
@@ -2658,6 +2790,14 @@ class HostDesktopService:
                 "screenshot_failed",
                 f"screenshot file already exists: {screenshot_id} (refusing to replace it)",
             ) from exc
+        # DOT [FINDING] 2026-12-03 17:22 (P1, failed-write cleanup):
+        # the identity of the file THIS call created — (device, inode)
+        # from fstat on the open fd. The cleanup below unlinks the
+        # path only while it still names this exact file.
+        try:
+            created_stat = os.fstat(fd)
+        except OSError:
+            created_stat = None
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as stream:
@@ -2678,11 +2818,30 @@ class HostDesktopService:
                 os.close(fd)
             except OSError:
                 pass
-            # A failed write must not leave a partial file behind.
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            # A failed write must not leave a partial file behind —
+            # but only the file this call created. The path may have
+            # been replaced between the create and the cleanup (a
+            # same-UID actor unlinking our file and writing its own
+            # at the same name); unlinking by name then would delete a
+            # file that is not ours. Compare (device, inode) with the
+            # create-time fstat and skip the unlink on any mismatch
+            # (same discipline as _delete_screenshot_file; the
+            # nanosecond stat->unlink window is the same residual
+            # there — a same-UID actor racing it could delete the file
+            # directly anyway).
+            if created_stat is not None:
+                try:
+                    current_stat = os.stat(path)
+                except OSError:
+                    current_stat = None
+                if current_stat is not None and (current_stat.st_dev, current_stat.st_ino) == (
+                    created_stat.st_dev,
+                    created_stat.st_ino,
+                ):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             raise
         # The public path is relative to the CONTAINING ROOT, not to
         # screenshots_dir: a consumer resolving root_id + path must land
@@ -2740,71 +2899,128 @@ class HostDesktopService:
         At startup, delete files older than the screenshot TTL (they
         are stale by the service's own TTL) in the screenshots
         subdirectory. Best-effort and bounded; never raises.
+
+        DOT [FINDING] 2026-12-03 17:22 (P1, file-mutation boundary):
+        the GC deletes ONLY files proving service-issued identity —
+        a conjunction, all of which must hold, else the file is
+        SKIPPED (never deleted): (1) the name matches the service's
+        filename scheme (uuid4 hex + .jpg/.png); (2) a regular file,
+        not a symlink (opened O_NOFOLLOW — a symlink fails with
+        ELOOP); (3) mode exactly 0600; (4) owned by this UID;
+        (5) image magic matching the suffix (JPEG/PNG); (6) the same
+        device as the scan directory; (7) older than the TTL;
+        (8) the mount policy re-validated (as before). The previous
+        delete-by-name/age behaviour is gone: a benign file
+        bind-mounted over the scan dir, or left there by another
+        program, cannot match the conjunction. The unlink runs by
+        name inside a directory fd pinned to the scan dir, after a
+        pre-unlink (device, inode) re-check against the opened fd
+        (same discipline as _delete_screenshot_file). Honest
+        boundary: a same-UID actor that deliberately forges ALL
+        markers can plant a deletable file — but that actor has write
+        access to the 0700 dir and could delete the files directly,
+        so it is outside the threat model (accidental deletion of
+        foreign files, not a malicious same-UID actor).
         """
         subdir = self.config.screenshots_dir / "desktop-screenshots"
         cutoff = time.time() - SCREENSHOT_TTL_S
         deleted = 0
         examined = 0
-        # DOT [FINDING] 2026-12-03 16:51 (P1, file-mutation boundary):
-        # the GC unlinks previous-run leftovers by directory scan — no
-        # registered meta, so no per-file binding exists. The
-        # mount-aware boundary still applies: when the topology fails
-        # validation, delete nothing; and an entry whose device differs
-        # from the directory's (a mount swapped in under the scan) is
-        # skipped. Residual, stated honestly: a same-device bind mount
-        # of a benign source over the subdir passes both checks — the
-        # GC has no per-file identity to compare, so it deletes by
-        # name/age as before; only the mount policy stands between it
-        # and a foreign file.
         try:
             _check_screenshots_dir_mounts(subdir, home=self.config.home)
         except (PermissionError, ValueError):
             return
+        # Pin the scan directory: opens/unlinks below run by name
+        # inside this fd, so a directory swap mid-scan cannot redirect
+        # them at a different directory.
         try:
-            subdir_dev = os.stat(subdir).st_dev
+            subdir_fd = os.open(subdir, os.O_RDONLY | os.O_DIRECTORY)
         except OSError:
             return
-        # DOT [FINDING] 2026-12-03 14:37: the wave-9 bound counted
-        # iterations of the outer loop, but Path.iterdir() in CPython
-        # 3.14.4 first collects the whole scandir into a list
-        # (coordinator-measured: +12 MiB RSS on a 60k-entry directory
-        # after a single next(), vs 0 for os.scandir()) — so the scan
-        # bound never bounded the memory. Read through the streaming
-        # os.scandir() and count the records READ (examined), one at a
-        # time; nothing is retained per entry. The explicit next() loop
-        # is deliberate: a for loop pulls one entry past the limit
-        # before the check breaks.
         try:
+            subdir_dev = os.fstat(subdir_fd).st_dev
+            # DOT [FINDING] 2026-12-03 14:37: the wave-9 bound counted
+            # iterations of the outer loop, but Path.iterdir() in CPython
+            # 3.14.4 first collects the whole scandir into a list
+            # (coordinator-measured: +12 MiB RSS on a 60k-entry directory
+            # after a single next(), vs 0 for os.scandir()) — so the scan
+            # bound never bounded the memory. Read through the streaming
+            # os.scandir() and count the records READ (examined), one at a
+            # time; nothing is retained per entry. The explicit next() loop
+            # is deliberate: a for loop pulls one entry past the limit
+            # before the check breaks.
             scandir_it = os.scandir(subdir)
-        except OSError:
-            return
-        with scandir_it:
-            while examined < _GC_STARTUP_SCAN_LIMIT and deleted < 256:
-                try:
-                    entry = next(scandir_it)
-                except StopIteration:
-                    break
-                except OSError:
-                    return
-                examined += 1
-                try:
-                    if not entry.is_file():
+            with scandir_it:
+                while examined < _GC_STARTUP_SCAN_LIMIT and deleted < 256:
+                    try:
+                        entry = next(scandir_it)
+                    except StopIteration:
+                        break
+                    except OSError:
+                        return
+                    examined += 1
+                    if not _SERVICE_SCREENSHOT_NAME_RE.fullmatch(entry.name):
                         continue
-                    if os.path.splitext(entry.name)[1].lower() not in (".jpg", ".png"):
+                    # O_NONBLOCK is load-bearing: opening a FIFO with
+                    # O_RDONLY alone would block until a writer appears
+                    # (a uuid-named FIFO planted in the scan dir would
+                    # hang daemon startup); with O_NONBLOCK the open
+                    # returns at once and the S_ISREG check below skips
+                    # it. O_NOFOLLOW refuses symlinks (ELOOP -> skip).
+                    try:
+                        fd = os.open(
+                            entry.name,
+                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                            dir_fd=subdir_fd,
+                        )
+                    except OSError:
                         continue
-                    if entry.stat().st_mtime >= cutoff:
-                        continue
-                    if entry.stat(follow_symlinks=False).st_dev != subdir_dev:
-                        continue
-                except OSError:
-                    continue
-                try:
-                    os.unlink(entry.path)
-                except FileNotFoundError:
-                    pass  # already gone: counts as deleted, like missing_ok=True
-                except OSError:
-                    continue
-                deleted += 1
+                    try:
+                        file_stat = os.fstat(fd)
+                        if not stat.S_ISREG(file_stat.st_mode):
+                            continue
+                        if stat.S_IMODE(file_stat.st_mode) != 0o600:
+                            continue
+                        if file_stat.st_uid != os.getuid():
+                            continue
+                        if file_stat.st_dev != subdir_dev:
+                            continue
+                        if file_stat.st_mtime >= cutoff:
+                            continue
+                        expected_magic = _PNG_MAGIC if entry.name.endswith(".png") else _JPEG_MAGIC
+                        try:
+                            head = os.read(fd, 8)
+                        except OSError:
+                            continue
+                        if not head.startswith(expected_magic):
+                            continue
+                        # Pre-unlink re-validation (same discipline as
+                        # _delete_screenshot_file): the name may have
+                        # been rebound between the open and the unlink
+                        # — only unlink while it still names the fd's
+                        # file.
+                        try:
+                            current_stat = os.stat(
+                                entry.name, dir_fd=subdir_fd, follow_symlinks=False
+                            )
+                        except OSError:
+                            continue
+                        if (current_stat.st_dev, current_stat.st_ino) != (
+                            file_stat.st_dev,
+                            file_stat.st_ino,
+                        ):
+                            continue
+                        try:
+                            os.unlink(entry.name, dir_fd=subdir_fd)
+                        except FileNotFoundError:
+                            pass  # already gone: counts as deleted, like missing_ok=True
+                        except OSError:
+                            continue
+                        deleted += 1
+                    finally:
+                        os.close(fd)
+        finally:
+            os.close(subdir_fd)
 
     def _delete_screenshot_file(self, meta: ScreenshotMeta) -> None:
         """Best-effort delete of an evicted/expired screenshot file.
