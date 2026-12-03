@@ -194,6 +194,11 @@ _MAX_NODE_NAME_CHARS: Final[int] = 256
 _MAX_NODE_TEXT_CHARS: Final[int] = 4096
 # Screenshot/snapshot bindings expire (stale -> refuse before input).
 SCREENSHOT_TTL_S: Final[float] = 300.0
+# Startup-GC scan bound (Codex #213 wave 9, P2 4784432239): the GC
+# streams the screenshots directory and stops after this many entries
+# examined — 4x the 256-deletion cap, so a directory of millions of
+# fresh files cannot hold daemon startup hostage either.
+_GC_STARTUP_SCAN_LIMIT: Final[int] = 1024
 SNAPSHOT_TTL_S: Final[float] = 300.0
 # Screenshot payload bounds (Codex #213 wave 8, P2 4783631597):
 # _MAX_SCREENSHOT_BYTES is the disk-write seam of the same limit
@@ -1116,6 +1121,30 @@ def _bounded_window_public(window: WindowInfo) -> dict[str, object]:
     return public
 
 
+# Observe wait for the run transaction lock (Codex #213 wave 9,
+# P2 4784432272): an observe that cannot acquire the lock within the
+# request token's remaining time (capped at this value — a token with
+# no deadline would otherwise wait forever behind an abandoned
+# control worker) fails as request_timeout instead of wedging.
+_TX_LOCK_OBSERVE_WAIT_S: Final[float] = 30.0
+
+
+def _bounded_str_page(
+    values: list[object], *, max_entries: int, max_chars: int
+) -> tuple[list[str], int, bool]:
+    """Bounded page of strings for a response (Codex #213 wave 9,
+    P2 4784432224): at most ``max_entries`` entries, each trimmed to
+    ``max_chars``. Returns (page, total, truncated) — the same shape
+    as list_windows, so a merely-large config keeps working and the
+    64 KiB bridge frame can never be blown by a verbatim list.
+    ``truncated`` marks dropped entries only (a trimmed entry is
+    still present, as in _bounded_window_public).
+    """
+    total = len(values)
+    page = [str(value)[:max_chars] for value in values[:max_entries]]
+    return page, total, total > len(page)
+
+
 class _RunTxLockEntry:
     """One run's transaction lock + its live-reference count.
 
@@ -1146,18 +1175,38 @@ class _RunTxLockGuard:
         service: HostDesktopService,
         key: tuple[str | None, str | None],
         entry: _RunTxLockEntry,
+        *,
+        timeout: float | None = None,
     ) -> None:
         self._service = service
         self._key = key
         self._entry = entry
+        self._timeout = timeout
+        self._acquired = False
 
     def __enter__(self) -> threading.Lock:
-        self._entry.lock.acquire()
+        if self._timeout is None:
+            self._entry.lock.acquire()
+        elif not self._entry.lock.acquire(timeout=self._timeout):
+            # Timed out: __exit__ never runs when __enter__ raises,
+            # so unref the fetch here — otherwise the entry leaks and
+            # the delete-at-zero never fires (Codex #213 wave 9,
+            # P2 4784432272).
+            self._service._release_run_tx_lock(self._key, self._entry)
+            raise DesktopError(
+                "request_timeout",
+                "could not acquire the run transaction lock within the "
+                "request deadline: a control transaction of the same "
+                "run is still in flight; the read is refused rather "
+                "than wedged behind it",
+            )
+        self._acquired = True
         return self._entry.lock
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         try:
-            self._entry.lock.release()
+            if self._acquired:
+                self._entry.lock.release()
         finally:
             self._service._release_run_tx_lock(self._key, self._entry)
 
@@ -1221,6 +1270,11 @@ class HostDesktopService:
         # Concurrent health()/probe() callers wait on the event and
         # share the result instead of spawning a backend each.
         self._doctor_inflight: tuple[threading.Event, float] | None = None
+        # Transient doctor-probe backend (Codex #213 wave 9,
+        # P2 4784432284): the prober's backend is not in _backends, so
+        # shutdown() takes it from here instead — otherwise the probe
+        # outlives shutdown and the daemon exit orphans it.
+        self._doctor_backend: DesktopBackend | None = None
         # Cancelled-but-possibly-sent calls (U7 rev.2): the daemon
         # answers request_timeout and closes the connection before the
         # best-effort re-observe finishes, so the observed state is
@@ -1468,6 +1522,16 @@ class HostDesktopService:
             backends = list(self._backends.values())
             self._backends.clear()
             self._backend_last_used.clear()
+            # Codex #213 wave 9, P2 4784432284: the doctor probe's
+            # transient backend is not in _backends — take it here so
+            # shutdown() stops it too, and wake the probe's waiters
+            # (they read the best available state instead of waiting
+            # for the probe's deadline).
+            doctor_backend = self._doctor_backend
+            self._doctor_backend = None
+            inflight = self._doctor_inflight
+            if inflight is not None:
+                inflight[0].set()
             # Codex #213 wave 5, P2 4780801560: delete the registered
             # screenshot files — a persistent screenshots dir would
             # otherwise accumulate sensitive frames across restarts.
@@ -1477,6 +1541,11 @@ class HostDesktopService:
         for backend in backends:
             try:
                 backend.stop()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+        if doctor_backend is not None:
+            try:
+                doctor_backend.stop()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
         for meta in screenshots:
@@ -1553,6 +1622,31 @@ class HostDesktopService:
             return False
         return all(readiness.get(flag) is True for flag in flags)
 
+    def _release_doctor_reservation_locked(self) -> None:
+        """Release one doctor cap reservation; caller holds self._lock."""
+        remaining = self._pending_spawns.get(_DOCTOR_RESERVATION_KEY, 0) - 1
+        if remaining <= 0:
+            self._pending_spawns.pop(_DOCTOR_RESERVATION_KEY, None)
+        else:
+            self._pending_spawns[_DOCTOR_RESERVATION_KEY] = remaining
+
+    def _refuse_doctor_probe_locked(self) -> tuple[bool, dict[str, object]]:
+        """Refuse a doctor probe after close; caller holds self._lock.
+
+        Releases the cap reservation exactly once, clears the in-flight
+        probe and wakes its waiters, and returns the best available
+        state (stale cache, else an unavailable error) without
+        spawning. (Codex #213 wave 9, P2 4784432284.)
+        """
+        self._release_doctor_reservation_locked()
+        inflight = self._doctor_inflight
+        self._doctor_inflight = None
+        if inflight is not None:
+            inflight[0].set()
+        if self._doctor_cache is not None:
+            return self._doctor_from_cache()
+        return False, {"error": "doctor probe unavailable: service is closed"}
+
     def _doctor_cached(
         self, *, force: bool, token: CancelToken | None = None
     ) -> tuple[bool, dict[str, object]]:
@@ -1579,6 +1673,14 @@ class HostDesktopService:
                 and now - self._doctor_cache_at < DOCTOR_CACHE_TTL_S
             ):
                 return self._doctor_from_cache()
+            # Codex #213 wave 9, P2 4784432284: no new probe after
+            # close — a health() racing shutdown() must not spawn a
+            # transient backend nothing tracks. Return the best
+            # available state instead (stale cache, else unavailable).
+            if self._closed:
+                if self._doctor_cache is not None:
+                    return self._doctor_from_cache()
+                return False, {"error": "doctor probe unavailable: service is closed"}
             # Codex #213 wave 5, P1 4780801546: coalesce concurrent
             # probes — one in-flight probe, shared result. A caller
             # that finds a probe already running waits for it instead
@@ -1632,9 +1734,31 @@ class HostDesktopService:
         # separately by is_available() (_doctor_from_cache's Wayland
         # check), never by this probe.
         cached: dict[str, object] = {}
+        backend: DesktopBackend | None = None
         try:
             backend = self._backend_factory()
+            # Codex #213 wave 9, P2 4784432284: refuse a probe that
+            # would start after shutdown, and register the transient
+            # backend so shutdown() can stop it. Check + register are
+            # atomic under the lock; the spawn itself stays outside it
+            # (wave-3 rule: spawn+doctor take up to 90 s).
+            with self._lock:
+                if self._closed:
+                    return self._refuse_doctor_probe_locked()
+                self._doctor_backend = backend
             backend.spawn(for_read=True, token=request_token)
+            # The spawn ran after the check: a shutdown may have landed
+            # between them (stop() on the unspawned backend is a no-op,
+            # and spawn() after stop() restarts) — re-check before the
+            # doctor leg, and stop the just-spawned backend at once.
+            with self._lock:
+                closed_after_spawn = self._closed
+                if closed_after_spawn and self._doctor_backend is backend:
+                    self._doctor_backend = None
+            if closed_after_spawn:
+                backend.stop()
+                with self._lock:
+                    return self._refuse_doctor_probe_locked()
             try:
                 # Cap the doctor leg at the request deadline left
                 # after the spawn, so spawn+doctor together stay
@@ -1654,12 +1778,9 @@ class HostDesktopService:
         except Exception as exc:  # noqa: BLE001 - availability is a bool
             cached = {"error": str(exc)}
         with self._lock:
-            # Release the cap reservation.
-            remaining = self._pending_spawns.get(_DOCTOR_RESERVATION_KEY, 0) - 1
-            if remaining <= 0:
-                self._pending_spawns.pop(_DOCTOR_RESERVATION_KEY, None)
-            else:
-                self._pending_spawns[_DOCTOR_RESERVATION_KEY] = remaining
+            self._release_doctor_reservation_locked()
+            if backend is not None and self._doctor_backend is backend:
+                self._doctor_backend = None
             # Store the result and wake the waiters. Coalescing
             # guarantees a single prober, so there is no newer result
             # to protect against (the wave-3 first-finisher-wins
@@ -1790,7 +1911,13 @@ class HostDesktopService:
             request_id=request_id,
         )
 
-    def _run_tx_lock(self, principal_id: str | None, run_id: str | None) -> _RunTxLockGuard:
+    def _run_tx_lock(
+        self,
+        principal_id: str | None,
+        run_id: str | None,
+        *,
+        timeout: float | None = None,
+    ) -> _RunTxLockGuard:
         """Per-run transaction lock (Codex #213 wave 7, P1 4782114055;
         extended to ALL control branches by the DOT F1 remainder
         fix-pass, 2026-12-03).
@@ -1819,7 +1946,7 @@ class HostDesktopService:
                 entry = _RunTxLockEntry()
                 self._run_tx_locks[key] = entry
             entry.refs += 1
-            return _RunTxLockGuard(self, key, entry)
+            return _RunTxLockGuard(self, key, entry, timeout=timeout)
 
     def _release_run_tx_lock(
         self, key: tuple[str | None, str | None], entry: _RunTxLockEntry
@@ -2002,6 +2129,21 @@ class HostDesktopService:
         can_screenshot = bool(
             isinstance(capabilities, dict) and capabilities.get("screenshot", False)
         )
+        # Codex #213 wave 9, P2 4784432224: the verbatim allowlist
+        # (and the CUL-supplied blockers) overflow the 64 KiB bridge
+        # frame with many/long entries, and the daemon backstop then
+        # replaces the healthy health with internal_error. Bounded
+        # pages, same shape as list_windows.
+        allowlist_page, allowlist_total, allowlist_truncated = _bounded_str_page(
+            list(self.config.allowlist),
+            max_entries=MAX_LIST_WINDOWS,
+            max_chars=_LIST_WINDOW_APP_ID_CHARS,
+        )
+        blockers_page, blockers_total, blockers_truncated = _bounded_str_page(
+            blockers,
+            max_entries=MAX_LIST_WINDOWS,
+            max_chars=_LIST_WINDOW_TITLE_CHARS,
+        )
         return {
             "available": available,
             "observe_available": self.is_observe_available(),
@@ -2009,9 +2151,13 @@ class HostDesktopService:
             "backend": self.config.backend,
             "version": CUL_PINNED_VERSION,
             "session_type": os.environ.get("XDG_SESSION_TYPE"),
-            "allowlist": list(self.config.allowlist),
+            "allowlist": allowlist_page,
+            "allowlist_count": allowlist_total,
+            "allowlist_truncated": allowlist_truncated,
             "allow_full_desktop_capture": self.config.allow_full_desktop_capture,
-            "blockers": blockers,
+            "blockers": blockers_page,
+            "blockers_count": blockers_total,
+            "blockers_truncated": blockers_truncated,
             "can_capture_screenshots": can_screenshot,
             "indicator": {"extension": "computer-use-linux@avifenesh.dev"},
             "unverified_observations": [
@@ -2040,15 +2186,32 @@ class HostDesktopService:
         include_screenshot = _bool_param(params, "include_screenshot", default=False)
         if app_id is None and pid is None and window_id is None:
             raise _invalid_params("observe requires app_id, pid or window_id")
-        state = self._read_app_state(
-            token,
-            principal_id,
-            run_id,
-            app_id=app_id,
-            pid=pid,
-            window_id=window_id,
-            include_screenshot=include_screenshot,
-        )
+        # Codex #213 wave 9, P2 4784432272: observe reads the same
+        # CUL snapshot cache as control — a concurrent observe
+        # between a click/set_text pre-dispatch read and its dispatch
+        # replaces the cached snapshot and the backend rejects the
+        # correct pre_snapshot_id. Serialize the read with the run's
+        # control transaction. The lock is taken at this entry only:
+        # _read_app_state is also called from _pre_dispatch/_reobserve
+        # while the lock is already held, and threading.Lock is not
+        # re-entrant. The acquire is timed by the request token
+        # (capped): an abandoned control worker must not wedge
+        # observes past their deadline — on expiry the observe fails
+        # as request_timeout, never hangs. The alternative (a separate
+        # snapshot cache for observe) is a bigger redesign of backend
+        # lifecycle + CUL session semantics; the lock is the minimal
+        # correct fix and keeps one cache.
+        wait_s = min(token.remaining_s, _TX_LOCK_OBSERVE_WAIT_S)
+        with self._run_tx_lock(principal_id, run_id, timeout=wait_s):
+            state = self._read_app_state(
+                token,
+                principal_id,
+                run_id,
+                app_id=app_id,
+                pid=pid,
+                window_id=window_id,
+                include_screenshot=include_screenshot,
+            )
         return self._app_state_public(state, include_screenshot=include_screenshot)
 
     def list_windows(
@@ -2318,15 +2481,27 @@ class HostDesktopService:
         subdirectory. Best-effort and bounded; never raises.
         """
         subdir = self.config.screenshots_dir / "desktop-screenshots"
-        try:
-            entries = list(subdir.iterdir())
-        except OSError:
-            return
         cutoff = time.time() - SCREENSHOT_TTL_S
         deleted = 0
-        for entry in entries:
-            if deleted >= 256:
+        examined = 0
+        # Codex #213 wave 9, P2 4784432239: stream the directory and
+        # bound the SCAN, not just the deletions — list() materialized
+        # the whole directory before the 256-deletion cap applied, so a
+        # huge directory stalled (or OOMed) daemon startup before the
+        # socket existed. The explicit next() loop is deliberate: a for
+        # loop pulls one entry past the limit before the check breaks.
+        try:
+            iterator = iter(subdir.iterdir())
+        except OSError:
+            return
+        while examined < _GC_STARTUP_SCAN_LIMIT and deleted < 256:
+            try:
+                entry = next(iterator)
+            except StopIteration:
                 break
+            except OSError:
+                return
+            examined += 1
             try:
                 if not entry.is_file() or entry.suffix.lower() not in (".jpg", ".png"):
                     continue
@@ -2661,10 +2836,23 @@ class HostDesktopService:
         normalized = _normalize_app_id(app_id)
         allowed = {_normalize_app_id(entry) for entry in self.config.allowlist}
         if normalized is None or normalized not in allowed:
+            # Codex #213 wave 9, P2 4784432224 (sweep): the verbatim
+            # allowlist in this error message is unbounded output —
+            # bound it the same way as the health page (error frames
+            # are safe by construction, but the message need not carry
+            # the whole list).
+            page, total, truncated = _bounded_str_page(
+                list(self.config.allowlist),
+                max_entries=MAX_LIST_WINDOWS,
+                max_chars=_LIST_WINDOW_APP_ID_CHARS,
+            )
+            allowed_text = str(page)
+            if truncated:
+                allowed_text += f" (+{total - len(page)} more, {total} total)"
             raise DesktopError(
                 "not_allowlisted",
                 f"app {app_id!r} is not in the desktop allowlist "
-                f"(owner-managed, deny-all; allowed: {list(self.config.allowlist)})",
+                f"(owner-managed, deny-all; allowed: {allowed_text})",
             )
 
     def _resolve_window(
@@ -3435,6 +3623,7 @@ class HostDesktopService:
         pre_caret = self._caret_at_point(pre_state, screen_x, screen_y)
         pre_focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
         pre_focused_index = pre_focused.index if pre_focused is not None else None
+        pre_focused_ref = pre_focused.object_ref if pre_focused is not None else None
         backend = self._backend_for(principal_id, run_id, for_control=True)
         baseline = self._check_indicator(backend, token, op="click")
         projection = self._build_effect_projection(
@@ -3527,7 +3716,7 @@ class HostDesktopService:
             app_id=window.app_id,
             window_id=window.window_id,
             check=lambda state: self._click_at_confirmed(
-                state, screen_x, screen_y, pre_caret, pre_focused_index
+                state, screen_x, screen_y, pre_caret, pre_focused_index, pre_focused_ref
             ),
         )
         if window_changed:
@@ -3941,12 +4130,19 @@ class HostDesktopService:
         P1 4782114092: the old global fingerprint confirmed a click on
         any tree change, including an unrelated node's update). Focus
         that was already there before the call proves nothing (Codex
-        #213 wave 1, P2 4764730594)."""
+        #213 wave 1, P2 4764730594). Disappearance confirms only on a
+        complete tree (Codex #213 wave 9, P1 4784432253)."""
         nodes = state["nodes"]
         assert isinstance(nodes, list)
         target = HostDesktopService._target_in_fresh_tree(nodes, target_ref, target_index)
         if target is None:
-            return True
+            # Codex #213 wave 9, P1 4784432253: absence proves the
+            # click only in a COMPLETE tree — on a truncated tree the
+            # target may sit in the dropped tail (spill/page read
+            # failed), so an ignored click would confirm from a paging
+            # failure alone. Unverified: the re-observation keeps
+            # polling to the budget.
+            return not bool(state.get("truncated"))
         return HostDesktopService._node_signature(target) != pre_signature
 
     @staticmethod
@@ -3983,17 +4179,34 @@ class HostDesktopService:
         screen_y: int,
         pre_caret: int | None,
         pre_focused_index: int | None,
+        pre_focused_ref: str | None,
     ) -> bool:
         """A coordinate click is confirmed when the element under the
-        point BECAME focused (it was not focused before the call), or
-        (for text elements) the caret moved. A node that was already
-        focused before the call proves nothing (Codex #213 wave 1,
-        P2 4764730594)."""
+        point BECAME focused (a different element is focused now than
+        before the call — judged by object_ref, not the positional
+        index, which floats between snapshots: Codex #213 wave 9,
+        P1 4784432260), or (for text elements) the caret moved. A node
+        that was already focused before the call proves nothing (Codex
+        #213 wave 1, P2 4764730594)."""
         node = HostDesktopService._node_at_point(state, screen_x, screen_y)
         if node is None:
             return False
-        if "focused" in node.states and node.index != pre_focused_index:
-            return True
+        if "focused" in node.states:
+            # Codex #213 wave 9, P1 4784432260: compare stable identity,
+            # not the positional index — indexes float between snapshots
+            # (live A2: 17 vs 9 tab panels), so an ignored click over
+            # the already-focused element confirmed after any
+            # re-indexing. Both refs present: the ref decides. Nothing
+            # focused pre-call (ref and index both None): any focused
+            # node under the point became focused. Either side ref-less:
+            # fall back to the index, mirroring _target_in_fresh_tree.
+            if pre_focused_ref is not None and node.object_ref is not None:
+                if node.object_ref != pre_focused_ref:
+                    return True
+            elif pre_focused_ref is None and pre_focused_index is None:
+                return True
+            elif node.index != pre_focused_index:
+                return True
         if node.caret_offset is not None and pre_caret is not None:
             return node.caret_offset != pre_caret
         return False
@@ -4052,14 +4265,19 @@ class HostDesktopService:
         P1 4782114092): Tab moves focus off it; arrows move its caret;
         Enter/Escape close its dialog (the element disappears) or change
         its states; a key with no observable effect on it (arrows on an
-        empty box) is UNVERIFIED, never success. A change to any OTHER
+        empty box) is UNVERIFIED, never success. Disappearance confirms
+        only on a complete tree (Codex #213 wave 9, P1 4784432253). A
+        change to any OTHER
         node — or a mere re-indexing — proves nothing (the old global
         fingerprint confirmed on any tree change)."""
         nodes = state["nodes"]
         assert isinstance(nodes, list)
         target = HostDesktopService._target_in_fresh_tree(nodes, focused_ref, focused_index)
         if target is None:
-            return True
+            # Codex #213 wave 9, P1 4784432253: same absence rule as
+            # _click_confirmed — on a truncated tree the focused
+            # element may only be in the dropped tail.
+            return not bool(state.get("truncated"))
         if "focused" not in target.states:
             return True
         return HostDesktopService._node_signature(target) != pre_signature

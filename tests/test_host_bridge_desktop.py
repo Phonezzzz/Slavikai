@@ -38,12 +38,16 @@ from core.bridge_effect_recorder import _PARAM_FIELDS, BridgeEffectRecorder
 from host_bridge import client
 from host_bridge.daemon import HostBridgeDaemon
 from host_bridge.desktop import (
+    _GC_STARTUP_SCAN_LIMIT,
+    _LIST_WINDOW_APP_ID_CHARS,
+    _LIST_WINDOW_TITLE_CHARS,
     BACKEND_IDLE_TTL_S,
     CUL_PINNED_SHA256,
     DEFAULT_ELEVATION_APP_IDS,
     DESKTOP_POLICY_CONTROL,
     DESKTOP_POLICY_OBSERVE,
     DOCTOR_PROBE_TIMEOUT_S,
+    MAX_LIST_WINDOWS,
     MAX_LIVE_BACKENDS,
     SCREENSHOT_TTL_S,
     DesktopConfig,
@@ -296,6 +300,10 @@ class FakeBackend:
         }
         # State transitions applied after an action call.
         self.after_action_tree: list[TreeNode] | None = None
+        # Codex #213 wave 9, P1 4784432253: the post-action tree may
+        # arrive truncated (spill/page read failed) — applied together
+        # with after_action_tree so the re-observation sees it.
+        self.after_action_truncated: bool = False
         self.after_action_snapshot_id: str | None = None
         self.after_action_window: WindowInfo | None = None
         # Extra fields merged into every action result (U9: a foreign
@@ -468,6 +476,7 @@ class FakeBackend:
                 }
         if self.after_action_tree is not None:
             self.tree_nodes = list(self.after_action_tree)
+            self.tree_truncated = self.after_action_truncated
         if self.after_action_snapshot_id is not None:
             self.snapshot_id = self.after_action_snapshot_id
         if self.after_action_window is not None:
@@ -6912,3 +6921,626 @@ def test_indicator_stale_same_op_pill_hides_then_proceeds(
     assert not thread.is_alive()
     assert "error" not in outcome
     assert any(entry[0] == "click_element" for entry in fake.calls)
+
+
+# --- Codex #213 wave 9 ---------------------------------------------------
+
+
+def _state_with_nodes(nodes: list[TreeNode], *, truncated: bool) -> dict[str, object]:
+    return {"nodes": nodes, "truncated": truncated}
+
+
+def test_click_unverified_when_target_absent_on_truncated_tree() -> None:
+    # Codex #213 wave 9, P1 4784432253: absence confirms the click only
+    # in a COMPLETE tree — on a truncated tree the target may sit in
+    # the dropped tail (spill/page read failed), so an ignored click
+    # would confirm from a paging failure alone.
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [node for node in _tree_nodes() if node.index != 5]
+    assert (
+        HostDesktopService._click_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            5,
+            pre_signature,
+        )
+        is True
+    )
+    assert (
+        HostDesktopService._click_confirmed(
+            _state_with_nodes(nodes, truncated=True),
+            ":1.1/org/test/text-5",
+            5,
+            pre_signature,
+        )
+        is False
+    )
+
+
+def test_click_confirmed_when_target_present_and_changed_on_truncated_tree() -> None:
+    # Codex #213 wave 9, P1 4784432253: the guard is on the ABSENCE
+    # branch only — a target that IS present in the truncated list
+    # still has a comparable signature, so its change still confirms.
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    changed = [
+        replace(node, states=("editable",)) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._click_confirmed(
+            _state_with_nodes(changed, truncated=True),
+            ":1.1/org/test/text-5",
+            5,
+            pre_signature,
+        )
+        is True
+    )
+    unchanged = _state_with_nodes(_tree_nodes(), truncated=True)
+    assert (
+        HostDesktopService._click_confirmed(unchanged, ":1.1/org/test/text-5", 5, pre_signature)
+        is False
+    )
+
+
+def test_key_unverified_when_focused_node_absent_on_truncated_tree() -> None:
+    # Codex #213 wave 9, P1 4784432253: same absence rule for press_key
+    # (the focused element is gone — on a truncated tree it may only
+    # be in the dropped tail).
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [node for node in _tree_nodes() if node.index != 5]
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            5,
+            pre_signature,
+        )
+        is True
+    )
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(nodes, truncated=True),
+            ":1.1/org/test/text-5",
+            5,
+            pre_signature,
+        )
+        is False
+    )
+
+
+def test_click_unverified_when_post_action_tree_truncated(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 9, P1 4784432253 (end-to-end): the post-action
+    # tree arrives truncated with the target in the dropped tail — the
+    # click must stay UNVERIFIED instead of confirming from the absence.
+    # The short token bounds the re-observation budget (2 s polls).
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [node for node in _tree_nodes() if node.index != 5]
+    fake.after_action_truncated = True
+    result = _call(
+        service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        token=_token(4.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+
+
+def test_press_key_unverified_when_post_action_tree_truncated(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 9, P1 4784432253 (end-to-end, press_key): Enter
+    # on a dialog whose element is gone from a TRUNCATED post tree
+    # must not confirm from the absence.
+    fake.after_action_tree = [node for node in _tree_nodes() if node.index != 5]
+    fake.after_action_truncated = True
+    result = _call(
+        service,
+        "host.desktop.press_key",
+        {"window_id": 1, "key": "Enter"},
+        token=_token(4.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+
+
+def test_click_at_unverified_when_same_element_reindexed() -> None:
+    # Codex #213 wave 9, P1 4784432260: the element under the point is
+    # the SAME element (same object_ref) with a shifted index — an
+    # ignored click must not confirm from the re-indexing.
+    nodes = [replace(node, index=9) if node.index == 5 else node for node in _tree_nodes()]
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            1280,
+            720,
+            5,
+            5,
+            ":1.1/org/test/text-5",
+        )
+        is False
+    )
+
+
+def test_click_at_confirmed_when_focus_moves_to_different_element() -> None:
+    # Codex #213 wave 9, P1 4784432260: a real focus change (a different
+    # object_ref under the point) still confirms.
+    popup = TreeNode(
+        index=9,
+        role="dialog",
+        name="Popup",
+        states=("focused", "editable"),
+        bounds={"x": 1200, "y": 700, "width": 200, "height": 60},
+        object_ref=":1.1/org/test/popup-9",
+    )
+    nodes = [popup, *_tree_nodes()]
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            1280,
+            720,
+            5,
+            5,
+            ":1.1/org/test/text-5",
+        )
+        is True
+    )
+
+
+def test_click_at_confirmed_when_nothing_was_focused_before() -> None:
+    # Codex #213 wave 9, P1 4784432260: with nothing focused pre-call,
+    # any focused node under the point became focused — it confirms.
+    # (pre_focused_ref None means "no previous focus", not "same element".)
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(_tree_nodes(), truncated=False),
+            1280,
+            720,
+            5,
+            None,
+            None,
+        )
+        is True
+    )
+
+
+def test_click_at_falls_back_to_index_without_refs() -> None:
+    # Codex #213 wave 9, P1 4784432260: a backend that reports no refs
+    # keeps the index comparison (mirroring _target_in_fresh_tree).
+    reindexed = [
+        replace(node, index=9, object_ref=None)
+        if node.index == 5
+        else replace(node, object_ref=None)
+        for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(reindexed, truncated=False), 1280, 720, 5, 5, None
+        )
+        is True
+    )
+    same_index = [replace(node, object_ref=None) for node in _tree_nodes()]
+    assert (
+        HostDesktopService._click_at_confirmed(
+            _state_with_nodes(same_index, truncated=False), 1280, 720, 5, 5, None
+        )
+        is False
+    )
+
+
+def test_click_at_unverified_when_focused_element_reindexed(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 9, P1 4784432260 (end-to-end): an ignored click
+    # over the already-focused element must not confirm just because
+    # CUL re-indexed the tree between the pre- and post-reads.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.after_action_tree = [
+        replace(node, index=9) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        token=_token(4.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+
+
+def test_click_at_verified_when_focus_moves_to_different_element(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 9, P1 4784432260 (end-to-end): a click that really
+    # moves focus to a different element (different object_ref under
+    # the point) still confirms.
+    meta = _screenshot(scoped_service, full_screen=True)
+    popup = TreeNode(
+        index=9,
+        role="dialog",
+        name="Popup",
+        states=("focused", "editable"),
+        bounds={"x": 1200, "y": 700, "width": 200, "height": 60},
+        object_ref=":1.1/org/test/popup-9",
+    )
+    fake.after_action_tree = [popup, *_tree_nodes()]
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        token=_token(4.0),
+    )
+    assert result["verified"] is True
+
+
+def _huge_allowlist_service(tmp_path: Path, entries: list[str]) -> HostDesktopService:
+    config = DesktopConfig(
+        backend="cul-gnome",
+        binary=Path("/nonexistent/computer-use-linux"),
+        sha256=CUL_PINNED_SHA256,
+        allowlist=tuple(entries),
+        screenshots_dir=tmp_path / "shots",
+        screenshots_root_id="work",
+        allow_full_desktop_capture=False,
+    )
+    return HostDesktopService(
+        config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
+    )
+
+
+def test_health_bounds_huge_allowlist(tmp_path: Path, wayland: None) -> None:
+    # Codex #213 wave 9, P2 4784432224: a 5000-entry allowlist must not
+    # turn a healthy health into internal_error via the 64 KiB frame
+    # backstop — the response carries a bounded page + total + flag.
+    entries = [f"com.example.app-{i}" for i in range(5000)]
+    service = _huge_allowlist_service(tmp_path, entries)
+    health = service.health()
+    assert health["available"] is True
+    assert len(health["allowlist"]) == MAX_LIST_WINDOWS  # type: ignore[arg-type]
+    assert health["allowlist_count"] == 5000
+    assert health["allowlist_truncated"] is True
+    payload = encode_success(health, "test-1")
+    assert len(payload) - 1 <= MAX_FRAME_BYTES
+
+
+def test_health_trims_one_huge_allowlist_entry(tmp_path: Path, wayland: None) -> None:
+    # Codex #213 wave 9, P2 4784432224: one multi-KiB entry is trimmed
+    # to the per-entry cap (present, not dropped — nothing is lost
+    # without the truncated flag saying so).
+    service = _huge_allowlist_service(tmp_path, ["com.example." + "x" * 100000])
+    health = service.health()
+    assert health["available"] is True
+    assert health["allowlist_count"] == 1
+    assert health["allowlist_truncated"] is False
+    assert len(health["allowlist"][0]) == _LIST_WINDOW_APP_ID_CHARS  # type: ignore[index]
+    payload = encode_success(health, "test-1")
+    assert len(payload) - 1 <= MAX_FRAME_BYTES
+
+
+def test_health_allowlist_unchanged_for_normal_config(
+    service: HostDesktopService, wayland: None
+) -> None:
+    # Codex #213 wave 9, P2 4784432224: a normal allowlist is returned
+    # whole, with its count and an explicit not-truncated flag.
+    health = service.health()
+    assert health["allowlist"] == [EDITOR_APP_ID, VSCODE_APP_ID]
+    assert health["allowlist_count"] == 2
+    assert health["allowlist_truncated"] is False
+
+
+def test_health_bounds_huge_blockers(config: DesktopConfig, wayland: None) -> None:
+    # Codex #213 wave 9, P2 4784432224 (sweep): the CUL-supplied
+    # blockers list in the same response is bounded the same way.
+    backend = FakeBackend()
+    backend.doctor_result = {
+        "readiness": {"ready": False, "blockers": ["b" * 5000 for _ in range(100)]},
+        "capabilities": {},
+    }
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    health = service.health()
+    assert health["available"] is False
+    assert len(health["blockers"]) == MAX_LIST_WINDOWS  # type: ignore[arg-type]
+    blockers = health["blockers"]
+    assert isinstance(blockers, list)
+    assert all(
+        isinstance(entry, str) and len(entry) <= _LIST_WINDOW_TITLE_CHARS for entry in blockers
+    )
+    assert health["blockers_count"] == 100
+    assert health["blockers_truncated"] is True
+    payload = encode_success(health, "test-1")
+    assert len(payload) - 1 <= MAX_FRAME_BYTES
+
+
+def test_not_allowlisted_error_trims_huge_allowlist(tmp_path: Path, wayland: None) -> None:
+    # Codex #213 wave 9, P2 4784432224 (sweep): the allowlist embedded
+    # in _check_allowlist's error message is bounded too — error
+    # frames are safe by construction, but a huge allowlist in an
+    # error string is still unbounded output.
+    entries = [f"com.example.app-{i}" for i in range(5000)]
+    service = _huge_allowlist_service(tmp_path, entries)
+    with pytest.raises(DesktopError) as excinfo:
+        service._check_allowlist("com.evil.App")
+    assert excinfo.value.code == "not_allowlisted"
+    assert len(str(excinfo.value)) < 4096
+    assert "com.example.app-4999" not in str(excinfo.value)
+
+
+def test_startup_gc_scans_bounded_entries(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 9, P2 4784432239: startup GC must stream the
+    # directory — 5000 fresh files must not be materialized before
+    # the 256-deletion cap applies.
+    subdir = config.screenshots_dir / "desktop-screenshots"
+    subdir.mkdir(parents=True, exist_ok=True)
+    for i in range(5000):
+        (subdir / f"fresh-{i}.png").write_bytes(b"new")
+    orig_iterdir = Path.iterdir
+    seen: list[Path] = []
+
+    def counting_iterdir(self: Path) -> Iterator[Path]:
+        for entry in orig_iterdir(self):
+            if entry.parent == subdir:
+                seen.append(entry)
+            yield entry
+
+    monkeypatch.setattr(Path, "iterdir", counting_iterdir)
+    HostDesktopService(
+        config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
+    )
+    assert len(seen) <= _GC_STARTUP_SCAN_LIMIT
+
+
+def test_startup_gc_still_deletes_up_to_cap_with_huge_directory(
+    config: DesktopConfig,
+) -> None:
+    # Codex #213 wave 9, P2 4784432239 (guard): the 256-deletion cap
+    # and the TTL policy survive the streaming fix — 5000 stale files
+    # still lose exactly 256 of them at startup.
+    subdir = config.screenshots_dir / "desktop-screenshots"
+    subdir.mkdir(parents=True, exist_ok=True)
+    old_mtime = time.time() - SCREENSHOT_TTL_S - 60.0
+    for i in range(5000):
+        stale = subdir / f"stale-{i}.jpg"
+        stale.write_bytes(b"old")
+        os.utime(stale, (old_mtime, old_mtime))
+    HostDesktopService(
+        config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
+    )
+    assert len(list(subdir.glob("*.jpg"))) == 5000 - 256
+
+
+def test_observe_serializes_with_click_snapshot(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 9, P2 4784432272: a concurrent observe of the same
+    # run must not stale the click's pre-dispatch snapshot — the
+    # observe waits for the control transaction instead of replacing
+    # CUL's cached snapshot mid-transaction.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [node for node in _tree_nodes() if node.index != 5]
+    fake.block_on = threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def run_click() -> None:
+        try:
+            outcomes["click"] = _call(
+                service,
+                "host.desktop.click",
+                {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["click_error"] = exc
+
+    click_thread = threading.Thread(target=run_click, daemon=True)
+    click_thread.start()
+    deadline = time.monotonic() + 5.0
+    while not any(entry[0] == "click_element" for entry in fake.calls):
+        assert time.monotonic() < deadline, "click never reached dispatch"
+        time.sleep(0.05)
+    observe_done = threading.Event()
+
+    def run_observe() -> None:
+        try:
+            outcomes["observe"] = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["observe_error"] = exc
+        finally:
+            observe_done.set()
+
+    observe_thread = threading.Thread(target=run_observe, daemon=True)
+    observe_thread.start()
+    time.sleep(0.5)
+    # On the fixed code the observe is still waiting on the run lock
+    # (the click holds it); on the old code it already ran and staled
+    # the snapshot the click is about to dispatch with.
+    assert not observe_done.is_set()
+    fake.block_on.set()
+    click_thread.join(timeout=20.0)
+    observe_thread.join(timeout=20.0)
+    assert not click_thread.is_alive()
+    assert not observe_thread.is_alive()
+    assert isinstance(outcomes.get("click"), dict)
+    assert outcomes["click"]["verified"] is True  # type: ignore[index]
+    assert isinstance(outcomes.get("observe"), dict)
+
+
+def test_observe_after_stop_still_returns_tree(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 9, P2 4784432272 (guard): the tx lock must not
+    # break the promise that read paths keep working on a stopped run
+    # (the coordinator reads final state through them).
+    service.stop_run("owner", "run-1")
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert result["has_tree"] is True
+
+
+def test_observe_times_out_behind_abandoned_control_lock(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 9, P2 4784432272 (trap): a control worker
+    # abandoned at its request deadline holds the tx lock — an observe
+    # must fail as request_timeout within its own deadline instead of
+    # wedging behind it forever.
+    guard = service._run_tx_lock("owner", "run-1")
+    guard.__enter__()
+    try:
+        started = time.monotonic()
+        with pytest.raises(DesktopError) as excinfo:
+            _call(
+                service,
+                "host.desktop.observe",
+                {"app_id": EDITOR_APP_ID},
+                token=_token(2.0),
+            )
+        elapsed = time.monotonic() - started
+        assert excinfo.value.code == "request_timeout"
+        assert 1.5 <= elapsed < 5.0
+    finally:
+        guard.__exit__(None, None, None)
+    assert service._run_tx_locks == {}
+
+
+def test_health_after_shutdown_spawns_no_backend(config: DesktopConfig, wayland: None) -> None:
+    # Codex #213 wave 9, P2 4784432284 (b): _doctor_cached has no
+    # _closed check — a health() after shutdown() spawns a brand-new
+    # CUL subprocess nothing tracks.
+    created: list[FakeBackend] = []
+
+    def factory() -> FakeBackend:
+        backend = FakeBackend()
+        created.append(backend)
+        return backend
+
+    service = HostDesktopService(config, backend_factory=factory, effect_emitter=EffectEmitter())
+    service.shutdown()
+    assert created == []
+    health = service.health()
+    assert health["available"] is False
+    assert created == []
+
+
+def test_health_after_shutdown_returns_stale_cache_without_spawning(
+    config: DesktopConfig, wayland: None
+) -> None:
+    # Codex #213 wave 9, P2 4784432284 (b): with a cached probe result,
+    # health() after shutdown returns the best available state (the
+    # stale cache) — still without spawning.
+    created: list[FakeBackend] = []
+
+    def factory() -> FakeBackend:
+        backend = FakeBackend()
+        created.append(backend)
+        return backend
+
+    service = HostDesktopService(config, backend_factory=factory, effect_emitter=EffectEmitter())
+    assert service.probe() is True
+    assert len(created) == 1
+    service.shutdown()
+    health = service.health()
+    assert health["available"] is True
+    assert len(created) == 1
+
+
+class _BlockingSpawnBackend(FakeBackend):
+    """Fake backend whose spawn blocks until stopped or released.
+
+    Models a probe whose spawn is in flight when shutdown lands
+    (Codex #213 wave 9, P2 4784432284): stop() during the blocked
+    spawn must unblock it without starting a process.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.spawn_started = threading.Event()
+        self.spawn_release = threading.Event()
+
+    def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None:
+        self.spawn_started.set()
+        while not self.spawn_release.is_set():
+            if self.stopped:
+                return
+            time.sleep(0.02)
+        super().spawn(for_read=for_read)
+
+    def stop(self) -> None:
+        super().stop()
+        self.spawn_release.set()
+
+
+def test_shutdown_stops_inflight_doctor_probe(config: DesktopConfig, wayland: None) -> None:
+    # Codex #213 wave 9, P2 4784432284 (a): shutdown() returns while
+    # the probe's transient backend is still alive (up to 90 s), and
+    # the daemon process exiting then orphans it.
+    backend = _BlockingSpawnBackend()
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    outcome: dict[str, object] = {}
+
+    def run_probe() -> None:
+        try:
+            outcome["available"] = service.probe()
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run_probe, daemon=True)
+    thread.start()
+    assert backend.spawn_started.wait(timeout=10.0)
+    service.shutdown()
+    assert backend.stopped is True
+    assert backend.spawn_count == 0
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert outcome.get("available") is False
+
+
+def test_doctor_waiter_wakes_on_shutdown(config: DesktopConfig, wayland: None) -> None:
+    # Codex #213 wave 9, P2 4784432284: a waiter on an in-flight probe
+    # must wake with the best available state when shutdown lands,
+    # not block to the probe's deadline.
+    backend = _BlockingSpawnBackend()
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    probe_outcome: dict[str, object] = {}
+
+    def run_probe() -> None:
+        try:
+            probe_outcome["available"] = service.probe()
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            probe_outcome["error"] = exc
+
+    probe_thread = threading.Thread(target=run_probe, daemon=True)
+    probe_thread.start()
+    assert backend.spawn_started.wait(timeout=10.0)
+    waiter_outcome: dict[str, object] = {}
+
+    def run_waiter() -> None:
+        try:
+            waiter_outcome["health"] = service.health()
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            waiter_outcome["error"] = exc
+
+    waiter = threading.Thread(target=run_waiter, daemon=True)
+    waiter.start()
+    time.sleep(0.5)
+    started = time.monotonic()
+    service.shutdown()
+    waiter.join(timeout=10.0)
+    elapsed = time.monotonic() - started
+    assert not waiter.is_alive()
+    assert elapsed < 2.0
+    health = waiter_outcome.get("health")
+    assert isinstance(health, dict)
+    assert health["available"] is False
+    probe_thread.join(timeout=10.0)
+    assert not probe_thread.is_alive()
+    assert probe_outcome.get("available") is False
