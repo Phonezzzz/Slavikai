@@ -389,6 +389,10 @@ def test_desktop_pre_dispatch_refusal_is_no_effect(
         "request_timeout",
         "internal_error",
         "desktop_unavailable",
+        # Codex #213 wave 4, P2 4780436813: window_not_focused is raised
+        # by the post-click screenshot in visual-only click_at, AFTER
+        # the portal click was sent — it is not a pre-dispatch code.
+        "window_not_focused",
     ],
 )
 def test_desktop_post_dispatch_error_stays_unknown(
@@ -1176,6 +1180,34 @@ def test_list_windows_records_bounded_window_list_without_titles(
     assert listed[0]["window_id"] == 1
     assert listed[0]["app_id"] == "org.example.App1"
     assert json.dumps(params).find("Secret doc title") == -1
+
+
+def test_list_windows_records_actual_total_and_truncated(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    # Codex #213 wave 4, P2 4780436829: the handler pages at 32 windows
+    # and reports the real total in result["count"] + result["truncated"],
+    # but the projection stored window_count = len(page) (32 for 100
+    # windows) and dropped both fields. The read-audit must record what
+    # the answer actually disclosed.
+    windows = [_window(i, app_id=f"org.example.App{i}") for i in range(1, 33)]
+    outcome = recorder.record_success(
+        capability="host.desktop.list_windows",
+        request_id="req-lw-2",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"windows": windows, "count": 100, "truncated": True},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["window_count"] == 100
+    assert result["truncated"] is True
+    listed = result["windows"]
+    assert isinstance(listed, list)
+    assert len(listed) == 32
 
 
 def test_observe_records_actual_window_and_tree_size_without_content(

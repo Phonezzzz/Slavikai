@@ -61,9 +61,11 @@ from host_bridge.fs import CancelToken, HostFsService, Root, RootsRegistry
 from host_bridge.protocol import (
     DESKTOP_CONTROL_CAPABILITIES,
     DESKTOP_OBSERVE_CAPABILITIES,
+    MAX_FRAME_BYTES,
     BridgeConfigError,
     BridgeProtocolError,
     RequestTimeoutError,
+    encode_success,
 )
 
 HOST_TESTS = os.environ.get("SLAVIK_DESKTOP_HOST_TESTS") == "1"
@@ -685,8 +687,61 @@ def test_observe_truncates_large_tree(service: HostDesktopService, fake: FakeBac
         for i in range(600)
     ]
     result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
-    assert len(result["nodes"]) == 500  # type: ignore[arg-type]
+    # Codex #213 wave 4, P2 4780436835: the public page is bounded by
+    # serialized bytes (MAX_TREE_BYTES), not just by node count — 500
+    # small nodes would exceed the 64 KiB bridge frame on their own,
+    # so the page cuts earlier. The cut is honest (truncated) and the
+    # response fits the frame.
+    assert len(result["nodes"]) < 500  # type: ignore[arg-type]
     assert result["truncated"] is True
+    assert len(encode_success(result, "test-1")) - 1 <= MAX_FRAME_BYTES
+
+
+def test_observe_fits_bridge_frame_with_large_document(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 4, P2 4780436835: a text node holding a large
+    # document made observe exceed the 64 KiB frame, and the daemon
+    # backstop replaced the successful observe with internal_error.
+    # The public tree is paged/trimmed by serialized bytes, honestly
+    # truncated — the node itself (index/role/bounds) is kept.
+    fake.tree_nodes = [
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="x" * 100000,
+            caret_offset=5,
+            object_ref=":1.1/org/test/text-5",
+        )
+    ]
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert result["truncated"] is True
+    assert len(result["nodes"]) == 1  # type: ignore[arg-type]
+    assert len(encode_success(result, "test-1")) - 1 <= MAX_FRAME_BYTES
+
+
+def test_observe_pages_nodes_by_serialized_bytes(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, many-nodes shape: 500 nodes with long text each
+    # would exceed the frame even though every single node is small.
+    fake.tree_nodes = [
+        TreeNode(
+            index=i,
+            role="text",
+            name=f"n{i}",
+            text="y" * 1000,
+            object_ref=f":1.1/org/test/text-{i}",
+        )
+        for i in range(500)
+    ]
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert result["truncated"] is True
+    assert len(result["nodes"]) < 500  # type: ignore[arg-type]
+    assert len(encode_success(result, "test-1")) - 1 <= MAX_FRAME_BYTES
 
 
 # --- get_app_state: truncated tree is completed (spill / paging) -----------
@@ -1018,6 +1073,34 @@ def test_screenshot_writes_file_and_returns_meta(
     assert result["source"] == "xdg-desktop-portal"
     path = config.screenshots_dir / meta["path"]
     assert path.read_bytes() == b"fake-jpeg"
+
+
+def test_screenshot_refuses_when_window_moves_during_capture(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 4, P1 4780436809: capture_bounds was read from
+    # list_windows() AFTER backend.screenshot(), so a window that moved
+    # between the capture and the bounds read was stored with its NEW
+    # geometry against OLD pixels — click_at then trusted the frame.
+    # Bounds are read on BOTH sides of the capture; a mismatch refuses
+    # the frame (fail-closed, take a fresh screenshot).
+    orig_list_windows = FakeBackend.list_windows
+    calls = {"n": 0}
+
+    def moving_list_windows(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> list[WindowInfo]:
+        calls["n"] += 1
+        windows = orig_list_windows(self, token=token)
+        if calls["n"] >= 2:
+            # The window moved between the pre-capture and post-capture reads.
+            windows = [
+                _window(bounds={"x": 10, "y": 0, "width": 2560, "height": 1440}) for _ in windows
+            ]
+        return windows
+
+    monkeypatch.setattr(FakeBackend, "list_windows", moving_list_windows)
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "stale_screenshot"
 
 
 def test_screenshot_file_and_dir_are_private(
@@ -1546,6 +1629,40 @@ def test_click_at_visual_only_is_unverified_without_effect(
     assert result["post_screenshot"] is not None
 
 
+def test_click_at_visual_only_post_screenshot_failure_is_unverified(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 4, P2 4780436813: the visual-only click_at takes a
+    # post-click screenshot AFTER the portal click was sent; when the
+    # click closed the window / moved focus, that screenshot raises
+    # window_not_focused — and the whole call failed, journaling a
+    # delivered click as no_effect. The failure must not mask the click:
+    # the answer stays unverified, with no post screenshot.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    orig_screenshot = FakeBackend.screenshot
+    calls = {"n": 0}
+
+    def failing_post_screenshot(self: FakeBackend, **kwargs: object) -> dict[str, object]:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise DesktopError("window_not_focused", "window lost focus after the click")
+        return orig_screenshot(self, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(FakeBackend, "screenshot", failing_post_screenshot)
+    meta = _screenshot(scoped_service, full_screen=True)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert result["route"] == "portal"
+    assert result["post_screenshot"] is None
+    assert "effect" not in result
+
+
 def test_click_at_into_password_field_refused(
     scoped_service: HostDesktopService, fake: FakeBackend
 ) -> None:
@@ -1926,6 +2043,41 @@ def test_type_text_requires_tree_and_refuses_password(
     assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
 
 
+def _tree_without_focus() -> list[TreeNode]:
+    return [
+        replace(node, states=tuple(s for s in node.states if s != "focused"))
+        for node in _tree_nodes()
+    ]
+
+
+def _tree_with_ambiguous_focus() -> list[TreeNode]:
+    return [
+        replace(node, states=node.states + ("focused",)) if node.index == 0 else node
+        for node in _tree_nodes()
+    ]
+
+
+def test_type_text_focused_refuses_without_unique_focused_node(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 4, P1 4780436819: with no focused node the password /
+    # editable checks were skipped (_is_password_node(None) is False, the
+    # editable check is guarded by `focused is not None`) and the text
+    # went to whatever the OS had focused — possibly a password field.
+    # Input needs exactly one known focused editable node.
+    fake.tree_nodes = _tree_without_focus()
+    assert (
+        _call_error(service, "host.desktop.type_text_focused", {"window_id": 1, "text": "x"})
+        == "no_focused_element"
+    )
+    fake.tree_nodes = _tree_with_ambiguous_focus()
+    assert (
+        _call_error(service, "host.desktop.type_text_focused", {"window_id": 1, "text": "x"})
+        == "ambiguous_focus"
+    )
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
 def test_press_key_allowlist_and_verification(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
@@ -1979,6 +2131,25 @@ def test_press_key_requires_tree_and_refuses_password(
     assert (
         _call_error(service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
         == "password_field"
+    )
+    assert not any(entry[0] == "press_key" for entry in fake.calls)
+
+
+def test_press_key_refuses_without_unique_focused_node(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same class as type_text_focused (sweep): press_key had the identical
+    # pattern — _is_password_node(None) is False, dispatch without a
+    # verified target.
+    fake.tree_nodes = _tree_without_focus()
+    assert (
+        _call_error(service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
+        == "no_focused_element"
+    )
+    fake.tree_nodes = _tree_with_ambiguous_focus()
+    assert (
+        _call_error(service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
+        == "ambiguous_focus"
     )
     assert not any(entry[0] == "press_key" for entry in fake.calls)
 
@@ -2475,6 +2646,19 @@ def test_flatten_node_keeps_actions() -> None:
 def test_tree_node_public_includes_actions() -> None:
     node = TreeNode(index=3, role="button", name="New Tab", actions=("click",))
     assert node.to_public()["actions"] == ["click"]
+
+
+def test_tree_node_public_trims_long_strings() -> None:
+    # Codex #213 wave 4, P2 4780436835: to_public published name/text/
+    # value verbatim — a single text node with a large document blew
+    # the 64 KiB bridge frame. The public form is bounded by construction.
+    node = TreeNode(index=5, role="text", name="n" * 1000, text="x" * 100000, value="v" * 10000)
+    public = node.to_public()
+    assert len(public["name"]) <= 256  # type: ignore[arg-type]
+    assert len(public["text"]) <= 4096  # type: ignore[arg-type]
+    assert len(public["value"]) <= 4096  # type: ignore[arg-type]
+    assert public["role"] == "text"
+    assert public["index"] == 5
 
 
 def test_is_password_node_matches_name_variants() -> None:
@@ -3199,6 +3383,26 @@ def test_backend_for_control_refuses_stopped_run(
         )
         == "run_stopped"
     )
+
+
+def test_backend_for_control_refuses_stopped_run_with_live_backend(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 4, P1 4780436823: a read-spawn that publishes AFTER
+    # the stop mark leaves a live backend in _backends (the read publish
+    # path has no stopped re-check by design — reads keep working on a
+    # stopped run). The Phase 1 early return handed that backend to a
+    # control fetch without any stopped check, so input could be sent
+    # after a completed STOP. A control fetch must refuse a stopped run
+    # even when a backend already exists.
+    service._mark_run_stopped("owner", "run-1")
+    backend = service._backend_for("owner", "run-1")
+    assert backend is fake
+    with pytest.raises(DesktopError) as excinfo:
+        service._backend_for("owner", "run-1", for_control=True)
+    assert excinfo.value.code == "run_stopped"
+    # Reads on the stopped run keep working (final-state observation).
+    assert service._backend_for("owner", "run-1") is fake
 
 
 # --- Codex #213 fix-pass regressions (groups 3/6/7) ------------------------

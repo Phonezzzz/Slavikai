@@ -63,6 +63,7 @@ Design points (schema §4.1-§4.12, ADR-0013 amendment ADR-A1..ADR-A14):
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import threading
 import time
@@ -183,6 +184,12 @@ CUL_ENV_INHERIT: Final[frozenset[str]] = frozenset(
 MAX_OBSERVE_NODES: Final[int] = 500
 MAX_OBSERVE_DEPTH: Final[int] = 8
 MAX_TREE_BYTES: Final[int] = 32000
+# Public node string caps (Codex #213 wave 4, P2 4780436835): a single
+# unbounded name/text/value would blow the 64 KiB bridge frame on its
+# own; the caps are sized with the MAX_TREE_BYTES page so the worst
+# case still fits (see TreeNode.to_public / _bounded_nodes_public).
+_MAX_NODE_NAME_CHARS: Final[int] = 256
+_MAX_NODE_TEXT_CHARS: Final[int] = 4096
 # Screenshot/snapshot bindings expire (stale -> refuse before input).
 SCREENSHOT_TTL_S: Final[float] = 300.0
 SNAPSHOT_TTL_S: Final[float] = 300.0
@@ -587,14 +594,20 @@ class TreeNode:
     actions: tuple[str, ...] = ()
 
     def to_public(self) -> dict[str, object]:
+        # Codex #213 wave 4, P2 4780436835: name/text/value are caller
+        # data and unbounded — a single text node with a large document
+        # blew the 64 KiB bridge frame. The public form is bounded by
+        # construction (same silent-trim discipline as
+        # _bounded_window_public); _bounded_nodes_public sets the
+        # response-level truncated flag when a trim fires.
         return {
             "index": self.index,
             "role": self.role,
-            "name": self.name,
+            "name": _trim_str(self.name, _MAX_NODE_NAME_CHARS),
             "states": list(self.states),
             "bounds": dict(self.bounds) if self.bounds is not None else None,
-            "value": self.value,
-            "text": self.text,
+            "value": _trim_str(self.value, _MAX_NODE_TEXT_CHARS),
+            "text": _trim_str(self.text, _MAX_NODE_TEXT_CHARS),
             "caret_offset": self.caret_offset,
             "object_ref": self.object_ref,
             "parent_index": self.parent_index,
@@ -606,6 +619,23 @@ class TreeNode:
 def _bounds_tuple(bounds: dict[str, int]) -> tuple[int, int, int, int]:
     """Window bounds as a comparable (x, y, width, height) tuple."""
     return (bounds["x"], bounds["y"], bounds["width"], bounds["height"])
+
+
+def _read_capture_bounds(
+    backend: DesktopBackend, token: CancelToken
+) -> dict[int, tuple[int, int, int, int]]:
+    """Best-effort window-bounds map (window_id -> (x, y, w, h)).
+
+    A failed read returns an empty map (fail-closed downstream:
+    click_at refuses a frame with no captured bounds for its target).
+    """
+    try:
+        return {
+            window.window_id: _bounds_tuple(window.bounds)
+            for window in backend.list_windows(token=token)
+        }
+    except Exception:
+        return {}
 
 
 @dataclass
@@ -903,11 +933,76 @@ def _is_password_node(node: TreeNode | None) -> bool:
     return node is not None and "password" in node.role.lower()
 
 
+def _require_unique_focused_node(nodes: list[TreeNode], op: str) -> TreeNode:
+    """The single focused node an input op may target (Codex #213 wave 4,
+    P1 4780436819).
+
+    With no focused node the password/editable checks were skipped
+    (_is_password_node(None) is False, the editable check is guarded by
+    `focused is not None`) and the input went to whatever the OS had
+    focused — possibly a password field. With several nodes claiming
+    focus the target is ambiguous (the first one wins by accident).
+    Input needs exactly one known focused node; the caller still runs
+    the password/editable checks on it.
+    """
+    focused = [node for node in nodes if "focused" in node.states]
+    if not focused:
+        raise DesktopError(
+            "no_focused_element",
+            f"{op}: no focused element in the fresh tree; refusing input "
+            "into an unverified OS-focused element (it may be a password field)",
+        )
+    if len(focused) > 1:
+        raise DesktopError(
+            "ambiguous_focus",
+            f"{op}: {len(focused)} elements claim focus "
+            f"({[node.index for node in focused]}); refusing input into an ambiguous target",
+        )
+    return focused[0]
+
+
 def _is_elevation_window(window: WindowInfo, elevation_app_ids: tuple[str, ...]) -> bool:
     normalized = _normalize_app_id(window.app_id)
     return normalized is not None and normalized in {
         _normalize_app_id(entry) for entry in elevation_app_ids
     }
+
+
+def _trim_str(value: str | None, cap: int) -> str | None:
+    """Silent trim for unbounded caller-data strings (same discipline
+    as _bounded_window_public)."""
+    return value[:cap] if isinstance(value, str) else value
+
+
+def _bounded_nodes_public(nodes: list[TreeNode]) -> tuple[list[dict[str, object]], bool]:
+    """Public node list within MAX_TREE_BYTES, with an honest truncated flag.
+
+    (Codex #213 wave 4, P2 4780436835): _read_app_state caps only node
+    count/depth; a single text node with a large document blew the 64 KiB
+    bridge frame and the daemon backstop replaced a successful observe
+    with internal_error. The page is by serialized bytes (like
+    list_windows): nodes are kept in order until the budget is spent,
+    long strings are trimmed by TreeNode.to_public, and any cut or trim
+    sets truncated. The internal state is untouched — the verification
+    paths (_pre_dispatch/_reobserve) keep the full tree.
+    """
+    public_nodes: list[dict[str, object]] = []
+    used = 0
+    trimmed = False
+    for node in nodes:
+        public = node.to_public()
+        for attr in ("name", "value", "text"):
+            raw = getattr(node, attr)
+            shown = public[attr]
+            if isinstance(raw, str) and isinstance(shown, str) and len(shown) < len(raw):
+                trimmed = True
+        size = len(json.dumps(public).encode("utf-8"))
+        if public_nodes and used + size > MAX_TREE_BYTES:
+            trimmed = True
+            break
+        public_nodes.append(public)
+        used += size
+    return public_nodes, trimmed
 
 
 def _bounded_window_public(window: WindowInfo) -> dict[str, object]:
@@ -1026,6 +1121,19 @@ class HostDesktopService:
             with self._lock:
                 backend = self._backends.get(run_key)
                 if backend is not None:
+                    # Codex #213 wave 4, P1 4780436823: a read-spawn that
+                    # publishes AFTER the stop mark leaves a live backend
+                    # here (the read publish path has no stopped re-check
+                    # by design). The early return handed it to a control
+                    # fetch without any stopped check — input could be
+                    # sent after a completed STOP. A control fetch refuses
+                    # a stopped run even when a backend already exists;
+                    # reads keep working on it (final-state observation).
+                    if for_control and self._is_run_stopped_locked(run_key):
+                        raise DesktopError(
+                            "run_stopped",
+                            f"run {run_id!r} is stopped; no further desktop input is accepted",
+                        )
                     self._backend_last_used[run_key] = time.monotonic()
                     return backend
                 if for_control and self._is_run_stopped_locked(run_key):
@@ -1602,20 +1710,39 @@ class HostDesktopService:
             if full_desktop and window_id is not None:
                 raise _invalid_params("screenshot with full_desktop=true takes no window_id")
         backend = self._backend_for(principal_id, run_id)
+        # Geometry binding (Codex #213 wave 4, P1 4780436809): the
+        # bounds must be read on BOTH sides of the capture. Reading
+        # them only after the shot stored NEW geometry against OLD
+        # pixels when a window moved in between, and click_at then
+        # trusted the frame. A window whose bounds differ across the
+        # capture makes the frame untrustworthy — refuse it
+        # (fail-closed, take a fresh screenshot). Best-effort: if a
+        # read fails, that side's map is empty; the surviving side is
+        # used, and click_at still refuses a frame with no bounds for
+        # the target window.
+        pre_bounds = _read_capture_bounds(backend, token)
         shot = backend.screenshot(
             window_id=window_id, full_screen=(full_desktop or full_screen), token=token
         )
-        # Geometry binding (Codex #213 wave 1, P1 4764730588): record
-        # every window bounds AT CAPTURE time, so click_at can refuse
-        # when the target window moved or resized after the screenshot.
-        # Best-effort: if the window list cannot be read, the map stays
-        # empty and click_at refuses the frame (fail-closed).
-        capture_bounds: dict[int, tuple[int, int, int, int]] = {}
-        try:
-            for window in backend.list_windows(token=token):
-                capture_bounds[window.window_id] = _bounds_tuple(window.bounds)
-        except Exception:
-            capture_bounds = {}
+        post_bounds = _read_capture_bounds(backend, token)
+        if pre_bounds and post_bounds:
+            moved = [
+                wid
+                for wid in pre_bounds.keys() & post_bounds.keys()
+                if pre_bounds[wid] != post_bounds[wid]
+            ]
+            if moved:
+                raise DesktopError(
+                    "stale_screenshot",
+                    f"window geometry changed during screenshot capture: "
+                    f"windows {sorted(moved)} moved or resized "
+                    "(take a fresh screenshot)",
+                )
+        # The pre-capture map is the capture-time estimate; the post
+        # map is only a fallback when the pre read failed. Windows that
+        # appeared after the pre read are absent (fail-closed: click_at
+        # refuses a frame with no captured bounds for its target).
+        capture_bounds = pre_bounds or post_bounds
         data = shot.get("data")
         if not isinstance(data, (bytes, bytearray)) or not data:
             raise DesktopError("screenshot_failed", "CUL returned an empty screenshot")
@@ -2021,13 +2148,14 @@ class HostDesktopService:
         window = state["window"]
         assert window is None or isinstance(window, WindowInfo)
         screenshot = state.get("screenshot")
+        nodes_public, nodes_trimmed = _bounded_nodes_public(nodes)
         result: dict[str, object] = {
             "snapshot_id": state["snapshot_id"],
             "app_id": state["app_id"],
             "window": window.to_public() if window is not None else None,
-            "nodes": [node.to_public() for node in nodes],
+            "nodes": nodes_public,
             "node_count": state["node_count"],
-            "truncated": state["truncated"],
+            "truncated": bool(state["truncated"]) or nodes_trimmed,
             "has_tree": state["has_tree"],
             "tree_scoped": state["tree_scoped"],
             "backend": state["backend"],
@@ -2682,10 +2810,23 @@ class HostDesktopService:
             # for the caller to compare, and the result is honestly
             # UNVERIFIED with no effect. A14's success confirmation is
             # the owner's live observation (caret/move on screen).
-            post = backend.screenshot(window_id=window.window_id, full_screen=False, token=token)
-            post_data = post.get("data")
+            # Codex #213 wave 4, P2 4780436813: the click was already
+            # sent (route asserted above), so a failed post-click
+            # screenshot must not turn the delivered click into an
+            # error — that journaled a real click as no_effect. The
+            # answer stays unverified, with no post screenshot. A
+            # request cancel (STOP) still propagates.
+            try:
+                post = backend.screenshot(
+                    window_id=window.window_id, full_screen=False, token=token
+                )
+            except RequestTimeoutError:
+                raise
+            except Exception:  # noqa: BLE001 - post-click evidence is best-effort (see above)
+                post = None
+            post_data = post.get("data") if post is not None else None
             post_meta = None
-            if isinstance(post_data, (bytes, bytearray)) and post_data:
+            if post is not None and isinstance(post_data, (bytes, bytearray)) and post_data:
                 post_meta = self._store_screenshot(
                     post,
                     data=bytes(post_data),
@@ -2863,17 +3004,17 @@ class HostDesktopService:
                 "type_text_focused requires an accessibility tree (visual-only "
                 "text input is forbidden); use click_at + observe, or a window with a tree",
             )
-        focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
+        focused = _require_unique_focused_node(pre_state["nodes"], "type_text_focused")  # type: ignore[arg-type]
         if _is_password_node(focused):
             raise DesktopError(
                 "password_field",
                 "the focused element is a password field; typing into a "
                 "password field is a hard deny (test A19)",
             )
-        if focused is not None and not _is_editable_node(focused):
+        if not _is_editable_node(focused):
             raise _invalid_params(f"the focused element (role {focused.role!r}) is not editable")
-        pre_text = focused.text if focused is not None else None
-        pre_caret = focused.caret_offset if focused is not None else None
+        pre_text = focused.text
+        pre_caret = focused.caret_offset
         backend = self._backend_for(principal_id, run_id, for_control=True)
         self._check_indicator(backend, token)
         projection = self._build_effect_projection(
@@ -2968,15 +3109,15 @@ class HostDesktopService:
                 "press_key is forbidden: it must not become a backdoor for "
                 "typing into a password field or an elevation dialog)",
             )
-        focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
+        focused = _require_unique_focused_node(pre_state["nodes"], "press_key")  # type: ignore[arg-type]
         if _is_password_node(focused):
             raise DesktopError(
                 "password_field",
                 "the focused element is a password field; sending keys into a "
                 "password field is a hard deny (test A19)",
             )
-        pre_focused_index = focused.index if focused is not None else None
-        pre_caret = focused.caret_offset if focused is not None else None
+        pre_focused_index = focused.index
+        pre_caret = focused.caret_offset
         pre_node_count = _as_int(pre_state.get("node_count", 0))
         backend = self._backend_for(principal_id, run_id, for_control=True)
         self._check_indicator(backend, token)

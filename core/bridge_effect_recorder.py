@@ -154,7 +154,8 @@ _NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
 # _NO_EFFECT_CODES (run_stopped, effect_build_failed) need no entry
 # here. Deliberately EXCLUDED (post-dispatch): denied,
 # route_not_portal, route_not_atspi, backend_error, unverified,
-# request_timeout, internal_error — and desktop_unavailable, whose
+# request_timeout, internal_error, window_not_focused — and
+# desktop_unavailable, whose
 # cul_mcp._call site raises it AFTER the JSON-RPC request was
 # written (the subprocess exited while waiting for the reply; the
 # tool call may already have executed).
@@ -188,6 +189,11 @@ DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
         # after _pre_dispatch reads, before any backend input call.
         "type_text_requires_tree",
         "press_key_requires_tree",
+        # type_text_focused / press_key: no unique focused editable
+        # node (Codex #213 wave 4, P1 4780436819) — refused before
+        # any backend input call, so no effect is proven.
+        "no_focused_element",
+        "ambiguous_focus",
         # click: no click-equivalent AT-SPI action, refused before
         # dispatch (CUL would fall through to a pointer click).
         "no_atspi_action",
@@ -202,9 +208,12 @@ DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
         # same section is lifecycle housekeeping, not this call's
         # effect.
         "too_many_backends",
-        # cul_mcp.screenshot (read-only, raise_window=false): no
-        # input is ever sent by a screenshot.
-        "window_not_focused",
+        # Deliberately ABSENT: window_not_focused (Codex #213 wave 4,
+        # P2 4780436813). Its only control-capability source is the
+        # POST-click screenshot in visual-only click_at, AFTER the
+        # portal click was sent — it is not a pre-dispatch code. The
+        # pure screenshot call is a read, not a control capability,
+        # so this set never correctly classified it.
         # Sweep: raised by _resolve_window inside _pre_dispatch
         # itself, after backend READ calls only.
         "window_not_found",
@@ -660,7 +669,20 @@ class BridgeEffectRecorder:
                 for item in windows[:_MAX_RESULT_WINDOWS]
                 if (audit := cls._window_audit(item)) is not None
             ]
-            return {"window_count": len(windows), "windows": listed}
+            # Codex #213 wave 4, P2 4780436829: the handler pages at
+            # MAX_LIST_WINDOWS and reports the real total in
+            # result["count"] + result["truncated"] — the projection
+            # stored len(page) and dropped both fields, so the audit
+            # could not tell 32 windows from a truncated list of 100.
+            count = result.get("count")
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                window_count = count
+            else:
+                window_count = len(windows)
+            truncated = result.get("truncated")
+            if not isinstance(truncated, bool):
+                truncated = window_count > len(windows)
+            return {"window_count": window_count, "windows": listed, "truncated": truncated}
         if capability == "host.desktop.observe":
             meta: dict[str, JSONValue] = {}
             app_id = result.get("app_id")
