@@ -1151,3 +1151,66 @@ def test_drain_stderr_truncates_overlong_line(
     backend._drain_stderr()
     assert "".join(backend._stderr_tail) == "x" * 10 + "\n" + "ok\n"
     assert all(len(entry) <= 11 for entry in backend._stderr_tail)
+
+
+def test_enrich_password_roles_aborts_after_first_failed_lookup(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex #213 wave 10, P2 4786068908: the enrichment loop kept
+    spawning gdbus after the outcome was already unconditionally
+    False — the result is all-or-nothing (get_app_state refuses the
+    whole tree). Abort on the first unverified role: one lookup, no
+    further spawns, same False outcome."""
+    from host_bridge.cul_mcp import CulMcpBackend
+    from host_bridge.desktop import TreeNode
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    calls: list[str] = []
+
+    def failing_then_ok(address: str, ref: str, token: object) -> int | None:
+        calls.append(ref)
+        return None if len(calls) == 1 else 61
+
+    monkeypatch.setattr(backend, "_atspi_role", failing_then_ok)
+    nodes = [
+        TreeNode(index=1, role="text box", name="A", object_ref=":1.1/org/test/a"),
+        TreeNode(index=2, role="text box", name="B", object_ref=":1.1/org/test/b"),
+        TreeNode(index=3, role="text box", name="C", object_ref=":1.1/org/test/c"),
+    ]
+    assert backend._enrich_password_roles(nodes, None) is False
+    assert calls == [":1.1/org/test/a"]
+
+
+def test_enrich_password_roles_spawns_nothing_with_expired_token(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same finding: with an exhausted token every _atspi_role call
+    still forks+execs gdbus with timeout 0.0. The token is checked at
+    the top of each iteration, before any spawn — zero lookups, False."""
+    from host_bridge.cul_mcp import CulMcpBackend
+    from host_bridge.desktop import TreeNode
+    from host_bridge.fs import CancelToken
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    calls: list[str] = []
+
+    def counting_role(address: str, ref: str, token: object) -> int | None:
+        calls.append(ref)
+        return 61
+
+    monkeypatch.setattr(backend, "_atspi_role", counting_role)
+    nodes = [
+        TreeNode(index=1, role="text box", name="A", object_ref=":1.1/org/test/a"),
+        TreeNode(index=2, role="text box", name="B", object_ref=":1.1/org/test/b"),
+    ]
+    expired = CancelToken(deadline=time.monotonic() - 1.0, request_id="test-1")
+    assert backend._enrich_password_roles(nodes, expired) is False
+    # The load-bearing assertion: no lookup was attempted at all (the
+    # stub returns success, so a call would have made this True).
+    assert calls == []

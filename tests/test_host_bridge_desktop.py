@@ -7874,3 +7874,300 @@ def test_doctor_waiter_wakes_on_shutdown(config: DesktopConfig, wayland: None) -
     probe_thread.join(timeout=10.0)
     assert not probe_thread.is_alive()
     assert probe_outcome.get("available") is False
+
+
+# --- Codex #213 fix-pass wave 10 (red first; fixes land after) ------------
+
+
+def test_stopped_run_refuses_control_while_read_backend_alive_after_mark_expiry(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Codex #213 wave 10, P1 4786068858: the stop-mark expired
+    # unconditionally after 600 s even while a read-created backend for
+    # the run still existed, so a later control call dispatched input
+    # for a stopped run. The mark must live while a run-bound backend
+    # (or pending spawn) exists — the process-service rule.
+    monkeypatch.setattr("host_bridge.desktop.STOPPED_RUN_MARK_TTL_S", 0.0)
+    _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    service.stop_run("owner", "run-1")
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+    assert not [call for call in fake.calls if call[0] == "click_element"]
+
+
+def test_stopped_run_refuses_control_after_backend_reaped_by_another_run(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Same finding, second variant: the backend is reaped as idle by
+    # ANOTHER run's fetch, so no run-bound resource remains at control
+    # time — the mark must still refuse for a full TTL after the last
+    # resource disappeared (mirror of the process service: the mark
+    # lives until TTL after the last record is gone).
+    monkeypatch.setattr("host_bridge.desktop.STOPPED_RUN_MARK_TTL_S", 5.0)
+    monkeypatch.setattr("host_bridge.desktop.BACKEND_IDLE_TTL_S", 2.0)
+    _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    service.stop_run("owner", "run-1")
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    time.sleep(2.5)
+    # Another run's fetch reaps run-1's idle backend (no backend for
+    # run-2, so the no-backend branch runs the reap).
+    _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID}, run_id="run-2")
+    time.sleep(2.6)
+    # Original mark expiry (stop + 5 s) has passed; the reap refreshed
+    # it, so the control call must still refuse instead of spawning a
+    # fresh backend for the stopped run.
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+    assert not [call for call in fake.calls if call[0] == "click_element"]
+
+
+def test_screenshots_dir_on_nested_mount_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 10, P2 4786068872: screenshots_dir was validated
+    # by path prefixes only — a nested mount under it (here at the
+    # desktop-screenshots subdir) passed config, although an ordinary
+    # host write would refuse it. The directory must go through the
+    # same mount-aware mutation policy (DesktopPathSecurity, mutation +
+    # includes_descendants).
+    work = tmp_path / "work"
+    shots = (work / "shots").resolve()
+    registry = _desktop_registry(tmp_path)
+    bindings = [(shots / "desktop-screenshots", Path("/tmp/other"))]
+    monkeypatch.setattr("core.desktop_security.read_mount_bindings", lambda: bindings)
+    monkeypatch.setattr("host_bridge.desktop.read_mount_bindings", lambda: bindings, raising=False)
+    with pytest.raises(BridgeConfigError):
+        DesktopConfig.from_raw(
+            _desktop_raw(tmp_path, screenshots_dir=work / "shots"),
+            home=tmp_path,
+            registry=registry,
+        )
+
+
+def test_screenshots_dir_bind_mount_from_deny_source_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding: a bind-mount whose SOURCE is a deny area (here
+    # /root) must refuse even though the mount point itself sits inside
+    # an allowed rw root — writes would land on the deny source.
+    work = tmp_path / "work"
+    shots = (work / "shots").resolve()
+    registry = _desktop_registry(tmp_path)
+    bindings = [(shots, Path("/root/secret"))]
+    monkeypatch.setattr("core.desktop_security.read_mount_bindings", lambda: bindings)
+    monkeypatch.setattr("host_bridge.desktop.read_mount_bindings", lambda: bindings, raising=False)
+    with pytest.raises(BridgeConfigError) as excinfo:
+        DesktopConfig.from_raw(
+            _desktop_raw(tmp_path, screenshots_dir=work / "shots"),
+            home=tmp_path,
+            registry=registry,
+        )
+    assert "mount" in str(excinfo.value).lower()
+
+
+def test_screenshots_dir_bind_mount_from_checkout_source_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding: a bind-mount whose source is inside a SlavikAI
+    # checkout must refuse — the ancestor-walk checkout check cannot
+    # see a mount source, so the source itself is checked.
+    work = tmp_path / "work"
+    shots = (work / "shots").resolve()
+    checkout = tmp_path / "Slavikai"
+    (checkout / "host_bridge").mkdir(parents=True)
+    (checkout / "host_bridge" / "daemon.py").write_text("")
+    (checkout / "docs").mkdir(parents=True)
+    (checkout / "docs" / "runtime_contract_claims.json").write_text("{}")
+    registry = _desktop_registry(tmp_path)
+    bindings = [(shots, checkout / "secret")]
+    monkeypatch.setattr("core.desktop_security.read_mount_bindings", lambda: bindings)
+    monkeypatch.setattr("host_bridge.desktop.read_mount_bindings", lambda: bindings, raising=False)
+    with pytest.raises(BridgeConfigError) as excinfo:
+        DesktopConfig.from_raw(
+            _desktop_raw(tmp_path, screenshots_dir=work / "shots"),
+            home=tmp_path,
+            registry=registry,
+        )
+    assert "checkout" in str(excinfo.value).lower()
+
+
+def test_store_screenshot_refuses_mount_appearing_after_start(
+    service: HostDesktopService,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Same finding, write path: a mount appearing AFTER daemon start
+    # (config was clean) must still refuse the write — the mount
+    # topology is re-validated on every screenshot store, not only at
+    # config load. Here the screenshots subdir itself becomes a bind
+    # mount from a deny source.
+    shots = service.config.screenshots_dir.resolve()
+    bindings = [(shots / "desktop-screenshots", Path("/root/secret"))]
+    monkeypatch.setattr("core.desktop_security.read_mount_bindings", lambda: bindings)
+    monkeypatch.setattr("host_bridge.desktop.read_mount_bindings", lambda: bindings, raising=False)
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "screenshot_failed"
+    assert not list((shots / "desktop-screenshots").glob("*.jpg"))
+
+
+def test_cancelled_call_after_shutdown_spawns_no_backend(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Codex #213 wave 10, P2 4786068880: the recovery backend spawned by
+    # _best_effort_observe had no _closed check — a cancelled call
+    # recorded after shutdown() spawned a CUL process nothing tracked.
+    # After close the observation must be recorded as an error, with no
+    # spawn at all.
+    service.shutdown()
+    assert fake.spawn_count == 0
+    service._record_cancelled_call(
+        "host.desktop.click_at",
+        {"window_id": 1, "app_id": EDITOR_APP_ID},
+        "owner",
+        "run-1",
+    )
+    assert fake.spawn_count == 0
+    health = service.health(principal_id="owner")
+    observations = health["unverified_observations"]
+    assert len(observations) == 1  # type: ignore[arg-type]
+    observed = observations[0]["observed"]  # type: ignore[index]
+    assert observed["error"]  # type: ignore[index]
+
+
+def test_recovery_backend_stopped_by_shutdown_racing_observation(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, wayland: None
+) -> None:
+    # Same finding, race half: a recovery backend mid-observation when
+    # shutdown() lands must be stopped BY shutdown() — the service must
+    # not return from shutdown() while a CUL process it spawned is
+    # still alive. The transient backend is registered under the lock
+    # (like _doctor_backend) so shutdown() can see it.
+    created: list[FakeBackend] = []
+
+    def factory() -> FakeBackend:
+        backend = FakeBackend()
+        created.append(backend)
+        return backend
+
+    svc = HostDesktopService(config, backend_factory=factory, effect_emitter=EffectEmitter())
+    orig_get_app_state = FakeBackend.get_app_state
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_get_app_state(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        started.set()
+        assert release.wait(timeout=10.0), "recovery get_app_state was never released"
+        return orig_get_app_state(self, *args, **kwargs)
+
+    monkeypatch.setattr(FakeBackend, "get_app_state", slow_get_app_state)
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            svc._record_cancelled_call(
+                "host.desktop.click_at",
+                {"window_id": 1, "app_id": EDITOR_APP_ID},
+                "owner",
+                "run-1",
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert started.wait(timeout=10.0), "recovery observation never started"
+    svc.shutdown()
+    # shutdown() itself stopped the in-flight recovery backend — not
+    # just the finally in _best_effort_observe (which runs only after
+    # release, below).
+    assert len(created) == 1
+    assert created[0].stopped is True
+    release.set()
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+
+
+def test_click_at_refuses_frame_expiring_during_pre_dispatch(
+    scoped_service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Codex #213 wave 10, P2 4786068901: the screenshot TTL was checked
+    # exactly once, before _pre_dispatch — indicator quiescence alone
+    # can take up to 10 s, so dispatch could happen past TTL. The TTL
+    # is re-checked immediately before backend.click_at.
+    monkeypatch.setattr("host_bridge.desktop.SCREENSHOT_TTL_S", 1.0)
+    meta = _screenshot(scoped_service, full_screen=True)
+    sid = str(meta["screenshot_id"])
+    scoped_service._screenshots[sid].created_at_mono = time.monotonic() - 0.8
+    orig_get_app_state = fake.get_app_state
+
+    def slow_get_app_state(*args, **kwargs):  # type: ignore[no-untyped-def]
+        time.sleep(0.5)
+        return orig_get_app_state(*args, **kwargs)
+
+    monkeypatch.setattr(fake, "get_app_state", slow_get_app_state)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": sid, "x": 10, "y": 10},
+        )
+        == "stale_screenshot"
+    )
+    assert not [call for call in fake.calls if call[0] == "click_at"]
+
+
+def test_click_at_refuses_frame_evicted_by_parallel_screenshot(
+    scoped_service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Same finding, parallel-delete half: a parallel screenshot() can
+    # evict the in-flight frame from the registry (32-cap) while
+    # click_at holds only the stale meta. The dispatch-time re-check
+    # must see the id is gone and refuse instead of clicking on a
+    # deleted frame.
+    meta = _screenshot(scoped_service, full_screen=True)
+    sid = str(meta["screenshot_id"])
+    orig_get_app_state = fake.get_app_state
+    fired: list[bool] = []
+
+    def evicting_get_app_state(*args, **kwargs):  # type: ignore[no-untyped-def]
+        if not fired:
+            fired.append(True)
+            for _ in range(32):
+                _screenshot(scoped_service, full_screen=True)
+        return orig_get_app_state(*args, **kwargs)
+
+    monkeypatch.setattr(fake, "get_app_state", evicting_get_app_state)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": sid, "x": 10, "y": 10},
+        )
+        == "stale_screenshot"
+    )
+    assert not [call for call in fake.calls if call[0] == "click_at"]

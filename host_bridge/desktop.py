@@ -74,6 +74,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Protocol
 
+from core.desktop_security import DesktopPathSecurity
 from host_bridge.effect import EffectEmitter
 from host_bridge.fs import (
     CancelToken,
@@ -92,6 +93,7 @@ from host_bridge.protocol import (
     BridgeProtocolError,
     RequestTimeoutError,
 )
+from shared.sandbox import read_mount_bindings, source_mount_root
 
 if typing.TYPE_CHECKING:  # typing only; avoids a runtime import cycle (desktop <- daemon)
     pass
@@ -394,6 +396,11 @@ class DesktopConfig:
     # land on the file even when screenshots_dir is a subdirectory of
     # the root (Codex #213 wave 2, P1 4764782007).
     screenshots_root_path: Path | None = None
+    # Home the config was validated against (set by ``from_raw``; None
+    # only for directly-constructed configs in tests). The mount-aware
+    # screenshots-dir check needs it for the credential / protected
+    # prefixes (Codex #213 wave 10, P2 4786068872).
+    home: Path | None = None
     client_name: str = DESKTOP_CLIENT_NAME
     allow_full_desktop_capture: bool = False
     elevation_app_ids: tuple[str, ...] = DEFAULT_ELEVATION_APP_IDS
@@ -521,6 +528,18 @@ class DesktopConfig:
                     "inside a SlavikAI checkout: "
                     f"{screenshots_dir} is under checkout {ancestor}"
                 )
+        # Codex #213 wave 10, P2 4786068872: the prefix checks above
+        # cannot see a nested mount — run the directory through the
+        # same mount-aware mutation policy HostFsService enforces
+        # (DesktopPathSecurity: nested mounts under the dir, and a
+        # bind-mount source in a deny area or a checkout, are refused).
+        try:
+            _check_screenshots_dir_mounts(screenshots_dir, home=home)
+        except (PermissionError, ValueError) as exc:
+            raise BridgeConfigError(
+                "host bridge config desktop.screenshots_dir fails the "
+                f"mount-aware mutation policy: {exc}"
+            ) from exc
         client_name = raw.get("client_name", DESKTOP_CLIENT_NAME)
         if not isinstance(client_name, str) or not client_name.strip():
             raise BridgeConfigError(
@@ -550,6 +569,7 @@ class DesktopConfig:
             screenshots_dir=screenshots_dir,
             screenshots_root_id=screenshots_root_id,
             screenshots_root_path=screenshots_root.path,
+            home=home,
             client_name=str(client_name.strip()),
             allow_full_desktop_capture=bool(allow_full),
             elevation_app_ids=tuple(
@@ -561,6 +581,39 @@ class DesktopConfig:
                 )
             ),
         )
+
+
+def _check_screenshots_dir_mounts(screenshots_dir: Path, *, home: Path | None) -> None:
+    """Mount-aware mutation-policy check for the screenshots dir.
+
+    Codex #213 wave 10, P2 4786068872: path-prefix validation cannot
+    see a nested mount — a screenshots dir inside an allowed rw root
+    could sit on a bind mount whose source is a deny area (or another
+    checkout), and desktop writes bypass the mount-aware policy every
+    other host write goes through (HostFsService._open_dirs,
+    DesktopPathSecurity.resolve). Run the directory through that same
+    policy: nested mounts under it are refused, and a bind-mount source
+    classified deny (or inside a SlavikAI checkout) is refused.
+
+    Raises PermissionError / ValueError; callers map to BridgeConfigError
+    (config load) or DesktopError("screenshot_failed") (write path).
+    """
+    security = DesktopPathSecurity(home=home)
+    security.require_not_denied(str(screenshots_dir), mutation=True, includes_descendants=True)
+    # The bind-mount SOURCE is not covered by the ancestor walk in
+    # from_raw: a source inside a SlavikAI checkout must refuse too.
+    try:
+        mounts = read_mount_bindings()
+    except (OSError, ValueError) as exc:
+        raise PermissionError(f"mount topology unavailable for {screenshots_dir}: {exc}") from exc
+    source = source_mount_root(screenshots_dir.resolve(), mounts)
+    if source is not None:
+        for ancestor in (source, *source.parents):
+            if is_slavikai_checkout(ancestor):
+                raise PermissionError(
+                    f"screenshots dir {screenshots_dir} is a bind mount "
+                    f"from a SlavikAI checkout: {source} is under checkout {ancestor}"
+                )
 
 
 def _root_id_for_path(registry: RootsRegistry, path: Path) -> str | None:
@@ -1275,6 +1328,13 @@ class HostDesktopService:
         # shutdown() takes it from here instead — otherwise the probe
         # outlives shutdown and the daemon exit orphans it.
         self._doctor_backend: DesktopBackend | None = None
+        # Transient recovery backends (Codex #213 wave 10,
+        # P2 4786068880): _best_effort_observe spawns one per cancelled
+        # call; like _doctor_backend they are not in _backends, so
+        # shutdown() takes them from here instead — otherwise a
+        # shutdown racing the abandoned worker returns while a CUL
+        # process is still alive.
+        self._recovery_backends: set[DesktopBackend] = set()
         # Cancelled-but-possibly-sent calls (U7 rev.2): the daemon
         # answers request_timeout and closes the connection before the
         # best-effort re-observe finishes, so the observed state is
@@ -1472,6 +1532,13 @@ class HostDesktopService:
                 del self._backends[run_key]
                 self._backend_last_used.pop(run_key, None)
                 victims.append(backend)
+                # Codex #213 wave 10, P1 4786068858: the reap removes
+                # the last run-bound resource of a stopped run — the
+                # mark must outlive it by a full TTL (process-service
+                # rule), or a control call after the original expiry
+                # would spawn a fresh backend for the stopped run.
+                if run_key in self._stopped_runs:
+                    self._stopped_runs[run_key] = now + STOPPED_RUN_MARK_TTL_S
         return victims
 
     def _evict_lru_backend_locked(self) -> DesktopBackend | None:
@@ -1495,6 +1562,12 @@ class HostDesktopService:
             return None
         backend = self._backends.pop(oldest_key, None)
         self._backend_last_used.pop(oldest_key, None)
+        # Codex #213 wave 10, P1 4786068858: as in the idle reap above —
+        # evicting the last run-bound resource of a stopped run refreshes
+        # its mark by a full TTL instead of letting the original expiry
+        # admit a fresh backend for the stopped run.
+        if oldest_key in self._stopped_runs:
+            self._stopped_runs[oldest_key] = now + STOPPED_RUN_MARK_TTL_S
         return backend
 
     def stop_run(self, principal_id: str | None, run_id: str | None) -> dict[str, object] | None:
@@ -1529,6 +1602,11 @@ class HostDesktopService:
             # for the probe's deadline).
             doctor_backend = self._doctor_backend
             self._doctor_backend = None
+            # Codex #213 wave 10, P2 4786068880: same for the recovery
+            # backends (see _best_effort_observe) — a shutdown racing
+            # an abandoned worker must stop them too.
+            recovery_backends = list(self._recovery_backends)
+            self._recovery_backends.clear()
             inflight = self._doctor_inflight
             if inflight is not None:
                 inflight[0].set()
@@ -1548,6 +1626,11 @@ class HostDesktopService:
                 doctor_backend.stop()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
+        for backend in recovery_backends:
+            try:
+                backend.stop()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
         for meta in screenshots:
             self._delete_screenshot_file(meta)
 
@@ -1556,11 +1639,26 @@ class HostDesktopService:
             return self._is_run_stopped_locked((principal_id, run_id))
 
     def _is_run_stopped_locked(self, run_key: tuple[str | None, str | None]) -> bool:
-        """Stopped-mark check; caller must hold ``self._lock``."""
+        """Stopped-mark check; caller must hold ``self._lock``.
+
+        Codex #213 wave 10, P1 4786068858: the mark is the ONLY control
+        gate for a stopped run, and it expired unconditionally after
+        STOPPED_RUN_MARK_TTL_S — even while a read-created backend for
+        the run still existed (reads keep working on a stopped run by
+        design), so a later control call dispatched input for a stopped
+        run. Mirror the process service (_prune_stopped_marks_locked):
+        the mark is dropped only when no run-bound resource remains —
+        a live backend or a pending spawn for the run keeps it (and the
+        reap/evict paths refresh the expiry when they drop such a
+        backend, so the mark then lives a full TTL after the last
+        resource disappeared).
+        """
         expiry = self._stopped_runs.get(run_key)
         if expiry is None:
             return False
         if time.monotonic() > expiry:
+            if run_key in self._backends or run_key in self._pending_spawns:
+                return True
             del self._stopped_runs[run_key]
             return False
         return True
@@ -2064,10 +2162,44 @@ class HostDesktopService:
         fresh short token and a transient backend (never the run's —
         it is dead). Metadata-only; failures are recorded, never raised."""
         token = CancelToken(deadline=time.monotonic() + 10.0, request_id=None)
+        closed_record: dict[str, object] = {
+            "window_id": window_id,
+            "app_id": app_id,
+            "focused": None,
+            "snapshot_id": None,
+            "error": "desktop service is shut down; no new backend is started",
+        }
         backend: DesktopBackend | None = None
         try:
+            # Codex #213 wave 10, P2 4786068880: no new backend after
+            # close — a cancelled call recorded after shutdown() must
+            # not spawn a CUL process nothing tracks. The check is
+            # under the lock; the spawn itself stays outside it
+            # (wave-3 rule: spawn takes up to 30 s).
+            with self._lock:
+                if self._closed:
+                    return closed_record
             backend = self._backend_factory()
+            # Register the transient backend before spawning so
+            # shutdown() can stop it if it lands mid-observation
+            # (same discipline as _doctor_backend); removed in the
+            # finally below.
+            with self._lock:
+                if self._closed:
+                    return closed_record
+                self._recovery_backends.add(backend)
             backend.spawn(for_read=True)
+            # The spawn ran after the check: a shutdown may have landed
+            # between them (stop() on the unspawned backend is a no-op,
+            # and spawn() after stop() restarts) — re-check before the
+            # observe leg, and stop the just-spawned backend at once.
+            with self._lock:
+                closed_after_spawn = self._closed
+                if closed_after_spawn:
+                    self._recovery_backends.discard(backend)
+            if closed_after_spawn:
+                backend.stop()
+                return closed_record
             state = backend.get_app_state(app_id=app_id, window_id=window_id, token=token)
             state_window = state.get("window")
             if isinstance(state_window, WindowInfo):
@@ -2093,6 +2225,8 @@ class HostDesktopService:
             }
         finally:
             if backend is not None:
+                with self._lock:
+                    self._recovery_backends.discard(backend)
                 try:
                     backend.stop()
                 except Exception:  # noqa: BLE001 - best-effort cleanup
@@ -2394,6 +2528,16 @@ class HostDesktopService:
         path = (self.config.screenshots_dir / relative).resolve()
         if not path.is_relative_to(self.config.screenshots_dir):
             raise DesktopError("screenshot_failed", "screenshot path escaped the screenshots dir")
+        # Codex #213 wave 10, P2 4786068872: mounts can appear AFTER
+        # daemon start (the config is loaded once) — re-validate the
+        # mount topology on every write, not only at config load.
+        try:
+            _check_screenshots_dir_mounts(path.parent, home=self.config.home)
+        except (PermissionError, ValueError) as exc:
+            raise DesktopError(
+                "screenshot_failed",
+                f"screenshots dir fails the mount-aware mutation policy: {exc}",
+            ) from exc
         # Codex #213 wave 3, P2 4765426218: private modes regardless of
         # the daemon's umask (022 would otherwise leave 0755/0644,
         # readable by any local user). mkdir's mode is masked by umask,
@@ -3668,11 +3812,20 @@ class HostDesktopService:
             window_id=window.window_id,
             app_id=window.app_id,
         )
+
+        # Codex #213 wave 10, P2 4786068901: the frame TTL is
+        # re-checked immediately before dispatch, inside the sampled
+        # call — the first check ran before _pre_dispatch + indicator
+        # quiescence (up to 10 s), and a parallel screenshot() can
+        # evict the frame from the registry mid-call. A stale or
+        # evicted frame refuses here, before any input is sent.
+        def _dispatch_click_at() -> dict[str, object]:
+            self._screenshot_meta(screenshot_id)
+            return backend.click_at(x=screen_x, y=screen_y, window_id=window.window_id, token=token)
+
         result, indicator_observed = self._run_with_indicator_sampling(
             backend,
-            lambda: backend.click_at(
-                x=screen_x, y=screen_y, window_id=window.window_id, token=token
-            ),
+            _dispatch_click_at,
             token,
             op="click",
             baseline=baseline,
@@ -4455,6 +4608,16 @@ def build_desktop_service(
     if config is None:
         return None
     _check_binary(config)
+    # Codex #213 wave 10, P2 4786068872: same mount check as
+    # from_raw, re-run here so a mount appearing between config load
+    # and the first mkdir is still refused at startup.
+    try:
+        _check_screenshots_dir_mounts(config.screenshots_dir, home=config.home)
+    except (PermissionError, ValueError) as exc:
+        raise BridgeConfigError(
+            "host bridge config desktop.screenshots_dir fails the "
+            f"mount-aware mutation policy: {exc}"
+        ) from exc
     # Codex #213 wave 3, P2 4765426218: 0700 — mkdir's mode is masked
     # by umask (022 would leave 0755).
     config.screenshots_dir.mkdir(parents=True, exist_ok=True)
