@@ -1703,13 +1703,18 @@ class HostDesktopService:
         )
 
     def _run_tx_lock(self, principal_id: str | None, run_id: str | None) -> threading.Lock:
-        """Per-run transaction lock (Codex #213 wave 7, P1 4782114055).
+        """Per-run transaction lock (Codex #213 wave 7, P1 4782114055;
+        extended to ALL control branches by the DOT F1 remainder
+        fix-pass, 2026-12-03).
 
         Created lazily under ``self._lock``; the returned lock is held
-        for the whole focus-addressed control transaction, so the
-        pre-dispatch check cannot go stale between the check and the
-        dispatch. Never held while taking ``self._lock`` (the fetch
-        above releases it first), and never taken by the stop path.
+        for the whole focus-addressed control transaction — from the
+        pre-dispatch check through dispatch — for EVERY focus-changing
+        control branch (activate_window, click, click_at, set_text,
+        type_text_focused, press_key), so no control op of the same run
+        can interleave and stale another's pre-dispatch focus/password
+        check. Never held while taking ``self._lock`` (the fetch above
+        releases it first), and never taken by the stop path.
         """
         with self._lock:
             lock = self._run_tx_locks.get((principal_id, run_id))
@@ -1728,39 +1733,49 @@ class HostDesktopService:
         principal_id: str | None,
         run_id: str | None,
     ) -> dict[str, object]:
-        if capability == "host.desktop.activate_window":
-            return self.activate_window(
-                params, request_id, token, principal_id=principal_id, run_id=run_id
-            )
-        if capability == "host.desktop.click":
-            return self.click(params, request_id, token, principal_id=principal_id, run_id=run_id)
-        if capability == "host.desktop.click_at":
-            return self.click_at(
-                params, request_id, token, principal_id=principal_id, run_id=run_id
-            )
-        if capability == "host.desktop.set_text":
-            return self.set_text(
-                params, request_id, token, principal_id=principal_id, run_id=run_id
-            )
-        if capability == "host.desktop.type_text_focused":
-            # Codex #213 wave 7, P1 4782114055: serialize the whole
-            # transaction for this run (see _run_tx_lock) — the
-            # pre-dispatch password/focus check must not go stale
-            # between the check and the dispatch.
-            with self._run_tx_lock(principal_id, run_id):
+        # DOT [FINDING] P1 2026-12-03 11:50:46, remainder of Codex #213
+        # wave 7 P1 4782114055: serializing only type_text_focused +
+        # press_key left the other focus-changing branches —
+        # activate_window, click, click_at, set_text — free to
+        # interleave with a type_text_focused transaction of the same
+        # run and stale its pre-dispatch focus/password check. ONE rule
+        # covers them all: every control branch runs whole, from the
+        # pre-dispatch check through dispatch, under this run's
+        # transaction lock (see _run_tx_lock). The per-branch lock
+        # wrapping is gone — threading.Lock is not re-entrant, so a
+        # second acquisition by the same thread would deadlock. STOP
+        # never waits on it: the stopped-check stays outside the lock
+        # (_pre_dispatch / _is_run_stopped use self._lock only).
+        with self._run_tx_lock(principal_id, run_id):
+            if capability == "host.desktop.activate_window":
+                return self.activate_window(
+                    params, request_id, token, principal_id=principal_id, run_id=run_id
+                )
+            if capability == "host.desktop.click":
+                return self.click(
+                    params, request_id, token, principal_id=principal_id, run_id=run_id
+                )
+            if capability == "host.desktop.click_at":
+                return self.click_at(
+                    params, request_id, token, principal_id=principal_id, run_id=run_id
+                )
+            if capability == "host.desktop.set_text":
+                return self.set_text(
+                    params, request_id, token, principal_id=principal_id, run_id=run_id
+                )
+            if capability == "host.desktop.type_text_focused":
                 return self.type_text_focused(
                     params, request_id, token, principal_id=principal_id, run_id=run_id
                 )
-        if capability == "host.desktop.press_key":
-            with self._run_tx_lock(principal_id, run_id):
+            if capability == "host.desktop.press_key":
                 return self.press_key(
                     params, request_id, token, principal_id=principal_id, run_id=run_id
                 )
-        raise BridgeProtocolError(
-            "unknown_capability",
-            f"desktop capability is unknown: {capability}",
-            request_id=request_id,
-        )
+            raise BridgeProtocolError(
+                "unknown_capability",
+                f"desktop capability is unknown: {capability}",
+                request_id=request_id,
+            )
 
     def _record_cancelled_call(
         self,

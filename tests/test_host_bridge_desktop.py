@@ -2368,6 +2368,348 @@ def test_focus_addressed_ops_serialize_per_run(
     assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
 
 
+def test_click_serializes_with_type_text_focused_per_run(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT remainder of Codex #213 wave 7, P1 4782114055 (DOT finding
+    # 2026-12-03 11:50:46): wave 7 serialized only type_text_focused +
+    # press_key. A semantic click in flight can move focus to a password
+    # field just the same — a type_text_focused that passed its
+    # pre-dispatch check on the normal field must not dispatch after
+    # that. One serialization rule must cover ALL control branches of
+    # one run, whichever runs first.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    snapshot_id = observed["snapshot_id"]
+    fake.after_action_tree = _tree_nodes(password_focused=True)
+    fake.block_on = threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def run_click() -> None:
+        try:
+            outcomes["click"] = _call(
+                service,
+                "host.desktop.click",
+                {"snapshot_id": snapshot_id, "element_index": 5},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["click_error"] = exc
+
+    def run_type() -> None:
+        try:
+            outcomes["type"] = _call(
+                service,
+                "host.desktop.type_text_focused",
+                {"window_id": 1, "text": "should-not-type"},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["type_error"] = exc
+
+    click_thread = threading.Thread(target=run_click, daemon=True)
+    click_thread.start()
+    deadline = time.monotonic() + 5.0
+    while not any(entry[0] == "click_element" for entry in fake.calls):
+        assert time.monotonic() < deadline, "click never reached dispatch"
+        time.sleep(0.05)
+    reads_before = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    # The click is in flight (blocked in dispatch). Start the type call:
+    # without one serialization rule for all branches it runs its
+    # pre-dispatch check NOW, while the click is still in flight — and
+    # then dispatches into the password field once the click lands.
+    type_thread = threading.Thread(target=run_type, daemon=True)
+    type_thread.start()
+    time.sleep(0.5)
+    pre_dispatch_reads = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    assert pre_dispatch_reads == reads_before, (
+        "type_text_focused ran its pre-dispatch check while the click "
+        f"transaction was in flight ({pre_dispatch_reads} get_app_state calls, "
+        f"expected {reads_before})"
+    )
+    fake.block_on.set()
+    click_thread.join(timeout=20.0)
+    type_thread.join(timeout=20.0)
+    assert not click_thread.is_alive()
+    assert not type_thread.is_alive()
+    click_result = outcomes.get("click")
+    assert isinstance(click_result, dict)
+    assert click_result["verified"] is True
+    type_error = outcomes.get("type_error")
+    assert isinstance(type_error, BridgeProtocolError)
+    assert type_error.code == "password_field"
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_activate_window_serializes_with_type_text_focused_per_run(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same class as the click remainder (DOT finding 2026-12-03
+    # 11:50:46): activate_window changes the focused window by
+    # definition, so it must serialize against type_text_focused of the
+    # same run — otherwise the type call's pre-dispatch check reads the
+    # old window's tree and dispatches after the focus moved.
+    fake.after_action_tree = _tree_nodes(password_focused=True)
+    fake.block_on = threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def run_activate() -> None:
+        try:
+            outcomes["activate"] = _call(
+                service,
+                "host.desktop.activate_window",
+                {"window_id": 1},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["activate_error"] = exc
+
+    def run_type() -> None:
+        try:
+            outcomes["type"] = _call(
+                service,
+                "host.desktop.type_text_focused",
+                {"window_id": 1, "text": "should-not-type"},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["type_error"] = exc
+
+    activate_thread = threading.Thread(target=run_activate, daemon=True)
+    activate_thread.start()
+    deadline = time.monotonic() + 5.0
+    while not any(entry[0] == "activate_window" for entry in fake.calls):
+        assert time.monotonic() < deadline, "activate_window never reached dispatch"
+        time.sleep(0.05)
+    reads_before = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    type_thread = threading.Thread(target=run_type, daemon=True)
+    type_thread.start()
+    time.sleep(0.5)
+    pre_dispatch_reads = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    assert pre_dispatch_reads == reads_before, (
+        "type_text_focused ran its pre-dispatch check while the "
+        "activate_window transaction was in flight "
+        f"({pre_dispatch_reads} get_app_state calls, expected {reads_before})"
+    )
+    fake.block_on.set()
+    activate_thread.join(timeout=20.0)
+    type_thread.join(timeout=20.0)
+    assert not activate_thread.is_alive()
+    assert not type_thread.is_alive()
+    activate_result = outcomes.get("activate")
+    assert isinstance(activate_result, dict)
+    assert activate_result["verified"] is True
+    type_error = outcomes.get("type_error")
+    assert isinstance(type_error, BridgeProtocolError)
+    assert type_error.code == "password_field"
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_set_text_serializes_with_type_text_focused_per_run(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same class (DOT finding 2026-12-03 11:50:46): set_text writes
+    # through AT-SPI at its target element, which can take focus — it
+    # must serialize against type_text_focused of the same run, or the
+    # type call's focused-node check goes stale the same way.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    snapshot_id = observed["snapshot_id"]
+    fake.after_action_tree = _tree_nodes(password_focused=True)
+    fake.block_on = threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def run_set_text() -> None:
+        try:
+            outcomes["set_text"] = _call(
+                service,
+                "host.desktop.set_text",
+                {"snapshot_id": snapshot_id, "element_index": 5, "text": "new"},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["set_text_error"] = exc
+
+    def run_type() -> None:
+        try:
+            outcomes["type"] = _call(
+                service,
+                "host.desktop.type_text_focused",
+                {"window_id": 1, "text": "should-not-type"},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["type_error"] = exc
+
+    set_text_thread = threading.Thread(target=run_set_text, daemon=True)
+    set_text_thread.start()
+    deadline = time.monotonic() + 5.0
+    while not any(entry[0] == "set_value" for entry in fake.calls):
+        assert time.monotonic() < deadline, "set_text never reached dispatch"
+        time.sleep(0.05)
+    reads_before = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    type_thread = threading.Thread(target=run_type, daemon=True)
+    type_thread.start()
+    time.sleep(0.5)
+    pre_dispatch_reads = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    assert pre_dispatch_reads == reads_before, (
+        "type_text_focused ran its pre-dispatch check while the set_text "
+        f"transaction was in flight ({pre_dispatch_reads} get_app_state calls, "
+        f"expected {reads_before})"
+    )
+    fake.block_on.set()
+    set_text_thread.join(timeout=20.0)
+    type_thread.join(timeout=20.0)
+    assert not set_text_thread.is_alive()
+    assert not type_thread.is_alive()
+    # set_text itself completes (unverified: the post-action tree is the
+    # password tree, so its text expectation cannot match) — the point
+    # is the type call never dispatched while it was in flight.
+    assert isinstance(outcomes.get("set_text"), dict)
+    type_error = outcomes.get("type_error")
+    assert isinstance(type_error, BridgeProtocolError)
+    assert type_error.code == "password_field"
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_click_at_serializes_with_type_text_focused_per_run(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same class (DOT finding 2026-12-03 11:50:46): a coordinate click
+    # in flight can land on — and focus — a password field, so it must
+    # serialize against type_text_focused of the same run.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.after_action_tree = _tree_nodes(password_focused=True)
+    fake.block_on = threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def run_click_at() -> None:
+        try:
+            outcomes["click_at"] = _call(
+                scoped_service,
+                "host.desktop.click_at",
+                {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["click_at_error"] = exc
+
+    def run_type() -> None:
+        try:
+            outcomes["type"] = _call(
+                scoped_service,
+                "host.desktop.type_text_focused",
+                {"window_id": 1, "text": "should-not-type"},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["type_error"] = exc
+
+    click_at_thread = threading.Thread(target=run_click_at, daemon=True)
+    click_at_thread.start()
+    deadline = time.monotonic() + 5.0
+    while not any(entry[0] == "click_at" for entry in fake.calls):
+        assert time.monotonic() < deadline, "click_at never reached dispatch"
+        time.sleep(0.05)
+    reads_before = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    type_thread = threading.Thread(target=run_type, daemon=True)
+    type_thread.start()
+    time.sleep(0.5)
+    pre_dispatch_reads = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    assert pre_dispatch_reads == reads_before, (
+        "type_text_focused ran its pre-dispatch check while the click_at "
+        f"transaction was in flight ({pre_dispatch_reads} get_app_state calls, "
+        f"expected {reads_before})"
+    )
+    fake.block_on.set()
+    click_at_thread.join(timeout=20.0)
+    type_thread.join(timeout=20.0)
+    assert not click_at_thread.is_alive()
+    assert not type_thread.is_alive()
+    # click_at itself completes (unverified: the post-action tree is the
+    # password tree, so nothing under the point confirms it) — the point
+    # is the type call never dispatched while it was in flight.
+    assert isinstance(outcomes.get("click_at"), dict)
+    type_error = outcomes.get("type_error")
+    assert isinstance(type_error, BridgeProtocolError)
+    assert type_error.code == "password_field"
+    assert not any(entry[0] == "type_text_focused" for entry in fake.calls)
+
+
+def test_control_serialization_is_per_run_not_global(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Guard against the over-correction: the transaction lock is per
+    # (principal, run) — a control call of a DIFFERENT run must not
+    # wait for an in-flight transaction of this run. Two runs proceed
+    # independently; only the same run serializes.
+    # The two runs use DIFFERENT ops (press_key vs activate_window):
+    # two concurrent calls of the SAME op would trip the F6 stale
+    # same-op pill quiesce in _check_indicator (the in-flight call's
+    # pill shows this op's tool), which is unrelated to serialization
+    # and would mask the independence being tested. Both ops dispatch
+    # on window_id only — a click would carry a snapshot_id, and the
+    # fake refuses a click whose snapshot a later get_app_state
+    # replaced, which is a fake strictness, not a serialization
+    # failure. The press_key confirms at once because its target
+    # vanishes from the post-action tree; activate_window re-observes
+    # with check=True, so it confirms at once too.
+    fake.after_action_tree = _tree_nodes(password_focused=True)
+    fake.block_on = threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def run_first() -> None:
+        try:
+            outcomes["run-1"] = _call(
+                service,
+                "host.desktop.press_key",
+                {"window_id": 1, "key": "Left"},
+                run_id="run-1",
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["run-1_error"] = exc
+
+    def run_second() -> None:
+        try:
+            outcomes["run-2"] = _call(
+                service,
+                "host.desktop.activate_window",
+                {"window_id": 1},
+                run_id="run-2",
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes["run-2_error"] = exc
+
+    first_thread = threading.Thread(target=run_first, daemon=True)
+    first_thread.start()
+    deadline = time.monotonic() + 5.0
+    while not any(entry[0] == "press_key" for entry in fake.calls):
+        assert time.monotonic() < deadline, "first press_key never reached dispatch"
+        time.sleep(0.05)
+    reads_before = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    # Wait past one 0.5 s sampler poll before starting the second run:
+    # the fake holds a single indicator slot, and the second op's pill
+    # would overwrite the first op's — the first call's sampler must
+    # observe its own pill first, or the first call ends unverified
+    # (a fake artifact, not a serialization failure).
+    time.sleep(0.75)
+    second_thread = threading.Thread(target=run_second, daemon=True)
+    second_thread.start()
+    time.sleep(0.5)
+    # The second run's pre-dispatch check must have run while the first
+    # run's transaction was still in flight — and it must have reached
+    # its own dispatch.
+    pre_dispatch_reads = sum(1 for entry in fake.calls if entry[0] == "get_app_state")
+    assert pre_dispatch_reads == reads_before + 1, (
+        "a different run waited on this run's transaction lock "
+        f"({pre_dispatch_reads} get_app_state calls, expected {reads_before + 1})"
+    )
+    assert any(entry[0] == "activate_window" for entry in fake.calls), (
+        "the second run never reached dispatch"
+    )
+    fake.block_on.set()
+    first_thread.join(timeout=20.0)
+    second_thread.join(timeout=20.0)
+    assert not first_thread.is_alive()
+    assert not second_thread.is_alive()
+    first_result = outcomes.get("run-1")
+    assert isinstance(first_result, dict)
+    assert first_result["verified"] is True
+    second_result = outcomes.get("run-2")
+    assert isinstance(second_result, dict)
+    assert second_result["verified"] is True
+
+
 def test_stop_not_blocked_by_in_flight_control_transaction(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
