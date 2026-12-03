@@ -1260,3 +1260,132 @@ def test_observe_records_actual_window_and_tree_size_without_content(
     assert stored.find("TOP-SECRET-TEXT") == -1
     assert stored.find("TOP-SECRET-VALUE") == -1
     assert stored.find("Secret doc title") == -1
+
+
+# --- host.desktop.health result metadata (Codex #213 wave 7, P2 4782114079).
+
+
+def _health_observation(
+    *,
+    op: str = "host.desktop.click_at",
+    run_id: str = "run-1",
+    app_id: str | None = "org.gnome.TextEditor",
+    window_id: int | None = 1,
+    snapshot_id: str | None = "snap-9",
+    error: str | None = None,
+) -> dict[str, object]:
+    observed: dict[str, object] = {
+        "window_id": window_id,
+        "app_id": app_id,
+        "focused": True,
+        "snapshot_id": snapshot_id,
+    }
+    if error is not None:
+        observed["error"] = error
+    return {
+        "op": op,
+        "principal_id": _OWNER,
+        "run_id": run_id,
+        "window_id": window_id,
+        "app_id": app_id,
+        "observed": observed,
+        "at": "2026-12-03T00:00:00+00:00",
+    }
+
+
+def test_health_records_unverified_observations_without_error_text(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    # Codex #213 wave 7, P2 4782114079: health() discloses up to eight
+    # unverified observations (run/app/window + snapshot metadata) and
+    # the read-audit must record which apps and windows were disclosed
+    # — like the other four desktop reads. observed.error is arbitrary
+    # exception text and must never enter the journal; `at` and
+    # principal_id already live in the call record and are not duplicated.
+    outcome = recorder.record_success(
+        capability="host.desktop.health",
+        request_id="req-health-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={
+            "available": True,
+            "unverified_observations": [
+                _health_observation(),
+                _health_observation(
+                    op="host.desktop.press_key",
+                    run_id="run-2",
+                    window_id=2,
+                    snapshot_id=None,
+                    error="SECRET-EXC-TEXT",
+                ),
+            ],
+        },
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    observations = result["observations"]
+    assert isinstance(observations, list)
+    assert observations == [
+        {
+            "op": "host.desktop.click_at",
+            "run_id": "run-1",
+            "app_id": "org.gnome.TextEditor",
+            "window_id": 1,
+            "snapshot_id": "snap-9",
+        },
+        {
+            "op": "host.desktop.press_key",
+            "run_id": "run-2",
+            "app_id": "org.gnome.TextEditor",
+            "window_id": 2,
+        },
+    ]
+    stored = json.dumps(params)
+    assert stored.find("SECRET-EXC-TEXT") == -1
+
+
+def test_health_with_no_observations_records_nothing(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    # Codex #213 wave 7, P2 4782114079: the file's own empty -> None
+    # convention (as in observe) — a health answer with no observations
+    # discloses nothing to audit.
+    outcome = recorder.record_success(
+        capability="host.desktop.health",
+        request_id="req-health-2",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"available": True, "unverified_observations": []},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    assert params.get("result") is None
+
+
+def test_health_observations_capped_at_eight(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    # Codex #213 wave 7, P2 4782114079: the projection caps at 8, matching
+    # health()'s own cap on the records it returns.
+    observations = [_health_observation(run_id=f"run-{i}", window_id=i) for i in range(10)]
+    outcome = recorder.record_success(
+        capability="host.desktop.health",
+        request_id="req-health-3",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"available": True, "unverified_observations": observations},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    projected = result["observations"]
+    assert isinstance(projected, list)
+    assert len(projected) == 8
+    assert projected[0]["run_id"] == "run-0"
+    assert projected[7]["run_id"] == "run-7"

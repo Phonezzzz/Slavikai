@@ -282,6 +282,10 @@ _MAX_PARAM_STRING_CHARS: Final[int] = 4096
 # WindowInfo.to_audit (id/app/client_type/focused) — titles, pids,
 # bounds and tree content never enter the journal.
 _MAX_RESULT_WINDOWS: Final[int] = 32
+# Cap on the health observations the projection records — the same cap
+# health() itself applies to the records it returns, so the projection
+# can never claim more than the call disclosed.
+_MAX_HEALTH_OBSERVATIONS: Final[int] = 8
 _MAX_RESULT_ID_CHARS: Final[int] = 128
 # sanitize_record's default max_bytes (4 KiB) would truncate a
 # projection with two long paths; the whitelist already bounds
@@ -734,6 +738,52 @@ class BridgeEffectRecorder:
             if isinstance(cropped, bool):
                 shot_meta["cropped_to_window"] = cropped
             return shot_meta or None
+        # Codex #213 wave 7, P2 4782114079: health() discloses the
+        # unverified observations it still holds (op/run/app/window +
+        # snapshot metadata). The read-audit must record which apps and
+        # windows were disclosed, like the other four desktop reads.
+        # observed.error is NEVER projected (arbitrary exception text);
+        # `at` and principal_id already live in the call record.
+        # window_id/app_id fall back to the record level when the
+        # observed dict is missing one of them; a record with neither
+        # a string op nor a string run_id is not a disclosure entry
+        # and is skipped.
+        if capability == "host.desktop.health":
+            health_meta: dict[str, JSONValue] = {}
+            records = result.get("unverified_observations")
+            if isinstance(records, list):
+                observations: list[dict[str, JSONValue]] = []
+                for record in records[:_MAX_HEALTH_OBSERVATIONS]:
+                    if not isinstance(record, dict):
+                        continue
+                    op = record.get("op")
+                    run_id = record.get("run_id")
+                    if not isinstance(op, str) or not isinstance(run_id, str):
+                        continue
+                    projected_observation: dict[str, JSONValue] = {
+                        "op": op[:_MAX_RESULT_ID_CHARS],
+                        "run_id": run_id[:_MAX_RESULT_ID_CHARS],
+                    }
+                    observed = record.get("observed")
+                    window_id = record.get("window_id")
+                    if isinstance(observed, dict) and window_id is None:
+                        window_id = observed.get("window_id")
+                    app_id = record.get("app_id")
+                    if isinstance(observed, dict) and app_id is None:
+                        app_id = observed.get("app_id")
+                    if isinstance(app_id, str):
+                        projected_observation["app_id"] = app_id[:_MAX_RESULT_ID_CHARS]
+                    if isinstance(window_id, int) and not isinstance(window_id, bool):
+                        projected_observation["window_id"] = window_id
+                    snapshot_id = None
+                    if isinstance(observed, dict):
+                        snapshot_id = observed.get("snapshot_id")
+                    if isinstance(snapshot_id, str):
+                        projected_observation["snapshot_id"] = snapshot_id[:_MAX_RESULT_ID_CHARS]
+                    observations.append(projected_observation)
+                if observations:
+                    health_meta["observations"] = observations
+            return health_meta or None
         return None
 
     # -- persistence ---------------------------------------------------------

@@ -82,6 +82,8 @@ from host_bridge.fs import (
     _check_params,
     _int_param,
     _str_param,
+    compute_builtin_exclusions,
+    is_slavikai_checkout,
 )
 from host_bridge.protocol import (
     DESKTOP_CONTROL_CAPABILITIES,
@@ -476,6 +478,30 @@ class DesktopConfig:
                     "host bridge config desktop.screenshots_dir must not live "
                     "inside a write-excluded prefix: "
                     f"{screenshots_dir} is under {excluded}"
+                )
+        # Codex #213 wave 7, P2 4782114073: the screenshots dir must
+        # pass the SAME write policy HostFsService enforces for every
+        # other host write (fs.py _check_write_excluded): the config
+        # exclusions above are only the first layer. A wide rw root
+        # (e.g. ~/Project) must not admit a screenshots dir inside a
+        # built-in exclusion or a SlavikAI checkout — the daemon would
+        # otherwise mkdir + write screenshot files into a tree every
+        # other host write must refuse. Structural checkout detection
+        # walks every ancestor from the filesystem root down (owner
+        # correction 2026-11-23: the config may forget to list it).
+        for excluded in compute_builtin_exclusions(registry):
+            if screenshots_dir == excluded or screenshots_dir.is_relative_to(excluded):
+                raise BridgeConfigError(
+                    "host bridge config desktop.screenshots_dir must not live "
+                    "inside a built-in write-excluded prefix: "
+                    f"{screenshots_dir} is under {excluded}"
+                )
+        for ancestor in (screenshots_dir, *screenshots_dir.parents):
+            if is_slavikai_checkout(ancestor):
+                raise BridgeConfigError(
+                    "host bridge config desktop.screenshots_dir must not live "
+                    "inside a SlavikAI checkout: "
+                    f"{screenshots_dir} is under checkout {ancestor}"
                 )
         client_name = raw.get("client_name", DESKTOP_CLIENT_NAME)
         if not isinstance(client_name, str) or not client_name.strip():
@@ -1096,6 +1122,15 @@ class HostDesktopService:
         self.config = config
         self._effect_emitter = effect_emitter
         self._lock = threading.RLock()
+        # run_key -> lock serializing the whole control transaction
+        # (pre-dispatch check -> dispatch -> re-observation) of the
+        # focus-addressed ops for one run (Codex #213 wave 7,
+        # P1 4782114055). The lock is per (principal_id, run_id): two
+        # concurrent connections for the SAME run serialize; different
+        # runs proceed independently. STOP never takes this lock —
+        # _mark_run_stopped / _is_run_stopped use only self._lock — so
+        # a run can always be stopped mid-transaction.
+        self._run_tx_locks: dict[tuple[str | None, str | None], threading.Lock] = {}
         # Set by shutdown(): no new backend may be published after
         # this service is closed (Codex #213 wave 5, P1 4780801540).
         self._closed = False
@@ -1667,6 +1702,22 @@ class HostDesktopService:
             request_id=request_id,
         )
 
+    def _run_tx_lock(self, principal_id: str | None, run_id: str | None) -> threading.Lock:
+        """Per-run transaction lock (Codex #213 wave 7, P1 4782114055).
+
+        Created lazily under ``self._lock``; the returned lock is held
+        for the whole focus-addressed control transaction, so the
+        pre-dispatch check cannot go stale between the check and the
+        dispatch. Never held while taking ``self._lock`` (the fetch
+        above releases it first), and never taken by the stop path.
+        """
+        with self._lock:
+            lock = self._run_tx_locks.get((principal_id, run_id))
+            if lock is None:
+                lock = threading.Lock()
+                self._run_tx_locks[(principal_id, run_id)] = lock
+            return lock
+
     def _dispatch_control(
         self,
         capability: str,
@@ -1692,13 +1743,19 @@ class HostDesktopService:
                 params, request_id, token, principal_id=principal_id, run_id=run_id
             )
         if capability == "host.desktop.type_text_focused":
-            return self.type_text_focused(
-                params, request_id, token, principal_id=principal_id, run_id=run_id
-            )
+            # Codex #213 wave 7, P1 4782114055: serialize the whole
+            # transaction for this run (see _run_tx_lock) — the
+            # pre-dispatch password/focus check must not go stale
+            # between the check and the dispatch.
+            with self._run_tx_lock(principal_id, run_id):
+                return self.type_text_focused(
+                    params, request_id, token, principal_id=principal_id, run_id=run_id
+                )
         if capability == "host.desktop.press_key":
-            return self.press_key(
-                params, request_id, token, principal_id=principal_id, run_id=run_id
-            )
+            with self._run_tx_lock(principal_id, run_id):
+                return self.press_key(
+                    params, request_id, token, principal_id=principal_id, run_id=run_id
+                )
         raise BridgeProtocolError(
             "unknown_capability",
             f"desktop capability is unknown: {capability}",
@@ -2082,6 +2139,19 @@ class HostDesktopService:
             bounds_two_sided=frozenset(bounds_two_sided) if bounds_two_sided else frozenset(),
         )
         with self._lock:
+            # Codex #213 wave 7, P2 4782114068: check the closed flag
+            # atomically with the registration — shutdown() clears the
+            # registry under this same lock, so a screenshot that
+            # finished writing after shutdown must not be published
+            # (its file would otherwise stay on disk unregistered
+            # until a late startup-GC). Delete the just-written file
+            # instead of leaving an orphan sensitive frame.
+            if self._closed:
+                self._delete_screenshot_file(meta)
+                raise DesktopError(
+                    "desktop_unavailable",
+                    "desktop service is shut down; refusing to register a screenshot",
+                )
             self._screenshots[screenshot_id] = meta
             self._evict_stale_screenshots_locked()
         return meta
@@ -3038,8 +3108,7 @@ class HostDesktopService:
         )
         self._check_result_ok(result, "click")
         route = self._assert_route(result, expected=(ROUTE_ATSPI,), op="click")
-        pre_focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
-        pre_focused_index = pre_focused.index if pre_focused is not None else None
+        pre_signature = self._node_signature(target)
         confirmed, window_changed, _ = self._reobserve(
             token,
             principal_id,
@@ -3048,9 +3117,9 @@ class HostDesktopService:
             window_id=window.window_id,
             check=lambda state: self._click_confirmed(
                 state,
+                target.object_ref,
                 element_index,
-                self._tree_fingerprint(pre_state["nodes"]),  # type: ignore[arg-type]
-                pre_focused_index,
+                pre_signature,
             ),
         )
         if window_changed:
@@ -3585,8 +3654,7 @@ class HostDesktopService:
                 "password field is a hard deny (test A19)",
             )
         pre_focused_index = focused.index
-        pre_caret = focused.caret_offset
-        pre_node_count = _as_int(pre_state.get("node_count", 0))
+        pre_signature = self._node_signature(focused)
         backend = self._backend_for(principal_id, run_id, for_control=True)
         baseline = self._check_indicator(backend, token, op="press_key")
         projection = self._build_effect_projection(
@@ -3615,10 +3683,9 @@ class HostDesktopService:
             window_id=window.window_id,
             check=lambda state: self._key_confirmed(
                 state,
+                focused.object_ref,
                 pre_focused_index,
-                pre_caret,
-                pre_node_count,
-                self._tree_fingerprint(pre_state["nodes"]),  # type: ignore[arg-type]
+                pre_signature,
             ),
         )
         if window_changed:
@@ -3666,51 +3733,70 @@ class HostDesktopService:
         )
 
     @staticmethod
-    def _tree_fingerprint(nodes: list[TreeNode]) -> tuple[tuple[object, ...], ...]:
-        """Hashable summary of a tree for change detection (in-memory
-        only, never logged). CUL mints a fresh snapshot id per
-        get_app_state even when nothing changed (live A2 2026-12-02),
-        so comparing snapshot ids cannot detect a tree change — compare
-        the nodes instead. Names/text are excluded on purpose (they can
-        carry sensitive content); role + bounds + states + caret is
-        enough to see a menu/dialog open or close and a focus move."""
-        fingerprint: list[tuple[object, ...]] = []
+    def _node_signature(node: TreeNode) -> tuple[object, ...]:
+        """Stable identity of ONE node for confirmation: role, bounds,
+        states and caret — everything about this element that a control
+        action can observably change. The volatile ``node.index`` is
+        deliberately excluded: indices float between snapshots (live A2
+        2026-12-02: 17 vs 9 tab panels), so an index change alone proves
+        nothing about the target (Codex #213 wave 7, P1 4782114092).
+        Names/text are excluded on purpose (they can carry sensitive
+        content)."""
+        bounds = node.bounds
+        return (
+            node.role,
+            tuple(sorted(bounds.items())) if bounds else None,
+            tuple(node.states),
+            node.caret_offset,
+        )
+
+    @staticmethod
+    def _target_in_fresh_tree(
+        nodes: list[TreeNode], target_ref: str | None, target_index: int
+    ) -> TreeNode | None:
+        """Find the pre-call target in a fresh tree, by stable identity.
+
+        ``object_ref`` is stable across snapshots for the same element
+        (live A2 2026-12-02: 85/85 refs common, 0 index-changed); the
+        pre-call index is only a fallback for backends that report no
+        refs (CUL always provides one). A node at the index whose ref
+        names a DIFFERENT element proves the target is gone — it is
+        never the target (Codex #213 wave 7, P1 4782114092).
+        """
+        if target_ref is not None:
+            for node in nodes:
+                if node.object_ref == target_ref:
+                    return node
         for node in nodes:
-            bounds = node.bounds
-            fingerprint.append(
-                (
-                    node.index,
-                    node.role,
-                    tuple(sorted(bounds.items())) if bounds else None,
-                    tuple(node.states),
-                    node.caret_offset,
-                )
-            )
-        return tuple(fingerprint)
+            if node.index == target_index:
+                if node.object_ref is not None and node.object_ref != target_ref:
+                    return None
+                return node
+        return None
 
     @staticmethod
     def _click_confirmed(
         state: dict[str, object],
-        element_index: int,
-        pre_fingerprint: tuple[tuple[object, ...], ...],
-        pre_focused_index: int | None,
+        target_ref: str | None,
+        target_index: int,
+        pre_signature: tuple[object, ...],
     ) -> bool:
-        """A semantic click is confirmed when the tree changed, or the
-        clicked element BECAME focused (it was not focused before the
-        call). Focus that was already there before the call proves
-        nothing (Codex #213 wave 1, P2 4764730594 — same class as
-        _click_at_confirmed; the established pattern is _key_confirmed,
-        which takes a pre-call baseline)."""
+        """A semantic click is confirmed only by a concrete change to
+        the TARGET element: the target disappeared (menu item consumed,
+        dialog closed) or its own signature changed (role, bounds,
+        states, caret — e.g. it became focused, or the caret moved).
+        A change to any OTHER node — or a mere re-indexing of the tree —
+        proves nothing about this click (Codex #213 wave 7,
+        P1 4782114092: the old global fingerprint confirmed a click on
+        any tree change, including an unrelated node's update). Focus
+        that was already there before the call proves nothing (Codex
+        #213 wave 1, P2 4764730594)."""
         nodes = state["nodes"]
         assert isinstance(nodes, list)
-        if HostDesktopService._tree_fingerprint(nodes) != pre_fingerprint:
+        target = HostDesktopService._target_in_fresh_tree(nodes, target_ref, target_index)
+        if target is None:
             return True
-        focused = _focused_node(nodes)
-        return (
-            focused is not None
-            and focused.index == element_index
-            and focused.index != pre_focused_index
-        )
+        return HostDesktopService._node_signature(target) != pre_signature
 
     @staticmethod
     def _node_at_point(state: dict[str, object], screen_x: int, screen_y: int) -> TreeNode | None:
@@ -3806,29 +3892,26 @@ class HostDesktopService:
     @staticmethod
     def _key_confirmed(
         state: dict[str, object],
-        pre_focused_index: int | None,
-        pre_caret: int | None,
-        pre_node_count: int,
-        pre_fingerprint: tuple[tuple[object, ...], ...],
+        focused_ref: str | None,
+        focused_index: int,
+        pre_signature: tuple[object, ...],
     ) -> bool:
-        """A key press is confirmed when something observable changed:
-        focus moved, the caret moved, or the tree changed (a menu/dialog
-        closed). Nothing changed = UNVERIFIED. (The old "snapshot is
-        new" branch was wrong: CUL mints a fresh snapshot id per
-        get_app_state even when nothing changed, live A2 2026-12-02.)"""
+        """A key press is confirmed only by a concrete change to the
+        pre-call FOCUSED element. Per-key expectations (Codex #213 wave 7,
+        P1 4782114092): Tab moves focus off it; arrows move its caret;
+        Enter/Escape close its dialog (the element disappears) or change
+        its states; a key with no observable effect on it (arrows on an
+        empty box) is UNVERIFIED, never success. A change to any OTHER
+        node — or a mere re-indexing — proves nothing (the old global
+        fingerprint confirmed on any tree change)."""
         nodes = state["nodes"]
         assert isinstance(nodes, list)
-        if HostDesktopService._tree_fingerprint(nodes) != pre_fingerprint:
+        target = HostDesktopService._target_in_fresh_tree(nodes, focused_ref, focused_index)
+        if target is None:
             return True
-        if _as_int(state.get("node_count", 0)) != pre_node_count:
+        if "focused" not in target.states:
             return True
-        focused = _focused_node(nodes)
-        focused_index = focused.index if focused is not None else None
-        if focused_index != pre_focused_index:
-            return True
-        if focused is not None and focused.caret_offset is not None and pre_caret is not None:
-            return focused.caret_offset != pre_caret
-        return False
+        return HostDesktopService._node_signature(target) != pre_signature
 
     @staticmethod
     def _point_in_bounds(x: int, y: int, bounds: dict[str, int]) -> bool:
