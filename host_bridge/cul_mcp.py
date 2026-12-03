@@ -148,6 +148,7 @@ from host_bridge.desktop import (
     DesktopError,
     TreeNode,
     WindowInfo,
+    _is_editable_node,
     _is_portal_denied,
     _node_from_raw,
     _route_from_message,
@@ -178,11 +179,10 @@ _ATSPI_PASSWORD_ROLE: Final[int] = 40
 # tree's role NAME usually agrees (GTK4's Gtk.PasswordEntry already
 # reports "password text"), but a toolkit may hide the password-ness
 # in the name while the enum says PASSWORD_TEXT — so the backend
-# rewrites the role of a text-ish node to "password text" when the
+# rewrites the role of an editable node to "password text" when the
 # enum says so (see _enrich_password_roles). Note: Gtk.Entry with
 # visibility=False is NOT a password field — its enum is TEXT (61),
 # it only hides characters visually (verified live 2026-12-02).
-_ATSPI_TEXT_ROLES: Final[frozenset[str]] = frozenset({"text box", "text", "entry"})
 _ATSPI_BUS_SERVICE: Final[str] = "org.a11y.Bus"
 _ATSPI_BUS_OBJECT_PATH: Final[str] = "/org/a11y/bus"
 _ATSPI_ACCESSIBLE_INTERFACE: Final[str] = "org.a11y.atspi.Accessible"
@@ -580,6 +580,15 @@ class CulMcpBackend(DesktopBackend):
 
         Never raises: kill failures (already dead, no such group) just
         mean there is nothing left to kill.
+
+        The group is checked independently of the leader (Codex #213
+        wave 3, P1 4765426210): a SIGTERM-ignoring child can outlive the
+        leader, and the old loop ended on the leader's exit (proc.poll())
+        without ever SIGKILLing the surviving group. After the leader
+        exits (or the deadline passes), the group's liveness is probed
+        with killpg(pgid, 0) and the whole group is SIGKILLed if it is
+        still alive — a surviving child keeps the portal session (and
+        the input path) alive otherwise.
         """
         with self._state_lock:
             proc, self._proc = self._proc, None
@@ -587,31 +596,57 @@ class CulMcpBackend(DesktopBackend):
             reader, self._reader = self._reader, None
             stderr_thread, self._stderr_thread = self._stderr_thread, None
         if proc is not None:
+            # start_new_session=True at spawn: the leader IS the group.
+            pgid = proc.pid
             try:
                 if proc.poll() is None:
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    except (ProcessLookupError, PermissionError):
-                        pass
+                    self._signal_group(pgid, signal.SIGTERM)
                     deadline = time.monotonic() + CUL_STOP_WAIT_S
                     while proc.poll() is None and time.monotonic() < deadline:
                         time.sleep(0.05)
-                    if proc.poll() is None:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except (ProcessLookupError, PermissionError):
-                            pass
-                        try:
-                            proc.wait(timeout=CUL_STOP_WAIT_S)
-                        except subprocess.TimeoutExpired:
-                            pass
-                else:
+                # The leader may have exited while a SIGTERM-ignoring
+                # child survives: the group, not the leader, decides the
+                # escalation.
+                if self._group_alive(pgid):
+                    self._signal_group(pgid, signal.SIGKILL)
+                try:
                     proc.wait(timeout=CUL_STOP_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    pass
             except (subprocess.TimeoutExpired, OSError):
                 pass
         for thread in (reader, stderr_thread):
             if thread is not None and thread.is_alive():
                 thread.join(timeout=2.0)
+
+    @staticmethod
+    def _signal_group(pgid: int, sig: int) -> None:
+        """Best-effort killpg; a missing group just means nothing to kill."""
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    @staticmethod
+    def _group_alive(pgid: int) -> bool:
+        """True if the process group still has a live member (killpg 0).
+
+        Checked right after the leader's exit is observed, so the pgid
+        cannot have been recycled yet (the leader's PID is freed only
+        once it is reaped, microseconds before this call). A zombie-only
+        group reports alive — SIGKILLing it is a harmless no-op.
+        """
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # The group exists but is not ours — treat it as alive and
+            # let the SIGKILL attempt fail the same way.
+            return True
+        except OSError:
+            return False
+        return True
 
     def _read_lines(self) -> None:
         """Reader thread: stdout lines -> queue; None marks EOF."""
@@ -1539,26 +1574,34 @@ class CulMcpBackend(DesktopBackend):
         atspi_tree.rs:1098) keys on the name. The enum is the ground
         truth (Atspi.Role.PASSWORD_TEXT == 40, verified live
         2026-12-02); a node whose role NAME already says "password
-        text" is left alone. Only text-ish nodes are queried (in
+        text" is left alone. Only editable nodes are queried (in
         practice 1-2 per tree), so the extra gdbus calls cost
         ~10-30 ms each.
 
-        Returns True only when EVERY text-ish node that carries an
-        ``object_ref`` had its enum positively read (password or
-        not). Returns False when the enrichment could not be
-        completed for at least one such node — the AT-SPI bus address
-        could not be obtained, or a ``GetRole`` lookup failed — and
+        Candidates are the nodes the SERVICE calls editable
+        (``_is_editable_node``: an editable role, or the "editable"
+        state) — not just the three roles this file used to check
+        (Codex #213 wave 3, P1 4765426188): a node editable by role
+        ("editable text" / "text field" / ...) or by state, whose enum
+        was never read, could be a password field the tree hides.
+
+        Returns True only when EVERY editable node had its enum
+        positively read (password or not). Returns False when the
+        enrichment could not be completed for at least one editable
+        node — the AT-SPI bus address could not be obtained, a
+        ``GetRole`` lookup failed, or the node carries no
+        ``object_ref`` to check at all (a no-ref editable node is
+        refused outright: it cannot be proven not-a-password) — and
         the caller (``get_app_state``) must then refuse the tree:
         an unknown password-role is a refusal, never permission.
-        A node without an ``object_ref`` cannot be enum-checked at
-        all; CUL always provides one (the service's identity binding
-        relies on the same), so such nodes are out of scope here.
         """
-        candidates = [
-            node for node in nodes if node.role in _ATSPI_TEXT_ROLES and node.object_ref is not None
-        ]
+        candidates = [node for node in nodes if _is_editable_node(node)]
         if not candidates:
             return True
+        # A no-ref editable node cannot be enum-checked at all — refuse
+        # outright rather than returning True as if it were verified.
+        if any(node.object_ref is None for node in candidates):
+            return False
         address = self._a11y_bus_address_for(token)
         if address is None:
             return False

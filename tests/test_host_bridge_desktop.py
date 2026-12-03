@@ -14,16 +14,20 @@ without a session + integration tests on a live daemon.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -674,7 +678,12 @@ def test_observe_requires_a_selector(service: HostDesktopService) -> None:
 
 
 def test_observe_truncates_large_tree(service: HostDesktopService, fake: FakeBackend) -> None:
-    fake.tree_nodes = [TreeNode(index=i, role="text", name=f"n{i}") for i in range(600)]
+    # Codex #213 wave 3, P1 4765426188: real CUL nodes always carry an
+    # object_ref; a ref-less editable node is refused outright.
+    fake.tree_nodes = [
+        TreeNode(index=i, role="text", name=f"n{i}", object_ref=f":1.1/org/test/text-{i}")
+        for i in range(600)
+    ]
     result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
     assert len(result["nodes"]) == 500  # type: ignore[arg-type]
     assert result["truncated"] is True
@@ -721,11 +730,35 @@ def _truncated_app_state(
 
 
 def _spill_nodes() -> list[dict[str, object]]:
-    """Full compacted tree: the inline head + the tail incl. the textbox."""
+    """Full compacted tree: the inline head + the tail incl. the textbox.
+
+    Every node carries an object_ref (Codex #213 wave 3, P1 4765426188):
+    real CUL always provides one, and the password-role enrichment
+    refuses an editable node it cannot enum-check — a textbox without a
+    ref would make every spill/paging test fail with
+    password_role_unverified.
+    """
     return [
-        {"index": 0, "role": "application", "name": "gnome-text-editor"},
-        {"index": 1, "role": "window", "name": "editor", "parent_index": 0},
-        {"index": 2, "role": "tab panel", "name": "panel", "parent_index": 1},
+        {
+            "index": 0,
+            "role": "application",
+            "name": "gnome-text-editor",
+            "object_ref": ":1.1/org/test/app",
+        },
+        {
+            "index": 1,
+            "role": "window",
+            "name": "editor",
+            "parent_index": 0,
+            "object_ref": ":1.1/org/test/window",
+        },
+        {
+            "index": 2,
+            "role": "tab panel",
+            "name": "panel",
+            "parent_index": 1,
+            "object_ref": ":1.1/org/test/panel",
+        },
         {
             "index": 3,
             "role": "text box",
@@ -733,6 +766,7 @@ def _spill_nodes() -> list[dict[str, object]]:
             "states": ["editable", "focusable", "multi-line"],
             "text": {"character_count": 7, "content": "a7-pill"},
             "parent_index": 2,
+            "object_ref": ":1.1/org/test/text-3",
         },
     ]
 
@@ -750,6 +784,13 @@ def test_get_app_state_fetches_spill_file_when_truncated(
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     backend = CulMcpBackend(config)
     monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+    # Codex #213 wave 3, P1 4765426188: the spill/paging textbox now
+    # carries an object_ref, so password-role enrichment runs — stub the
+    # AT-SPI bus (61 = TEXT, not a password field).
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(backend, "_atspi_role", lambda address, ref, token: 61)
     calls: list[str] = []
 
     def fake_call_tool(
@@ -780,6 +821,13 @@ def test_get_app_state_pages_tree_when_spill_unavailable(
     tail = _spill_nodes()[2:]
     backend = CulMcpBackend(config)
     monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+    # Codex #213 wave 3, P1 4765426188: the spill/paging textbox now
+    # carries an object_ref, so password-role enrichment runs — stub the
+    # AT-SPI bus (61 = TEXT, not a password field).
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(backend, "_atspi_role", lambda address, ref, token: 61)
     calls: list[str] = []
 
     def fake_call_tool(
@@ -813,6 +861,13 @@ def test_get_app_state_keeps_truncated_when_fetch_fails(
 
     backend = CulMcpBackend(config)
     monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+    # Codex #213 wave 3, P1 4765426188: the spill/paging textbox now
+    # carries an object_ref, so password-role enrichment runs — stub the
+    # AT-SPI bus (61 = TEXT, not a password field).
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(backend, "_atspi_role", lambda address, ref, token: 61)
 
     def fake_call_tool(
         name: str, arguments: dict[str, object], *, token: CancelToken | None = None
@@ -843,6 +898,13 @@ def test_get_app_state_spill_count_mismatch_stays_truncated(
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     backend = CulMcpBackend(config)
     monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+    # Codex #213 wave 3, P1 4765426188: the spill/paging textbox now
+    # carries an object_ref, so password-role enrichment runs — stub the
+    # AT-SPI bus (61 = TEXT, not a password field).
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(backend, "_atspi_role", lambda address, ref, token: 61)
 
     def fake_call_tool(
         name: str, arguments: dict[str, object], *, token: CancelToken | None = None
@@ -870,6 +932,13 @@ def test_get_app_state_refuses_spill_path_outside_trees_dir(
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     backend = CulMcpBackend(config)
     monkeypatch.setattr(backend, "_ensure_live", lambda: None)
+    # Codex #213 wave 3, P1 4765426188: the spill/paging textbox now
+    # carries an object_ref, so password-role enrichment runs — stub the
+    # AT-SPI bus (61 = TEXT, not a password field).
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(backend, "_atspi_role", lambda address, ref, token: 61)
     tail = _spill_nodes()[2:]
     paged = False
 
@@ -901,6 +970,37 @@ def test_list_and_focused_window(service: HostDesktopService) -> None:
     assert focused["window"]["window_id"] == 1  # type: ignore[index]
 
 
+def test_list_windows_is_bounded_by_frame(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Codex #213 wave 3, P2 4765426228: the unbounded window list exceeds
+    # the 64 KiB bridge frame with many windows or long titles, and the
+    # daemon backstop replaces the successful read with internal_error.
+    # The list is a bounded page with explicit count/truncated, and long
+    # strings are trimmed before serialization.
+    fake.windows = [
+        _window(
+            window_id=i,
+            app_id="\u00e0" * 200,
+            title="\u00e9" * 500,
+            wm_class="\u00fc" * 200,
+        )
+        for i in range(1, 201)
+    ]
+    result = _call(service, "host.desktop.list_windows", {})
+    windows = result["windows"]
+    assert isinstance(windows, list)
+    assert result["count"] == 200
+    assert result["truncated"] is True
+    assert len(windows) == 32
+    assert all(len(str(w["title"])) <= 128 for w in windows)  # type: ignore[index]
+    assert all(len(str(w["app_id"])) <= 64 for w in windows)  # type: ignore[index]
+    assert all(len(str(w["wm_class"])) <= 64 for w in windows)  # type: ignore[index]
+    # The serialized response fits the bridge frame even at the cap with
+    # maximally-escaped (non-ASCII) strings.
+    from host_bridge.effect import EffectEmitter
+
+    assert EffectEmitter.frame_fits(result, "test-1")
+
+
 # --- screenshot ------------------------------------------------------------
 
 
@@ -918,6 +1018,56 @@ def test_screenshot_writes_file_and_returns_meta(
     assert result["source"] == "xdg-desktop-portal"
     path = config.screenshots_dir / meta["path"]
     assert path.read_bytes() == b"fake-jpeg"
+
+
+def test_screenshot_file_and_dir_are_private(
+    service: HostDesktopService, config: DesktopConfig
+) -> None:
+    # Codex #213 wave 3, P2 4765426218: with umask 022 Path.write_bytes()
+    # left the screenshot 0644 and its directory 0755 — readable by any
+    # local user on a multi-user host. The directory and the file are
+    # 0700/0600 regardless of the daemon's umask.
+    old_umask = os.umask(0o022)
+    try:
+        result = _call(service, "host.desktop.screenshot", {"window_id": 1})
+    finally:
+        os.umask(old_umask)
+    meta = result["screenshot"]  # type: ignore[index]
+    path = config.screenshots_dir / meta["path"]
+    assert path.exists()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_screenshot_refuses_to_replace_existing_file(
+    service: HostDesktopService, config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 3, P2 4765426218: a screenshot write must never
+    # silently replace a pre-existing file (the replacement window).
+    # Two screenshots with the same id collide on the same path.
+    fixed = uuid.UUID(int=1234)
+    monkeypatch.setattr(uuid, "uuid4", lambda: fixed)
+    _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "screenshot_failed"
+
+
+def test_build_desktop_service_creates_private_screenshots_dir(tmp_path: Path) -> None:
+    # Codex #213 wave 3, P2 4765426218 (sweep): the screenshots dir the
+    # daemon creates at startup is 0700, not 0755 under umask 022.
+    binary = tmp_path / "cul"
+    binary.write_bytes(b"fake-cul")
+    sha = hashlib.sha256(b"fake-cul").hexdigest()
+    shots = tmp_path / "work" / "shots"
+    registry = _desktop_registry(
+        tmp_path, desktop_raw=_desktop_raw(tmp_path, screenshots_dir=shots, sha256=sha)
+    )
+    old_umask = os.umask(0o022)
+    try:
+        service = build_desktop_service(registry)
+    finally:
+        os.umask(old_umask)
+    assert service is not None
+    assert stat.S_IMODE(shots.stat().st_mode) == 0o700
 
 
 def test_screenshot_full_desktop_requires_explicit_scope(
@@ -1704,6 +1854,54 @@ def test_type_text_focused_verified(service: HostDesktopService, fake: FakeBacke
     assert "world" not in json.dumps(result["effect"])
 
 
+def _long_app_id_service(
+    config: DesktopConfig, fake: FakeBackend, app_id: str
+) -> HostDesktopService:
+    """Service whose allowlist is exactly one (long) app_id."""
+    return HostDesktopService(
+        DesktopConfig(
+            backend="cul-gnome",
+            binary=config.binary,
+            sha256=config.sha256,
+            allowlist=(app_id,),
+            screenshots_dir=config.screenshots_dir,
+            screenshots_root_id=config.screenshots_root_id,
+            allow_full_desktop_capture=False,
+        ),
+        backend_factory=lambda: fake,
+        effect_emitter=EffectEmitter(),
+    )
+
+
+def test_effect_projection_budgets_full_answer(config: DesktopConfig, fake: FakeBackend) -> None:
+    # Codex #213 wave 3, P1 4765426222: the projection alone fits the
+    # frame, but the full answer repeats app_id/window_id and adds
+    # route/verified — so a long app_id overflows the frame AFTER the
+    # input was sent. The pre-dispatch check must budget the worst-case
+    # full answer, and the call must be refused before dispatch.
+    long_app_id = "a" * 40000
+    service = _long_app_id_service(config, fake, long_app_id)
+    fake.windows = [_window(app_id=long_app_id)]
+    assert (
+        _call_error(service, "host.desktop.type_text_focused", {"window_id": 1, "text": "x"})
+        == "effect_build_failed"
+    )
+    # No input was sent: the backend action was never called.
+    assert not any(call[0] == "type_text_focused" for call in fake.calls)
+
+
+def test_effect_projection_allows_moderate_app_id(config: DesktopConfig, fake: FakeBackend) -> None:
+    # Same shape with a 1000-char app_id: projection + full answer both
+    # fit, so the call proceeds (unverified — the fake does not apply
+    # the text) and the input IS sent. The fix must not over-refuse.
+    app_id = "a" * 1000
+    service = _long_app_id_service(config, fake, app_id)
+    fake.windows = [_window(app_id=app_id)]
+    result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": "x"})
+    assert result["verified"] is False
+    assert any(call[0] == "type_text_focused" for call in fake.calls)
+
+
 def test_type_text_route_xdotool_rejected(service: HostDesktopService, fake: FakeBackend) -> None:
     fake.routes["type_text_focused"] = "xdotool"
     assert (
@@ -1831,6 +2029,236 @@ def test_shutdown_kills_all_backends(service: HostDesktopService, fake: FakeBack
     assert fake.stopped is True
 
 
+# --- Codex #213 wave 3, A6: spawn/doctor must not hold the lock -----------
+
+
+def _blocking_spawn(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    started: threading.Event,
+    release: threading.Event,
+    timeout: float = 5.0,
+) -> None:
+    """Patch FakeBackend.spawn to block until `release` (or `timeout`).
+
+    Models a slow CUL spawn (up to 30 s). The timeout keeps a red test
+    failing instead of hanging: before the fix, stop_run blocks on the
+    lock until the spawn finishes (~timeout); after the fix it returns
+    immediately.
+    """
+    orig_spawn = FakeBackend.spawn
+
+    def blocking_spawn(self: FakeBackend) -> None:
+        started.set()
+        release.wait(timeout=timeout)
+        orig_spawn(self)
+
+    monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
+
+
+def test_backend_spawn_does_not_block_stop_run(
+    config: DesktopConfig, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 3, P1 4765426205: _backend_for held self._lock
+    # during backend.spawn() (up to 30 s), so stop_run could not get the
+    # lock and the 5 s host.process.stop timed out. Spawn runs outside
+    # the lock; stop_run completes while a spawn is in flight, and a run
+    # stopped mid-spawn never gets the fresh backend.
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    started = threading.Event()
+    release = threading.Event()
+    _blocking_spawn(monkeypatch, started=started, release=release)
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["backend"] = service._backend_for("owner", "run-9", for_control=True)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert started.wait(timeout=10.0)
+    started_t = time.monotonic()
+    stopped = service.stop_run("owner", "run-9")
+    elapsed = time.monotonic() - started_t
+    assert elapsed < 2.0
+    assert stopped is None  # no backend published yet
+    release.set()
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    # The run was stopped while the spawn ran: the fresh backend is
+    # stopped, not published, and the caller is refused.
+    error = outcome.get("error")
+    assert isinstance(error, DesktopError)
+    assert error.code == "run_stopped"
+    assert fake.stopped is True
+    assert fake.spawn_count == 1
+
+
+def test_concurrent_same_run_spawn_publishes_one_backend(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 3, P1 4765426205: two concurrent spawns for the same
+    # run publish exactly one backend; the duplicate is stopped.
+    created: list[FakeBackend] = []
+    entered = threading.Event()
+    entered_lock = threading.Lock()
+    entered_count = 0
+    release = threading.Event()
+    orig_spawn = FakeBackend.spawn
+
+    def blocking_spawn(self: FakeBackend) -> None:
+        nonlocal entered_count
+        with entered_lock:
+            entered_count += 1
+            if entered_count == 2:
+                entered.set()
+        assert release.wait(timeout=10.0)
+        orig_spawn(self)
+
+    monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
+
+    def factory() -> FakeBackend:
+        backend = FakeBackend()
+        created.append(backend)
+        return backend
+
+    service = HostDesktopService(config, backend_factory=factory, effect_emitter=EffectEmitter())
+    outcomes: list[dict[str, object]] = [{}, {}]
+
+    def run(i: int) -> None:
+        try:
+            outcomes[i]["backend"] = service._backend_for("owner", "run-9", for_control=True)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes[i]["error"] = exc
+
+    threads = [threading.Thread(target=run, args=(i,), daemon=True) for i in range(2)]
+    for t in threads:
+        t.start()
+    assert entered.wait(timeout=10.0)
+    assert len(created) == 2
+    release.set()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    assert "error" not in outcomes[0] and "error" not in outcomes[1]
+    assert outcomes[0].get("backend") is outcomes[1].get("backend")
+    winner = outcomes[0]["backend"]
+    assert isinstance(winner, FakeBackend)
+    loser = created[0] if created[1] is winner else created[1]
+    assert loser.stopped is True
+    assert winner.stopped is False
+
+
+def test_doctor_does_not_block_stop_run(
+    config: DesktopConfig,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # Codex #213 wave 3, P1 4765426205: _doctor_cached held self._lock
+    # during spawn+doctor (up to 300 s), so stop_run could not get the
+    # lock. Doctor runs outside the lock; stop_run completes while a
+    # probe is in flight.
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    started = threading.Event()
+    release = threading.Event()
+    orig_doctor = FakeBackend.doctor
+
+    def blocking_doctor(
+        self: FakeBackend, *, token: CancelToken | None = None
+    ) -> dict[str, object]:
+        started.set()
+        release.wait(timeout=5.0)
+        return orig_doctor(self, token=token)
+
+    monkeypatch.setattr(FakeBackend, "doctor", blocking_doctor)
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["available"] = service.is_available()
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert started.wait(timeout=10.0)
+    started_t = time.monotonic()
+    stopped = service.stop_run("owner", "run-9")
+    elapsed = time.monotonic() - started_t
+    assert elapsed < 2.0
+    assert stopped is None
+    release.set()
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert outcome.get("available") is True
+
+
+def test_doctor_keeps_first_finished_result(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, wayland: None
+) -> None:
+    # Codex #213 wave 3, P1 4765426205: two concurrent doctors — the first
+    # to finish wins; the slower one discards its result instead of
+    # clobbering the newer one.
+    a_started = threading.Event()
+    a_release = threading.Event()
+    call_count = 0
+    count_lock = threading.Lock()
+
+    class SlowDoctorBackend(FakeBackend):
+        def doctor(self, *, token: CancelToken | None = None) -> dict[str, object]:
+            a_started.set()
+            a_release.wait(timeout=10.0)
+            return super().doctor(token=token)
+
+    def factory() -> FakeBackend:
+        nonlocal call_count
+        with count_lock:
+            call_count += 1
+            n = call_count
+        if n == 1:
+            backend: FakeBackend = SlowDoctorBackend()
+            # A reports observe down (can_query_windows False).
+            result = dict(backend.doctor_result)
+            readiness = dict(result["readiness"])  # type: ignore[index]
+            readiness["can_query_windows"] = False
+            result["readiness"] = readiness
+            backend.doctor_result = result
+            return backend
+        return FakeBackend()
+
+    service = HostDesktopService(config, backend_factory=factory, effect_emitter=EffectEmitter())
+    outcomes: list[dict[str, object]] = [{}, {}]
+
+    def run(i: int) -> None:
+        try:
+            outcomes[i]["available"] = service.is_available()
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes[i]["error"] = exc
+
+    t1 = threading.Thread(target=run, args=(0,), daemon=True)
+    t1.start()
+    assert a_started.wait(timeout=10.0)
+    t2 = threading.Thread(target=run, args=(1,), daemon=True)
+    t2.start()
+    # B is fast: after the fix it finishes and stores its result while A
+    # is still blocked. Before the fix it blocks on the lock behind A.
+    t2.join(timeout=5.0)
+    a_release.set()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    # The cache holds B's result (observe up); A's slower result did not
+    # clobber it.
+    assert service.is_observe_available() is True
+
+
 def test_cancelled_call_records_unverified_observation(
     scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
 ) -> None:
@@ -1875,6 +2303,48 @@ def test_cancelled_call_records_unverified_observation(
         )
         == "run_stopped"
     )
+
+
+def test_cancelled_call_without_window_stops_run(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Codex #213 wave 3, P1 4765426182: a timeout on type_text_focused /
+    # press_key with an omitted window_id returned before _mark_run_stopped,
+    # so the run stayed active and kept accepting control calls even though
+    # input may already have been sent. The stop is unconditional now; only
+    # the best-effort re-observation depends on a known window.
+    fake.block_on = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = _call(
+                service,
+                "host.desktop.type_text_focused",
+                {"text": "a2-no-window"},
+                token=_token(2.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=15.0)
+    assert not thread.is_alive()
+    assert isinstance(outcome.get("error"), RequestTimeoutError)
+    # The run is stopped even though no window was known: no further input.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+    # No observation was recorded: there was no window to observe.
+    health = service.health()
+    assert health["unverified_observations"] == []
 
 
 def test_window_change_after_action_stops_run(
@@ -2341,7 +2811,11 @@ def test_daemon_process_stop_also_stops_desktop(daemon_bridge: Path, fake: FakeB
     # the recorder storing a real mutation as "unknown").
     _daemon_call(daemon_bridge, "host.desktop.list_windows", run_id="run-9")
     assert fake.spawn_count >= 1
-    stopped = client.call(daemon_bridge, "host.process.stop", run_id="run-9")
+    # Codex #213 wave 3, A1 (P1 4765426173): params.run_id is the single
+    # validated stop target — the envelope run_id alone is not enough.
+    stopped = client.call(
+        daemon_bridge, "host.process.stop", run_id="run-9", params={"run_id": "run-9"}
+    )
     assert stopped["run_id"] == "run-9"
     assert stopped["desktop"] == {"stopped": True}
     effect = stopped["effect"]
@@ -3204,6 +3678,47 @@ def test_close_vscode_window_kills_matching_pid(
             victim.wait(timeout=5)
 
 
+def test_stale_pidfd_cannot_signal_reused_pid() -> None:
+    # DOT finding (teardown level): a pidfd is bound to ONE process, not
+    # to a numeric PID. After that process exits and is reaped, signalling
+    # through the stale pidfd must fail with ESRCH — it can never land on
+    # a process that reused the PID. Proved hermetically: the victim is
+    # killed and reaped (its PID is free for reuse), PIDs are churned so
+    # the allocator is active, and a live canary proves no signal leaked
+    # to any live process.
+    victim = subprocess.Popen(["sleep", "30"])
+    assert victim.pid is not None
+    pidfd = _open_pidfd(victim.pid)
+    assert pidfd is not None
+    try:
+        # The pidfd works while the victim is alive (sig 0 = liveness).
+        _pidfd_send_signal(pidfd, 0)
+        # Kill the victim through the pidfd, then reap it — the PID is
+        # now free for reuse and the pidfd is stale.
+        _pidfd_send_signal(pidfd, signal.SIGTERM)
+        assert victim.wait(timeout=5) == -signal.SIGTERM
+        # Churn PIDs so the allocator is active (the victim's PID is in
+        # the reusable pool).
+        for _ in range(200):
+            subprocess.run(["true"], check=True)
+        canary = subprocess.Popen(["sleep", "30"])
+        try:
+            assert canary.poll() is None
+            # The stale pidfd must refuse (ESRCH), never signal the
+            # canary or any other live process.
+            with pytest.raises(ProcessLookupError):
+                _pidfd_send_signal(pidfd, 0)
+            assert canary.poll() is None  # unharmed
+        finally:
+            canary.terminate()
+            canary.wait(timeout=5)
+    finally:
+        os.close(pidfd)
+        if victim.poll() is None:
+            victim.terminate()
+            victim.wait(timeout=5)
+
+
 # --- host-only (A1-A19): skipped unless SLAVIK_DESKTOP_HOST_TESTS=1 --------
 # Live CUL subprocess in a Wayland session; needs the GUI session env
 # (XDG_SESSION_TYPE=wayland, WAYLAND_DISPLAY, DBUS_SESSION_BUS_ADDRESS),
@@ -3377,6 +3892,84 @@ def _host_vscode_window(
     raise AssertionError("no new VS Code window appeared within 60 s")
 
 
+# --- pidfd teardown (DOT finding, teardown level) ---------------------------
+# A numeric PID can be reused between the cmdline validation and the
+# SIGKILL (up to 10 s later, while the window-disappear poll runs) — a
+# SIGKILL by number could land on an unrelated process. A pidfd is bound
+# to ONE process: it is opened once and held for both signals, and the
+# kernel returns ESRCH (never signals a PID-reusing process) once it
+# exits. Verified on the host (2026-12-03): os.pidfd_open exists in
+# system Python 3.14.4 and venv Python 3.12.13, but os.pidfd_send_signal
+# exists in NEITHER — the raw syscall is used via ctypes. Kernel
+# 7.0.0-44-generic, x86_64.
+
+_PIDFD_AVAILABLE = hasattr(os, "pidfd_open")
+# pidfd_send_signal syscall number (Linux 5.3+; 424 on x86_64 and aarch64).
+_PIDFD_SEND_SIGNAL_NR = 424
+
+
+def _open_pidfd(pid: int) -> int | None:
+    """Open a pidfd for pid (None when the process is already gone).
+
+    The pidfd pins the process: signals sent through it can never land
+    on a process that reused the PID after this one exited.
+    """
+    try:
+        return os.pidfd_open(pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        return None
+
+
+def _pidfd_send_signal(pidfd: int, sig: int) -> None:
+    """Send a signal through a pidfd.
+
+    ``os.pidfd_send_signal`` is absent from the Pythons on this host,
+    so the raw syscall is used via ctypes. Raises ProcessLookupError
+    (ESRCH) when the process is already gone — a stale pidfd can never
+    signal a process that reused the PID.
+    """
+    send_signal = getattr(os, "pidfd_send_signal", None)
+    if send_signal is not None:
+        send_signal(pidfd, sig)
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    ret = libc.syscall(_PIDFD_SEND_SIGNAL_NR, pidfd, sig, None, 0)
+    if ret != 0:
+        err = ctypes.get_errno()
+        if err == errno.ESRCH:
+            raise ProcessLookupError(err, os.strerror(err))
+        if err == errno.EPERM:
+            raise PermissionError(err, os.strerror(err))
+        raise OSError(err, os.strerror(err))
+
+
+def _signal_vscode_pid(
+    pid: int,
+    pidfd: int | None,
+    sig: int,
+    user_data_dir: Path,
+    _proc_root: Path,
+) -> None:
+    """Send ``sig`` to the validated VS Code pid.
+
+    Via the pidfd when one is held (the pid is pinned — no reuse risk).
+    Without a pidfd, numerically, after a fresh cmdline re-validation
+    immediately before the signal. That fallback narrows the TOCTOU
+    window to the instant before the signal but does not close it — it
+    is the strongest available without a pidfd, and it is never silent:
+    a mismatch refuses the signal. The caller must only invoke this
+    when the pid is validated (pidfd held, or pidfd unavailable and the
+    caller chose the numeric fallback) — never after a re-validation
+    refusal, where a numeric kill would hit the reused PID.
+    """
+    if pidfd is not None:
+        _pidfd_send_signal(pidfd, sig)
+        return
+    if _vscode_pid_matches_user_data_dir(pid, user_data_dir, _proc_root=_proc_root):
+        os.kill(pid, sig)
+
+
 def _close_vscode_window(
     service: HostDesktopService,
     window: dict[str, object] | None,
@@ -3395,6 +3988,19 @@ def _close_vscode_window(
     non-matching pid is left alone — the test instance then leaks, and
     the owner closes that window himself (it is a separate
     --user-data-dir instance, clearly identifiable).
+
+    The kill goes through a pidfd (DOT finding, teardown level): the
+    numeric PID can be reused between the validation and the SIGKILL
+    (up to 10 s later, while the window-disappear poll runs) — a
+    SIGKILL by number could land on an unrelated process. The pidfd is
+    opened once here and held for both signals; it is bound to THIS
+    process, so once it exits the kernel returns ESRCH instead of
+    signalling a process that reused the PID. The cmdline is
+    re-validated after the open: if the PID was reused between the
+    first check and the open, the pidfd pins the wrong process and the
+    kill is refused outright (no numeric fallback in that case). Where
+    pidfd is unavailable, the fallback is a numeric kill that
+    re-validates the cmdline immediately before each signal.
     """
     if window is not None:
         pid = window.get("pid")
@@ -3405,29 +4011,58 @@ def _close_vscode_window(
             and pid > 0
             and _vscode_pid_matches_user_data_dir(pid, user_data_dir, _proc_root=_proc_root)
         ):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
-            for _ in range(5):
-                time.sleep(2)
+            pidfd: int | None = None
+            proceed = False
+            if _PIDFD_AVAILABLE:
+                pidfd = _open_pidfd(pid)
+                if pidfd is not None:
+                    if _vscode_pid_matches_user_data_dir(pid, user_data_dir, _proc_root=_proc_root):
+                        proceed = True
+                    else:
+                        # Re-validation after the open: the PID was
+                        # reused between the first check and the open —
+                        # the pidfd pins the wrong process. Refuse
+                        # outright; do NOT fall back to a numeric kill
+                        # (it would hit the reused PID).
+                        os.close(pidfd)
+                        pidfd = None
+                # pidfd None here means the process is already gone —
+                # nothing to kill, proceed stays False.
+            else:
+                # No pidfd on this platform: numeric kill, re-validating
+                # the cmdline immediately before each signal (see
+                # _signal_vscode_pid).
+                proceed = True
+            if proceed:
                 try:
-                    result = _call(service, "host.desktop.list_windows", {})
-                except Exception:
-                    break
-                windows = result["windows"]
-                assert isinstance(windows, list)
-                present = any(
-                    isinstance(w, dict) and w.get("window_id") == window_id for w in windows
-                )
-                if not present:
-                    gone = True
-                    break
-            if not gone:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except Exception:
-                    pass
+                    try:
+                        _signal_vscode_pid(pid, pidfd, signal.SIGTERM, user_data_dir, _proc_root)
+                    except Exception:
+                        pass
+                    for _ in range(5):
+                        time.sleep(2)
+                        try:
+                            result = _call(service, "host.desktop.list_windows", {})
+                        except Exception:
+                            break
+                        windows = result["windows"]
+                        assert isinstance(windows, list)
+                        present = any(
+                            isinstance(w, dict) and w.get("window_id") == window_id for w in windows
+                        )
+                        if not present:
+                            gone = True
+                            break
+                    if not gone:
+                        try:
+                            _signal_vscode_pid(
+                                pid, pidfd, signal.SIGKILL, user_data_dir, _proc_root
+                            )
+                        except Exception:
+                            pass
+                finally:
+                    if pidfd is not None:
+                        os.close(pidfd)
     try:
         if proc.poll() is None:
             proc.terminate()

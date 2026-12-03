@@ -581,23 +581,53 @@ class HostBridgeDaemon:
           then rides on the same answer, best-effort and
           never masking the process answer, annotated into
           the effect as ``desktop_stopped``.
+
+        One validated target (Codex #213 wave 2, P1 4765426173):
+        ``params.run_id`` is required (a string of 1..256
+        characters, like ``_stop_run`` enforces) and, when the
+        envelope carries a run_id, it must match it — otherwise
+        the process service would stop one run's processes (it
+        keys on params.run_id) while the desktop stop killed
+        another run's backend (it used the envelope run_id).
+        The target is computed BEFORE any mutation and used
+        everywhere: the projection, the process-service call and
+        the desktop stop. A mismatch is ``binding_mismatch``;
+        a missing/malformed params.run_id is ``invalid_params``.
         """
+        # One validated target for BOTH stops (see the docstring):
+        # params.run_id is the target; the envelope run_id, when
+        # present, must agree with it. Validated before any
+        # mutation, so a refusal never stops half a run.
+        target_run_id = request.params.get("run_id")
+        if not isinstance(target_run_id, str) or not 1 <= len(target_run_id) <= 256:
+            raise ProcessError(
+                "invalid_params",
+                "params.run_id must be a string of 1..256 characters",
+                request_id=request.request_id,
+            )
+        if request.run_id is not None and request.run_id != target_run_id:
+            raise ProcessError(
+                "binding_mismatch",
+                f"envelope run_id {request.run_id!r} does not match "
+                f"params.run_id {target_run_id!r}",
+                request_id=request.request_id,
+            )
         if not self._process_service.has_profiles():
             if self._desktop_service is None:
                 raise UnknownCapabilityError(request.capability, request_id=request.request_id)
             projection = self._effect_emitter.build_projection(
                 kind=EFFECT_KINDS[CAPABILITY_PROCESS_STOP],
                 principal_id=request.principal_id,
-                run_id=request.run_id,
+                run_id=target_run_id,
                 fields={
-                    "run_id": request.run_id,
+                    "run_id": target_run_id,
                     "processes": [],
                     "all_final": True,
                     "desktop_stopped": True,
                 },
             )
             projected_result: dict[str, object] = {
-                "run_id": request.run_id,
+                "run_id": target_run_id,
                 "desktop": {"stopped": True},
                 "effect": projection,
             }
@@ -607,7 +637,7 @@ class HostBridgeDaemon:
                     "effect does not fit the response frame budget",
                     request_id=request.request_id,
                 )
-            desktop_stop = self._desktop_service.stop_run(request.principal_id, request.run_id)
+            desktop_stop = self._desktop_service.stop_run(request.principal_id, target_run_id)
             if desktop_stop is None:
                 # No live backend: nothing mutated, and the
                 # process API does not exist on this daemon —
@@ -628,11 +658,11 @@ class HostBridgeDaemon:
             request.request_id,
             token,
             principal_id=request.principal_id,
-            run_id=request.run_id,
+            run_id=target_run_id,
         )
         if self._desktop_service is not None:
             try:
-                desktop_stop = self._desktop_service.stop_run(request.principal_id, request.run_id)
+                desktop_stop = self._desktop_service.stop_run(request.principal_id, target_run_id)
             except Exception:  # noqa: BLE001 - best-effort, never masks the answer
                 desktop_stop = None
             if desktop_stop is not None:

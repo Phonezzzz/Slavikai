@@ -777,6 +777,98 @@ def test_process_stop_no_profiles_no_backend_is_unknown(tmp_path: Path) -> None:
     assert excinfo.value.code == "unknown_capability"
 
 
+# --- Codex #213 fix-pass (wave 2, P1 4765426173): one validated STOP target ---
+
+
+def test_process_stop_mismatched_run_id_is_binding_mismatch(tmp_path: Path) -> None:
+    """Envelope run_id != params.run_id: refuse BEFORE any mutation.
+
+    The process service keys on params.run_id while the desktop stop
+    used the envelope run_id, so a mismatched STOP killed one run's
+    processes and another run's desktop. Now both sides use one
+    validated target (params.run_id) and a mismatch is refused up
+    front: neither service is touched.
+    """
+    process = _FakeProcess(profiles=True, available=True)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    with pytest.raises(ProcessError) as excinfo:
+        _dispatch(
+            daemon,
+            _request("host.process.stop", run_id="run-1", params={"run_id": "run-2"}),
+        )
+    assert excinfo.value.code == "binding_mismatch"
+    assert process.calls == []
+    assert desktop.stop_calls == []
+
+
+def test_process_stop_no_profiles_mismatched_run_id_is_binding_mismatch(
+    tmp_path: Path,
+) -> None:
+    process = _FakeProcess(profiles=False)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    with pytest.raises(ProcessError) as excinfo:
+        _dispatch(
+            daemon,
+            _request("host.process.stop", run_id="run-1", params={"run_id": "run-2"}),
+        )
+    assert excinfo.value.code == "binding_mismatch"
+    assert desktop.stop_calls == []
+
+
+def test_process_stop_no_profiles_missing_run_id_is_invalid_params(
+    tmp_path: Path,
+) -> None:
+    """params.run_id is required: without it there is no target to stop.
+
+    The no-profiles branch used to stop the desktop from the envelope
+    run_id alone; now a missing params.run_id is invalid_params
+    before any mutation, matching _stop_run's own validation.
+    """
+    process = _FakeProcess(profiles=False)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    with pytest.raises(ProcessError) as excinfo:
+        _dispatch(daemon, _request("host.process.stop", params={}))
+    assert excinfo.value.code == "invalid_params"
+    assert desktop.stop_calls == []
+
+
+@pytest.mark.parametrize("bad", ["", "x" * 257, 7, None])
+def test_process_stop_bad_params_run_id_is_invalid_params(tmp_path: Path, bad: object) -> None:
+    process = _FakeProcess(profiles=False)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    with pytest.raises(ProcessError) as excinfo:
+        _dispatch(daemon, _request("host.process.stop", params={"run_id": bad}))
+    assert excinfo.value.code == "invalid_params"
+    assert desktop.stop_calls == []
+
+
+def test_process_stop_absent_envelope_run_id_uses_params_target(
+    tmp_path: Path,
+) -> None:
+    """No envelope run_id: the validated params target is used everywhere.
+
+    The process service and the desktop stop both receive
+    params.run_id (the fake echoes it into the effect), never the
+    absent envelope.
+    """
+    process = _FakeProcess(profiles=True, available=True)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    result = _dispatch(
+        daemon,
+        _request("host.process.stop", run_id=None, params={"run_id": "run-2"}),
+    )
+    assert result["run_id"] == "run-2"
+    assert desktop.stop_calls == [("owner", "run-2")]
+    effect = result.get("effect")
+    assert isinstance(effect, dict)
+    assert effect["run_id"] == "run-2"
+
+
 # --- finding 2 (P2): observe stays visible when only control is down ---
 
 

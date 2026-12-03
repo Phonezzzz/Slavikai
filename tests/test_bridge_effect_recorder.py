@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from core.bridge_effect_recorder import (
+    DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES,
     OBSERVATION_SOURCE_BINDER,
     OBSERVATION_SOURCE_MANUAL,
     OBSERVATION_SOURCE_POLL_LOOP,
@@ -352,6 +353,80 @@ def test_error_classification_table(
         message=f"{code} happened",
     )
     assert outcome.outcome == expected, code
+
+
+# --- Codex #213 fix-pass (wave 2, P2 4765426197 / 4765426201, one finding
+# posted twice): desktop pre-dispatch refusals are no_effect ---
+
+
+@pytest.mark.parametrize("code", sorted(DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES))
+def test_desktop_pre_dispatch_refusal_is_no_effect(
+    recorder: BridgeEffectRecorder, code: str
+) -> None:
+    """Every code in the desktop pre-dispatch set, on a control
+    capability, proves no input was sent: each of its raise sites
+    runs before any backend call capable of sending input."""
+    outcome = recorder.record_error(
+        capability="host.desktop.type_text_focused",
+        request_id=f"req-{code}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "no_effect", code
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "denied",
+        "route_not_portal",
+        "route_not_atspi",
+        "backend_error",
+        "unverified",
+        "request_timeout",
+        "internal_error",
+        "desktop_unavailable",
+    ],
+)
+def test_desktop_post_dispatch_error_stays_unknown(
+    recorder: BridgeEffectRecorder, code: str
+) -> None:
+    """Post-dispatch codes stay unknown even on a control capability:
+    the input may already have been sent (denied/route checks run
+    after the call; desktop_unavailable is raised by cul_mcp._call
+    after the request was written, when the subprocess dies waiting
+    for the reply)."""
+    outcome = recorder.record_error(
+        capability="host.desktop.type_text_focused",
+        request_id=f"req-post-{code}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "unknown", code
+
+
+@pytest.mark.parametrize("code", ["not_allowlisted", "password_field", "stale_snapshot"])
+def test_desktop_pre_dispatch_code_on_other_capability_stays_unknown(
+    recorder: BridgeEffectRecorder, code: str
+) -> None:
+    """The pre-dispatch set is capability-aware: the same code on a
+    non-desktop capability proves nothing about that handler."""
+    outcome = recorder.record_error(
+        capability="host.fs.write",
+        request_id=f"req-other-{code}",
+        principal_id=_OWNER,
+        run_id=None,
+        params={"root_id": "work", "path": "a.txt"},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "unknown", code
 
 
 def test_unknown_write_id_retry_is_unknown(recorder: BridgeEffectRecorder) -> None:
