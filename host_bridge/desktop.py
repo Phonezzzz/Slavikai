@@ -4032,7 +4032,6 @@ class HostDesktopService:
             check=lambda state: self._click_confirmed(
                 state,
                 target.object_ref,
-                element_index,
                 pre_signature,
             ),
         )
@@ -4383,6 +4382,18 @@ class HostDesktopService:
         )
         target = self._target_node(pre_state, element_index, "set_text")
         self._check_element_identity(snapshot_id, element_index, target)
+        # DOT [FINDING] 2026-12-03 19:51 (P1): the postcondition binds
+        # to the ORIGINAL node by object_ref — the element index floats
+        # between snapshots, so a different node at the index must never
+        # confirm the effect. The ref is known here: _target_node
+        # resolved the fresh node and _check_element_identity bound it
+        # to the observed element. When the backend reported no ref
+        # (None) there is no binding — _text_matches then stays
+        # unconfirmed, never an index guess (CUL always provides a ref).
+        # Dispatch itself still uses element_index + the fresh snapshot
+        # id — the index is the dispatch address inside one snapshot,
+        # only the postcondition binding changes.
+        target_ref = target.object_ref
         if _is_password_node(target):
             raise DesktopError(
                 "password_field",
@@ -4436,7 +4447,7 @@ class HostDesktopService:
             run_id,
             app_id=window.app_id,
             window_id=window.window_id,
-            check=lambda state: self._text_matches(state, element_index, text),
+            check=lambda state: self._text_matches(state, target_ref, text),
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "set_text")
@@ -4629,7 +4640,6 @@ class HostDesktopService:
                 "the focused element is a password field; sending keys into a "
                 "password field is a hard deny (test A19)",
             )
-        pre_focused_index = focused.index
         pre_signature = self._node_signature(focused)
         backend = self._backend_for(principal_id, run_id, for_control=True)
         baseline = self._check_indicator(backend, token, op="press_key")
@@ -4660,7 +4670,6 @@ class HostDesktopService:
             check=lambda state: self._key_confirmed(
                 state,
                 focused.object_ref,
-                pre_focused_index,
                 pre_signature,
             ),
         )
@@ -4727,37 +4736,38 @@ class HostDesktopService:
         )
 
     @staticmethod
-    def _target_in_fresh_tree(
-        nodes: list[TreeNode], target_ref: str | None, target_index: int
-    ) -> TreeNode | None:
+    def _target_in_fresh_tree(nodes: list[TreeNode], target_ref: str | None) -> TreeNode | None:
         """Find the pre-call target in a fresh tree, by stable identity.
 
         ``object_ref`` is stable across snapshots for the same element
         (live A2 2026-12-02: 85/85 refs common, 0 index-changed); the
-        pre-call index is only a fallback for backends that report no
-        refs (CUL always provides one). A node at the index whose ref
-        names a DIFFERENT element proves the target is gone — it is
-        never the target (Codex #213 wave 7, P1 4782114092).
+        positional index never substitutes for identity — an index
+        between snapshots does not certify the same node (DOT [FINDING]
+        2026-12-03 19:51, P1 follow-up: the same proof defect already
+        removed from click_at (DOT 15:29), _typed_text_confirmed (DOT
+        19:18) and _text_matches (this commit)).
 
-        Residual (DOT [FINDING] 2026-12-03 19:18, P1 follow-up): the
-        index fallback is the same proof defect already removed from
-        click_at (DOT 15:29) and from _typed_text_confirmed (ref-only
-        since this commit) — an index between snapshots does not
-        certify the same node. It remains ONLY for _click_confirmed
-        and _key_confirmed, which still resolve through this helper;
-        their fallback use is a recorded residual for DOT to weigh,
-        not a fix in this commit. (Same class as the recorded
-        _text_matches residual: set_text confirmation by
-        element_index alone.)
+        Returns the node carrying ``target_ref``, or None when no node
+        carries it — on a complete tree that PROVES the target is gone
+        (the wave-7 rule, P1 4782114092: a node at the old index whose
+        ref names a DIFFERENT element proves the target is gone — it is
+        never the target — and the same holds when the old index is
+        empty or holds a ref-less node). The caller applies the
+        truncated-tree rule to the None case.
+
+        A None ref is a programming error here, not "not found": with
+        no identity anchor neither presence nor absence can be
+        established, so the callers must treat it as UNKNOWN (return
+        False, keep polling) and never call this helper with it.
         """
-        if target_ref is not None:
-            for node in nodes:
-                if node.object_ref == target_ref:
-                    return node
+        if target_ref is None:
+            raise ValueError(
+                "target_ref is required: a None ref cannot prove the "
+                "target present or gone — callers must treat it as "
+                "unknown, never as disappearance"
+            )
         for node in nodes:
-            if node.index == target_index:
-                if node.object_ref is not None and node.object_ref != target_ref:
-                    return None
+            if node.object_ref == target_ref:
                 return node
         return None
 
@@ -4765,7 +4775,6 @@ class HostDesktopService:
     def _click_confirmed(
         state: dict[str, object],
         target_ref: str | None,
-        target_index: int,
         pre_signature: tuple[object, ...],
     ) -> bool:
         """A semantic click is confirmed only by a concrete change to
@@ -4778,10 +4787,26 @@ class HostDesktopService:
         any tree change, including an unrelated node's update). Focus
         that was already there before the call proves nothing (Codex
         #213 wave 1, P2 4764730594). Disappearance confirms only on a
-        complete tree (Codex #213 wave 9, P1 4784432253)."""
+        complete tree (Codex #213 wave 9, P1 4784432253). Unknown
+        identity confirms nothing either (DOT [FINDING] 2026-12-03
+        19:51, P1 follow-up): with no object_ref anchor the target can
+        be neither found nor proven gone — the check stays unconfirmed."""
+        if target_ref is None:
+            # DOT [FINDING] 2026-12-03 19:51 (P1 follow-up): unknown
+            # identity is not proven disappearance. With no identity
+            # anchor the index can certify neither presence (a changed
+            # signature at the index may belong to another node) nor
+            # absence (the target may have been re-indexed, not
+            # consumed) — so the check stays unconfirmed and the
+            # re-observation keeps polling to the budget (UNVERIFIED),
+            # exactly like the truncated-tree absence branch below.
+            # Polling, not an immediate return: the check protocol is
+            # bool-only and the outcome is the same (unverified); the
+            # path is unreachable with CUL, which always provides refs.
+            return False
         nodes = state["nodes"]
         assert isinstance(nodes, list)
-        target = HostDesktopService._target_in_fresh_tree(nodes, target_ref, target_index)
+        target = HostDesktopService._target_in_fresh_tree(nodes, target_ref)
         if target is None:
             # Codex #213 wave 9, P1 4784432253: absence proves the
             # click only in a COMPLETE tree — on a truncated tree the
@@ -4895,12 +4920,23 @@ class HostDesktopService:
         return False
 
     @staticmethod
-    def _text_matches(state: dict[str, object], element_index: int, expected: str) -> bool:
+    def _text_matches(state: dict[str, object], target_ref: str | None, expected: str) -> bool:
+        """Set_text postcondition, bound to the ORIGINAL node by object_ref.
+
+        DOT [FINDING] 2026-12-03 19:51 (P1): the text of a different
+        node sitting at the pre-call index does not confirm the effect
+        on the original node — the index floats between snapshots. With
+        no stable ref (a backend that reports none — CUL always
+        provides one) there is no binding and the check stays
+        unconfirmed, never an index guess; the caller then returns
+        UNVERIFIED, never no_effect (the input was sent).
+        """
+        if target_ref is None:
+            return False
         nodes = state["nodes"]
         assert isinstance(nodes, list)
         for node in nodes:
-            if node.index == element_index:
-                assert isinstance(node, TreeNode)
+            if isinstance(node, TreeNode) and node.object_ref == target_ref:
                 return node.text == expected or node.value == expected
         return False
 
@@ -4960,7 +4996,6 @@ class HostDesktopService:
     def _key_confirmed(
         state: dict[str, object],
         focused_ref: str | None,
-        focused_index: int,
         pre_signature: tuple[object, ...],
     ) -> bool:
         """A key press is confirmed only by a concrete change to the
@@ -4972,10 +5007,20 @@ class HostDesktopService:
         only on a complete tree (Codex #213 wave 9, P1 4784432253). A
         change to any OTHER
         node — or a mere re-indexing — proves nothing (the old global
-        fingerprint confirmed on any tree change)."""
+        fingerprint confirmed on any tree change). Unknown identity
+        confirms nothing either (DOT [FINDING] 2026-12-03 19:51, P1
+        follow-up): with no object_ref anchor the focused element can
+        be neither found nor proven gone — the check stays unconfirmed."""
+        if focused_ref is None:
+            # DOT [FINDING] 2026-12-03 19:51 (P1 follow-up): same
+            # unknown-identity rule as _click_confirmed — no anchor,
+            # no confirmation and no proven disappearance; the
+            # re-observation keeps polling to the budget (UNVERIFIED).
+            # Polling, not an immediate return: see _click_confirmed.
+            return False
         nodes = state["nodes"]
         assert isinstance(nodes, list)
-        target = HostDesktopService._target_in_fresh_tree(nodes, focused_ref, focused_index)
+        target = HostDesktopService._target_in_fresh_tree(nodes, focused_ref)
         if target is None:
             # Codex #213 wave 9, P1 4784432253: same absence rule as
             # _click_confirmed — on a truncated tree the focused

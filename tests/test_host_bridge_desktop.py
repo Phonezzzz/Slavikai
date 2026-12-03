@@ -2017,12 +2017,17 @@ def test_set_text_text_box_role_is_editable(service: HostDesktopService, fake: F
     # "text box" (states include "editable") — the old role set missed
     # it, so set_text/type_text into the editor were refused.
     fake.action_verified = True
+    # DOT [FINDING] 2026-12-03 19:51 (P1): the post-action tree must
+    # carry refs — _text_matches is ref-only now, so a ref-less
+    # post-tree can never confirm. CUL always provides refs; the
+    # fixture models that.
     fake.after_action_tree = [
         TreeNode(
             index=0,
             role="frame",
             name="Text Editor",
             bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
         ),
         TreeNode(
             index=5,
@@ -2032,8 +2037,14 @@ def test_set_text_text_box_role_is_editable(service: HostDesktopService, fake: F
             bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
             text="new text",
             caret_offset=8,
+            object_ref=":1.1/org/test/text-5",
         ),
-        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+            object_ref=":1.1/org/test/menubar-7",
+        ),
     ]
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
     result = _call(
@@ -2051,12 +2062,17 @@ def test_set_text_verified_and_text_never_in_effect(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
     fake.action_verified = True
+    # DOT [FINDING] 2026-12-03 19:51 (P1): the post-action tree must
+    # carry refs — _text_matches is ref-only now, so a ref-less
+    # post-tree can never confirm. CUL always provides refs; the
+    # fixture models that.
     fake.after_action_tree = [
         TreeNode(
             index=0,
             role="frame",
             name="Text Editor",
             bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
         ),
         TreeNode(
             index=5,
@@ -2066,8 +2082,14 @@ def test_set_text_verified_and_text_never_in_effect(
             bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
             text="new text",
             caret_offset=8,
+            object_ref=":1.1/org/test/text-5",
         ),
-        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+            object_ref=":1.1/org/test/menubar-7",
+        ),
     ]
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
     result = _call(
@@ -2095,6 +2117,157 @@ def test_set_text_unverified_when_cul_not_verified(
         token=_token(seconds=3.0),
     )
     assert result["verified"] is False
+    assert "effect" not in result
+
+
+def test_set_text_unverified_when_other_node_at_index_holds_text(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 19:51 (P1): _text_matches resolved the
+    # postcondition by element_index alone — the text of a DIFFERENT
+    # node sitting at the index confirmed the effect on the original
+    # node. The original node (ref :1.1/org/test/text-5) still holds
+    # "hello" at its new index 9; the node now at index 5 already
+    # holds "new text". Only the original node's text may confirm.
+    fake.action_verified = True
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
+        ),
+        TreeNode(
+            index=9,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="hello",
+            caret_offset=5,
+            object_ref=":1.1/org/test/text-5",
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Other",
+            states=("editable",),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="new text",
+            caret_offset=8,
+            object_ref=":1.1/org/test/other-5",
+        ),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+            object_ref=":1.1/org/test/menubar-7",
+        ),
+    ]
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.set_text",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+
+
+def test_set_text_verified_when_original_node_moved_index(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 19:51 (P1): the postcondition binds to
+    # the original object_ref, not the index — the original node moved
+    # to index 9 and holds the new text, while a different node now
+    # sits at index 5 and still holds the old text. The effect on the
+    # ORIGINAL node confirms.
+    fake.action_verified = True
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
+        ),
+        TreeNode(
+            index=9,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="new text",
+            caret_offset=8,
+            object_ref=":1.1/org/test/text-5",
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Other",
+            states=("editable",),
+            bounds={"x": 100, "y": 800, "width": 2000, "height": 400},
+            text="hello",
+            caret_offset=2,
+            object_ref=":1.1/org/test/other-5",
+        ),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+            object_ref=":1.1/org/test/menubar-7",
+        ),
+    ]
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.set_text",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+    )
+    assert result["verified"] is True
+    assert result["route"] == "atspi"
+
+
+def test_set_text_unverified_when_post_tree_has_no_refs(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] 2026-12-03 19:51 (P1): with no stable ref in the
+    # post-action tree there is no binding to the original node — the
+    # index alone never certifies it, so the result stays UNVERIFIED
+    # (same shape as _typed_text_confirmed's ref-only rule, DOT 19:18).
+    # This tree is DELIBERATELY ref-less: a backend that reports no
+    # refs (CUL always provides one) can never confirm set_text.
+    fake.action_verified = True
+    fake.after_action_tree = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Text Editor",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+        ),
+        TreeNode(
+            index=5,
+            role="text",
+            name="Text",
+            states=("focused", "editable"),
+            bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
+            text="new text",
+            caret_offset=8,
+        ),
+        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+    ]
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    result = _call(
+        service,
+        "host.desktop.set_text",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+        token=_token(seconds=3.0),
+    )
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
     assert "effect" not in result
 
 
@@ -6533,12 +6706,17 @@ def test_set_text_unobserved_pill_is_unverified(
         "pointer": False,
     }
     fake.action_verified = True
+    # DOT [FINDING] 2026-12-03 19:51 (P1): the post-action tree must
+    # carry refs — _text_matches is ref-only now, so a ref-less
+    # post-tree can never confirm. CUL always provides refs; the
+    # fixture models that.
     fake.after_action_tree = [
         TreeNode(
             index=0,
             role="frame",
             name="Text Editor",
             bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
         ),
         TreeNode(
             index=5,
@@ -6548,8 +6726,14 @@ def test_set_text_unobserved_pill_is_unverified(
             bounds={"x": 100, "y": 100, "width": 2000, "height": 1200},
             text="new text",
             caret_offset=8,
+            object_ref=":1.1/org/test/text-5",
         ),
-        TreeNode(index=7, role="menu bar", bounds={"x": 0, "y": 0, "width": 2560, "height": 30}),
+        TreeNode(
+            index=7,
+            role="menu bar",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 30},
+            object_ref=":1.1/org/test/menubar-7",
+        ),
     ]
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
     result = _call(
@@ -6984,7 +7168,6 @@ def test_click_unverified_when_target_absent_on_truncated_tree() -> None:
         HostDesktopService._click_confirmed(
             _state_with_nodes(nodes, truncated=False),
             ":1.1/org/test/text-5",
-            5,
             pre_signature,
         )
         is True
@@ -6993,7 +7176,6 @@ def test_click_unverified_when_target_absent_on_truncated_tree() -> None:
         HostDesktopService._click_confirmed(
             _state_with_nodes(nodes, truncated=True),
             ":1.1/org/test/text-5",
-            5,
             pre_signature,
         )
         is False
@@ -7013,14 +7195,13 @@ def test_click_confirmed_when_target_present_and_changed_on_truncated_tree() -> 
         HostDesktopService._click_confirmed(
             _state_with_nodes(changed, truncated=True),
             ":1.1/org/test/text-5",
-            5,
             pre_signature,
         )
         is True
     )
     unchanged = _state_with_nodes(_tree_nodes(), truncated=True)
     assert (
-        HostDesktopService._click_confirmed(unchanged, ":1.1/org/test/text-5", 5, pre_signature)
+        HostDesktopService._click_confirmed(unchanged, ":1.1/org/test/text-5", pre_signature)
         is False
     )
 
@@ -7036,7 +7217,6 @@ def test_key_unverified_when_focused_node_absent_on_truncated_tree() -> None:
         HostDesktopService._key_confirmed(
             _state_with_nodes(nodes, truncated=False),
             ":1.1/org/test/text-5",
-            5,
             pre_signature,
         )
         is True
@@ -7045,10 +7225,122 @@ def test_key_unverified_when_focused_node_absent_on_truncated_tree() -> None:
         HostDesktopService._key_confirmed(
             _state_with_nodes(nodes, truncated=True),
             ":1.1/org/test/text-5",
-            5,
             pre_signature,
         )
         is False
+    )
+
+
+def test_click_unverified_when_target_ref_unknown() -> None:
+    # DOT [FINDING] 2026-12-03 19:51 (P1 follow-up): unknown identity
+    # is not proven disappearance. With no identity anchor the index
+    # can certify neither presence (a changed signature at the index
+    # may belong to another node) nor absence (the target may have
+    # been re-indexed, not consumed).
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    # (i) the target is absent from the post tree entirely: the old
+    # code read the missing target as disappearance and confirmed on
+    # a complete tree.
+    nodes = [node for node in _tree_nodes() if node.index != 5]
+    assert (
+        HostDesktopService._click_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            None,
+            pre_signature,
+        )
+        is False
+    )
+    # (ii) the node at the index is ref-less with a changed signature:
+    # the old code returned it as the target and confirmed from a
+    # possibly-different node's change.
+    changed = [
+        replace(node, states=("editable",), object_ref=None) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._click_confirmed(
+            _state_with_nodes(changed, truncated=False),
+            None,
+            pre_signature,
+        )
+        is False
+    )
+
+
+def test_key_unverified_when_focused_ref_unknown() -> None:
+    # DOT [FINDING] 2026-12-03 19:51 (P1 follow-up): same unknown
+    # identity rule for press_key — no anchor, no confirmation and
+    # no proven disappearance.
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [node for node in _tree_nodes() if node.index != 5]
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            None,
+            pre_signature,
+        )
+        is False
+    )
+    changed = [
+        replace(node, states=("editable",), object_ref=None) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._key_confirmed(
+            _state_with_nodes(changed, truncated=False),
+            None,
+            pre_signature,
+        )
+        is False
+    )
+
+
+def test_click_confirmed_when_target_gone_despite_ref_less_node_at_index() -> None:
+    # DOT [FINDING] 2026-12-03 19:51 (P1 follow-up), case (a): the
+    # target ref is known and NO node in the complete post tree
+    # carries it — the target is gone, so disappearance still
+    # confirms, even though a ref-less node now occupies its old
+    # index. (Honest guard: this passes on the old code too, but via
+    # signature comparison against the ref-less node; after the fix
+    # it confirms via proven disappearance instead.)
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [
+        replace(node, states=("editable",), object_ref=None) if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._click_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+        )
+        is True
+    )
+
+
+def test_click_confirmed_when_different_ref_at_index_still_means_gone() -> None:
+    # Wave 7, P1 4782114092, preserved: a node at the index whose ref
+    # names a DIFFERENT element proves the target is gone — it is
+    # never the target. (Honest guard: passes on the old code too;
+    # the ref-only helper reaches the same None via the ref scan.)
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [
+        replace(node, object_ref=":1.1/org/test/other-5", states=("editable",))
+        if node.index == 5
+        else node
+        for node in _tree_nodes()
+    ]
+    assert (
+        HostDesktopService._click_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+        )
+        is True
     )
 
 
