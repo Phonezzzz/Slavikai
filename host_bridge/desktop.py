@@ -209,6 +209,14 @@ DOCTOR_CACHE_TTL_S: Final[float] = 30.0
 # (spawn itself is bounded by _SPAWN_TIMEOUT_S), and a waiter for
 # an in-flight probe waits at most this long for the shared result.
 DOCTOR_PROBE_TIMEOUT_S: Final[float] = 60.0
+# Pre-dispatch indicator quiesce (Codex #213 wave 6, DEC-T11-F6-001
+# variant A): when the visible pill already names this agent and the
+# operation about to run, the service waits this long for it to hide
+# before dispatching — a pill with no event id cannot otherwise be
+# told apart from the previous call's. The extension auto-hides the
+# pill 8 s after an event, so 10 s covers it with margin.
+INDICATOR_QUIESCE_TIMEOUT_S: Final[float] = 10.0
+INDICATOR_QUIESCE_POLL_S: Final[float] = 0.25
 # Reservation key for a transient doctor probe in _pending_spawns
 # (Codex #213 wave 5, P1 4780801546): the probe backend counts
 # against MAX_LIVE_BACKENDS like any live backend.
@@ -724,7 +732,7 @@ class DesktopBackend(Protocol):
     @property
     def client_name(self) -> str: ...
 
-    def spawn(self) -> None: ...
+    def spawn(self, *, for_read: bool = False) -> None: ...
     def stop(self) -> None: ...
     @property
     def stopped(self) -> bool: ...
@@ -979,6 +987,32 @@ def _require_unique_focused_node(nodes: list[TreeNode], op: str) -> TreeNode:
     return focused[0]
 
 
+def _require_complete_tree(pre_state: dict[str, object], op: str) -> None:
+    """Refuse a dispatch decision on a truncated tree (Codex #213 wave 6,
+    P1 4781425030).
+
+    ``pre_state["truncated"]`` is set exactly on incomplete trees (the
+    CUL spill/page fetch failed, or the service caps
+    MAX_OBSERVE_DEPTH / MAX_OBSERVE_NODES dropped nodes) — but nothing
+    checked it before dispatch. A focused password node in the dropped
+    tail is invisible: the visible prefix yields exactly one focused
+    node, it passes the password/editable checks, and the input goes to
+    real OS focus. The same holds for click_at's point-check
+    (_node_at_point sees only the truncated list). Refuse BEFORE
+    dispatch (typed error, no dispatch). Visual-only calls (no tree at
+    all) do not consult a tree and are unaffected — that boundary is
+    F1/PD-002, not this finding.
+    """
+    if pre_state.get("truncated"):
+        raise DesktopError(
+            "truncated_tree",
+            f"{op}: the accessibility tree is truncated (nodes were "
+            "dropped by the CUL fetch or the service caps); a focused "
+            "or password element may be in the unseen tail, so no input "
+            "is dispatched on this tree — observe the app again",
+        )
+
+
 def _is_elevation_window(window: WindowInfo, elevation_app_ids: tuple[str, ...]) -> bool:
     normalized = _normalize_app_id(window.app_id)
     return normalized is not None and normalized in {
@@ -1148,6 +1182,23 @@ class HostDesktopService:
         try:
             # Phase 1 — reserve the slot under the lock (fast; no spawn).
             with self._lock:
+                # Codex #213 wave 6, P2 4781425017: the control gate
+                # lives HERE, at the fetch, not only at spawn. Read
+                # fetches spawn through the read env (no Wayland
+                # refusal — AT-SPI reads work from SSH), so a live
+                # read-spawned backend for this run exists in a
+                # non-Wayland session; a control fetch must never be
+                # handed it. Refuse before the existing-backend return
+                # and before any spawn — desktop_unavailable, the same
+                # code the gated spawn used to raise.
+                if for_control and os.environ.get("XDG_SESSION_TYPE") != "wayland":
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "desktop.control is unavailable: the daemon is not in a "
+                        f"Wayland session (XDG_SESSION_TYPE="
+                        f"{os.environ.get('XDG_SESSION_TYPE')!r}); "
+                        "run the daemon as a service to offer desktop control",
+                    )
                 # Codex #213 wave 5, P1 4780801540: a closed service
                 # publishes no new backend — a spawn racing shutdown
                 # must not hand a live backend to a caller after the
@@ -1193,10 +1244,15 @@ class HostDesktopService:
                     )
                 self._pending_spawns[run_key] = self._pending_spawns.get(run_key, 0) + 1
             # Phase 2 — spawn OUTSIDE the lock (up to 30 s); stop_run and
-            # _mark_run_stopped stay unblocked while this runs.
+            # _mark_run_stopped stay unblocked while this runs. Read
+            # fetches spawn through the read env (Codex #213 wave 6,
+            # P2 4781425017 — no Wayland refusal for AT-SPI reads);
+            # control fetches spawn gated (the fetch-time check above
+            # already refused a non-Wayland session, so the gated spawn
+            # is defense-in-depth here, not the only gate).
             spawned = self._backend_factory()
             try:
-                spawned.spawn()
+                spawned.spawn(for_read=not for_control)
             except Exception:
                 with self._lock:
                     self._discard_pending(run_key)
@@ -1354,9 +1410,13 @@ class HostDesktopService:
     # -- availability --------------------------------------------------
 
     def probe(self) -> bool:
-        """Eager availability check (daemon start()): doctor via a
+        """Eager doctor check (daemon start()): the read probe via a
         transient CUL process, plus the daemon-session assert. The
-        result is cached; health() refreshes it."""
+        result is cached; health() refreshes it. This is the DOCTOR
+        result, not control availability: the probe spawns through the
+        read env (Codex #213 wave 6, P2 4781425017), so it can be True
+        from a non-Wayland session — is_available() (control) applies
+        the Wayland check on top of the cached doctor result."""
         available, _ = self._doctor_cached(force=True)
         return available
 
@@ -1372,7 +1432,12 @@ class HostDesktopService:
         and XDG_SESSION_TYPE do NOT gate observe: AT-SPI reads need
         neither the input path nor the portal, so a daemon run from SSH
         can still observe (control stays fail-closed via
-        is_control_available / is_available)."""
+        is_control_available / is_available). The doctor probe itself
+        spawns through the read env (Codex #213 wave 6, P2 4781425017),
+        so this is now true from a non-Wayland session when the doctor
+        is healthy — verified live 2026-12-03: the pinned CUL server
+        spawns and reports all six readiness flags True with
+        XDG_SESSION_TYPE unset and even without WAYLAND_DISPLAY."""
         _, doctor = self._doctor_cached(force=False)
         return self._doctor_flags_ready(doctor, OBSERVE_READY_FLAGS)
 
@@ -1449,11 +1514,16 @@ class HostDesktopService:
         # Prober: run the probe outside the lock. The doctor() call
         # gets a bounded token (spawn itself is bounded by
         # _SPAWN_TIMEOUT_S); a token-less probe could hang up to the
-        # 300 s tool default.
+        # 300 s tool default. The probe is a READ (Codex #213 wave 6,
+        # P2 4781425017): it spawns through the read env, so a healthy
+        # doctor is visible from a non-Wayland session instead of
+        # caching a spawn error — control availability is decided
+        # separately by is_available() (_doctor_from_cache's Wayland
+        # check), never by this probe.
         cached: dict[str, object] = {}
         try:
             backend = self._backend_factory()
-            backend.spawn()
+            backend.spawn(for_read=True)
             try:
                 probe_token = CancelToken(
                     deadline=time.monotonic() + DOCTOR_PROBE_TIMEOUT_S,
@@ -1545,7 +1615,7 @@ class HostDesktopService:
     ) -> dict[str, object]:
         if capability == "host.desktop.health":
             _check_params(params, frozenset())
-            return self.health()
+            return self.health(principal_id=principal_id)
         if capability == "host.desktop.observe":
             return self.observe(params, token, principal_id=principal_id, run_id=run_id)
         if capability == "host.desktop.list_windows":
@@ -1689,7 +1759,7 @@ class HostDesktopService:
         backend: DesktopBackend | None = None
         try:
             backend = self._backend_factory()
-            backend.spawn()
+            backend.spawn(for_read=True)
             state = backend.get_app_state(app_id=app_id, window_id=window_id, token=token)
             state_window = state.get("window")
             if isinstance(state_window, WindowInfo):
@@ -1720,7 +1790,21 @@ class HostDesktopService:
                 except Exception:  # noqa: BLE001 - best-effort cleanup
                     pass
 
-    def health(self) -> dict[str, object]:
+    def health(self, *, principal_id: str | None = None) -> dict[str, object]:
+        """Service health + the caller's own unverified observations.
+
+        Codex #213 wave 6, P1 4781425024: the cancelled-call records
+        (principal_id + run_id + app_id + window_id of another run) were
+        returned to ANY principal. They are per-principal now: health()
+        returns only the records whose principal_id matches the caller.
+        There is NO all-records view, by design: principal_id is
+        self-declared attribution (ADR-0013 §4 — the bridge never
+        authorizes from request JSON), so letting a caller see every
+        principal's records by naming "owner" would be a silent
+        owner-bypass. The coordinator reads its runs' records by
+        calling health() under the same principal_id it attributes its
+        runs to. Health without a principal returns no records.
+        """
         available, doctor = self._doctor_cached(force=True)
         readiness = doctor.get("readiness") if isinstance(doctor, dict) else None
         blockers: list[object] = []
@@ -1742,7 +1826,13 @@ class HostDesktopService:
             "blockers": blockers,
             "can_capture_screenshots": can_screenshot,
             "indicator": {"extension": "computer-use-linux@avifenesh.dev"},
-            "unverified_observations": list(self._unverified_observations),
+            "unverified_observations": [
+                record
+                for record in self._unverified_observations
+                if principal_id is not None
+                and isinstance(record, dict)
+                and record.get("principal_id") == principal_id
+            ],
         }
 
     # -- read-only operations ------------------------------------------
@@ -2301,13 +2391,18 @@ class HostDesktopService:
                         if window is not None
                         else None
                     ),
-                    # The bounds come from the SAME get_app_state call
-                    # as the frame (DOT residual PD-005: "obtained
-                    # together with the frame") — they bind the pixels
-                    # to the window's position at capture time.
-                    bounds_two_sided=(
-                        frozenset({window.window_id}) if window is not None else frozenset()
-                    ),
+                    # DOT residual PD-005 (Codex #213 wave 6): the bounds
+                    # come from the SAME get_app_state call as the frame,
+                    # but that is ONE RPC — in pinned CUL the window is
+                    # determined before a separate frame capture, so a
+                    # single RPC does not confirm the bounds relate to
+                    # the frame's pixels. A single measurement NEVER
+                    # binds pixels to coordinates: the observe frame
+                    # stays VIEWABLE, but it is NOT clickable (click_at
+                    # refuses it with stale_screenshot). For clicking,
+                    # take a dedicated screenshot — it reads bounds on
+                    # BOTH sides of the capture.
+                    bounds_two_sided=frozenset(),
                 )
         return state
 
@@ -2426,28 +2521,13 @@ class HostDesktopService:
         )
         return window, state
 
-    def _check_indicator(self, backend: DesktopBackend, token: CancelToken) -> dict[str, object]:
-        """Pre-call indicator check (§4.7): the GNOME Shell extension
-        pill mechanism must be live AND, when a pill is showing, be OURS.
-
-        The pill is hidden when idle (the extension auto-hides it 8 s
-        after an event), so ``visible is False`` pre-call is NORMAL and
-        passes — the check proves the mechanism ANSWERS and is
-        well-formed. When a pill IS visible it must name this agent: a
-        pill from another agent event must not satisfy the check.
-
-        The operation is deliberately NOT matched here (Codex #213 wave 1,
-        P1 4764730546 as written is a false positive on this point): the
-        pill at pre-call time shows the LAST tool that emitted an event —
-        a screenshot, an observe-with-screenshot, or the previous call op
-        (CUL server.rs:943/1358/2084) — never the op about to run (its
-        event is emitted only when the action itself executes). Requiring
-        tool == op here would refuse every legitimate call whose
-        pre-dispatch screenshot/observation happened within the last 8 s.
-        The op match belongs to the sampler DURING the call
-        (_run_with_indicator_sampling), where the pill must show the
-        current op.
-        """
+    def _read_indicator_state(
+        self, backend: DesktopBackend, token: CancelToken
+    ) -> dict[str, object]:
+        """One validated pill read (mechanism answers + well-formed +
+        ours when visible). Any failure is indicator_unavailable —
+        the pill is mandatory, so an unreadable mechanism refuses the
+        call instead of letting it run unindicated."""
         try:
             state = backend.get_indicator_state(token=token)
         except Exception as exc:  # noqa: BLE001 - any failure is unavailable
@@ -2474,22 +2554,130 @@ class HostDesktopService:
             )
         return state
 
-    def _sample_indicator(self, backend: DesktopBackend, token: CancelToken, *, op: str) -> bool:
+    def _check_indicator(
+        self, backend: DesktopBackend, token: CancelToken, *, op: str
+    ) -> dict[str, object]:
+        """Pre-call indicator check (§4.7) + F6 freshness baseline
+        (DEC-T11-F6-001 variant A). Returns the baseline pill state
+        for the sampler.
+
+        The GNOME Shell extension pill mechanism must be live AND,
+        when a pill is showing, be OURS. The pill is hidden when idle
+        (the extension auto-hides it 8 s after an event), so
+        ``visible is False`` pre-call is NORMAL and passes — the check
+        proves the mechanism ANSWERS and is well-formed. When a pill IS
+        visible it must name this agent: a pill from another agent
+        event must not satisfy the check.
+
+        F6 freshness — the part this check CAN enforce: the extension
+        state carries no event id or timestamp, only agent + tool
+        (extension.js ``state()``), so a visible pill naming this
+        agent and the operation about to run may be the PREVIOUS
+        call's, and an old pill of the same agent and operation is NOT
+        proof of a fresh pill for this call. When the baseline pill
+        shows this agent + this op, the service QUIESCES: it polls
+        until the pill hides (bounded by
+        INDICATOR_QUIESCE_TIMEOUT_S — the pill auto-hides 8 s after an
+        event) and only then dispatches, so any pill observed during
+        the call is attributable to this call. A pill that never hides
+        is a typed refusal (``indicator_unavailable``), NO dispatch.
+        A baseline showing a DIFFERENT tool (or hidden) is already
+        clean: only this call can emit this op's pill.
+
+        The operation is deliberately NOT matched as a refusal when
+        the baseline shows a different tool (Codex #213 wave 1,
+        P1 4764730546 as written is a false positive on this point):
+        the pill at pre-call time shows the LAST tool that emitted an
+        event — a screenshot, an observe-with-screenshot, or the
+        previous call op (CUL server.rs:943/1358/2084) — never the op
+        about to run (its event is emitted only when the action itself
+        executes). The op match belongs to the sampler DURING the call
+        (_run_with_indicator_sampling), where the pill must show the
+        current op.
+
+        HONEST LIMITATION (DEC-T11-F6-001, for DOT): a pre-EFFECT
+        pill gate is NOT achievable on pinned CUL v0.7.62 via MCP. The
+        server emits the indicator event INSIDE the tool call,
+        milliseconds before dispatch, with no wait and no confirmation
+        channel: semantic click does indicator.action("click") then
+        immediately invoke_accessibility_action (server.rs:2476);
+        keys()/text() dispatch immediately after their event; pointer()
+        sleeps GLIDE 350 ms only as a cosmetic cursor glide after a
+        successful datagram send (indicator.rs). send() is
+        best-effort and its return is ignored by action()/keys()/
+        text(). There is no announce-only tool: the only way to
+        produce a pill for the current op is to execute the op. What
+        this service CAN guarantee, and does: (1) the mechanism
+        answers and the pill is ours pre-call; (2) no dispatch on a
+        stale same-op pill (quiesce-or-refuse above); (3) a pill
+        observed during the call is fresh (clean baseline); (4) a call
+        whose pill was never observed is never confirmed (unverified),
+        even when re-observation agrees — and an already-sent or
+        unknown effect is NEVER recorded as no_effect. For
+        portal-routed ops the pill is observed during the consent
+        wait, i.e. before the effect; for AT-SPI ops the pill is
+        emitted inside the call just before dispatch, so the
+        observation is concurrent with the effect, not a gate on it.
+        The residual pre-effect gap for AT-SPI ops stays disclosed;
+        closing it needs a CUL-side control point (upstream), not a
+        service-side wait.
+        """
+        state = self._read_indicator_state(backend, token)
+        if not state.get("visible") or state.get("tool") != op:
+            return state
+        # Stale same-op pill: quiesce until it hides (or shows a
+        # different tool), bounded; a pill that never hides refuses
+        # the call before any dispatch.
+        deadline = time.monotonic() + INDICATOR_QUIESCE_TIMEOUT_S
+        while True:
+            token.check()
+            if time.monotonic() >= deadline:
+                raise DesktopError(
+                    "indicator_unavailable",
+                    "GNOME Shell extension pill still shows this agent "
+                    f"and operation {op!r} from a previous call after "
+                    f"{INDICATOR_QUIESCE_TIMEOUT_S:.0f} s: a fresh pill "
+                    "for this call cannot be proven, refusing before dispatch",
+                )
+            time.sleep(INDICATOR_QUIESCE_POLL_S)
+            state = self._read_indicator_state(backend, token)
+            if not state.get("visible") or state.get("tool") != op:
+                return state
+
+    def _sample_indicator(
+        self,
+        backend: DesktopBackend,
+        token: CancelToken,
+        *,
+        op: str,
+        baseline: dict[str, object] | None = None,
+    ) -> bool:
         """One pill observation: visible + our agent + this op's tool.
 
         A sample that fails (extension unreachable mid-call) is not an
-        observation — it returns False, never raises.
+        observation — it returns False, never raises. With a baseline
+        (the pre-call pill from _check_indicator), a sample counts
+        only when the baseline could not be the pill being seen: the
+        baseline was hidden, or it showed a different tool.
+        _check_indicator already guarantees a clean baseline at
+        dispatch (it quiesces or refuses on a same-op pill), so this
+        is defense-in-depth — and it is what makes the sampler's
+        verdict attributable to THIS call rather than to a stale pill.
         """
         try:
             state = backend.get_indicator_state(token=token)
         except Exception:  # noqa: BLE001 - sampling never fails the call
             return False
-        return (
-            isinstance(state, dict)
-            and bool(state.get("visible"))
-            and state.get("agent") == self.config.client_name
-            and state.get("tool") == op
-        )
+        if (
+            not isinstance(state, dict)
+            or not bool(state.get("visible"))
+            or state.get("agent") != self.config.client_name
+            or state.get("tool") != op
+        ):
+            return False
+        if baseline is not None and baseline.get("visible") and baseline.get("tool") == op:
+            return False
+        return True
 
     def _run_with_indicator_sampling(
         self,
@@ -2498,6 +2686,7 @@ class HostDesktopService:
         token: CancelToken,
         *,
         op: str,
+        baseline: dict[str, object] | None = None,
     ) -> tuple[dict[str, object], bool]:
         """Run a portal call while sampling the extension pill every
         0.5 s. Returns (result, indicator_observed): whether the pill
@@ -2512,15 +2701,21 @@ class HostDesktopService:
         is mandatory as a mechanism (pre-call check) and as
         observation (Codex #213 wave 5, P1 4780801570): a call whose
         pill was never observed is never confirmed (unverified), even
-        when re-observation agrees. Full fail-closed (refusing the
-        call on an unobserved pill) is a DOT decision, not
-        implemented here."""
+        when re-observation agrees. DEC-T11-F6-001 variant A adds the
+        freshness baseline: the sampler counts only pills that cannot
+        be the pre-call pill (see _sample_indicator), and a stale
+        same-op pill refuses the call before dispatch in
+        _check_indicator. What the sampler CANNOT do on pinned CUL
+        v0.7.62 is gate the effect itself — the pill is emitted inside
+        the tool call just before dispatch (see _check_indicator's
+        honest limitation); the sampler observes, it does not block.
+        """
         done = threading.Event()
         samples: dict[str, object] = {"observed": False}
 
         def sampler() -> None:
             while not done.wait(0.5):
-                if self._sample_indicator(backend, token, op=op):
+                if self._sample_indicator(backend, token, op=op, baseline=baseline):
                     samples["observed"] = True
 
         thread = threading.Thread(target=sampler, daemon=True, name="desktop-indicator-sampler")
@@ -2532,7 +2727,9 @@ class HostDesktopService:
             thread.join(timeout=2.0)
             # Final synchronous sample (see the docstring): a fast
             # call can finish before the first poll.
-            if not samples["observed"] and self._sample_indicator(backend, token, op=op):
+            if not samples["observed"] and self._sample_indicator(
+                backend, token, op=op, baseline=baseline
+            ):
                 samples["observed"] = True
         return result, bool(samples["observed"])
 
@@ -2709,7 +2906,7 @@ class HostDesktopService:
             token, principal_id, run_id, window_id=window_id, require_portal=False
         )
         backend = self._backend_for(principal_id, run_id, for_control=True)
-        self._check_indicator(backend, token)
+        baseline = self._check_indicator(backend, token, op="activate_window")
         projection = self._build_effect_projection(
             kind="desktop.window",
             fields={"window_id": window.window_id, "app_id": window.app_id},
@@ -2726,6 +2923,7 @@ class HostDesktopService:
             lambda: backend.activate_window(window_id=window.window_id, token=token),
             token,
             op="activate_window",
+            baseline=baseline,
         )
         self._check_result_ok(result, "activate_window")
         confirmed, window_changed, _ = self._reobserve(
@@ -2812,7 +3010,7 @@ class HostDesktopService:
         # records it.
         pre_snapshot_id = str(pre_state.get("snapshot_id", "") or "")
         backend = self._backend_for(principal_id, run_id, for_control=True)
-        self._check_indicator(backend, token)
+        baseline = self._check_indicator(backend, token, op="click")
         projection = self._build_effect_projection(
             kind="desktop.action",
             fields={
@@ -2836,6 +3034,7 @@ class HostDesktopService:
             ),
             token,
             op="click",
+            baseline=baseline,
         )
         self._check_result_ok(result, "click")
         route = self._assert_route(result, expected=(ROUTE_ATSPI,), op="click")
@@ -3000,6 +3199,12 @@ class HostDesktopService:
                 f"fresh bounds {window.bounds} (the window moved since the screenshot)",
             )
         if pre_state.get("has_tree"):
+            # Codex #213 wave 6, P1 4781425030 (sweep): the point-check
+            # reads the same possibly-truncated tree as focused input —
+            # a password node in the dropped tail is invisible to
+            # _node_at_point. Refuse before dispatch; visual-only
+            # (no tree) is unaffected (F1/PD-002 boundary).
+            _require_complete_tree(pre_state, "click_at")
             node = self._node_at_point(pre_state, screen_x, screen_y)
             if _is_password_node(node):
                 raise DesktopError(
@@ -3011,7 +3216,7 @@ class HostDesktopService:
         pre_focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
         pre_focused_index = pre_focused.index if pre_focused is not None else None
         backend = self._backend_for(principal_id, run_id, for_control=True)
-        self._check_indicator(backend, token)
+        baseline = self._check_indicator(backend, token, op="click")
         projection = self._build_effect_projection(
             kind="desktop.click",
             fields={
@@ -3035,6 +3240,7 @@ class HostDesktopService:
             ),
             token,
             op="click",
+            baseline=baseline,
         )
         self._check_result_ok(result, "click_at")
         route = self._assert_route(result, expected=(ROUTE_PORTAL,), op="click_at")
@@ -3173,7 +3379,7 @@ class HostDesktopService:
         # records it.
         pre_snapshot_id = str(pre_state.get("snapshot_id", "") or "")
         backend = self._backend_for(principal_id, run_id, for_control=True)
-        self._check_indicator(backend, token)
+        baseline = self._check_indicator(backend, token, op="set_text")
         projection = self._build_effect_projection(
             kind="desktop.type",
             fields={
@@ -3197,6 +3403,7 @@ class HostDesktopService:
             ),
             token,
             op="set_text",
+            baseline=baseline,
         )
         self._check_result_ok(result, "set_text")
         route = self._assert_route(result, expected=(ROUTE_ATSPI,), op="set_text")
@@ -3262,6 +3469,7 @@ class HostDesktopService:
                 "type_text_focused requires an accessibility tree (visual-only "
                 "text input is forbidden); use click_at + observe, or a window with a tree",
             )
+        _require_complete_tree(pre_state, "type_text_focused")
         focused = _require_unique_focused_node(pre_state["nodes"], "type_text_focused")  # type: ignore[arg-type]
         if _is_password_node(focused):
             raise DesktopError(
@@ -3274,7 +3482,7 @@ class HostDesktopService:
         pre_text = focused.text
         pre_caret = focused.caret_offset
         backend = self._backend_for(principal_id, run_id, for_control=True)
-        self._check_indicator(backend, token)
+        baseline = self._check_indicator(backend, token, op="type_text")
         projection = self._build_effect_projection(
             kind="desktop.type",
             fields={"window_id": window.window_id, "app_id": window.app_id},
@@ -3289,6 +3497,7 @@ class HostDesktopService:
             lambda: backend.type_text_focused(text=text, window_id=window.window_id, token=token),
             token,
             op="type_text",
+            baseline=baseline,
         )
         self._check_result_ok(result, "type_text_focused")
         # F6: CUL's AT-SPI fallback inside the portal branch is an
@@ -3367,6 +3576,7 @@ class HostDesktopService:
                 "press_key is forbidden: it must not become a backdoor for "
                 "typing into a password field or an elevation dialog)",
             )
+        _require_complete_tree(pre_state, "press_key")
         focused = _require_unique_focused_node(pre_state["nodes"], "press_key")  # type: ignore[arg-type]
         if _is_password_node(focused):
             raise DesktopError(
@@ -3378,7 +3588,7 @@ class HostDesktopService:
         pre_caret = focused.caret_offset
         pre_node_count = _as_int(pre_state.get("node_count", 0))
         backend = self._backend_for(principal_id, run_id, for_control=True)
-        self._check_indicator(backend, token)
+        baseline = self._check_indicator(backend, token, op="press_key")
         projection = self._build_effect_projection(
             kind="desktop.key",
             fields={"window_id": window.window_id, "app_id": window.app_id, "key": key},
@@ -3393,6 +3603,7 @@ class HostDesktopService:
             lambda: backend.press_key(key=key, window_id=window.window_id, token=token),
             token,
             op="press_key",
+            baseline=baseline,
         )
         self._check_result_ok(result, "press_key")
         route = self._assert_route(result, expected=(ROUTE_PORTAL,), op="press_key")
@@ -3652,16 +3863,28 @@ def _is_editable_node(node: TreeNode) -> bool:
     return _is_editable_role(node.role) or "editable" in node.states
 
 
-def desktop_subprocess_env(config: DesktopConfig) -> dict[str, str]:
+def _build_desktop_subprocess_env(config: DesktopConfig, *, for_read: bool) -> dict[str, str]:
     """Clean env for the CUL subprocess (schema §4.3, ADR-A12).
 
     Allowlisted inheritance only (never the full daemon env) + the
     portal pins; forbidden vars are removed even if the daemon's env
-    somehow contains them. The daemon's own ``XDG_SESSION_TYPE`` must
-    be ``wayland`` — a daemon run from SSH (tty) cannot prove a portal
+    somehow contains them. ``for_read=True`` is the OBSERVE spawn path
+    (Codex #213 wave 6, P2 4781425017): AT-SPI reads need neither the
+    input path nor the portal, so the Wayland refusal below does not
+    apply — verified live 2026-12-03 that the pinned CUL server
+    spawns, reports a healthy doctor, and returns AT-SPI trees with
+    XDG_SESSION_TYPE unset and even without WAYLAND_DISPLAY (the
+    session bus is all the reads need). ``for_read=False`` is the
+    CONTROL spawn path: the daemon's own ``XDG_SESSION_TYPE`` must be
+    ``wayland`` — a daemon run from SSH (tty) cannot prove a portal
     route, so spawning refuses (fail-closed) instead of lying to CUL
-    about the session type."""
-    if os.environ.get("XDG_SESSION_TYPE") != "wayland":
+    about the session type. The two builders differ ONLY in that
+    refusal: in a Wayland session they produce identical envs, so a
+    read-spawned backend serving a later control fetch (same run, same
+    session) is not a weaker spawn — and control fetches additionally
+    refuse a non-Wayland session in _backend_for before returning any
+    backend."""
+    if not for_read and os.environ.get("XDG_SESSION_TYPE") != "wayland":
         raise DesktopError(
             "desktop_unavailable",
             "desktop.control is unavailable: the daemon is not in a "
@@ -3677,6 +3900,25 @@ def desktop_subprocess_env(config: DesktopConfig) -> dict[str, str]:
     for name in CUL_ENV_FORBIDDEN:
         env.pop(name, None)
     return env
+
+
+def desktop_subprocess_env(config: DesktopConfig) -> dict[str, str]:
+    """Control spawn env: refuses a non-Wayland session (fail-closed).
+
+    See _build_desktop_subprocess_env. Read spawns use
+    desktop_subprocess_env_for_read instead."""
+    return _build_desktop_subprocess_env(config, for_read=False)
+
+
+def desktop_subprocess_env_for_read(config: DesktopConfig) -> dict[str, str]:
+    """Observe spawn env: same pins/inheritance as the control env,
+    minus the Wayland refusal (Codex #213 wave 6, P2 4781425017).
+
+    AT-SPI reads need neither the input path nor the portal. This env
+    must NEVER spawn a backend that serves control: control fetches
+    refuse a non-Wayland session in _backend_for, and the control
+    spawn path stays gated."""
+    return _build_desktop_subprocess_env(config, for_read=True)
 
 
 def build_desktop_service(
@@ -3733,4 +3975,5 @@ __all__ = [
     "build_desktop_service",
     "desktop_policy_class",
     "desktop_subprocess_env",
+    "desktop_subprocess_env_for_read",
 ]
