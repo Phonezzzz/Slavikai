@@ -66,8 +66,6 @@ import hashlib
 import json
 import logging
 import os
-import re
-import stat
 import threading
 import time
 import typing
@@ -203,26 +201,10 @@ _MAX_NODE_TEXT_CHARS: Final[int] = 4096
 SCREENSHOT_TTL_S: Final[float] = 300.0
 # Startup-GC scan bound (Codex #213 wave 9, P2 4784432239): the GC
 # streams the screenshots directory and stops after this many entries
-# examined — 4x the 256-deletion cap, so a directory of millions of
-# fresh files cannot hold daemon startup hostage either.
+# examined — the scan only counts, it deletes nothing (DOT 17:49), but
+# a directory of millions of files still must not hold daemon startup
+# hostage.
 _GC_STARTUP_SCAN_LIMIT: Final[int] = 1024
-# Service-issued screenshot identity (DOT [FINDING] 2026-12-03 17:22,
-# P1, startup GC): _store_screenshot is the only writer into
-# desktop-screenshots/, and it names files uuid4-hex + suffix
-# (".jpg" for image/jpeg, ".png" for image/png), mode 0600, owned by
-# the daemon UID, holding real image bytes. The startup GC deletes a
-# previous-run leftover only when the file proves this identity — the
-# name pattern below, mode 0600, this UID, image magic matching the
-# suffix, same device, stale. Anything else is skipped, never
-# deleted: a benign file bind-mounted over the scan dir cannot match
-# the conjunction. Honest boundary: a same-UID actor that deliberately
-# forges ALL markers can plant a deletable file — but that actor has
-# write access to the 0700 dir and could delete the files directly,
-# so it is outside the threat model (accidental deletion of foreign
-# files, not a malicious same-UID actor).
-_SERVICE_SCREENSHOT_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{32}\.(?:jpg|png)")
-_JPEG_MAGIC: Final[bytes] = b"\xff\xd8\xff"
-_PNG_MAGIC: Final[bytes] = b"\x89PNG\r\n\x1a\n"
 SNAPSHOT_TTL_S: Final[float] = 300.0
 # Screenshot payload bounds (Codex #213 wave 8, P2 4783631597):
 # _MAX_SCREENSHOT_BYTES is the disk-write seam of the same limit
@@ -1417,8 +1399,10 @@ class HostDesktopService:
         if backend_factory is None:
             backend_factory = self._default_backend_factory
         self._backend_factory = backend_factory
-        # Delete stale screenshot files left by a previous run
-        # (Codex #213 wave 5, P2 4780801560 — see _gc_startup_screenshots).
+        # Count unconfirmed stale screenshot files left by a previous
+        # run (Codex #213 wave 5, P2 4780801560 — see
+        # _gc_startup_screenshots; the GC deletes nothing since DOT
+        # [FINDING] 2026-12-03 17:49 — no trusted creation record).
         self._gc_startup_screenshots()
 
     # -- lifecycle -----------------------------------------------------
@@ -2891,136 +2875,73 @@ class HostDesktopService:
         return meta
 
     def _gc_startup_screenshots(self) -> None:
-        """Delete stale screenshot files left by a previous run.
+        """Count unconfirmed stale screenshot files left by a previous run.
 
         Codex #213 wave 5, P2 4780801560: shutdown() deletes the
         registered files, but a daemon that crashed never runs
         shutdown — its screenshots would accumulate across restarts.
-        At startup, delete files older than the screenshot TTL (they
-        are stale by the service's own TTL) in the screenshots
-        subdirectory. Best-effort and bounded; never raises.
 
-        DOT [FINDING] 2026-12-03 17:22 (P1, file-mutation boundary):
-        the GC deletes ONLY files proving service-issued identity —
-        a conjunction, all of which must hold, else the file is
-        SKIPPED (never deleted): (1) the name matches the service's
-        filename scheme (uuid4 hex + .jpg/.png); (2) a regular file,
-        not a symlink (opened O_NOFOLLOW — a symlink fails with
-        ELOOP); (3) mode exactly 0600; (4) owned by this UID;
-        (5) image magic matching the suffix (JPEG/PNG); (6) the same
-        device as the scan directory; (7) older than the TTL;
-        (8) the mount policy re-validated (as before). The previous
-        delete-by-name/age behaviour is gone: a benign file
-        bind-mounted over the scan dir, or left there by another
-        program, cannot match the conjunction. The unlink runs by
-        name inside a directory fd pinned to the scan dir, after a
-        pre-unlink (device, inode) re-check against the opened fd
-        (same discipline as _delete_screenshot_file). Honest
-        boundary: a same-UID actor that deliberately forges ALL
-        markers can plant a deletable file — but that actor has write
-        access to the 0700 dir and could delete the files directly,
-        so it is outside the threat model (accidental deletion of
-        foreign files, not a malicious same-UID actor).
+        DOT [FINDING] 2026-12-03 17:49 (P1, startup GC — the same P1
+        as 17:22): the previous GC deleted a leftover when it matched
+        an identity conjunction (service filename scheme, mode 0600,
+        this UID, image magic, same device, stale, mount policy) —
+        but those checks only DESCRIBE a file, they do not prove
+        SlavikAI created it: a foreign screenshot of the same user
+        can match them without deliberate forgery, and dirfd pins the
+        directory, not the origin of the files inside it. So the
+        startup GC deletes NOTHING: a previous-run file has no trusted
+        record of its creation, and auto-deletion without one risks
+        deleting foreign files. The scan still runs (bounded,
+        streaming — see the 14:37 note below) and logs how many
+        unconfirmed stale files were left in place; only files the
+        service itself registered are deleted, at TTL eviction and
+        shutdown, where the (device, inode) binding is proven.
+        Follow-up (NOT built here): a trusted creation record — e.g.
+        a registry persisted across restarts — would let a future GC
+        delete unconfirmed files safely; until one exists, they stay.
+        Best-effort and bounded; never raises.
         """
         subdir = self.config.screenshots_dir / "desktop-screenshots"
         cutoff = time.time() - SCREENSHOT_TTL_S
-        deleted = 0
         examined = 0
+        stale_unconfirmed = 0
+        # DOT [FINDING] 2026-12-03 14:37: the wave-9 bound counted
+        # iterations of the outer loop, but Path.iterdir() in CPython
+        # 3.14.4 first collects the whole scandir into a list
+        # (coordinator-measured: +12 MiB RSS on a 60k-entry directory
+        # after a single next(), vs 0 for os.scandir()) — so the scan
+        # bound never bounded the memory. Read through the streaming
+        # os.scandir() and count the records READ (examined), one at a
+        # time; nothing is retained per entry. The explicit next() loop
+        # is deliberate: a for loop pulls one entry past the limit
+        # before the check breaks.
         try:
-            _check_screenshots_dir_mounts(subdir, home=self.config.home)
-        except (PermissionError, ValueError):
-            return
-        # Pin the scan directory: opens/unlinks below run by name
-        # inside this fd, so a directory swap mid-scan cannot redirect
-        # them at a different directory.
-        try:
-            subdir_fd = os.open(subdir, os.O_RDONLY | os.O_DIRECTORY)
+            scandir_it = os.scandir(subdir)
         except OSError:
             return
-        try:
-            subdir_dev = os.fstat(subdir_fd).st_dev
-            # DOT [FINDING] 2026-12-03 14:37: the wave-9 bound counted
-            # iterations of the outer loop, but Path.iterdir() in CPython
-            # 3.14.4 first collects the whole scandir into a list
-            # (coordinator-measured: +12 MiB RSS on a 60k-entry directory
-            # after a single next(), vs 0 for os.scandir()) — so the scan
-            # bound never bounded the memory. Read through the streaming
-            # os.scandir() and count the records READ (examined), one at a
-            # time; nothing is retained per entry. The explicit next() loop
-            # is deliberate: a for loop pulls one entry past the limit
-            # before the check breaks.
-            scandir_it = os.scandir(subdir)
-            with scandir_it:
-                while examined < _GC_STARTUP_SCAN_LIMIT and deleted < 256:
-                    try:
-                        entry = next(scandir_it)
-                    except StopIteration:
-                        break
-                    except OSError:
-                        return
-                    examined += 1
-                    if not _SERVICE_SCREENSHOT_NAME_RE.fullmatch(entry.name):
+        with scandir_it:
+            while examined < _GC_STARTUP_SCAN_LIMIT:
+                try:
+                    entry = next(scandir_it)
+                except StopIteration:
+                    break
+                except OSError:
+                    return
+                examined += 1
+                try:
+                    if not entry.is_file(follow_symlinks=False):
                         continue
-                    # O_NONBLOCK is load-bearing: opening a FIFO with
-                    # O_RDONLY alone would block until a writer appears
-                    # (a uuid-named FIFO planted in the scan dir would
-                    # hang daemon startup); with O_NONBLOCK the open
-                    # returns at once and the S_ISREG check below skips
-                    # it. O_NOFOLLOW refuses symlinks (ELOOP -> skip).
-                    try:
-                        fd = os.open(
-                            entry.name,
-                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                            dir_fd=subdir_fd,
-                        )
-                    except OSError:
+                    if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
                         continue
-                    try:
-                        file_stat = os.fstat(fd)
-                        if not stat.S_ISREG(file_stat.st_mode):
-                            continue
-                        if stat.S_IMODE(file_stat.st_mode) != 0o600:
-                            continue
-                        if file_stat.st_uid != os.getuid():
-                            continue
-                        if file_stat.st_dev != subdir_dev:
-                            continue
-                        if file_stat.st_mtime >= cutoff:
-                            continue
-                        expected_magic = _PNG_MAGIC if entry.name.endswith(".png") else _JPEG_MAGIC
-                        try:
-                            head = os.read(fd, 8)
-                        except OSError:
-                            continue
-                        if not head.startswith(expected_magic):
-                            continue
-                        # Pre-unlink re-validation (same discipline as
-                        # _delete_screenshot_file): the name may have
-                        # been rebound between the open and the unlink
-                        # — only unlink while it still names the fd's
-                        # file.
-                        try:
-                            current_stat = os.stat(
-                                entry.name, dir_fd=subdir_fd, follow_symlinks=False
-                            )
-                        except OSError:
-                            continue
-                        if (current_stat.st_dev, current_stat.st_ino) != (
-                            file_stat.st_dev,
-                            file_stat.st_ino,
-                        ):
-                            continue
-                        try:
-                            os.unlink(entry.name, dir_fd=subdir_fd)
-                        except FileNotFoundError:
-                            pass  # already gone: counts as deleted, like missing_ok=True
-                        except OSError:
-                            continue
-                        deleted += 1
-                    finally:
-                        os.close(fd)
-        finally:
-            os.close(subdir_fd)
+                except OSError:
+                    continue
+                stale_unconfirmed += 1
+        if stale_unconfirmed:
+            logger.warning(
+                "startup GC: %d unconfirmed stale screenshot file(s) left in place "
+                "(no trusted creation record; not deleted)",
+                stale_unconfirmed,
+            )
 
     def _delete_screenshot_file(self, meta: ScreenshotMeta) -> None:
         """Best-effort delete of an evicted/expired screenshot file.
