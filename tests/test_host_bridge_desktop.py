@@ -7305,6 +7305,12 @@ def test_click_confirmed_when_target_gone_despite_ref_less_node_at_index() -> No
     # index. (Honest guard: this passes on the old code too, but via
     # signature comparison against the ref-less node; after the fix
     # it confirms via proven disappearance instead.)
+    # DOT [FINDING] 2026-12-03 20:21: the post tree this builds (a
+    # ref-less node) cannot occur from pinned CUL v0.7.62 — every node
+    # it returns carries a non-empty object_ref (guarantee recorded
+    # on _target_in_fresh_tree) — so the branch confirms because the
+    # guarantee excludes ref-less nodes. The test locks the behavior;
+    # this comment records the reliance.
     target = next(node for node in _tree_nodes() if node.index == 5)
     pre_signature = HostDesktopService._node_signature(target)
     nodes = [
@@ -7336,6 +7342,48 @@ def test_click_confirmed_when_different_ref_at_index_still_means_gone() -> None:
     ]
     assert (
         HostDesktopService._click_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+        )
+        is True
+    )
+
+
+def test_click_confirmed_when_target_absent_from_complete_all_ref_tree() -> None:
+    # DOT [FINDING] 2026-12-03 20:21 (control): the pure disappearance
+    # case at unit level — the target is absent by ref, the index slot
+    # is empty, and EVERY node in the complete post tree carries a
+    # ref, so the ref scan is exhaustive and absence proves
+    # disappearance. (Honest guard: passes on 26e2831 too — the 20:21
+    # fix is the pinned-CUL proof, not a behavior change; this test
+    # locks the control the proof relies on.)
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [node for node in _tree_nodes() if node.index != 5]
+    assert all(node.object_ref is not None for node in nodes)
+    assert (
+        HostDesktopService._click_confirmed(
+            _state_with_nodes(nodes, truncated=False),
+            ":1.1/org/test/text-5",
+            pre_signature,
+        )
+        is True
+    )
+
+
+def test_key_confirmed_when_focused_node_absent_from_complete_all_ref_tree() -> None:
+    # DOT [FINDING] 2026-12-03 20:21 (control): same pure
+    # disappearance case for press_key — the focused node is absent
+    # by ref from a complete all-ref tree, so disappearance confirms
+    # the key. (Honest guard: passes on 26e2831 too, same reason as
+    # the click control above.)
+    target = next(node for node in _tree_nodes() if node.index == 5)
+    pre_signature = HostDesktopService._node_signature(target)
+    nodes = [node for node in _tree_nodes() if node.index != 5]
+    assert all(node.object_ref is not None for node in nodes)
+    assert (
+        HostDesktopService._key_confirmed(
             _state_with_nodes(nodes, truncated=False),
             ":1.1/org/test/text-5",
             pre_signature,

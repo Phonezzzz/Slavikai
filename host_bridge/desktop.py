@@ -4755,6 +4755,26 @@ class HostDesktopService:
         empty or holds a ref-less node). The caller applies the
         truncated-tree rule to the None case.
 
+        Ref-exhaustiveness (DOT [FINDING] 2026-12-03 20:21): the None
+        case proves disappearance only because every node in a tree
+        the pinned CUL returns carries a non-empty ``object_ref`` — so
+        the ref scan above is exhaustive over identities and a missing
+        ref cannot hide the target among ref-less nodes. The guarantee
+        is pinned CUL v0.7.62 (tag a3c5543): the only production node
+        constructor is ``read_node`` (atspi_tree.rs), which sets
+        ``object_ref`` from the opened AT-SPI object (``object_ref_id``
+        = bus name + object path, never empty); null refs fail to open
+        (``as_accessible_proxy`` returns Err on Null, atspi-proxies
+        0.13.0) and are skipped, never emitted; both encodings
+        serialize ``object_ref`` unconditionally (``AccessibilityNode``,
+        ``CompactNode``); the tree code is identical between the tag
+        and the clone HEAD, and the service enforces the pin at spawn
+        (SHA-256 + ``serverInfo.version`` check, cul_mcp.py).
+        ``truncated=false`` alone does NOT prove this — it proves only
+        that the tree is complete. The guarantee is pin-scoped:
+        re-verify it on any CUL re-pin before relying on disappearance
+        confirmation again.
+
         A None ref is a programming error here, not "not found": with
         no identity anchor neither presence nor absence can be
         established, so the callers must treat it as UNKNOWN (return
@@ -4814,6 +4834,11 @@ class HostDesktopService:
             # failed), so an ignored click would confirm from a paging
             # failure alone. Unverified: the re-observation keeps
             # polling to the budget.
+            # (DOT [FINDING] 2026-12-03 20:21: completeness alone does
+            # not prove absence — the ref scan must also be exhaustive,
+            # i.e. every node must carry a ref. That half is the
+            # pinned-CUL v0.7.62 guarantee, recorded on
+            # _target_in_fresh_tree; re-verify it on any CUL re-pin.)
             return not bool(state.get("truncated"))
         return HostDesktopService._node_signature(target) != pre_signature
 
@@ -5025,6 +5050,9 @@ class HostDesktopService:
             # Codex #213 wave 9, P1 4784432253: same absence rule as
             # _click_confirmed — on a truncated tree the focused
             # element may only be in the dropped tail.
+            # (DOT [FINDING] 2026-12-03 20:21: same pinned-CUL v0.7.62
+            # guarantee as _click_confirmed — see _target_in_fresh_tree;
+            # re-verify it on any CUL re-pin.)
             return not bool(state.get("truncated"))
         if "focused" not in target.states:
             return True
