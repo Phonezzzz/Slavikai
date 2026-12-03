@@ -6308,6 +6308,9 @@ def test_backend_spawn_does_not_publish_after_shutdown(
     # published after it, handing a live backend to a caller after the
     # service was closed. The closed flag refuses the publish (and the
     # finally stops the spawned backend).
+    # DOT [FINDING] 2026-12-03 16:51 (P2): shutdown() now WAITS for the
+    # reserved spawn to settle, so it must run in a thread here — a
+    # direct call would stall until the spawn is released (48 s bound).
     service = HostDesktopService(
         config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
     )
@@ -6325,8 +6328,15 @@ def test_backend_spawn_does_not_publish_after_shutdown(
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     assert started.wait(timeout=10.0)
-    service.shutdown()
-    release.set()
+    shutdown_thread, shutdown_done = _shutdown_in_thread(service)
+    time.sleep(0.5)
+    try:
+        assert not shutdown_done.is_set(), "shutdown() returned while a spawn was still in flight"
+    finally:
+        release.set()
+    assert shutdown_done.wait(timeout=10.0)
+    shutdown_thread.join(timeout=10.0)
+    assert not shutdown_thread.is_alive()
     thread.join(timeout=10.0)
     assert not thread.is_alive()
     error = outcome.get("error")
@@ -7794,9 +7804,23 @@ class _BlockingSpawnBackend(FakeBackend):
 
     def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None:
         self.spawn_started.set()
-        while not self.spawn_release.is_set():
+        while True:
+            # DOT [FINDING] 2026-12-03 16:51 (P2): the stopped check
+            # comes FIRST — stop() during the blocked spawn must
+            # unblock it without starting a process. (Previously the
+            # release check came first — and stop() below sets BOTH
+            # flags — so a thread waking after stop() took the release
+            # path and forked. The doctor-probe test's spawn_count == 0
+            # assertion passed only on GIL timing: old shutdown()
+            # returned at once, so the main thread usually asserted
+            # before the spawn thread woke. With shutdown() now
+            # WAITING for the spawn to settle, the fork would complete
+            # before shutdown() returns and the assertion would fail
+            # deterministically — so the check order is load-bearing.)
             if self.stopped:
                 return
+            if self.spawn_release.is_set():
+                break
             time.sleep(0.02)
         super().spawn(for_read=for_read)
 
@@ -8171,3 +8195,326 @@ def test_click_at_refuses_frame_evicted_by_parallel_screenshot(
         == "stale_screenshot"
     )
     assert not [call for call in fake.calls if call[0] == "click_at"]
+
+
+# --- DOT [FINDING] 2026-12-03 16:51, wave-10 residuals (red first) ----------
+
+
+class _UncancellableSpawnBackend(FakeBackend):
+    """Fake backend whose spawn blocks until released, then always forks.
+
+    Models the real CUL spawn (DOT [FINDING] 2026-12-03 16:51, P2
+    shutdown recovery): once spawn() is called the process starts — a
+    concurrent stop() does NOT cancel the fork (the real backend only
+    kills the process mid-handshake). Unlike _BlockingSpawnBackend
+    (whose poll loop models a pre-fork cancellation), this backend
+    proves shutdown() WAITS for an in-flight spawn to settle instead
+    of returning while a process is about to start.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.spawn_started = threading.Event()
+        self.spawn_release = threading.Event()
+
+    def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None:
+        self.spawn_started.set()
+        assert self.spawn_release.wait(timeout=30.0), "spawn was never released"
+        super().spawn(for_read=for_read, token=token)
+
+    def stop(self) -> None:
+        # Deliberately does NOT release the spawn: a stop racing the
+        # spawn must not cancel the fork, only kill the process once
+        # it exists (real CulMcpBackend semantics).
+        super().stop()
+
+
+def _shutdown_in_thread(
+    service: HostDesktopService,
+) -> tuple[threading.Thread, threading.Event]:
+    """Run service.shutdown() in a thread; return (thread, done event)."""
+    done = threading.Event()
+
+    def run() -> None:
+        service.shutdown()
+        done.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, done
+
+
+def _mount_bindings_for(monkeypatch: pytest.MonkeyPatch, shots: Path) -> None:
+    """Make the screenshots subdir a bind mount from a deny source.
+
+    Same shape as the wave-10 mount tests: the topology changes AFTER
+    daemon start (the config was clean), so only a per-operation
+    re-validation can see it.
+    """
+    bindings = [(shots / "desktop-screenshots", Path("/root/secret"))]
+    monkeypatch.setattr("core.desktop_security.read_mount_bindings", lambda: bindings)
+    monkeypatch.setattr("host_bridge.desktop.read_mount_bindings", lambda: bindings, raising=False)
+
+
+def test_cleanup_skips_delete_when_mount_topology_changes(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # DOT [FINDING] 2026-12-03 16:51 (P1, file-mutation boundary):
+    # cleanup deleted by string nesting only — after a mount-topology
+    # change the same path may name a file on another store. The
+    # mount-aware boundary now applies to cleanup too: a delete that
+    # cannot prove the file is still the registered snapshot on the
+    # original store removes nothing (the registry entry is still
+    # dropped).
+    meta = _call(service, "host.desktop.screenshot", {"window_id": 1})["screenshot"]
+    assert isinstance(meta, dict)
+    old_sid = str(meta["screenshot_id"])
+    old_file = config.screenshots_dir / str(meta["path"])
+    assert old_file.is_file()
+    service._screenshots[old_sid].created_at_mono = time.monotonic() - (SCREENSHOT_TTL_S + 1)
+    _mount_bindings_for(monkeypatch, config.screenshots_dir.resolve())
+    service._evict_stale_screenshots_locked()
+    assert old_file.is_file()
+    assert old_sid not in service._screenshots
+
+
+def test_cleanup_skips_delete_when_file_replaced(
+    service: HostDesktopService, config: DesktopConfig
+) -> None:
+    # Same finding, binding half: the file at the registered path was
+    # replaced (different inode) — cleanup must not delete the
+    # stranger, even though the path is string-nested and the mount
+    # topology is unchanged.
+    meta = _call(service, "host.desktop.screenshot", {"window_id": 1})["screenshot"]
+    assert isinstance(meta, dict)
+    old_sid = str(meta["screenshot_id"])
+    old_file = config.screenshots_dir / str(meta["path"])
+    assert old_file.is_file()
+    # Replace via a temp file + rename: the temp's inode was allocated
+    # while the old file still existed, so the stranger is guaranteed
+    # a different inode (an unlink + recreate could reuse the inode
+    # number and make the test flaky).
+    stranger = old_file.with_name(old_file.name + ".stranger")
+    stranger.write_bytes(b"not a screenshot")
+    os.replace(stranger, old_file)
+    service._screenshots[old_sid].created_at_mono = time.monotonic() - (SCREENSHOT_TTL_S + 1)
+    service._evict_stale_screenshots_locked()
+    assert old_file.is_file()
+    assert old_file.read_bytes() == b"not a screenshot"
+    assert old_sid not in service._screenshots
+
+
+def test_expired_screenshot_keeps_file_when_topology_changes(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same finding, expired-meta path in _screenshot_meta: the stale
+    # frame is refused, but its file must survive when the store
+    # binding cannot be confirmed.
+    meta = _call(service, "host.desktop.screenshot", {"window_id": 1})["screenshot"]
+    assert isinstance(meta, dict)
+    old_sid = str(meta["screenshot_id"])
+    old_file = config.screenshots_dir / str(meta["path"])
+    assert old_file.is_file()
+    service._screenshots[old_sid].created_at_mono = time.monotonic() - (SCREENSHOT_TTL_S + 1)
+    _mount_bindings_for(monkeypatch, config.screenshots_dir.resolve())
+    with pytest.raises(DesktopError) as excinfo:
+        service._screenshot_meta(old_sid)
+    assert excinfo.value.code == "stale_screenshot"
+    assert old_file.is_file()
+    assert old_sid not in service._screenshots
+
+
+def test_cleanup_skips_delete_when_mount_topology_unavailable(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same finding: when the mount topology cannot be read at all, the
+    # binding cannot be confirmed — delete nothing (fail-closed).
+    meta = _call(service, "host.desktop.screenshot", {"window_id": 1})["screenshot"]
+    assert isinstance(meta, dict)
+    old_sid = str(meta["screenshot_id"])
+    old_file = config.screenshots_dir / str(meta["path"])
+    assert old_file.is_file()
+    service._screenshots[old_sid].created_at_mono = time.monotonic() - (SCREENSHOT_TTL_S + 1)
+
+    def _unavailable() -> list[tuple[Path, Path]]:
+        raise OSError("mounts unreadable")
+
+    monkeypatch.setattr("core.desktop_security.read_mount_bindings", _unavailable)
+    monkeypatch.setattr("host_bridge.desktop.read_mount_bindings", _unavailable, raising=False)
+    service._evict_stale_screenshots_locked()
+    assert old_file.is_file()
+    assert old_sid not in service._screenshots
+
+
+def test_startup_gc_skips_delete_when_mount_topology_changes(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding, startup-GC path: it unlinks previous-run leftovers
+    # by directory scan (no registered meta, so no per-file binding) —
+    # the mount-aware boundary still applies: when the topology fails
+    # validation, delete nothing.
+    subdir = config.screenshots_dir / "desktop-screenshots"
+    subdir.mkdir(parents=True, exist_ok=True)
+    stale = subdir / "stale-1.jpg"
+    stale.write_bytes(b"old")
+    old_mtime = time.time() - SCREENSHOT_TTL_S - 60.0
+    os.utime(stale, (old_mtime, old_mtime))
+    _mount_bindings_for(monkeypatch, config.screenshots_dir.resolve())
+    HostDesktopService(
+        config, backend_factory=lambda: FakeBackend(), effect_emitter=EffectEmitter()
+    )
+    assert stale.exists()
+
+
+def test_shutdown_keeps_screenshots_when_topology_changes(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same finding, shutdown path: shutdown() deletes the registered
+    # files through the same helper — a changed topology must keep
+    # them on disk (the registry is still cleared).
+    meta = _call(service, "host.desktop.screenshot", {"window_id": 1})["screenshot"]
+    assert isinstance(meta, dict)
+    path = config.screenshots_dir / str(meta["path"])
+    assert path.is_file()
+    _mount_bindings_for(monkeypatch, config.screenshots_dir.resolve())
+    service.shutdown()
+    assert path.is_file()
+    assert service._screenshots == {}
+
+
+def test_shutdown_waits_for_inflight_recovery_spawn(config: DesktopConfig, wayland: None) -> None:
+    # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown recovery): the
+    # recovery spawn starts outside the lifecycle check — shutdown()
+    # could return between the registration and the spawn, and the
+    # process then starts after shutdown returned. shutdown() must
+    # wait for the reserved spawn to settle (started AND stopped)
+    # before returning.
+    backend = _UncancellableSpawnBackend()
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            service._record_cancelled_call(
+                "host.desktop.click_at",
+                {"window_id": 1, "app_id": EDITOR_APP_ID},
+                "owner",
+                "run-1",
+            )
+            outcome["done"] = True
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    assert backend.spawn_started.wait(timeout=10.0)
+    thread, done = _shutdown_in_thread(service)
+    time.sleep(0.5)
+    try:
+        assert not done.is_set(), "shutdown() returned while a spawn was still in flight"
+    finally:
+        backend.spawn_release.set()
+    assert done.wait(timeout=10.0)
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    # The process DID start (this is a wait, not a pre-fork cancel)
+    # and it is stopped before shutdown() returned.
+    assert backend.spawn_count == 1
+    assert backend.stopped is True
+    worker.join(timeout=10.0)
+    assert not worker.is_alive()
+    assert outcome.get("done") is True
+
+
+def test_shutdown_waits_for_inflight_doctor_spawn(config: DesktopConfig, wayland: None) -> None:
+    # Same finding, doctor path: it has the same shape (check +
+    # register under the lock, spawn outside it) and the same window
+    # — a probe whose spawn is in flight when shutdown lands must
+    # settle before shutdown() returns.
+    backend = _UncancellableSpawnBackend()
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    outcome: dict[str, object] = {}
+
+    def run_probe() -> None:
+        try:
+            outcome["available"] = service.probe()
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_probe, daemon=True)
+    worker.start()
+    assert backend.spawn_started.wait(timeout=10.0)
+    thread, done = _shutdown_in_thread(service)
+    time.sleep(0.5)
+    try:
+        assert not done.is_set(), "shutdown() returned while a spawn was still in flight"
+    finally:
+        backend.spawn_release.set()
+    assert done.wait(timeout=10.0)
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert backend.spawn_count == 1
+    assert backend.stopped is True
+    worker.join(timeout=10.0)
+    assert not worker.is_alive()
+    assert outcome.get("available") is False
+
+
+def test_shutdown_waits_for_inflight_control_spawn(config: DesktopConfig, wayland: None) -> None:
+    # Same finding, _backend_for path: same reserve → spawn → publish
+    # shape, same window — a control fetch whose spawn is in flight
+    # when shutdown lands must settle (publish refused, backend
+    # stopped) before shutdown() returns.
+    backend = _UncancellableSpawnBackend()
+    service = HostDesktopService(
+        config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+    )
+    outcome: dict[str, object] = {}
+
+    def run_fetch() -> None:
+        try:
+            outcome["backend"] = service._backend_for("owner", "run-9", for_control=True)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run_fetch, daemon=True)
+    worker.start()
+    assert backend.spawn_started.wait(timeout=10.0)
+    thread, done = _shutdown_in_thread(service)
+    time.sleep(0.5)
+    try:
+        assert not done.is_set(), "shutdown() returned while a spawn was still in flight"
+    finally:
+        backend.spawn_release.set()
+    assert done.wait(timeout=10.0)
+    thread.join(timeout=10.0)
+    assert not thread.is_alive()
+    assert backend.spawn_count == 1
+    assert backend.stopped is True
+    worker.join(timeout=10.0)
+    assert not worker.is_alive()
+    error = outcome.get("error")
+    assert isinstance(error, DesktopError)
+    assert error.code == "desktop_unavailable"
+
+
+def test_shutdown_returns_promptly_without_inflight_spawn(
+    service: HostDesktopService,
+) -> None:
+    # No-regression guard for the wait: with no spawn in flight,
+    # shutdown() must return at once, not wait out any timeout.
+    started = time.monotonic()
+    service.shutdown()
+    assert time.monotonic() - started < 2.0
