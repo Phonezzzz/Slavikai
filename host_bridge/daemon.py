@@ -570,8 +570,10 @@ class HostBridgeDaemon:
         stop the desktop returns a ``process.stop`` effect:
         - no profiles: the daemon emits the effect itself
           (frame-budgeted BEFORE the mutation, owner
-          condition 5); no live backend means no mutation
-          and the capability is unknown, as before.
+          condition 5); a stop with no live backend still sets
+          the stopped mark (the STOP is real), so the daemon
+          returns the effect it projected for the STOP instead
+          of discarding it as an unknown capability.
         - probe failed: the whole STOP is refused before any
           mutation, so ``process_unavailable`` truthfully
           means ``no_effect``.
@@ -639,10 +641,16 @@ class HostBridgeDaemon:
                 )
             desktop_stop = self._desktop_service.stop_run(request.principal_id, target_run_id)
             if desktop_stop is None:
-                # No live backend: nothing mutated, and the
-                # process API does not exist on this daemon —
-                # unknown, not unavailable.
-                raise UnknownCapabilityError(request.capability, request_id=request.request_id)
+                # No live backend — but stop_run still set the stopped
+                # mark before returning None, so the STOP is real: the
+                # run can no longer dispatch desktop input. The
+                # prepared projection already budgets the effect, so
+                # return it finalized instead of discarding the STOP
+                # as an unknown capability (Codex #213 wave 5, P1
+                # 4780801576).
+                result = dict(projected_result)
+                result["effect"] = self._effect_emitter.finalize(projection)
+                return result
             result = dict(desktop_stop)
             result["effect"] = self._effect_emitter.finalize(projection)
             return result

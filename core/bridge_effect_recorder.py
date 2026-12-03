@@ -136,6 +136,9 @@ _NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
         # (owner condition 5): the publish never ran.
         "effect_build_failed",
         # The request never reached a handler: nothing mutated.
+        # (A handler that DID run and mutate must never raise this —
+        # Codex #213 wave 5, P1 4780801576: the no-profiles STOP
+        # used to raise it after setting the stopped mark.)
         "unknown_capability",
         "unsupported_version",
         "malformed_request",

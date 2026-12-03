@@ -709,6 +709,28 @@ def _dispatch(daemon: HostBridgeDaemon, request: BridgeRequest) -> dict[str, obj
 # --- finding 1 (P1): one accounted effect for desktop STOP ---
 
 
+def test_process_stop_no_profiles_desktop_stop_without_live_backend_carries_effect(
+    tmp_path: Path,
+) -> None:
+    # Codex #213 wave 5, P1 4780801576: stop_run sets the stopped mark
+    # and returns None when there is no live backend — the STOP is real
+    # (the run can no longer dispatch desktop input), so the daemon
+    # must return the effect it projected for the STOP instead of
+    # discarding it as an unknown capability.
+    process = _FakeProcess(profiles=False)
+    desktop = _FakeDesktop(live=False)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
+    assert result["desktop"] == {"stopped": True}
+    assert desktop.stop_calls == [("owner", "run-1")]
+    effect = result.get("effect")
+    assert isinstance(effect, dict)
+    assert validate_effect_shape(effect) is None
+    assert effect["kind"] == "process.stop"
+    assert effect["run_id"] == "run-1"
+    assert effect.get("desktop_stopped") is True
+
+
 def test_process_stop_no_profiles_desktop_stop_carries_effect(tmp_path: Path) -> None:
     process = _FakeProcess(profiles=False)
     desktop = _FakeDesktop(live=True)
@@ -768,10 +790,24 @@ def test_process_stop_happy_path_stops_desktop_after_process_effect(
     assert effect.get("desktop_stopped") is True
 
 
-def test_process_stop_no_profiles_no_backend_is_unknown(tmp_path: Path) -> None:
+def test_process_stop_no_profiles_no_desktop_service_is_unknown(
+    tmp_path: Path,
+) -> None:
+    # Codex #213 wave 5, P1 4780801576: the old expectation (no live
+    # backend -> unknown_capability) is gone — stop_run returning None
+    # still sets the stopped mark, so the daemon returns the projected
+    # effect; see
+    # test_process_stop_no_profiles_desktop_stop_without_live_backend_carries_effect.
+    # The unknown_capability raise survives only when there is no
+    # desktop service at all.
     process = _FakeProcess(profiles=False)
     desktop = _FakeDesktop(live=False)
     daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    # No desktop service at all (the constructor would build a default
+    # one from the FS registry, which the fake FS lacks, so clear it
+    # after construction): the raise below is the only remaining
+    # unknown_capability path for host.process.stop.
+    daemon._desktop_service = None  # type: ignore[attr-defined]
     with pytest.raises(UnknownCapabilityError) as excinfo:
         _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
     assert excinfo.value.code == "unknown_capability"
