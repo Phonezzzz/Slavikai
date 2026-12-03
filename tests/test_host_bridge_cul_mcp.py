@@ -29,6 +29,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -944,3 +945,209 @@ def test_read_lines_passes_normal_lines_through(
     # and is queued as-is — only a line that CONTINUES past the cap
     # is killed.
     assert queued == ['{"a": 1}\n', "0123456789\n", '{"b": 2}\n', None]
+
+
+class _CapturingThread(threading.Thread):
+    """Thread that records an exception from its target instead of
+    routing it to threading.excepthook (so a test can assert on it)."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            super().run()
+        except BaseException as exc:  # noqa: BLE001 - observing, not handling
+            self.error = exc
+
+
+def test_read_lines_overlong_line_does_not_self_join(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [FINDING] 2026-12-03 13:27 on 5a6f22c: the overlong-line branch
+    # calls _kill_tree() from the reader thread, and _kill_tree joins
+    # the reader - Thread.join() on the current thread raises
+    # RuntimeError instead of completing cleanup. The refusal must
+    # complete without joining the calling thread, and the EOF sentinel
+    # must still reach the caller.
+    monkeypatch.setattr("host_bridge.cul_mcp._MAX_REPLY_LINE_CHARS", 10)
+    backend = CulMcpBackend(config)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\nsys.stdout.write('x' * 11 + '\\n')\n",
+            "sys.stdout.flush()\ntime.sleep(30)\n",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    backend._proc = proc  # type: ignore[assignment]
+    try:
+        reader = _CapturingThread(target=backend._read_lines, daemon=True, name="test-cul-reader")
+        backend._reader = reader
+        reader.start()
+        reader.join(timeout=10.0)
+        assert not reader.is_alive()
+        assert reader.error is None
+        assert backend._proc is None
+        assert backend.stopped
+        queued: list[object] = []
+        while not backend._lines.empty():
+            queued.append(backend._lines.get_nowait())
+        assert queued == [None]
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait(timeout=5.0)
+
+
+def test_stop_works_after_reader_refusal(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [FINDING] 2026-12-03 13:27: STOP must still work end to end
+    # after the reader trips a refusal (overlong line -> _kill_tree
+    # from the reader thread): idempotent, no error, backend stopped.
+    # Pins the STOP semantics the self-join fix must not change.
+    monkeypatch.setattr("host_bridge.cul_mcp._MAX_REPLY_LINE_CHARS", 10)
+    backend = CulMcpBackend(config)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\nsys.stdout.write('x' * 11 + '\\n')\n",
+            "sys.stdout.flush()\ntime.sleep(30)\n",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    backend._proc = proc  # type: ignore[assignment]
+    try:
+        reader = _CapturingThread(target=backend._read_lines, daemon=True, name="test-cul-reader")
+        backend._reader = reader
+        reader.start()
+        reader.join(timeout=10.0)
+        assert not reader.is_alive()
+        assert reader.error is None
+        assert backend.stopped
+        # STOP after the refusal: idempotent, no error.
+        backend.stop()
+        backend.stop()
+        assert backend.stopped
+        assert backend._proc is None
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait(timeout=5.0)
+
+
+def test_read_lines_kills_tree_when_total_queue_budget_exceeded(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [FINDING] 2026-12-03 13:27 on 5a6f22c, part 1: the per-line cap
+    # does not bound the TOTAL queued volume - a misbehaving CUL
+    # streaming many small lines grows the queue without limit when the
+    # caller stops draining. The total budget trips the same fail-closed
+    # refusal as an overlong line (tree killed, EOF sentinel delivered).
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("host_bridge.cul_mcp._MAX_QUEUE_BYTES", 16)
+    backend = CulMcpBackend(config)
+    backend._proc = SimpleNamespace(stdout=io.StringIO("012345678\n" * 5))  # type: ignore[assignment]
+    killed: list[bool] = []
+    monkeypatch.setattr(backend, "_kill_tree", lambda: killed.append(True))
+    backend._read_lines()
+    assert killed == [True]
+    queued: list[object] = []
+    while not backend._lines.empty():
+        queued.append(backend._lines.get_nowait())
+    # Only the lines that fit the budget are queued; the rest never is.
+    assert queued == ["012345678\n", None]
+
+
+def test_call_observes_desktop_unavailable_when_reader_trips_queue_budget(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [FINDING] 2026-12-03 13:27 on 5a6f22c: the pending _call must
+    # observe the refusal as desktop_unavailable, not hang until its own
+    # deadline. The child streams small notification lines (wrong id, so
+    # _call skips them) until the reader trips the total budget and kills
+    # the tree; _call then fails closed. The child waits for the request
+    # on stdin first, so _call is inside its wait loop before any line
+    # arrives (no start-up race).
+    monkeypatch.setattr("host_bridge.cul_mcp._MAX_QUEUE_BYTES", 100)
+    backend = CulMcpBackend(config)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\n"
+            "sys.stdin.readline()\n"
+            "for _ in range(20):\n"
+            '    sys.stdout.write(\'{"jsonrpc": "2.0", "id": 999, "result": {}}\\n\')\n'
+            "    sys.stdout.flush()\n"
+            "time.sleep(30)\n",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    backend._proc = proc  # type: ignore[assignment]
+    try:
+        reader = threading.Thread(target=backend._read_lines, daemon=True, name="test-cul-reader")
+        backend._reader = reader
+        reader.start()
+        started = time.monotonic()
+        with pytest.raises(DesktopError) as excinfo:
+            backend._call("doctor", None, token=None, default_timeout_s=5.0)
+        elapsed = time.monotonic() - started
+        assert excinfo.value.code == "desktop_unavailable"
+        # The refusal, not the 5 s call deadline, ends the wait.
+        assert elapsed < 4.0
+        assert backend.stopped
+    finally:
+        try:
+            backend.stop()
+        except DesktopError:
+            pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait(timeout=5.0)
+
+
+def test_drain_stderr_truncates_overlong_line(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Sweep (DOT [FINDING] 2026-12-03 13:27): _drain_stderr bounded the
+    # TOTAL tail but read a single stderr line whole - one unbounded
+    # line sat in memory as a single tail entry. The per-line cap keeps
+    # the head of the line and discards the rest of that physical line;
+    # the following line is still drained normally.
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("host_bridge.cul_mcp._STDERR_LINE_CHARS", 10)
+    backend = CulMcpBackend(config)
+    backend._proc = SimpleNamespace(  # type: ignore[assignment]
+        stderr=io.StringIO("x" * 50 + "\n" + "ok\n")
+    )
+    backend._drain_stderr()
+    assert "".join(backend._stderr_tail) == "x" * 10 + "\n" + "ok\n"
+    assert all(len(entry) <= 11 for entry in backend._stderr_tail)

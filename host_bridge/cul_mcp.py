@@ -187,6 +187,13 @@ _MAX_IMAGE_BASE64_CHARS: Final[int] = 96 * 1024 * 1024
 # cap above) + JSON + a bounded tree (MAX_TREE_BYTES), so 128 MiB
 # leaves headroom and still bounds the queue.
 _MAX_REPLY_LINE_CHARS: Final[int] = 128 * 1024 * 1024
+# Total budget for the stdout reply queue (DOT [FINDING] 2026-12-03
+# 13:27 on 5a6f22c): the per-line cap alone does not bound the queue -
+# many small lines from a misbehaving CUL grow it without limit when
+# the caller stops draining. Two max-size lines' worth: one full-size
+# reply plus headroom for notifications; a runaway stream trips the
+# same fail-closed refusal as an overlong line.
+_MAX_QUEUE_BYTES: Final[int] = 2 * _MAX_REPLY_LINE_CHARS
 _ATSPI_PASSWORD_ROLE: Final[int] = 40
 # Atspi.Role.PASSWORD_TEXT == 40 (gi.repository.Atspi, verified live on
 # host ki 2026-12-02). NOT Atk's 39: Atk.Role.PASSWORD_TEXT == 39 — the
@@ -205,6 +212,11 @@ _ATSPI_BUS_OBJECT_PATH: Final[str] = "/org/a11y/bus"
 _ATSPI_ACCESSIBLE_INTERFACE: Final[str] = "org.a11y.atspi.Accessible"
 # Last stderr lines kept for failure diagnostics.
 _STDERR_TAIL_CHARS: Final[int] = 8192
+# One stderr line is never kept longer than this (same class as the
+# stdout overlong-line defect, DOT [FINDING] 2026-12-03 13:27): the
+# tail is trimmed to _STDERR_TAIL_CHARS in total, but a single
+# unbounded line would sit in memory as one tail entry.
+_STDERR_LINE_CHARS: Final[int] = 64 * 1024
 
 # get_app_state request caps (task pins; max_tree_bytes is the shared
 # constant from desktop.py).
@@ -433,6 +445,8 @@ class CulMcpBackend(DesktopBackend):
         self._proc: subprocess.Popen[str] | None = None
         self._stopped = False
         self._lines: queue.Queue[str | None] = queue.Queue()
+        # Bytes currently queued in _lines (see _MAX_QUEUE_BYTES).
+        self._lines_bytes = 0
         self._reader: threading.Thread | None = None
         self._stderr_tail: list[str] = []
         self._stderr_chars = 0
@@ -530,6 +544,7 @@ class CulMcpBackend(DesktopBackend):
                 )
                 binary = str(self.config.binary)
                 self._lines = queue.Queue()
+                self._lines_bytes = 0
                 self._stderr_tail = []
                 self._stderr_chars = 0
                 self._next_id = 0
@@ -652,8 +667,14 @@ class CulMcpBackend(DesktopBackend):
                     pass
             except (subprocess.TimeoutExpired, OSError):
                 pass
+        # The reader thread itself may call _kill_tree (overlong /
+        # over-budget line refusal): joining the calling thread raises
+        # RuntimeError, so skip it - the caller exits on its own right
+        # after (the reader returns; its finally still delivers the EOF
+        # sentinel to the pending _call).
+        current = threading.current_thread()
         for thread in (reader, stderr_thread):
-            if thread is not None and thread.is_alive():
+            if thread is not None and thread is not current and thread.is_alive():
                 thread.join(timeout=2.0)
 
     @staticmethod
@@ -694,6 +715,12 @@ class CulMcpBackend(DesktopBackend):
         kills the tree — the backend is misbehaving, so the call
         fails closed with ``desktop_unavailable`` instead of waiting
         for a reply that will never arrive in one piece.
+
+        The TOTAL queued volume is bounded too (DOT [FINDING]
+        2026-12-03 13:27): many small lines must not grow the queue
+        without limit when the caller stops draining. _call releases
+        the bytes of each line it consumes, so the budget bounds what
+        is QUEUED, not what the backend ever sent.
         """
         proc = self._proc
         stream = proc.stdout if proc is not None else None
@@ -711,6 +738,16 @@ class CulMcpBackend(DesktopBackend):
                         # without its newline — is queued as-is.
                         self._kill_tree()
                         return
+                    with self._state_lock:
+                        self._lines_bytes += len(line)
+                        over_budget = self._lines_bytes > _MAX_QUEUE_BYTES
+                    if over_budget:
+                        # Total queued volume exceeded: same fail-closed
+                        # refusal as an overlong line. The queued prefix
+                        # stays for the caller; the EOF sentinel follows
+                        # from the finally below.
+                        self._kill_tree()
+                        return
                     self._lines.put(line)
         except (OSError, ValueError):
             pass
@@ -718,12 +755,30 @@ class CulMcpBackend(DesktopBackend):
             self._lines.put(None)
 
     def _drain_stderr(self) -> None:
-        """Stderr thread: keep a bounded tail for failure diagnostics."""
+        """Stderr thread: keep a bounded tail for failure diagnostics.
+
+        Each line is read with a length limit (same class as the
+        stdout overlong-line defect, DOT [FINDING] 2026-12-03 13:27):
+        ``for line in stream`` would read one unbounded line whole
+        and keep it as a single tail entry. An overlong line keeps its
+        capped head; the rest of that physical line is discarded.
+        Diagnostics only - never a refusal, never a _kill_tree call,
+        so no self-join risk on this path.
+        """
         proc = self._proc
         stream = proc.stderr if proc is not None else None
         try:
             if stream is not None:
-                for line in stream:
+                while True:
+                    line = stream.readline(_STDERR_LINE_CHARS + 1)
+                    if not line:
+                        break
+                    if len(line) == _STDERR_LINE_CHARS + 1 and not line.endswith("\n"):
+                        line = line[:_STDERR_LINE_CHARS] + "\n"
+                        while True:
+                            rest = stream.readline(_STDERR_LINE_CHARS + 1)
+                            if not rest or rest.endswith("\n"):
+                                break
                     with self._state_lock:
                         self._stderr_tail.append(line)
                         self._stderr_chars += len(line)
@@ -849,6 +904,13 @@ class CulMcpBackend(DesktopBackend):
                     line = self._lines.get(timeout=0.05)
                 except queue.Empty:
                     continue
+                if line is not None:
+                    # Release the bytes of a consumed line: the queue
+                    # budget bounds what is QUEUED, not what the
+                    # backend ever sent. Clamped - tests may pre-fill
+                    # the queue without counting.
+                    with self._state_lock:
+                        self._lines_bytes = max(0, self._lines_bytes - len(line))
                 if line is None:
                     self._kill_tree()
                     raise DesktopError(
