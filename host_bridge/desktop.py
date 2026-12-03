@@ -2739,28 +2739,28 @@ class HostDesktopService:
             window_id=window_id, full_screen=(full_desktop or full_screen), token=token
         )
         post_bounds = _read_capture_bounds(backend, token)
-        # Codex #213 wave 13, P2 4791390063: the moved refusal is
-        # scoped to the target window ONLY when the frame is cropped
-        # to it — the pixels show the target window alone, so another
-        # window moving mid-capture cannot corrupt them. A
-        # full-desktop / full-screen frame shows every window, so ANY
-        # window moving still refuses it. The condition is expressed in
-        # terms of the returned frame (cropped_to_window), not the
-        # request flags alone: only the backend knows whether the frame
-        # it returned is actually cropped. A cropped frame with no
-        # target window cannot arise from the pinned backend (it crops
-        # only to a requested window) and falls back to all-windows
-        # here. The target window itself moving still refuses a cropped
-        # frame, and a window absent from one side still refuses
-        # nothing (a single measurement never bound its pixels — it
-        # just drops out of bounds_two_sided below).
-        cropped_to_target = bool(shot.get("cropped_to_window", False)) and window_id is not None
+        # DOT [FINDING] 2026-12-03 23:37 (P1, on 9818fb8): the
+        # wave-13 scoping of this refusal rested on a false premise —
+        # "the pixels show the target window alone". A portal crop is
+        # a rectangle cut from a full-screen capture (pinned CUL
+        # v0.7.62, server.rs:1452-1543: capture the screen through the
+        # portal, then crop_png() the raw bytes), so another window's
+        # pixels may be inside the target's rectangle. Until pixel
+        # isolation is proven independently, ANY window moving during
+        # a portal-crop capture refuses the frame — the pre-wave-13
+        # behaviour is restored. Honest scope: this restores the
+        # movement refusal only — a STATIC overlap (an overlapping
+        # window that does not move during the capture) is still NOT
+        # detected by this check; checking the overlap itself
+        # (ADR-0013 gate 3) remains separate work. A window absent
+        # from one side still refuses nothing (a single measurement
+        # never bound its pixels — it just drops out of
+        # bounds_two_sided below).
         if pre_bounds and post_bounds:
             moved = [
                 wid
                 for wid in pre_bounds.keys() & post_bounds.keys()
                 if pre_bounds[wid] != post_bounds[wid]
-                and (not cropped_to_target or wid == window_id)
             ]
             if moved:
                 raise DesktopError(

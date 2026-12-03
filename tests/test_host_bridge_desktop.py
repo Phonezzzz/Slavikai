@@ -1250,14 +1250,22 @@ def test_screenshot_refuses_when_window_moves_during_capture(
     assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "stale_screenshot"
 
 
-def test_windowed_screenshot_survives_unrelated_window_move(
+def test_windowed_screenshot_refuses_unrelated_window_move(
     service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Codex #213 wave 13, P2 4791390063: the moved refusal read the
-    # bounds of ALL windows, so a windowed screenshot (cropped to its
-    # target) was invalidated by another window moving mid-capture.
-    # The refusal is scoped to the target window only when the frame
-    # is cropped to it.
+    # DOT [FINDING] 2026-12-03 23:37 (P1, on 9818fb8): the wave-13
+    # scoping of the moved refusal rested on a false premise — "the
+    # pixels show the target window alone". A portal crop is a rectangle
+    # cut from a full-screen capture (pinned CUL v0.7.62,
+    # server.rs:1452-1543: capture the screen through the portal, then
+    # crop_png() the raw bytes), so another window's pixels may be
+    # inside the target's rectangle. Until pixel isolation is proven
+    # independently, ANY window moving mid-capture refuses the frame
+    # again (pre-wave-13 behaviour). Honest scope: this restores the
+    # movement refusal only — a STATIC overlap (an overlapping window
+    # that does not move during the capture) is still NOT detected by
+    # this check; checking the overlap itself (ADR-0013 gate 3) remains
+    # separate work, not done here.
     fake.windows = [
         _window(),
         _window(
@@ -1296,15 +1304,7 @@ def test_windowed_screenshot_survives_unrelated_window_move(
         return windows
 
     monkeypatch.setattr(FakeBackend, "list_windows", moving_list_windows)
-    result = _call(service, "host.desktop.screenshot", {"window_id": 1})
-    meta = result["screenshot"]  # type: ignore[index]
-    assert meta["target_window_id"] == 1
-    assert result["cropped_to_window"] is True
-    # The target's bounds were read on both sides and agree, so the
-    # frame stays two-sided for its window (the moved window drops
-    # out of the set — it does not poison the frame).
-    stored = service._screenshot_meta(meta["screenshot_id"])  # type: ignore[index]
-    assert stored.bounds_two_sided == frozenset({1})
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "stale_screenshot"
 
 
 def test_full_desktop_screenshot_still_refuses_any_window_move(
