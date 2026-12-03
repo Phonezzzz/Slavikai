@@ -11,7 +11,10 @@ Covers the three Codex P1 findings owned by this file:
   after the daemon started is never executed;
 - ``screenshot`` passes ``raise_window=false`` and refuses an
   unfocused/hidden target with the typed ``window_not_focused`` error
-  instead of raising the window from an observe-family call.
+  instead of raising the window from an observe-family call;
+- ``_kill_tree`` escalates by process-group liveness, not by the
+  leader's exit: a SIGTERM-ignoring child that outlives the leader is
+  SIGKILLed with the group instead of keeping the portal session alive.
 
 Unit tests run everywhere (stubbed MCP transport, no CUL, no GUI
 session); they follow the pattern of ``tests/test_host_bridge_desktop.py``.
@@ -23,8 +26,10 @@ import hashlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -248,6 +253,93 @@ def test_enrich_password_roles_reports_verified_when_all_lookups_succeed(
     assert backend._enrich_password_roles(nodes, None) is True
     assert nodes[0].role == "password text"
     assert nodes[1].role == "text box"
+
+
+def test_enrich_password_roles_checks_editable_roles_beyond_text(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 3, P1 4765426188: the candidates were only the
+    # roles "text box"/"text"/"entry" — a node the service calls editable
+    # by role ("editable text" / "text field") escaped the enum check
+    # entirely, so a hidden password field kept its ordinary role.
+    from host_bridge.cul_mcp import CulMcpBackend
+    from host_bridge.desktop import TreeNode
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(
+        backend, "_atspi_role", lambda address, ref, token: 40 if ref.endswith("/pw") else 61
+    )
+    nodes = [
+        TreeNode(index=1, role="editable text", name="P", object_ref=":1.1/org/test/pw"),
+        TreeNode(index=2, role="text field", name="T", object_ref=":1.1/org/test/plain"),
+    ]
+    assert backend._enrich_password_roles(nodes, None) is True
+    assert nodes[0].role == "password text"
+    assert nodes[1].role == "text field"
+
+
+def test_enrich_password_roles_checks_editable_state(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same class: a node whose role is not text-ish at all but carries
+    # the "editable" state is editable per the service predicate — its
+    # enum must be read too.
+    from host_bridge.cul_mcp import CulMcpBackend
+    from host_bridge.desktop import TreeNode
+
+    backend = CulMcpBackend(config)
+    monkeypatch.setattr(
+        backend, "_a11y_bus_address_for", lambda token: "unix:path=/run/user/1000/at-spi/bus;"
+    )
+    monkeypatch.setattr(
+        backend, "_atspi_role", lambda address, ref, token: 40 if ref.endswith("/pw") else 61
+    )
+    nodes = [
+        TreeNode(
+            index=1,
+            role="paragraph",
+            name="P",
+            states=("editable",),
+            object_ref=":1.1/org/test/pw",
+        ),
+    ]
+    assert backend._enrich_password_roles(nodes, None) is True
+    assert nodes[0].role == "password text"
+
+
+def test_enrich_password_roles_refuses_no_ref_editable_node(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 3, P1 4765426188: a node without an object_ref
+    # cannot be enum-checked at all — it is refused outright, not
+    # returned as if verified.
+    from host_bridge.cul_mcp import CulMcpBackend
+    from host_bridge.desktop import TreeNode
+
+    backend = CulMcpBackend(config)
+    nodes = [TreeNode(index=1, role="text box", name="NoRef")]
+    assert backend._enrich_password_roles(nodes, None) is False
+
+
+def test_get_app_state_refuses_tree_with_no_ref_editable_node(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same strict refusal, end to end: the tree cannot be trusted for
+    # control decisions when an editable node has no ref to check.
+    from host_bridge.cul_mcp import CulMcpBackend
+
+    backend = CulMcpBackend(config)
+    nodes = [
+        {"index": 0, "role": "frame", "name": "Login"},
+        {"index": 1, "role": "text box", "name": "NoRef", "parent_index": 0},
+    ]
+    _stub_call_tool(backend, monkeypatch, _app_state_result(nodes))
+    with pytest.raises(DesktopError) as excinfo:
+        backend.get_app_state(app_id="org.gnome.TextEditor.desktop", window_id=1)
+    assert excinfo.value.code == "password_role_unverified"
 
 
 # --- finding 2: SHA-256 re-verified at every spawn, exec from the fd -----
@@ -561,3 +653,122 @@ def test_screenshot_portal_denial_still_denied(
     with pytest.raises(DesktopError) as excinfo:
         backend.screenshot(window_id=1)
     assert excinfo.value.code == "denied"
+
+
+# --- Codex #213 wave 3, A7: _kill_tree escalates by group liveness ---------
+
+_CHILD_SCRIPT = (
+    "import os, signal, sys, time\n"
+    "pid_file = sys.argv[1]\n"
+    "leader_exits = sys.argv[2] == 'exit'\n"
+    "child = os.fork()\n"
+    "if child == 0:\n"
+    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "    fd = os.open(pid_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n"
+    "    os.write(fd, str(os.getpid()).encode())\n"
+    "    os.close(fd)\n"
+    "    time.sleep(30)\n"
+    "    os._exit(0)\n"
+    "if leader_exits:\n"
+    "    os._exit(0)\n"
+    "time.sleep(30)\n"
+)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_pid_dead(pid: int, *, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def _spawn_leader_with_ignoring_child(
+    tmp_path: Path, *, leader_exits: bool
+) -> tuple[subprocess.Popen[bytes], int]:
+    """A process group whose leader exits (or is SIGTERMed) while a
+    SIGTERM-ignoring child survives. Returns (leader Popen, child pid)."""
+    pid_file = tmp_path / "child.pid"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _CHILD_SCRIPT,
+            str(pid_file),
+            "exit" if leader_exits else "wait",
+        ],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    child_pid: int | None = None
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if pid_file.exists():
+            try:
+                child_pid = int(pid_file.read_text().strip())
+            except ValueError:
+                child_pid = None
+            if child_pid is not None:
+                break
+        time.sleep(0.05)
+    assert child_pid is not None, "the child never reported its pid"
+    return proc, child_pid
+
+
+def test_kill_tree_kills_child_after_leader_already_exited(
+    config: DesktopConfig, tmp_path: Path
+) -> None:
+    # Codex #213 wave 3, P1 4765426210: the leader had already exited
+    # before stop, so _kill_tree only reaped it and never SIGKILLed the
+    # group — the SIGTERM-ignoring child kept the portal session alive.
+    proc, child_pid = _spawn_leader_with_ignoring_child(tmp_path, leader_exits=True)
+    # The leader exits right after forking; wait for it to be gone.
+    deadline = time.monotonic() + 10.0
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert proc.poll() is not None
+    assert _pid_alive(child_pid)
+    backend = CulMcpBackend(config)
+    backend._proc = proc  # type: ignore[assignment]
+    try:
+        backend._kill_tree()
+        assert _wait_pid_dead(child_pid, timeout=5.0)
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def test_kill_tree_kills_child_when_leader_dies_on_sigterm(
+    config: DesktopConfig, tmp_path: Path
+) -> None:
+    # Codex #213 wave 3, P1 4765426210: the leader is alive at stop and
+    # dies on SIGTERM, but the child ignores it — the old loop ended on
+    # the leader's exit (proc.poll()) and skipped the SIGKILL, leaving
+    # the child (and the portal session) alive.
+    proc, child_pid = _spawn_leader_with_ignoring_child(tmp_path, leader_exits=False)
+    assert proc.poll() is None  # leader is alive
+    assert _pid_alive(child_pid)
+    backend = CulMcpBackend(config)
+    backend._proc = proc  # type: ignore[assignment]
+    try:
+        backend._kill_tree()
+        assert _wait_pid_dead(child_pid, timeout=5.0)
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass

@@ -23,7 +23,10 @@ Classification rules are checked handler-by-handler against
 ``host_bridge/desktop.py`` on main ``67c4e81`` — a code is
 ``no_effect`` only when its handler
 raises it before any publish syscall / spawn / signal. The table
-is exhaustive by construction: an unlisted code is ``unknown``.
+is exhaustive by construction: an unlisted code is ``unknown`` —
+except for the capability-aware desktop pre-dispatch table
+(``DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES`` below), which applies
+only to desktop control capabilities.
 
 Two retry rules (rev. 2 §1) need the message, not just the code:
 the daemon raises ``invalid_params`` with the message
@@ -138,6 +141,73 @@ _NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
         "malformed_request",
         "frame_too_large",
         "invalid_request_id",
+    }
+)
+
+# Desktop control pre-dispatch refusals (E03-T10, Codex #213 wave 2,
+# P2 4765426197 / 4765426201 — the same finding posted twice): every
+# raise site of each code in host_bridge/desktop.py and
+# host_bridge/cul_mcp.py runs before any backend call capable of
+# sending input, so the refusal proves no effect — but ONLY for a
+# desktop control capability (the same code on another capability
+# proves nothing about that handler). Codes already in
+# _NO_EFFECT_CODES (run_stopped, effect_build_failed) need no entry
+# here. Deliberately EXCLUDED (post-dispatch): denied,
+# route_not_portal, route_not_atspi, backend_error, unverified,
+# request_timeout, internal_error — and desktop_unavailable, whose
+# cul_mcp._call site raises it AFTER the JSON-RPC request was
+# written (the subprocess exited while waiting for the reply; the
+# tool call may already have executed).
+DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
+    {
+        # handle(): before _dispatch_control; no backend touched.
+        "missing_run_attribution",
+        # _pre_dispatch: run stop -> fresh window -> elevation ->
+        # allowlist -> portal route -> fresh tree; the window
+        # resolution uses backend READ calls only.
+        "not_allowlisted",
+        "elevation_denied",
+        "route_not_guaranteed",
+        # click / click_at / set_text / type_text_focused / press_key:
+        # checked against the fresh pre-dispatch tree, before dispatch.
+        "password_field",
+        # cul_mcp.get_app_state tree enrichment, via _read_app_state
+        # inside _pre_dispatch: an unverified tree never reaches a
+        # control decision.
+        "password_role_unverified",
+        # _check_snapshot / _check_element_identity / _target_node
+        # (click, click_at, set_text): stale ids/elements refused
+        # before dispatch.
+        "stale_snapshot",
+        # _screenshot_meta + click_at geometry binding: the frame is
+        # validated (and the point mapped) before _pre_dispatch.
+        "stale_screenshot",
+        "cropped_screenshot",
+        "out_of_bounds",
+        # type_text_focused / press_key: tree required, checked
+        # after _pre_dispatch reads, before any backend input call.
+        "type_text_requires_tree",
+        "press_key_requires_tree",
+        # click: no click-equivalent AT-SPI action, refused before
+        # dispatch (CUL would fall through to a pointer click).
+        "no_atspi_action",
+        # press_key Q-KEYS allowlist, checked before _pre_dispatch.
+        "key_not_allowed",
+        # _check_indicator, called in every control op before the
+        # effect projection and the backend dispatch call; the
+        # cul_mcp gdbus sites feed only this check (mid-call
+        # sampling swallows failures).
+        "indicator_unavailable",
+        # _backend_for, before spawn. Idle-backend reaping in the
+        # same section is lifecycle housekeeping, not this call's
+        # effect.
+        "too_many_backends",
+        # cul_mcp.screenshot (read-only, raise_window=false): no
+        # input is ever sent by a screenshot.
+        "window_not_focused",
+        # Sweep: raised by _resolve_window inside _pre_dispatch
+        # itself, after backend READ calls only.
+        "window_not_found",
     }
 )
 
@@ -372,7 +442,9 @@ class BridgeEffectRecorder:
             # so the typed bridge error is never replaced by a
             # journal error (Codex round 1, finding 3).
             is_retry = True
-        outcome, unknown_reason = self._classify_error(code, message, is_retry=is_retry)
+        outcome, unknown_reason = self._classify_error(
+            code, message, capability=capability, is_retry=is_retry
+        )
         return self._persist(
             capability=capability,
             request_id=request_id,
@@ -415,7 +487,9 @@ class BridgeEffectRecorder:
         )
 
     @staticmethod
-    def _classify_error(code: str, message: str, *, is_retry: bool) -> tuple[str, str | None]:
+    def _classify_error(
+        code: str, message: str, *, capability: str, is_retry: bool
+    ) -> tuple[str, str | None]:
         if code in _RETRY_UNKNOWN_CODES:
             if is_retry:
                 return OUTCOME_UNKNOWN, REASON_PROCESS_NOT_FOUND_RETRY
@@ -423,6 +497,11 @@ class BridgeEffectRecorder:
         if code == "invalid_params" and _UNKNOWN_WRITE_ID_MESSAGE in message and is_retry:
             return OUTCOME_UNKNOWN, REASON_UNKNOWN_WRITE_ID_RETRY
         if code in _NO_EFFECT_CODES:
+            return OUTCOME_NO_EFFECT, None
+        if (
+            capability in DESKTOP_CONTROL_CAPABILITIES
+            and code in DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES
+        ):
             return OUTCOME_NO_EFFECT, None
         reason = {
             "request_timeout": REASON_TIMEOUT,

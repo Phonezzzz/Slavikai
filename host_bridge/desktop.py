@@ -206,6 +206,17 @@ DOCTOR_CACHE_TTL_S: Final[float] = 30.0
 # in-flight wait (the 120 s portal REQUEST_TIMEOUT), so an evicted
 # backend cannot be mid-consent-wait.
 MAX_LIVE_BACKENDS: Final[int] = 16
+
+# list_windows bound (Codex #213 wave 3, P2 4765426228): the response must
+# fit the 64 KiB bridge frame. 32 entries matches the journal's own bound
+# (the recorder caps the recorded window list at 32); with every string at
+# its trim cap and fully-escaped non-ASCII (6 bytes/char under
+# ensure_ascii) the worst case is ~58 KiB — proven by
+# test_list_windows_is_bounded_by_frame.
+MAX_LIST_WINDOWS: Final[int] = 32
+_LIST_WINDOW_TITLE_CHARS: Final[int] = 128
+_LIST_WINDOW_APP_ID_CHARS: Final[int] = 64
+_LIST_WINDOW_WM_CLASS_CHARS: Final[int] = 64
 BACKEND_IDLE_TTL_S: Final[float] = 600.0
 BACKEND_IDLE_GRACE_S: Final[float] = 180.0
 # Doctor readiness flags split by family (Codex #213 wave 2, P2
@@ -899,6 +910,26 @@ def _is_elevation_window(window: WindowInfo, elevation_app_ids: tuple[str, ...])
     }
 
 
+def _bounded_window_public(window: WindowInfo) -> dict[str, object]:
+    """Public window record with long strings trimmed (list_windows bound).
+
+    Titles / app ids / wm_class come from the window manager and are
+    unbounded; a single 100 KiB title would blow the bridge frame on its
+    own. The trim caps are sized with the MAX_LIST_WINDOWS page so the
+    worst case still fits — see the module constants.
+    """
+    public = window.to_public()
+    for name, cap in (
+        ("app_id", _LIST_WINDOW_APP_ID_CHARS),
+        ("title", _LIST_WINDOW_TITLE_CHARS),
+        ("wm_class", _LIST_WINDOW_WM_CLASS_CHARS),
+    ):
+        value = public.get(name)
+        if isinstance(value, str) and len(value) > cap:
+            public[name] = value[:cap]
+    return public
+
+
 class HostDesktopService:
     """Daemon-side hybrid DesktopBackend (schema §4, ADR-A1..A14).
 
@@ -923,6 +954,10 @@ class HostDesktopService:
         # run_key -> last-use monotonic time, for the idle reap / LRU
         # eviction (Codex #213 wave 1, P1 4764730628).
         self._backend_last_used: dict[tuple[str | None, str | None], float] = {}
+        # run_key -> spawns in flight (Codex #213 wave 3, P1 4765426205):
+        # the live-backend cap counts reservations as well as live
+        # backends, so concurrent spawns cannot over-commit it.
+        self._pending_spawns: dict[tuple[str | None, str | None], int] = {}
         # screenshot_id -> ScreenshotMeta (bounded registry, TTL)
         self._screenshots: dict[str, ScreenshotMeta] = {}
         # snapshot_id -> (app_id, window_id, created_at_mono, identities)
@@ -962,13 +997,20 @@ class HostDesktopService:
         """The run's CUL backend; spawn a fresh process on first use.
 
         A stopped run never gets a new backend FOR CONTROL (Codex #213
-        wave 2, P1 4764782001): the stopped check runs inside the same
-        locked section as the spawn, so a concurrent STOP cannot slip
-        between the pre-dispatch check and the spawn. Read paths
-        (observe/list_windows/screenshot) keep working on a stopped
-        run — they can only read, and the coordinator reads the final
-        state through them; control is gated separately by
-        _pre_dispatch's stopped check before any backend use.
+        wave 2, P1 4764782001). The spawn itself runs OUTSIDE the lock
+        (Codex #213 wave 3, P1 4765426205): holding it during spawn (up
+        to 30 s) blocked stop_run/_mark_run_stopped and made the 5 s
+        host.process.stop time out. The protocol is reserve → spawn →
+        publish: the slot is reserved under the lock (the stopped check
+        and the live-backend cap count reservations), the process is
+        spawned with no lock held, and at publish the stopped state is
+        re-checked atomically — a STOP that landed mid-spawn refuses
+        the fresh backend instead of publishing it. A concurrent spawn
+        for the same run publishes exactly one backend; the duplicate
+        is stopped. Read paths (observe/list_windows/screenshot) keep
+        working on a stopped run — they can only read, and the
+        coordinator reads the final state through them; control is gated
+        separately by _pre_dispatch's stopped check before any backend use.
         Live backends are bounded
         (Codex #213 wave 1, P1 4764730628): idle backends are reaped,
         and the LRU idle backend is evicted past the cap. Reaped backends
@@ -977,7 +1019,10 @@ class HostDesktopService:
         """
         run_key = (principal_id, run_id)
         victims: list[DesktopBackend] = []
+        spawned: DesktopBackend | None = None
+        published: DesktopBackend | None = None
         try:
+            # Phase 1 — reserve the slot under the lock (fast; no spawn).
             with self._lock:
                 backend = self._backends.get(run_key)
                 if backend is not None:
@@ -989,27 +1034,70 @@ class HostDesktopService:
                         f"run {run_id!r} is stopped; no further desktop input is accepted",
                     )
                 victims.extend(self._reap_idle_backends_locked())
-                if len(self._backends) >= MAX_LIVE_BACKENDS:
+                pending = sum(self._pending_spawns.values())
+                if len(self._backends) + pending >= MAX_LIVE_BACKENDS:
                     victim = self._evict_lru_backend_locked()
                     if victim is not None:
                         victims.append(victim)
-                if len(self._backends) >= MAX_LIVE_BACKENDS:
+                if len(self._backends) + pending >= MAX_LIVE_BACKENDS:
                     raise DesktopError(
                         "too_many_backends",
                         f"too many live desktop backends ({MAX_LIVE_BACKENDS}); "
                         "wait for a run to finish and retry",
                     )
-                backend = self._backend_factory()
-                backend.spawn()
-                self._backends[run_key] = backend
+                self._pending_spawns[run_key] = self._pending_spawns.get(run_key, 0) + 1
+            # Phase 2 — spawn OUTSIDE the lock (up to 30 s); stop_run and
+            # _mark_run_stopped stay unblocked while this runs.
+            spawned = self._backend_factory()
+            try:
+                spawned.spawn()
+            except Exception:
+                with self._lock:
+                    self._discard_pending(run_key)
+                raise
+            # Phase 3 — publish under the lock, re-checking the stopped
+            # state (a STOP may have landed while we spawned).
+            with self._lock:
+                self._discard_pending(run_key)
+                if for_control and self._is_run_stopped_locked(run_key):
+                    raise DesktopError(
+                        "run_stopped",
+                        f"run {run_id!r} is stopped; no further desktop input is accepted",
+                    )
+                existing = self._backends.get(run_key)
+                if existing is not None:
+                    # A concurrent spawn published first: keep the winner.
+                    self._backend_last_used[run_key] = time.monotonic()
+                    published = existing
+                    return existing
+                self._backends[run_key] = spawned
                 self._backend_last_used[run_key] = time.monotonic()
-                return backend
+                published = spawned
+                return spawned
         finally:
             for victim in victims:
                 try:
                     victim.stop()
                 except Exception:  # noqa: BLE001 - reap must not break the caller
                     pass
+            if spawned is not None and spawned is not published:
+                # Our fresh backend lost the publish race (a concurrent
+                # spawn won) or the run was stopped while we spawned —
+                # stop it; it must never serve this run. Also covers a
+                # spawn that raised mid-way (a partially-started process
+                # must not leak).
+                try:
+                    spawned.stop()
+                except Exception:  # noqa: BLE001 - same discipline as victims
+                    pass
+
+    def _discard_pending(self, run_key: tuple[str | None, str | None]) -> None:
+        """Decrement the pending-spawn count; caller holds the lock."""
+        count = self._pending_spawns.get(run_key, 0)
+        if count <= 1:
+            self._pending_spawns.pop(run_key, None)
+        else:
+            self._pending_spawns[run_key] = count - 1
 
     def _reap_idle_backends_locked(self) -> list[DesktopBackend]:
         """Pop backends idle longer than BACKEND_IDLE_TTL_S; caller holds the lock."""
@@ -1134,6 +1222,10 @@ class HostDesktopService:
         return all(readiness.get(flag) is True for flag in flags)
 
     def _doctor_cached(self, *, force: bool) -> tuple[bool, dict[str, object]]:
+        # Fast path (under the lock): a fresh cached result needs no probe.
+        # The probe itself runs OUTSIDE the lock (Codex #213 wave 3,
+        # P1 4765426205): spawn+doctor take up to 300 s, and holding the
+        # lock that long blocked stop_run/_mark_run_stopped.
         with self._lock:
             now = time.monotonic()
             if (
@@ -1142,20 +1234,28 @@ class HostDesktopService:
                 and now - self._doctor_cache_at < DOCTOR_CACHE_TTL_S
             ):
                 return self._doctor_from_cache()
-            cached: dict[str, object] = {}
+            started_at = self._doctor_cache_at
+        # Probe outside the lock. A concurrent doctor may finish first;
+        # the store below keeps the first finished result.
+        cached: dict[str, object] = {}
+        try:
+            backend = self._backend_factory()
+            backend.spawn()
             try:
-                backend = self._backend_factory()
-                backend.spawn()
-                try:
-                    cached = backend.doctor()
-                finally:
-                    backend.stop()
-                self._doctor_cache = cached
-                self._doctor_cache_at = time.monotonic()
-            except Exception as exc:  # noqa: BLE001 - availability is a bool
-                self._doctor_cache = {"error": str(exc)}
-                self._doctor_cache_at = time.monotonic()
-                return False, dict(self._doctor_cache)
+                cached = backend.doctor()
+            finally:
+                backend.stop()
+        except Exception as exc:  # noqa: BLE001 - availability is a bool
+            cached = {"error": str(exc)}
+        # Store only if no newer result landed while we probed (a
+        # concurrent doctor that finished first wins; ours is discarded).
+        with self._lock:
+            if self._doctor_cache_at > started_at:
+                return self._doctor_from_cache()
+            self._doctor_cache = cached
+            self._doctor_cache_at = time.monotonic()
+            if "error" in cached:
+                return False, dict(cached)
             return self._doctor_from_cache()
 
     def _doctor_from_cache(self) -> tuple[bool, dict[str, object]]:
@@ -1333,9 +1433,14 @@ class HostDesktopService:
                     entry = self._snapshots.get(snapshot_id)
                 if entry is not None:
                     app_id, window_id, _, _ = entry
+        # Codex #213 wave 3, P1 4765426182: the stop is unconditional.
+        # The call was cancelled mid-flight and input may already have
+        # been sent, even when no window_id/snapshot is known (type_text /
+        # press_key with an omitted window_id). Only the best-effort
+        # re-observation depends on a known window.
+        self._mark_run_stopped(principal_id, run_id)
         if window_id is None:
             return
-        self._mark_run_stopped(principal_id, run_id)
         observed = self._best_effort_observe(app_id=app_id, window_id=window_id)
         with self._lock:
             self._unverified_observations.append(
@@ -1448,7 +1553,18 @@ class HostDesktopService:
     ) -> dict[str, object]:
         backend = self._backend_for(principal_id, run_id)
         windows = backend.list_windows(token=token)
-        return {"windows": [window.to_public() for window in windows]}
+        # Codex #213 wave 3, P2 4765426228: the unbounded list exceeds the
+        # 64 KiB bridge frame with many windows or long titles, and the
+        # daemon backstop replaces the successful read with internal_error.
+        # Bounded page: at most MAX_LIST_WINDOWS entries, long strings
+        # trimmed, total count + truncated flag explicit.
+        total = len(windows)
+        page = windows[:MAX_LIST_WINDOWS]
+        return {
+            "windows": [_bounded_window_public(window) for window in page],
+            "count": total,
+            "truncated": total > len(page),
+        }
 
     def focused_window(
         self, token: CancelToken, *, principal_id: str | None, run_id: str | None
@@ -1557,8 +1673,38 @@ class HostDesktopService:
         path = (self.config.screenshots_dir / relative).resolve()
         if not path.is_relative_to(self.config.screenshots_dir):
             raise DesktopError("screenshot_failed", "screenshot path escaped the screenshots dir")
+        # Codex #213 wave 3, P2 4765426218: private modes regardless of
+        # the daemon's umask (022 would otherwise leave 0755/0644,
+        # readable by any local user). mkdir's mode is masked by umask,
+        # so chmod after; the file is created O_EXCL so a pre-existing
+        # file is never silently replaced.
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        os.chmod(path.parent, 0o700)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError as exc:
+            raise DesktopError(
+                "screenshot_failed",
+                f"screenshot file already exists: {screenshot_id} (refusing to replace it)",
+            ) from exc
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+        except OSError:
+            # The fd is already closed when the write failed inside the
+            # `with` block; closing again only errors (EBADF) — this
+            # matters only when fchmod itself failed.
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            # A failed write must not leave a partial file behind.
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         # The public path is relative to the CONTAINING ROOT, not to
         # screenshots_dir: a consumer resolving root_id + path must land
         # on the file when screenshots_dir is a subdirectory of the root
@@ -2104,17 +2250,45 @@ class HostDesktopService:
         request_id: str,
         principal_id: str | None,
         run_id: str | None,
+        window_id: int,
+        app_id: str | None,
     ) -> dict[str, object] | None:
         """Pre-dispatch effect projection + frame check (schema §4.4).
+
         Built BEFORE dispatch; finalized only after verification. A
         projection that does not fit raises effect_build_failed and the
-        call is never dispatched."""
+        call is never dispatched.
+
+        The check budgets the WORST-CASE full answer (Codex #213 wave 3,
+        P1 4765426222), not just {"ok": true, "effect": ...}: the real
+        answer repeats app_id/window_id and adds route/verified, and the
+        finalized effect gains the route/verified fields — so a
+        projection that fits alone can still overflow once the answer is
+        assembled, after the input was already sent and the effect
+        finalized. The route is the longest any control answer can carry
+        ("portal"). The unverified answers carry no effect block and are
+        smaller where it matters: their only extra is a fixed-size
+        post_screenshot meta (~400 bytes, independent of the fields that
+        can blow the frame), while the verified answer repeats the
+        unbounded app_id — so the verified shape is the binding case.
+        """
         if self._effect_emitter is None:
             return None
         projection = self._effect_emitter.build_projection(
             kind=kind, principal_id=principal_id, run_id=run_id, fields=fields
         )
-        if not self._effect_emitter.frame_fits({"ok": True, "effect": projection}, request_id):
+        effect_worst = dict(projection)
+        effect_worst.update({"route": "portal", "verified": True})
+        worst_answer: dict[str, object] = {
+            "ok": True,
+            "verified": True,
+            "route": "portal",
+            "window_id": window_id,
+            "app_id": app_id,
+            "indicator_observed": True,
+            "effect": effect_worst,
+        }
+        if not self._effect_emitter.frame_fits(worst_answer, request_id):
             raise DesktopError(
                 "effect_build_failed",
                 f"effect projection for {kind} does not fit the response frame",
@@ -2223,6 +2397,8 @@ class HostDesktopService:
             request_id=request_id,
             principal_id=principal_id,
             run_id=run_id,
+            window_id=window.window_id,
+            app_id=window.app_id,
         )
         result = backend.activate_window(window_id=window.window_id, token=token)
         self._check_result_ok(result, "activate_window")
@@ -2309,6 +2485,8 @@ class HostDesktopService:
             request_id=request_id,
             principal_id=principal_id,
             run_id=run_id,
+            window_id=window.window_id,
+            app_id=window.app_id,
         )
         result = backend.click_element(
             element_index=element_index, snapshot_id=pre_snapshot_id, token=token
@@ -2484,6 +2662,8 @@ class HostDesktopService:
             request_id=request_id,
             principal_id=principal_id,
             run_id=run_id,
+            window_id=window.window_id,
+            app_id=window.app_id,
         )
         result, indicator_observed = self._run_with_indicator_sampling(
             backend,
@@ -2617,6 +2797,8 @@ class HostDesktopService:
             request_id=request_id,
             principal_id=principal_id,
             run_id=run_id,
+            window_id=window.window_id,
+            app_id=window.app_id,
         )
         result = backend.set_value(
             element_index=element_index, snapshot_id=pre_snapshot_id, text=text, token=token
@@ -2700,6 +2882,8 @@ class HostDesktopService:
             request_id=request_id,
             principal_id=principal_id,
             run_id=run_id,
+            window_id=window.window_id,
+            app_id=window.app_id,
         )
         result, indicator_observed = self._run_with_indicator_sampling(
             backend,
@@ -2802,6 +2986,8 @@ class HostDesktopService:
             request_id=request_id,
             principal_id=principal_id,
             run_id=run_id,
+            window_id=window.window_id,
+            app_id=window.app_id,
         )
         result, indicator_observed = self._run_with_indicator_sampling(
             backend,
@@ -3109,7 +3295,10 @@ def build_desktop_service(
     if config is None:
         return None
     _check_binary(config)
+    # Codex #213 wave 3, P2 4765426218: 0700 — mkdir's mode is masked
+    # by umask (022 would leave 0755).
     config.screenshots_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(config.screenshots_dir, 0o700)
     return HostDesktopService(
         config, backend_factory=backend_factory, effect_emitter=effect_emitter
     )
