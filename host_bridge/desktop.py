@@ -2735,7 +2735,7 @@ class HostDesktopService:
                 )
         # CUL reports tree node bounds WINDOW-RELATIVE (live probe
         # 2026-12-02: Text Editor window node (0,0,792,587) vs WindowInfo
-        # (884,407,792,587)). _node_at_point/_caret_at_point compare
+        # (884,407,792,587)). _node_at_point compares
         # SCREEN coords (password check, caret tracking), so translate
         # the nodes into the screen frame when the tree's top container
         # sits at (0,0) with the window's size. A window at the screen
@@ -3618,6 +3618,10 @@ class HostDesktopService:
                 f"point ({screen_x},{screen_y}) is outside the target window's "
                 f"fresh bounds {window.bounds} (the window moved since the screenshot)",
             )
+        # The node under the point in the PRE tree, observed once and
+        # reused for the password check, the caret baseline and the
+        # confirmation identity below (one _node_at_point scan).
+        pre_point_node = self._node_at_point(pre_state, screen_x, screen_y)
         if pre_state.get("has_tree"):
             # Codex #213 wave 6, P1 4781425030 (sweep): the point-check
             # reads the same possibly-truncated tree as focused input —
@@ -3625,32 +3629,30 @@ class HostDesktopService:
             # _node_at_point. Refuse before dispatch; visual-only
             # (no tree) is unaffected (F1/PD-002 boundary).
             _require_complete_tree(pre_state, "click_at")
-            node = self._node_at_point(pre_state, screen_x, screen_y)
-            if _is_password_node(node):
+            if _is_password_node(pre_point_node):
                 raise DesktopError(
                     "password_field",
                     f"point ({screen_x},{screen_y}) is inside a password field; "
                     "interaction with password fields is a hard deny (test A19)",
                 )
-        pre_caret = self._caret_at_point(pre_state, screen_x, screen_y)
+        pre_caret = pre_point_node.caret_offset if pre_point_node is not None else None
         pre_focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
         pre_focused_index = pre_focused.index if pre_focused is not None else None
         pre_focused_ref = pre_focused.object_ref if pre_focused is not None else None
-        # DOT [FINDING] 2026-12-03 14:37: "nothing focused pre-call" is
-        # only proven when the pre-tree actually observed the focus
-        # state. Two Nones can also mean the pre-dispatch read saw no
-        # tree data at the point at all (the element, or the tree, only
-        # became available after the call) — then an already-focused
-        # node in the post-tree proves nothing about a change. The flag
-        # is True when a focused node was observed pre-call, or the
-        # element under the point was present (unfocused) in the
-        # pre-tree; the pre-tree is complete here (refused otherwise by
-        # _require_complete_tree above), so presence is a real
-        # observation, not a guess.
-        pre_focus_known = (
-            pre_focused is not None
-            or self._node_at_point(pre_state, screen_x, screen_y) is not None
-        )
+        # DOT [FINDING] 2026-12-03 15:02: the confirmation below must
+        # compare against the SAME node observed here. _node_at_point
+        # picks the deepest node under the point, so the pre-call node
+        # may be a PARENT and the post-call node its CHILD — the
+        # parent's presence proves nothing about the child's prior
+        # focus, and pre_caret is the parent's caret, not the child's.
+        # The stable identity is the binding — object_ref first, the
+        # node's index as the fallback when the post node reports no
+        # ref (the fallback discipline of _target_in_fresh_tree). When
+        # neither establishes the node, the effect stays unverified.
+        # This replaces the 14:37 pre_focus_known flag, which any node
+        # under the point could set.
+        pre_point_ref = pre_point_node.object_ref if pre_point_node is not None else None
+        pre_point_index = pre_point_node.index if pre_point_node is not None else None
         backend = self._backend_for(principal_id, run_id, for_control=True)
         baseline = self._check_indicator(backend, token, op="click")
         projection = self._build_effect_projection(
@@ -3749,7 +3751,8 @@ class HostDesktopService:
                 pre_caret,
                 pre_focused_index,
                 pre_focused_ref,
-                pre_focus_known=pre_focus_known,
+                pre_point_ref=pre_point_ref,
+                pre_point_index=pre_point_index,
             ),
         )
         if window_changed:
@@ -4201,11 +4204,6 @@ class HostDesktopService:
         return best
 
     @staticmethod
-    def _caret_at_point(state: dict[str, object], screen_x: int, screen_y: int) -> int | None:
-        node = HostDesktopService._node_at_point(state, screen_x, screen_y)
-        return node.caret_offset if node is not None else None
-
-    @staticmethod
     def _click_at_confirmed(
         state: dict[str, object],
         screen_x: int,
@@ -4214,7 +4212,8 @@ class HostDesktopService:
         pre_focused_index: int | None,
         pre_focused_ref: str | None,
         *,
-        pre_focus_known: bool,
+        pre_point_ref: str | None,
+        pre_point_index: int | None,
     ) -> bool:
         """A coordinate click is confirmed when the element under the
         point BECAME focused (a different element is focused now than
@@ -4224,46 +4223,67 @@ class HostDesktopService:
         that was already focused before the call proves nothing (Codex
         #213 wave 1, P2 4764730594).
 
-        ``pre_focus_known`` is True when the pre-dispatch read actually
-        observed the focus state: a focused node was present pre-call,
-        or the element under the point was present (unfocused) in the
-        pre-tree. When it is False, "nothing focused pre-call" is
-        unproven — the element, or the tree, may only have become
-        available after the call — so an already-focused node in the
-        post-tree must not confirm the effect (DOT [FINDING]
-        2026-12-03 14:37). The caret branch is unaffected: it needs a
-        pre-call caret value, which only exists when the element was
-        observed pre-call."""
+        ``pre_point_ref`` / ``pre_point_index`` identify the node the
+        pre-dispatch read observed under the point (both None when no
+        node was observed there). Both the "nothing focused" branch and
+        the caret branch compare against THIS node only: a different
+        node under the same coordinates proves nothing about it (DOT
+        [FINDING] 2026-12-03 15:02). Identity is the object_ref first;
+        when the post node reports no ref, the index decides — the
+        fallback discipline of _target_in_fresh_tree, with the same
+        known residual (a re-indexing that lands a different element
+        on the pre-call index can still confirm). When neither
+        establishes the node, the effect stays unverified; never infer
+        from the coordinate alone."""
         node = HostDesktopService._node_at_point(state, screen_x, screen_y)
         if node is None:
             return False
+        # DOT [FINDING] 2026-12-03 15:02: the post-call node is the
+        # pre-call point node only when the stable identity matches.
+        # The rule mirrors _target_in_fresh_tree: a reported object_ref
+        # decides by equality; a post node reporting no ref falls back
+        # to the pre-call index (a ref only contradicts when it names
+        # a different element). A parent pre-call and its child
+        # post-call have different refs AND different indexes, so
+        # neither path confirms from the coordinate alone.
+        if node.object_ref is not None:
+            same_point_node = pre_point_ref is not None and node.object_ref == pre_point_ref
+        else:
+            same_point_node = pre_point_index is not None and node.index == pre_point_index
         if "focused" in node.states:
             # Codex #213 wave 9, P1 4784432260: compare stable identity,
             # not the positional index — indexes float between snapshots
             # (live A2: 17 vs 9 tab panels), so an ignored click over
             # the already-focused element confirmed after any
             # re-indexing. Both refs present: the ref decides. Nothing
-            # focused pre-call (ref and index both None): any focused
-            # node under the point became focused — but only when the
-            # pre-tree actually observed the focus state (DOT
-            # [FINDING] 2026-12-03 14:37): with pre_focus_known False
-            # the element may only have become available after the
-            # call, already focused, so keep polling instead of
-            # confirming from AX data appearing alone. Either side
-            # ref-less: fall back to the index, mirroring
-            # _target_in_fresh_tree. The index branch is guarded on a
-            # pre-focused index existing: None means "no previous
-            # focus", which the branch above owns — an index can never
-            # differ from "no focus".
+            # focused pre-call (ref and index both None): the focused
+            # node under the point became focused — but only when it is
+            # the SAME node the pre-dispatch read observed there (DOT
+            # [FINDING] 2026-12-03 15:02): _node_at_point picks the
+            # deepest node, so the pre-call node may be a PARENT and
+            # this one its CHILD, and the parent's presence proves
+            # nothing about the child's prior focus. Without an
+            # established identity (same_point_node above), keep
+            # polling instead of confirming from the same coordinate
+            # alone. Either side ref-less: fall back to the index,
+            # mirroring _target_in_fresh_tree.
+            # The index branch is guarded on a pre-focused index
+            # existing: None means "no previous focus", which the
+            # branch above owns — an index can never differ from
+            # "no focus".
             if pre_focused_ref is not None and node.object_ref is not None:
                 if node.object_ref != pre_focused_ref:
                     return True
             elif pre_focused_ref is None and pre_focused_index is None:
-                if pre_focus_known:
+                if same_point_node:
                     return True
             elif pre_focused_index is not None and node.index != pre_focused_index:
                 return True
-        if node.caret_offset is not None and pre_caret is not None:
+        # DOT [FINDING] 2026-12-03 15:02: the caret comparison is only
+        # meaningful for the SAME node — pre_caret is the caret of the
+        # pre-call point node. Offsets of a different node (parent
+        # pre-call, child post-call) prove no change.
+        if same_point_node and node.caret_offset is not None and pre_caret is not None:
             return node.caret_offset != pre_caret
         return False
 
