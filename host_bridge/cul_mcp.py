@@ -451,6 +451,15 @@ class CulMcpBackend(DesktopBackend):
         self._call_lock = threading.RLock()
         self._proc: subprocess.Popen[str] | None = None
         self._stopped = False
+        # In-flight kill tracking (Codex #213 wave 18, P2 4804371015):
+        # set while NO kill is running, cleared by the thread that
+        # claims _proc and set again when its kill finishes. A
+        # concurrent stop() that finds _proc already taken waits on
+        # this event instead of returning while the process is still
+        # alive. Guarded by _state_lock at claim time; set() needs no
+        # lock, so the kill itself never holds _state_lock.
+        self._kill_done = threading.Event()
+        self._kill_done.set()
         # Requests currently inside _call (see the _call wrapper):
         # RLock exposes no locked(), so the backstop reads this
         # counter instead. Guarded by _state_lock.
@@ -731,13 +740,34 @@ class CulMcpBackend(DesktopBackend):
         with killpg(pgid, 0) and the whole group is SIGKILLed if it is
         still alive — a surviving child keeps the portal session (and
         the input path) alive otherwise.
+
+        (Codex #213 wave 18, P2 4804371015): the in-flight kill is
+        tracked separately from _proc (_kill_done) — a concurrent
+        stop() (shutdown, STOP, or another timeout) waits for the
+        running kill to finish instead of seeing proc=None and
+        returning while the process is still alive. The wait never
+        holds _state_lock: _call takes it, so holding it across the
+        ~8 s kill would wedge the handshake and is_call_in_flight.
         """
-        with self._state_lock:
-            proc, self._proc = self._proc, None
-            self._stopped = True
-            reader, self._reader = self._reader, None
-            stderr_thread, self._stderr_thread = self._stderr_thread, None
-        if proc is not None:
+        # Claim the kill, or wait for the one already running.
+        while True:
+            with self._state_lock:
+                proc, self._proc = self._proc, None
+                self._stopped = True
+                reader, self._reader = self._reader, None
+                stderr_thread, self._stderr_thread = self._stderr_thread, None
+                if proc is not None:
+                    # This call owns the kill.
+                    self._kill_done.clear()
+                    break
+                if self._kill_done.is_set():
+                    return
+            # A kill is in flight (another thread claimed _proc): wait
+            # for it outside the lock, then re-check. A new proc cannot
+            # appear meanwhile — _stopped is True and spawn refuses a
+            # stopped backend — but the loop is cheap and safe.
+            self._kill_done.wait()
+        try:
             # start_new_session=True at spawn: the leader IS the group.
             pgid = proc.pid
             try:
@@ -757,15 +787,17 @@ class CulMcpBackend(DesktopBackend):
                     pass
             except (subprocess.TimeoutExpired, OSError):
                 pass
-        # The reader thread itself may call _kill_tree (overlong /
-        # over-budget line refusal): joining the calling thread raises
-        # RuntimeError, so skip it - the caller exits on its own right
-        # after (the reader returns; its finally still delivers the EOF
-        # sentinel to the pending _call).
-        current = threading.current_thread()
-        for thread in (reader, stderr_thread):
-            if thread is not None and thread is not current and thread.is_alive():
-                thread.join(timeout=2.0)
+            # The reader thread itself may call _kill_tree (overlong /
+            # over-budget line refusal): joining the calling thread raises
+            # RuntimeError, so skip it - the caller exits on its own right
+            # after (the reader returns; its finally still delivers the EOF
+            # sentinel to the pending _call).
+            current = threading.current_thread()
+            for thread in (reader, stderr_thread):
+                if thread is not None and thread is not current and thread.is_alive():
+                    thread.join(timeout=2.0)
+        finally:
+            self._kill_done.set()
 
     @staticmethod
     def _signal_group(pgid: int, sig: int) -> None:

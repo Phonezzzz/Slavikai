@@ -34,7 +34,7 @@ from host_bridge.daemon import (
 )
 from host_bridge.fs import CancelToken
 from host_bridge.process import scope_namespace_for, scope_unit_name
-from host_bridge.protocol import MAX_FRAME_BYTES, RequestTimeoutError
+from host_bridge.protocol import MAX_FRAME_BYTES, BridgeRequest, RequestTimeoutError
 
 
 def _start_daemon(daemon: HostBridgeDaemon) -> threading.Thread:
@@ -305,6 +305,42 @@ def test_client_missing_socket_raises_os_error(tmp_path: Path) -> None:
         client.ping(tmp_path / "no-such.sock")
 
 
+def test_dispatch_unexpected_error_answers_internal_error(tmp_path: Path) -> None:
+    # Codex #213 wave 18, P2 4804371028 (hardening): an unexpected
+    # dispatch error (here a plain OSError, as _store_screenshot used
+    # to let out) killed the connection thread with NO response frame —
+    # and the close itself was delayed by the traceback <-> outcome
+    # reference cycle, so the client saw request_timeout instead of even
+    # a clean close. The daemon now answers a typed, request-bound
+    # internal_error and then closes the connection; the daemon itself
+    # stays alive for the next connection.
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+
+    def dispatch(request: BridgeRequest) -> dict[str, object]:
+        if request.capability == "bridge.ping":
+            return {"pong": True}
+        raise OSError(28, "No space left on device")
+
+    daemon = HostBridgeDaemon(socket_path, dispatch_fn=dispatch)
+    thread = _start_daemon(daemon)
+    try:
+        with pytest.raises(client.BridgeClientError) as excinfo:
+            client.call(
+                socket_path,
+                "host.desktop.screenshot",
+                request_id="req-1",
+                principal_id="owner",
+                run_id="run-1",
+                params={"window_id": 1},
+            )
+        assert excinfo.value.code == "internal_error"
+        # The daemon is still alive: a fresh connection answers.
+        assert client.ping(socket_path) == {"pong": True}
+    finally:
+        daemon.shutdown()
+        thread.join(timeout=2.0)
+
+
 # --- E03-T06: exclusive ownership + fail-closed orphan sweep ----------------
 
 
@@ -517,7 +553,6 @@ from host_bridge.process import ProcessError  # noqa: E402
 from host_bridge.protocol import (  # noqa: E402
     DESKTOP_CONTROL_CAPABILITIES,
     DESKTOP_OBSERVE_CAPABILITIES,
-    BridgeRequest,
     UnknownCapabilityError,
 )
 

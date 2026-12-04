@@ -194,8 +194,11 @@ MAX_OBSERVE_DEPTH: Final[int] = 8
 MAX_TREE_BYTES: Final[int] = 32000
 # Public node string caps (Codex #213 wave 4, P2 4780436835): a single
 # unbounded name/text/value would blow the 64 KiB bridge frame on its
-# own; the caps are sized with the MAX_TREE_BYTES page so the worst
-# case still fits (see TreeNode.to_public / _bounded_nodes_public).
+# own. The caps are in CHARACTERS, not bytes, so they do not by
+# themselves guarantee the worst case fits (Codex #213 wave 18,
+# P2 4804371008: 4096 astral emoji serialize to ~98 KiB, so one node
+# alone exceeds the frame); the byte budget in _bounded_nodes_public
+# is what keeps the page in the frame (see TreeNode.to_public).
 _MAX_NODE_NAME_CHARS: Final[int] = 256
 _MAX_NODE_TEXT_CHARS: Final[int] = 4096
 # Screenshot/snapshot bindings expire (stale -> refuse before input).
@@ -280,11 +283,16 @@ MAX_LIVE_BACKENDS: Final[int] = 16
 
 # list_windows bound (Codex #213 wave 3, P2 4765426228): the response must
 # fit the 64 KiB bridge frame. 32 entries matches the journal's own bound
-# (the recorder caps the recorded window list at 32); with every string at
-# its trim cap and fully-escaped non-ASCII (6 bytes/char under
-# ensure_ascii) the worst case is ~58 KiB — proven by
-# test_list_windows_is_bounded_by_frame.
+# (the recorder caps the recorded window list at 32). The char trims
+# alone do NOT bound the page in bytes (Codex #213 wave 18,
+# P2 4804371008: astral emoji escape to 12 chars each under ensure_ascii,
+# not 6, so 32 emoji titles serialize to ~82 KiB); the byte budget in
+# _bounded_windows_public is what keeps the page in the frame.
+# MAX_WINDOWS_PAGE_BYTES leaves 4 KiB of the frame for the response
+# envelope (count/truncated) — the existing BMP worst case (~58 KiB)
+# still fits the page whole.
 MAX_LIST_WINDOWS: Final[int] = 32
+MAX_WINDOWS_PAGE_BYTES: Final[int] = 60 * 1024
 _LIST_WINDOW_TITLE_CHARS: Final[int] = 128
 _LIST_WINDOW_APP_ID_CHARS: Final[int] = 64
 _LIST_WINDOW_WM_CLASS_CHARS: Final[int] = 64
@@ -1380,6 +1388,37 @@ def _trim_str(value: str | None, cap: int) -> str | None:
     return value[:cap] if isinstance(value, str) else value
 
 
+def _shorten_public_node(public: dict[str, object], budget: int) -> dict[str, object] | None:
+    """Trim name/value/text (by code points) until the serialized form fits ``budget``.
+
+    (Codex #213 wave 18, P2 4804371008): a first node that alone exceeds
+    the page budget is shortened to fit instead of dropping the whole
+    page — its identity (index/role/bounds) is kept and as much content
+    as fits. One code point serializes to 1-12 escaped chars (an astral
+    emoji is 12), so removing ``excess`` code points from the longest
+    field removes at least ``excess`` serialized chars; the loop moves
+    to the next field when one is emptied. Returns None when even the
+    fixed overhead alone exceeds the budget (the node cannot be
+    represented at all) — the caller then excludes it.
+    """
+    public = dict(public)
+    size = len(json.dumps(public).encode("utf-8"))
+    while size > budget:
+        fields = [
+            name
+            for name in ("name", "value", "text")
+            if isinstance(public.get(name), str) and public[name]
+        ]
+        if not fields:
+            return None
+        longest = max(fields, key=lambda name: len(str(public[name])))
+        value = str(public[longest])
+        cut = min(len(value), size - budget)
+        public[longest] = value[: len(value) - cut]
+        size = len(json.dumps(public).encode("utf-8"))
+    return public
+
+
 def _bounded_nodes_public(nodes: list[TreeNode]) -> tuple[list[dict[str, object]], bool]:
     """Public node list within MAX_TREE_BYTES, with an honest truncated flag.
 
@@ -1391,6 +1430,15 @@ def _bounded_nodes_public(nodes: list[TreeNode]) -> tuple[list[dict[str, object]
     long strings are trimmed by TreeNode.to_public, and any cut or trim
     sets truncated. The internal state is untouched — the verification
     paths (_pre_dispatch/_reobserve) keep the full tree.
+
+    (Codex #213 wave 18, P2 4804371008): the budget also applies to the
+    FIRST node — the old ``if public_nodes and ...`` skipped the check
+    while the page was empty, so one emoji-heavy node (4096 astral chars
+    per field serialize to ~98 KiB) was returned whole with
+    ``truncated=false``. A first node that does not fit is shortened to
+    the remaining budget (see _shorten_public_node) instead of dropping
+    the whole page; only a node whose fixed overhead alone exceeds the
+    budget is excluded.
     """
     public_nodes: list[dict[str, object]] = []
     used = 0
@@ -1403,7 +1451,16 @@ def _bounded_nodes_public(nodes: list[TreeNode]) -> tuple[list[dict[str, object]
             if isinstance(raw, str) and isinstance(shown, str) and len(shown) < len(raw):
                 trimmed = True
         size = len(json.dumps(public).encode("utf-8"))
-        if public_nodes and used + size > MAX_TREE_BYTES:
+        if used + size > MAX_TREE_BYTES:
+            if not public_nodes:
+                # First node: shorten it to the budget instead of
+                # returning an empty page.
+                shortened = _shorten_public_node(public, MAX_TREE_BYTES - used)
+                if shortened is not None:
+                    public_nodes.append(shortened)
+                    used += len(json.dumps(shortened).encode("utf-8"))
+                    trimmed = True
+                    continue
             trimmed = True
             break
         public_nodes.append(public)
@@ -1416,8 +1473,8 @@ def _bounded_window_public(window: WindowInfo) -> dict[str, object]:
 
     Titles / app ids / wm_class come from the window manager and are
     unbounded; a single 100 KiB title would blow the bridge frame on its
-    own. The trim caps are sized with the MAX_LIST_WINDOWS page so the
-    worst case still fits — see the module constants.
+    own. The char caps bound ONE record only — the page is bounded in
+    bytes by _bounded_windows_public (Codex #213 wave 18, P2 4804371008).
     """
     public = window.to_public()
     for name, cap in (
@@ -1429,6 +1486,35 @@ def _bounded_window_public(window: WindowInfo) -> dict[str, object]:
         if isinstance(value, str) and len(value) > cap:
             public[name] = value[:cap]
     return public
+
+
+def _bounded_windows_public(
+    windows: list[WindowInfo],
+) -> tuple[list[dict[str, object]], bool]:
+    """Public window page within MAX_WINDOWS_PAGE_BYTES, with an honest truncated flag.
+
+    (Codex #213 wave 18, P2 4804371008, sweep): the count cap
+    (MAX_LIST_WINDOWS) + char trims in _bounded_window_public do not
+    bound the page in BYTES — 32 emoji titles serialize to ~82 KiB and
+    the daemon backstop replaces the list with internal_error. Windows
+    are kept in order until the budget is spent; a cut sets truncated.
+    A single record (~2.6 KiB worst: 128/64/64 chars at 12 escaped
+    chars each + fixed fields) always fits the budget, so no shortening
+    path is needed here — unlike _bounded_nodes_public, whose first
+    node can exceed the whole budget on its own.
+    """
+    public_windows: list[dict[str, object]] = []
+    used = 0
+    truncated = False
+    for window in windows:
+        public = _bounded_window_public(window)
+        size = len(json.dumps(public).encode("utf-8"))
+        if used + size > MAX_WINDOWS_PAGE_BYTES:
+            truncated = True
+            break
+        public_windows.append(public)
+        used += size
+    return public_windows, truncated
 
 
 # Observe wait for the run transaction lock (Codex #213 wave 9,
@@ -2986,11 +3072,19 @@ class HostDesktopService:
         # 64 KiB bridge frame with many windows or long titles, and the
         # daemon backstop replaces the successful read with internal_error.
         # Bounded page: at most MAX_LIST_WINDOWS entries, long strings
-        # trimmed, total count + truncated flag explicit.
+        # trimmed, total count + truncated flag explicit. Codex #213
+        # wave 18, P2 4804371008 (sweep): the count cap + char trims do
+        # not bound the page in BYTES (32 emoji titles serialize to
+        # ~82 KiB) — the page is additionally bounded by
+        # _bounded_windows_public, and any cut (count or bytes) sets
+        # truncated.
         total = len(windows)
-        page = windows[:MAX_LIST_WINDOWS]
+        # The byte-budget cut is visible in the page length (a cut page
+        # is always shorter than the total), so truncated needs no
+        # separate byte-cut flag.
+        page, _ = _bounded_windows_public(windows[:MAX_LIST_WINDOWS])
         return {
-            "windows": [_bounded_window_public(window) for window in page],
+            "windows": page,
             "count": total,
             "truncated": total > len(page),
         }
@@ -3251,14 +3345,33 @@ class HostDesktopService:
         # readable by any local user). mkdir's mode is masked by umask,
         # so chmod after; the file is created O_EXCL so a pre-existing
         # file is never silently replaced.
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
+        # Codex #213 wave 18, P2 4804371028: mkdir/chmod were unguarded —
+        # ENOSPC/EACCES/EROFS escaped as a plain OSError, which handle()
+        # does not catch, so the daemon connection died with no response
+        # frame. Converted here, at the file seam, like the open below.
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(path.parent, 0o700)
+        except OSError as exc:
+            raise DesktopError(
+                "screenshot_failed",
+                f"screenshot directory cannot be prepared: {exc}",
+            ) from exc
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError as exc:
             raise DesktopError(
                 "screenshot_failed",
                 f"screenshot file already exists: {screenshot_id} (refusing to replace it)",
+            ) from exc
+        except OSError as exc:
+            # Codex #213 wave 18, P2 4804371028: only FileExistsError
+            # was converted — any other open failure (ENOSPC, EACCES,
+            # EROFS) escaped as a plain OSError. Converted here, at
+            # the file seam where the cause is known.
+            raise DesktopError(
+                "screenshot_failed",
+                f"screenshot file cannot be created: {exc}",
             ) from exc
         # DOT [FINDING] 2026-12-03 17:22 (P1, failed-write cleanup):
         # the identity of the file THIS call created — (device, inode)
@@ -3280,7 +3393,7 @@ class HostDesktopService:
                 # never deleted.
                 written_stat = os.fstat(fd)
             parent_stat = os.stat(path.parent)
-        except OSError:
+        except OSError as exc:
             # The fd is already closed when the write failed inside the
             # `with` block; closing again only errors (EBADF) — this
             # matters only when fchmod itself failed.
@@ -3312,7 +3425,15 @@ class HostDesktopService:
                         path.unlink(missing_ok=True)
                     except OSError:
                         pass
-            raise
+            # Codex #213 wave 18, P2 4804371028: the write-error handler
+            # re-raised the original OSError after cleanup, and handle()
+            # does not catch OSError — the daemon connection died with
+            # no response. The cleanup above is kept exactly; the error
+            # is converted to a request-bound DesktopError instead.
+            raise DesktopError(
+                "screenshot_failed",
+                f"screenshot write failed: {exc}",
+            ) from exc
         # The public path is relative to the CONTAINING ROOT, not to
         # screenshots_dir: a consumer resolving root_id + path must land
         # on the file when screenshots_dir is a subdirectory of the root
@@ -4862,17 +4983,34 @@ class HostDesktopService:
                     context="post-click frame",
                 )
                 if post_refusal is None:
-                    post_meta = self._store_screenshot(
-                        post,
-                        data=bytes(post_data),
-                        target_window_id=window.window_id,
-                        capture_bounds=post_pre_bounds or post_post_bounds,
-                        bounds_two_sided=frozenset(
-                            wid
-                            for wid in post_pre_bounds.keys() & post_post_bounds.keys()
-                            if post_pre_bounds[wid] == post_post_bounds[wid]
-                        ),
-                    )
+                    # DOT [OBLIGATION] 2026-12-04 21:12, point 2 (wave 18
+                    # P2 4804371028): the post-click store is best-effort
+                    # evidence like the capture above (wave 4, P2
+                    # 4780436813) — the click was already sent (route
+                    # asserted), so a save failure (ENOSPC, EACCES, ...)
+                    # must not turn the delivered click into an error:
+                    # the typed screenshot_failed surfacing from here
+                    # would be journaled as no_effect for a real click.
+                    # The frame is not published, the answer stays
+                    # unverified, and the click outcome stays
+                    # UNCONFIRMED. A request cancel (STOP) still
+                    # propagates.
+                    try:
+                        post_meta = self._store_screenshot(
+                            post,
+                            data=bytes(post_data),
+                            target_window_id=window.window_id,
+                            capture_bounds=post_pre_bounds or post_post_bounds,
+                            bounds_two_sided=frozenset(
+                                wid
+                                for wid in post_pre_bounds.keys() & post_post_bounds.keys()
+                                if post_pre_bounds[wid] == post_post_bounds[wid]
+                            ),
+                        )
+                    except RequestTimeoutError:
+                        raise
+                    except Exception:  # noqa: BLE001 - post-click evidence is best-effort (see above)
+                        post_meta = None
             return {
                 "ok": True,
                 "verified": False,

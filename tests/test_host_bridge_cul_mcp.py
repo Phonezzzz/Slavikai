@@ -1168,6 +1168,161 @@ def test_stop_works_after_reader_refusal(
             proc.wait(timeout=5.0)
 
 
+def test_concurrent_stop_waits_for_in_flight_kill(config: DesktopConfig) -> None:
+    # Codex #213 wave 18, P2 4804371015: _kill_tree took _proc under
+    # _state_lock, set it to None, then SIGTERM/SIGKILL-waited OUTSIDE
+    # the lock — a concurrent stop() (shutdown, STOP, or another
+    # timeout) saw proc=None and returned at once while the process
+    # was still alive and the first stop still killing it. The
+    # in-flight kill is tracked separately from _proc now: the second
+    # stop() waits for it to finish. (CUL_STOP_WAIT_S=4.0: the
+    # SIGTERM-ignoring child forces the full wait + SIGKILL.)
+    child_src = (
+        "import os, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "os.write(int(sys.argv[1]), b'R'); time.sleep(120)"
+    )
+    backend = CulMcpBackend(config)
+    rfd, wfd = os.pipe()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_src, str(wfd)],
+        start_new_session=True,
+        pass_fds=(wfd,),
+    )
+    os.close(wfd)
+    try:
+        assert os.read(rfd, 1) == b"R", "child did not signal readiness"
+        os.close(rfd)
+        assert proc.poll() is None, "child died before the test"
+        backend._proc = proc  # type: ignore[assignment]
+
+        done = threading.Event()
+
+        def first_stop() -> None:
+            backend.stop()
+            done.set()
+
+        started = time.monotonic()
+        worker = threading.Thread(target=first_stop, daemon=True)
+        worker.start()
+        while backend._proc is not None and time.monotonic() - started < 5.0:
+            time.sleep(0.01)
+        assert backend._proc is None, "first stop did not claim _proc"
+        # Second, concurrent stop — the shutdown()/STOP path. It must
+        # wait for the in-flight kill: the child is dead when it
+        # returns, and the first stop has finished.
+        backend.stop()
+        elapsed = time.monotonic() - started
+        assert elapsed > 2.0, "second stop() returned without waiting for the kill"
+        assert proc.poll() is not None, "child still alive after second stop()"
+        assert done.wait(timeout=10.0), "first stop never finished"
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert backend.stopped
+        # A third stop after the kill is idempotent and immediate.
+        backend.stop()
+        assert backend.stopped
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait(timeout=5.0)
+
+
+def test_reader_cleanup_waits_for_in_flight_kill_without_deadlock(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [OBLIGATION] 2026-12-04 21:12, point 3 (wave 18 P2 4804371015):
+    # at STOP/shutdown, "backend no longer accepts calls" is not
+    # "cleanup finished" — and a thread waiting for the in-flight kill
+    # must not deadlock with the reader, which can itself start
+    # cleanup. The reader reads an overlong line WHILE a stop() owns
+    # the kill: the reader's _kill_tree is the waiter, the stop is the
+    # owner. The wait holds no lock (the owner needs none to finish —
+    # the completion event is set in a finally), the owner's join of
+    # the reader is timeout-bounded (2 s), the event is checked under
+    # the lock before waiting (no lost wakeup), and no new kill can
+    # clear the event meanwhile (a stopped backend refuses spawn, so
+    # no new _proc can appear). All three threads return, the child
+    # is dead, and the reader still delivers its EOF sentinel.
+    # (CUL_STOP_WAIT_S=4.0: the SIGTERM-ignoring child forces the
+    # full wait + SIGKILL.)
+    monkeypatch.setattr("host_bridge.cul_mcp._MAX_REPLY_LINE_CHARS", 10)
+    child_src = (
+        "import os, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "os.write(int(sys.argv[2]), b'R'); "  # readiness
+        "os.read(int(sys.argv[1]), 1); "  # wait for the go-byte
+        "sys.stdout.write('x' * 11); sys.stdout.flush(); time.sleep(120)"
+    )
+    backend = CulMcpBackend(config)
+    crfd, cwfd = os.pipe()  # control: parent writes the go-byte
+    rrfd, rwfd = os.pipe()  # readiness: child writes R
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_src, str(crfd), str(rwfd)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+        pass_fds=(crfd, rwfd),
+    )
+    os.close(crfd)
+    os.close(rwfd)
+    try:
+        assert os.read(rrfd, 1) == b"R", "child did not signal readiness"
+        os.close(rrfd)
+        assert proc.poll() is None, "child died before the test"
+        backend._proc = proc  # type: ignore[assignment]
+        reader = _CapturingThread(target=backend._read_lines, daemon=True, name="test-cul-reader")
+        backend._reader = reader
+        reader.start()
+        # Thread A owns the kill: stop() claims _proc, SIGTERM-waits.
+        done = threading.Event()
+
+        def first_stop() -> None:
+            backend.stop()
+            done.set()
+
+        started = time.monotonic()
+        worker = threading.Thread(target=first_stop, daemon=True)
+        worker.start()
+        while backend._proc is not None and time.monotonic() - started < 5.0:
+            time.sleep(0.01)
+        assert backend._proc is None, "first stop did not claim _proc"
+        # Release the overlong line: the reader reads it and calls
+        # _kill_tree WHILE the first stop owns the kill — the reader's
+        # cleanup is the waiter, not the owner.
+        os.write(cwfd, b"G")
+        os.close(cwfd)
+        # Main thread is a second waiter (the shutdown()/STOP path).
+        backend.stop()
+        elapsed = time.monotonic() - started
+        assert elapsed > 2.0, "stop() returned without waiting for the kill"
+        assert elapsed < 15.0, "stop() wedged — the kill wait deadlocked"
+        assert proc.poll() is not None, "child still alive after stop()"
+        assert done.wait(timeout=10.0), "first stop never finished"
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        reader.join(timeout=10.0)
+        assert not reader.is_alive(), "reader wedged in its _kill_tree wait"
+        assert reader.error is None
+        assert backend._lines.get(timeout=5.0) is None  # reader's EOF sentinel
+        assert backend.stopped
+        # A further stop after the kill is idempotent and immediate.
+        backend.stop()
+        assert backend.stopped
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait(timeout=5.0)
+
+
 def test_read_lines_kills_tree_when_total_queue_budget_exceeded(
     config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -36,6 +36,7 @@ import pytest
 
 from core.bridge_effect_recorder import _PARAM_FIELDS, BridgeEffectRecorder
 from host_bridge import client
+from host_bridge.cul_mcp import CulMcpBackend
 from host_bridge.daemon import HostBridgeDaemon
 from host_bridge.desktop import (
     _GC_STARTUP_SCAN_LIMIT,
@@ -916,6 +917,35 @@ def test_observe_pages_nodes_by_serialized_bytes(
     assert len(encode_success(result, "test-1")) - 1 <= MAX_FRAME_BYTES
 
 
+def test_observe_shortens_first_node_with_emoji_text(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 18, P2 4804371008: the FIRST node escaped the byte
+    # budget — _bounded_nodes_public skipped the check while the page was
+    # empty, so one node with 4096 astral emoji in text+value (~98 KiB
+    # serialized) was returned whole with truncated=false, and the daemon
+    # backstop replaced the observe with internal_error. The first node
+    # is shortened to the budget instead: the node itself (index/role)
+    # is kept, the tree is honestly truncated, and the frame fits.
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="text",
+            name="x",
+            text="\U0001f600" * 4096,
+            value="\U0001f600" * 4096,
+            object_ref=":1.1/org/test/text-0",
+        )
+    ]
+    result = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert result["truncated"] is True
+    assert len(result["nodes"]) == 1  # type: ignore[arg-type]
+    node = result["nodes"][0]  # type: ignore[index]
+    assert len(str(node["text"])) < 4096
+    assert len(str(node["value"])) < 4096
+    assert len(encode_success(result, "test-1")) - 1 <= MAX_FRAME_BYTES
+
+
 # --- get_app_state: truncated tree is completed (spill / paging) -----------
 # Live 2026-12-02: the editor tree compacts to 119 nodes, 97 inline, the
 # textbox in the tail. CulMcpBackend.get_app_state must return ALL nodes;
@@ -1223,6 +1253,39 @@ def test_list_windows_is_bounded_by_frame(service: HostDesktopService, fake: Fak
     assert all(len(str(w["wm_class"])) <= 64 for w in windows)  # type: ignore[index]
     # The serialized response fits the bridge frame even at the cap with
     # maximally-escaped (non-ASCII) strings.
+    from host_bridge.effect import EffectEmitter
+
+    assert EffectEmitter.frame_fits(result, "test-1")
+
+
+def test_list_windows_bounds_emoji_page_by_bytes(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 18, P2 4804371008 (sweep): the count cap + char
+    # trims did not bound the list_windows page in BYTES — 32 windows
+    # with 128-emoji titles AND 64-emoji app_id/wm_class serialize to
+    # ~105 KiB, past the 64 KiB frame, and the daemon backstop replaced
+    # the list with internal_error. (Title-only emoji is NOT enough to
+    # overflow: 32 x 128-emoji titles is ~57 KiB and fits the budget,
+    # so it is honestly kept whole.) The page is additionally bounded
+    # by serialized bytes (like the tree page): it cuts early, honestly
+    # truncated, and fits the frame.
+    fake.windows = [
+        _window(
+            window_id=i,
+            app_id="\U0001f600" * 64,
+            title="\U0001f600" * 128,
+            wm_class="\U0001f600" * 64,
+        )
+        for i in range(1, 33)
+    ]
+    result = _call(service, "host.desktop.list_windows", {})
+    windows = result["windows"]
+    assert isinstance(windows, list)
+    assert result["count"] == 32
+    assert result["truncated"] is True
+    assert 0 < len(windows) < 32  # type: ignore[arg-type]
+    assert all(len(str(w["title"])) <= 128 for w in windows)  # type: ignore[index]
     from host_bridge.effect import EffectEmitter
 
     assert EffectEmitter.frame_fits(result, "test-1")
@@ -4488,6 +4551,30 @@ def _daemon_error(socket_path: Path, capability: str, **params: object) -> str:
     return excinfo.value.code
 
 
+def test_daemon_observe_returns_emoji_tree_not_internal_error(
+    daemon_bridge: Path, fake: FakeBackend
+) -> None:
+    # Codex #213 wave 18, P2 4804371008 (client level): the first tree
+    # node escaped the byte budget, so the daemon backstop replaced the
+    # whole observe with internal_error ("response exceeds the frame
+    # limit"). The node is shortened to the budget and the client gets
+    # the tree, honestly truncated.
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="text",
+            name="x",
+            text="\U0001f600" * 4096,
+            value="\U0001f600" * 4096,
+            object_ref=":1.1/org/test/text-0",
+        )
+    ]
+    result = _daemon_call(daemon_bridge, "host.desktop.observe", app_id=EDITOR_APP_ID)
+    assert result["truncated"] is True
+    assert len(result["nodes"]) == 1  # type: ignore[arg-type]
+    assert len(str(result["nodes"][0]["text"])) < 4096  # type: ignore[index]
+
+
 def test_daemon_hides_desktop_when_unconfigured(
     tmp_path: Path, daemon_registry: RootsRegistry
 ) -> None:
@@ -5021,6 +5108,83 @@ def test_store_screenshot_and_image_block_caps_agree() -> None:
     from host_bridge.desktop import _MAX_SCREENSHOT_BYTES
 
     assert _MAX_SCREENSHOT_BYTES == _MAX_IMAGE_BYTES
+
+
+def test_store_screenshot_open_enospc_is_typed(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Codex #213 wave 18, P2 4804371028: _store_screenshot converted
+    # only FileExistsError — ENOSPC on open escaped as a plain OSError,
+    # which handle() does not catch, so the daemon connection died with
+    # no response. The file error is converted to a request-bound
+    # screenshot_failed at the file seam.
+    real_open = os.open
+
+    def failing_open(path: object, *args: object, **kwargs: object) -> int:
+        if str(path).startswith(str(config.screenshots_dir)):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_open(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", failing_open)
+    with pytest.raises(DesktopError) as excinfo:
+        _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert excinfo.value.code == "screenshot_failed"
+    assert excinfo.value.request_id == "test-1"
+
+
+def test_store_screenshot_chmod_eacces_is_typed(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same finding, mkdir/chmod path: a lost right on the snapshots
+    # directory must answer screenshot_failed, not escape as OSError.
+    real_chmod = os.chmod
+
+    def failing_chmod(path: object, *args: object, **kwargs: object) -> None:
+        if str(path).startswith(str(config.screenshots_dir)):
+            raise OSError(errno.EACCES, "Permission denied")
+        real_chmod(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "chmod", failing_chmod)
+    with pytest.raises(DesktopError) as excinfo:
+        _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert excinfo.value.code == "screenshot_failed"
+    assert excinfo.value.request_id == "test-1"
+
+
+def test_store_screenshot_write_enospc_is_typed_and_cleans_up(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same finding, failed-write path: the write-error handler re-raised
+    # the original OSError after cleanup. The partial file is still
+    # removed (the cleanup is unchanged), but the error is a
+    # request-bound screenshot_failed.
+    class _FailingStream:
+        def __init__(self, fd: int, *args: object, **kwargs: object) -> None:
+            self._fd = fd
+
+        def write(self, data: bytes) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def __enter__(self) -> _FailingStream:
+            return self
+
+        def __exit__(self, *exc: object) -> bool:
+            os.close(self._fd)
+            return False
+
+    monkeypatch.setattr(os, "fdopen", _FailingStream)
+    with pytest.raises(DesktopError) as excinfo:
+        _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert excinfo.value.code == "screenshot_failed"
+    assert excinfo.value.request_id == "test-1"
+    shots = list((config.screenshots_dir / "desktop-screenshots").glob("*"))
+    assert shots == []
 
 
 def test_click_at_refuses_moved_and_resized_window(
@@ -7739,6 +7903,52 @@ def test_click_at_visual_only_truncated_tree_still_clicks(
     assert result["ok"] is True
 
 
+def test_click_at_visual_only_post_click_store_failure_stays_unverified(
+    scoped_service: HostDesktopService,
+    fake: FakeBackend,
+    wayland: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # DOT [OBLIGATION] 2026-12-04 21:12, point 2 (wave 18 P2 4804371028):
+    # _store_screenshot is shared by screenshot/observe/post-click. A
+    # save error AFTER a sent click must NOT turn it into no_effect:
+    # the frame is not published, the click outcome stays UNCONFIRMED.
+    # The post-click store is best-effort evidence (wave 4, P2
+    # 4780436813 did the same for the capture): the answer stays
+    # unverified with no post screenshot, and the click stays
+    # dispatched. The store is provably attempted (ENOSPC seen after
+    # the click), not skipped — the test fails if the store is never
+    # reached.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    fake.tree_truncated = True
+    meta = _screenshot(scoped_service, full_screen=True)
+    real_open = os.open
+    attempted: list[str] = []
+
+    def failing_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        # Fail only after the click was dispatched: the initial
+        # screenshot above must succeed; the post-click store must see
+        # ENOSPC.
+        if any(entry[0] == "click_at" for entry in fake.calls):
+            attempted.append(str(path))
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", failing_open)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+    )
+    assert attempted  # the post-click store was attempted and saw ENOSPC
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert result["post_screenshot"] is None
+    assert "effect" not in result
+    assert any(entry[0] == "click_at" for entry in fake.calls)  # the click WAS sent
+
+
 def test_observe_screenshot_is_viewable_but_not_clickable(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
@@ -9954,8 +10164,14 @@ def test_failed_write_cleanup_keeps_replaced_file(
         raise OSError("simulated write failure")
 
     monkeypatch.setattr(os, "fdopen", _replacing_fdopen)
-    with pytest.raises(OSError):
+    # Codex #213 wave 18, P2 4804371028: the failed write used to
+    # re-raise the original OSError after cleanup; the cleanup is
+    # unchanged, but the error is now a request-bound screenshot_failed
+    # (matched on the code, not the message — str(DesktopError) is the
+    # message, "screenshot write failed: ...").
+    with pytest.raises(DesktopError) as excinfo:
         service._store_screenshot(shot, data=b"\xff\xd8\xff\xe0data", target_window_id=1)
+    assert excinfo.value.code == "screenshot_failed"
     assert isinstance(replaced.get("path"), Path)
     assert replaced["path"].read_bytes() == b"someone-elses-file"
 
@@ -10004,6 +10220,68 @@ def test_backend_for_spawn_cancelled_before_fork(
     error = outcome.get("error")
     assert isinstance(error, DesktopError)
     assert error.code == "desktop_unavailable"
+
+
+def test_shutdown_waits_for_in_flight_backend_stop(config: DesktopConfig, wayland: None) -> None:
+    # Codex #213 wave 18, P2 4804371015 (shutdown level): a timeout had
+    # already started _kill_tree on the run's backend when shutdown()
+    # ran — the second stop() saw proc=None and returned at once, so
+    # shutdown() could return (and the daemon exit) while the CUL
+    # process was still alive and the first stop still killing it.
+    # shutdown() now returns only after the in-flight kill finishes
+    # and the process is dead.
+    child_src = (
+        "import os, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "os.write(int(sys.argv[1]), b'R'); time.sleep(120)"
+    )
+    backend = CulMcpBackend(config)
+    rfd, wfd = os.pipe()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_src, str(wfd)],
+        start_new_session=True,
+        pass_fds=(wfd,),
+    )
+    os.close(wfd)
+    try:
+        assert os.read(rfd, 1) == b"R", "child did not signal readiness"
+        os.close(rfd)
+        assert proc.poll() is None, "child died before the test"
+        backend._proc = proc  # type: ignore[assignment]
+        service = HostDesktopService(
+            config, backend_factory=lambda: backend, effect_emitter=EffectEmitter()
+        )
+        service._backends[("owner", "run-1")] = backend
+
+        done = threading.Event()
+
+        def first_stop() -> None:
+            backend.stop()
+            done.set()
+
+        started = time.monotonic()
+        worker = threading.Thread(target=first_stop, daemon=True)
+        worker.start()
+        while backend._proc is not None and time.monotonic() - started < 5.0:
+            time.sleep(0.01)
+        assert backend._proc is None, "first stop did not claim _proc"
+        # shutdown() is the second, concurrent stop — it must wait for
+        # the in-flight kill instead of returning with a live process.
+        service.shutdown()
+        elapsed = time.monotonic() - started
+        assert elapsed > 2.0, "shutdown() returned without waiting for the kill"
+        assert proc.poll() is not None, "child still alive after shutdown()"
+        assert done.wait(timeout=10.0), "first stop never finished"
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert backend.stopped
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait(timeout=5.0)
 
 
 def test_shutdown_records_spawn_wait_timeout(
