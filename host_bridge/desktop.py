@@ -79,6 +79,7 @@ from core.desktop_security import DesktopPathSecurity
 from host_bridge.effect import EffectEmitter
 from host_bridge.fs import (
     CancelToken,
+    FsError,
     RootsRegistry,
     _bool_param,
     _check_params,
@@ -2503,6 +2504,16 @@ class HostDesktopService:
             # client rejects a mismatched request_id as malformed_response,
             # so an unbound DesktopError loses its typed outcome.
             exc.request_id = request_id
+            raise
+        except FsError as exc:
+            # The shared param validators (_check_params, _str_param,
+            # _int_param, _bool_param) raise FsError, not DesktopError
+            # (Codex #213 wave 17, P2 4803510373): bind it the same way
+            # the FS service binds it in its own handle (fs.py:828-831),
+            # or the client rejects the unbound error as
+            # malformed_response and hides the typed invalid_params.
+            if exc.request_id is None:
+                exc.request_id = request_id
             raise
 
     def _handle_inner(
