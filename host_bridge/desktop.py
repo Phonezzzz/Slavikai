@@ -261,6 +261,12 @@ INDICATOR_QUIESCE_POLL_S: Final[float] = 0.25
 # (Codex #213 wave 5, P1 4780801546): the probe backend counts
 # against MAX_LIVE_BACKENDS like any live backend.
 _DOCTOR_RESERVATION_KEY: Final[tuple[str | None, str | None]] = ("__doctor_probe__", None)
+# Reservation key for a transient recovery backend in _pending_spawns
+# (Codex #213 wave 15, P2 4799999732): a recovery observation backend
+# counts against MAX_LIVE_BACKENDS like the doctor probe — without a
+# slot, _record_cancelled_call spawned one CUL process per cancelled
+# call past the cap.
+_RECOVERY_RESERVATION_KEY: Final[tuple[str | None, str | None]] = ("__recovery_observe__", None)
 # Live-backend bound (Codex #213 wave 1, P1 4764730628): one CUL
 # process per live run, reaped after BACKEND_IDLE_TTL_S of inactivity
 # (a finished run backend goes idle and is reaped — this IS the
@@ -419,6 +425,12 @@ class DesktopConfig:
     # screenshots-dir check needs it for the credential / protected
     # prefixes (Codex #213 wave 10, P2 4786068872).
     home: Path | None = None
+    # Write-exclusion prefixes the screenshot write path is checked
+    # against (set by ``from_raw``; () only for directly-constructed
+    # configs in tests): the registry list + the built-in exclusions.
+    # _store_screenshot applies them to the ACTUAL snapshot path
+    # before mkdir/chmod/open (Codex #213 wave 15, P2 4799999749).
+    write_excluded: tuple[Path, ...] = ()
     client_name: str = DESKTOP_CLIENT_NAME
     allow_full_desktop_capture: bool = False
     elevation_app_ids: tuple[str, ...] = DEFAULT_ELEVATION_APP_IDS
@@ -515,13 +527,21 @@ class DesktopConfig:
                 f"{screenshots_dir} is in root {screenshots_root_id!r} "
                 f"(mode {screenshots_root.mode!r})"
             )
+        # Codex #213 wave 15, P2 4799999749: every screenshot write
+        # goes to the appended child dir ``desktop-screenshots/<uuid>``
+        # under screenshots_dir — a config whose screenshots_dir
+        # CONTAINS an excluded child dir passed the old one-sided
+        # check (it refused only a dir INSIDE an excluded prefix).
+        # Check the effective child dir too, in both loops below.
+        screenshots_child = screenshots_dir / "desktop-screenshots"
         for excluded in registry.write_excluded:
-            if screenshots_dir == excluded or screenshots_dir.is_relative_to(excluded):
-                raise BridgeConfigError(
-                    "host bridge config desktop.screenshots_dir must not live "
-                    "inside a write-excluded prefix: "
-                    f"{screenshots_dir} is under {excluded}"
-                )
+            for candidate in (screenshots_dir, screenshots_child):
+                if candidate == excluded or candidate.is_relative_to(excluded):
+                    raise BridgeConfigError(
+                        "host bridge config desktop.screenshots_dir must not live "
+                        "inside a write-excluded prefix: "
+                        f"{candidate} is under {excluded}"
+                    )
         # Codex #213 wave 7, P2 4782114073: the screenshots dir must
         # pass the SAME write policy HostFsService enforces for every
         # other host write (fs.py _check_write_excluded): the config
@@ -533,18 +553,19 @@ class DesktopConfig:
         # walks every ancestor from the filesystem root down (owner
         # correction 2026-11-23: the config may forget to list it).
         for excluded in compute_builtin_exclusions(registry):
-            if screenshots_dir == excluded or screenshots_dir.is_relative_to(excluded):
-                raise BridgeConfigError(
-                    "host bridge config desktop.screenshots_dir must not live "
-                    "inside a built-in write-excluded prefix: "
-                    f"{screenshots_dir} is under {excluded}"
-                )
-        for ancestor in (screenshots_dir, *screenshots_dir.parents):
+            for candidate in (screenshots_dir, screenshots_child):
+                if candidate == excluded or candidate.is_relative_to(excluded):
+                    raise BridgeConfigError(
+                        "host bridge config desktop.screenshots_dir must not live "
+                        "inside a built-in write-excluded prefix: "
+                        f"{candidate} is under {excluded}"
+                    )
+        for ancestor in (screenshots_child, *screenshots_child.parents):
             if is_slavikai_checkout(ancestor):
                 raise BridgeConfigError(
                     "host bridge config desktop.screenshots_dir must not live "
                     "inside a SlavikAI checkout: "
-                    f"{screenshots_dir} is under checkout {ancestor}"
+                    f"the screenshots path passes through checkout {ancestor}"
                 )
         # Codex #213 wave 10, P2 4786068872: the prefix checks above
         # cannot see a nested mount — run the directory through the
@@ -588,6 +609,9 @@ class DesktopConfig:
             screenshots_root_id=screenshots_root_id,
             screenshots_root_path=screenshots_root.path,
             home=home,
+            write_excluded=tuple(
+                dict.fromkeys([*registry.write_excluded, *compute_builtin_exclusions(registry)])
+            ),
             client_name=str(client_name.strip()),
             allow_full_desktop_capture=bool(allow_full),
             elevation_app_ids=tuple(
@@ -632,6 +656,32 @@ def _check_screenshots_dir_mounts(screenshots_dir: Path, *, home: Path | None) -
                     f"screenshots dir {screenshots_dir} is a bind mount "
                     f"from a SlavikAI checkout: {source} is under checkout {ancestor}"
                 )
+
+
+def _check_screenshot_write_excluded(path: Path, *, write_excluded: tuple[Path, ...]) -> None:
+    """Refuse a screenshot write whose actual path is write-excluded.
+
+    Codex #213 wave 15, P2 4799999749: from_raw checked only the
+    screenshots DIR against the exclusions, but every write goes to
+    the appended child dir ``desktop-screenshots/<uuid>.jpg`` — which
+    can itself be excluded — and _store_screenshot checked only the
+    mount topology, never the registry exclusions. Apply the same
+    layers HostFsService enforces for every other host write
+    (registry + built-in prefixes, plus structural checkout
+    detection) to the ACTUAL snapshot path, BEFORE mkdir/chmod/open:
+    creating the excluded directory or changing its mode is itself a
+    mutation of excluded state.
+
+    Raises PermissionError; callers map to DesktopError("screenshot_failed").
+    """
+    for excluded in write_excluded:
+        if path == excluded or path.is_relative_to(excluded):
+            raise PermissionError(f"screenshot path {path} is write-excluded: under {excluded}")
+    for ancestor in (path, *path.parents):
+        if is_slavikai_checkout(ancestor):
+            raise PermissionError(
+                f"screenshot path {path} is inside a SlavikAI checkout: {ancestor}"
+            )
 
 
 def _root_id_for_path(registry: RootsRegistry, path: Path) -> str | None:
@@ -1016,6 +1066,15 @@ class DesktopBackend(Protocol):
     def stop(self) -> None: ...
     @property
     def stopped(self) -> bool: ...
+
+    def is_call_in_flight(self) -> bool:
+        """True while this backend is inside a call (see _call).
+
+        The daemon-timeout backstop (E6, wave 15 F4) uses it to stop
+        a run only when the timed-out work was executing on that
+        run's own backend — a timeout in the doctor/availability
+        probe must not kill a healthy run backend.
+        """
 
     def doctor(self, *, token: CancelToken | None = None) -> dict[str, object]:
         """Raw doctor result: readiness + blockers + capabilities."""
@@ -1917,6 +1976,35 @@ class HostDesktopService:
         backend.stop()
         return {"run_id": run_id, "desktop": {"stopped": True}}
 
+    def stop_run_if_backend_stuck(self, principal_id: str | None, run_id: str | None) -> bool:
+        """Stop a run only when its own backend is mid-call (E6 precision).
+
+        Codex #213 wave 15, P2 4799999757: the daemon-timeout backstop
+        stopped the run on ANY desktop overrun — including a health
+        probe (which runs on the separate doctor backend) and an
+        overrun inside the _desktop_availability probe that runs
+        BEFORE the handler for every desktop capability. Both killed
+        a HEALTHY run backend and set a stop-mark, while the hung
+        probe stopped itself through its own lifecycle. The backstop
+        may only stop a run whose own backend is actually stuck in a
+        call (is_call_in_flight: inside _call, including the
+        _kill_tree tail after the token fires); a run whose backend
+        is idle is left alone. Returns True when the run was stopped.
+        Never raises. (Check-then-stop race, fail-closed: if the
+        worker exits _call between the check and the stop, the run is
+        still stopped — the timed-out call's state is unknown, and a
+        stopped run is the safe outcome for it.)
+        """
+        run_key = (principal_id, run_id)
+        with self._lock:
+            backend = self._backends.get(run_key)
+            if backend is None:
+                return False
+            if not backend.is_call_in_flight():
+                return False
+        self.stop_run(principal_id, run_id)
+        return True
+
     def shutdown(self) -> None:
         """Kill every live CUL subprocess (daemon shutdown path)."""
         with self._lock:
@@ -2629,15 +2717,40 @@ class HostDesktopService:
             "error": "desktop service is shut down; no new backend is started",
         }
         backend: DesktopBackend | None = None
+        cap_reserved = False
         try:
             # Codex #213 wave 10, P2 4786068880: no new backend after
             # close — a cancelled call recorded after shutdown() must
             # not spawn a CUL process nothing tracks. The check is
             # under the lock; the spawn itself stays outside it
             # (wave-3 rule: spawn takes up to 30 s).
+            # Codex #213 wave 15, P2 4799999732: the recovery spawn
+            # counts against MAX_LIVE_BACKENDS (same discipline as the
+            # doctor probe: a slot in _pending_spawns, reserved BEFORE
+            # the factory call and released only after the backend is
+            # stopped). Without the slot, concurrent cancelled calls
+            # spawned one recovery CUL each past the cap. On
+            # exhaustion the observation returns a metadata error and
+            # starts no process.
             with self._lock:
                 if self._closed:
                     return closed_record
+                pending = sum(self._pending_spawns.values())
+                if len(self._backends) + pending >= MAX_LIVE_BACKENDS:
+                    return {
+                        "window_id": window_id,
+                        "app_id": app_id,
+                        "focused": None,
+                        "snapshot_id": None,
+                        "error": (
+                            "too_many_backends: cannot start recovery "
+                            "observation; too many live desktop backends"
+                        ),
+                    }
+                self._pending_spawns[_RECOVERY_RESERVATION_KEY] = (
+                    self._pending_spawns.get(_RECOVERY_RESERVATION_KEY, 0) + 1
+                )
+                cap_reserved = True
             backend = self._backend_factory()
             # Register the transient backend before spawning so
             # shutdown() can stop it if it lands mid-observation
@@ -2703,6 +2816,15 @@ class HostDesktopService:
                     backend.stop()
                 except Exception:  # noqa: BLE001 - best-effort cleanup
                     pass
+            if cap_reserved:
+                # Release the cap slot only after the backend is
+                # stopped: the process must be dead before another
+                # recovery spawn may take its place. Runs on every
+                # path where the slot was reserved (factory raised,
+                # closed after spawn, normal) — the flag, not the
+                # backend, is the record of the reservation.
+                with self._lock:
+                    self._discard_pending(_RECOVERY_RESERVATION_KEY)
 
     def health(
         self, *, principal_id: str | None = None, token: CancelToken | None = None
@@ -2869,6 +2991,22 @@ class HostDesktopService:
         full_screen = _bool_param(params, "full_screen", default=False)
         if full_desktop and full_screen:
             raise _invalid_params("screenshot takes either full_desktop or full_screen, not both")
+        if window_id is None and not (full_desktop or full_screen):
+            # Codex #213 wave 15, P1 4799999715: an untargeted frame
+            # is a FULL-PORTAL capture (pinned CUL returns the whole
+            # screen uncropped when the target is None), not a
+            # windowed one — it bypassed both the gate-3 scope gate
+            # below and the shared windowed-frame isolation check, and
+            # click_at accepts it as a full-desktop frame. Empty {}
+            # is not a valid frame address: pass a window_id, or
+            # request the full-desktop scope explicitly (full_desktop
+            # / full_screen with the owner-authorized config). Refused
+            # before any backend is spawned: no frame is published.
+            raise _invalid_params(
+                "screenshot requires window_id when neither full_desktop "
+                "nor full_screen is set (an untargeted screenshot would "
+                "publish a full-portal frame without the gate-3 scope)"
+            )
         if full_desktop or full_screen:
             # Gate 3: a full-screen frame shows the whole desktop, so it
             # needs the explicit owner-authorized scope (config) AND an
@@ -3059,6 +3197,16 @@ class HostDesktopService:
         path = (self.config.screenshots_dir / relative).resolve()
         if not path.is_relative_to(self.config.screenshots_dir):
             raise DesktopError("screenshot_failed", "screenshot path escaped the screenshots dir")
+        # Codex #213 wave 15, P2 4799999749: the mount check below
+        # never consults the registry exclusions — check the ACTUAL
+        # path (not just the dir) before mkdir/chmod/open.
+        try:
+            _check_screenshot_write_excluded(path, write_excluded=self.config.write_excluded)
+        except PermissionError as exc:
+            raise DesktopError(
+                "screenshot_failed",
+                f"screenshot path is write-excluded: {exc}",
+            ) from exc
         # Codex #213 wave 10, P2 4786068872: mounts can appear AFTER
         # daemon start (the config is loaded once) — re-validate the
         # mount topology on every write, not only at config load.

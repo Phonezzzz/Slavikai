@@ -506,8 +506,13 @@ def test_main_exits_nonzero_when_sweep_fails(
 # --- observe/control split readiness (P2). Direct _dispatch with injected
 # --- fake services (no socket, no CUL, no GUI session).
 
-from host_bridge.desktop import DesktopError  # noqa: E402
-from host_bridge.effect import validate_effect_shape  # noqa: E402
+from host_bridge.desktop import (  # noqa: E402
+    CUL_PINNED_SHA256,
+    DesktopConfig,
+    DesktopError,
+    HostDesktopService,
+)
+from host_bridge.effect import EffectEmitter, validate_effect_shape  # noqa: E402
 from host_bridge.process import ProcessError  # noqa: E402
 from host_bridge.protocol import (  # noqa: E402
     DESKTOP_CONTROL_CAPABILITIES,
@@ -607,14 +612,23 @@ class _FakeDesktop:
         control: bool = True,
         split: bool = True,
         handle_result: dict[str, object] | None = None,
+        # Codex #213 wave 15, P2 4799999757: models whether the timed
+        # out work was executing on the run's own backend — the
+        # backstop stops the run only then.
+        run_backend_stuck: bool = True,
     ) -> None:
         self._live = live
         self._observe = observe
         self._control = control
         self._split = split
+        self.run_backend_stuck = run_backend_stuck
         self.handle_result = handle_result if handle_result is not None else {"windows": []}
         self.calls: list[str] = []
         self.stop_calls: list[tuple[str | None, str | None]] = []
+        self.stop_stuck_calls: list[tuple[str | None, str | None]] = []
+        # Delay injected into is_observe_available (seconds) — models
+        # the availability probe overrunning the daemon deadline.
+        self.observe_delay_s: float = 0.0
         self.observe_tokens: list[CancelToken | None] = []
         self.control_tokens: list[CancelToken | None] = []
         self.available_tokens: list[CancelToken | None] = []
@@ -631,6 +645,11 @@ class _FakeDesktop:
         self.observe_tokens.append(token)
         if not self._split:
             raise AttributeError("no split readiness")
+        if self.observe_delay_s:
+            # Codex #213 wave 15, P2 4799999757: an overrun inside the
+            # availability probe (before the handler) must not stop
+            # the run — the run's backend never ran the stuck work.
+            time.sleep(self.observe_delay_s)
         return self._observe
 
     def is_control_available(self, *, token: CancelToken | None = None) -> bool:
@@ -651,6 +670,18 @@ class _FakeDesktop:
         if not self._live:
             return None
         return {"run_id": run_id, "desktop": {"stopped": True}}
+
+    def stop_run_if_backend_stuck(self, principal_id: str | None, run_id: str | None) -> bool:
+        # Codex #213 wave 15, P2 4799999757: the backstop stops a run
+        # only when its own backend is mid-call. The fake models the
+        # stuck case with run_backend_stuck (the blocking handler in
+        # the E6 test runs on the run backend); an idle run backend
+        # answers False and is never stopped.
+        self.stop_stuck_calls.append((principal_id, run_id))
+        if not self.run_backend_stuck:
+            return False
+        self.stop_run(principal_id, run_id)
+        return True
 
     def handle(
         self,
@@ -1095,3 +1126,217 @@ def test_non_desktop_timeout_does_not_stop_run(tmp_path: Path) -> None:
     with pytest.raises(RequestTimeoutError):
         daemon._dispatch_with_deadline(_request("host.fs.read"))
     assert desktop.stop_calls == []
+
+
+def test_health_timeout_does_not_stop_run(tmp_path: Path) -> None:
+    # Codex #213 wave 15, P2 4799999757: health is a read-only
+    # diagnostic on the separate doctor backend — a health timeout
+    # must never stop the attributed run, even when that run's backend
+    # is mid-call elsewhere. The probe cancels itself through its own
+    # token + finally; the backstop does not consult the service at
+    # all for health.
+    process = _FakeProcess(profiles=False)
+    desktop = _BlockingDesktop()
+    daemon = HostBridgeDaemon(
+        tmp_path / "slavikai" / "host-bridge.sock",
+        fs_service=_FakeFs(),  # type: ignore[arg-type]
+        process_service=process,  # type: ignore[arg-type]
+        diag_service=_FakeDiag(),  # type: ignore[arg-type]
+        desktop_service=desktop,  # type: ignore[arg-type]
+        capability_deadlines={"host.desktop.health": 0.5},
+    )
+    with pytest.raises(RequestTimeoutError):
+        daemon._dispatch_with_deadline(
+            _request("host.desktop.health", principal_id="owner", run_id="run-1")
+        )
+    assert desktop.stop_calls == []
+    assert desktop.stop_stuck_calls == []
+
+
+def test_availability_probe_overrun_does_not_stop_run(tmp_path: Path) -> None:
+    # Same finding, sweep: the availability probe runs BEFORE the
+    # handler for every desktop capability, on the doctor backend —
+    # an overrun there must not stop the run either, because the run's
+    # backend is idle (the stuck work never ran on it). The backstop
+    # consults the service, which declines to stop.
+    process = _FakeProcess(profiles=False)
+    desktop = _FakeDesktop(run_backend_stuck=False)
+    desktop.observe_delay_s = 2.0
+    daemon = HostBridgeDaemon(
+        tmp_path / "slavikai" / "host-bridge.sock",
+        fs_service=_FakeFs(),  # type: ignore[arg-type]
+        process_service=process,  # type: ignore[arg-type]
+        diag_service=_FakeDiag(),  # type: ignore[arg-type]
+        desktop_service=desktop,  # type: ignore[arg-type]
+        capability_deadlines={"host.desktop.list_windows": 0.5},
+    )
+    with pytest.raises(RequestTimeoutError):
+        daemon._dispatch_with_deadline(
+            _request("host.desktop.list_windows", principal_id="owner", run_id="run-1")
+        )
+    assert desktop.stop_stuck_calls == [("owner", "run-1")]
+    assert desktop.stop_calls == []
+
+
+# --- wave 15 F4, real service + real daemon (the exact defect) ---
+
+
+_HEALTHY_DOCTOR: dict[str, object] = {
+    # CUL-faithful: a healthy real doctor always reports the six
+    # can_* readiness flags. Mirrors FakeBackend.doctor_result in
+    # test_host_bridge_desktop.py.
+    "readiness": {
+        "ready": True,
+        "blockers": [],
+        "can_register_mcp_tools": True,
+        "can_build_accessibility_tree": True,
+        "can_query_windows": True,
+        "can_focus_apps": True,
+        "can_focus_windows": True,
+        "can_send_development_input": True,
+    },
+    "capabilities": {"screenshot": True, "windows": True, "focus": True},
+}
+
+
+class _RealRunBackend:
+    """A run backend that is idle by construction: no call in flight."""
+
+    def __init__(self) -> None:
+        self.stopped = False
+
+    def spawn(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def is_call_in_flight(self) -> bool:
+        return False
+
+
+class _RealDoctorBackend:
+    """A doctor backend whose doctor() call follows the given script."""
+
+    def __init__(self, *, doctor_delay_s: float, tail_s: float) -> None:
+        self.doctor_delay_s = doctor_delay_s
+        self.tail_s = tail_s
+        self.stopped = False
+        self.doctor_calls = 0
+
+    def spawn(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def doctor(self, *, token: CancelToken | None = None) -> dict[str, object]:
+        self.doctor_calls += 1
+        # Wait out the daemon deadline like a wedged CUL _call, then
+        # model the _kill_tree tail: sleep past the deadline and only
+        # then raise the timeout the probe itself observes.
+        if token is not None:
+            while not token.cancelled and token.remaining_s > 0:
+                time.sleep(0.05)
+        time.sleep(self.tail_s)
+        raise RequestTimeoutError("doctor probe timed out")
+
+
+def _real_desktop_daemon(
+    tmp_path: Path,
+    *,
+    factory: object,
+    deadlines: dict[str, float],
+) -> tuple[HostDesktopService, HostBridgeDaemon, _RealRunBackend]:
+    config = DesktopConfig(
+        backend="cul-gnome",
+        binary=Path("/nonexistent/computer-use-linux"),
+        sha256=CUL_PINNED_SHA256,
+        allowlist=("org.gnome.TextEditor",),
+        screenshots_dir=tmp_path / "shots",
+        screenshots_root_id="work",
+    )
+    service = HostDesktopService(
+        config,
+        backend_factory=factory,
+        effect_emitter=EffectEmitter(),  # type: ignore[arg-type]
+    )
+    run_backend = _RealRunBackend()
+    service._backends[("owner", "run-1")] = run_backend  # type: ignore[assignment]
+    daemon = HostBridgeDaemon(
+        tmp_path / "host-bridge.sock",
+        desktop_service=service,  # type: ignore[arg-type]
+        capability_deadlines=deadlines,
+        request_timeout_s=1.0,
+    )
+    return service, daemon, run_backend
+
+
+class _HealthyDoctorBackend(_RealDoctorBackend):
+    def __init__(self) -> None:
+        super().__init__(doctor_delay_s=0.0, tail_s=0.0)
+
+    def doctor(self, *, token: CancelToken | None = None) -> dict[str, object]:
+        self.doctor_calls += 1
+        return dict(_HEALTHY_DOCTOR)
+
+
+def test_health_probe_timeout_does_not_stop_live_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Codex #213 wave 15, P2 4799999757, real service + real daemon:
+    # a health request whose doctor probe overruns the daemon deadline
+    # (the probe's _kill_tree tail keeps the worker alive past it)
+    # must time out WITHOUT stopping the healthy backend of the
+    # attributed run or setting a stop-mark. The probe stops itself
+    # through its own finally.
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    slow = _RealDoctorBackend(doctor_delay_s=0.0, tail_s=1.0)
+    doctors: list[object] = [_HealthyDoctorBackend(), slow]
+
+    def factory() -> object:
+        return doctors.pop(0)
+
+    service, daemon, run_backend = _real_desktop_daemon(
+        tmp_path, factory=factory, deadlines={"host.desktop.health": 1.0}
+    )
+    with pytest.raises(RequestTimeoutError):
+        daemon._dispatch_with_deadline(
+            _request("host.desktop.health", principal_id="owner", run_id="run-1")
+        )
+    assert not run_backend.stopped
+    assert ("owner", "run-1") not in service._stopped_runs
+    # The slow probe finishes its tail and stops itself via its own
+    # finally — the run backend is still untouched afterwards.
+    time.sleep(1.5)
+    assert slow.stopped
+    assert not run_backend.stopped
+    assert ("owner", "run-1") not in service._stopped_runs
+
+
+def test_availability_probe_overrun_does_not_stop_live_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding, sweep, real service + real daemon: a list_windows
+    # request stuck inside the availability probe (before the handler)
+    # must time out WITHOUT stopping the run — the stuck work never
+    # ran on the run's backend.
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    slow = _RealDoctorBackend(doctor_delay_s=0.0, tail_s=1.0)
+
+    def factory() -> object:
+        return slow
+
+    service, daemon, run_backend = _real_desktop_daemon(
+        tmp_path, factory=factory, deadlines={"host.desktop.list_windows": 1.0}
+    )
+    with pytest.raises(RequestTimeoutError):
+        daemon._dispatch_with_deadline(
+            _request("host.desktop.list_windows", principal_id="owner", run_id="run-1")
+        )
+    assert not run_backend.stopped
+    assert ("owner", "run-1") not in service._stopped_runs
+    time.sleep(1.5)
+    assert slow.stopped
+    assert not run_backend.stopped
+    assert ("owner", "run-1") not in service._stopped_runs
