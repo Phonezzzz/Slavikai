@@ -7724,6 +7724,125 @@ def test_observe_screenshot_is_viewable_but_not_clickable(
     assert not any(entry[0] == "click_at" for entry in fake.calls)
 
 
+def test_observe_screenshot_refuses_static_overlap(
+    service: HostDesktopService, fake: FakeBackend, tmp_path: Path
+) -> None:
+    # Codex #213 wave 16, P1 4801378240: the observe frame is a windowed
+    # portal crop like screenshot() — a STATIC overlap leaves foreign
+    # pixels in it, and the view-only/unclickable property does not
+    # prevent the disclosure (the file exists, its path is returned).
+    # The frame is stored only when the shared criterion in
+    # _windowed_frame_refusal confirms it on both sides.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 200, "y": 200, "width": 500, "height": 400},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    observed = _call(
+        service,
+        "host.desktop.observe",
+        {"window_id": 1, "include_screenshot": True},
+    )
+    # Only the frame is withheld: the tree still returns, but the
+    # answer carries no screenshot path and no file is created.
+    assert observed["screenshot"] is None
+    assert observed["snapshot_id"]
+    assert observed["nodes"]
+    shots_dir = tmp_path / "shots"
+    assert not shots_dir.exists() or not list(shots_dir.iterdir())
+    # The two-sided read happened: list_windows on both sides of the
+    # get_app_state RPC, so the refusal could be evaluated at all.
+    assert [entry[0] for entry in fake.calls].count("list_windows") == 2
+    assert any(entry[0] == "get_app_state" for entry in fake.calls)
+
+
+def test_observe_screenshot_publishes_disjoint_windows(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, negative: windows that do not intersect are not an
+    # overlap — the frame publishes.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 3000, "y": 0, "width": 800, "height": 600},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    observed = _call(
+        service,
+        "host.desktop.observe",
+        {"window_id": 1, "include_screenshot": True},
+    )
+    assert observed["screenshot"]["screenshot_id"]
+
+
+def test_observe_screenshot_publishes_hidden_overlap(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # A hidden window cannot cover the target's pixels — it is excluded
+    # from the overlap check.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 200, "y": 200, "width": 500, "height": 400},
+            focused=False,
+            hidden=True,
+            pid=2345,
+        ),
+    ]
+    observed = _call(
+        service,
+        "host.desktop.observe",
+        {"window_id": 1, "include_screenshot": True},
+    )
+    assert observed["screenshot"]["screenshot_id"]
+
+
+def test_observe_screenshot_refuses_when_no_target_window(
+    service: HostDesktopService, fake: FakeBackend, tmp_path: Path
+) -> None:
+    # Same finding, fail-closed: a frame with no known target cannot be
+    # bound to a window — an untargeted frame is a full-portal capture
+    # (wave 15, P1 4799999715), not a windowed one. Only the frame is
+    # withheld; the tree still returns.
+    fake.windows = []
+    observed = _call(
+        service,
+        "host.desktop.observe",
+        {"app_id": EDITOR_APP_ID, "include_screenshot": True},
+    )
+    assert observed["screenshot"] is None
+    assert observed["snapshot_id"]
+    assert observed["nodes"]
+    shots_dir = tmp_path / "shots"
+    assert not shots_dir.exists() or not list(shots_dir.iterdir())
+
+
+def test_observe_without_screenshot_reads_no_window_list(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # The two-sided read exists only for an explicit screenshot
+    # request: a plain observe (and _pre_dispatch/_reobserve, which
+    # call _read_app_state without include_screenshot) must not gain
+    # extra RPCs.
+    observed = _call(service, "host.desktop.observe", {"window_id": 1})
+    assert observed["snapshot_id"]
+    assert "list_windows" not in [entry[0] for entry in fake.calls]
+
+
 def test_indicator_stale_same_op_pill_refused_before_dispatch(
     service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch, wayland: None
 ) -> None:
