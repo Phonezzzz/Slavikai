@@ -890,8 +890,9 @@ def _windowed_frame_refusal(
     """Refusal reason for a windowed frame, or None when both sides confirm it.
 
     Common fail-closed criterion (DOT DEC-W14-D41-001, strict D4-1)
-    shared by BOTH frame-publication surfaces: standalone screenshot()
-    and the post-click frame in click_at. A windowed frame is stored
+    shared by all three frame-publication surfaces: standalone
+    screenshot(), the post-click frame in click_at, and the observe
+    frame (Codex #213 wave 16, P1 4801378240). A windowed frame is stored
     only when BOTH sides of the capture confirm it: both window lists
     were readable, the target is present on both sides, its bounds
     agree on both sides, and no other visible same-workspace window
@@ -3094,7 +3095,8 @@ class HostDesktopService:
         # on either side: refuse fail-closed. The check is the shared
         # criterion in _windowed_frame_refusal (also used by the
         # post-click frame in click_at, DOT [FINDING] P1 post-click,
-        # 2026-12-04 01:59): both sides must confirm the frame — the
+        # 2026-12-04 01:59, and by the observe frame, Codex #213 wave 16,
+        # P1 4801378240): both sides must confirm the frame — the
         # lists readable, the target present on both sides, its
         # bounds agreeing on both sides, no overlap on either side.
         # The service has no stacking order, so any intersection
@@ -3612,6 +3614,14 @@ class HostDesktopService:
         Only ever called for the TARGET app/window (gate 3: no tree or
         observation of non-target apps)."""
         backend = self._backend_for(principal_id, run_id, token=token)
+        # Codex #213 wave 16, P1 4801378240: the observe frame is a
+        # windowed portal crop like screenshot() and the post-click
+        # frame, so the same shared criterion applies — the window
+        # lists must be read on BOTH sides of the get_app_state RPC
+        # that captures it. Only for an explicit screenshot request:
+        # _pre_dispatch/_reobserve call this without
+        # include_screenshot and must not gain extra RPCs.
+        pre_windows = _read_capture_windows(backend, token) if include_screenshot else []
         raw = backend.get_app_state(
             app_id=app_id,
             pid=pid,
@@ -3619,6 +3629,7 @@ class HostDesktopService:
             include_screenshot=include_screenshot,
             token=token,
         )
+        post_windows = _read_capture_windows(backend, token) if include_screenshot else []
         nodes_raw = raw.get("nodes")
         nodes: list[TreeNode] = []
         truncated = bool(raw.get("truncated", False))
@@ -3723,28 +3734,66 @@ class HostDesktopService:
         if include_screenshot and isinstance(shot, dict):
             data = shot.get("data")
             if isinstance(data, (bytes, bytearray)) and data:
-                state["screenshot"] = self._store_screenshot(
-                    shot,
-                    data=bytes(data),
-                    target_window_id=window.window_id if window is not None else window_id,
-                    capture_bounds=(
-                        {window.window_id: _bounds_tuple(window.bounds)}
-                        if window is not None
-                        else None
-                    ),
-                    # DOT residual PD-005 (Codex #213 wave 6): the bounds
-                    # come from the SAME get_app_state call as the frame,
-                    # but that is ONE RPC — in pinned CUL the window is
-                    # determined before a separate frame capture, so a
-                    # single RPC does not confirm the bounds relate to
-                    # the frame's pixels. A single measurement NEVER
-                    # binds pixels to coordinates: the observe frame
-                    # stays VIEWABLE, but it is NOT clickable (click_at
-                    # refuses it with stale_screenshot). For clicking,
-                    # take a dedicated screenshot — it reads bounds on
-                    # BOTH sides of the capture.
-                    bounds_two_sided=frozenset(),
-                )
+                # Codex #213 wave 16, P1 4801378240: the observe frame
+                # is the third frame-publication surface — a windowed
+                # portal crop (pinned CUL get_app_state captures the
+                # whole screen via the portal, then crop_png cuts a
+                # dumb rectangle), so a static overlap leaves foreign
+                # pixels in it exactly as on screenshot() and the
+                # post-click frame. The view-only/unclickable property
+                # (bounds_two_sided=frozenset(), click_at refuses
+                # stale_screenshot) does NOT prevent the disclosure:
+                # the file exists and its path is returned in the
+                # answer. The frame is stored only when the SHARED
+                # criterion in _windowed_frame_refusal confirms it on
+                # both sides (lists readable, target present on both
+                # sides, bounds agreeing, no overlap on either side,
+                # each side against its own geometry). On refusal no
+                # frame is stored, no file is created, and the answer
+                # carries no screenshot path — only the frame is
+                # withheld, the tree still returns (the agent can call
+                # screenshot() for the diagnostic refusal). A frame
+                # with no known target is refused the same way: an
+                # untargeted frame is a full-portal capture (wave 15,
+                # P1 4799999715), not a windowed one.
+                target_id = window.window_id if window is not None else window_id
+                refusal: str | None
+                if target_id is None:
+                    refusal = (
+                        "observe frame refused: no target window is known "
+                        "for the frame, so the capture cannot be bound to "
+                        "a window (take a fresh screenshot)"
+                    )
+                else:
+                    refusal = _windowed_frame_refusal(
+                        pre_windows,
+                        post_windows,
+                        target_window_id=target_id,
+                        context="observe frame",
+                    )
+                if refusal is None:
+                    state["screenshot"] = self._store_screenshot(
+                        shot,
+                        data=bytes(data),
+                        target_window_id=window.window_id if window is not None else window_id,
+                        capture_bounds=(
+                            {window.window_id: _bounds_tuple(window.bounds)}
+                            if window is not None
+                            else None
+                        ),
+                        # DOT residual PD-005 (Codex #213 wave 6): the bounds
+                        # come from the SAME get_app_state call as the frame,
+                        # but that is ONE RPC — in pinned CUL the window is
+                        # determined before a separate frame capture, so a
+                        # single RPC does not confirm the bounds relate to
+                        # the frame's pixels. A single measurement NEVER
+                        # binds pixels to coordinates: the observe frame
+                        # stays VIEWABLE, but it is NOT clickable (click_at
+                        # refuses it with stale_screenshot). For clicking,
+                        # take a dedicated screenshot — it reads bounds on
+                        # BOTH sides of the capture.
+                        bounds_two_sided=frozenset(),
+                    )
         return state
 
     def _app_state_public(
