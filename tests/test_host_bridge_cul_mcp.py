@@ -1660,6 +1660,47 @@ def test_call_ascii_text_times_out_via_read_loop(
     backend._call_lock.release()
 
 
+def test_is_call_in_flight_true_only_during_call(
+    config: DesktopConfig, tmp_path: Path, wayland: None
+) -> None:
+    # Codex #213 wave 15, P2 4799999757: the daemon-timeout backstop
+    # reads is_call_in_flight() on the REAL backend — a stub CUL
+    # that never answers keeps the worker inside _call (read loop)
+    # until the token fires, so the flag must be True while the
+    # worker is stuck and False once it returns. (Regression: the
+    # first implementation read RLock.locked(), which does not
+    # exist — AttributeError on every backstop consultation.)
+    backend = _spawn_stub_cul(config, tmp_path)
+    proc = backend._proc
+    assert proc is not None
+    assert backend.is_call_in_flight() is False
+    token = CancelToken(deadline=time.monotonic() + 2.0, request_id="wave15-f4-flag")
+    try:
+        worker = _call_in_worker(
+            backend,
+            "tools/call",
+            {"name": "type_text", "arguments": {"text": "a"}},
+            token,
+        )
+        # The worker enters _call (the small write completes at
+        # once) and then waits in the read loop — the flag must
+        # already be True while it is stuck there.
+        deadline = time.monotonic() + 10.0
+        while not backend.is_call_in_flight():
+            if time.monotonic() > deadline or not worker.is_alive():
+                break
+            time.sleep(0.01)
+        assert backend.is_call_in_flight() is True
+        worker.join(timeout=30.0)
+        assert not worker.is_alive()
+        assert isinstance(worker.error, RequestTimeoutError)
+        assert backend.is_call_in_flight() is False
+    finally:
+        backend.stop()
+        if proc.poll() is None:
+            proc.kill()
+
+
 def test_notify_blocked_write_killed_on_deadline(
     config: DesktopConfig, tmp_path: Path, wayland: None
 ) -> None:

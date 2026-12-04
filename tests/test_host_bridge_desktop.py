@@ -201,6 +201,10 @@ class FakeBackend:
         self.spawn_count = 0
         self.spawn_tokens: list[CancelToken | None] = []
         self.stopped = False
+        # Codex #213 wave 15, P2 4799999757: the daemon-timeout
+        # backstop stops a run only when its own backend is mid-call.
+        # Tests pin this flag to model a stuck / idle run backend.
+        self.call_in_flight = False
         self.calls: list[tuple[str, dict[str, object]]] = []
         self.windows: list[WindowInfo] = [_window()]
         self.tree_nodes: list[TreeNode] = _tree_nodes()
@@ -360,6 +364,11 @@ class FakeBackend:
 
     def stop(self) -> None:
         self.stopped = True
+
+    def is_call_in_flight(self) -> bool:
+        # Codex #213 wave 15, P2 4799999757: the real backend reports
+        # _call_lock.locked(); the fake reports the pinned flag.
+        return self.call_in_flight
 
     @property
     def stopped_flag(self) -> bool:
@@ -3827,6 +3836,113 @@ def test_recovery_spawn_receives_its_own_token(
     assert 0.0 < token.remaining_s <= 10.0
 
 
+def test_recovery_observation_refuses_past_cap(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Codex #213 wave 15, P2 4799999732: recovery backends were not
+    # counted by the admission cap — 17 concurrent cancelled calls
+    # spawned 17 live recovery CULs at MAX_LIVE_BACKENDS=16. The
+    # recovery spawn reserves a cap slot BEFORE the factory call; on
+    # exhaustion the observation returns a metadata error and starts
+    # no process.
+    for i in range(MAX_LIVE_BACKENDS):
+        service._backends[("owner", f"run-{i}")] = FakeBackend()
+    calls = 0
+    factory = service._backend_factory
+
+    def counting_factory() -> FakeBackend:
+        nonlocal calls
+        calls += 1
+        return factory()
+
+    service._backend_factory = counting_factory  # type: ignore[assignment]
+    observed = service._best_effort_observe(app_id=EDITOR_APP_ID, window_id=1)
+    assert "too_many_backends" in str(observed.get("error", ""))
+    assert calls == 0
+    assert not service._recovery_backends
+    assert sum(service._pending_spawns.values()) == 0
+
+
+def test_recovery_observation_releases_cap_slot(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Same finding: the slot is held only for the observation's
+    # lifetime — after the backend is stopped it is released, so the
+    # next cancelled call can observe again (no leak).
+    for i in range(MAX_LIVE_BACKENDS - 1):
+        service._backends[("owner", f"run-{i}")] = FakeBackend()
+    first = service._best_effort_observe(app_id=EDITOR_APP_ID, window_id=1)
+    assert "error" not in first
+    assert first["window_id"] == 1
+    assert sum(service._pending_spawns.values()) == 0
+    assert not service._recovery_backends
+    second = service._best_effort_observe(app_id=EDITOR_APP_ID, window_id=1)
+    assert "error" not in second
+    assert sum(service._pending_spawns.values()) == 0
+
+
+def test_concurrent_recovery_observations_share_one_cap_slot(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Same finding, concurrency: 15 live backends leave ONE cap slot;
+    # two concurrent cancelled calls may start at most ONE recovery
+    # backend — the second gets the metadata error instead of a second
+    # process. Either thread may win the slot; the counts are what
+    # matter.
+    for i in range(MAX_LIVE_BACKENDS - 1):
+        service._backends[("owner", f"run-{i}")] = FakeBackend()
+    spawned: list[FakeBackend] = []
+    spawn_lock = threading.Lock()
+
+    class SlowFake(FakeBackend):
+        def spawn(self, *args: object, **kwargs: object) -> None:
+            with spawn_lock:
+                spawned.append(self)
+            # Hold the slot while the observation runs: a second
+            # caller must see the reservation, not a free slot.
+            time.sleep(1.0)
+            super().spawn(*args, **kwargs)  # type: ignore[arg-type]
+
+    service._backend_factory = SlowFake  # type: ignore[assignment]
+    results: list[dict[str, object]] = []
+
+    def observe() -> None:
+        results.append(service._best_effort_observe(app_id=EDITOR_APP_ID, window_id=1))
+
+    threads = [threading.Thread(target=observe, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15.0)
+    assert not any(thread.is_alive() for thread in threads)
+    assert len(spawned) == 1
+    assert len(results) == 2
+    errors = [result for result in results if "error" in result]
+    assert len(errors) == 1
+    assert "too_many_backends" in str(errors[0]["error"])
+    assert sum(service._pending_spawns.values()) == 0
+    assert not service._recovery_backends
+
+
+def test_stop_run_if_backend_stuck_only_when_backend_mid_call(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Codex #213 wave 15, P2 4799999757: the daemon-timeout backstop
+    # stops a run only when the timed-out work was executing on that
+    # run's own backend (mid-call, including the _kill_tree tail). A
+    # run whose backend is idle — e.g. the worker is stuck in the
+    # doctor/availability probe — is left alone.
+    service._backends[("owner", "run-1")] = fake
+    assert service.stop_run_if_backend_stuck("owner", "run-1") is False
+    assert not fake.stopped
+    assert ("owner", "run-1") not in service._stopped_runs
+    assert service.stop_run_if_backend_stuck("owner", "run-unknown") is False
+    fake.call_in_flight = True
+    assert service.stop_run_if_backend_stuck("owner", "run-1") is True
+    assert fake.stopped
+    assert ("owner", "run-1") in service._stopped_runs
+
+
 def test_cancelled_call_records_unverified_observation(
     scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
 ) -> None:
@@ -4553,6 +4669,130 @@ def test_screenshots_dir_inside_builtin_exclusion_refused(tmp_path: Path) -> Non
             registry=registry,
         )
     assert "write-excluded" in str(excinfo.value)
+
+
+def test_screenshot_without_window_id_refused(
+    service: HostDesktopService, fake: FakeBackend, config: DesktopConfig
+) -> None:
+    # Codex #213 wave 15, P1 4799999715: screenshot({}) — no window_id
+    # and no full-desktop scope — published a FULL-PORTAL frame with
+    # target_window_id=None, bypassing both the gate-3 scope gate and
+    # the shared windowed-frame isolation check, and click_at accepted
+    # it as a full-desktop frame. Empty {} is not a valid frame
+    # address: pass a window_id, or request the full-desktop scope
+    # explicitly. Refused before any backend is spawned: no frame is
+    # published and no file is created.
+    shots_dir = config.screenshots_dir / "desktop-screenshots"
+    before = list(shots_dir.glob("*")) if shots_dir.exists() else []
+    assert _call_error(service, "host.desktop.screenshot", {}) == "invalid_params"
+    assert not any(entry[0] == "screenshot" for entry in fake.calls)
+    after = list(shots_dir.glob("*")) if shots_dir.exists() else []
+    assert after == before
+
+
+def test_screenshot_full_desktop_with_scope_still_works(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Same finding, boundary: an EXPLICIT full-desktop request under
+    # the owner-authorized scope is still a valid frame address —
+    # the refusal above is about the missing address, not about
+    # full-desktop content as such.
+    meta = _call(scoped_service, "host.desktop.screenshot", {"full_desktop": True})["screenshot"]
+    assert isinstance(meta, dict)
+    assert meta["target_window_id"] is None
+
+
+def test_screenshots_child_under_write_excluded_refused(tmp_path: Path) -> None:
+    # Codex #213 wave 15, P2 4799999749: the one-sided check refused
+    # only a screenshots dir INSIDE an excluded prefix — but every
+    # write goes to the appended child dir desktop-screenshots/.
+    # A config whose child dir IS the excluded prefix must be refused.
+    work = tmp_path / "work"
+    registry = _desktop_registry(
+        tmp_path, write_excluded=(work.resolve() / "shots" / "desktop-screenshots",)
+    )
+    with pytest.raises(BridgeConfigError) as excinfo:
+        DesktopConfig.from_raw(
+            _desktop_raw(tmp_path, screenshots_dir=work / "shots"),
+            home=tmp_path,
+            registry=registry,
+        )
+    assert "write-excluded" in str(excinfo.value)
+
+
+def test_screenshots_child_under_builtin_exclusion_refused(tmp_path: Path) -> None:
+    # Same finding, builtin layer: the socket dir (a built-in
+    # exclusion) sitting at the child dir must refuse the config,
+    # even though screenshots_dir itself is not inside any exclusion.
+    work = tmp_path / "work"
+    registry = RootsRegistry(
+        roots=(Root(id="work", path=work.resolve(), mode="rw"),),  # type: ignore[arg-type]
+        write_excluded=(),
+        home=tmp_path.resolve(),
+        socket_dir=work.resolve() / "shots" / "desktop-screenshots",
+        desktop_raw=None,
+    )
+    with pytest.raises(BridgeConfigError) as excinfo:
+        DesktopConfig.from_raw(
+            _desktop_raw(tmp_path, screenshots_dir=work / "shots"),
+            home=tmp_path,
+            registry=registry,
+        )
+    assert "write-excluded" in str(excinfo.value)
+
+
+def test_store_screenshot_refuses_excluded_actual_path(
+    tmp_path: Path, fake: FakeBackend, wayland: None
+) -> None:
+    # Codex #213 wave 15, P2 4799999749 (write path): the config gate
+    # is not the only layer — _store_screenshot applies the exclusion
+    # policy to the ACTUAL snapshot path before mkdir/chmod/open, so
+    # a config that drifted (or was built directly) cannot create a
+    # file inside an excluded prefix, and the excluded directory
+    # itself is not created either.
+    work = tmp_path / "work"
+    config = DesktopConfig(
+        backend="cul-gnome",
+        binary=Path("/nonexistent/computer-use-linux"),
+        sha256=CUL_PINNED_SHA256,
+        allowlist=(EDITOR_APP_ID,),
+        screenshots_dir=work / "shots",
+        screenshots_root_id="work",
+        write_excluded=(work.resolve() / "shots" / "desktop-screenshots",),
+    )
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "screenshot_failed"
+    assert not (work / "shots" / "desktop-screenshots").exists()
+
+
+def test_store_screenshot_refuses_checkout_under_child(
+    tmp_path: Path, fake: FakeBackend, wayland: None
+) -> None:
+    # Same finding, structural layer: a SlavikAI checkout planted
+    # under the screenshots child dir (after config load) must refuse
+    # the write — the structural detection runs on the actual path,
+    # not only at config load — and no file is created there.
+    work = tmp_path / "work"
+    child = work / "shots" / "desktop-screenshots"
+    (child / "host_bridge").mkdir(parents=True)
+    (child / "host_bridge" / "daemon.py").write_text("")
+    (child / "docs").mkdir(parents=True)
+    (child / "docs" / "runtime_contract_claims.json").write_text("{}")
+    config = DesktopConfig(
+        backend="cul-gnome",
+        binary=Path("/nonexistent/computer-use-linux"),
+        sha256=CUL_PINNED_SHA256,
+        allowlist=(EDITOR_APP_ID,),
+        screenshots_dir=work / "shots",
+        screenshots_root_id="work",
+    )
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "screenshot_failed"
+    assert list(child.glob("*.jpg")) == []
 
 
 def test_screenshot_path_is_relative_to_root(tmp_path: Path, fake: FakeBackend) -> None:

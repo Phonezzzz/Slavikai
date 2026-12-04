@@ -451,6 +451,10 @@ class CulMcpBackend(DesktopBackend):
         self._call_lock = threading.RLock()
         self._proc: subprocess.Popen[str] | None = None
         self._stopped = False
+        # Requests currently inside _call (see the _call wrapper):
+        # RLock exposes no locked(), so the backstop reads this
+        # counter instead. Guarded by _state_lock.
+        self._calls_in_flight = 0
         self._lines: queue.Queue[str | None] = queue.Queue()
         # Bytes currently queued in _lines (see _MAX_QUEUE_BYTES).
         self._lines_bytes = 0
@@ -472,6 +476,20 @@ class CulMcpBackend(DesktopBackend):
     def stopped(self) -> bool:
         with self._state_lock:
             return self._stopped
+
+    def is_call_in_flight(self) -> bool:
+        """True while a request is inside _call (or spawn's handshake).
+
+        The counter is raised by the _call wrapper for the whole
+        request, including the _kill_tree tail after the token fires
+        — so the flag is True exactly while the worker thread is
+        stuck in this backend's call. (threading.RLock exposes no
+        locked(), hence the counter.) A spawning backend is never
+        visible here: spawn runs before the service registers the
+        backend for its run.
+        """
+        with self._state_lock:
+            return self._calls_in_flight > 0
 
     def _open_verified_binary(self) -> int:
         """Open the pinned binary and verify its SHA-256 over that fd.
@@ -932,6 +950,32 @@ class CulMcpBackend(DesktopBackend):
             raise error
 
     def _call(
+        self,
+        method: str,
+        params: Mapping[str, object] | None,
+        *,
+        token: CancelToken | None,
+        default_timeout_s: float,
+    ) -> dict[str, object]:
+        """One JSON-RPC request; returns the ``result`` object.
+
+        Thin wrapper around _call_locked: it maintains the
+        in-flight counter is_call_in_flight() reads (Codex #213 wave
+        15, P2 4799999757 — the daemon-timeout backstop stops a run
+        only while its own backend is mid-call). The counter covers
+        the whole request including the _kill_tree tail.
+        """
+        with self._state_lock:
+            self._calls_in_flight += 1
+        try:
+            return self._call_locked(
+                method, params, token=token, default_timeout_s=default_timeout_s
+            )
+        finally:
+            with self._state_lock:
+                self._calls_in_flight -= 1
+
+    def _call_locked(
         self,
         method: str,
         params: Mapping[str, object] | None,

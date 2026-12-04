@@ -55,6 +55,7 @@ from host_bridge.protocol import (
     BRIDGE_VERSION,
     CAPABILITIES,
     CAPABILITY_CAPABILITIES,
+    CAPABILITY_DESKTOP_HEALTH,
     CAPABILITY_PING,
     CAPABILITY_PROCESS_STOP,
     CAPABILITY_VERSION,
@@ -547,14 +548,38 @@ class HostBridgeDaemon:
         capabilities, only on the overrun path; never raises — the
         timeout error is the answer either way. The unbounded tx-lock
         wait itself is unchanged (a recorded separate decision).
+
+        Codex #213 wave 15, P2 4799999757 (precision): health is
+        excluded outright (a read-only diagnostic on the doctor
+        backend, which cancels itself through its own token +
+        finally), and for the rest the run is stopped only when the
+        timed-out work was executing on that run's own backend
+        (stop_run_if_backend_stuck) — an overrun inside the
+        availability probe that runs before the handler never stops
+        the run.
         """
         if request.capability not in DESKTOP_CAPABILITIES:
+            return
+        # Codex #213 wave 15, P2 4799999757: a health timeout must
+        # never stop a run — health is a read-only diagnostic on the
+        # separate doctor backend, and the probe cancels itself
+        # through its own token + finally. Stopping the attributed
+        # run would kill a healthy backend and set a stop-mark for a
+        # timeout the run had nothing to do with.
+        if request.capability == CAPABILITY_DESKTOP_HEALTH:
             return
         service = self._desktop_service
         if service is None:
             return
         try:
-            service.stop_run(request.principal_id, request.run_id)
+            # Precision (same finding): stop the run only when the
+            # timed-out work was executing on that run's own backend
+            # (mid-call, including the _kill_tree tail). An overrun
+            # inside the _desktop_availability probe — which runs
+            # before the handler for every desktop capability — leaves
+            # the run alone: the run's backend is idle there, and the
+            # probe stops itself.
+            service.stop_run_if_backend_stuck(request.principal_id, request.run_id)
         except Exception:  # noqa: BLE001 - best-effort backstop, never masks the timeout
             pass
 
