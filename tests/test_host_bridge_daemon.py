@@ -341,6 +341,88 @@ def test_dispatch_unexpected_error_answers_internal_error(tmp_path: Path) -> Non
         thread.join(timeout=2.0)
 
 
+def test_decode_failure_first_request_closes_without_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # DOT [FINDING] 2026-12-04 21:48 (P2): decode and dispatch shared
+    # one try, and the generic fallback read `request.request_id` — a
+    # non-BridgeProtocolError from decode left `request` unbound on the
+    # first request (UnboundLocalError inside the handler, no frame).
+    # The fallback now runs only after a successful decode; a decode
+    # failure the protocol layer does not model closes without a frame.
+    # (The trigger is injected: the current decode_request happens to
+    # raise only BridgeProtocolError subclasses — the C json scanner
+    # parses 30000-deep nesting, BridgeRequest has no __post_init__.)
+    import host_bridge.daemon as daemon_mod
+
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    daemon = HostBridgeDaemon(socket_path)
+    thread = _start_daemon(daemon)
+    try:
+        from host_bridge.protocol import encode_request
+
+        def _boom(frame: bytes) -> object:
+            raise ValueError("simulated decode failure")
+
+        monkeypatch.setattr(daemon_mod, "decode_request", _boom)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5.0)
+            conn.connect(str(socket_path))
+            conn.sendall(encode_request("bridge.ping", request_id="req-fresh"))
+            assert conn.makefile("rb").readline(MAX_FRAME_BYTES + 1) == b""
+        captured = capsys.readouterr()
+        assert "ValueError" in captured.err
+        assert "UnboundLocalError" not in captured.err
+        # The daemon is still alive: undo the decode patch, then a fresh
+        # connection answers.
+        monkeypatch.undo()
+        assert client.ping(socket_path) == {"pong": True}
+    finally:
+        daemon.shutdown()
+        thread.join(timeout=2.0)
+
+
+def test_decode_failure_after_valid_request_sends_no_stale_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding, later request: the generic fallback used to answer
+    # with the PREVIOUS request's id (the failing frame carried no
+    # request_id at all). After a successful ping, a decode failure
+    # closes without a frame — no stale request_id on the wire.
+    import host_bridge.daemon as daemon_mod
+
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    daemon = HostBridgeDaemon(socket_path)
+    thread = _start_daemon(daemon)
+    try:
+        from host_bridge.protocol import encode_request
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5.0)
+            conn.connect(str(socket_path))
+            reader = conn.makefile("rb")
+            conn.sendall(encode_request("bridge.ping", request_id="req-first"))
+            first = json.loads(reader.readline(MAX_FRAME_BYTES + 1))
+            assert first["request_id"] == "req-first"
+            assert first["ok"] is True
+
+            def _boom(frame: bytes) -> object:
+                raise ValueError("simulated decode failure")
+
+            monkeypatch.setattr(daemon_mod, "decode_request", _boom)
+            conn.sendall(encode_request("bridge.ping", request_id="req-second"))
+            assert reader.readline(MAX_FRAME_BYTES + 1) == b""
+        # The daemon is still alive: undo the decode patch, then a fresh
+        # connection answers.
+        monkeypatch.undo()
+        assert client.ping(socket_path) == {"pong": True}
+    finally:
+        daemon.shutdown()
+        thread.join(timeout=2.0)
+
+
 # --- E03-T06: exclusive ownership + fail-closed orphan sweep ----------------
 
 

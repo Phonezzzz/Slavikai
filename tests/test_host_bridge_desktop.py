@@ -5187,6 +5187,141 @@ def test_store_screenshot_write_enospc_is_typed_and_cleans_up(
     assert shots == []
 
 
+def test_store_screenshot_open_enospc_message_is_stable(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # DOT [FINDING] 2026-12-04 21:48 (P2): the converted error carried
+    # f"...: {exc}" — for a real filesystem error str(exc) includes the
+    # absolute host path. The wire message is now the stable step name;
+    # the detail stays server-side (logger). The OSError below carries
+    # a filename, as a real open() failure does.
+    real_open = os.open
+
+    def failing_open(path: object, *args: object, **kwargs: object) -> int:
+        if str(path).startswith(str(config.screenshots_dir)):
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        return real_open(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", failing_open)
+    with pytest.raises(DesktopError) as excinfo:
+        _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert excinfo.value.code == "screenshot_failed"
+    assert excinfo.value.request_id == "test-1"
+    assert str(excinfo.value) == "screenshot file cannot be created"
+    assert str(config.screenshots_dir) not in str(excinfo.value)
+
+
+def test_store_screenshot_chmod_eacces_message_is_stable(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same finding, mkdir/chmod seam: a lost right on the snapshots
+    # directory must answer the stable message, not the raw OSError
+    # text with the absolute path.
+    real_chmod = os.chmod
+
+    def failing_chmod(path: object, *args: object, **kwargs: object) -> None:
+        if str(path).startswith(str(config.screenshots_dir)):
+            raise OSError(errno.EACCES, "Permission denied", str(path))
+        real_chmod(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "chmod", failing_chmod)
+    with pytest.raises(DesktopError) as excinfo:
+        _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert excinfo.value.code == "screenshot_failed"
+    assert excinfo.value.request_id == "test-1"
+    assert str(excinfo.value) == "screenshot directory cannot be prepared"
+    assert str(config.screenshots_dir) not in str(excinfo.value)
+
+
+def test_store_screenshot_write_enospc_message_is_stable(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same finding, failed-write seam: the write error carries the
+    # created file's absolute path in str(exc). The wire message is
+    # the stable step name; the partial file is still removed.
+    class _FailingStream:
+        def __init__(self, fd: int, *args: object, **kwargs: object) -> None:
+            self._fd = fd
+
+        def write(self, data: bytes) -> int:
+            path = os.readlink(f"/proc/self/fd/{self._fd}")
+            raise OSError(errno.ENOSPC, "No space left on device", path)
+
+        def __enter__(self) -> _FailingStream:
+            return self
+
+        def __exit__(self, *exc: object) -> bool:
+            os.close(self._fd)
+            return False
+
+    monkeypatch.setattr(os, "fdopen", _FailingStream)
+    with pytest.raises(DesktopError) as excinfo:
+        _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert excinfo.value.code == "screenshot_failed"
+    assert excinfo.value.request_id == "test-1"
+    assert str(excinfo.value) == "screenshot write failed"
+    assert str(config.screenshots_dir) not in str(excinfo.value)
+    shots = list((config.screenshots_dir / "desktop-screenshots").glob("*"))
+    assert shots == []
+
+
+def test_store_screenshot_write_excluded_message_is_stable(
+    config: DesktopConfig,
+    fake: FakeBackend,
+    wayland: None,
+) -> None:
+    # Same finding, exclusion seam (wave 15): the PermissionError text
+    # carries the absolute path and the excluded root. The wire message
+    # is the stable step name.
+    excluded_config = DesktopConfig(
+        backend=config.backend,
+        binary=config.binary,
+        sha256=config.sha256,
+        allowlist=config.allowlist,
+        screenshots_dir=config.screenshots_dir,
+        screenshots_root_id=config.screenshots_root_id,
+        allow_full_desktop_capture=False,
+        write_excluded=(config.screenshots_dir,),
+    )
+    service = HostDesktopService(
+        excluded_config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    with pytest.raises(DesktopError) as excinfo:
+        _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert excinfo.value.code == "screenshot_failed"
+    assert excinfo.value.request_id == "test-1"
+    assert str(excinfo.value) == "screenshot path is write-excluded"
+    assert str(config.screenshots_dir) not in str(excinfo.value)
+
+
+def test_store_screenshot_mount_policy_message_is_stable(
+    service: HostDesktopService,
+    config: DesktopConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same finding, mount-policy seam (wave 10): the PermissionError
+    # text carries the screenshots dir. The wire message is the stable
+    # step name.
+    def failing_check(*args: object, **kwargs: object) -> None:
+        raise PermissionError(
+            f"screenshots dir {config.screenshots_dir} is a bind mount under /home/ki"
+        )
+
+    monkeypatch.setattr("host_bridge.desktop._check_screenshots_dir_mounts", failing_check)
+    with pytest.raises(DesktopError) as excinfo:
+        _call(service, "host.desktop.screenshot", {"window_id": 1})
+    assert excinfo.value.code == "screenshot_failed"
+    assert excinfo.value.request_id == "test-1"
+    assert str(excinfo.value) == "screenshots dir fails the mount-aware mutation policy"
+    assert str(config.screenshots_dir) not in str(excinfo.value)
+
+
 def test_click_at_refuses_moved_and_resized_window(
     scoped_service: HostDesktopService, fake: FakeBackend
 ) -> None:
@@ -10168,7 +10303,8 @@ def test_failed_write_cleanup_keeps_replaced_file(
     # re-raise the original OSError after cleanup; the cleanup is
     # unchanged, but the error is now a request-bound screenshot_failed
     # (matched on the code, not the message — str(DesktopError) is the
-    # message, "screenshot write failed: ...").
+    # stable message, "screenshot write failed", per DOT [FINDING]
+    # 2026-12-04 21:48).
     with pytest.raises(DesktopError) as excinfo:
         service._store_screenshot(shot, data=b"\xff\xd8\xff\xe0data", target_window_id=1)
     assert excinfo.value.code == "screenshot_failed"

@@ -3326,9 +3326,13 @@ class HostDesktopService:
         try:
             _check_screenshot_write_excluded(path, write_excluded=self.config.write_excluded)
         except PermissionError as exc:
+            # DOT [FINDING] 2026-12-04 21:48 (P2): the exclusion reason
+            # carries the absolute path — it stays server-side (logger),
+            # the wire message is the stable step name.
+            logger.warning("screenshot path is write-excluded: %s", exc)
             raise DesktopError(
                 "screenshot_failed",
-                f"screenshot path is write-excluded: {exc}",
+                "screenshot path is write-excluded",
             ) from exc
         # Codex #213 wave 10, P2 4786068872: mounts can appear AFTER
         # daemon start (the config is loaded once) — re-validate the
@@ -3336,9 +3340,14 @@ class HostDesktopService:
         try:
             _check_screenshots_dir_mounts(path.parent, home=self.config.home)
         except (PermissionError, ValueError) as exc:
+            # DOT [FINDING] 2026-12-04 21:48 (P2): same discipline as
+            # the exclusion check above — the policy detail carries the
+            # absolute path and stays server-side; the wire message is
+            # the stable step name.
+            logger.warning("screenshots dir fails the mount-aware mutation policy: %s", exc)
             raise DesktopError(
                 "screenshot_failed",
-                f"screenshots dir fails the mount-aware mutation policy: {exc}",
+                "screenshots dir fails the mount-aware mutation policy",
             ) from exc
         # Codex #213 wave 3, P2 4765426218: private modes regardless of
         # the daemon's umask (022 would otherwise leave 0755/0644,
@@ -3353,9 +3362,14 @@ class HostDesktopService:
             path.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(path.parent, 0o700)
         except OSError as exc:
+            # DOT [FINDING] 2026-12-04 21:48 (P2): str(exc) carries the
+            # absolute host path for a real filesystem error — it stays
+            # server-side (logger), the wire message is the stable
+            # step name.
+            logger.warning("screenshot directory cannot be prepared: %s", exc)
             raise DesktopError(
                 "screenshot_failed",
-                f"screenshot directory cannot be prepared: {exc}",
+                "screenshot directory cannot be prepared",
             ) from exc
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -3369,9 +3383,13 @@ class HostDesktopService:
             # was converted — any other open failure (ENOSPC, EACCES,
             # EROFS) escaped as a plain OSError. Converted here, at
             # the file seam where the cause is known.
+            # DOT [FINDING] 2026-12-04 21:48 (P2): the exception text
+            # carries the absolute host path — it stays server-side
+            # (logger), the wire message is the stable step name.
+            logger.warning("screenshot file cannot be created: %s", exc)
             raise DesktopError(
                 "screenshot_failed",
-                f"screenshot file cannot be created: {exc}",
+                "screenshot file cannot be created",
             ) from exc
         # DOT [FINDING] 2026-12-03 17:22 (P1, failed-write cleanup):
         # the identity of the file THIS call created — (device, inode)
@@ -3430,9 +3448,13 @@ class HostDesktopService:
             # does not catch OSError — the daemon connection died with
             # no response. The cleanup above is kept exactly; the error
             # is converted to a request-bound DesktopError instead.
+            # DOT [FINDING] 2026-12-04 21:48 (P2): the exception text
+            # carries the absolute host path — it stays server-side
+            # (logger), the wire message is the stable step name.
+            logger.warning("screenshot write failed: %s", exc)
             raise DesktopError(
                 "screenshot_failed",
-                f"screenshot write failed: {exc}",
+                "screenshot write failed",
             ) from exc
         # The public path is relative to the CONTAINING ROOT, not to
         # screenshots_dir: a consumer resolving root_id + path must land
