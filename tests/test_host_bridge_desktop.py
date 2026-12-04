@@ -65,7 +65,7 @@ from host_bridge.desktop import (
     desktop_subprocess_env,
 )
 from host_bridge.effect import EffectEmitter
-from host_bridge.fs import CancelToken, HostFsService, Root, RootsRegistry
+from host_bridge.fs import CancelToken, FsError, HostFsService, Root, RootsRegistry
 from host_bridge.protocol import (
     DESKTOP_CONTROL_CAPABILITIES,
     DESKTOP_OBSERVE_CAPABILITIES,
@@ -692,7 +692,8 @@ def _call_error(
     token: CancelToken | None = None,
 ) -> str:
     # The shared param helpers raise FsError; the service raises
-    # DesktopError — both are BridgeProtocolError with a wire code.
+    # DesktopError — both are BridgeProtocolError with a wire code, and
+    # handle() binds both to the request_id (wave 17, P2 4803510373).
     with pytest.raises(BridgeProtocolError) as excinfo:
         _call(
             service,
@@ -4515,6 +4516,23 @@ def test_daemon_desktop_health_and_capabilities_via_socket(
     assert health["available"] is True
 
 
+def test_daemon_surfaces_shared_validator_error_as_invalid_params(
+    daemon_bridge: Path,
+) -> None:
+    # Codex #213 wave 17, P2 4803510373, client leg through the real
+    # daemon hop: the typed invalid_params must surface instead of
+    # being masked as malformed_response.
+    with pytest.raises(client.BridgeClientError) as excinfo:
+        client.call(
+            daemon_bridge,
+            "host.desktop.press_key",
+            principal_id="owner",
+            run_id="run-1",
+            params={"key": 123},
+        )
+    assert excinfo.value.code == "invalid_params"
+
+
 def test_daemon_desktop_unavailable_when_doctor_fails(
     tmp_path: Path,
     daemon_registry: RootsRegistry,
@@ -5101,6 +5119,37 @@ def test_unknown_capability_error_carries_request_id(
             run_id="run-1",
         )
     assert excinfo.value.code == "unknown_capability"
+    assert excinfo.value.request_id == "test-1"
+
+
+def test_shared_validator_fs_error_carries_request_id(service: HostDesktopService) -> None:
+    # Codex #213 wave 17, P2 4803510373: the shared param validators
+    # (_check_params, _str_param, _int_param, _bool_param) raise FsError,
+    # not DesktopError — handle() must bind it to the request like the
+    # FS service binds it in its own handle, or the client rejects the
+    # unbound error as malformed_response and hides invalid_params.
+    # Observe family: a wrong-typed window_id fails _int_param.
+    with pytest.raises(FsError) as excinfo:
+        _call(
+            service,
+            "host.desktop.observe",
+            {"window_id": "not-an-int"},
+            principal_id=None,
+            run_id=None,
+        )
+    assert excinfo.value.code == "invalid_params"
+    assert excinfo.value.request_id == "test-1"
+    # Control family: a wrong-typed key fails _str_param (press_key
+    # validates params before _pre_dispatch, so no backend is touched).
+    with pytest.raises(FsError) as excinfo:
+        _call(service, "host.desktop.press_key", {"key": 123})
+    assert excinfo.value.code == "invalid_params"
+    assert excinfo.value.request_id == "test-1"
+    # Missing key: _str_param(required=True) raises FsError before the
+    # desktop's own empty-key check is reachable.
+    with pytest.raises(FsError) as excinfo:
+        _call(service, "host.desktop.press_key", {})
+    assert excinfo.value.code == "invalid_params"
     assert excinfo.value.request_id == "test-1"
 
 
