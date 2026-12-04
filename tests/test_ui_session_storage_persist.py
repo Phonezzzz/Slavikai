@@ -358,8 +358,12 @@ def test_cancelled_append_waits_for_write_before_releasing_lock(tmp_path: Path) 
         task = asyncio.create_task(
             hub.append_message(sid, hub.create_message(role="user", content="first"))
         )
-        await asyncio.sleep(0.2)
-        assert started.is_set()
+        # The gated write runs on an executor thread: a fixed sleep is a
+        # load-dependent guess (CI run 47346497198 on 654e099 failed here -
+        # the event had not fired within 200 ms on the loaded runner,
+        # before any cancellation semantics were checked). Wait on the
+        # event itself, bounded so a write that never starts still fails.
+        assert await asyncio.to_thread(started.wait, timeout=10)
         task.cancel()
         # The cancellation may only propagate after the gated write lands:
         # while the write is gated, the task must stay pending.

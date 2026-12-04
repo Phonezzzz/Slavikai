@@ -1701,6 +1701,54 @@ def test_is_call_in_flight_true_only_during_call(
             proc.kill()
 
 
+def test_is_call_in_flight_matches_only_the_in_flight_token(
+    config: DesktopConfig, tmp_path: Path, wayland: None
+) -> None:
+    # DOT [FINDING] P2 2026-12-04 15:43, residual of wave 15 F4: the
+    # backstop must link the stop to the specific cancelled request.
+    # The backend records the token of the call currently inside
+    # _call; is_call_in_flight(token) is True only for that token —
+    # a different request's token never matches a foreign in-flight
+    # call, and the no-arg form keeps the old any-call answer.
+    backend = _spawn_stub_cul(config, tmp_path)
+    proc = backend._proc
+    assert proc is not None
+    mine = CancelToken(deadline=time.monotonic() + 2.0, request_id="mine")
+    other = CancelToken(deadline=time.monotonic() + 30.0, request_id="other")
+    assert backend.is_call_in_flight(mine) is False
+    assert backend.is_call_in_flight(other) is False
+    assert backend.is_call_in_flight() is False
+    try:
+        worker = _call_in_worker(
+            backend,
+            "tools/call",
+            {"name": "type_text", "arguments": {"text": "a"}},
+            mine,
+        )
+        # The worker enters _call (the small write completes at
+        # once) and then waits in the read loop — the flag must
+        # already be True for this call's token only, while it is
+        # stuck there.
+        deadline = time.monotonic() + 10.0
+        while not backend.is_call_in_flight():
+            if time.monotonic() > deadline or not worker.is_alive():
+                break
+            time.sleep(0.01)
+        assert backend.is_call_in_flight() is True
+        assert backend.is_call_in_flight(mine) is True
+        assert backend.is_call_in_flight(other) is False
+        worker.join(timeout=30.0)
+        assert not worker.is_alive()
+        assert isinstance(worker.error, RequestTimeoutError)
+        assert backend.is_call_in_flight(mine) is False
+        assert backend.is_call_in_flight(other) is False
+        assert backend.is_call_in_flight() is False
+    finally:
+        backend.stop()
+        if proc.poll() is None:
+            proc.kill()
+
+
 def test_notify_blocked_write_killed_on_deadline(
     config: DesktopConfig, tmp_path: Path, wayland: None
 ) -> None:

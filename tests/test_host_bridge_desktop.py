@@ -205,6 +205,10 @@ class FakeBackend:
         # backstop stops a run only when its own backend is mid-call.
         # Tests pin this flag to model a stuck / idle run backend.
         self.call_in_flight = False
+        # DOT [FINDING] P2 2026-12-04 15:43, residual of wave 15 F4:
+        # the backstop links the stop to the specific cancelled
+        # request — the token of the call pinned as in flight here.
+        self.call_in_flight_token: CancelToken | None = None
         self.calls: list[tuple[str, dict[str, object]]] = []
         self.windows: list[WindowInfo] = [_window()]
         self.tree_nodes: list[TreeNode] = _tree_nodes()
@@ -365,10 +369,18 @@ class FakeBackend:
     def stop(self) -> None:
         self.stopped = True
 
-    def is_call_in_flight(self) -> bool:
+    def is_call_in_flight(self, token: CancelToken | None = None) -> bool:
         # Codex #213 wave 15, P2 4799999757: the real backend reports
-        # _call_lock.locked(); the fake reports the pinned flag.
-        return self.call_in_flight
+        # its _calls_in_flight counter; the fake reports the pinned
+        # flag. DOT [FINDING] P2 2026-12-04 15:43 (residual of wave
+        # 15 F4): with a token, only that request's call in flight
+        # counts — a backend busy with someone else's call never
+        # matches. token=None keeps the old any-call answer.
+        if not self.call_in_flight:
+            return False
+        if token is None:
+            return True
+        return self.call_in_flight_token is token
 
     @property
     def stopped_flag(self) -> bool:
@@ -3939,6 +3951,30 @@ def test_stop_run_if_backend_stuck_only_when_backend_mid_call(
     assert service.stop_run_if_backend_stuck("owner", "run-unknown") is False
     fake.call_in_flight = True
     assert service.stop_run_if_backend_stuck("owner", "run-1") is True
+    assert fake.stopped
+    assert ("owner", "run-1") in service._stopped_runs
+
+
+def test_stop_run_if_backend_stuck_only_for_the_timed_out_call(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # DOT [FINDING] P2 2026-12-04 15:43, residual of wave 15 F4: the
+    # backstop checked only whether the run's backend was busy — an
+    # availability-probe overrun (or a lock wait) could stop the run
+    # because of someone else's active call. The criterion is the
+    # link to the specific cancelled request: only the timed-out
+    # call's token still in flight on the run's own backend stops
+    # the run.
+    service._backends[("owner", "run-1")] = fake
+    timed_out = _token()
+    other = _token()
+    fake.call_in_flight = True
+    fake.call_in_flight_token = other
+    assert service.stop_run_if_backend_stuck("owner", "run-1", timed_out) is False
+    assert not fake.stopped
+    assert ("owner", "run-1") not in service._stopped_runs
+    fake.call_in_flight_token = timed_out
+    assert service.stop_run_if_backend_stuck("owner", "run-1", timed_out) is True
     assert fake.stopped
     assert ("owner", "run-1") in service._stopped_runs
 

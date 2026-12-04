@@ -455,6 +455,11 @@ class CulMcpBackend(DesktopBackend):
         # RLock exposes no locked(), so the backstop reads this
         # counter instead. Guarded by _state_lock.
         self._calls_in_flight = 0
+        # The token of the call currently inside _call (same guard):
+        # the daemon-timeout backstop links the stop to the specific
+        # cancelled request (DOT [FINDING] P2 2026-12-04 15:43,
+        # residual of wave 15 F4). None when no call is in flight.
+        self._in_flight_token: CancelToken | None = None
         self._lines: queue.Queue[str | None] = queue.Queue()
         # Bytes currently queued in _lines (see _MAX_QUEUE_BYTES).
         self._lines_bytes = 0
@@ -477,7 +482,7 @@ class CulMcpBackend(DesktopBackend):
         with self._state_lock:
             return self._stopped
 
-    def is_call_in_flight(self) -> bool:
+    def is_call_in_flight(self, token: CancelToken | None = None) -> bool:
         """True while a request is inside _call (or spawn's handshake).
 
         The counter is raised by the _call wrapper for the whole
@@ -487,9 +492,22 @@ class CulMcpBackend(DesktopBackend):
         locked(), hence the counter.) A spawning backend is never
         visible here: spawn runs before the service registers the
         backend for its run.
+
+        With a token (DOT [FINDING] P2 2026-12-04 15:43, residual of
+        wave 15 F4), True only while THAT request's call is in
+        flight on this backend: the wrapper records the token of
+        the call currently inside _call (it holds _call_lock for
+        the whole call, so the recorded token is exact — a thread
+        waiting for the lock has not recorded its token yet). A
+        backend busy with someone else's call answers False.
+        token=None keeps the old any-call answer.
         """
         with self._state_lock:
-            return self._calls_in_flight > 0
+            if self._calls_in_flight <= 0:
+                return False
+            if token is None:
+                return True
+            return self._in_flight_token is token
 
     def _open_verified_binary(self) -> int:
         """Open the pinned binary and verify its SHA-256 over that fd.
@@ -962,18 +980,31 @@ class CulMcpBackend(DesktopBackend):
         Thin wrapper around _call_locked: it maintains the
         in-flight counter is_call_in_flight() reads (Codex #213 wave
         15, P2 4799999757 — the daemon-timeout backstop stops a run
-        only while its own backend is mid-call). The counter covers
-        the whole request including the _kill_tree tail.
+        only while its own backend is mid-call) and records the
+        token of the call currently inside _call, so the backstop
+        can link the stop to the specific cancelled request (DOT
+        [FINDING] P2 2026-12-04 15:43, residual of wave 15 F4). It
+        holds _call_lock for the whole call (RLock: spawn already
+        relies on re-entrancy here), so the recorded token is exact.
+        The counter covers the whole request including the _kill_tree
+        tail.
         """
-        with self._state_lock:
-            self._calls_in_flight += 1
-        try:
-            return self._call_locked(
-                method, params, token=token, default_timeout_s=default_timeout_s
-            )
-        finally:
+        # Hold _call_lock for the whole call: only the thread inside
+        # _call_locked may record its token, so is_call_in_flight()
+        # answers exactly for the call actually stuck in this
+        # backend — never for a call still waiting for the lock.
+        with self._call_lock:
             with self._state_lock:
-                self._calls_in_flight -= 1
+                self._calls_in_flight += 1
+                self._in_flight_token = token
+            try:
+                return self._call_locked(
+                    method, params, token=token, default_timeout_s=default_timeout_s
+                )
+            finally:
+                with self._state_lock:
+                    self._calls_in_flight -= 1
+                    self._in_flight_token = None
 
     def _call_locked(
         self,
