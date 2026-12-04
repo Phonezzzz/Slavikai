@@ -830,30 +830,72 @@ def _overlapping_window_ids(
     return found
 
 
-def _check_rect_overlap_free(
-    windows: list[WindowInfo],
+def _windowed_frame_refusal(
+    pre_windows: list[WindowInfo],
+    post_windows: list[WindowInfo],
     *,
     target_window_id: int,
-    target_rect: tuple[int, int, int, int],
-    target_workspace: int | None,
     context: str,
-) -> None:
-    """Refuse when another visible same-workspace window overlaps the target rect."""
-    overlapping = _overlapping_window_ids(
-        windows,
-        target_window_id=target_window_id,
-        target_rect=target_rect,
-        target_workspace=target_workspace,
-    )
-    if overlapping:
-        raise DesktopError(
-            "overlapping_window",
-            f"{context}: window(s) {sorted(overlapping)} overlap the target "
-            f"window {target_window_id} (a static overlap is invisible to the "
-            "movement check, and the service has no stacking order — "
-            "refusing fail-closed; take a fresh screenshot with the "
-            "overlapping window moved or closed)",
+) -> str | None:
+    """Refusal reason for a windowed frame, or None when both sides confirm it.
+
+    Common fail-closed criterion (DOT DEC-W14-D41-001, strict D4-1)
+    shared by BOTH frame-publication surfaces: standalone screenshot()
+    and the post-click frame in click_at. A windowed frame is stored
+    only when BOTH sides of the capture confirm it: both window lists
+    were readable, the target is present on both sides, its bounds
+    agree on both sides, and no other visible same-workspace window
+    intersects the target's rect on either side — each side checked
+    against its OWN target rect. Unknown or incomplete metadata is not
+    a clean map: an unreadable list, an absent target, or a moved
+    target refuses the same way. The bounds-agree check is what makes
+    a stale-geometry check impossible (DOT [FINDING] P1 post-click,
+    2026-12-04 01:59): the post-click path has no movement refusal, so
+    without it the post side would be checked against the first
+    sample's geometry. The service has no stacking order, so any
+    intersection refuses (false refusals are acceptable until a
+    precise stacking check exists).
+    """
+    if not pre_windows or not post_windows:
+        return (
+            f"{context} refused: the window list could not be read on one "
+            "side of the capture, so a static overlap cannot be ruled out "
+            "(take a fresh screenshot)"
         )
+    pre_target = next((w for w in pre_windows if w.window_id == target_window_id), None)
+    post_target = next((w for w in post_windows if w.window_id == target_window_id), None)
+    if pre_target is None or post_target is None:
+        return (
+            f"{context} refused: the target window {target_window_id} is "
+            "absent from one side of the capture, so a static overlap "
+            "cannot be ruled out (take a fresh screenshot)"
+        )
+    if _bounds_tuple(pre_target.bounds) != _bounds_tuple(post_target.bounds):
+        return (
+            f"{context} refused: the target window {target_window_id} moved "
+            "during the capture (its bounds differ on the two sides), so "
+            "the frame cannot be bound to its geometry "
+            "(take a fresh screenshot)"
+        )
+    for windows, target, side in (
+        (pre_windows, pre_target, "pre-capture"),
+        (post_windows, post_target, "post-capture"),
+    ):
+        overlapping = _overlapping_window_ids(
+            windows,
+            target_window_id=target_window_id,
+            target_rect=_bounds_tuple(target.bounds),
+            target_workspace=target.workspace,
+        )
+        if overlapping:
+            return (
+                f"{context} ({side}): window(s) {sorted(overlapping)} overlap "
+                f"the target window {target_window_id} (a static overlap is "
+                "invisible to the movement check, and the service has no "
+                "stacking order — refusing fail-closed; take a fresh "
+                "screenshot with the overlapping window moved or closed)"
+            )
+    return None
 
 
 def _check_point_uncovered(
@@ -2895,52 +2937,35 @@ class HostDesktopService:
         # its pixels in the target's rectangle. For a windowed
         # capture the frame must not be published when another
         # visible same-workspace window intersects the target's rect
-        # on either side: refuse fail-closed. The service has no
-        # stacking order, so any intersection refuses — including a
-        # window below the target (false refusals are acceptable
-        # until a precise stacking check exists). Unknown or
-        # incomplete metadata is not a clean map: an unreadable
-        # window list, or a target absent from either side, refuses
-        # the same way. Full-desktop frames are not refused here —
-        # they show the whole desktop by design under the separate
-        # gate-3 scope; the click on them is guarded by the
-        # point-cover check in click_at. Residuals (not a refusal):
-        # shell-UI transients (notifications, OSD, the pill) are not
-        # windows and are invisible to this check, and a window that
-        # appears and disappears between the two reads is invisible
-        # to both — the same Q-VISUAL-RESIDUAL class as the movement
-        # check (ADR-0013:215).
+        # on either side: refuse fail-closed. The check is the shared
+        # criterion in _windowed_frame_refusal (also used by the
+        # post-click frame in click_at, DOT [FINDING] P1 post-click,
+        # 2026-12-04 01:59): both sides must confirm the frame — the
+        # lists readable, the target present on both sides, its
+        # bounds agreeing on both sides, no overlap on either side.
+        # The service has no stacking order, so any intersection
+        # refuses — including a window below the target (false
+        # refusals are acceptable until a precise stacking check
+        # exists). Unknown or incomplete metadata is not a clean map:
+        # an unreadable window list, or a target absent from either
+        # side, refuses the same way. Full-desktop frames are not
+        # refused here — they show the whole desktop by design under
+        # the separate gate-3 scope; the click on them is guarded by
+        # the point-cover check in click_at. Residuals (not a
+        # refusal): shell-UI transients (notifications, OSD, the
+        # pill) are not windows and are invisible to this check, and
+        # a window that appears and disappears between the two reads
+        # is invisible to both — the same Q-VISUAL-RESIDUAL class as
+        # the movement check (ADR-0013:215).
         if window_id is not None and not (full_desktop or full_screen):
-            if not pre_windows or not post_windows:
-                raise DesktopError(
-                    "overlapping_window",
-                    "windowed screenshot refused: the window list could not "
-                    "be read on one side of the capture, so a static overlap "
-                    "cannot be ruled out (take a fresh screenshot)",
-                )
-            pre_target = next((w for w in pre_windows if w.window_id == window_id), None)
-            post_target = next((w for w in post_windows if w.window_id == window_id), None)
-            if pre_target is None or post_target is None:
-                raise DesktopError(
-                    "overlapping_window",
-                    f"windowed screenshot refused: the target window "
-                    f"{window_id} is absent from one side of the capture, so "
-                    "a static overlap cannot be ruled out (take a fresh screenshot)",
-                )
-            _check_rect_overlap_free(
+            refusal = _windowed_frame_refusal(
                 pre_windows,
-                target_window_id=window_id,
-                target_rect=_bounds_tuple(pre_target.bounds),
-                target_workspace=pre_target.workspace,
-                context="windowed screenshot (pre-capture)",
-            )
-            _check_rect_overlap_free(
                 post_windows,
                 target_window_id=window_id,
-                target_rect=_bounds_tuple(post_target.bounds),
-                target_workspace=post_target.workspace,
-                context="windowed screenshot (post-capture)",
+                context="windowed screenshot",
             )
+            if refusal is not None:
+                raise DesktopError("overlapping_window", refusal)
         # The pre-capture map is the capture-time estimate; the post
         # map is only a fallback when the pre read failed. Windows that
         # appeared after the pre read are absent (fail-closed: click_at
@@ -4565,8 +4590,12 @@ class HostDesktopService:
             # on both sides of the capture instead; only a window
             # whose bounds agree on both sides is clickable on this
             # frame. Best-effort (the whole post-click screenshot
-            # is): a failed read leaves that side empty and the frame
-            # stays viewable but unclickable.
+            # is): a failed read leaves that side empty. DOT [FINDING]
+            # P1 post-click, 2026-12-04 01:59 (D4-1): an empty side
+            # no longer leaves the frame viewable — the frame is
+            # DISCARDED unless the shared criterion in
+            # _windowed_frame_refusal confirms it on both sides (a
+            # view-only frame with foreign pixels is not published).
             post_pre_windows = _read_capture_windows(backend, token)
             try:
                 post = backend.screenshot(
@@ -4590,27 +4619,25 @@ class HostDesktopService:
                 # pixels is not published. The click was already sent
                 # (route asserted above), so the frame is DISCARDED
                 # and the answer stays honestly unverified — the effect
-                # is never rewritten to no_effect. Without a provable
-                # overlap the frame is stored as before.
-                post_target = next(
-                    (w for w in post_pre_windows if w.window_id == window.window_id),
-                    None,
+                # is never rewritten to no_effect.
+                # DOT [FINDING] P1 post-click, 2026-12-04 01:59 (D4-1):
+                # this branch used a weaker check than screenshot() —
+                # a target absent from the first sample meant
+                # overlapped=False, an unreadable second sample meant
+                # no refusal, and both sides were checked against the
+                # first sample's geometry. The frame is now stored only
+                # when the SHARED criterion in _windowed_frame_refusal
+                # confirms it on both sides (lists readable, target
+                # present on both sides, bounds agreeing, no overlap
+                # on either side, each side against its own geometry);
+                # otherwise it is discarded, as above.
+                post_refusal = _windowed_frame_refusal(
+                    post_pre_windows,
+                    post_post_windows,
+                    target_window_id=window.window_id,
+                    context="post-click frame",
                 )
-                overlapped = post_target is not None and bool(
-                    _overlapping_window_ids(
-                        post_pre_windows,
-                        target_window_id=window.window_id,
-                        target_rect=_bounds_tuple(post_target.bounds),
-                        target_workspace=post_target.workspace,
-                    )
-                    or _overlapping_window_ids(
-                        post_post_windows,
-                        target_window_id=window.window_id,
-                        target_rect=_bounds_tuple(post_target.bounds),
-                        target_workspace=post_target.workspace,
-                    )
-                )
-                if not overlapped:
+                if post_refusal is None:
                     post_meta = self._store_screenshot(
                         post,
                         data=bytes(post_data),
