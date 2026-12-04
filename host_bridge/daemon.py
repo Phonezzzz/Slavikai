@@ -518,7 +518,7 @@ class HostBridgeDaemon:
         worker.join(deadline)
         if worker.is_alive():
             token.cancel()
-            self._stop_stuck_desktop_run(request)
+            self._stop_stuck_desktop_run(request, token)
             raise RequestTimeoutError(request_id=request.request_id)
         error = outcome.get("error")
         if isinstance(error, BaseException):
@@ -532,7 +532,9 @@ class HostBridgeDaemon:
             )
         return result
 
-    def _stop_stuck_desktop_run(self, request: BridgeRequest) -> None:
+    def _stop_stuck_desktop_run(
+        self, request: BridgeRequest, token: CancelToken | None = None
+    ) -> None:
         """Best-effort STOP of a desktop run whose handler overran its deadline.
 
         Codex #213 wave 14, P2 4792460314 (class 3, finding B; backstop
@@ -556,7 +558,13 @@ class HostBridgeDaemon:
         timed-out work was executing on that run's own backend
         (stop_run_if_backend_stuck) — an overrun inside the
         availability probe that runs before the handler never stops
-        the run.
+        the run. DOT [FINDING] P2 2026-12-04 15:43 (residual of
+        wave 15 F4): busyness is not the link — the timed-out
+        request's token is passed through, and the run is stopped
+        only when THAT token is still in flight on the run's own
+        backend. A probe overrun, or a lock wait, while the run's
+        backend is busy with someone else's call leaves the run
+        alone.
         """
         if request.capability not in DESKTOP_CAPABILITIES:
             return
@@ -572,14 +580,18 @@ class HostBridgeDaemon:
         if service is None:
             return
         try:
-            # Precision (same finding): stop the run only when the
-            # timed-out work was executing on that run's own backend
-            # (mid-call, including the _kill_tree tail). An overrun
-            # inside the _desktop_availability probe — which runs
-            # before the handler for every desktop capability — leaves
-            # the run alone: the run's backend is idle there, and the
-            # probe stops itself.
-            service.stop_run_if_backend_stuck(request.principal_id, request.run_id)
+            # Precision (same finding, DOT residual 2026-12-04): stop
+            # the run only when the timed-out work was executing on
+            # that run's own backend — the timed-out request's token
+            # still in flight there (mid-call, including the
+            # _kill_tree tail). An overrun inside the
+            # _desktop_availability probe — which runs before the
+            # handler for every desktop capability — leaves the run
+            # alone: the probe's token is in flight on the doctor
+            # backend, never on the run backend, and the probe stops
+            # itself. A run backend busy with someone else's call is
+            # left alone too.
+            service.stop_run_if_backend_stuck(request.principal_id, request.run_id, token)
         except Exception:  # noqa: BLE001 - best-effort backstop, never masks the timeout
             pass
 

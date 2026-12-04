@@ -1067,13 +1067,17 @@ class DesktopBackend(Protocol):
     @property
     def stopped(self) -> bool: ...
 
-    def is_call_in_flight(self) -> bool:
+    def is_call_in_flight(self, token: CancelToken | None = None) -> bool:
         """True while this backend is inside a call (see _call).
 
         The daemon-timeout backstop (E6, wave 15 F4) uses it to stop
         a run only when the timed-out work was executing on that
         run's own backend — a timeout in the doctor/availability
-        probe must not kill a healthy run backend.
+        probe must not kill a healthy run backend. With a token
+        (DOT [FINDING] P2 2026-12-04 15:43, residual of wave 15
+        F4), True only while THAT request's call is in flight on
+        this backend; a backend busy with someone else's call
+        answers False. token=None keeps the any-call answer.
         """
 
     def doctor(self, *, token: CancelToken | None = None) -> dict[str, object]:
@@ -1976,8 +1980,13 @@ class HostDesktopService:
         backend.stop()
         return {"run_id": run_id, "desktop": {"stopped": True}}
 
-    def stop_run_if_backend_stuck(self, principal_id: str | None, run_id: str | None) -> bool:
-        """Stop a run only when its own backend is mid-call (E6 precision).
+    def stop_run_if_backend_stuck(
+        self,
+        principal_id: str | None,
+        run_id: str | None,
+        token: CancelToken | None = None,
+    ) -> bool:
+        """Stop a run only when the timed-out call is in flight on its own backend (E6 precision).
 
         Codex #213 wave 15, P2 4799999757: the daemon-timeout backstop
         stopped the run on ANY desktop overrun — including a health
@@ -1985,22 +1994,29 @@ class HostDesktopService:
         overrun inside the _desktop_availability probe that runs
         BEFORE the handler for every desktop capability. Both killed
         a HEALTHY run backend and set a stop-mark, while the hung
-        probe stopped itself through its own lifecycle. The backstop
-        may only stop a run whose own backend is actually stuck in a
-        call (is_call_in_flight: inside _call, including the
-        _kill_tree tail after the token fires); a run whose backend
-        is idle is left alone. Returns True when the run was stopped.
-        Never raises. (Check-then-stop race, fail-closed: if the
-        worker exits _call between the check and the stop, the run is
-        still stopped — the timed-out call's state is unknown, and a
-        stopped run is the safe outcome for it.)
+        probe stopped itself through its own lifecycle. DOT [FINDING]
+        P2 2026-12-04 15:43 (residual of wave 15 F4): checking only
+        that the run's backend is busy is not enough — an
+        availability-probe overrun (or a lock wait) can stop the run
+        because of someone else's active call. The criterion is the
+        link to the specific cancelled request: the run is stopped
+        only when the timed-out call's token is still in flight on
+        the run's own backend (is_call_in_flight(token): inside
+        _call, including the _kill_tree tail after the token fires);
+        a run whose backend is busy with another call, or idle, is
+        left alone. Returns True when the run was stopped. Never
+        raises. (Check-then-stop race, fail-closed: if the worker
+        exits _call between the check and the stop, the run is still
+        stopped — at check time the timed-out call was in flight on
+        this backend, so its state was unknown, and a stopped run is
+        the safe outcome for it.)
         """
         run_key = (principal_id, run_id)
         with self._lock:
             backend = self._backends.get(run_key)
             if backend is None:
                 return False
-            if not backend.is_call_in_flight():
+            if not backend.is_call_in_flight(token):
                 return False
         self.stop_run(principal_id, run_id)
         return True

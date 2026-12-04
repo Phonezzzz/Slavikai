@@ -626,6 +626,10 @@ class _FakeDesktop:
         self.calls: list[str] = []
         self.stop_calls: list[tuple[str | None, str | None]] = []
         self.stop_stuck_calls: list[tuple[str | None, str | None]] = []
+        # DOT [FINDING] P2 2026-12-04 15:43 (residual of wave 15 F4):
+        # the token of the call the blocking handler is stuck in —
+        # the backstop links the stop to that specific request.
+        self.blocked_token: CancelToken | None = None
         # Delay injected into is_observe_available (seconds) — models
         # the availability probe overrunning the daemon deadline.
         self.observe_delay_s: float = 0.0
@@ -671,14 +675,25 @@ class _FakeDesktop:
             return None
         return {"run_id": run_id, "desktop": {"stopped": True}}
 
-    def stop_run_if_backend_stuck(self, principal_id: str | None, run_id: str | None) -> bool:
+    def stop_run_if_backend_stuck(
+        self,
+        principal_id: str | None,
+        run_id: str | None,
+        token: CancelToken | None = None,
+    ) -> bool:
         # Codex #213 wave 15, P2 4799999757: the backstop stops a run
         # only when its own backend is mid-call. The fake models the
         # stuck case with run_backend_stuck (the blocking handler in
         # the E6 test runs on the run backend); an idle run backend
-        # answers False and is never stopped.
+        # answers False and is never stopped. DOT [FINDING] P2
+        # 2026-12-04 15:43 (residual of wave 15 F4): with a token,
+        # only the blocking handler's own token matches — a backend
+        # busy with someone else's call never stops the run.
+        # token=None keeps the old flag-only answer.
         self.stop_stuck_calls.append((principal_id, run_id))
         if not self.run_backend_stuck:
+            return False
+        if token is not None and self.blocked_token is not token:
             return False
         self.stop_run(principal_id, run_id)
         return True
@@ -1072,6 +1087,9 @@ class _BlockingDesktop(_FakeDesktop):
     ) -> dict[str, object]:
         self.calls.append(f"desktop:{capability}")
         self.handle_tokens.append(token)
+        # The blocking call runs on the run backend with this token —
+        # the backstop links the stop to it (residual of wave 15 F4).
+        self.blocked_token = token
         while not token.cancelled:
             time.sleep(0.05)
         return dict(self.handle_result)
@@ -1204,6 +1222,11 @@ class _RealRunBackend:
 
     def __init__(self) -> None:
         self.stopped = False
+        # DOT [FINDING] P2 2026-12-04 15:43 (residual of wave 15 F4):
+        # tests pin a foreign in-flight call here — the backstop must
+        # not stop the run for someone else's call.
+        self.call_in_flight = False
+        self.call_in_flight_token: CancelToken | None = None
 
     def spawn(self, *args: object, **kwargs: object) -> None:
         pass
@@ -1211,8 +1234,12 @@ class _RealRunBackend:
     def stop(self) -> None:
         self.stopped = True
 
-    def is_call_in_flight(self) -> bool:
-        return False
+    def is_call_in_flight(self, token: CancelToken | None = None) -> bool:
+        if not self.call_in_flight:
+            return False
+        if token is None:
+            return True
+        return self.call_in_flight_token is token
 
 
 class _RealDoctorBackend:
@@ -1329,6 +1356,42 @@ def test_availability_probe_overrun_does_not_stop_live_run(
 
     service, daemon, run_backend = _real_desktop_daemon(
         tmp_path, factory=factory, deadlines={"host.desktop.list_windows": 1.0}
+    )
+    with pytest.raises(RequestTimeoutError):
+        daemon._dispatch_with_deadline(
+            _request("host.desktop.list_windows", principal_id="owner", run_id="run-1")
+        )
+    assert not run_backend.stopped
+    assert ("owner", "run-1") not in service._stopped_runs
+    time.sleep(1.5)
+    assert slow.stopped
+    assert not run_backend.stopped
+    assert ("owner", "run-1") not in service._stopped_runs
+
+
+def test_availability_probe_overrun_does_not_stop_busy_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [FINDING] P2 2026-12-04 15:43, residual of wave 15 F4, real
+    # service + real daemon (the exact defect): a list_windows
+    # request stuck inside the availability probe (before the handler)
+    # must time out WITHOUT stopping the run — even when the run's
+    # backend is mid-call on an UNRELATED call. The backstop links
+    # the stop to the specific cancelled request: the timed-out
+    # request's token is in flight on the doctor backend (inside the
+    # probe), never on the run backend.
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    slow = _RealDoctorBackend(doctor_delay_s=0.0, tail_s=1.0)
+
+    def factory() -> object:
+        return slow
+
+    service, daemon, run_backend = _real_desktop_daemon(
+        tmp_path, factory=factory, deadlines={"host.desktop.list_windows": 1.0}
+    )
+    run_backend.call_in_flight = True
+    run_backend.call_in_flight_token = CancelToken(
+        deadline=time.monotonic() + 30.0, request_id="other-request"
     )
     with pytest.raises(RequestTimeoutError):
         daemon._dispatch_with_deadline(
