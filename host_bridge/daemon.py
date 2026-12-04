@@ -41,6 +41,7 @@ import stat
 import struct
 import threading
 import time
+import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -468,6 +469,37 @@ class HostBridgeDaemon:
                     if not self._send(conn, encode_error(exc)):
                         return
                     continue
+                except Exception as exc:
+                    # Codex #213 wave 18, P2 4804371028 (hardening,
+                    # TAKEN): an unexpected dispatch error used to kill
+                    # the connection thread with NO response frame — and
+                    # the close itself was delayed by the traceback <->
+                    # outcome reference cycle (the makefile fd stays
+                    # open until cyclic GC, and an idle daemon allocates
+                    # nothing), so the client saw request_timeout instead
+                    # of even a clean close. Answer a typed
+                    # internal_error (request-bound), then close: the
+                    # handler's state is unknown after an unexpected
+                    # failure, so the connection is not reused — the
+                    # same discipline as the RequestTimeoutError arm.
+                    # decode_request raises only BridgeProtocolError
+                    # subclasses, so `request` is bound here (only
+                    # dispatch can raise into this arm). The traceback
+                    # is still printed to stderr: an unexpected error
+                    # must stay visible, not silently converted.
+                    traceback.print_exc()
+                    if not self._send(
+                        conn,
+                        encode_error(
+                            BridgeProtocolError(
+                                "internal_error",
+                                f"dispatch failed: {exc}",
+                                request_id=request.request_id,
+                            )
+                        ),
+                    ):
+                        return
+                    return
                 payload = encode_success(result, request.request_id)
                 if len(payload) - 1 > MAX_FRAME_BYTES:
                     # Backstop: handlers budget their own output, but a
