@@ -452,15 +452,24 @@ class HostBridgeDaemon:
                     return
                 if frame is None:
                     return
+                # DOT [FINDING] 2026-12-04 21:48 (P2): decode runs in
+                # its own try — the fallback below answers a
+                # request-bound internal_error, so it may run ONLY
+                # after a successful decode. Decode and dispatch used
+                # to share one try, and the generic arm read
+                # `request.request_id`: a non-BridgeProtocolError from
+                # decode left `request` unbound on the first request
+                # (UnboundLocalError inside the handler, no frame) or
+                # stale on later ones (the previous request's id on
+                # the wire). decode_request happens to raise only
+                # BridgeProtocolError subclasses today (the C json
+                # scanner parses 30000-deep nesting; BridgeRequest has
+                # no __post_init__), but the fallback must not rely on
+                # that assumption.
                 try:
                     request = decode_request(frame)
-                    result = self._dispatch_with_deadline(request)
                 except MalformedRequestError as exc:
                     # peer does not speak the protocol: answer, then close
-                    self._send(conn, encode_error(exc))
-                    return
-                except RequestTimeoutError as exc:
-                    # handler was abandoned; its state is unknown: close
                     self._send(conn, encode_error(exc))
                     return
                 except BridgeProtocolError as exc:
@@ -469,7 +478,32 @@ class HostBridgeDaemon:
                     if not self._send(conn, encode_error(exc)):
                         return
                     continue
-                except Exception as exc:
+                except Exception:
+                    # No current request exists to bind an answer to,
+                    # so close without a frame — the same discipline as
+                    # an unreadable frame. Answering internal_error
+                    # with a null or stale request_id would make the
+                    # client reject it as malformed_response (wave 17).
+                    # The traceback stays on stderr: an unexpected
+                    # error must stay visible, not silently converted.
+                    traceback.print_exc()
+                    return
+                try:
+                    result = self._dispatch_with_deadline(request)
+                except RequestTimeoutError as exc:
+                    # handler was abandoned; its state is unknown: close
+                    self._send(conn, encode_error(exc))
+                    return
+                except BridgeProtocolError as exc:
+                    # semantic rejection (unknown capability/version/field,
+                    # invalid request ID): framing is intact, stay usable.
+                    # MalformedRequestError cannot come from dispatch
+                    # (only protocol.py raises it), so no arm is lost
+                    # by the split.
+                    if not self._send(conn, encode_error(exc)):
+                        return
+                    continue
+                except Exception:
                     # Codex #213 wave 18, P2 4804371028 (hardening,
                     # TAKEN): an unexpected dispatch error used to kill
                     # the connection thread with NO response frame — and
@@ -478,22 +512,22 @@ class HostBridgeDaemon:
                     # open until cyclic GC, and an idle daemon allocates
                     # nothing), so the client saw request_timeout instead
                     # of even a clean close. Answer a typed
-                    # internal_error (request-bound), then close: the
-                    # handler's state is unknown after an unexpected
+                    # internal_error (request-bound — decode succeeded,
+                    # so `request` is the current request), then close:
+                    # the handler's state is unknown after an unexpected
                     # failure, so the connection is not reused — the
                     # same discipline as the RequestTimeoutError arm.
-                    # decode_request raises only BridgeProtocolError
-                    # subclasses, so `request` is bound here (only
-                    # dispatch can raise into this arm). The traceback
-                    # is still printed to stderr: an unexpected error
-                    # must stay visible, not silently converted.
+                    # DOT [FINDING] 2026-12-04 21:48 (P2): the message
+                    # is stable — no exception text on the wire (a file
+                    # error's text can carry an absolute host path).
+                    # The traceback is still printed to stderr.
                     traceback.print_exc()
                     if not self._send(
                         conn,
                         encode_error(
                             BridgeProtocolError(
                                 "internal_error",
-                                f"dispatch failed: {exc}",
+                                "dispatch failed",
                                 request_id=request.request_id,
                             )
                         ),
