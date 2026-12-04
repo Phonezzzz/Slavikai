@@ -56,8 +56,10 @@ from host_bridge.desktop import (
     TreeNode,
     WindowInfo,
     _is_password_node,
+    _read_capture_windows,
     _route_from_message,
     _window_from_raw,
+    _windowed_frame_refusal,
     build_desktop_service,
     desktop_policy_class,
     desktop_subprocess_env,
@@ -10720,6 +10722,71 @@ def test_screenshot_refuses_when_bounds_read_fails(
     assert _call_error(service, "host.desktop.screenshot", {"window_id": 1}) == "overlapping_window"
 
 
+def test_windowed_frame_refusal_clean() -> None:
+    # DOT [FINDING] P1 post-click, 2026-12-04 01:59 (D4-1): the shared
+    # criterion — both sides confirm the frame, so it is publishable.
+    target = _window()
+    assert _windowed_frame_refusal([target], [target], target_window_id=1, context="test") is None
+
+
+def test_windowed_frame_refusal_empty_side() -> None:
+    # An unreadable window list is not a clean map — either side empty
+    # refuses.
+    target = _window()
+    assert _windowed_frame_refusal([], [target], target_window_id=1, context="test") is not None
+    assert _windowed_frame_refusal([target], [], target_window_id=1, context="test") is not None
+
+
+def test_windowed_frame_refusal_target_absent() -> None:
+    # A target absent from either side refuses — it cannot be proven
+    # free of an overlap.
+    target = _window()
+    other = _window(
+        window_id=2,
+        app_id="org.gnome.Calculator",
+        title="Calculator",
+        bounds={"x": 3000, "y": 0, "width": 800, "height": 600},
+        focused=False,
+        pid=2345,
+    )
+    assert (
+        _windowed_frame_refusal([other], [target], target_window_id=1, context="test") is not None
+    )
+    assert (
+        _windowed_frame_refusal([target], [other], target_window_id=1, context="test") is not None
+    )
+
+
+def test_windowed_frame_refusal_target_moved() -> None:
+    # Bounds that differ across the capture refuse — the frame cannot
+    # be bound to its geometry on both sides.
+    pre = _window()
+    post = _window(bounds={"x": 10, "y": 0, "width": 2560, "height": 1440})
+    assert _windowed_frame_refusal([pre], [post], target_window_id=1, context="test") is not None
+
+
+def test_windowed_frame_refusal_overlap_either_side() -> None:
+    # An overlap on either side refuses (each side against its own
+    # target rect — here the bounds agree, so both rects are the same).
+    target = _window()
+    overlay = _window(
+        window_id=2,
+        app_id="org.gnome.Calculator",
+        title="Calculator",
+        bounds={"x": 200, "y": 200, "width": 500, "height": 400},
+        focused=False,
+        pid=2345,
+    )
+    assert (
+        _windowed_frame_refusal([target, overlay], [target], target_window_id=1, context="test")
+        is not None
+    )
+    assert (
+        _windowed_frame_refusal([target], [target, overlay], target_window_id=1, context="test")
+        is not None
+    )
+
+
 def test_window_from_raw_keeps_workspace() -> None:
     # Codex #213 wave 14 (class 4, prerequisite E2): the workspace
     # index rides through WindowInfo so the overlap checks can apply
@@ -10896,6 +10963,227 @@ def test_post_click_frame_clean_is_kept(
     assert result["ok"] is True
     assert result["verified"] is False
     assert result["post_screenshot"] is not None
+
+
+def test_post_click_frame_discarded_when_target_absent_from_pre_capture(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [FINDING] P1 post-click, 2026-12-04 01:59 (D4-1): the
+    # post-click frame is published only when BOTH sides confirm it.
+    # The target disappears during the dispatch (between the pre-click
+    # point check and the post-click frame) — the pre read has no
+    # target, so the frame is DISCARDED and the answer stays honestly
+    # unverified (the click itself was already sent).
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    real_click_at = FakeBackend.click_at
+
+    def click_at_and_lose_target(
+        self: FakeBackend,
+        *,
+        x: int,
+        y: int,
+        window_id: int | None = None,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        result = real_click_at(self, x=x, y=y, window_id=window_id, token=token)
+        self.windows = [w for w in self.windows if w.window_id != 1]
+        return result
+
+    monkeypatch.setattr(FakeBackend, "click_at", click_at_and_lose_target)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+    assert result["post_screenshot"] is None
+    assert any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_post_click_frame_discarded_when_target_absent_from_post_capture(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding: the target disappears between the two post-click
+    # reads (during the post-click screenshot itself) — the post read
+    # has no target, so the frame is DISCARDED.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    real_screenshot = FakeBackend.screenshot
+
+    def screenshot_and_lose_target(
+        self: FakeBackend,
+        *,
+        window_id: int | None = None,
+        full_screen: bool = False,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        result = real_screenshot(self, window_id=window_id, full_screen=full_screen, token=token)
+        if not full_screen:
+            # The post-click shot: the target is gone by the post read.
+            self.windows = [w for w in self.windows if w.window_id != 1]
+        return result
+
+    monkeypatch.setattr(FakeBackend, "screenshot", screenshot_and_lose_target)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+    assert result["post_screenshot"] is None
+    assert any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_post_click_frame_discarded_when_target_moves_during_click(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding: the target moves between the two post-click reads,
+    # so the frame cannot be bound to its geometry on both sides — the
+    # frame is DISCARDED (there is no movement refusal on this path,
+    # only the shared two-sided criterion).
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    real_screenshot = FakeBackend.screenshot
+
+    def screenshot_and_move_target(
+        self: FakeBackend,
+        *,
+        window_id: int | None = None,
+        full_screen: bool = False,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        result = real_screenshot(self, window_id=window_id, full_screen=full_screen, token=token)
+        if not full_screen:
+            # The post-click shot: the target moved by the post read.
+            self.windows = [
+                replace(w, bounds={"x": 10, "y": 0, "width": 2560, "height": 1440})
+                if w.window_id == 1
+                else w
+                for w in self.windows
+            ]
+        return result
+
+    monkeypatch.setattr(FakeBackend, "screenshot", screenshot_and_move_target)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+    assert result["post_screenshot"] is None
+    assert any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_post_click_frame_discarded_when_overlap_appears_after_click(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding, geometry point: the target moves AND an overlay
+    # appears that intersects only the NEW rect (3000,1200,500,400 is
+    # outside the pre rect (0,0,2560,1440) but inside the post rect
+    # (2000,1000,2560,1440)). The old code checked the post side
+    # against the FIRST sample's geometry and missed it. The frame is
+    # DISCARDED — here by the bounds-agree refusal, which is what makes
+    # a stale-geometry check impossible; the shared criterion still
+    # checks each side against its own rect.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    real_screenshot = FakeBackend.screenshot
+
+    def screenshot_and_move_target_with_overlay(
+        self: FakeBackend,
+        *,
+        window_id: int | None = None,
+        full_screen: bool = False,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        result = real_screenshot(self, window_id=window_id, full_screen=full_screen, token=token)
+        if not full_screen:
+            # The post-click shot: the target moved and an overlay
+            # appeared over its new position.
+            self.windows = [
+                replace(w, bounds={"x": 2000, "y": 1000, "width": 2560, "height": 1440})
+                if w.window_id == 1
+                else w
+                for w in self.windows
+            ] + [
+                _window(
+                    window_id=2,
+                    app_id="org.gnome.Calculator",
+                    title="Calculator",
+                    bounds={"x": 3000, "y": 1200, "width": 500, "height": 400},
+                    focused=False,
+                    pid=2345,
+                )
+            ]
+        return result
+
+    monkeypatch.setattr(FakeBackend, "screenshot", screenshot_and_move_target_with_overlay)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+    assert result["post_screenshot"] is None
+    assert any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_post_click_frame_discarded_when_post_read_fails(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same finding: the second window-list read fails (an unreadable
+    # list is not a clean map) — the frame is DISCARDED.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    state = {"after_shot": False}
+    real_read = _read_capture_windows
+
+    def failing_post_read(backend: object, token: CancelToken | None) -> list[WindowInfo]:
+        if state["after_shot"]:
+            return []
+        return real_read(backend, token)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("host_bridge.desktop._read_capture_windows", failing_post_read)
+    real_screenshot = FakeBackend.screenshot
+
+    def screenshot_and_flag(
+        self: FakeBackend,
+        *,
+        window_id: int | None = None,
+        full_screen: bool = False,
+        token: CancelToken | None = None,
+    ) -> dict[str, object]:
+        result = real_screenshot(self, window_id=window_id, full_screen=full_screen, token=token)
+        if not full_screen:
+            # The post-click shot: the post read fails from here on.
+            state["after_shot"] = True
+        return result
+
+    monkeypatch.setattr(FakeBackend, "screenshot", screenshot_and_flag)
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+    )
+    assert result["ok"] is True
+    assert result["verified"] is False
+    assert result["verification"] == "unverified"
+    assert "effect" not in result
+    assert result["post_screenshot"] is None
+    assert any(entry[0] == "click_at" for entry in fake.calls)
 
 
 def test_click_refuses_truncated_tree(service: HostDesktopService, fake: FakeBackend) -> None:
