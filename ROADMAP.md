@@ -1480,7 +1480,7 @@ run'ы — владельца. Server-side ownership policy применяетс
 
 ### Epic E05 — verification, durable run state and recovery
 
-> **T01 DONE (PR #205); T02–T07 NEEDS_REFINEMENT:** пункты T02–T07 ниже — предварительные цели. Перед началом соответствующего тикета обязателен полный ticket refinement и owner decision по развилкам.
+> **T01 DONE (PR #205); T03 T-A DONE (PR #215, main 4ffd7f62), T03 as a whole NOT READY; T02, T04–T07 NEEDS_REFINEMENT:** пункты T02, T04–T07 (и остаток T03) ниже — предварительные цели. Перед началом соответствующего тикета обязателен полный ticket refinement и owner decision по развилкам.
 
 #### E05-T01 — postcondition model
 
@@ -1513,6 +1513,8 @@ custom_command
 **Acceptance negative.** unavailable executor → UNVERIFIED/BLOCKED.
 
 **Delete-vs-wrap.** Псевдо-verifier удалить, не прятать за adapter.
+
+**Статус.** T-A DONE (PR #215 MERGED 2026-12-04, main `4ffd7f62`): удалён мёртвый `VerifierRunner` pseudo-verifier (G3), 9 файлов +50/−94. Эпик в целом NOT READY: D1 unchanged (DEC-E05-T03-D1-001 — UNVERIFIED/BLOCKED); остальные срезы pending.
 
 #### E05-T04 — persist RunState
 
