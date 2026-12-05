@@ -2,7 +2,7 @@
 
 ## Executive architecture decisions
 
-Этот roadmap — **инженерная программа перестройки SlavikAI для Muse как worker**. Канонические документы: [рабочее соглашение Muse](slavikai-how-to-work-with-muse.md), [STATE.md](STATE.md) и данный roadmap. Правило: один тикет → одна ветка → один PR → `make check` → CI → независимое ревью Codex → **ручной merge Muse** → следующий тикет. Параллельные тикеты запрещены. Все содержательные развилки реализации идут владельцу. **GitHub auto-merge не включать.**
+Этот roadmap — **инженерная программа перестройки SlavikAI для Muse как worker**. Канонические документы: [рабочее соглашение Muse](slavikai-how-to-work-with-muse.md), [STATE.md](STATE.md) и данный roadmap. Правило: один тикет → одна ветка → один PR → `make check` → CI → независимое review по [dev_workflow](docs/workflow/dev_workflow.md#ci-и-review) → **ручной fast-forward merge Muse** после всех гейтов → следующий разрешённый тикет вне паузы. Параллельная работа и маршрутизация решений определены в [рабочем соглашении Muse](slavikai-how-to-work-with-muse.md). **GitHub auto-merge не включать.**
 
 Этот roadmap **не исходит из предположения, что существующая архитектура `main` правильная**. Существующий код рассматривается только как набор потенциально полезных строительных блоков. Механизм сохраняется лишь тогда, когда у него есть самостоятельная пользовательская capability, реальный production call path и более дешёвый путь к надёжной реализации, чем удаление/замена. Старые документы, предыдущий аудит и target PDF являются источниками гипотез, но не доказательством фактического состояния кода. Именно так должен работать каждый будущий тикет Muse.
 
@@ -436,7 +436,7 @@ semantic dependencies и временные конфликты файлов ра
 
 **Зависимости (решение владельца 2026-11-24).** DB-06/01/02 — versioned migrations для UI storage — prerequisite для расширения UI storage (FOUNDATION-механизм до появления ценных данных; миграций реальных данных нет — прод не запущен). **DONE: PR #206 MERGED 2026-11-25 (main d2946af)** — versioned migrations для UI storage (`PRAGMA user_version`, ordered atomic steps под `BEGIN IMMEDIATE`, fail-closed на неизвестной схеме; v1 — additive normalization без DROP, v2 — global monotonic `seq` для сообщений; DROP gate — `allow_destructive_reset: bool = False` + env `SLAVIK_UI_STORAGE_ALLOW_DESTRUCTIVE_RESET` (strict `== "true"`)); MEM-01 — delta writes + `to_thread` (append-one-save: 4002 → 3 row changes); coverage 82.81%; 5 раундов Codex review — 6 findings, все закрыты регрессионными тестами; DB-01/02 закрыты механизмом.
 
-**E04–E08 — не исполнимые ticket specs до refinement.** Перед соответствующим эпиком Muse доводит каждый до полного шаблона: ЧТО, ЗАЧЕМ, проверенный code touchpoint/unknown, зависимости, scope, steps, delete-vs-wrap, positive/negative/E2E acceptance, postconditions, разрешения/запреты, evidence, `make check`, CI и независимый Codex review. До уточнения тикет отмечается `NEEDS_REFINEMENT`; `BLOCKED` означает отдельное конкретное препятствие с условием снятия.
+**E04–E08 — не исполнимые ticket specs до refinement.** Перед соответствующим эпиком Muse доводит каждый до полного шаблона: ЧТО, ЗАЧЕМ, проверенный code touchpoint/unknown, зависимости, scope, steps, delete-vs-wrap, positive/negative/E2E acceptance, postconditions, разрешения/запреты, evidence, `make check`, CI и независимое review по [dev_workflow](docs/workflow/dev_workflow.md#ci-и-review). До уточнения тикет отмечается `NEEDS_REFINEMENT`; `BLOCKED` означает отдельное конкретное препятствие с условием снятия.
 
 Один активный implementation-тикет на разрешённый worktree. После снятия паузы Owner следующий разрешённый READY начинается без отдельного запроса; блокировка одного дерева не останавливает независимый поток. Текущий режим и очередь: [STATE → Resume](STATE.md#resume).
 
@@ -475,7 +475,7 @@ semantic dependencies и временные конфликты файлов ра
 9. E08-T06; E08-T01/T04/T05 хвосты.
 10. **E08-T07 — последним** (scheduler gate).
 
-Merge — строго по одному, fast-forward, после CI + чистого Codex на вливаемом
+Merge — строго по одному, fast-forward, после CI и чистого независимого review на вливаемом
 SHA. JIT rebase — только выбранного PR, остальные — при реальной зависимости,
 конфликте либо перед интеграцией (см. AGENTS.md, Merge queue).
 
@@ -1765,8 +1765,8 @@ Required E2E:
 
 make check:
 CI:
-Codex review:
-Blocking findings:
+Independent review (Codex / Freebuff, verdict and evidence link):
+Blocking findings and closure evidence:
 Last reviewed commit SHA:
 
 ## Owner decision required
@@ -1834,7 +1834,7 @@ required real E2E
 git diff review by Muse for accidental scope
 push
 open/update PR
-Codex independent review
+independent review (see dev_workflow)
 CI green
 fix blockers
 re-review changed commit
@@ -1843,7 +1843,7 @@ update STATE
 next ticket
 ```
 
-Решением владельца от 2026-11-25 разрешены **именованные linked worktrees** (стримы A/C/D/E, см. Streams выше): `/home/ki/Project/Slavikai` — исходный checkout владельца; `/home/ki/Project/Slavikai-rebuild`, `/home/ki/Project/Slavikai-foundation`, `/home/ki/Project/Slavikai-verification` (+ `/home/ki/Project/Slavikai-workspace` после решения E04-T01) — рабочие директории Muse. Один тикет/ветка/PR на worktree, параллельная реализация — по стримам и централизованной merge queue. После Codex review последнего HEAD, зелёного CI и `make git-check` Muse выполняет **ручной fast-forward push** своей PR-ветки в `origin/main` из своего worktree, предварительно проверив что текущий `origin/main` — предок PR HEAD. Original checkout не трогать. При GitHub protection rejection или non-FF — STOP, решение владельца. **GitHub auto-merge и встроенную merge queue GitHub не включать.**
+Решением владельца от 2026-11-25 разрешены **именованные linked worktrees** (стримы A/C/D/E, см. Streams выше): `/home/ki/Project/Slavikai` — исходный checkout владельца; `/home/ki/Project/Slavikai-rebuild`, `/home/ki/Project/Slavikai-foundation`, `/home/ki/Project/Slavikai-verification` (+ `/home/ki/Project/Slavikai-workspace` после решения E04-T01) — рабочие директории Muse. Один тикет/ветка/PR на worktree, параллельная реализация — по стримам и централизованной merge queue. После независимого review последнего HEAD по [dev_workflow](docs/workflow/dev_workflow.md#ci-и-review), зелёного CI и `make git-check` Muse выполняет **ручной fast-forward push** своей PR-ветки в `origin/main` из своего worktree, предварительно проверив что текущий `origin/main` — предок PR HEAD. Original checkout не трогать. При GitHub protection rejection или non-FF — STOP, решение владельца. **GitHub auto-merge и встроенную merge queue GitHub не включать.**
 
 Muse **не спрашивает владельца** о названиях внутренних функций, разбиении helper-ов, тестовой структуре, formatting, выборе очевидного стандартного Python API или локальном refactor внутри утверждённого тикета.
 

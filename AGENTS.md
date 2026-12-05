@@ -79,8 +79,7 @@
 - Каждая задача выполняется в отдельной PR-ветке.
 - На новой чистой PR-ветке до изменений: `make preflight`.
 - Перед завершением: `make check`.
-- После commit и push открыть PR. До merge обязательны успешный CI, независимый Codex
-  review текущего опубликованного HEAD и прочие требования GitHub и проекта. Порядок
+- После commit и push открыть PR. До merge обязательны успешный CI, независимое review текущего опубликованного HEAD и прочие требования GitHub и проекта. Порядок
   проверки Qodo, других reviewers и замечаний описан в `docs/workflow/dev_workflow.md`.
 - После commit и push перед merge: `make git-check`.
 - `main` сохраняет линейную историю: **только fast-forward**, без merge-коммитов. В исходном дереве допустим старый маршрут `git merge --ff-only` → `git push origin main`; **Muse исходное дерево не трогает** и после всех gates выполняет явный `git push origin <pr-branch>:refs/heads/main` из своего worktree (Git отклоняет non-fast-forward). Перед push обязательно `make git-check`, актуальный fetch, проверка `origin/main` как предка PR HEAD; при запрете push защитой ветки — STOP и вопрос владельцу, без обхода.
@@ -92,10 +91,10 @@
     готовность, evidence, блокеры и переход к следующему шагу; не ведёт вторую очередь
     и не является обязательным подтверждающим для каждого перехода.
   - В `main` вливается ровно один PR за раз, только fast-forward, только после
-    зелёного CI и чистого независимого Codex review именно того SHA, который
+    зелёного CI и чистого независимого review именно того SHA, который
     вливается (инвариант из правила выше — без изменений).
   - Перед merge выбранного PR Muse делает его just-in-time rebase на
-    актуальный `origin/main` → `make check` → Codex ре-ревью нового head.
+    актуальный `origin/main` → `make check` → независимое re-review нового HEAD.
     Остальные открытые PR НЕ трогаются при каждом merge: они обновляются
     только при реальной зависимости, конфликте либо перед их собственной
     интеграцией.
@@ -141,17 +140,19 @@
     4. Конкурентные live bridge-тесты — только после мержа фикса P1 4687943835
        (T06) + namespaced probe scope: оба в PR #203 (main `658a638`, 2026-11-25).
     5. Opt-in verifier E2E — только с `SLAVIK_VERIFIER_E2E_STATE` свой на worktree.
-- Бюджет Codex ограничивает merge затронутого PR, а не независимую работу.
-  Self-review Muse не заменяет обязательный независимый Codex Review.
-  Quota, ошибка, отсутствие результата и устаревший SHA не засчитываются как PASS.
+- Codex Review в GitHub — основной независимый reviewer. Только подтверждённое
+  исчерпание его квоты активирует резерв: Buffy организует review через отдельного
+  Freebuff Agent по [порядку review](docs/workflow/dev_workflow.md#ci-и-review).
+  Self-review, квота, ошибка, отсутствие результата и устаревший SHA — не PASS.
   Не повторять review без нового основания. Открытые решения архитектуры не закрываются
   переносом работы в другой поток.
 - Ветки завершённых тикетов Muse пока сохраняются; удаление только по отдельному решению владельца. GitHub auto-merge и встроенную merge queue GitHub не включать.
 - Штатный merge уже разрешён Owner, если на точном актуальном HEAD пройдены
-  все обязательные gates, включая CI, независимый Codex Review и `make git-check`,
+  все обязательные gates, включая CI, независимое review и `make git-check`,
   и нет блокеров. Новое разрешение или рутинное уведомление не требуется.
 - Dot следит за непрерывностью и проверяет evidence независимо. Buffy по поручению
-  Dot готовит тикеты read-only, не присваивает READY и не пишет в репозиторий.
+  Dot готовит тикеты read-only и при квоте Codex организует резервное review.
+  Buffy не присваивает READY, не меняет репозиторий и не выполняет merge.
   ChatGPT (Technical Director) решает технические
   развилки в рамках мандата; Owner сохраняет продукт, фундаментальную архитектуру,
   изменения security boundaries/gates, новые права и интерактивные owner-live прогоны.
@@ -211,7 +212,7 @@
 2. `git checkout -b pr-<id>-<name>`; `make preflight`.
 3. Реализация + targeted tests; `make check`.
 4. Commit + `git push -u origin HEAD`; открыть PR.
-5. Проверить обязательный CI, независимый Codex review текущего HEAD и остальные
+5. Проверить обязательный CI, независимое review текущего HEAD и остальные
    требования по `docs/workflow/dev_workflow.md`. Исправить подтверждённые замечания,
    после push повторить применимые проверки и review.
 6. Перед merge: fetch; если `origin/main` продвинулся — rebase PR-ветки, повторить
@@ -227,7 +228,7 @@
 
 ## Code Review Rules
 
-Правила применяются к GitHub/Codex code review. Reviewer проводит независимую оценку PR; review не даёт разрешения менять код, создавать commits или выполнять merge.
+Правила одинаково применяются к Codex Review и резервному Freebuff Review. Reviewer проводит независимую оценку PR; review не даёт разрешения менять код, создавать commits или выполнять merge.
 
 - Проверяй PR относительно его фактической base branch, учитывая затронутые reachable execution paths, а не только изменённые строки.
 - Сопоставляй реализацию с применимыми canonical contracts, `docs/runtime_contract_claims.json` и существующими runtime-механизмами. PR description и успешный CI сами по себе не доказывают архитектурную корректность.
