@@ -49,12 +49,12 @@
    актуальную базу `origin/main` и повторяет canonical check. Merge queue: rebase —
    только выбранного PR (just-in-time, делает координатор); остальные PR при этом
    не трогаются.
-7. После `make git-check`, CI и независимого чистого Codex review **текущего опубликованного HEAD** выполнить обычный **ручной fast-forward merge**:
+7. Если временная пауза допускает интеграцию этого PR, после `make git-check`, CI и независимого чистого Codex review **текущего опубликованного HEAD**, при отсутствии блокеров, выполнить без повторного согласования Owner обычный **ручной fast-forward merge**:
    - Для Muse (в своём worktree): повторить `git fetch origin`; убедиться, что `origin/main` является предком текущей PR-ветки и remote PR HEAD равен локальному; выполнить `git push origin <pr-branch>:refs/heads/main`. Non-fast-forward push Git отклонит. Это обновляет `main` непосредственно без merge-коммита и без работы в исходном worktree.
    - Для владельца/исполнителя в исходном дереве прежний порядок остаётся: `git merge --ff-only <pr-branch>` в `main` и `git push origin main`.
    - GitHub auto-merge и встроенную merge queue GitHub не включать. Если branch protection отвергает прямой push, `origin/main` изменился или есть blocker/неразрешённая развилка — **STOP**, сообщить владельцу, не выполнять обходов.
 8. Подтвердить `git ls-remote origin refs/heads/main` == точный PR HEAD и статус `merged` на GitHub; `closed` без `merged` недостаточно. Если GitHub не отображает PR как merged, выяснить причину до перехода к следующему тикету.
-9. Для Muse вернуться в служебную ветку своего worktree (`muse/slavikai-*`) и обновить её `git merge --ff-only origin/main` (только после clean status); `main` в рабочих деревьях не check out. Тикетные ветки пока **не удалять**; удаление требует отдельного решения владельца. Для исходного worktree допускается прежнее завершение на `main`. Следующий тикет в том же worktree — только после merge предыдущего; параллельные стримы — по Streams в ROADMAP.md.
+9. Для Muse вернуться в служебную ветку своего worktree (`muse/slavikai-*`) и обновить её `git merge --ff-only origin/main` (только после clean status); `main` в рабочих деревьях не check out. Тикетные ветки пока **не удалять**; удаление требует отдельного решения владельца. Для исходного worktree допускается прежнее завершение на `main`. Вне паузы Owner после merge автоматически брать следующий разрешённый READY в свободном разрешённом дереве. Ожидание на одном PR не блокирует независимый поток; тот же worktree не переиспользовать до merge предыдущего PR.
 
 `make preflight` — pre-implementation gate. `make git-check` — последний pre-merge gate. Правило именованных worktrees и ручного fast-forward для Muse также закреплено в [рабочем соглашении](../../slavikai-how-to-work-with-muse.md).
 Они имеют разные требования и не взаимозаменяемы.
@@ -79,8 +79,7 @@ reviewers обязательны, если их требует GitHub или д�
 или настроек и без автоматической подмены отзыва.
 
 CI подтверждает автоматические проверки. Codex и Qodo дают отдельные оценки изменений.
-Решение владельца определяет полномочия на merge. Review не даёт полномочий на реализацию,
-commit или merge.
+Разрешение на штатный merge задано Owner заранее. Review является гейтом, а не новым источником полномочий. Пауза Owner отменяет новые старты до явного возобновления.
 
 Удаление исторических веток и worktrees — отдельная задача с предварительным audit:
 сверить уникальные commits, merge-status, связанные PR, uncommitted/untracked файлы и

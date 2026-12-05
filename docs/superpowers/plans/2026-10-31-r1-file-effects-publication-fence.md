@@ -1,5 +1,7 @@
 # R1 Staged File-Effects Publication Fence — Implementation Plan
 
+> Исторический план, не рабочее поручение. Текущие правила review и merge: [workflow](../../workflow/dev_workflow.md), очередь: [STATE → Resume](../../../STATE.md#resume).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans and TDD. This plan describes the first safe prerequisite, not complete Auto enforcement.
 
 **Goal:** Add a fail-closed, opt-in file-effect budget guard at the existing bounded workspace publication boundary.
