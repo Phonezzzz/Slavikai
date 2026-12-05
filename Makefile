@@ -217,6 +217,7 @@ check-no-legacy-ui:
 .PHONY: check-contracts
 check-contracts:
 	"$(PYTHON)" scripts/check_source_of_truth.py
+	"$(PYTHON)" scripts/team/queue.py check
 
 .PHONY: skills-check
 skills-check: venv
