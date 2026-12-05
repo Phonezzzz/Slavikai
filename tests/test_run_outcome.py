@@ -38,9 +38,12 @@ from core.run_outcome import (
     TerminalReason,
     Verification,
     VerificationOutcome,
+    _combine_outcomes,
+    combine_verifications,
     outcome_from_loop_result,
     outcome_from_mwv,
     unverified_effects_verification,
+    verification_from_evaluations,
 )
 from core.tool_loop import AgentToolLoopResult, ExecutedToolCall
 from llm.brain_base import Brain
@@ -568,3 +571,75 @@ def _make_agent(tmp_path: Path) -> Agent:
         memory_companion_db_path=str(tmp_path / "mc.db"),
         memory_inbox_db_path=str(tmp_path / "inbox.db"),
     )
+
+
+# --- E05-T03 T-D (G2): _combine_outcomes is guarded against an empty list. ---
+
+
+def test_combine_outcomes_empty_is_unknown_not_passed() -> None:
+    # G2: an empty list used to return PASSED by convention ("no channel
+    # objected"). No evidence ran, so there is nothing to pass.
+    assert _combine_outcomes([]) is VerificationOutcome.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "expected"),
+    [
+        ([VerificationOutcome.PASSED], VerificationOutcome.PASSED),
+        (
+            [VerificationOutcome.PASSED, VerificationOutcome.PASSED],
+            VerificationOutcome.PASSED,
+        ),
+        (
+            [VerificationOutcome.PASSED, VerificationOutcome.UNKNOWN],
+            VerificationOutcome.UNKNOWN,
+        ),
+        (
+            [VerificationOutcome.PASSED, VerificationOutcome.FAILED],
+            VerificationOutcome.FAILED,
+        ),
+        (
+            [VerificationOutcome.UNKNOWN, VerificationOutcome.FAILED],
+            VerificationOutcome.FAILED,
+        ),
+        (
+            [VerificationOutcome.NOT_APPLICABLE],
+            VerificationOutcome.NOT_APPLICABLE,
+        ),
+        (
+            [VerificationOutcome.NOT_APPLICABLE, VerificationOutcome.PASSED],
+            VerificationOutcome.PASSED,
+        ),
+    ],
+)
+def test_combine_outcomes_non_empty_semantics_unchanged(
+    outcomes: list[VerificationOutcome], expected: VerificationOutcome
+) -> None:
+    # T-D forbids changing combine for non-empty lists: FAILED wins,
+    # then UNKNOWN; all-NOT_APPLICABLE stays NOT_APPLICABLE.
+    assert _combine_outcomes(outcomes) is expected
+
+
+def test_combine_verifications_empty_is_none() -> None:
+    # Acceptance: combine_verifications([]) -> None as before (no
+    # channel at all yields None, not an UNKNOWN verification).
+    assert combine_verifications([]) is None
+
+
+def test_combine_verifications_all_none_channels_is_none() -> None:
+    # An absent optional channel does not block a positive verdict:
+    # None channels are skipped, and with no present channel the
+    # result is None (DOT [OBLIGATION] E05-T02 rev.1).
+    assert combine_verifications([None, None]) is None
+    passed = Verification(outcome=VerificationOutcome.PASSED)
+    combined = combine_verifications([None, passed])
+    assert combined is not None
+    assert combined.outcome is VerificationOutcome.PASSED
+    assert combined.checks == passed.checks
+
+
+def test_verification_from_evaluations_empty_is_unknown() -> None:
+    # The second caller guards empty the same way: no evaluations
+    # yields an UNKNOWN verification, and _combine_outcomes is never
+    # reached with an empty list.
+    assert verification_from_evaluations([]).outcome is VerificationOutcome.UNKNOWN
