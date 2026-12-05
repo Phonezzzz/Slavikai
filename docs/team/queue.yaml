@@ -1,8 +1,9 @@
-version: 1
+version: 2
+revision: 1
 mode: paused
 mode_reason: "Решение Owner 2026-12-05: основная разработка на паузе, разрешена организационная реорганизация и проверки."
 mode_changed_at: "2026-12-05"
-resume_requires: "Отдельное распоряжение Owner; см. docs/team/TEAM.md §11 и §16."
+resume_requires: "Отдельное распоряжение Owner после проверки доставки промптов и расписаний; см. docs/team/TEAM.md §11, docs/team/rollout.md."
 updated_at: "2026-12-05"
 updated_by: buffy
 
@@ -13,6 +14,7 @@ policy:
     in_review: 12
     main_red: 2
 
+# Закрытый список worktrees. Меняет только Owner.
 worktrees:
   Slavikai-rebuild:
     path: /home/ki/Project/Slavikai-rebuild
@@ -31,37 +33,13 @@ worktrees:
     stream: E
     approved: true
     note: "Создаётся после решения E04-T01 и refinement E04-T02; считать существующим только по git worktree list."
-  Slavikai-freebuff:
-    path: /home/ki/Project/Slavikai-freebuff
-    stream: governance
-    approved: false
-    note: "Дерево Freebuff-агента вне закрытого списка AGENTS.md; используется для организационной работы, реализацию roadmap в нём не вести."
   Slavikai-mergestorm-212-fix:
     path: /home/ki/Project/Slavikai-mergestorm-212-fix
     stream: A
     approved: false
-    note: "Отдельное дерево под #214, отсутствует в закрытом списке; требуется решение Owner — узаконить или свести работу в стрим A."
+    note: "Дерево не входит в закрытый список AGENTS.md; работа в нём заблокирована до решения Owner."
 
 tickets:
-  - id: GOV-TEAM-2026-12-05
-    title: "Организационная модель команды: роли, единая очередь, промпты, проекция STATE"
-    epic: GOV
-    stream: governance
-    status: in_review
-    priority: 1
-    depends_on: []
-    worktree: Slavikai-freebuff
-    branch: gov/team-model-2026-12-05
-    pr: 220
-    merged_sha: null
-    refinement: null
-    evidence: null
-    blocker: null
-    audit: {state: planned, report: null}
-    note: "PR открывается этим изменением; база — ветка #219 (pr-dot-governance-after-216), чьи гейты review сохранены. Требуется независимая проверка DOT после подтверждения Owner."
-    updated_by: buffy
-    updated_at: "2026-12-05"
-
   - id: E03-T10
     title: "Hybrid DesktopBackend via pinned CUL v0.7.62"
     epic: E03
@@ -75,6 +53,7 @@ tickets:
     merged_sha: null
     refinement: null
     evidence: null
+    claim: null
     blocker:
       reason: "Нет чистого независимого review на текущем HEAD b0be1f8; открыты контрактные и live-гейты (A14/PD-002)."
       gate: "независимый review текущего HEAD + контрактное evidence"
@@ -89,7 +68,7 @@ tickets:
     title: "Fix 2 MergeStorm findings on #212 (mmap_wx truncation, compat platform gate)"
     epic: E03
     stream: A
-    status: in_review
+    status: blocked
     priority: 11
     depends_on: []
     worktree: Slavikai-mergestorm-212-fix
@@ -98,13 +77,14 @@ tickets:
     merged_sha: null
     refinement: null
     evidence: null
+    claim: null
     blocker:
-      reason: "База отстала от origin/main, точного успешного независимого review на текущем HEAD нет."
-      gate: "JIT rebase + review нового HEAD"
-      unblock: "rebase в своём дереве, повторные проверки и review; force-push не использовать"
-      owner: muse
+      reason: "Дерево Slavikai-mergestorm-212-fix не входит в закрытый список worktrees; база отстала от origin/main, review текущего HEAD нет."
+      gate: "решение Owner по worktree; после него — JIT rebase и review нового HEAD"
+      unblock: "Owner узаконивает дерево или переносит #214 в стрим A; затем claim, rebase, проверки и review"
+      owner: owner
     audit: {state: none, report: null}
-    note: "Дерево вне закрытого списка worktrees — см. запись Slavikai-mergestorm-212-fix."
+    note: "До решения Owner работа в дереве не ведётся; PR сохраняется."
     updated_by: buffy
     updated_at: "2026-12-05"
 
@@ -121,13 +101,15 @@ tickets:
     merged_sha: null
     refinement: null
     evidence: null
+    claim: null
+    claim_legacy: true
     blocker:
       reason: "Нет чистого независимого review на HEAD 8450942; тикет целиком NOT READY (D1 unchanged)."
       gate: "review текущего HEAD + оставшийся scope"
       unblock: "review на точном HEAD; оставшиеся срезы требуют отдельного пакета"
       owner: muse
     audit: {state: none, report: null}
-    note: "T-A удалён из дерева: PR #215 merged (main 4ffd7f6). D1: DEC-E05-T03-D1-001 — UNVERIFIED/BLOCKED."
+    note: "PR открыт до включения claim-протокола (claim_legacy). T-A удалён из дерева: PR #215 merged (main 4ffd7f6). D1: DEC-E05-T03-D1-001 — UNVERIFIED/BLOCKED."
     updated_by: buffy
     updated_at: "2026-12-05"
 
@@ -144,6 +126,7 @@ tickets:
     merged_sha: null
     refinement: null
     evidence: null
+    claim: null
     blocker: null
     audit: {state: none, report: null}
     note: "Принят как срез; остальной scope требует пакета и проверки зависимостей."
@@ -163,6 +146,7 @@ tickets:
     merged_sha: null
     refinement: null
     evidence: null
+    claim: null
     blocker: null
     audit: {state: none, report: null}
     note: "Пакет отсутствует; статус claim runtime.host_bridge.daemon остаётся partial."
@@ -182,13 +166,14 @@ tickets:
     merged_sha: null
     refinement: null
     evidence: null
+    claim: null
     blocker:
       reason: "Открытый вопрос Q1 о каноническом backend ждёт Technical Director."
       gate: "решение Technical Director"
       unblock: "записанное решение TD по Q1 и полный пакет T02"
       owner: td
     audit: {state: none, report: null}
-    note: "E04-T01 DONE как архитектурный выбор; T03 покрыт только verifier-срезом #164."
+    note: "Prerequisite E04-T01 выполнен (архитектурный выбор Owner 2026-12-03) и потому не входит в depends_on: очередь хранит только тикеты. T03 покрыт лишь verifier-срезом #164."
     updated_by: buffy
     updated_at: "2026-12-05"
 
@@ -205,6 +190,7 @@ tickets:
     merged_sha: null
     refinement: null
     evidence: null
+    claim: null
     blocker: null
     audit: {state: none, report: null}
     note: "Статические срезы не доказывают crash/restart; пакет не готов."

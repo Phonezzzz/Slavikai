@@ -20,6 +20,9 @@ jobs:
         with:
           node-version-file: ".nvmrc"
 
+      - name: Fetch main for queue revision check
+        run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+
       - name: Install UI dependencies
         run: npm ci --prefix ui
 

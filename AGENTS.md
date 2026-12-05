@@ -66,13 +66,19 @@
 | Lead Software Engineer (Muse) | реализация в утверждённых контрактах, код и тесты, техническая приёмка пакета, исправление findings, интеграция и merge после gates, самостоятельное продолжение | очередь и приоритеты, ослабление gates, self-review как независимое |
 | Independent Auditor (DOT) | независимая проверка результата, простои, блокеры, расхождения, повторные классы дефектов, аудит работы Buffy | очередь, приоритеты, merge, вторая система координации |
 
-- Один факт — один владелец. GitHub — факты о коде; `docs/team/queue.yaml` — очередь,
-  зависимости, назначения, блокеры и режим; `STATE.md` — проекция; `ROADMAP.md` — объём.
+- Один факт — один владелец. GitHub — факты о коде и claim-refs; `docs/team/queue.yaml` —
+  очередь, зависимости, назначения, блокеры и режим; `STATE.md` — проекция; `ROADMAP.md` —
+  объём и намеренный порядок; исполняемые зависимости и порядок старта — только в очереди.
   Ручное дублирование статуса запрещено.
 - Событие — повод сверить состояние и выполнить разрешённое действие, а не запросить
   разрешение. Обязательных ACK нет.
 - Очередь и приоритеты ведёт Buffy; реализацию и merge — Muse; независимый аудит — DOT.
   Ни один рабочий переход не зависит от доступности координатора.
+- **Claim до реализации.** Старт тикета — `python scripts/team/queue.py claim` и успешный
+  `git push origin HEAD:refs/heads/claims/<TICKET>`. Ref создаётся атомарно: второй
+  претендент получает non-fast-forward и работу не начинает. Реализация или тесты раньше
+  опубликованного claim недопустимы. Merge не закрывает тикет: после merge Muse выполняет
+  `queue.py close`, и тикет становится `done` после merge close PR (`docs/team/QUEUE.md` §7).
 
 ## Non-negotiable rules
 
@@ -238,9 +244,11 @@
 (см. список выше), проверить `git worktree list`, fetch актуального `origin/main`.
 Исходное `/home/ki/Project/Slavikai` остаётся деревом владельца. Незавершённый PR
 продолжать в его рабочей ветке и его worktree.
-2. `git checkout -b pr-<id>-<name>`; `make preflight`.
-3. Реализация + targeted tests; `make check`.
-4. Commit (первый коммит фиксирует claim тикета в `queue.yaml`) + `git push -u origin HEAD`; открыть PR.
+2. `git switch -c pr-<id>-<name> origin/main`; `make preflight`.
+3. **Claim до кода** по `docs/team/QUEUE.md` §6: `queue.py claim`, commit claim-файла и
+   очереди, `git push origin HEAD:refs/heads/claims/<TICKET>`. Отклонённый push — тикет уже
+   взят: работа не начинается.
+4. Реализация + targeted tests; `make check`; `git push -u origin HEAD`; открыть PR.
 5. Проверить обязательный CI, независимое review текущего HEAD и остальные
    требования по `docs/workflow/dev_workflow.md`. Исправить подтверждённые замечания,
    после push повторить применимые проверки и review.
@@ -250,8 +258,8 @@
 8. После всех gates выполнить обычный ручной fast-forward по `dev_workflow.md`.
    Если remote HEAD изменился или защита ветки не позволяет merge, остановить
    интеграцию этого PR без обходов.
-9. Подтвердить точный remote SHA и статус PR `merged`, записать `merged_sha` и
-   evidence в `queue.yaml`, перегенерировать проекцию (`python scripts/team/queue.py write`).
+9. Подтвердить точный remote SHA и статус PR `merged`, выполнить `queue.py close`
+   и влить close PR (`merged_sha` и evidence попадают в `queue.yaml` только там).
    Синхронизировать служебную ветку именно своего worktree, не удалять PR-ветку.
    После снятия паузы сразу брать следующий `ready` в свободном worktree; при блокере
    продолжать независимую работу.

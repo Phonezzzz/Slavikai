@@ -220,7 +220,13 @@ check-contracts:
 
 .PHONY: queue-check
 queue-check: venv
-	"$(VENV_PY)" scripts/team/queue.py check
+	@base="$$(git rev-parse --verify --quiet origin/main 2>/dev/null || true)"; \
+	if [ -n "$$base" ]; then \
+		"$(VENV_PY)" scripts/team/queue.py check --previous "$$base"; \
+	else \
+		echo "queue-check: origin/main не найден — проверка ревизии и переходов пропущена"; \
+		"$(VENV_PY)" scripts/team/queue.py check; \
+	fi
 
 .PHONY: skills-check
 skills-check: venv
@@ -301,6 +307,7 @@ git-check:
 		exit 1; \
 	fi; \
 	$(MAKE) check; \
+	"$(VENV_PY)" scripts/team/queue.py check --previous origin/main --remote origin; \
 	echo "OK: PR branch is ready to merge."; \
 	echo "Next:"; \
 	echo "  git checkout main"; \

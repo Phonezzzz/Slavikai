@@ -2,7 +2,7 @@
 
 ## Executive architecture decisions
 
-Этот roadmap — **инженерная программа перестройки SlavikAI**. Он задаёт объём, зависимости и порядок возможностей, но не очередь и не статусы. Канонические документы: [организационная модель](docs/team/TEAM.md), [единая очередь](docs/team/queue.yaml), [рабочее соглашение Muse](slavikai-how-to-work-with-muse.md), проекция [STATE.md](STATE.md) и данный roadmap. Правило: один тикет → одна ветка → один PR → `make check` → CI → независимое review по [dev_workflow](docs/workflow/dev_workflow.md#ci-и-review) → **ручной fast-forward merge Muse** после всех гейтов. Независимые тикеты могут выполняться параллельно в разрешённых worktrees; один активный тикет на worktree. **GitHub auto-merge не включать.**
+Этот roadmap — **инженерная программа перестройки SlavikAI**. Он задаёт объём и намеренный порядок возможностей, но не очередь и не статусы. **Исполняемые зависимости и порядок старта живут только в `docs/team/queue.yaml`**: если этот roadmap и очередь расходятся, для claim и merge действует очередь, а расхождение — дефект, который исправляет Buffy. Канонические документы: [организационная модель](docs/team/TEAM.md), [единая очередь](docs/team/queue.yaml), [рабочее соглашение Muse](slavikai-how-to-work-with-muse.md), проекция [STATE.md](STATE.md) и данный roadmap. Правило: один тикет → одна ветка → один PR → `make check` → CI → независимое review по [dev_workflow](docs/workflow/dev_workflow.md#ci-и-review) → **ручной fast-forward merge Muse** после всех гейтов. Независимые тикеты могут выполняться параллельно в разрешённых worktrees; один активный тикет на worktree. **GitHub auto-merge не включать.**
 
 Этот roadmap **не исходит из предположения, что существующая архитектура `main` правильная**. Существующий код рассматривается только как набор потенциально полезных строительных блоков. Механизм сохраняется лишь тогда, когда у него есть самостоятельная пользовательская capability, реальный production call path и более дешёвый путь к надёжной реализации, чем удаление/замена. Старые документы, предыдущий аудит и target PDF являются источниками гипотез, но не доказательством фактического состояния кода. Именно так должен работать каждый будущий тикет Muse.
 
@@ -438,7 +438,7 @@ semantic dependencies и временные конфликты файлов ра
 
 **E04–E08 — не исполнимые ticket specs до refinement.** Перед соответствующим эпиком Muse доводит каждый до полного шаблона: ЧТО, ЗАЧЕМ, проверенный code touchpoint/unknown, зависимости, scope, steps, delete-vs-wrap, positive/negative/E2E acceptance, postconditions, разрешения/запреты, evidence, `make check`, CI и независимое review по [dev_workflow](docs/workflow/dev_workflow.md#ci-и-review). До уточнения тикет отмечается `NEEDS_REFINEMENT`; `BLOCKED` означает отдельное конкретное препятствие с условием снятия.
 
-Один активный implementation-тикет на разрешённый worktree. После снятия паузы Owner следующий `ready` начинается без отдельного запроса; блокировка одного дерева не останавливает независимый поток. Текущий режим и очередь: [queue.yaml](docs/team/queue.yaml) и [STATE](STATE.md).
+Один активный implementation-тикет на разрешённый worktree. После снятия паузы Owner следующий `ready` начинается без отдельного запроса — но только через опубликованный claim-ref (`docs/team/QUEUE.md` §6); блокировка одного дерева не останавливает независимый поток. Тикет закрывается после merge через отдельный close PR. Текущий режим и очередь: [queue.yaml](docs/team/queue.yaml) и [STATE](STATE.md).
 
 ### Streams: зависимости, не текущие поручения
 

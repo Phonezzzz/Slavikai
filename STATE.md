@@ -3,43 +3,45 @@
 **Это проекция, а не источник.** Единственный источник очереди, зависимостей, назначений,
 режима и блокеров — [`docs/team/queue.yaml`](docs/team/queue.yaml). Файл генерируется
 командой `python scripts/team/queue.py write`; ручные правки запрещены и ломают
-`make check-contracts`. Факты о коде (PR, checks, reviews, merge SHA) живут только в GitHub
+`queue-check` внутри `make check` (и `make git-check` при merge). Сверяется только блок между
+маркерами `team-queue`. Факты о коде (PR, checks, reviews, merge SHA) живут только в GitHub
 и здесь не дублируются.
 
 Модель команды, полномочия и порядок решений — [docs/team/TEAM.md](docs/team/TEAM.md).
 Схема очереди и владение полями — [docs/team/QUEUE.md](docs/team/QUEUE.md).
 
 <!-- team-queue:begin -->
-**Режим:** PAUSED
+**Режим:** PAUSED · ревизия 1
 **Причина:** Решение Owner 2026-12-05: основная разработка на паузе, разрешена организационная реорганизация и проверки.
-**Снятие паузы:** Отдельное распоряжение Owner; см. docs/team/TEAM.md §11 и §16.
+**Снятие паузы:** Отдельное распоряжение Owner после проверки доставки промптов и расписаний; см. docs/team/TEAM.md §11, docs/team/rollout.md.
 **Очередь сверена:** 2026-12-05 · buffy
 
-### Активная работа (3)
-| Тикет | Статус | PR | Worktree | Что мешает |
-|---|---|---|---|---|
-| GOV-TEAM-2026-12-05 | in_review | #220 | Slavikai-freebuff | — |
-| MERGESTORM-212 | in_review | #214 | Slavikai-mergestorm-212-fix | База отстала от origin/main, точного успешного независимого review на текущем HEAD нет. |
-| E05-T03 | in_review | #217 | Slavikai-verification | Нет чистого независимого review на HEAD 8450942; тикет целиком NOT READY (D1 unchanged). |
+### Активная работа (1)
+| Тикет | Статус | PR | Claim | Worktree | Что мешает |
+|---|---|---|---|---|---|
+| E05-T03 | in_review | #217 | legacy | Slavikai-verification | Нет чистого независимого review на HEAD 8450942; тикет целиком NOT READY (D1 unchanged). |
 
 ### Следующие (0)
 Нет `ready` тикетов.
 
-### Блокеры (1)
-- **E03-T10** — Нет чистого независимого review на текущем HEAD b0be1f8; открыты контрактные и live-гейты (A14/PD-002). Снять: review на точном HEAD и закрытие конкретных гейтов; зелёный CI их не заменяет. Решает: owner.
+### Блокеры (2)
+- **E03-T10** — Нет чистого независимого review на текущем HEAD b0be1f8; открыты контрактные и live-гейты (A14/PD-002). Гейт: независимый review текущего HEAD + контрактное evidence. Снять: review на точном HEAD и закрытие конкретных гейтов; зелёный CI их не заменяет. Решает: owner.
+- **MERGESTORM-212** — Дерево Slavikai-mergestorm-212-fix не входит в закрытый список worktrees; база отстала от origin/main, review текущего HEAD нет. Гейт: решение Owner по worktree; после него — JIT rebase и review нового HEAD. Снять: Owner узаконивает дерево или переносит #214 в стрим A; затем claim, rebase, проверки и review. Решает: owner.
 
 ### Ожидают пакета или решения (4)
 - **E05-T02** — Принят как срез; остальной scope требует пакета и проверки зависимостей.
 - **E03-T11** — Пакет отсутствует; статус claim runtime.host_bridge.daemon остаётся partial.
-- **E04-T02** — E04-T01 DONE как архитектурный выбор; T03 покрыт только verifier-срезом #164.
+- **E04-T02** — Prerequisite E04-T01 выполнен (архитектурный выбор Owner 2026-12-03) и потому не входит в depends_on: очередь хранит только тикеты. T03 покрыт лишь verifier-срезом #164.
+  - Блокер: Открытый вопрос Q1 о каноническом backend ждёт Technical Director
+  - Гейт: решение Technical Director
+  - Снять: записанное решение TD по Q1 и полный пакет T02
+  - Решает: td
 - **E05-T04** — Статические срезы не доказывают crash/restart; пакет не готов.
 
 ### Предупреждения
-- worktree `Slavikai-freebuff` отсутствует в закрытом списке AGENTS.md — требуется решение Owner
-- worktree `Slavikai-mergestorm-212-fix` отсутствует в закрытом списке AGENTS.md — требуется решение Owner
 - новые implementation-старты запрещены до распоряжения Owner
 
-Всего тикетов: 8 · in_review: 3 · blocked: 1 · needs_refinement: 3 · paused: 1
+Всего тикетов: 7 · in_review: 1 · blocked: 2 · needs_refinement: 3 · paused: 1
 <!-- team-queue:end -->
 
 ## Как читать
