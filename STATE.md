@@ -18,7 +18,7 @@
 ### Активная работа (3)
 | Тикет | Статус | PR | Worktree | Что мешает |
 |---|---|---|---|---|
-| GOV-TEAM-2026-12-05 | in_review | — | Slavikai-freebuff | — |
+| GOV-TEAM-2026-12-05 | in_review | #220 | Slavikai-freebuff | — |
 | MERGESTORM-212 | in_review | #214 | Slavikai-mergestorm-212-fix | База отстала от origin/main, точного успешного независимого review на текущем HEAD нет. |
 | E05-T03 | in_review | #217 | Slavikai-verification | Нет чистого независимого review на HEAD 8450942; тикет целиком NOT READY (D1 unchanged). |
 

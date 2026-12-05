@@ -52,7 +52,7 @@ tickets:
     depends_on: []
     worktree: Slavikai-freebuff
     branch: gov/team-model-2026-12-05
-    pr: null
+    pr: 220
     merged_sha: null
     refinement: null
     evidence: null
