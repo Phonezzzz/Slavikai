@@ -425,7 +425,7 @@ semantic dependencies и временные конфликты файлов ра
 |---|---:|---|
 | E00 — baseline/docs | 3 | E00-T01 DONE; E00-T02 DONE; E00-T03 DONE |
 | E01 — canonical execution | 9 | E01 T01–T09 DONE (PR #163, main 0f894c6) |
-| E02 — persistent browser | 10 | T01 DONE (PR #166); T02 DONE (PR #167); T03 DONE (PR #180, main f2e94ba); T04 DONE (PR #181, main 30bd0da); T05 DONE (PR #182, main b2a4257); T06 DONE (PR #183, main dd207de; acceptance закрыт PR #188); T07 DONE (PR #186, main 20af69c); T09 DONE (PR #187, main 421314c); T10 DONE (PR #188, main f581132) |
+| E02 — persistent browser | 10 | T01 DONE (PR #166); T02 DONE (PR #167); T03 DONE (PR #180, main f2e94ba); T04 DONE (PR #181, main 30bd0da); T05 DONE (PR #182, main b2a4257); T06 DONE (PR #183, main dd207de; acceptance закрыт PR #188); T07 DONE (PR #186, main 20af69c); T08 DONE (PR #191, main c779bff); T09 DONE (PR #187, main 421314c); T10 DONE (PR #188, main f581132) |
 | E03 — Host Bridge / Desktop Commander | 11 | T01 DONE (PR #193, main 325d2f9); T02 DONE (PR #194, main cd6f0d4); T03 DONE (PR #195, main 8147223); T04 DONE (PR #196, main 2020b81); T05 DONE (PR #198, main 0dd07de); T06 DONE (PR #203, main 658a638); T07 DONE (#208); T08 DONE (#209); T09 DONE (#212, ограниченный профиль); T10 BLOCKED (#213); T11 открыт; SEC-04 DONE (PR #200, main 7ced6826); SEC-03 VERIFY DONE (PR #201, main 5202510) |
 | E04 — workspace/executor | 6 | T01 DONE (архитектурный выбор); T03 verifier-slice DONE (#164); T02–T06 NEEDS_REFINEMENT |
 | E05 — verification/recovery | 7 | T01 DONE (#205); T02 принят частичный срез (#211); T03 T-A merged (#215), полный тикет открыт; T04–T07 NEEDS_REFINEMENT |
@@ -436,7 +436,7 @@ semantic dependencies и временные конфликты файлов ра
 
 **Зависимости (решение владельца 2026-11-24).** DB-06/01/02 — versioned migrations для UI storage — prerequisite для расширения UI storage (FOUNDATION-механизм до появления ценных данных; миграций реальных данных нет — прод не запущен). **DONE: PR #206 MERGED 2026-11-25 (main d2946af)** — versioned migrations для UI storage (`PRAGMA user_version`, ordered atomic steps под `BEGIN IMMEDIATE`, fail-closed на неизвестной схеме; v1 — additive normalization без DROP, v2 — global monotonic `seq` для сообщений; DROP gate — `allow_destructive_reset: bool = False` + env `SLAVIK_UI_STORAGE_ALLOW_DESTRUCTIVE_RESET` (strict `== "true"`)); MEM-01 — delta writes + `to_thread` (append-one-save: 4002 → 3 row changes); coverage 82.81%; 5 раундов Codex review — 6 findings, все закрыты регрессионными тестами; DB-01/02 закрыты механизмом.
 
-**E04–E08 — не исполнимые ticket specs до refinement.** Перед соответствующим эпиком Muse доводит каждый до полного шаблона: ЧТО, ЗАЧЕМ, проверенный code touchpoint/unknown, зависимости, scope, steps, delete-vs-wrap, positive/negative/E2E acceptance, postconditions, разрешения/запреты, evidence, `make check`, CI и независимый Codex review. До этого в `STATE.md` фиксируется `BLOCKED: ROADMAP_REFINEMENT`, в том числе E07-T04 и однострочные E08.
+**E04–E08 — не исполнимые ticket specs до refinement.** Перед соответствующим эпиком Muse доводит каждый до полного шаблона: ЧТО, ЗАЧЕМ, проверенный code touchpoint/unknown, зависимости, scope, steps, delete-vs-wrap, positive/negative/E2E acceptance, postconditions, разрешения/запреты, evidence, `make check`, CI и независимый Codex review. До уточнения тикет отмечается `NEEDS_REFINEMENT`; `BLOCKED` означает отдельное конкретное препятствие с условием снятия.
 
 Один активный implementation-тикет на разрешённый worktree. После снятия паузы Owner следующий разрешённый READY начинается без отдельного запроса; блокировка одного дерева не останавливает независимый поток. Текущий режим и очередь: [STATE → Resume](STATE.md#resume).
 
@@ -454,7 +454,7 @@ semantic dependencies и временные конфликты файлов ра
   T05/T06 → E05-T07 (после E04-T05 и T11-step-9 wiring). Worktree
   `Slavikai-verification`.
 - **E — Workspace Executor:** после решения E04-T01 и refinement E04-T02:
-  T02 → T03 → T04 → T05 → T06. Worktree `Slavikai-workspace` (создать тогда).
+  T02 → T03 → T04 → T05 → T06. Worktree `Slavikai-workspace` (не считать созданным или свободным без подтверждения по workflow).
 - **F — Memory/UI/ops (без отдельного worktree):** read-only работа, E07-T01,
   E08-T08, UI-хвосты — в окнах других стримов.
 
