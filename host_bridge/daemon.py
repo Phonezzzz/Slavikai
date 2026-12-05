@@ -41,21 +41,28 @@ import stat
 import struct
 import threading
 import time
+import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Final
 
+from host_bridge.desktop import DesktopError, HostDesktopService, build_desktop_service
 from host_bridge.diag import HostDiagService
-from host_bridge.effect import EffectEmitter
+from host_bridge.effect import EFFECT_BUILD_FAILED, EFFECT_KINDS, EffectEmitter
 from host_bridge.fs import CancelToken, HostFsService
 from host_bridge.process import HostProcessService, ProcessError, build_process_service
 from host_bridge.protocol import (
     BRIDGE_VERSION,
     CAPABILITIES,
     CAPABILITY_CAPABILITIES,
+    CAPABILITY_DESKTOP_HEALTH,
     CAPABILITY_PING,
+    CAPABILITY_PROCESS_STOP,
     CAPABILITY_VERSION,
+    DESKTOP_CAPABILITIES,
+    DESKTOP_CONTROL_CAPABILITIES,
+    DESKTOP_OBSERVE_CAPABILITIES,
     DIAG_CAPABILITIES,
     FS_CAPABILITIES,
     MAX_FRAME_BYTES,
@@ -158,6 +165,7 @@ class HostBridgeDaemon:
         fs_service: HostFsService | None = None,
         process_service: HostProcessService | None = None,
         diag_service: HostDiagService | None = None,
+        desktop_service: HostDesktopService | None = None,
         capability_deadlines: Mapping[str, float] | None = None,
     ) -> None:
         self._socket_path = socket_path
@@ -206,6 +214,21 @@ class HostBridgeDaemon:
                 daemon_pid=os.getpid(),
             )
         )
+        # Hybrid DesktopBackend (E03-T10): built from the
+        # registry's desktop section by default; injectable
+        # for tests (same pattern as fs/process/diag).
+        # None when the config has no desktop section: the
+        # desktop capabilities are hidden, not degraded.
+        self._desktop_service = (
+            desktop_service
+            if desktop_service is not None
+            else build_desktop_service(
+                self._fs_service.registry,
+                effect_emitter=self._effect_emitter,
+            )
+        )
+        if self._desktop_service is not None:
+            self._desktop_service.bind_effect_emitter(self._effect_emitter)
         self._listener: socket.socket | None = None
         self._socket_identity: tuple[int, int] | None = None
         # Exclusive-ownership lock file (E03-T06): held from start()
@@ -323,6 +346,17 @@ class HostBridgeDaemon:
                 self._process_service.probe()
             except BaseException:
                 pass
+        # Eager desktop health check (E03-T10): when the desktop
+        # section exists, verify the CUL doctor check now, in
+        # this daemon's context. A failure does not stop the
+        # daemon — it hides the desktop capabilities
+        # (fail-closed) and any direct desktop call answers
+        # desktop_unavailable.
+        if self._desktop_service is not None:
+            try:
+                self._desktop_service.probe()
+            except BaseException:
+                pass
 
     def serve_forever(self) -> None:
         if self._listener is None:
@@ -340,6 +374,10 @@ class HostBridgeDaemon:
     def shutdown(self) -> None:
         self._stop.set()
         self._process_service.shutdown()
+        # E03-T10: kill every live CUL subprocess, so a daemon shutdown
+        # cannot orphan a process that keeps sending desktop input.
+        if self._desktop_service is not None:
+            self._desktop_service.shutdown()
         if self._listener is not None:
             self._listener.close()
             self._listener = None
@@ -414,15 +452,24 @@ class HostBridgeDaemon:
                     return
                 if frame is None:
                     return
+                # DOT [FINDING] 2026-12-04 21:48 (P2): decode runs in
+                # its own try — the fallback below answers a
+                # request-bound internal_error, so it may run ONLY
+                # after a successful decode. Decode and dispatch used
+                # to share one try, and the generic arm read
+                # `request.request_id`: a non-BridgeProtocolError from
+                # decode left `request` unbound on the first request
+                # (UnboundLocalError inside the handler, no frame) or
+                # stale on later ones (the previous request's id on
+                # the wire). decode_request happens to raise only
+                # BridgeProtocolError subclasses today (the C json
+                # scanner parses 30000-deep nesting; BridgeRequest has
+                # no __post_init__), but the fallback must not rely on
+                # that assumption.
                 try:
                     request = decode_request(frame)
-                    result = self._dispatch_with_deadline(request)
                 except MalformedRequestError as exc:
                     # peer does not speak the protocol: answer, then close
-                    self._send(conn, encode_error(exc))
-                    return
-                except RequestTimeoutError as exc:
-                    # handler was abandoned; its state is unknown: close
                     self._send(conn, encode_error(exc))
                     return
                 except BridgeProtocolError as exc:
@@ -431,6 +478,62 @@ class HostBridgeDaemon:
                     if not self._send(conn, encode_error(exc)):
                         return
                     continue
+                except Exception:
+                    # No current request exists to bind an answer to,
+                    # so close without a frame — the same discipline as
+                    # an unreadable frame. Answering internal_error
+                    # with a null or stale request_id would make the
+                    # client reject it as malformed_response (wave 17).
+                    # The traceback stays on stderr: an unexpected
+                    # error must stay visible, not silently converted.
+                    traceback.print_exc()
+                    return
+                try:
+                    result = self._dispatch_with_deadline(request)
+                except RequestTimeoutError as exc:
+                    # handler was abandoned; its state is unknown: close
+                    self._send(conn, encode_error(exc))
+                    return
+                except BridgeProtocolError as exc:
+                    # semantic rejection (unknown capability/version/field,
+                    # invalid request ID): framing is intact, stay usable.
+                    # MalformedRequestError cannot come from dispatch
+                    # (only protocol.py raises it), so no arm is lost
+                    # by the split.
+                    if not self._send(conn, encode_error(exc)):
+                        return
+                    continue
+                except Exception:
+                    # Codex #213 wave 18, P2 4804371028 (hardening,
+                    # TAKEN): an unexpected dispatch error used to kill
+                    # the connection thread with NO response frame — and
+                    # the close itself was delayed by the traceback <->
+                    # outcome reference cycle (the makefile fd stays
+                    # open until cyclic GC, and an idle daemon allocates
+                    # nothing), so the client saw request_timeout instead
+                    # of even a clean close. Answer a typed
+                    # internal_error (request-bound — decode succeeded,
+                    # so `request` is the current request), then close:
+                    # the handler's state is unknown after an unexpected
+                    # failure, so the connection is not reused — the
+                    # same discipline as the RequestTimeoutError arm.
+                    # DOT [FINDING] 2026-12-04 21:48 (P2): the message
+                    # is stable — no exception text on the wire (a file
+                    # error's text can carry an absolute host path).
+                    # The traceback is still printed to stderr.
+                    traceback.print_exc()
+                    if not self._send(
+                        conn,
+                        encode_error(
+                            BridgeProtocolError(
+                                "internal_error",
+                                "dispatch failed",
+                                request_id=request.request_id,
+                            )
+                        ),
+                    ):
+                        return
+                    return
                 payload = encode_success(result, request.request_id)
                 if len(payload) - 1 > MAX_FRAME_BYTES:
                     # Backstop: handlers budget their own output, but a
@@ -481,6 +584,7 @@ class HostBridgeDaemon:
         worker.join(deadline)
         if worker.is_alive():
             token.cancel()
+            self._stop_stuck_desktop_run(request, token)
             raise RequestTimeoutError(request_id=request.request_id)
         error = outcome.get("error")
         if isinstance(error, BaseException):
@@ -492,6 +596,233 @@ class HostBridgeDaemon:
                 "dispatch returned no result",
                 request_id=request.request_id,
             )
+        return result
+
+    def _stop_stuck_desktop_run(
+        self, request: BridgeRequest, token: CancelToken | None = None
+    ) -> None:
+        """Best-effort STOP of a desktop run whose handler overran its deadline.
+
+        Codex #213 wave 14, P2 4792460314 (class 3, finding B; backstop
+        E6): a daemon timeout only cancelled the token and abandoned
+        the worker — when the worker was blocked in a check-free zone
+        (the stdin write), it never returned, _record_cancelled_call
+        never ran, the run was never marked stopped, and the next
+        control call wedged forever on the unbounded tx-lock. Stopping
+        the run here kills the backend's process tree (the blocked
+        write then fails with EPIPE and the worker exits, releasing
+        the locks), and marks the run stopped so the next control call
+        answers run_stopped instead of hanging. Only for desktop
+        capabilities, only on the overrun path; never raises — the
+        timeout error is the answer either way. The unbounded tx-lock
+        wait itself is unchanged (a recorded separate decision).
+
+        Codex #213 wave 15, P2 4799999757 (precision): health is
+        excluded outright (a read-only diagnostic on the doctor
+        backend, which cancels itself through its own token +
+        finally), and for the rest the run is stopped only when the
+        timed-out work was executing on that run's own backend
+        (stop_run_if_backend_stuck) — an overrun inside the
+        availability probe that runs before the handler never stops
+        the run. DOT [FINDING] P2 2026-12-04 15:43 (residual of
+        wave 15 F4): busyness is not the link — the timed-out
+        request's token is passed through, and the run is stopped
+        only when THAT token is still in flight on the run's own
+        backend. A probe overrun, or a lock wait, while the run's
+        backend is busy with someone else's call leaves the run
+        alone.
+        """
+        if request.capability not in DESKTOP_CAPABILITIES:
+            return
+        # Codex #213 wave 15, P2 4799999757: a health timeout must
+        # never stop a run — health is a read-only diagnostic on the
+        # separate doctor backend, and the probe cancels itself
+        # through its own token + finally. Stopping the attributed
+        # run would kill a healthy backend and set a stop-mark for a
+        # timeout the run had nothing to do with.
+        if request.capability == CAPABILITY_DESKTOP_HEALTH:
+            return
+        service = self._desktop_service
+        if service is None:
+            return
+        try:
+            # Precision (same finding, DOT residual 2026-12-04): stop
+            # the run only when the timed-out work was executing on
+            # that run's own backend — the timed-out request's token
+            # still in flight there (mid-call, including the
+            # _kill_tree tail). An overrun inside the
+            # _desktop_availability probe — which runs before the
+            # handler for every desktop capability — leaves the run
+            # alone: the probe's token is in flight on the doctor
+            # backend, never on the run backend, and the probe stops
+            # itself. A run backend busy with someone else's call is
+            # left alone too.
+            service.stop_run_if_backend_stuck(request.principal_id, request.run_id, token)
+        except Exception:  # noqa: BLE001 - best-effort backstop, never masks the timeout
+            pass
+
+    def _desktop_availability(self, token: CancelToken | None = None) -> tuple[bool, bool]:
+        """(observe_available, control_available) for the desktop service.
+
+        The service exposes split readiness via
+        ``is_observe_available`` / ``is_control_available``
+        (E03-T10 Codex fix-pass; computed in
+        ``host_bridge/desktop.py`` from the doctor readiness
+        flags). A service without the split methods falls back
+        to the single ``is_available()`` bool for both families,
+        preserving the old hide-everything behaviour.
+
+        ``token`` bounds the doctor probe (Codex #213 wave 12,
+        P2 4790338034): the availability check runs BEFORE the
+        handler, so a token-less probe could spend up to 30 s
+        spawn + 60 s doctor against a 30 s observe deadline
+        before the handler even started. The legacy fallback
+        stays token-less on purpose: a service old enough to
+        lack the split methods predates the token parameter, and
+        the real service always takes the split path.
+        """
+        service = self._desktop_service
+        if service is None:
+            return False, False
+        observe_fn = getattr(service, "is_observe_available", None)
+        control_fn = getattr(service, "is_control_available", None)
+        if callable(observe_fn) and callable(control_fn):
+            try:
+                return bool(observe_fn(token=token)), bool(control_fn(token=token))
+            except Exception:  # noqa: BLE001 - fall back to the single bool
+                pass
+        available = service.is_available()
+        return available, available
+
+    def _process_stop(self, request: BridgeRequest, token: CancelToken) -> dict[str, object]:
+        """Run-scoped STOP (E03-T10 §4.4) as one accounted operation.
+
+        The desktop backend used to be stopped BEFORE the
+        process-service checks, so a STOP could mutate the
+        desktop and still answer without an effect: with no
+        profiles the bare ``desktop_stop`` result carried no
+        effect block (the recorder stored a real mutation as
+        ``unknown``), and with a failed enforcement probe the
+        ``process_unavailable`` error was classified
+        ``no_effect`` even though the desktop was already
+        stopped. Now no desktop mutation happens before the
+        final response is decided, and every path that does
+        stop the desktop returns a ``process.stop`` effect:
+        - no profiles: the daemon emits the effect itself
+          (frame-budgeted BEFORE the mutation, owner
+          condition 5); a stop with no live backend still sets
+          the stopped mark (the STOP is real), so the daemon
+          returns the effect it projected for the STOP instead
+          of discarding it as an unknown capability.
+        - probe failed: the whole STOP is refused before any
+          mutation, so ``process_unavailable`` truthfully
+          means ``no_effect``.
+        - profiles + probe OK: the process service stops
+          first (its refusals happen before the desktop is
+          touched) and emits the effect; the desktop stop
+          then rides on the same answer, best-effort and
+          never masking the process answer, annotated into
+          the effect as ``desktop_stopped``.
+
+        One validated target (Codex #213 wave 2, P1 4765426173):
+        ``params.run_id`` is required (a string of 1..256
+        characters, like ``_stop_run`` enforces) and, when the
+        envelope carries a run_id, it must match it — otherwise
+        the process service would stop one run's processes (it
+        keys on params.run_id) while the desktop stop killed
+        another run's backend (it used the envelope run_id).
+        The target is computed BEFORE any mutation and used
+        everywhere: the projection, the process-service call and
+        the desktop stop. A mismatch is ``binding_mismatch``;
+        a missing/malformed params.run_id is ``invalid_params``.
+        """
+        # One validated target for BOTH stops (see the docstring):
+        # params.run_id is the target; the envelope run_id, when
+        # present, must agree with it. Validated before any
+        # mutation, so a refusal never stops half a run.
+        target_run_id = request.params.get("run_id")
+        if not isinstance(target_run_id, str) or not 1 <= len(target_run_id) <= 256:
+            raise ProcessError(
+                "invalid_params",
+                "params.run_id must be a string of 1..256 characters",
+                request_id=request.request_id,
+            )
+        if request.run_id is not None and request.run_id != target_run_id:
+            raise ProcessError(
+                "binding_mismatch",
+                f"envelope run_id {request.run_id!r} does not match "
+                f"params.run_id {target_run_id!r}",
+                request_id=request.request_id,
+            )
+        if not self._process_service.has_profiles():
+            if self._desktop_service is None:
+                raise UnknownCapabilityError(request.capability, request_id=request.request_id)
+            projection = self._effect_emitter.build_projection(
+                kind=EFFECT_KINDS[CAPABILITY_PROCESS_STOP],
+                principal_id=request.principal_id,
+                run_id=target_run_id,
+                fields={
+                    "run_id": target_run_id,
+                    "processes": [],
+                    "all_final": True,
+                    "desktop_stopped": True,
+                },
+            )
+            projected_result: dict[str, object] = {
+                "run_id": target_run_id,
+                "desktop": {"stopped": True},
+                "effect": projection,
+            }
+            if not self._effect_emitter.frame_fits(projected_result, request.request_id):
+                raise ProcessError(
+                    EFFECT_BUILD_FAILED,
+                    "effect does not fit the response frame budget",
+                    request_id=request.request_id,
+                )
+            desktop_stop = self._desktop_service.stop_run(request.principal_id, target_run_id)
+            if desktop_stop is None:
+                # No live backend — but stop_run still set the stopped
+                # mark before returning None, so the STOP is real: the
+                # run can no longer dispatch desktop input. The
+                # prepared projection already budgets the effect, so
+                # return it finalized instead of discarding the STOP
+                # as an unknown capability (Codex #213 wave 5, P1
+                # 4780801576).
+                result = dict(projected_result)
+                result["effect"] = self._effect_emitter.finalize(projection)
+                return result
+            result = dict(desktop_stop)
+            result["effect"] = self._effect_emitter.finalize(projection)
+            return result
+        if not self._process_service.is_available():
+            raise ProcessError(
+                "process_unavailable",
+                "process execution is unavailable: the enforcement probe failed",
+                request_id=request.request_id,
+            )
+        result = self._process_service.handle(
+            request.capability,
+            request.params,
+            request.request_id,
+            token,
+            principal_id=request.principal_id,
+            run_id=target_run_id,
+        )
+        if self._desktop_service is not None:
+            try:
+                desktop_stop = self._desktop_service.stop_run(request.principal_id, target_run_id)
+            except Exception:  # noqa: BLE001 - best-effort, never masks the answer
+                desktop_stop = None
+            if desktop_stop is not None:
+                result["desktop"] = {"stopped": True}
+                effect = result.get("effect")
+                if isinstance(effect, dict):
+                    # The finalized effect already reserved far
+                    # more frame budget than this flag needs
+                    # (the process.stop projection budgets 64
+                    # placeholder process entries), so annotating
+                    # it cannot overflow the response frame.
+                    effect["desktop_stopped"] = True
         return result
 
     def _dispatch(self, request: BridgeRequest, token: CancelToken) -> dict[str, object]:
@@ -509,6 +840,28 @@ class HostBridgeDaemon:
                 # the enforcement probe failed (or no profiles exist),
                 # the client must not see them at all.
                 capabilities = [c for c in capabilities if c not in PROCESS_CAPABILITIES]
+            if self._desktop_service is None:
+                # Desktop capabilities are hidden, not degraded:
+                # when the desktop section is absent, the client
+                # must not see them at all.
+                capabilities = [c for c in capabilities if c not in DESKTOP_CAPABILITIES]
+            else:
+                # Observe/control readiness is tracked separately
+                # (E03-T10 Codex fix-pass): a control-only blocker
+                # (input, GNOME control extension) hides the
+                # control family but leaves the observe family —
+                # and a separately granted sensitive-read grant —
+                # usable. Each family is hidden only when its own
+                # readiness fails.
+                observe_available, control_available = self._desktop_availability(token)
+                if not observe_available:
+                    capabilities = [
+                        c for c in capabilities if c not in DESKTOP_OBSERVE_CAPABILITIES
+                    ]
+                if not control_available:
+                    capabilities = [
+                        c for c in capabilities if c not in DESKTOP_CONTROL_CAPABILITIES
+                    ]
             return {
                 "capabilities": capabilities,
                 "roots": self._fs_service.roots_description(),
@@ -525,6 +878,11 @@ class HostBridgeDaemon:
                 run_id=request.run_id,
             )
         if request.capability in PROCESS_CAPABILITIES:
+            if request.capability == CAPABILITY_PROCESS_STOP:
+                # Run-scoped STOP (E03-T10 §4.4): one accounted
+                # operation — the process stop and the desktop
+                # stop share a single effect (see _process_stop).
+                return self._process_stop(request, token)
             if not self._process_service.has_profiles():
                 # No profiles configured: the process API does not
                 # exist on this daemon at all — it is unknown, not
@@ -563,5 +921,39 @@ class HostBridgeDaemon:
                 request.request_id,
                 token,
                 principal_id=request.principal_id,
+            )
+        if request.capability in DESKTOP_CAPABILITIES:
+            # Hybrid DesktopBackend (E03-T10): unconfigured
+            # means the capability does not exist (unknown, not
+            # unavailable — same discipline as the process
+            # branch); configured but not ready means a typed
+            # desktop_unavailable, never a degraded answer.
+            # Readiness is per-family (observe vs control): a
+            # control-only blocker refuses control calls but
+            # leaves observe (and health, the diagnostic that
+            # reports the blocker) usable.
+            if self._desktop_service is None:
+                raise UnknownCapabilityError(request.capability, request_id=request.request_id)
+            observe_available, control_available = self._desktop_availability(token)
+            if request.capability in DESKTOP_CONTROL_CAPABILITIES:
+                if not control_available:
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "desktop control is unavailable: the CUL doctor check failed",
+                        request_id=request.request_id,
+                    )
+            elif not observe_available:
+                raise DesktopError(
+                    "desktop_unavailable",
+                    "desktop observe is unavailable: the CUL doctor check failed",
+                    request_id=request.request_id,
+                )
+            return self._desktop_service.handle(
+                request.capability,
+                request.params,
+                request.request_id,
+                token,
+                principal_id=request.principal_id,
+                run_id=request.run_id,
             )
         raise UnknownCapabilityError(request.capability, request_id=request.request_id)

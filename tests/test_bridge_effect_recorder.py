@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from core.bridge_effect_recorder import (
+    DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES,
     OBSERVATION_SOURCE_BINDER,
     OBSERVATION_SOURCE_MANUAL,
     OBSERVATION_SOURCE_POLL_LOOP,
@@ -352,6 +353,149 @@ def test_error_classification_table(
         message=f"{code} happened",
     )
     assert outcome.outcome == expected, code
+
+
+# --- Codex #213 fix-pass (wave 2, P2 4765426197 / 4765426201, one finding
+# posted twice): desktop pre-dispatch refusals are no_effect ---
+
+
+@pytest.mark.parametrize("code", sorted(DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES))
+def test_desktop_pre_dispatch_refusal_is_no_effect(
+    recorder: BridgeEffectRecorder, code: str
+) -> None:
+    """Every code in the desktop pre-dispatch set, on a control
+    capability, proves no input was sent: each of its raise sites
+    runs before any backend call capable of sending input."""
+    outcome = recorder.record_error(
+        capability="host.desktop.type_text_focused",
+        request_id=f"req-{code}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "no_effect", code
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "denied",
+        "route_not_portal",
+        "route_not_atspi",
+        "backend_error",
+        "unverified",
+        "request_timeout",
+        "internal_error",
+        "desktop_unavailable",
+        # Codex #213 wave 4, P2 4780436813: window_not_focused is raised
+        # by the post-click screenshot in visual-only click_at, AFTER
+        # the portal click was sent — it is not a pre-dispatch code.
+        "window_not_focused",
+    ],
+)
+def test_desktop_post_dispatch_error_stays_unknown(
+    recorder: BridgeEffectRecorder, code: str
+) -> None:
+    """Post-dispatch codes stay unknown even on a control capability:
+    the input may already have been sent (denied/route checks run
+    after the call; desktop_unavailable is raised by cul_mcp._call
+    after the request was written, when the subprocess dies waiting
+    for the reply)."""
+    outcome = recorder.record_error(
+        capability="host.desktop.type_text_focused",
+        request_id=f"req-post-{code}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "unknown", code
+
+
+@pytest.mark.parametrize("code", ["not_allowlisted", "password_field", "stale_snapshot"])
+def test_desktop_pre_dispatch_code_on_other_capability_stays_unknown(
+    recorder: BridgeEffectRecorder, code: str
+) -> None:
+    """The pre-dispatch set is capability-aware: the same code on a
+    non-desktop capability proves nothing about that handler."""
+    outcome = recorder.record_error(
+        capability="host.fs.write",
+        request_id=f"req-other-{code}",
+        principal_id=_OWNER,
+        run_id=None,
+        params={"root_id": "work", "path": "a.txt"},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "unknown", code
+
+
+@pytest.mark.parametrize(
+    "capability",
+    [
+        "host.desktop.observe",
+        "host.desktop.list_windows",
+        "host.desktop.focused_window",
+        "host.desktop.screenshot",
+        "host.desktop.health",
+    ],
+)
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Codex #213 wave 8, P2 4783631577: these read failures were
+        # classified unknown even though the observe handler sends no
+        # input by contract (and already classifies as no_effect on
+        # success without effect).
+        "window_not_focused",
+        "screenshot_failed",
+        "window_mismatch",
+        # Adjudicated boundary (same finding): even a timeout, a dead
+        # backend or an unavailable indicator cannot have mutated —
+        # the observe handler never dispatches input, so the error
+        # proves no effect whatever the code.
+        "request_timeout",
+        "desktop_unavailable",
+        "indicator_unavailable",
+    ],
+)
+def test_desktop_observe_error_is_no_effect(
+    recorder: BridgeEffectRecorder, capability: str, code: str
+) -> None:
+    """Any error on an observe capability is no_effect: the handler is
+    read-only by construction, so no code — not even a timeout — can
+    hide a desktop mutation."""
+    outcome = recorder.record_error(
+        capability=capability,
+        request_id=f"req-obs-{capability}-{code}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "no_effect", (capability, code)
+
+
+@pytest.mark.parametrize("code", ["window_not_focused", "screenshot_failed", "window_mismatch"])
+def test_desktop_observe_error_code_on_other_capability_stays_unknown(
+    recorder: BridgeEffectRecorder, code: str
+) -> None:
+    """The observe branch is capability-scoped too: the same code on a
+    non-desktop capability proves nothing about that handler."""
+    outcome = recorder.record_error(
+        capability="host.fs.write",
+        request_id=f"req-obs-other-{code}",
+        principal_id=_OWNER,
+        run_id=None,
+        params={"root_id": "work", "path": "a.txt"},
+        code=code,
+        message=f"{code} happened",
+    )
+    assert outcome.outcome == "unknown", code
 
 
 def test_unknown_write_id_retry_is_unknown(recorder: BridgeEffectRecorder) -> None:
@@ -933,3 +1077,441 @@ def test_long_dest_path_survives_sanitize_as_preview(recorder: BridgeEffectRecor
     assert isinstance(kept, str)
     assert kept.startswith("nested/nested/nested")
     assert kept.endswith("…[truncated]")
+
+
+# --- E03-T10 Codex fix-pass (P2): record the actual desktop-read scope ---
+# --- focused_window / list_windows / observe result metadata + both
+# --- full-capture flags on screenshot.
+
+
+def _window(
+    window_id: int,
+    app_id: str | None = "org.gnome.TextEditor",
+    *,
+    title: str = "Secret doc title",
+) -> dict[str, object]:
+    return {
+        "window_id": window_id,
+        "app_id": app_id,
+        "title": title,
+        "bounds": {"x": 0, "y": 0, "width": 800, "height": 600},
+        "client_type": "wayland",
+        "backend": "cul",
+        "focused": window_id == 3,
+        "hidden": False,
+        "pid": 1234,
+        "wm_class": "text-editor",
+    }
+
+
+def _stored_params(recorder: BridgeEffectRecorder, seq: int) -> dict[str, object]:
+    record = recorder._store.get_record(seq)
+    assert record is not None
+    params = record["params"]
+    assert isinstance(params, dict)
+    return params
+
+
+def test_screenshot_projection_keeps_both_full_capture_flags(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.screenshot",
+        request_id="req-shot-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 7, "full_screen": True},
+        result={
+            "screenshot": {
+                "screenshot_id": "shot-1",
+                "width": 1280,
+                "height": 720,
+                "coordinate_width": 2560,
+                "coordinate_height": 1440,
+                "scale": 0.5,
+                "source": "xdg-desktop-portal",
+                "bytes": 1234,
+                "sha256": "a" * 64,
+                "root_id": "work",
+                "path": "shots/shot-1",
+                "target_window_id": 7,
+                "cropped_to_window": False,
+            },
+            "cropped_to_window": False,
+            "source": "xdg-desktop-portal",
+        },
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    # Both spellings of the full-capture flag are request metadata: a
+    # full-desktop capture with a window_id must not look window-targeted.
+    assert params["window_id"] == 7
+    assert params["full_screen"] is True
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["screenshot_id"] == "shot-1"
+    assert result["target_window_id"] == 7
+    assert result["cropped_to_window"] is False
+
+
+def test_screenshot_full_desktop_flag_still_projected(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.screenshot",
+        request_id="req-shot-2",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"full_desktop": True},
+        result={
+            "screenshot": {
+                "screenshot_id": "shot-2",
+                "source": "xdg-desktop-portal",
+                "target_window_id": None,
+                "cropped_to_window": False,
+            },
+            "cropped_to_window": False,
+            "source": "xdg-desktop-portal",
+        },
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    assert params["full_desktop"] is True
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["target_window_id"] is None
+
+
+def test_focused_window_records_actual_window_without_title(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.focused_window",
+        request_id="req-fw-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"window": _window(3)},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["window_id"] == 3
+    assert result["app_id"] == "org.gnome.TextEditor"
+    assert result["focused"] is True
+    assert result["client_type"] == "wayland"
+    assert json.dumps(params).find("Secret doc title") == -1
+
+
+def test_focused_window_none_records_no_window(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.focused_window",
+        request_id="req-fw-2",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"window": None},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["window_id"] is None
+
+
+def test_list_windows_records_bounded_window_list_without_titles(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    windows = [_window(i, app_id=f"org.example.App{i}") for i in range(1, 41)]
+    outcome = recorder.record_success(
+        capability="host.desktop.list_windows",
+        request_id="req-lw-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"windows": windows},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["window_count"] == 40
+    listed = result["windows"]
+    assert isinstance(listed, list)
+    assert len(listed) == 32
+    assert listed[0]["window_id"] == 1
+    assert listed[0]["app_id"] == "org.example.App1"
+    assert json.dumps(params).find("Secret doc title") == -1
+
+
+def test_list_windows_records_actual_total_and_truncated(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    # Codex #213 wave 4, P2 4780436829: the handler pages at 32 windows
+    # and reports the real total in result["count"] + result["truncated"],
+    # but the projection stored window_count = len(page) (32 for 100
+    # windows) and dropped both fields. The read-audit must record what
+    # the answer actually disclosed.
+    windows = [_window(i, app_id=f"org.example.App{i}") for i in range(1, 33)]
+    outcome = recorder.record_success(
+        capability="host.desktop.list_windows",
+        request_id="req-lw-2",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"windows": windows, "count": 100, "truncated": True},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["window_count"] == 100
+    assert result["truncated"] is True
+    listed = result["windows"]
+    assert isinstance(listed, list)
+    assert len(listed) == 32
+
+
+def test_observe_records_actual_window_and_tree_size_without_content(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    outcome = recorder.record_success(
+        capability="host.desktop.observe",
+        request_id="req-obs-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 3},
+        result={
+            "snapshot_id": "snap-1",
+            "app_id": "org.gnome.TextEditor",
+            "window": _window(3),
+            "nodes": [
+                {
+                    "index": 0,
+                    "role": "text box",
+                    "name": "Secret field name",
+                    "text": "TOP-SECRET-TEXT",
+                    "value": "TOP-SECRET-VALUE",
+                }
+            ],
+            "node_count": 1,
+            "truncated": False,
+            "has_tree": True,
+            "tree_scoped": True,
+            "backend": "cul",
+            "screenshot": {
+                "screenshot_id": "shot-9",
+                "source": "xdg-desktop-portal",
+                "target_window_id": 3,
+            },
+        },
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    assert params["window_id"] == 3
+    result = params.get("result")
+    assert isinstance(result, dict)
+    assert result["snapshot_id"] == "snap-1"
+    assert result["app_id"] == "org.gnome.TextEditor"
+    assert result["window_id"] == 3
+    assert result["node_count"] == 1
+    assert result["truncated"] is False
+    assert result["screenshot_id"] == "shot-9"
+    stored = json.dumps(params)
+    assert stored.find("Secret field name") == -1
+    assert stored.find("TOP-SECRET-TEXT") == -1
+    assert stored.find("TOP-SECRET-VALUE") == -1
+    assert stored.find("Secret doc title") == -1
+
+
+# --- host.desktop.health result metadata (Codex #213 wave 7, P2 4782114079).
+
+
+def _health_observation(
+    *,
+    op: str = "host.desktop.click_at",
+    run_id: str = "run-1",
+    app_id: str | None = "org.gnome.TextEditor",
+    window_id: int | None = 1,
+    snapshot_id: str | None = "snap-9",
+    error: str | None = None,
+) -> dict[str, object]:
+    observed: dict[str, object] = {
+        "window_id": window_id,
+        "app_id": app_id,
+        "focused": True,
+        "snapshot_id": snapshot_id,
+    }
+    if error is not None:
+        observed["error"] = error
+    return {
+        "op": op,
+        "principal_id": _OWNER,
+        "run_id": run_id,
+        "window_id": window_id,
+        "app_id": app_id,
+        "observed": observed,
+        "at": "2026-12-03T00:00:00+00:00",
+    }
+
+
+def test_health_records_unverified_observations_without_error_text(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    # Codex #213 wave 7, P2 4782114079: health() discloses up to eight
+    # unverified observations (run/app/window + snapshot metadata) and
+    # the read-audit must record which apps and windows were disclosed
+    # — like the other four desktop reads. observed.error is arbitrary
+    # exception text and must never enter the journal; `at` and
+    # principal_id already live in the call record and are not duplicated.
+    outcome = recorder.record_success(
+        capability="host.desktop.health",
+        request_id="req-health-1",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={
+            "available": True,
+            "unverified_observations": [
+                _health_observation(),
+                _health_observation(
+                    op="host.desktop.press_key",
+                    run_id="run-2",
+                    window_id=2,
+                    snapshot_id=None,
+                    error="SECRET-EXC-TEXT",
+                ),
+            ],
+        },
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    observations = result["observations"]
+    assert isinstance(observations, list)
+    assert observations == [
+        {
+            "op": "host.desktop.click_at",
+            "run_id": "run-1",
+            "app_id": "org.gnome.TextEditor",
+            "window_id": 1,
+            "snapshot_id": "snap-9",
+        },
+        {
+            "op": "host.desktop.press_key",
+            "run_id": "run-2",
+            "app_id": "org.gnome.TextEditor",
+            "window_id": 2,
+        },
+    ]
+    stored = json.dumps(params)
+    assert stored.find("SECRET-EXC-TEXT") == -1
+
+
+def test_health_with_no_observations_records_nothing(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    # Codex #213 wave 7, P2 4782114079: the file's own empty -> None
+    # convention (as in observe) — a health answer with no observations
+    # discloses nothing to audit.
+    outcome = recorder.record_success(
+        capability="host.desktop.health",
+        request_id="req-health-2",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"available": True, "unverified_observations": []},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    assert params.get("result") is None
+
+
+def test_health_observations_capped_at_eight(
+    recorder: BridgeEffectRecorder,
+) -> None:
+    # Codex #213 wave 7, P2 4782114079: the projection caps at 8, matching
+    # health()'s own cap on the records it returns.
+    observations = [_health_observation(run_id=f"run-{i}", window_id=i) for i in range(10)]
+    outcome = recorder.record_success(
+        capability="host.desktop.health",
+        request_id="req-health-3",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={},
+        result={"available": True, "unverified_observations": observations},
+    )
+    assert outcome.outcome == "no_effect"
+    params = _stored_params(recorder, outcome.seq or 0)
+    result = params.get("result")
+    assert isinstance(result, dict)
+    projected = result["observations"]
+    assert isinstance(projected, list)
+    assert len(projected) == 8
+    assert projected[0]["run_id"] == "run-0"
+    assert projected[7]["run_id"] == "run-7"
+
+
+@pytest.mark.parametrize(
+    "capability",
+    [
+        "host.desktop.click_at",
+        "host.desktop.type_text_focused",
+        "host.desktop.press_key",
+    ],
+)
+def test_truncated_tree_is_no_effect_on_control_capabilities(
+    recorder: BridgeEffectRecorder, capability: str
+) -> None:
+    """Codex #213 wave 10, P2 4786068885: truncated_tree is raised
+    strictly pre-dispatch (after _pre_dispatch reads, before any
+    backend input call) by _require_complete_tree on exactly these
+    three handlers — a fail-closed refusal that proves no effect, so
+    it belongs in DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES instead of
+    being journaled as unknown."""
+    outcome = recorder.record_error(
+        capability=capability,
+        request_id=f"req-truncated-{capability}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code="truncated_tree",
+        message="truncated_tree happened",
+    )
+    assert outcome.outcome == "no_effect", capability
+
+
+@pytest.mark.parametrize(
+    "capability",
+    [
+        "host.desktop.activate_window",
+        "host.desktop.click",
+        "host.desktop.click_at",
+        "host.desktop.set_text",
+        "host.desktop.type_text_focused",
+        "host.desktop.press_key",
+    ],
+)
+def test_tree_not_scoped_is_no_effect_on_control_capabilities(
+    recorder: BridgeEffectRecorder, capability: str
+) -> None:
+    """Codex #213 wave 11, P1 4787993784: tree_not_scoped is raised
+    strictly pre-dispatch (in _pre_dispatch itself, after the fresh
+    tree read, before any backend input call) on all six control
+    branches — a fail-closed refusal that proves no effect, so it
+    belongs in DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES instead of being
+    journaled as unknown."""
+    outcome = recorder.record_error(
+        capability=capability,
+        request_id=f"req-unscoped-{capability}",
+        principal_id=_OWNER,
+        run_id="run-1",
+        params={"window_id": 1},
+        code="tree_not_scoped",
+        message="tree_not_scoped happened",
+    )
+    assert outcome.outcome == "no_effect", capability

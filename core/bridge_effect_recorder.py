@@ -19,10 +19,14 @@ of the third case):
   Fail-closed: anything not proven ``no_effect`` is ``unknown``.
 
 Classification rules are checked handler-by-handler against
-``host_bridge/fs.py`` and ``host_bridge/process.py`` on main
-``67c4e81`` — a code is ``no_effect`` only when its handler
+``host_bridge/fs.py``, ``host_bridge/process.py`` and (E03-T10)
+``host_bridge/desktop.py`` on main ``67c4e81`` — a code is
+``no_effect`` only when its handler
 raises it before any publish syscall / spawn / signal. The table
-is exhaustive by construction: an unlisted code is ``unknown``.
+is exhaustive by construction: an unlisted code is ``unknown`` —
+except for the capability-aware desktop pre-dispatch table
+(``DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES`` below), which applies
+only to desktop control capabilities.
 
 Two retry rules (rev. 2 §1) need the message, not just the code:
 the daemon raises ``invalid_params`` with the message
@@ -64,6 +68,7 @@ from typing import Final, cast
 
 from core.bridge_effect_store import BridgeEffectStore
 from host_bridge.effect import EFFECT_KINDS, validate_effect_shape
+from host_bridge.protocol import DESKTOP_CONTROL_CAPABILITIES, DESKTOP_OBSERVE_CAPABILITIES
 from shared.models import JSONValue
 from shared.sanitize import sanitize_record
 
@@ -77,6 +82,9 @@ OUTCOME_UNKNOWN: Final[str] = "unknown"
 REASON_TIMEOUT: Final[str] = "timeout"
 REASON_TRANSPORT: Final[str] = "transport_error"
 REASON_MISSING_EFFECT: Final[str] = "missing_effect_block"
+# E03-T10: a desktop control call whose input may have been sent but
+# whose effect is unconfirmed (verified=False, no effect block).
+REASON_UNVERIFIED: Final[str] = "unverified"
 REASON_INTERNAL_ERROR: Final[str] = "internal_error"
 REASON_SPAWN_FAILED: Final[str] = "spawn_failed"
 REASON_IO_ERROR: Final[str] = "io_error"
@@ -128,11 +136,104 @@ _NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
         # (owner condition 5): the publish never ran.
         "effect_build_failed",
         # The request never reached a handler: nothing mutated.
+        # (A handler that DID run and mutate must never raise this —
+        # Codex #213 wave 5, P1 4780801576: the no-profiles STOP
+        # used to raise it after setting the stopped mark.)
         "unknown_capability",
         "unsupported_version",
         "malformed_request",
         "frame_too_large",
         "invalid_request_id",
+    }
+)
+
+# Desktop control pre-dispatch refusals (E03-T10, Codex #213 wave 2,
+# P2 4765426197 / 4765426201 — the same finding posted twice): every
+# raise site of each code in host_bridge/desktop.py and
+# host_bridge/cul_mcp.py runs before any backend call capable of
+# sending input, so the refusal proves no effect — but ONLY for a
+# desktop control capability (the same code on another capability
+# proves nothing about that handler). Codes already in
+# _NO_EFFECT_CODES (run_stopped, effect_build_failed) need no entry
+# here. Deliberately EXCLUDED (post-dispatch): denied,
+# route_not_portal, route_not_atspi, backend_error, unverified,
+# request_timeout, internal_error, window_not_focused — and
+# desktop_unavailable, whose
+# cul_mcp._call site raises it AFTER the JSON-RPC request was
+# written (the subprocess exited while waiting for the reply; the
+# tool call may already have executed).
+DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
+    {
+        # handle(): before _dispatch_control; no backend touched.
+        "missing_run_attribution",
+        # _pre_dispatch: run stop -> fresh window -> elevation ->
+        # allowlist -> portal route -> fresh tree; the window
+        # resolution uses backend READ calls only.
+        "not_allowlisted",
+        "elevation_denied",
+        "route_not_guaranteed",
+        # click / click_at / set_text / type_text_focused / press_key:
+        # checked against the fresh pre-dispatch tree, before dispatch.
+        "password_field",
+        # cul_mcp.get_app_state tree enrichment, via _read_app_state
+        # inside _pre_dispatch: an unverified tree never reaches a
+        # control decision.
+        "password_role_unverified",
+        # _check_snapshot / _check_element_identity / _target_node
+        # (click, click_at, set_text): stale ids/elements refused
+        # before dispatch.
+        "stale_snapshot",
+        # _screenshot_meta + click_at geometry binding: the frame is
+        # validated (and the point mapped) before _pre_dispatch.
+        "stale_screenshot",
+        "cropped_screenshot",
+        "out_of_bounds",
+        # type_text_focused / press_key: tree required, checked
+        # after _pre_dispatch reads, before any backend input call.
+        "type_text_requires_tree",
+        "press_key_requires_tree",
+        # _require_complete_tree (click_at / type_text_focused /
+        # press_key): a truncated pre-dispatch tree is refused before
+        # any backend input call (Codex #213 wave 6), so the refusal
+        # proves no effect — it was journaled as unknown (Codex #213
+        # wave 10, P2 4786068885). The code has no post-dispatch raise
+        # site, so the set addition cannot misclassify one.
+        "truncated_tree",
+        # _pre_dispatch tree-scope gate (Codex #213 wave 11, P1
+        # 4787993784): a content tree the backend does not scope to
+        # the requested window is refused before any backend input
+        # call, so the refusal proves no effect — same shape as
+        # truncated_tree above, and the code has no post-dispatch
+        # raise site for it.
+        "tree_not_scoped",
+        # type_text_focused / press_key: no unique focused editable
+        # node (Codex #213 wave 4, P1 4780436819) — refused before
+        # any backend input call, so no effect is proven.
+        "no_focused_element",
+        "ambiguous_focus",
+        # click: no click-equivalent AT-SPI action, refused before
+        # dispatch (CUL would fall through to a pointer click).
+        "no_atspi_action",
+        # press_key Q-KEYS allowlist, checked before _pre_dispatch.
+        "key_not_allowed",
+        # _check_indicator, called in every control op before the
+        # effect projection and the backend dispatch call; the
+        # cul_mcp gdbus sites feed only this check (mid-call
+        # sampling swallows failures).
+        "indicator_unavailable",
+        # _backend_for, before spawn. Idle-backend reaping in the
+        # same section is lifecycle housekeeping, not this call's
+        # effect.
+        "too_many_backends",
+        # Deliberately ABSENT: window_not_focused (Codex #213 wave 4,
+        # P2 4780436813). Its only control-capability source is the
+        # POST-click screenshot in visual-only click_at, AFTER the
+        # portal click was sent — it is not a pre-dispatch code. The
+        # pure screenshot call is a read, not a control capability,
+        # so this set never correctly classified it.
+        # Sweep: raised by _resolve_window inside _pre_dispatch
+        # itself, after backend READ calls only.
+        "window_not_found",
     }
 )
 
@@ -167,8 +268,39 @@ _PARAM_FIELDS: Final[dict[str, tuple[str, ...]]] = {
     "host.process.run": ("profile_id", "timeout_s"),
     "host.process.kill": ("process_id",),
     "host.process.stop": ("run_id",),
+    # E03-T10 (Q-READ-AUDIT): metadata only. `text` is absent from
+    # set_text / type_text_focused on purpose — typed text never
+    # reaches the journal. snapshot_id / screenshot_id are opaque ids;
+    # x/y are coordinates; key is an allowlist key name.
+    "host.desktop.observe": ("app_id", "pid", "window_id", "include_screenshot"),
+    "host.desktop.list_windows": (),
+    "host.desktop.focused_window": (),
+    # Both spellings of the full-capture flag (E03-T10 Codex
+    # fix-pass): screenshot takes either full_desktop or
+    # full_screen, and full_screen=true with a window_id is a
+    # full-desktop capture — projecting only one spelling made it
+    # look like an ordinary window-targeted read.
+    "host.desktop.screenshot": ("window_id", "full_desktop", "full_screen"),
+    "host.desktop.health": (),
+    "host.desktop.activate_window": ("window_id",),
+    "host.desktop.click": ("snapshot_id", "element_index"),
+    "host.desktop.click_at": ("window_id", "screenshot_id", "x", "y"),
+    "host.desktop.set_text": ("snapshot_id", "element_index"),
+    "host.desktop.type_text_focused": ("window_id",),
+    "host.desktop.press_key": ("window_id", "key"),
 }
 _MAX_PARAM_STRING_CHARS: Final[int] = 4096
+# Desktop read-audit (E03-T10 Codex fix-pass): at most this many
+# windows are listed in a list_windows result projection; the full
+# count is always recorded. Window metadata follows
+# WindowInfo.to_audit (id/app/client_type/focused) — titles, pids,
+# bounds and tree content never enter the journal.
+_MAX_RESULT_WINDOWS: Final[int] = 32
+# Cap on the health observations the projection records — the same cap
+# health() itself applies to the records it returns, so the projection
+# can never claim more than the call disclosed.
+_MAX_HEALTH_OBSERVATIONS: Final[int] = 8
+_MAX_RESULT_ID_CHARS: Final[int] = 128
 # sanitize_record's default max_bytes (4 KiB) would truncate a
 # projection with two long paths; the whitelist already bounds
 # the projection (~8.5 KiB worst case), so the regex pass runs
@@ -213,6 +345,9 @@ class BridgeEffectRecorder:
         result: dict[str, object],
     ) -> RecordOutcome:
         effect = result.get("effect")
+        # Desktop reads carry no effect block; their disclosure is
+        # recorded from the result itself (see _project_desktop_result).
+        result_meta = self._project_desktop_result(capability, result)
         if isinstance(effect, dict) and validate_effect_shape(effect) is None:
             expected_kind = EFFECT_KINDS.get(capability)
             if expected_kind is not None and effect.get("kind") == expected_kind:
@@ -228,6 +363,7 @@ class BridgeEffectRecorder:
                     outcome=OUTCOME_EFFECT,
                     error_code=None,
                     unknown_reason=None,
+                    result_meta=result_meta,
                 )
         # No (valid) effect block: the result must prove no
         # mutation happened, or the outcome is unknown.
@@ -244,6 +380,7 @@ class BridgeEffectRecorder:
             outcome=outcome,
             error_code=None,
             unknown_reason=unknown_reason,
+            result_meta=result_meta,
         )
 
     def _classify_success_without_effect(
@@ -297,6 +434,18 @@ class BridgeEffectRecorder:
             # (processes: [], mark_set: true). Its absence is a
             # missing block.
             return OUTCOME_UNKNOWN, REASON_MISSING_EFFECT
+        if capability in DESKTOP_OBSERVE_CAPABILITIES:
+            # Read-only by construction (observe / list / screenshot /
+            # health): the result proves no mutation happened.
+            return OUTCOME_NO_EFFECT, None
+        if capability in DESKTOP_CONTROL_CAPABILITIES:
+            if result.get("verification") == "unverified":
+                # The input may have been sent but the effect is
+                # unconfirmed — unknown, never assumed applied.
+                return OUTCOME_UNKNOWN, REASON_UNVERIFIED
+            # verified=True without an effect is a missing block (a
+            # verified control MUST carry its effect).
+            return OUTCOME_UNKNOWN, REASON_MISSING_EFFECT
         return OUTCOME_UNKNOWN, REASON_MISSING_EFFECT
 
     # -- errors and transport failures --------------------------------------
@@ -323,7 +472,9 @@ class BridgeEffectRecorder:
             # so the typed bridge error is never replaced by a
             # journal error (Codex round 1, finding 3).
             is_retry = True
-        outcome, unknown_reason = self._classify_error(code, message, is_retry=is_retry)
+        outcome, unknown_reason = self._classify_error(
+            code, message, capability=capability, is_retry=is_retry
+        )
         return self._persist(
             capability=capability,
             request_id=request_id,
@@ -366,7 +517,9 @@ class BridgeEffectRecorder:
         )
 
     @staticmethod
-    def _classify_error(code: str, message: str, *, is_retry: bool) -> tuple[str, str | None]:
+    def _classify_error(
+        code: str, message: str, *, capability: str, is_retry: bool
+    ) -> tuple[str, str | None]:
         if code in _RETRY_UNKNOWN_CODES:
             if is_retry:
                 return OUTCOME_UNKNOWN, REASON_PROCESS_NOT_FOUND_RETRY
@@ -374,6 +527,24 @@ class BridgeEffectRecorder:
         if code == "invalid_params" and _UNKNOWN_WRITE_ID_MESSAGE in message and is_retry:
             return OUTCOME_UNKNOWN, REASON_UNKNOWN_WRITE_ID_RETRY
         if code in _NO_EFFECT_CODES:
+            return OUTCOME_NO_EFFECT, None
+        if (
+            capability in DESKTOP_CONTROL_CAPABILITIES
+            and code in DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES
+        ):
+            return OUTCOME_NO_EFFECT, None
+        if capability in DESKTOP_OBSERVE_CAPABILITIES:
+            # Codex #213 wave 8, P2 4783631577: read-only by
+            # construction (mirror of the success path above) — the
+            # observe handler sends no input, so ANY error proves no
+            # effect: the cited read failures (window_not_focused,
+            # screenshot_failed, window_mismatch) as well as a
+            # timeout, a dead backend or an unavailable indicator.
+            # Capability-scoped, NOT a _NO_EFFECT_CODES entry:
+            # window_not_focused on a CONTROL capability is
+            # post-dispatch (post-click screenshot, recorder.py
+            # comment at DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES) and
+            # must stay unknown there.
             return OUTCOME_NO_EFFECT, None
         reason = {
             "request_timeout": REASON_TIMEOUT,
@@ -468,7 +639,179 @@ class BridgeEffectRecorder:
                         process_id = entry.get("process_id")
                         if isinstance(process_id, str):
                             subjects.add(process_id)
+        elif kind in (
+            "desktop.action",
+            "desktop.click",
+            "desktop.type",
+            "desktop.key",
+            "desktop.window",
+        ):
+            window_id = effect.get("window_id")
+            if isinstance(window_id, int):
+                subjects.add(f"window:{window_id}")
         return subjects
+
+    # -- desktop read-audit -------------------------------------------------
+
+    @staticmethod
+    def _window_audit(raw: object) -> dict[str, JSONValue] | None:
+        """Metadata-only window identity (``WindowInfo.to_audit``
+        fields only): no title, pid, bounds or wm_class ever
+        reaches the journal."""
+        if not isinstance(raw, dict):
+            return None
+        window_id = raw.get("window_id")
+        if isinstance(window_id, bool) or not isinstance(window_id, int):
+            return None
+        audit: dict[str, JSONValue] = {"window_id": window_id}
+        app_id = raw.get("app_id")
+        if isinstance(app_id, str):
+            audit["app_id"] = app_id[:_MAX_RESULT_ID_CHARS]
+        focused = raw.get("focused")
+        if isinstance(focused, bool):
+            audit["focused"] = focused
+        client_type = raw.get("client_type")
+        if isinstance(client_type, str):
+            audit["client_type"] = client_type[:_MAX_RESULT_ID_CHARS]
+        return audit
+
+    @classmethod
+    def _project_desktop_result(
+        cls, capability: str, result: dict[str, object]
+    ) -> dict[str, JSONValue] | None:
+        """Bounded metadata of what a desktop READ actually disclosed.
+
+        The params projection only records what was ASKED for; for
+        ``focused_window`` / ``list_windows`` it was empty, and for
+        ``screenshot`` the capture-scope flags alone do not say
+        which window the frame shows. This projection records the
+        resolved window/app ids — never titles, tree names/text,
+        or screenshot bytes — so the read-audit shows the disclosed
+        on-screen content. Non-observe capabilities return None.
+        """
+        if capability == "host.desktop.focused_window":
+            window = result.get("window")
+            if window is None:
+                return {"window_id": None}
+            return cls._window_audit(window)
+        if capability == "host.desktop.list_windows":
+            windows = result.get("windows")
+            if not isinstance(windows, list):
+                return None
+            listed = [
+                audit
+                for item in windows[:_MAX_RESULT_WINDOWS]
+                if (audit := cls._window_audit(item)) is not None
+            ]
+            # Codex #213 wave 4, P2 4780436829: the handler pages at
+            # MAX_LIST_WINDOWS and reports the real total in
+            # result["count"] + result["truncated"] — the projection
+            # stored len(page) and dropped both fields, so the audit
+            # could not tell 32 windows from a truncated list of 100.
+            count = result.get("count")
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                window_count = count
+            else:
+                window_count = len(windows)
+            truncated = result.get("truncated")
+            if not isinstance(truncated, bool):
+                truncated = window_count > len(windows)
+            return {"window_count": window_count, "windows": listed, "truncated": truncated}
+        if capability == "host.desktop.observe":
+            meta: dict[str, JSONValue] = {}
+            app_id = result.get("app_id")
+            if isinstance(app_id, str):
+                meta["app_id"] = app_id[:_MAX_RESULT_ID_CHARS]
+            window_audit = cls._window_audit(result.get("window"))
+            if window_audit is not None:
+                meta.update(window_audit)
+            snapshot_id = result.get("snapshot_id")
+            if isinstance(snapshot_id, str):
+                meta["snapshot_id"] = snapshot_id[:_MAX_RESULT_ID_CHARS]
+            node_count = result.get("node_count")
+            if isinstance(node_count, int) and not isinstance(node_count, bool):
+                meta["node_count"] = node_count
+            for flag in ("truncated", "tree_scoped", "has_tree"):
+                value = result.get(flag)
+                if isinstance(value, bool):
+                    meta[flag] = value
+            shot = result.get("screenshot")
+            if isinstance(shot, dict):
+                shot_id = shot.get("screenshot_id")
+                if isinstance(shot_id, str):
+                    meta["screenshot_id"] = shot_id[:_MAX_RESULT_ID_CHARS]
+                target = shot.get("target_window_id")
+                if isinstance(target, int) and not isinstance(target, bool):
+                    meta["screenshot_target_window_id"] = target
+                elif target is None:
+                    meta["screenshot_target_window_id"] = None
+            return meta or None
+        if capability == "host.desktop.screenshot":
+            shot_meta: dict[str, JSONValue] = {}
+            shot = result.get("screenshot")
+            if isinstance(shot, dict):
+                shot_id = shot.get("screenshot_id")
+                if isinstance(shot_id, str):
+                    shot_meta["screenshot_id"] = shot_id[:_MAX_RESULT_ID_CHARS]
+                target = shot.get("target_window_id")
+                if isinstance(target, int) and not isinstance(target, bool):
+                    shot_meta["target_window_id"] = target
+                elif target is None:
+                    shot_meta["target_window_id"] = None
+                source = shot.get("source")
+                if isinstance(source, str):
+                    shot_meta["source"] = source[:_MAX_RESULT_ID_CHARS]
+            cropped = result.get("cropped_to_window")
+            if isinstance(cropped, bool):
+                shot_meta["cropped_to_window"] = cropped
+            return shot_meta or None
+        # Codex #213 wave 7, P2 4782114079: health() discloses the
+        # unverified observations it still holds (op/run/app/window +
+        # snapshot metadata). The read-audit must record which apps and
+        # windows were disclosed, like the other four desktop reads.
+        # observed.error is NEVER projected (arbitrary exception text);
+        # `at` and principal_id already live in the call record.
+        # window_id/app_id fall back to the record level when the
+        # observed dict is missing one of them; a record with neither
+        # a string op nor a string run_id is not a disclosure entry
+        # and is skipped.
+        if capability == "host.desktop.health":
+            health_meta: dict[str, JSONValue] = {}
+            records = result.get("unverified_observations")
+            if isinstance(records, list):
+                observations: list[dict[str, JSONValue]] = []
+                for record in records[:_MAX_HEALTH_OBSERVATIONS]:
+                    if not isinstance(record, dict):
+                        continue
+                    op = record.get("op")
+                    run_id = record.get("run_id")
+                    if not isinstance(op, str) or not isinstance(run_id, str):
+                        continue
+                    projected_observation: dict[str, JSONValue] = {
+                        "op": op[:_MAX_RESULT_ID_CHARS],
+                        "run_id": run_id[:_MAX_RESULT_ID_CHARS],
+                    }
+                    observed = record.get("observed")
+                    window_id = record.get("window_id")
+                    if isinstance(observed, dict) and window_id is None:
+                        window_id = observed.get("window_id")
+                    app_id = record.get("app_id")
+                    if isinstance(observed, dict) and app_id is None:
+                        app_id = observed.get("app_id")
+                    if isinstance(app_id, str):
+                        projected_observation["app_id"] = app_id[:_MAX_RESULT_ID_CHARS]
+                    if isinstance(window_id, int) and not isinstance(window_id, bool):
+                        projected_observation["window_id"] = window_id
+                    snapshot_id = None
+                    if isinstance(observed, dict):
+                        snapshot_id = observed.get("snapshot_id")
+                    if isinstance(snapshot_id, str):
+                        projected_observation["snapshot_id"] = snapshot_id[:_MAX_RESULT_ID_CHARS]
+                    observations.append(projected_observation)
+                if observations:
+                    health_meta["observations"] = observations
+            return health_meta or None
+        return None
 
     # -- persistence ---------------------------------------------------------
 
@@ -524,10 +867,18 @@ class BridgeEffectRecorder:
         outcome: str,
         error_code: str | None,
         unknown_reason: str | None,
+        result_meta: dict[str, JSONValue] | None = None,
     ) -> RecordOutcome:
-        params_json = json.dumps(
-            self._project_params(capability, params), ensure_ascii=False, sort_keys=True
-        )
+        projected = self._project_params(capability, params)
+        if result_meta is not None:
+            # The result projection rides under the "result" key of
+            # the same params_json column (no store schema change):
+            # it is already bounded primitives by construction, and
+            # gets the same defense-in-depth sanitize pass.
+            sanitized_result = sanitize_record(result_meta, max_bytes=_SANITIZE_MAX_BYTES)
+            if isinstance(sanitized_result, dict):
+                projected["result"] = sanitized_result
+        params_json = json.dumps(projected, ensure_ascii=False, sort_keys=True)
         try:
             stored = self._store.record_call(
                 capability=capability,
