@@ -153,9 +153,14 @@ def _combine_outcomes(outcomes: Sequence[VerificationOutcome]) -> VerificationOu
     """One outcome for several channels: FAILED wins, then UNKNOWN.
 
     PASSED only when every applicable channel passed; all channels
-    NOT_APPLICABLE stays NOT_APPLICABLE. An empty list is PASSED
-    (no channel objected) — callers never pass an empty list.
+    NOT_APPLICABLE stays NOT_APPLICABLE. An empty list is UNKNOWN
+    (no evidence ran): no channel objected, but no channel checked
+    either, so there is nothing to pass. Callers never pass an empty
+    list — both guard it — and this guard keeps the convention from
+    ever silently passing if one ever does (E05-T03 T-D, G2).
     """
+    if not outcomes:
+        return VerificationOutcome.UNKNOWN
     if VerificationOutcome.FAILED in outcomes:
         return VerificationOutcome.FAILED
     if VerificationOutcome.UNKNOWN in outcomes:
