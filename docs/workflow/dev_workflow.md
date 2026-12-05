@@ -14,8 +14,9 @@
 - Новое worktree — только решением владельца (новый стрим); список выше — закрытый. Копия репозитория без отдельного согласия владельца запрещена. Muse не должна создавать другие деревья сама.
 - Git worktree — не резервная копия. Recovery baseline фиксируется неизменяемым SHA исходного `main` (`470a9a63280f9dac392f559a6fe99115db2e50d0`); за дополнительным backup/тегом обратиться к владельцу.
 - `git reset`, `git clean`, `stash`, force push, удаление чужих изменений запрещены без явного решения. Между деревьями не переносить uncommitted changes. Независимые read-only анализы допустимы.
-- Все команды workflow ниже для Muse выполняются **только в назначенном Muse worktree**; исходный используется владельцем и другими явно допущенными исполнителями.
-- **Единую implementation/merge-очередь ведёт Muse** (состояние в STATE, зависимости в ROADMAP). Dot независимо проверяет gates и простои, не создавая вторую очередь. Интеграция централизована, с just-in-time rebase: в `main` вливается ровно один PR за раз, только fast-forward, только после зелёного CI и чистого независимого review вливаемого SHA. Перед merge выбранного PR — его just-in-time rebase на актуальный `origin/main` → `make check` → независимое re-review нового HEAD; остальные PR не трогаются без реальной зависимости, конфликта либо перед их собственной интеграцией.
+- Все команды workflow ниже для Muse выполняются **только в разрешённом worktree своего стрима**; исходный используется владельцем и другими явно допущенными исполнителями.
+- **Единую очередь ведёт Buffy в `docs/team/queue.yaml`** (см. `docs/team/QUEUE.md`): приоритет, порядок, зависимости, назначение worktree, блокеры. Muse фиксирует claim и implementation-поля, DOT — audit-поле. Второй очереди нет.
+- **Интеграция централизована, с just-in-time rebase:** в `main` вливается ровно один PR за раз, только fast-forward, только после зелёного CI и чистого независимого review вливаемого SHA. Перед merge выбранного PR — его just-in-time rebase на актуальный `origin/main` → `make check` → независимое re-review нового HEAD; остальные PR не трогаются без реальной зависимости, конфликта либо перед их собственной интеграцией.
 - **Runtime isolation: worktree — это не изоляция runtime** (см. AGENTS.md): отдельный `XDG_RUNTIME_DIR` на worktree для демона/тестов; общий venv только читается (`pip install` параллельно запрещён); opt-in verifier E2E — только с `SLAVIK_VERIFIER_E2E_STATE` свой на worktree.
 
 ## Данные локальной разработки
@@ -36,9 +37,9 @@
 
 ## Правила выполнения PR
 
-1. Muse работает только в назначенном Muse worktree: прочитать `ROADMAP.md`, `STATE.md`, соглашение; выполнить `git worktree list`, `git status`, `git fetch origin`, сверить `origin/main` и текущий branch. Исходный checkout остаётся нетронутым.
+1. Muse работает только в разрешённом worktree своего стрима: прочитать `ROADMAP.md`, `docs/team/queue.yaml`, `STATE.md`, соглашение; выполнить `git worktree list`, `git status`, `git fetch origin`, сверить `origin/main` и текущий branch. Исходный checkout остаётся нетронутым.
 2. На каждый PR в своём worktree создать отдельную ветку `pr-<номер>-<slug>` непосредственно от актуального `origin/main` (не от служебной ветки без синхронизации). На чистой ветке до изменений запустить `make preflight`. Незавершённый PR продолжать в его ветке.
-3. Реализовать задачу и выполнить targeted tests. Перед commit запустить `make check`.
+3. Реализовать задачу и выполнить targeted tests. Перед commit запустить `make check`. Первый коммит PR-ветки фиксирует claim: `status: in_progress`, `worktree`, `branch` в `queue.yaml`.
 4. Сделать commit, push PR-ветки на GitHub и открыть PR. Push необходим для GitHub
    CI и review, но не является завершением задачи.
 5. Проверить CI, reviews и обсуждения по правилам ниже. После исправлений выполнить
@@ -46,15 +47,15 @@
 6. Перед merge обновить remote refs. Если `origin/main` продвинулся, rebase PR-ветку,
    повторить `make check`, push и необходимые проверки/review. После синхронизации
    запустить `make git-check`: он требует clean worktree, upstream без ahead/behind,
-   актуальную базу `origin/main` и повторяет canonical check. Merge queue: rebase —
-   только выбранного PR (just-in-time, делает Muse); остальные PR при этом
+   актуальную базу `origin/main` и повторяет canonical check. Очередь интеграции:
+   rebase — только выбранного PR (just-in-time, делает Muse); остальные PR при этом
    не трогаются.
 7. Если временная пауза допускает интеграцию этого PR, после `make git-check`, CI и независимого чистого review **текущего опубликованного HEAD**, при отсутствии блокеров, выполнить без повторного согласования Owner обычный **ручной fast-forward merge**:
    - Для Muse (в своём worktree): повторить `git fetch origin`; убедиться, что `origin/main` является предком текущей PR-ветки и remote PR HEAD равен локальному; выполнить `git push origin <pr-branch>:refs/heads/main`. Non-fast-forward push Git отклонит. Это обновляет `main` непосредственно без merge-коммита и без работы в исходном worktree.
    - Для владельца/исполнителя в исходном дереве прежний порядок остаётся: `git merge --ff-only <pr-branch>` в `main` и `git push origin main`.
    - GitHub auto-merge и встроенную merge queue GitHub не включать. Если branch protection отвергает прямой push, `origin/main` изменился или есть blocker/неразрешённая развилка — **STOP**, сообщить владельцу, не выполнять обходов.
 8. Подтвердить `git ls-remote origin refs/heads/main` == точный PR HEAD и статус `merged` на GitHub; `closed` без `merged` недостаточно. Если GitHub не отображает PR как merged, выяснить причину до перехода к следующему тикету.
-9. Для Muse вернуться в служебную ветку своего worktree (`muse/slavikai-*`) и обновить её `git merge --ff-only origin/main` (только после clean status); `main` в рабочих деревьях не check out. Тикетные ветки пока **не удалять**; удаление требует отдельного решения владельца. Для исходного worktree допускается прежнее завершение на `main`. Вне паузы Owner после merge автоматически брать следующий разрешённый READY в свободном разрешённом дереве. Ожидание на одном PR не блокирует независимый поток; тот же worktree не переиспользовать до merge предыдущего PR.
+9. Записать `merged_sha` и `evidence` в `queue.yaml`, перегенерировать проекцию (`python scripts/team/queue.py write`). Для Muse вернуться в служебную ветку своего worktree (`muse/slavikai-*`) и обновить её `git merge --ff-only origin/main` (только после clean status); `main` в рабочих деревьях не check out. Тикетные ветки пока **не удалять**; удаление требует отдельного решения владельца. Для исходного worktree допускается прежнее завершение на `main`. Вне паузы Owner после merge автоматически брать следующий `ready` в свободном разрешённом дереве. Ожидание на одном PR не блокирует независимый поток; тот же worktree не переиспользовать до merge предыдущего PR.
 
 `make preflight` — pre-implementation gate. `make git-check` — последний pre-merge gate. Правило именованных worktrees и ручного fast-forward для Muse также закреплено в [рабочем соглашении](../../slavikai-how-to-work-with-muse.md).
 Они имеют разные требования и не взаимозаменяемы.
@@ -97,7 +98,9 @@ reviewers обязательны, если их требует GitHub или д�
 или настроек и без автоматической подмены отзыва.
 
 CI подтверждает автоматические проверки. Результаты независимых reviewer учитываются отдельно.
-Разрешение на штатный merge задано Owner заранее. Review является гейтом, а не новым источником полномочий. Пауза Owner отменяет новые старты до явного возобновления.
+Разрешение на штатный merge задано Owner заранее; merge выполняет Muse. Review является гейтом,
+а не новым источником полномочий. Режим `paused` в `queue.yaml` отменяет новые старты до
+явного распоряжения Owner.
 
 Удаление исторических веток и worktrees — отдельная задача с предварительным audit:
 сверить уникальные commits, merge-status, связанные PR, uncommitted/untracked файлы и

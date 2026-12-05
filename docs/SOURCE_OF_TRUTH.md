@@ -23,8 +23,8 @@
 ## Порядок разработки и актуальное состояние
 
 [Git workflow](workflow/dev_workflow.md) задаёт процедуру разработки и интеграции;
-[ROADMAP](../ROADMAP.md) — утверждённый объём и зависимости; [STATE → Resume](../STATE.md#resume) —
-текущий режим, подтверждённая база, очередь и блокеры. Исторический roadmap не назначает
+[ROADMAP](../ROADMAP.md) — утверждённый объём и зависимости; [queue.yaml](team/queue.yaml)
+и проекция [STATE](../STATE.md) — текущий режим, очередь, назначения и блокеры. Исторический roadmap не назначает
 работу. GitHub подтверждает состояние PR/HEAD, но не заменяет acceptance и runtime evidence.
 
 ## Статусы claims
