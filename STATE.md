@@ -1,19 +1,19 @@
 # SlavikAI Worker State
 
-**Source of truth:** [ROADMAP.md](ROADMAP.md) · [Рабочее соглашение Muse](slavikai-how-to-work-with-muse.md) · [Git workflow](docs/workflow/dev_workflow.md). Это зафиксированный снимок от 2026-11-18, синхронизирован с merge PR #162 (main `d36fd64`); перед любым действием Muse перепроверяет Git, CI, review и актуальный `main`.
+**Текущее состояние и очередь:** [Resume](#resume). [ROADMAP](ROADMAP.md) задаёт объём и зависимости; [dev_workflow](docs/workflow/dev_workflow.md) задаёт порядок проверок и merge. Разделы ниже о старых PR и worktree являются историей, а не инструкциями на старт.
 
-## Два Git worktree — подтверждено на ПК владельца 2026-11-16
+## История: два Git worktree на 2026-11-16
 
 | Назначение | Путь | Ветка на момент фиксации | HEAD | Право Muse |
 |---|---|---|---|---|
 | Исходный проект владельца | `/home/ki/Project/Slavikai` | `main` | `fca51c2fdcecd5d2b37c554105af44e3d925f348` | **Только read-only без изменения checkout** |
-| Перестройка под Muse | `/home/ki/Project/Slavikai-rebuild` | `muse/slavikai-rebuild` | `d36fd64e23e444c1304932d6a5c0000e6abfa8ef` | **Единственная рабочая директория для roadmap** |
+| Перестройка под Muse | `/home/ki/Project/Slavikai-rebuild` | `muse/slavikai-rebuild` | `d36fd64e23e444c1304932d6a5c0000e6abfa8ef` | Единственное рабочее дерево Muse на дату снимка |
 
 - Команда `git worktree list --porcelain` подтвердила обе записи. Второе дерево создано от `main` на `470a9a6` и синхронизировано самой Мусей fast-forward до `fca51c2`, затем до `4c9515a` (merge PR #153) 2026-11-16, до `c5e5543` (merge PR #154) 2026-11-17 и до `58ce9f4` (merge PR #155) 2026-11-17 и до `c198659` (merge PR #156) 2026-11-17 и до `637d3ed` (merge PR #157) 2026-11-17 и до `125da46` (merge PR #158) 2026-11-17 и до `09cbd53` (merge PR #159) 2026-11-17 и до `649bf90` (merge PR #160) 2026-11-18 и до `9a431ed` (merge PR #161) 2026-11-18 и до `d36fd64` (merge PR #162) 2026-11-18; **никаких implementation-изменений внутри не выполнялось**.
 - `origin/main` на момент проверки: `d36fd64e23e444c1304932d6a5c0000e6abfa8ef`; локальный `main` оригинального checkout — `fca51c2` (позади remote; владелец подтянет сам, Muse исходный checkout не трогает).
 - Исходный checkout: tracked-файлы clean, имеется один **посторонний untracked** `ystemctl status cloudflared.service`. Не удалять, не включать в PR и не пытаться очищать.
 - Ветку `muse/slavikai-rebuild` использовать как служебную точку возвращения, не коммитить тикеты в неё. На каждый тикет Muse создаёт новую PR-ветку от актуального `origin/main`.
-- Третьи worktree или копии без отдельного согласования не создавать; параллельные implementation-тикеты запрещены.
+- На дату снимка допускалось одно рабочее дерево Muse. Это ограничение заменено решением о параллельных стримах от 2026-11-25.
 - **Worktree не backup**: исходный code baseline зафиксирован immutable commit `470a9a63280f9dac392f559a6fe99115db2e50d0` (merge PR #151); текущий `main` — `c779bff` (E02-T08 real-browser runtime acceptance, PR #191). Историю и изменения исходного checkout не переписывать.
 
 ## PR #151 — завершён
@@ -166,7 +166,7 @@
 - Развилка контракта (вне этого PR): владелец выбрал вариант B — структурированный контракт ожидаемого postcondition для click/submit через существующий `VerifierRuntime` (вариант A `expected_text` отклонён: совпадение произвольного текста не доказывает конкретное состояние, а отсутствие текста не должно превращать выполненную операцию в tool failure). Отдельный тикет E02-T10 (черновик `~/workspace/slavikai-e02-t06/postcondition-contract-ticket.md`), зависимость от влитого PR #183 (E02-T06 срез, main `dd207de`) — T10 может стартовать при открытом T06. **Полный acceptance E02-T06 закрыт** merge PR #188 (E02-T10, main `f581132`): критерий выполнен приёмкой T10 — штатный тест click/submit перечитывает новое состояние той же сущности и публикует DONE с `final_success`; шаги E02-T08 для click/submit разблокированы.
 - **Статус:** DONE. PR #183 MERGED 2026-11-22 отдельным срезом по решению владельца (main `dd207de`; CI зелёный, Codex review без findings на финальном SHA). Полный acceptance закрыт merge PR #188 (E02-T10, main `f581132`): штатный тест click/submit перечитывает новое состояние той же сущности и публикует DONE с `final_success`.
 
-## Текущая очередь
+## История: принятые тикеты и их evidence
 
 - **E00-T01 — DONE** (read-only baseline, разрешение PR #151, проверка двух worktree). Evidence: Git `worktree list`, local/remote `main` SHA, merge status PR #151.
 - **E00-T02 — DONE** (публикация и согласование пяти Markdown-файлов PR #152; сверка STATE.md PR #153). Evidence: PR #152 merged 2026-11-16, PR #153 merged 2026-11-16, GitHub CI success, Codex review без замечаний, `main` — `4c9515a`.
@@ -202,7 +202,7 @@
 - **Storage-группа (FOUNDATION) — DONE** (versioned migrations для UI storage: `PRAGMA user_version`, ordered atomic steps под `BEGIN IMMEDIATE`, fail-closed `RuntimeError` на неизвестной схеме; v1 — additive normalization без DROP, v2 — global monotonic `seq` для сообщений; DROP gate — `allow_destructive_reset: bool = False` + env `SLAVIK_UI_STORAGE_ALLOW_DESTRUCTIVE_RESET` (strict `== "true"`); MEM-01 — delta writes + `to_thread` в обоих funnels (append-one-save: 4002 → 3 row changes, wall-clock ~13 мс → ~13 мс); DB-01/02 закрыты механизмом (было: любой mismatch списка колонок → DROP обеих таблиц); 5 раундов Codex review — 6 findings (merge-import order, отмена policy commit, неизвестные таблицы при сбросе, FK при сбросе, обычные записи при отмене, результат завершившейся записи), все закрыты регрессионными тестами red/green; 6 тредов закрыты ответами с фиксами+тестами по прецеденту #196 на «ок» владельца; вне findings — TOCTOU в `handle_ui_runtime_init` (ответ строится из payload `set_session_workflow`, без re-read)). Evidence: PR #206 MERGED 2026-11-25 (main d2946af), `make check` зелёный (3077 passed, 18 skipped, coverage 82.81%); ветка `pr-storage-versioned-migrations`.
 - **E05-T01 — DONE** (typed postconditions: новый `core/postconditions.py` (не legacy `core/mwv/*`) — frozen `Postcondition`, 7 kinds (`file_exists`, `file_content_matches`, `process_running`, `process_exit`, `service_state`, `browser_state`, `custom_command`), pure checkers, `PostconditionReader` protocol; revision hash — sha256 canonical JSON, mismatch → STALE; 4 kinds канонизированы из существующих tool checks (`browser_state` — E02-T10 contract B verbatim); `custom_command` v1 — только канонический `make check`, произвольные команды REJECTED; claims без изменений (`runtime.verification.authoritative_acceptance` — target v1); 4 раунда Codex review — 9 findings, все закрыты регрессионными тестами red/green; 9 тредов закрыты ответами с фиксами+тестами по прецеденту #196 на «ок» владельца; раунд 3 — расхождение маркера (`has_any_findings:false` при 3 живых тредах): сверка с кодом подтвердила, что фиксы держат, код не менялся). Evidence: PR #205 MERGED 2026-11-25 (main a9d7ad5), 64 новых теста в `tests/test_postconditions.py` + 1 в `tests/test_plan_execute.py`, `make check` зелёный (3144 passed); ветка `pr-e05-t01-postconditions`.
 
-## Readiness: 65 тикетов (dependency-driven parallel development с 2026-11-25)
+## История: снимок readiness от 2026-11-25 (не очередь)
 
 | Epic | IDs | Count | Status |
 |---|---|---:|---|
@@ -216,34 +216,24 @@
 | E07 | T01–T05 | 5 | NEEDS_REFINEMENT |
 | E08 | T01–T08 | 8 | NEEDS_REFINEMENT |
 
-## Обязательный цикл Muse
-
-1. Проверить `git worktree list`, `git status`, branch, current HEAD и `origin/main` во **втором** дереве. Исходный checkout не изменять.
-2. Прочитать `AGENTS.md`, `docs/workflow/dev_workflow.md`, соглашение, roadmap и `STATE.md`; брать ровно один тикет на worktree (назначенный координатором).
-3. На чистой PR-ветке от актуального `origin/main` выполнить `make preflight`, реализовать тикет, targeted/E2E tests, `make check`; push и открыть PR.
-4. Дождаться успешного GitHub CI и независимого чистого Codex review для **последнего** commit, устранить blockers; выполнить `make git-check` и повторить fast-forward eligibility checks.
-5. **Вручную** выполнить FF push PR-ветки в `origin/main` из дерева Muse (`git push origin <pr-branch>:refs/heads/main`) только если политика GitHub допускает. Если нет — STOP и обратиться к владельцу, без обхода.
-6. Проверить точный SHA удалённого `main`, GitHub `merged`, обновить служебную ветку в worktree Muse fast-forward, записать доказательства, только затем следующий тикет. PR-ветки пока не удалять.
-7. Любая содержательная архитектурная развилка — `BLOCKED: REAL_IMPLEMENTATION_FORK`, варианты/trade-offs владельцу. `sudo` — отдельное явное согласование команды.
-
-### Координатор параллельной разработки (с 2026-11-25)
-
-- Один координатор (главный агент) — merge queue, docs-sync, распределение
-  задач между стримами, ведение dependency graph, контроль пересечения scope,
-  контроль Codex-бюджета, передача архитектурных развилок Technical Director.
-- Technical Director отвечает за совместимость архитектуры между стримами,
-  особенно общие contracts Host Bridge / Workspace Executor / Verification
-  Runtime. Инструкции обоих директорских плагинов обновляются под параллельную
-  разработку (workflow сейчас ориентирован на последовательную).
-- Реестр worktrees (актуально на 2026-11-25, main a9d7ad5):
-  - A `Slavikai-rebuild` — сервисная ветка `muse/slavikai-rebuild` на `4fa2b75` (до мержа docs-sync); E03-T06 DONE (PR #203 MERGED, main 658a638); следующий E03-T07.
-  - C `Slavikai-foundation` — сервисная ветка `muse/slavikai-foundation` на `d2946af`; storage-группа DONE (PR #206 MERGED, main d2946af); следующая PLAN-группа.
-  - D `Slavikai-verification` — сервисная ветка `muse/slavikai-verification` на `a9d7ad5`; E05-T01 DONE (PR #205 MERGED, main a9d7ad5); следующий E05-T02.
-  - E `Slavikai-workspace` — не создан (после решения E04-T01 + refinement T02).
-  - Владелец `Slavikai` — read-only.
-- Один активный implementation-тикет на worktree; новый тикет берётся только
-  после merge предыдущего в этом worktree (или явного решения координатора).
-
 ## Resume
 
-**Next active:** docs-sync после первой волны (E05-T01 + storage-группа) — в работе; затем E03-T07 (стрим A), E05-T02 (стрим D), PLAN-группа (стрим C). Первая волна закрыта: E03-T06 DONE (PR #203 MERGED 2026-11-25, main `658a638`; claim `runtime.host_bridge.daemon` v4 — partial до T11; ADR-0013 §4 — отдельный открытый вопрос), storage-группа DONE (PR #206 MERGED 2026-11-25, main `d2946af`), E05-T01 DONE (PR #205 MERGED 2026-11-25, main `a9d7ad5`). E03-T01 — DONE (PR #193 MERGED, main `325d2f9`, ADR-0013); E03-T02 — DONE (PR #194 MERGED, main `cd6f0d4`); E03-T03 — DONE (PR #195 MERGED, main `8147223`); E03-T04 — DONE (PR #196 MERGED, main `2020b81`); E03-T05 — DONE (PR #198 MERGED 2026-11-24, main `0dd07de`). **Do not repeat:** PR #151, `git reset`, `git clean`, `git stash`, GitHub auto-merge, создание worktree без решения владельца, правки в исходном дереве.
+**Режим: PAUSED_BY_OWNER (2026-12-05).** Новые implementation-задачи не стартуют. Текущие операции доводятся до безопасной точки остановки; сохраняются ветки и невыложенные изменения. Исключение: данный docs/process repair в пределах отдельного поручения Owner, без послабления gates. Никакой merge, событие или таймер не снимает паузу основной разработки. Возобновление только по явной команде Owner.
+
+**Проверенная база для сверки:** `4ffd7f621f7a575f587b1576efab0856bbf6a0d3` до этого docs-sync. На новом запуске заново подтвердить `origin/main`, HEAD открытых PR и состояние worktree. Именованные деревья A / C / D / E описаны в [workflow](docs/workflow/dev_workflow.md); факт наличия и свободного слота не следует из списка. Checkout Owner не используется.
+
+| Поток / PR | Фактическое состояние на базе сверки | Следующее после снятия паузы |
+|---|---|---|
+| A: E03-T07/T08/T09 | DONE для принятого среза: #208 / #209 / #212; открытые обязательства T11 сохраняются. | Не повторять. |
+| A: [#213](https://github.com/Phonezzzz/Slavikai/pull/213) E03-T10 | BLOCKED, `b0be1f8`: нет успешного Codex на этом HEAD, открыты контрактные и live-гейты, в т.ч. A14/PD-002. | Снять только конкретные гейты; owner-live отдельно. Зелёный CI не заменяет контрактное evidence. |
+| A: [#214](https://github.com/Phonezzzz/Slavikai/pull/214) | BLOCKED по интеграции, `bbd5408`: тестовый срез, точного успешного Codex нет; база отстала. | Сохранить ветку, синхронизировать JIT в своём слоте; force-push не использовать. |
+| C: Foundation | Storage #206 и PLAN-01/02/03 #210 уже в main. | Следующий LATER/Ollama только после подтверждения READY, отсутствия дубликата и свободного worktree; до подтверждения код не начинать. |
+| D: E05-T02 / T03 | #211 принят как срез effect binding; #215 (`4ffd7f6`) закрывает только удаление dead runner T-A. Остальной scope E05-T03 не DONE. | Учитывать уже принятые срезы и обязательства. Без отдельного подтверждения не трактовать оставшийся scope как READY. |
+| D: [#217](https://github.com/Phonezzzz/Slavikai/pull/217) / E05-T04–T06 | #217 `8450942` BLOCKED по merge, нет точного независимого Codex. T04–T06 NEEDS_REFINEMENT; статические срезы не доказывают crash/restart. | #217 в штатную очередь; T04 → T05/T06 с проверкой реальных зависимостей. |
+| E: Workspace | E04-T01 DONE как архитектурный выбор rootless Podman. T02–T06 NEEDS_REFINEMENT. #164 покрывает только verifier-срез T03. | T02 → T03 → T04 → T05 → T06. Принятые материалы T03/T04/T05, непереданный пакет T02 и открытые решения не равны READY. |
+| Docs: [#216](https://github.com/Phonezzzz/Slavikai/pull/216), [#218](https://github.com/Phonezzzz/Slavikai/pull/218) | #216 `701bba4` фиксирует только #215/T-A. #218 включает этот факт и более широкую сверку. Неопубликованный черновик Muse пересекается по Resume, AGENTS и worktree, не применён. | Сохранить #216 и черновик без правок. Если первым вольётся #216, сверить остаток #218 с новым main и повторить его обязательные проверки на новом HEAD. Если первым вольётся #218, проверить, остался ли самостоятельный diff у #216; повторно уже интегрированные строки не применять. |
+| E06–E08 | NEEDS_REFINEMENT. Существующие частичные механизмы не доказывают acceptance целых тикетов. | Актуализировать зависимости после принятия E04/E05; продуктовый scheduler остаётся за E08-T07. |
+
+**Смысл статусов:** DONE требует принятого среза или полного acceptance, с указанием объёма. READY требует проверенного scope и зависимостей, разрешения на реализацию и свободного подходящего дерева перед стартом. NEEDS_REFINEMENT не является разрешением на код. Для BLOCKED записывать конкретный гейт/решение и условие продолжения, не ставить на паузу независимые потоки. Незавершённое или неизвестное не помечать DONE.
+
+**Возобновление работы:** после явного снятия паузы Muse ведёт единую implementation/merge-очередь в этом разделе и берёт разрешённый READY без повторного старта; Dot независимо сверяет переходы и маршрутизирует реальные блокировки, не управляя второй очередью; Buffy получает следующий read-only пакет от Dot. Сдача считается фактом по ссылке на артефакт с baseline, а не по ACK, расписанию или отсутствию сообщений. Если события пропущены, сверять существующие Slack/GitHub источники с checkpoint. Технический допуск watchdog для пробуждения не считать подтверждённым, пока получатель не предоставил свежий проверяемый результат. Пауза не отменяет обязательные проверки.
