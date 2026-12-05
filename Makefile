@@ -208,7 +208,7 @@ test-behavior: venv
 	"$(VENV_PY)" -m pytest --no-cov -m behavior
 
 .PHONY: check
-check: check-no-legacy-ui check-contracts skills-check lint format-check type ui-type ui-test test
+check: check-no-legacy-ui check-contracts queue-check skills-check lint format-check type ui-type ui-test test
 
 .PHONY: check-no-legacy-ui
 check-no-legacy-ui:
@@ -217,7 +217,10 @@ check-no-legacy-ui:
 .PHONY: check-contracts
 check-contracts:
 	"$(PYTHON)" scripts/check_source_of_truth.py
-	"$(PYTHON)" scripts/team/queue.py check
+
+.PHONY: queue-check
+queue-check: venv
+	"$(VENV_PY)" scripts/team/queue.py check
 
 .PHONY: skills-check
 skills-check: venv
