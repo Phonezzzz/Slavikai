@@ -20,6 +20,13 @@
 расходится с обязательным security/runtime contract, claim получает `partial`; если пути ещё
 нет — `target`. Исправлять такое расхождение нужно отдельным coherent PR с mechanism tests.
 
+## Порядок разработки и актуальное состояние
+
+[Git workflow](workflow/dev_workflow.md) задаёт процедуру разработки и интеграции;
+[ROADMAP](../ROADMAP.md) — утверждённый объём и зависимости; [STATE → Resume](../STATE.md#resume) —
+текущий режим, подтверждённая база, очередь и блокеры. Исторический roadmap не назначает
+работу. GitHub подтверждает состояние PR/HEAD, но не заменяет acceptance и runtime evidence.
+
 ## Статусы claims
 
 - `implemented` — путь существует и подтверждён указанной executable проверкой.

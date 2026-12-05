@@ -2,7 +2,7 @@
 
 ## Executive architecture decisions
 
-Этот roadmap — **инженерная программа перестройки SlavikAI для Muse как worker**. Канонические документы: [рабочее соглашение Muse](slavikai-how-to-work-with-muse.md), [STATE.md](STATE.md) и данный roadmap. Правило: один тикет → одна ветка → один PR → `make check` → CI → независимое ревью Codex → **ручной merge Muse** → следующий тикет. Параллельные тикеты запрещены. Все содержательные развилки реализации идут владельцу. **GitHub auto-merge не включать.**
+Этот roadmap — **инженерная программа перестройки SlavikAI для Muse как worker**. Канонические документы: [рабочее соглашение Muse](slavikai-how-to-work-with-muse.md), [STATE.md](STATE.md) и данный roadmap. Правило: один тикет → одна ветка → один PR → `make check` → CI → независимое review по [dev_workflow](docs/workflow/dev_workflow.md#ci-и-review) → **ручной fast-forward merge Muse** после всех гейтов → следующий разрешённый тикет вне паузы. Параллельная работа и маршрутизация решений определены в [рабочем соглашении Muse](slavikai-how-to-work-with-muse.md). **GitHub auto-merge не включать.**
 
 Этот roadmap **не исходит из предположения, что существующая архитектура `main` правильная**. Существующий код рассматривается только как набор потенциально полезных строительных блоков. Механизм сохраняется лишь тогда, когда у него есть самостоятельная пользовательская capability, реальный production call path и более дешёвый путь к надёжной реализации, чем удаление/замена. Старые документы, предыдущий аудит и target PDF являются источниками гипотез, но не доказательством фактического состояния кода. Именно так должен работать каждый будущий тикет Muse.
 
@@ -60,7 +60,7 @@ Explicit non-goals до завершения foundation:
 
 Rollback policy для всей серии: каждый тикет должен быть mergeable независимо; нельзя делать промежуточный PR, после которого `main` заведомо неработоспособен. Старый production path удаляется **только в том же PR или следующем строго связанном PR после доказательства replacement path**, причём пока replacement не принят, compatibility допускается лишь как краткоживущий migration bridge с записанным ticket ID на удаление. Постоянные dual paths запрещены.
 
-**Owner decision gates не ограничены пятью случаями.** Muse **обязана спросить владельца при любой содержательной развилке реализации «так или иначе»** с влиянием на архитектуру, поведение, контракты, границы доверия, зависимости или будущую поддержку. Нужны варианты, trade-offs, рекомендация Muse и последствия. Сюда также входят security boundary, новый класс side effects, destructive migration, VM/container/OS-user, root/sudo, расширение host roots и PR #151. Самостоятельно решаются только мелкие детали внутри уже утверждённого способа.
+**Маршрутизация решений.** Muse самостоятельно решает детали в пределах утверждённого тикета. Существенные технические развилки внутри утверждённых архитектуры и scope передаются Technical Director. Owner утверждает изменения продукта, фундаментальной архитектуры, границ безопасности, полномочий и обязательных гейтов, а также неавторизованные host/live и разрушительные действия. Если развилка выходит за делегированный scope, явно обозначить это и передать соответствующему владельцу решения варианты, trade-offs, рекомендацию и последствия. Dot независимо проверяет evidence, но не подменяет Technical Director или Owner. См. [рабочее соглашение Muse](slavikai-how-to-work-with-muse.md).
 
 ## Architecture blueprint
 
@@ -425,41 +425,40 @@ semantic dependencies и временные конфликты файлов ра
 |---|---:|---|
 | E00 — baseline/docs | 3 | E00-T01 DONE; E00-T02 DONE; E00-T03 DONE |
 | E01 — canonical execution | 9 | E01 T01–T09 DONE (PR #163, main 0f894c6) |
-| E02 — persistent browser | 10 | T01 DONE (PR #166); T02 DONE (PR #167); T03 DONE (PR #180, main f2e94ba); T04 DONE (PR #181, main 30bd0da); T05 DONE (PR #182, main b2a4257); T06 DONE (PR #183, main dd207de; acceptance закрыт PR #188); T07 DONE (PR #186, main 20af69c); T09 DONE (PR #187, main 421314c); T10 DONE (PR #188, main f581132) |
-| E03 — Host Bridge / Desktop Commander | 11 | T01 DONE (PR #193, main 325d2f9); T02 DONE (PR #194, main cd6f0d4); T03 DONE (PR #195, main 8147223); T04 DONE (PR #196, main 2020b81); T05 DONE (PR #198, main 0dd07de); T06 DONE (PR #203, main 658a638); SEC-04 DONE (PR #200, main 7ced6826); SEC-03 VERIFY DONE (PR #201, main 5202510) |
-| E04 — workspace/executor | 6 | T03 slice DONE (PR #164, main 7affb3f); остальное NEEDS_REFINEMENT |
-| E05 — verification/recovery | 7 | T01 DONE (PR #205, main a9d7ad5); T02–T07 NEEDS_REFINEMENT |
+| E02 — persistent browser | 10 | T01 DONE (PR #166); T02 DONE (PR #167); T03 DONE (PR #180, main f2e94ba); T04 DONE (PR #181, main 30bd0da); T05 DONE (PR #182, main b2a4257); T06 DONE (PR #183, main dd207de; acceptance закрыт PR #188); T07 DONE (PR #186, main 20af69c); T08 DONE (PR #191, main c779bff); T09 DONE (PR #187, main 421314c); T10 DONE (PR #188, main f581132) |
+| E03 — Host Bridge / Desktop Commander | 11 | T01 DONE (PR #193, main 325d2f9); T02 DONE (PR #194, main cd6f0d4); T03 DONE (PR #195, main 8147223); T04 DONE (PR #196, main 2020b81); T05 DONE (PR #198, main 0dd07de); T06 DONE (PR #203, main 658a638); T07 DONE (#208); T08 DONE (#209); T09 DONE (#212, ограниченный профиль); T10 BLOCKED (#213); T11 открыт; SEC-04 DONE (PR #200, main 7ced6826); SEC-03 VERIFY DONE (PR #201, main 5202510) |
+| E04 — workspace/executor | 6 | T01 DONE (архитектурный выбор); T03 verifier-slice DONE (#164); T02–T06 NEEDS_REFINEMENT |
+| E05 — verification/recovery | 7 | T01 DONE (#205); T02 принят частичный срез (#211); T03 T-A merged (#215), полный тикет открыт; T04–T07 NEEDS_REFINEMENT |
 | E06 — modes/policy/UI | 6 | NEEDS_REFINEMENT |
 | E07 — memory/context | 5 | NEEDS_REFINEMENT |
 | E08 — cleanup/operations | 8 | NEEDS_REFINEMENT |
-| **Всего** | **65** | **33 READY, 32 предварительный, 0 заблокировано** |
+| **Очередь** | | Актуальный статус, блокировки и следующий шаг: [STATE → Resume](STATE.md#resume). Исторический счётчик READY удалён. |
 
 **Зависимости (решение владельца 2026-11-24).** DB-06/01/02 — versioned migrations для UI storage — prerequisite для расширения UI storage (FOUNDATION-механизм до появления ценных данных; миграций реальных данных нет — прод не запущен). **DONE: PR #206 MERGED 2026-11-25 (main d2946af)** — versioned migrations для UI storage (`PRAGMA user_version`, ordered atomic steps под `BEGIN IMMEDIATE`, fail-closed на неизвестной схеме; v1 — additive normalization без DROP, v2 — global monotonic `seq` для сообщений; DROP gate — `allow_destructive_reset: bool = False` + env `SLAVIK_UI_STORAGE_ALLOW_DESTRUCTIVE_RESET` (strict `== "true"`)); MEM-01 — delta writes + `to_thread` (append-one-save: 4002 → 3 row changes); coverage 82.81%; 5 раундов Codex review — 6 findings, все закрыты регрессионными тестами; DB-01/02 закрыты механизмом.
 
-**E04–E08 — не исполнимые ticket specs до refinement.** Перед соответствующим эпиком Muse доводит каждый до полного шаблона: ЧТО, ЗАЧЕМ, проверенный code touchpoint/unknown, зависимости, scope, steps, delete-vs-wrap, positive/negative/E2E acceptance, postconditions, разрешения/запреты, evidence, `make check`, CI и независимый Codex review. До этого в `STATE.md` фиксируется `BLOCKED: ROADMAP_REFINEMENT`, в том числе E07-T04 и однострочные E08.
+**E04–E08 — не исполнимые ticket specs до refinement.** Перед соответствующим эпиком Muse доводит каждый до полного шаблона: ЧТО, ЗАЧЕМ, проверенный code touchpoint/unknown, зависимости, scope, steps, delete-vs-wrap, positive/negative/E2E acceptance, postconditions, разрешения/запреты, evidence, `make check`, CI и независимое review по [dev_workflow](docs/workflow/dev_workflow.md#ci-и-review). До уточнения тикет отмечается `NEEDS_REFINEMENT`; `BLOCKED` означает отдельное конкретное препятствие с условием снятия.
 
-Следующий тикет в том же worktree не начинается до merge предыдущего; параллельные стримы работают независимо (см. Streams ниже). Это прямо следует из рабочего соглашения Muse.
+Один активный implementation-тикет на разрешённый worktree. После снятия паузы Owner следующий разрешённый READY начинается без отдельного запроса; блокировка одного дерева не останавливает независимый поток. Текущий режим и очередь: [STATE → Resume](STATE.md#resume).
 
-### Streams (2026-11-25)
+### Streams: зависимости, не текущие поручения
 
 - **A — Host Bridge:** E03-T06 DONE (PR #203 MERGED, main 658a638) → T07 → T08 → T09 → T10-observe → T11.
   Worktree `Slavikai-rebuild`. T07 не запускался параллельно с T06 по решению
-  владельца 2026-11-25 (finding в T06 мог закрыть окно); после мержа T06 —
-  следующий в стриме A — E03-T07.
+  владельца 2026-11-25 (finding в T06 мог закрыть окно); T07/T08/T09 уже в main по #208/#209/#212; продолжение A определяется актуальными гейтами в STATE.
 - **C — Foundation:** storage-группа DONE (PR #206 MERGED 2026-11-25,
   main d2946af; DB-06+DB-01/02+DB-03/04+MEM-01+TEST-01)
-  → PLAN-группа → LATER-группа + SEC-05 срез + Ollama-gate.
+  → PLAN-01/02/03 DONE (#210) → LATER-группа / SEC-05 срез / Ollama-gate после проверки readiness.
   Worktree `Slavikai-foundation`.
 - **D — Verification & Recovery:** E05-T01 DONE (PR #205 MERGED 2026-11-25,
   main a9d7ad5) → T02 → T03/T04 →
   T05/T06 → E05-T07 (после E04-T05 и T11-step-9 wiring). Worktree
   `Slavikai-verification`.
 - **E — Workspace Executor:** после решения E04-T01 и refinement E04-T02:
-  T02 → T03 → T04 → T05 → T06. Worktree `Slavikai-workspace` (создать тогда).
+  T02 → T03 → T04 → T05 → T06. Worktree `Slavikai-workspace` (не считать созданным или свободным без подтверждения по workflow).
 - **F — Memory/UI/ops (без отдельного worktree):** read-only работа, E07-T01,
   E08-T08, UI-хвосты — в окнах других стримов.
 
-### Порядок merge (§6 аудита, с поправкой: без массового rebase)
+### История: первоначальные волны merge 2026-11-25 (не действующая очередь)
 
 1. PR #203 (T06) — MERGED 2026-11-25 (main 658a638).
 2. Первая волна независимых (любой порядок): storage-группа — MERGED
@@ -476,7 +475,7 @@ semantic dependencies и временные конфликты файлов ра
 9. E08-T06; E08-T01/T04/T05 хвосты.
 10. **E08-T07 — последним** (scheduler gate).
 
-Merge — строго по одному, fast-forward, после CI + чистого Codex на вливаемом
+Merge — строго по одному, fast-forward, после CI и чистого независимого review на вливаемом
 SHA. JIT rebase — только выбранного PR, остальные — при реальной зависимости,
 конфликте либо перед интеграцией (см. AGENTS.md, Merge queue).
 
@@ -1412,17 +1411,17 @@ run'ы — владельца. Server-side ownership policy применяетс
 
 ### Epic E04 — собственная рабочая среда агента
 
-> **NEEDS_REFINEMENT:** нижеследующие пункты — предварительные цели. Перед началом эпика обязателен полный ticket refinement и owner decision по развилкам.
+> **NEEDS_REFINEMENT:** нижеследующие пункты — предварительные цели. Перед началом эпика обязателен полный ticket refinement и решение Technical Director или Owner по развилкам в пределах их полномочий.
 
 #### E04-T01 — выбрать bounded workspace deployment
 
 **ЧТО.** На основании threat model и измерений выбрать: isolated OS user или rootless container.
 
-**Рекомендация.** Начать isolated OS user + bounded directory, если shell/process capability не требует сильной untrusted-code isolation; если агенту разрешается выполнять произвольный скачанный код, перейти на rootless container.
+**Историческая рекомендация до решения Owner.** Isolated OS user + bounded directory рассматривался для ограниченных capabilities; для исполнения произвольного кода рассматривался rootless container. Утверждённый выбор ниже имеет приоритет.
 
-**Owner gate.** Только здесь окончательный выбор.
+**Статус: DONE (архитектурный выбор, не реализация).** 2026-12-03 Owner утвердил rootless Podman как целевую deployment architecture для полного E04 Workspace Executor. Переиспользовать квалифицированную boundary, staging и lifecycle; не создавать параллельный executor на отдельном Unix-пользователе без доказанной необходимости. Это решение ограничено E04 и разрешает refinement T02 и следующих тикетов, но не установку, изменение конфигурации хоста или live-прогоны. Расширение capability требует собственных положительных и отрицательных acceptance tests, а квалификация verifier-среза ниже не доказывает безопасность полного executor. Approval contracts, ToolGateway и security gates сохраняются.
 
-**Решение владельца 2026-11-18 (для среза E04-T03, не для всего эпика).** Deployment штатного process verifier — rootless container на уже квалифицированной boundary (`core/rootless_podman.py`): агент исполняет произвольный код workspace, поэтому isolated OS user для process execution не выбран. Отдельный pinned image с make — `python:3.12.16-bookworm` (тот же Python 3.12.16 и та же Debian bookworm база, что и квалифицированный Python-образ, плюс build tools; `make` 4.3 проверен на хосте, Id `28d30c15b9e9c3b1d557441aad9592226e852f7716451d6c8df5b4f0c3ce3d1b`, digest `sha256:3c3ba8ad4c85eb63b7568f806434f14e33370056985da7fdf2673621cb1d7e93`). Python profile (`…-python-bounded-v3`, образ `37ccb536…`) не трогается. Выбор образа для полного `make check` репозитория (node/venv) — отдельное решение, не этот срез.
+**Историческое решение владельца 2026-11-18 (только для verifier-среза E04-T03).** Deployment штатного process verifier — rootless container на уже квалифицированной boundary (`core/rootless_podman.py`): агент исполняет произвольный код workspace, поэтому isolated OS user для process execution не выбран. Отдельный pinned image с make — `python:3.12.16-bookworm` (тот же Python 3.12.16 и та же Debian bookworm база, что и квалифицированный Python-образ, плюс build tools; `make` 4.3 проверен на хосте, Id `28d30c15b9e9c3b1d557441aad9592226e852f7716451d6c8df5b4f0c3ce3d1b`, digest `sha256:3c3ba8ad4c85eb63b7568f806434f14e33370056985da7fdf2673621cb1d7e93`). Python profile (`…-python-bounded-v3`, образ `37ccb536…`) не трогается. Выбор образа для полного `make check` репозитория (node/venv) — отдельное решение, не этот срез.
 
 **Не выбирать VM без измеренной необходимости.**
 
@@ -1480,7 +1479,7 @@ run'ы — владельца. Server-side ownership policy применяетс
 
 ### Epic E05 — verification, durable run state and recovery
 
-> **T01 DONE (PR #205); T03 T-A DONE (PR #215, main 4ffd7f62), T03 as a whole NOT READY; T02, T04–T07 NEEDS_REFINEMENT:** пункты T02, T04–T07 (и остаток T03) ниже — предварительные цели. Перед началом соответствующего тикета обязателен полный ticket refinement и owner decision по развилкам.
+> **T01 DONE (PR #205); T03 T-A DONE (PR #215, main 4ffd7f62), T03 as a whole NOT READY; T02, T04–T07 NEEDS_REFINEMENT:** пункты T02, T04–T07 (и остаток T03) ниже — предварительные цели. Перед началом соответствующего тикета обязателен полный ticket refinement и решение Technical Director или Owner по развилкам в пределах их полномочий.
 
 #### E05-T01 — postcondition model
 
@@ -1514,7 +1513,7 @@ custom_command
 
 **Delete-vs-wrap.** Псевдо-verifier удалить, не прятать за adapter.
 
-**Статус.** T-A DONE (PR #215 MERGED 2026-12-04, main `4ffd7f62`): удалён мёртвый `VerifierRunner` pseudo-verifier (G3), 9 файлов +50/−94. Эпик в целом NOT READY: D1 unchanged (DEC-E05-T03-D1-001 — UNVERIFIED/BLOCKED); остальные срезы pending.
+**Статус.** T-A DONE (PR #215 MERGED 2026-12-04, main `4ffd7f62`): удалён мёртвый `VerifierRunner` pseudo-verifier (G3), 9 файлов +50/−94. E05-T03 в целом NOT READY: D1 unchanged (DEC-E05-T03-D1-001 — UNVERIFIED/BLOCKED); остальные срезы pending. T-D (#217) остаётся открытым.
 
 #### E05-T04 — persist RunState
 
@@ -1546,7 +1545,7 @@ PR #203 MERGED, main 658a638). Browser cancel готов (E02).
 
 ### Epic E06 — modes, policy and UI simplification
 
-> **NEEDS_REFINEMENT:** нижеследующие пункты — предварительные цели. Перед началом эпика обязателен полный ticket refinement и owner decision по развилкам.
+> **NEEDS_REFINEMENT:** нижеследующие пункты — предварительные цели. Перед началом эпика обязателен полный ticket refinement и решение Technical Director или Owner по развилкам в пределах их полномочий.
 
 #### E06-T01 — UI vocabulary migration
 
@@ -1588,7 +1587,7 @@ PR #203 MERGED, main 658a638). Browser cancel готов (E02).
 
 ### Epic E07 — memory and context
 
-> **NEEDS_REFINEMENT:** нижеследующие пункты — предварительные цели. Перед началом эпика обязателен полный ticket refinement и owner decision по развилкам.
+> **NEEDS_REFINEMENT:** нижеследующие пункты — предварительные цели. Перед началом эпика обязателен полный ticket refinement и решение Technical Director или Owner по развилкам в пределах их полномочий.
 
 #### E07-T01 — inventory readers/writers stores
 
@@ -1624,7 +1623,7 @@ PR #203 MERGED, main 658a638). Browser cancel готов (E02).
 
 ### Epic E08 — cleanup and operational hardening
 
-> **NEEDS_REFINEMENT:** нижеследующие пункты — предварительные цели. Перед началом эпика обязателен полный ticket refinement и owner decision по развилкам.
+> **NEEDS_REFINEMENT:** нижеследующие пункты — предварительные цели. Перед началом эпика обязателен полный ticket refinement и решение Technical Director или Owner по развилкам в пределах их полномочий.
 
 #### E08-T01 — removal pass: MWV/legacy routing
 
@@ -1766,8 +1765,8 @@ Required E2E:
 
 make check:
 CI:
-Codex review:
-Blocking findings:
+Independent review (Codex / Freebuff, verdict and evidence link):
+Blocking findings and closure evidence:
 Last reviewed commit SHA:
 
 ## Owner decision required
@@ -1835,7 +1834,7 @@ required real E2E
 git diff review by Muse for accidental scope
 push
 open/update PR
-Codex independent review
+independent review (see dev_workflow)
 CI green
 fix blockers
 re-review changed commit
@@ -1844,11 +1843,11 @@ update STATE
 next ticket
 ```
 
-Решением владельца от 2026-11-25 разрешены **именованные linked worktrees** (стримы A/C/D/E, см. Streams выше): `/home/ki/Project/Slavikai` — исходный checkout владельца; `/home/ki/Project/Slavikai-rebuild`, `/home/ki/Project/Slavikai-foundation`, `/home/ki/Project/Slavikai-verification` (+ `/home/ki/Project/Slavikai-workspace` после решения E04-T01) — рабочие директории Muse. Один тикет/ветка/PR на worktree, параллельная реализация — по стримам и централизованной merge queue. После Codex review последнего HEAD, зелёного CI и `make git-check` Muse выполняет **ручной fast-forward push** своей PR-ветки в `origin/main` из своего worktree, предварительно проверив что текущий `origin/main` — предок PR HEAD. Original checkout не трогать. При GitHub protection rejection или non-FF — STOP, решение владельца. **GitHub auto-merge и встроенную merge queue GitHub не включать.**
+Решением владельца от 2026-11-25 разрешены **именованные linked worktrees** (стримы A/C/D/E, см. Streams выше): `/home/ki/Project/Slavikai` — исходный checkout владельца; `/home/ki/Project/Slavikai-rebuild`, `/home/ki/Project/Slavikai-foundation`, `/home/ki/Project/Slavikai-verification` (+ `/home/ki/Project/Slavikai-workspace` после решения E04-T01) — рабочие директории Muse. Один тикет/ветка/PR на worktree, параллельная реализация — по стримам и централизованной merge queue. После независимого review последнего HEAD по [dev_workflow](docs/workflow/dev_workflow.md#ci-и-review), зелёного CI и `make git-check` Muse выполняет **ручной fast-forward push** своей PR-ветки в `origin/main` из своего worktree, предварительно проверив что текущий `origin/main` — предок PR HEAD. Original checkout не трогать. При GitHub protection rejection или non-FF — STOP, решение владельца. **GitHub auto-merge и встроенную merge queue GitHub не включать.**
 
 Muse **не спрашивает владельца** о названиях внутренних функций, разбиении helper-ов, тестовой структуре, formatting, выборе очевидного стандартного Python API или локальном refactor внутри утверждённого тикета.
 
-Muse **обязана спросить при любой реальной развилке реализации «так или иначе»** (значимые варианты A/B, влияющие на архитектуру, контракты, security, продукт, backlog или поддержку), а также при расширении host roots, privileged operations, external send, root daemon, VM/container/OS-user, удалении пользовательских данных, создании worktree без решения владельца, вмешательстве в исходный checkout и любом sudo с точной командой. Требуются trade-offs, рекомендация и последствия; до ответа — `BLOCKED: REAL_IMPLEMENTATION_FORK`.
+Muse передаёт существенные технические развилки Technical Director, а вопросы вне делегированного мандата (продукт, фундаментальная архитектура, права, безопасность/gates, host/live и разрушительные действия) Owner. Блокируется затронутый тикет, а не независимый поток; рутинные шаги и штатный merge после всех gates не требуют повторного разрешения.
 
 Критический путь roadmap (порядок возможностей; реализация — dependency-driven parallel development с 2026-11-25, см. Streams выше):
 
