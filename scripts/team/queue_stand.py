@@ -401,6 +401,10 @@ def scenario_pause_writes(base: Path) -> None:
 
 
 def scenario_rollback(base: Path, base_sha: str, head_sha: str) -> None:
+    # Документированный вызов принимает короткие SHA (#219/#220), а git fetch
+    # и сравнение rev-parse требуют полные; разрешаем до начала сценария.
+    base_sha = git(ROOT, "rev-parse", f"{base_sha}^{{commit}}")
+    head_sha = git(ROOT, "rev-parse", f"{head_sha}^{{commit}}")
     base.mkdir(parents=True, exist_ok=True)
     repo = base / "rollback"
     git(base, "init", "-q", "-b", "main", str(repo))

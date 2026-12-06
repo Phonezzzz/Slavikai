@@ -93,7 +93,7 @@
   - `/home/ki/Project/Slavikai-verification` — стрим D (Verification & Recovery),
     служебная ветка `muse/slavikai-verification`.
   - `/home/ki/Project/Slavikai-workspace` — стрим E (Workspace Executor),
-    создаётся после решения E04-T01 и refinement E04-T02.
+    создаётся после refinement E04-T02; решение E04-T01 принято 2026-12-03.
 - Все деревья принадлежат одному Git-репозиторию, имеют общую историю и
   отдельные HEAD/index/working files. Это не независимые копии и не backup:
   исходный baseline закреплён Git SHA.

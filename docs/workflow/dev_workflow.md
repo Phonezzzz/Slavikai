@@ -9,7 +9,7 @@
   - `/home/ki/Project/Slavikai-rebuild` — стрим A (Host Bridge), ветка `muse/slavikai-rebuild`;
   - `/home/ki/Project/Slavikai-foundation` — стрим C (Foundation), ветка `muse/slavikai-foundation`;
   - `/home/ki/Project/Slavikai-verification` — стрим D (Verification & Recovery), ветка `muse/slavikai-verification`;
-  - `/home/ki/Project/Slavikai-workspace` — стрим E (Workspace Executor), создаётся после решения E04-T01 и refinement E04-T02.
+  - `/home/ki/Project/Slavikai-workspace` — стрим E (Workspace Executor), создаётся после refinement E04-T02; решение E04-T01 принято 2026-12-03.
 - Служебные ветки `muse/slavikai-*` не принимают изменения тикетов. Muse создаёт новую `pr-* ` ветку от актуального `origin/main` в своём worktree на каждый тикет; после успешного merge возвращается на служебную ветку и обновляет её fast-forward. **Один активный implementation-тикет на worktree.**
 - Новое worktree — только решением владельца (новый стрим); список выше — закрытый. Копия репозитория без отдельного согласия владельца запрещена. Muse не должна создавать другие деревья сама.
 - Git worktree — не резервная копия. Recovery baseline фиксируется неизменяемым SHA исходного `main` (`470a9a63280f9dac392f559a6fe99115db2e50d0`); за дополнительным backup/тегом обратиться к владельцу.
@@ -54,7 +54,7 @@
    актуальную базу `origin/main` и повторяет canonical check. Очередь интеграции:
    rebase — только выбранного PR (just-in-time, делает Muse); остальные PR при этом
    не трогаются.
-7. Если временная пауза допускает интеграцию этого PR, после `make git-check`, CI и независимого чистого review **текущего опубликованного HEAD**, при отсутствии блокеров, выполнить без повторного согласования Owner обычный **ручной fast-forward merge**:
+7. Пауза сама по себе не разрешает интеграцию: PR, открытый до паузы, вливается только по явному распоряжению Owner на этот PR. При таком распоряжении, после `make git-check`, CI и независимого чистого review **текущего опубликованного HEAD**, при отсутствии блокеров, выполнить без повторного согласования Owner обычный **ручной fast-forward merge**:
    - Для Muse (в своём worktree): повторить `git fetch origin`; убедиться, что `origin/main` является предком текущей PR-ветки и remote PR HEAD равен локальному; выполнить `git push origin <pr-branch>:refs/heads/main`. Non-fast-forward push Git отклонит. Это обновляет `main` непосредственно без merge-коммита и без работы в исходном worktree.
    - Для владельца/исполнителя в исходном дереве прежний порядок остаётся: `git merge --ff-only <pr-branch>` в `main` и `git push origin main`.
    - GitHub auto-merge и встроенную merge queue GitHub не включать. Если branch protection отвергает прямой push, `origin/main` изменился или есть blocker/неразрешённая развилка — **STOP**, сообщить владельцу, не выполнять обходов.

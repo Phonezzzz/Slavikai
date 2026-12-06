@@ -15,9 +15,9 @@ python scripts/team/queue_stand.py --base <#219> --head <#220>
 
 | Артефакт | Механизм очереди | Роль Buffy | Расхождения |
 |---|---|---|---|
-| `docs/team/prompts/buffy.md` | согласован | конфликт | роль PM/BA и право записи `queue.yaml` против read-only мандата |
-| `docs/team/goals.md` | согласован | конфликт | заголовок «Buffy — PM / BA»; сама цель не даёт полномочий |
-| `docs/team/schedules.md` | согласован | согласован | исправлена устаревшая формулировка `revision +1`; добавлено поведение под паузой |
+| `docs/team/prompts/buffy.md` | согласован | согласован | роль PM/BA и CAS-запись очереди подтверждены Owner 2026-12-06 |
+| `docs/team/goals.md` | согласован | согласован | цель задаёт направление и не выдаёт полномочий; полномочия — в prompt и `TEAM.md` |
+| `docs/team/schedules.md` | согласован | согласован | формулировка `revision +1` исправлена; добавлено поведение под паузой |
 
 Механизм очереди:
 
@@ -29,49 +29,31 @@ python scripts/team/queue_stand.py --base <#219> --head <#220>
   §4 фиксирует, что под паузой `claim`/`review`/`release`/`close` отклоняются, а
   `show`/`check` и эта сверка работают.
 
-## 2. Конфликт роли Buffy
+## 2. Решение Owner о роли Buffy
 
-Факты в репозитории:
+Вопрос «read-only Ticket Refinement Specialist или PM/BA с записью очереди» был открыт в
+предыдущей редакции этого файла. Owner закрыл его 2026-12-06:
 
-- `docs/team/prompts/buffy.md:1` — «Buffy — Project Manager / Business Analyst»;
-  строка 3 прямо заменяет прежнюю роль Ticket Refinement Specialist;
-- `docs/team/prompts/buffy.md`, раздел «Полномочия» — «Вести `docs/team/queue.yaml`»;
-- `docs/team/TEAM.md:29` — та же роль с очередью и приоритетами;
-- `docs/team/goals.md:7` — «Buffy — PM / BA».
+- целевая роль Buffy — PM/BA с правом обновления оперативной очереди через согласованный
+  CAS-механизм; прежние read-only ограничения заменяются при утверждении и активации
+  модели;
+- резервный независимый Freebuff Review при исчерпании квоты Codex подтверждён, включая
+  PR #219; обязательный чистый review актуального HEAD и остальные gates не отменяются;
+- подготовка и интеграция governance PR #219 и #220 разрешены после прохождения всех
+  обязательных gates; основная разработка остаётся на паузе.
 
-Действующий мандат этой сессии: Buffy — Ticket Refinement Specialist без управленческих и
-merge-полномочий, с запретом менять файлы репозитория, создавать commits/branches и делать
-push. Поэтому запись `queue.yaml` от Buffy одновременно нарушает read-only мандат и не имеет
-per-agent ограничения на стороне GitHub (см. блокер прав в PR #220).
+Записанные следствия в репозитории:
 
-Предложение (не применено, меняет полномочия — нужно решение Owner/TD):
+- `AGENTS.md` (раздел «Команда и полномочия») — Buffy ведёт очередь, код/контракты/merge
+  не её полномочия;
+- `docs/team/TEAM.md` §2–§4 — та же роль, единственный источник очереди, CAS-claim;
+- `docs/team/prompts/buffy.md` — «Полномочия»/«Запреты» уже соответствуют решению, правки
+  роли не требуются;
+- `docs/team/goals.md` — заголовок «Buffy — PM / BA» соответствует решению.
 
-```diff
---- docs/team/prompts/buffy.md
-+++ docs/team/prompts/buffy.md
-@@
--# Buffy — Project Manager / Business Analyst
-+# Buffy — Ticket Refinement Specialist
-@@
--Постоянная инструкция. Заменяет прежнюю роль Ticket Refinement Specialist.
-+Постоянная инструкция. Роль — подготовка пакетов и сверка состояния, без записи очереди.
-@@
--- Вести `docs/team/queue.yaml`: приоритет, порядок, `depends_on`, `refinement`,
--  `status: ready | needs_refinement | paused`, `blocker`, `note`. Каждая правка — CAS-commit
--  поверх прочитанного commit ветки `governance/queue` и новый `updated_at`; `updated_by` — журнал.
-+- Готовить предложение правки `docs/team/queue.yaml` (приоритет, `depends_on`, `refinement`,
-+  `blocker`, `note`) и передавать его владельцу записи; сам `governance/queue` Buffy не пишет.
-```
-
-Сопутствующие правки при этом решении: `docs/team/TEAM.md:29` (роль и запреты),
-`docs/team/TEAM.md:64` (владелец очереди), `docs/team/goals.md:7` (заголовок). Запись
-`governance/queue` остаётся у Muse (implementation-поля) и Owner (mode/worktrees); Buffy
-готовит пакеты и проверяет состояние.
-
-Точный вопрос Owner/TD: **сохраняется ли за Buffy право CAS-записи в `governance/queue`
-(тогда read-only мандат этой сессии отменяется и должен быть заменён явно), или роль
-фиксируется как read-only Ticket Refinement Specialist с правками выше?** До ответа
-действует текущий read-only мандат; prompt и Goals не изменялись.
+Границы, которые решение не меняет: код и контракты Buffy не меняет, merge не выполняет,
+DONE не присваивает, собственную работу независимо не аудирует. Повторное открытие
+вопроса о роли требует нового решения Owner.
 
 ## 3. Текст распоряжения Owner на resume
 
@@ -87,14 +69,14 @@ Goals и расписаний под паузой.
 - queue.yaml остаётся только на ветке governance/queue; зависимости — один список depends_on;
 - claim/review/release/close идут только CAS-записью поверх прочитанного commit,
   под паузой запись отклоняется; close PR не создаётся;
-- сверка артефактов и расхождения зафиксированы в docs/team/pause-audit.md;
-- роль Buffy: <read-only Ticket Refinement Specialist | PM/BA с записью очереди>;
-  соответствующие правки промпта, Goals и TEAM внесены отдельным PR;
+- сверка артефактов зафиксирована в docs/team/pause-audit.md;
+- роль Buffy: PM/BA с записью очереди через CAS (решение Owner 2026-12-06);
+  prompt, Goals, TEAM и AGENTS согласованы;
 - гейты implementation PR не менялись.
 
 Разрешаю снять паузу командой:
 python scripts/team/queue.py mode --resume --order <URL этого распоряжения>
 ```
 
-Пока строка о роли не заполнена и правки не внесены, resume неполон: распоряжение должно
-называть одно из двух состояний роли, иначе конфликт остаётся неразрешённым.
+Пока отдельного распоряжения с маркером `[QUEUE-RESUME]` нет, режим остаётся `paused`:
+эта сверка не является resume и не меняет `queue.yaml`.

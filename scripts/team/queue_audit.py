@@ -9,9 +9,8 @@ CAS-записью поверх прочитанного commit, close PR не �
 
     python scripts/team/queue_audit.py
 
-Скрипт ничего не меняет. Код возврата 1 — только если расходятся формулировки
-о механизме (их можно исправить в рамках модели). Конфликт роли Buffy с
-read-only мандатом печатается как OPEN: он требует решения Owner/TD.
+Скрипт ничего не меняет. Код возврата 1 — если расходятся формулировки о механизме
+или в `docs/team/pause-audit.md` нет записи о решении Owner по роли Buffy.
 """
 
 from __future__ import annotations
@@ -53,7 +52,8 @@ ARTIFACTS: dict[str, tuple[Rule, ...]] = {
     ),
 }
 
-ROLE_MARKERS = ("Project Manager / Business Analyst", "Вести `docs/team/queue.yaml`")
+ROLE_DECISION = "docs/team/pause-audit.md"
+ROLE_MARKERS = ("2026-12-06", "PM/BA", "Owner")
 
 
 def line_of(text: str, pattern: str) -> int | None:
@@ -79,14 +79,15 @@ def audit_artifact(relative: str, rules: tuple[Rule, ...]) -> list[str]:
     return failures
 
 
-def role_question() -> list[str]:
-    path = ROOT / "docs/team/prompts/buffy.md"
+def role_decision() -> list[str]:
+    """Роль Buffy подтверждена Owner; проверяется запись решения, а не догадка."""
+    path = ROOT / ROLE_DECISION
+    if not path.is_file():
+        return [f"MISSING {ROLE_DECISION}: решение Owner о роли Buffy не записано"]
     text = path.read_text(encoding="utf-8")
-    if all(marker in text for marker in ROLE_MARKERS):
-        return [
-            "OPEN docs/team/prompts/buffy.md: роль PM/BA с записью очереди конфликтует "
-            "с read-only мандатом; предложение правки — docs/team/pause-audit.md"
-        ]
+    missing = [marker for marker in ROLE_MARKERS if marker not in text]
+    if missing:
+        return [f"MISSING {ROLE_DECISION}: нет подтверждения роли Buffy ({', '.join(missing)})"]
     return []
 
 
@@ -97,14 +98,15 @@ def main() -> int:
         verdict = "PASS" if not artifact_failures else "MISMATCH"
         print(f"AUDIT {relative}: {verdict}")
         failures.extend(artifact_failures)
-    for message in role_question():
-        print(message)
+    role_failures = role_decision()
+    print("AUDIT docs/team/pause-audit.md: " + ("PASS" if not role_failures else "MISMATCH"))
+    failures.extend(role_failures)
     for message in failures:
         print(message)
     if failures:
         print(f"AUDIT FAILED: {len(failures)} расхождений")
         return 1
-    print("AUDIT OK: механизм очереди согласован; вопрос роли — за Owner/TD")
+    print("AUDIT OK: механизм очереди согласован; роль Buffy подтверждена Owner")
     return 0
 
 
