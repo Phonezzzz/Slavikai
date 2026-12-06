@@ -98,8 +98,8 @@ python scripts/team/queue.py mode --resume --order <URL этого распор�
 | `origin/main` | `fcae4b0fb1c3de7eaff2c4c5ed90043e161f1e87` («style: ruff format test_team_queue.py») | `git fetch --prune` + `git rev-parse`/`git ls-remote` |
 | Очередь | `b59827f669a3c2a6fd1aaf2e6919c880b668ee42`, revision 7, `mode: paused`, reason «Governance/runtime synchronization audit», `mode_order` = issue #225 | `git show origin/governance/queue:docs/team/queue.yaml`, `queue.py show` |
 | Активная работа / ready | 0 claim, 0 `ready`, 1 блокер (E03-T10) | `queue.py show` |
-| Открытые PR | #213 (E03-T10, blocked), #222, #223, #224, dependabot #168–#179 | `gh pr list` |
-| CI docs-PR | `quality` SUCCESS на всех трёх | `gh pr view --json statusCheckRollup` |
+| Открытые PR | #213 (E03-T10, blocked), #222, #223, #224, #227, dependabot #168–#179 | `gh pr list` |
+| CI docs-PR | `quality` SUCCESS на всех четырёх | `gh pr view --json statusCheckRollup` |
 | Независимое review | отсутствует (`reviewDecision` пуст) | `gh pr view` |
 | Worktrees | 14 деревьев, включая `Slavikai-workspace` (поток E) и `Slavikai-rebuild` (поток A) | `git worktree list` |
 | `docs/audit/` | каталога нет: отчёта DOT по #225 не существует | `git ls-tree origin/main docs/audit` |
@@ -128,10 +128,13 @@ python scripts/team/queue.py mode --resume --order <URL этого распор�
 | `DEC-E04-T02-Q1-001` | canonical backend — managed workspace; `WorkspaceBinding` доверенный; единый файловый backend; fail-closed без binding | E04-T02 §8, E04-T03 §8, E04-T04/T05 §12.1 |
 | `DEC-E04-T03-Q2-001` | `process_id` уникален на запуск; один контейнер на запуск; PID/start ticks/cgroup — дополнительные доказательства identity | E04-T03 §12 Q2, E04-T04/T05 §12.1 |
 | `DEC-E05-T03-D1-001` | неподтверждённый эффект — `UNVERIFIED`; `BLOCKED` только при реальной необходимости внешнего действия | E05-T04 §8, без изменения статуса E05-T03 |
+| `DEC-E04-T03-DEP-001` | T03 ждёт проверяемого контрактного среза T02 (S1–S6), а не всех семи операций; T04/T05 — потребители, не prerequisites | E04-T03 §8, E04-T02 §14 |
+| `DEC-E04-T04-Q1Q4-001` | typed `qualify` по capability; публикуется только `available`; `ToolRegistry` — единая точка каталога; снимок на старт run + переквалификация при resume; `workspace_terminal_run` в scope; без TTL-кэша сначала | E04-T04 §12.1 |
+| E04-T05 Q1–Q7 (TD, 2026-12-06 21:43) | identity из T03; отдельный логический durable registry без второго daemon; byte-offset `poll`/`log` как в Host Bridge; staging slot на весь lifetime; T05 даёт stop/kill primitive, E05-T07 интегрирует STOP; adopt только при доказанной identity | E04-T05 §12.1 |
 
-Решения записаны со ссылкой на источник (распоряжение Owner на аудит #225). Вопросы, по которым
-решения нет (кэш health, `enabled` vs гейт, место реестра, контракт `poll`/`log`, retention RunState,
-механизм OS-level FS-изоляции), оставлены открытыми — выдавать рекомендацию за решение нельзя.
+Решения записаны со ссылкой на источник (распоряжение Owner на аудит #225). Формальный ID решения по
+E04-T05 TD в переписке не присвоил — записан текст решения, а не выдуманный идентификатор. Вопросы, по
+которым решения TD нет, перечислены в пакетах (§12) и решением не считаются.
 
 ### 4.4 Результаты штатного валидатора (фактические)
 
@@ -154,37 +157,55 @@ $ git merge-base origin/main origin/governance/queue                            
 ### 4.5 Подготовленный набор изменений очереди (НЕ применён)
 
 Ни одна строка ниже не записана: под `mode: paused` `queue.py` отклоняет запись, а статусы, claims и
-`mode` в этом ходе не меняются. Набор — вход для первой штатной CAS-записи после `[QUEUE-RESUME]`.
+`mode` в этом ходе не меняются. Набор — **черновик**, а не готовый пакет CAS: зависимости, допустимость
+каждой записи и её соответствие ревизии очереди сверяются заново до любой записи после
+`[QUEUE-RESUME]`.
 
 | # | Тикет | Изменение | Основание |
 |---|---|---|---|
 | 1 | E04-T02 | `blocker: null`; `note` → «пакет полон (S1–S6), Q1 решён `DEC-E04-T02-Q1-001`; старт упирается только в worktree`» | решение TD записано, пакет полон |
-| 2 | E04-T03 | `blocker` сузить до worktree (убрать «решение TD по Q2»); `depends_on: [E04-T02]` | `DEC-E04-T03-Q2-001`; T03 зависит от среза T02 |
-| 3 | E04-T04 | `note` → «пакет полон; открыты Q1, Q4–Q8 (решения TD нет)» | PR #223 |
-| 4 | E04-T05 | `note` → «пакет полон; identity решена; открыты Q2–Q6» | PR #223 |
+| 2 | E04-T03 | `blocker` сузить до worktree (убрать «решение TD по Q2»); `depends_on: [E04-T02]` — только как контрактный срез S1–S6: снимается фиксацией среза, а не полной реализацией T02 | `DEC-E04-T03-Q2-001`; `DEC-E04-T03-DEP-001` |
+| 3 | E04-T04 | `note` → «пакет полон; Q1, Q4–Q8 решены `DEC-E04-T04-Q1Q4-001`, новых развилок нет» | PR #223 §12.1 |
+| 4 | E04-T05 | `note` → «пакет полон; identity решена; Q2–Q6 решены пакетом TD 2026-12-06 21:43» | PR #223 §12.1 |
 | 5 | E03-T11 | `refinement: docs/refinement/E03-T11.md`; `depends_on: [E03-T10]`; `blocker` = «E03-T10 blocked + worktree Slavikai-rebuild занят» | новый пакет, `ROADMAP.md` шаг 7 |
 | 6 | E05-T04 | `refinement: docs/refinement/E05-T04.md`; `depends_on: []` (вместо жёсткой связи с E05-T03) | `ROADMAP.md` шаг 4; D1 не блокирует хранение |
 | 7 | E05-T03 | `blocker.reason` сузить: D1 = `UNVERIFIED` (решение записано), остаются нереализованные срезы | `DEC-E05-T03-D1-001` |
 | 8 | все | `updated_by: buffy`, новый `updated_at`, `revision: 7 → 8` | CAS-правило `QUEUE.md` §6 |
 
-`ready` в наборе нет ни у одного тикета: у E04-тикетов отсутствует свободный worktree потока E в
-`git worktree list`, у E03-T11 открыт `depends_on`, у E05-T04 остаются открытые вопросы TD.
-Присвоение `ready` — отдельное решение после `[QUEUE-RESUME]`, когда условия выполнены.
+`ready` в наборе нет ни у одного тикета: режим `paused` запрещает `claim`, у E03-T11 открыт
+`depends_on`, у E05-T04 остаются вопросы вне решений TD. Worktree потока E блокером не является —
+`/home/ki/Project/Slavikai-workspace` существует (ветка `muse/slavikai-workspace`, 0 claim, 0 `ready`,
+дерево чистое), а свободность слота проверяется в момент `claim`. Присвоение `ready` — отдельное решение
+после `[QUEUE-RESUME]`, когда условия выполнены.
 
 ### 4.6 Оставшиеся блокеры и условия resume
 
+Условия resume берутся из #225; здесь они только воспроизведены проверяемо и не расширяются.
+Отчёт DOT по #225 открыт: каталога `docs/audit/` в `origin/main` нет.
+
 | Блокер | Владелец | Проверяемое условие снятия |
 |---|---|---|
-| DOT не опубликовал независимый отчёт по #225 | DOT | docs-only PR в `docs/audit/<date>-<slug>.md`, сверяющий claim/close/mode и эти факты |
-| Независимого review нет ни на одном docs-PR | Codex Review / Freebuff Review | review точного HEAD каждого PR; зелёный CI его не заменяет |
-| E03-T10 `blocked` (PR #213) | owner | независимый review на HEAD `b0be1f8` + закрытие A14/PD-002 |
-| E04-тикеты ждут worktree потока E | owner | `Slavikai-workspace` появляется в `git worktree list` |
+| DOT не опубликовал независимый отчёт по #225 | DOT | отчёт по #225 опубликован, блокирующие findings закрыты и независимо перепроверены |
 | Режим `paused` | owner | распоряжение с маркером `[QUEUE-RESUME]` (issue/comment), затем `queue.py mode --resume --order <url>` |
+| Загруженные инструкции и Goal не сверены (в настройках остался старый read-only мандат) | Buffy + DOT | сверка с `docs/team/prompts/buffy.md` и `TEAM.md` подтверждена поведением после штатного события; `git readback` документов доказательством загруженного мандата не является |
+| Работоспособность Buffy после лимита не подтверждена | Buffy | один безопасный результат после события: сверка tip/revision/mode очереди без записи |
 
-**Условия resume, сформулированные проверяемо:** (1) отчёт DOT опубликован и не содержит открытых
-findings по claim/close/mode; (2) на точном HEAD каждого docs-PR есть независимое review; (3) после
-этого — распоряжение Owner с `[QUEUE-RESUME]`, CAS-переход `revision 7 → 8` в `mode: active`.
-До выполнения всех трёх новые implementation-старты запрещены.
+**Условия resume, сформулированные проверяемо:** (1) блокирующие findings #225 закрыты и подтверждены
+независимой проверкой; (2) фактически загруженные инструкции и Goal сверены с
+`docs/team/prompts/buffy.md` и `TEAM.md`, и это подтверждено поведением после штатного события, а не
+`git readback`; (3) работоспособность Buffy подтверждена безопасным результатом после события;
+(4) tip, `revision`, `mode` и `resume_requires` очереди перечитаны заново и совпадают с ожидаемыми
+(`b59827f`, ревизия 7, `paused`); (5) распоряжение Owner с `[QUEUE-RESUME]`, затем CAS-переход
+`revision 7 → 8`. До выполнения всех пунктов новые implementation-старты запрещены.
+
+Вне условий resume:
+
+- независимое review точного HEAD и `make git-check` — обязательные гейты интеграции каждого PR, но не
+  условие resume: resume не зависит от merge этих docs-PR;
+- #213 (E03-T10) — локальный блокер потока A (`review` на HEAD `b0be1f8` и A14/PD-002), общим условием
+  resume не является;
+- worktree потока E уже существует (`/home/ki/Project/Slavikai-workspace`), требовать его создания как
+  блокер нельзя; свободность слота проверяется в момент `claim`.
 
 ### 4.7 Что не проверено
 
