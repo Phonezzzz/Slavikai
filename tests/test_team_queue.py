@@ -464,6 +464,91 @@ def test_pause_requires_verified_owner_order(
     assert data["mode_order"]["author"] == OWNER
 
 
+def test_pause_from_explicit_null_resume_requires_survives_pause_resume_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Регрессия #225: pause из rev 6 (resume_requires: null) не должен падать.
+
+    Старт с явным null, pause -> resume -> pause на изолированной очереди:
+    revision +1 на каждом шаге, тикеты/claims не меняются, отказ для
+    неавторизованного распоряжения сохраняется.
+    """
+    stand = _stand(
+        tmp_path,
+        _queue_data([_ticket("T1"), _ticket("T2", priority=20)], resume_requires=None),
+    )
+    # Claim T1, чтобы проверить, что claims переживают смену режима.
+    assert (
+        _cli(
+            stand,
+            "claim",
+            "T1",
+            "--worktree",
+            "W1",
+            "--branch",
+            "pr-t1",
+            "--base-main",
+            stand.main_sha,
+        ).returncode
+        == 0
+    )
+    before, tip = _remote_queue(stand)
+    snapshot = before["tickets"]
+
+    # Отказ для неавторизованного распоряжения (до первого pause).
+    _order_fixture(tmp_path, monkeypatch, author="muse")
+    denied = _cli(
+        stand, "mode", "--pause", "--order", "https://api.github.com/order", "--reason", "hold"
+    )
+    assert denied.returncode == 4
+    assert "должен подтвердить Owner" in denied.stderr
+    data, tip_after_denied = _remote_queue(stand)
+    assert tip_after_denied == tip
+    assert data == before
+
+    # Pause 1 из явного null.
+    _order_fixture(tmp_path, monkeypatch)
+    paused = _cli(
+        stand, "mode", "--pause", "--order", "https://api.github.com/order", "--reason", "audit"
+    )
+    assert paused.returncode == 0, paused.stderr
+    data, tip = _remote_queue(stand)
+    assert data["mode"] == "paused"
+    assert data["mode_reason"] == "audit"
+    assert data["resume_requires"] == queue.DEFAULT_RESUME_REQUIRES
+    assert data["revision"] == before["revision"] + 1
+    assert data["tickets"] == snapshot
+
+    # Resume.
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-RESUME] audit complete")
+    resumed = _cli(
+        stand, "mode", "--resume", "--order", "https://api.github.com/order-resume"
+    )
+    assert resumed.returncode == 0, resumed.stderr
+    data, tip = _remote_queue(stand)
+    assert data["mode"] == "active"
+    assert data["revision"] == before["revision"] + 2
+    assert data["tickets"] == snapshot
+
+    # Pause 2: снова из состояния после resume.
+    _order_fixture(tmp_path, monkeypatch)
+    paused_again = _cli(
+        stand,
+        "mode",
+        "--pause",
+        "--order",
+        "https://api.github.com/order2",
+        "--reason",
+        "audit again",
+    )
+    assert paused_again.returncode == 0, paused_again.stderr
+    data, _ = _remote_queue(stand)
+    assert data["mode"] == "paused"
+    assert data["resume_requires"] == queue.DEFAULT_RESUME_REQUIRES
+    assert data["revision"] == before["revision"] + 3
+    assert data["tickets"] == snapshot
+
+
 def test_mode_change_without_order_fails_check(tmp_path: Path) -> None:
     stand = _stand(tmp_path, _queue_data([_ticket("T1")]))
     data, tip = _remote_queue(stand)

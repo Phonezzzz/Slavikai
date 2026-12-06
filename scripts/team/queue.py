@@ -50,6 +50,9 @@ WRITERS = ("buffy", "muse", "dot", "td", "owner")
 SHA1 = re.compile(r"^[0-9a-f]{40}$")
 SCOPE_MARKER = re.compile(r"<!--\s*queue-scope:\s*([^>]*?)\s*-->")
 OWNER_ORDER = {"pause": "[QUEUE-PAUSE]", "resume": "[QUEUE-RESUME]"}
+DEFAULT_RESUME_REQUIRES = (
+    "Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины."
+)
 
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "needs_refinement": frozenset({"ready", "paused", "blocked"}),
@@ -1114,10 +1117,9 @@ def set_mode_plan(
         if not reason or not reason.strip():
             raise QueueError("pause: нужна причина --reason")
         new_data["mode_reason"] = reason
-        new_data.setdefault(
-            "resume_requires",
-            "Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины.",
-        )
+        # Явная запись: setdefault пропускает resume_requires: null (rev 6),
+        # а валидатор требует непустое значение при mode=paused.
+        new_data["resume_requires"] = DEFAULT_RESUME_REQUIRES
     errors = validate(new_data)
     errors.extend(validate_transitions(data, new_data))
     if errors:
