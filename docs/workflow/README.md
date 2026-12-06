@@ -1,6 +1,6 @@
 # Workflow docs
 
-Документы по разработке, проверкам и contribution. Текущая очередь и режим: [queue.yaml](../team/queue.yaml) и проекция [STATE](../../STATE.md), не архивные планы.
+Документы по разработке, проверкам и contribution. Текущая очередь и режим: ветка `governance/queue` (`python scripts/team/queue.py show`); [STATE](../../STATE.md) — снимок, не источник.
 
 - `CONTRIBUTING.md` — локальная разработка и contribution notes.
 - `dev_workflow.md` — обязательный git workflow.

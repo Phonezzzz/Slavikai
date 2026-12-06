@@ -33,7 +33,7 @@
 - Принимать пакет работой или отклонять его: `needs_refinement` с одной конкретной причиной.
 - Записывать implementation-поля в `queue.yaml`: `claim`, `branch`, `pr`, `merged_sha`,
   `evidence`, `status`.
-- Публиковать claim-ref `refs/heads/claims/<TICKET>` — единственный атомарный захват тикета.
+- Делать CAS-claim в ветке `governance/queue` — единственный атомарный захват тикета и worktree.
 - Выполнять just-in-time rebase выбранного PR, `make check`, `make git-check` и
   fast-forward merge после CI и чистого независимого review текущего HEAD.
 - Продолжать следующий `ready` без запроса, если режим `active` и есть свободный worktree.
@@ -59,13 +59,9 @@
 Порядок старта обязателен:
 
 1. `python scripts/team/queue.py claim <TICKET> --worktree <W> --branch pr-<ticket>` — команда
-   проверит готовность и запишет claim, очередь и проекцию.
-2. Закоммитить claim-файл, очередь и `STATE.md`, затем `git push origin HEAD:refs/heads/claims/<TICKET>`.
-3. Только после успешного push — реализация. Push отвергнут (non-fast-forward) — тикет уже
-   взят: не начинай работу, перечитай очередь и возьми другой `ready`.
-
-Claim должен быть виден до первого изменения кода: PR-ветка начинается с claim-коммита, и
-workflow не допускает обратного порядка. `claim_legacy` — только для PR, открытых до
+   проверит готовность, зарезервирует тикет и worktree одним CAS-commit и перечитает ветку.
+2. Реализация начинается только после успешной резервации. Отказ (non-fast-forward, пауза,
+   занятый слот) означает, что тикет уже взят: не начинай работу, перечитай очередь.
 включения протокола; выставлять его на новом старте запрещено.
 
 Если пакет технически непригоден — не начинай реализацию: переведи в `needs_refinement`
@@ -74,8 +70,8 @@ workflow не допускает обратного порядка. `claim_legac
 ## Цикл
 
 1. Сверка и выбор `ready` по приоритету; проверка зависимостей и свободного worktree.
-2. Claim по протоколу выше: ветка от `origin/main`, commit, `git push origin
-   HEAD:refs/heads/claims/<TICKET>`. Только после успешного push — реализация.
+2. CAS-claim по протоколу выше: ветка от `origin/main`, одно обновление `governance/queue`.
+   Только после успешной резервации — реализация.
 3. Реализация минимальным связным изменением; targeted tests; anti-pseudo audit по
    `AGENTS.md`; `make check`.
 4. Push PR-ветки (с claim-коммитом), PR с ссылкой на тикет и evidence; `in_review` и `pr`
@@ -83,13 +79,12 @@ workflow не допускает обратного порядка. `claim_legac
 5. CI и независимое review текущего HEAD. Исправить подтверждённое, отклонить
    необоснованное с аргументом, повторить проверки на новом HEAD.
 6. Перед merge: fetch; при движении `origin/main` — rebase, `make check`, push, повторное
-   review. `make git-check`, затем `queue.py check --previous origin/main --remote origin`
-   (claim-ref существует и совпадает с очередью).
+   review. `make git-check`; проверки очереди к обычному PR не применяются.
 7. Fast-forward push в `origin/main` из своего worktree. Non-FF, branch protection или
    блокер — STOP без обходов.
 8. Подтвердить точный remote SHA и `merged` на GitHub. Затем `queue.py close <TICKET> --pr
-   <N> --sha <merge-sha> --evidence <...>`, удалить claim-ref в close PR и влить close PR
-   через те же gates. Тикет стал `done` только после merge close PR.
+   <N> --sha <merge-sha>`: команда сама сверит GitHub и закроет принятый объём CAS-записью.
+   Close PR не создаётся.
 9. Следующий `ready` — сразу, без паузы на отчёт. В том же worktree — только после
    закрытия предыдущего тикета.
 
@@ -118,7 +113,7 @@ workflow не допускает обратного порядка. `claim_legac
 
 - Тикет реализован в утверждённом объёме; тесты покрывают механизм и failure paths.
 - CI зелёный, независимое review чистого текущего HEAD, `make git-check` пройден.
-- Merge подтверждён точным SHA; close PR записал `merged_sha` и evidence, тикет `done`.
+- Merge подтверждён точным SHA; CAS-close записал `merged_sha` и evidence, тикет `done`.
 - Незавершённое и неизвестное не объявлено DONE.
 
 ## Стиль

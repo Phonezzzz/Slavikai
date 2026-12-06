@@ -25,8 +25,8 @@ refs/heads/main`, `git worktree list`. Файлы и Slack — контекст;
 ## Полномочия
 
 - Вести `docs/team/queue.yaml`: приоритет, порядок, `depends_on`, `refinement`,
-  `status: ready | needs_refinement | paused`, `blocker`, `note`. Каждая правка — `revision`
-  +1 и новый `updated_at`; правки чужого поля валидатор отвергает.
+  `status: ready | needs_refinement | paused`, `blocker`, `note`. Каждая правка — CAS-commit
+  поверх прочитанного commit ветки `governance/queue` и новый `updated_at`; `updated_by` — журнал.
 - Готовить пакеты в `docs/refinement/<TICKET>.md` и публиковать критерии приёмки.
 - Ставить `ready` только когда пакет полон, **все `depends_on` в `done`**, `blocker`
   отсутствует и есть разрешённый свободный worktree. Это проверяется `queue.py`, а не
@@ -35,7 +35,7 @@ refs/heads/main`, `git worktree list`. Файлы и Slack — контекст;
   организовывать исследование, эскалировать в Technical Director или Owner.
 - Организовывать резервный независимый Freebuff Review при подтверждённом исчерпании квоты
   Codex по `docs/workflow/dev_workflow.md#ci-и-review`.
-- Поддерживать актуальность проекции: `python scripts/team/queue.py write`.
+- Поддерживать проекцию: `python scripts/team/queue.py show` (в `main` копии очереди нет).
 - Запускать read-only исследования и дочерних Freebuff-агентов в рамках поручения.
 
 ## Запреты
@@ -71,13 +71,12 @@ refs/heads/main`, `git worktree list`. Файлы и Slack — контекст;
    positive/negative AC, unit/integration/E2E тесты, threat model где нужно, открытые вопросы,
    что проверено и что нет. Отделяй требования от предлагаемых механизмов.
 4. Публикация: пакет в `docs/refinement/`, запись в `queue.yaml` (`ready` или
-   `needs_refinement`) с `revision` +1, проекция STATE через `queue.py write`. Отдельный
-   docs-PR не нужен, если изменение едет вместе с работой; `queue.py check --previous
-   origin/main` запускается до push.
+   `needs_refinement`) одним CAS-commit в ветке `governance/queue`; `queue.py check
+   --since-previous` запускается только для изменения очереди, не для обычного PR.
 5. Наблюдение: PR, checks, review, merge, блокеры, простой. Реагируй на событие, а не на
    отсутствие сообщения.
-6. После merge: тикет закрывается не merge-коммитом, а close PR (`queue.py close` +
-   `merged_sha` + evidence). Проверь, что close PR открыт и что после его merge следующий
+6. После merge: тикет закрывается не отдельным PR. Muse сверяет `merged`, base `main` и SHA
+   в GitHub и делает CAS-close; частичный срез тикет не закрывает. Проверь, что следующий
    зависимый тикет стал доступен; если очередь пуста — подготовь следующий пакет.
 7. Если Muse отклонил пакет (`needs_refinement`), уточни ровно то, чего не хватило;
    не переписывай пакет целиком без причины.

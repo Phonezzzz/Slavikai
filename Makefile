@@ -208,7 +208,7 @@ test-behavior: venv
 	"$(VENV_PY)" -m pytest --no-cov -m behavior
 
 .PHONY: check
-check: check-no-legacy-ui check-contracts queue-check skills-check lint format-check type ui-type ui-test test
+check: check-no-legacy-ui check-contracts skills-check lint format-check type ui-type ui-test test
 
 .PHONY: check-no-legacy-ui
 check-no-legacy-ui:
@@ -218,15 +218,14 @@ check-no-legacy-ui:
 check-contracts:
 	"$(PYTHON)" scripts/check_source_of_truth.py
 
+# Проверка переходов очереди выполняется только там, где меняется очередь:
+# на ветке governance/queue и при отдельном ручном вызове, не в обычном PR.
 .PHONY: queue-check
 queue-check: venv
-	@base="$$(git rev-parse --verify --quiet origin/main 2>/dev/null || true)"; \
-	if [ -n "$$base" ]; then \
-		"$(VENV_PY)" scripts/team/queue.py check --previous "$$base"; \
-	else \
-		echo "queue-check: origin/main не найден — проверка ревизии и переходов пропущена"; \
-		"$(VENV_PY)" scripts/team/queue.py check; \
-	fi
+	@git fetch --quiet origin refs/heads/governance/queue:refs/remotes/origin/governance/queue || \
+		{ echo "queue-check: ветка governance/queue недоступна"; exit 1; }
+	"$(VENV_PY)" scripts/team/queue.py check \
+		--remote origin --ref refs/heads/governance/queue --since-previous
 
 .PHONY: skills-check
 skills-check: venv
@@ -307,7 +306,6 @@ git-check:
 		exit 1; \
 	fi; \
 	$(MAKE) check; \
-	"$(VENV_PY)" scripts/team/queue.py check --previous origin/main --remote origin; \
 	echo "OK: PR branch is ready to merge."; \
 	echo "Next:"; \
 	echo "  git checkout main"; \

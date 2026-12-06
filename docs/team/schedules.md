@@ -8,8 +8,8 @@
 | Событие | Источник | Кого будит |
 |---|---|---|
 | новый/обновлённый PR, завершение checks, review | GitHub (уведомления, `gh pr list`) | Muse |
-| merge PR тикета в `main` | GitHub | Muse (close PR), Buffy (следующий `ready`) |
-| close PR влит | GitHub | Muse, Buffy |
+| merge PR тикета в `main` | GitHub | Muse (CAS-close), Buffy (следующий `ready`) |
+| тикет закрыт в очереди | GitHub + очередь | Muse, Buffy |
 | `ready` без старта дольше порога | сканирование очереди | Buffy, затем Muse |
 | `in_progress` без коммитов дольше порога | GitHub + очередь | DOT → Buffy |
 | PR без движения после review | GitHub | DOT → Muse |
@@ -42,8 +42,8 @@ Buffy не обязана быть онлайн постоянно: её фун�
 
 ## 4. Восстановление после пропущенных событий
 
-Журнала событий нет и он не нужен. Checkpoint — `docs/team/queue.yaml` (`updated_at`,
-записи тикетов) и GitHub. При старте после паузы:
+Журнала событий нет и он не нужен. Checkpoint — `docs/team/queue.yaml` на ветке `governance/queue`
+(`updated_at`, записи тикетов) и GitHub. При старте после паузы:
 
 1. `git fetch`, `git ls-remote origin refs/heads/main`, `gh pr list --state open`.
 2. Сверить HEAD открытых PR с записями очереди.
@@ -83,7 +83,7 @@ Buffy не обязана быть онлайн постоянно: её фун�
 |---|---|
 | DOT | плановый обход заканчивается docs-only PR `audit/<date>-<slug>` |
 | Buffy | событие `[BUFFY]` даёт правку `queue.yaml` (`revision` +1) в PR |
-| Muse | событие о `ready` даёт опубликованный claim-ref (`claims/_delivery-probe` допустим, сразу удаляется) |
+| Muse | событие о `ready` даёт успешный CAS-claim в ветке `governance/queue` |
 | Technical Director | ответ на развилку записан в ADR или пакет |
 
 Если в течение суток после включения канала нет ни действия, ни явного отказа платформы,

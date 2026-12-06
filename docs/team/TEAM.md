@@ -62,10 +62,11 @@ Buffy не утверждает архитектуру: спор Buffy и Muse �
 |---|---|---|
 | Коммиты, ветки, PR, checks, reviews, merge SHA | GitHub | платформа |
 | Очередь, зависимости, назначения, блокеры, режим проекта, решения по тикетам | `docs/team/queue.yaml` | Buffy (очередь/приоритет/пакет), Muse (implementation-поля), DOT (audit-поле) — по правилам `QUEUE.md` |
-| Захват тикета (claim) | `refs/heads/claims/<TICKET>` на origin + `docs/team/claims/<TICKET>.yaml` | Muse; атомарность даёт сервер, а не файл |
-| Проекция состояния для чтения | `STATE.md` | генерируется `scripts/team/queue.py`, вручную не редактируется |
+| Захват тикета (claim) | CAS-commit в `docs/team/queue.yaml` на ветке `governance/queue` | Muse; атомарность даёт non-fast-forward push, а не файл |
+| Проекция состояния для чтения | `STATE.md` на ветке `governance/queue` | генерируется `scripts/team/queue.py`, вручную не редактируется |
 | Готовность модели к включению и её откат | `docs/team/rollout.md` | Buffy; фазы и проверки — по этому файлу, каждый шаг — решение Owner |
-| Объём работ и зависимости | `ROADMAP.md` | Technical Director / Owner; Buffy и Muse предлагают изменения |
+| Объём работ | `ROADMAP.md` | Technical Director / Owner; Buffy и Muse предлагают изменения |
+| Исполняемые зависимости | `depends_on` в `queue.yaml` на ветке `governance/queue` | Buffy; единственный список |
 | Технический пакет тикета | `docs/refinement/<TICKET>.md` | Buffy |
 | Аудит | `docs/audit/<date>-<slug>.md` | DOT: docs-only PR, только `docs/audit/` и поле `audit` в `queue.yaml` |
 | Capability-truth (реализовано/partial/target) | `docs/runtime_contract_claims.json` + `docs/SOURCE_OF_TRUTH.md` | автор изменения контракта в своём PR |
@@ -94,14 +95,14 @@ DOT ──(наблюдение, аудит, findings)──▶ queue.yaml (audi
 Правила потока:
 
 1. Buffy готовит пакет и ставит `ready` — Muse не ждёт отдельного сообщения.
-2. Muse берёт `ready` в свободный worktree и **сначала публикует claim-ref**; только после
-   успешного `git push origin HEAD:refs/heads/claims/<TICKET>` начинается реализация.
+2. Muse берёт `ready` в свободный worktree и **сначала делает CAS-claim** в общей очереди;
+   только после успешной резервации начинается реализация.
 3. PR-события и завершение checks читает Muse; Buffy не пересылает их.
 4. DOT независимо сверяет факты и публикует findings; findings меняют очередь только через
    Buffy (приоритет) или Muse (исправление).
 5. Technical Director получает развилки, которые Muse или Buffy не вправе решить, и отвечает
    решением, а не подтверждением.
-6. Merge тикета не закрывает его в очереди: следом идёт close PR (§9).
+6. Merge тикета не закрывает его в очереди: Muse сверяет GitHub и делает CAS-close без отдельного PR (§9).
 
 ## 6. События
 
@@ -109,10 +110,10 @@ DOT ──(наблюдение, аудит, findings)──▶ queue.yaml (audi
 
 | Событие | Кто реагирует | Действие |
 |---|---|---|
-| `ready` в очереди, освободился worktree | Muse | claim-ref, затем реализация |
+| `ready` в очереди, освободился worktree | Muse | CAS-claim тикета и worktree, затем реализация |
 | PR открыт / обновлён / checks завершены / review отправлен | Muse | исправить подтверждённое, повторить review на новом HEAD, merge при gates |
-| merge тикета в `main` | Muse | `queue.py close` и close PR; после его merge взять следующий `ready` |
-| close PR влит | Muse, Buffy | зависимые тикеты стали доступны; следующий `ready` без паузы |
+| merge тикета в `main` | Muse | `queue.py close` с проверкой GitHub; затем взять следующий `ready` |
+| тикет закрыт в очереди | Muse, Buffy | зависимые тикеты стали доступны; следующий `ready` без паузы |
 | mention `[BUFFY]` в `#slavikai-dev`, сообщение Owner/DOT/TD | Buffy | сверить очередь и GitHub, действовать |
 | `[DOT][WAKE:BUFFY]` по порогу простоя | Buffy | разобрать простой, устранить организационный блокер |
 | расписание DOT | DOT | плановый аудит: простои, блокеры, расхождения док/факт, повторные классы дефектов |
@@ -148,10 +149,9 @@ merge, запись очереди, отчёт с evidence.
 ## 8. Дублирование работы
 
 - Один активный implementation-тикет на worktree; проверяется валидатором очереди.
-- Claim — атомарное создание `refs/heads/claims/<TICKET>` на origin; PR-ветка начинается с
-  этого коммита. GitHub assign атомарным захватом не считается и для захвата не используется.
-  Два одновременных claim разрешает сервер: второй push отвергается, и второй исполнитель
-  не стартует.
+- Claim — один CAS-commit в `docs/team/queue.yaml` на ветке `governance/queue`; он
+  резервирует и тикет, и worktree. GitHub assign атомарным захватом не считается. Два
+  одновременных claim разрешает non-fast-forward push: второй исполнитель не стартует.
 - Один писатель на поле: Buffy не меняет implementation-поля, Muse не меняет приоритет
   и порядок, DOT пишет только `audit`.
 - Второй очереди, второго STATE и «сводного плана» нет. Если два тикета затрагивают один
@@ -173,11 +173,10 @@ Muse при старте либо принимает пакет работой, 
 `done` требует merged PR, точного merge SHA и ссылки на evidence (CI, review, тесты), а также
 освобождённого claim. Отдельное «одобрение» DONE не выдается: DONE — факт, а не решение.
 
-Закрытие вынесено в отдельный шаг, потому что fast-forward коммит не может содержать свой
-SHA: после merge Muse выполняет `queue.py close`, открывает close PR (только `queue.yaml`,
-`STATE.md` и удаление claim-файла), проводит его через те же gates и вливает. Только merge
-close PR делает зависимые тикеты доступными. DOT проверяет выборку; найденное расхождение
-возвращает тикет в работу и попадает в аудит.
+Закрытие не требует отдельного PR: после merge Muse выполняет `queue.py close`, который
+берёт `merged`, base `main` и SHA напрямую из GitHub, проверяет весь объявленный объём
+тикета и одним CAS-обновлением освобождает слот. Частичный срез тикет не закрывает. DOT
+проверяет выборку; найденное расхождение возвращает тикет в работу и попадает в аудит.
 
 ## 10. Независимый контроль
 
@@ -266,8 +265,8 @@ Owner о замещении. Второй агент не получает чу�
 состояние, а берутся из коммитов, которые изменили запись.
 
 Команды для каждой метрики:
-`git log --format='%H %cI' -p -- docs/team/queue.yaml` (переходы статусов), `gh pr view --json
-createdAt,mergedAt,reviews`, `git ls-remote origin 'refs/heads/claims/*'`.
+`git log --format='%H %cI' -p origin/governance/queue -- docs/team/queue.yaml` (переходы
+статусов), `gh pr view --json createdAt,mergedAt,reviews`, `git ls-remote origin refs/heads/governance/queue`.
 
 | Показатель | Определение | Источник |
 |---|---|---|
@@ -276,7 +275,7 @@ createdAt,mergedAt,reviews`, `git ls-remote origin 'refs/heads/claims/*'`.
 | Время старт → merge | `mergedAt` PR минус время коммита `in_progress` | GitHub + `git log` |
 | Циклы review/fix | число review-раундов и push после review на PR | GitHub |
 | Необоснованный простой | время в `ready`/`in_review` сверх порога без `blocker` и без движения в GitHub | `git log` + GitHub |
-| Вмешательства Owner | число блокеров с `blocker.owner: owner` и смен `mode`, сделанных `updated_by: owner` | `git log` queue.yaml |
+| Вмешательства Owner | число блокеров с `blocker.owner: owner` и смен `mode` с подтверждённым `mode_order.author: owner` | `git log` ветки `governance/queue` |
 | Дефекты после merge | PR-исправления, ссылающиеся на влитый PR, и находки DOT за 14 дней | GitHub + аудит |
 
 Базовые значения до 2026-12-05 неполны: очередь велась вручную, часть фактов утеряна.
@@ -303,8 +302,8 @@ CODEOWNERS как источника merge-полномочий, ручного 
    инструкции и настраивает пробуждение. Доставка каждого канала проверяется фактическим
    действием участника (см. `schedules.md` §7), а не фактом настройки. Без подтверждённой
    доставки фаза не закрыта.
-4. **Включение очереди.** Отдельным распоряжением Owner: `mode: active` (пишет Buffy с
-   `updated_by: owner`), первый `ready` проходит claim → merge → close PR.
+4. **Включение очереди.** Отдельным распоряжением Owner: `mode: active` через
+   `queue.py mode --resume --order <github-url>`; первый `ready` проходит claim → merge → CAS-close.
 5. **Снятие паузы.** Только после фазы 4 и отдельным распоряжением Owner. До этого новые
    implementation-старты запрещены.
 6. **Разбор.** Через две недели DOT проверяет метрики §14 и фактические простои; Buffy
@@ -313,11 +312,12 @@ CODEOWNERS как источника merge-полномочий, ручного 
 **Откат** (выполняется под паузой, до любых стартов):
 
 1. Остановить новые старты: `mode: paused` (или прежний режим) и запрет claim.
-2. Удалить claim-refs `refs/heads/claims/*`; незавершённые PR не трогать.
-3. `git revert -m 1 <merge-commit governance PR>` — один revert возвращает `AGENTS.md`,
-   `Makefile` без `queue-check`, `STATE.md` без маркеров, старые workflow-документы и удаляет
-   `docs/team/`, `scripts/team/`, `tests/test_team_queue.py`. Важно: откатывать только
-   `AGENTS.md`/`STATE.md` нельзя — оставшийся `queue-check` отвергнет STATE без маркеров.
+2. Остановить запись очереди: ветка `governance/queue` остаётся как история, новых CAS-записей
+   нет. Незавершённые PR не трогать.
+3. Один обратный commit восстанавливает дерево до состояния перед governance PR (диапазон
+   коммитов — из `git rev-list`, не из жёсткого SHA). Merge-коммитов в `main` нет, поэтому
+   `revert -m 1` неприменим. Откат возвращает `AGENTS.md`, `Makefile` без `queue-check`,
+   `STATE.md` и workflow-документы и удаляет `scripts/team/`, `tests/test_team_queue.py`.
 4. Восстановить прежние промпты, Goals и расписания из архива, снятого перед заменой
    (`docs/history/prompts-<date>/`), и отключить настроенные каналы пробуждения.
 5. `make check` на `main` после revert — критерий, что репозиторий снова консистентен.

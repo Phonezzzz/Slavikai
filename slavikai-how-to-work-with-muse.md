@@ -1,6 +1,6 @@
 # Рабочее соглашение: Muse как worker над SlavikAI
 
-Действующее рабочее соглашение Muse как Lead Software Engineer. Роли и полномочия команды: [docs/team/TEAM.md](docs/team/TEAM.md). Очередь и режим: [queue.yaml](docs/team/queue.yaml) и проекция [STATE](STATE.md). Объём и зависимости: [ROADMAP](ROADMAP.md).
+Действующее рабочее соглашение Muse как Lead Software Engineer. Роли и полномочия команды: [docs/team/TEAM.md](docs/team/TEAM.md). Очередь и режим: [queue.yaml](https://github.com/Phonezzzz/Slavikai/blob/governance/queue/docs/team/queue.yaml) и проекция [STATE](STATE.md). Объём и зависимости: [ROADMAP](ROADMAP.md).
 
 ## 1. Источник правды — файлы в репозитории
 
@@ -32,10 +32,12 @@
 
 1. После снятия паузы Owner Muse берёт следующий `ready` из очереди без запроса на очередной старт: Buffy подтверждает порядок, Muse — техническую приемлемость пакета. При блокере выбирает независимый поток с доступным разрешённым деревом.
 2. Реализует **только в своём разрешённом worktree** на отдельной PR-ветке. Сначала claim:
-   `queue.py claim`, commit, `git push origin HEAD:refs/heads/claims/<TICKET>`; если push
+   `queue.py claim`; одно CAS-обновление ветки `governance/queue` резервирует тикет и
+   worktree. Если запись отклонена (non-fast-forward, пауза, занятый слот), реализация не
+   начинается, очередь перечитывается.
    отвергнут — тикет уже взят, работа не начинается. Затем код, `make check`.
 3. Пушит в GitHub, дожидается [независимого review](docs/workflow/dev_workflow.md#ci-и-review) и зелёного CI.
-4. Если независимое review текущего HEAD чистое, CI зелёный, `make git-check` прошёл и блокеров нет, Muse **вручную** обновляет `origin/main` fast-forward push текущей PR-ветки **из своего worktree**, проверяет точный SHA и статус `merged` на GitHub, затем обновляет служебную ветку. После merge — `queue.py close` и close PR: тикет становится `done` только после его merge (`docs/team/QUEUE.md` §7). Это делегированное владельцем действие; исходное дерево владельца не трогать. Если GitHub branch protection не разрешает такой push — STOP и вопрос владельцу, без обхода. **GitHub auto-merge и встроенную GitHub merge queue не включать**. Делегирование ограничено roadmap-PR Muse.
+4. Если независимое review текущего HEAD чистое, CI зелёный, `make git-check` прошёл и блокеров нет, Muse **вручную** обновляет `origin/main` fast-forward push текущей PR-ветки **из своего worktree**, проверяет точный SHA и статус `merged` на GitHub, затем обновляет служебную ветку. После merge — `queue.py close` с проверкой GitHub; отдельный close PR не создаётся (`docs/team/QUEUE.md` §8). Это делегированное владельцем действие; исходное дерево владельца не трогать. Если GitHub branch protection не разрешает такой push — STOP и вопрос владельцу, без обхода. **GitHub auto-merge и встроенную GitHub merge queue не включать**. Делегирование ограничено roadmap-PR Muse.
 5. При блокерах — чинит, что может; если finding требует решения владельца — спрашивает владельца.
 6. Сохранить проверяемый результат, следующий шаг и блокер с условием снятия. ACK и ожидание события не считаются началом следующей задачи.
 
@@ -72,6 +74,6 @@
 
 ## 10. Готовность roadmap и качество тикетов
 
-- Актуальные объём и зависимости берутся из ROADMAP, очередь и статусы — из [queue.yaml](docs/team/queue.yaml), проекция — STATE. Инвентарь не равен числу `ready`. Независимые разрешённые задачи могут выполняться параллельно в разных разрешённых worktree.
+- Актуальные объём и зависимости берутся из ROADMAP, очередь и статусы — из [queue.yaml](https://github.com/Phonezzzz/Slavikai/blob/governance/queue/docs/team/queue.yaml), проекция — STATE. Инвентарь не равен числу `ready`. Независимые разрешённые задачи могут выполняться параллельно в разных разрешённых worktree.
 - Перед открытием очередного эпика Muse обязана детализировать его тикеты по шаблону: ЧТО, ЗАЧЕМ, verified touchpoints/unknown, зависимости, scope, delete-vs-wrap, шаги, positive/negative/E2E acceptance, postconditions, разрешения и запреты, evidence, test/review/CI gates. Технические развилки в рамках утверждённой архитектуры передаются ChatGPT (Technical Director); Owner решает только зарезервированные за ним вопросы.
 - Следующий implementation в том же worktree не начинается до merge предыдущего в нём; независимые потоки не ждут. Неуточнённые тикеты остаются `needs_refinement`, а не `ready`.

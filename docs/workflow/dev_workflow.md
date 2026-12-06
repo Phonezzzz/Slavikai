@@ -39,7 +39,11 @@
 
 1. Muse работает только в разрешённом worktree своего стрима: прочитать `ROADMAP.md`, `docs/team/queue.yaml`, `STATE.md`, соглашение; выполнить `git worktree list`, `git status`, `git fetch origin`, сверить `origin/main` и текущий branch. Исходный checkout остаётся нетронутым.
 2. На каждый PR в своём worktree создать отдельную ветку `pr-<номер>-<slug>` непосредственно от актуального `origin/main` (не от служебной ветки без синхронизации). На чистой ветке до изменений запустить `make preflight`. Незавершённый PR продолжать в его ветке.
-3. **Сначала claim, потом код.** `queue.py claim <TICKET> --worktree <W> --branch pr-<ticket>`, commit claim-файла и очереди, затем `git push origin HEAD:refs/heads/claims/<TICKET>`. Только после успешного push — реализация и targeted tests; перед commit запустить `make check`. Отклонённый push означает, что тикет уже взят: работа не начинается. Подробности — `docs/team/QUEUE.md` §6.
+3. **Сначала claim, потом код.** `queue.py claim <TICKET> --worktree <W> --branch pr-<ticket>`
+   одним CAS-обновлением ветки `governance/queue` резервирует тикет и worktree. Только после
+   успешной резервации — реализация и targeted tests; перед commit запустить `make check`.
+   Отказ (non-fast-forward, пауза, занятый слот) означает, что тикет уже взят: работа не
+   начинается, очередь перечитывается. Подробности — `docs/team/QUEUE.md` §5.
 4. Сделать commit, push PR-ветки на GitHub и открыть PR. Push необходим для GitHub
    CI и review, но не является завершением задачи.
 5. Проверить CI, reviews и обсуждения по правилам ниже. После исправлений выполнить
@@ -55,7 +59,12 @@
    - Для владельца/исполнителя в исходном дереве прежний порядок остаётся: `git merge --ff-only <pr-branch>` в `main` и `git push origin main`.
    - GitHub auto-merge и встроенную merge queue GitHub не включать. Если branch protection отвергает прямой push, `origin/main` изменился или есть blocker/неразрешённая развилка — **STOP**, сообщить владельцу, не выполнять обходов.
 8. Подтвердить `git ls-remote origin refs/heads/main` == точный PR HEAD и статус `merged` на GitHub; `closed` без `merged` недостаточно. Если GitHub не отображает PR как merged, выяснить причину до перехода к следующему тикету.
-9. После merge закрыть тикет: `python scripts/team/queue.py close <TICKET> --pr <N> --sha <merge-sha> --evidence <...>`, удалить claim-ref, открыть close PR (`queue.yaml`, `STATE.md`, claim-файл) и влить его через те же gates. Fast-forward коммит не может содержать собственный SHA, поэтому `done` появляется именно на этом шаге и только он разблокирует зависимые тикеты. Затем перегенерировать проекцию (`python scripts/team/queue.py write`). Для Muse вернуться в служебную ветку своего worktree (`muse/slavikai-*`) и обновить её `git merge --ff-only origin/main` (только после clean status); `main` в рабочих деревьях не check out. Тикетные ветки пока **не удалять**; удаление требует отдельного решения владельца. Для исходного worktree допускается прежнее завершение на `main`. Вне паузы Owner после merge автоматически брать следующий `ready` в свободном разрешённом дереве. Ожидание на одном PR не блокирует независимый поток; тот же worktree не переиспользовать до merge предыдущего PR.
+9. После merge закрыть тикет без отдельного PR: `python scripts/team/queue.py close <TICKET>
+   --pr <N> --sha <merge-sha>`. Команда сверяет `merged`, base `main` и SHA в GitHub, проверяет
+   весь объявленный объём тикета и одним CAS-обновлением освобождает слот. Close PR не
+   создаётся. Затем, для Muse, вернуться в служебную ветку своего worktree (`muse/slavikai-*`)
+   и обновить её `git merge --ff-only origin/main` (только после clean status); `main` в
+   рабочих деревьях не check out.
 
 `make preflight` — pre-implementation gate. `make git-check` — последний pre-merge gate. Правило именованных worktrees и ручного fast-forward для Muse также закреплено в [рабочем соглашении](../../slavikai-how-to-work-with-muse.md).
 Они имеют разные требования и не взаимозаменяемы.

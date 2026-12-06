@@ -1,32 +1,39 @@
 #!/usr/bin/env python3
-"""Единая очередь SlavikAI: валидация operational state и проекция блока в STATE.md.
+"""Единая очередь SlavikAI на выделенной ветке репозитория.
 
-Механизм захвата тикета — не запись в файле, а атомарное создание git-ref
-`refs/heads/claims/<TICKET>` на origin. Второй претендент получает non-fast-forward
-и не начинает реализацию. Запись в очереди проверяется по возрастающей ревизии
-(`revision`), а изменения полей — по роли из `updated_by`.
+Операционное состояние (режим, READY, блокеры, резервации) живёт только в
+``docs/team/queue.yaml`` на ветке ``governance/queue``. Implementation PR не содержит
+копии очереди, ``STATE.md`` на этой ветке — только проекция.
+
+Запись очереди — compare-and-swap: коммит строится поверх ровно того commit, который
+был прочитан, и публикуется обычным push без force. Если ветка ушла вперёд (другой
+исполнитель или пауза), Git отклоняет push как non-fast-forward, и запись не меняет
+состояние. ``updated_by`` — поле журнала, а не доказательство полномочий.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
+import json
+import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-QUEUE_PATH = ROOT / "docs" / "team" / "queue.yaml"
-STATE_PATH = ROOT / "STATE.md"
-CLAIMS_DIR = Path("docs") / "team" / "claims"
-BEGIN = "<!-- team-queue:begin -->"
-END = "<!-- team-queue:end -->"
+QUEUE_FILE = "docs/team/queue.yaml"
+STATE_FILE = "STATE.md"
+DEFAULT_REF = "refs/heads/governance/queue"
+DEFAULT_REMOTE = "origin"
 
 VERSION = 2
 STATUSES = (
@@ -41,40 +48,8 @@ STATUSES = (
 ACTIVE = ("in_progress", "in_review")
 WRITERS = ("buffy", "muse", "dot", "td", "owner")
 SHA1 = re.compile(r"^[0-9a-f]{40}$")
-
-# Кто вправе менять какие поля тикета. `owner` — без ограничений.
-ROLE_FIELDS: dict[str, frozenset[str]] = {
-    "buffy": frozenset(
-        {"priority", "depends_on", "refinement", "status", "blocker", "note", "updated_at"}
-    ),
-    "muse": frozenset(
-        {
-            "worktree",
-            "branch",
-            "pr",
-            "merged_sha",
-            "evidence",
-            "claim",
-            "claim_legacy",
-            "status",
-            "blocker",
-            "note",
-            "updated_at",
-        }
-    ),
-    "dot": frozenset({"audit", "blocker", "note", "updated_at"}),
-    "td": frozenset({"audit", "blocker", "note", "updated_at"}),
-    "owner": frozenset({"*"}),
-}
-
-# Какие статусы вправе выставлять роль.
-ROLE_STATUSES: dict[str, frozenset[str]] = {
-    "buffy": frozenset({"ready", "needs_refinement", "paused", "blocked"}),
-    "muse": frozenset({"ready", "in_progress", "in_review", "blocked", "needs_refinement", "done"}),
-    "dot": frozenset(),
-    "td": frozenset(),
-    "owner": frozenset(STATUSES),
-}
+SCOPE_MARKER = re.compile(r"<!--\s*queue-scope:\s*([^>]*?)\s*-->")
+OWNER_ORDER = {"pause": "[QUEUE-PAUSE]", "resume": "[QUEUE-RESUME]"}
 
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "needs_refinement": frozenset({"ready", "paused", "blocked"}),
@@ -88,12 +63,24 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
 
 
 class QueueError(Exception):
-    """Ошибка схемы или расхождение проекции."""
+    """Ошибка схемы, состояния или аргументов."""
+
+
+class QueueConflict(QueueError):
+    """Очередь изменилась между чтением и записью; запись отклонена."""
+
+
+class PartialScope(QueueError):
+    """PR принял не весь заявленный объём тикета."""
+
+
+class OwnerOrderError(QueueError):
+    """Распоряжение Owner не подтверждено."""
 
 
 @dataclass(frozen=True)
 class Ticket:
-    """Один тикет очереди в том виде, в котором он нужен проверке и проекции."""
+    """Один тикет очереди для проверки и проекции."""
 
     id: str
     title: str
@@ -105,20 +92,27 @@ class Ticket:
     merged_sha: str | None
     refinement: str | None
     claim: dict[str, Any] | None
-    claim_legacy: bool
     blocker: dict[str, str] | None
     note: str | None
     evidence: str | None
     depends_on: tuple[str, ...]
+    scope: tuple[str, ...]
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
 
 
-def claim_ref(ticket_id: str) -> str:
-    """Полное имя git-ref, который атомарно захватывает тикет."""
-    return f"refs/heads/claims/{ticket_id}"
+@dataclass(frozen=True)
+class PRInfo:
+    """Факты о PR, полученные из GitHub, а не из файлов очереди."""
+
+    number: int
+    merged: bool
+    head_sha: str
+    merge_commit_sha: str | None
+    base_ref: str
+    body: str
 
 
-def _mapping(value: object, where: str) -> dict[str, object]:
+def _mapping(value: object, where: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise QueueError(f"{where}: ожидался объект, получено {type(value).__name__}")
     return {str(key): item for key, item in value.items()}
@@ -144,12 +138,27 @@ def _optional_int(value: object, where: str) -> int | None:
     return value
 
 
-def load_queue(path: Path = QUEUE_PATH) -> dict[str, Any]:
-    """Читает queue.yaml и проверяет, что верхний уровень — объект."""
+def _string_tuple(value: object, where: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise QueueError(f"{where}: ожидался список")
+    return tuple(_text(item, where) for item in value)
+
+
+def parse_queue(text: str, where: str = "queue.yaml") -> dict[str, Any]:
+    """Разбирает YAML очереди и проверяет, что верхний уровень — объект."""
+    try:
+        raw: Any = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise QueueError(f"{where}: некорректный YAML: {exc}") from exc
+    return _mapping(raw, where)
+
+
+def load_queue(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise QueueError(f"нет файла очереди: {path}")
-    raw: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
-    return _mapping(raw, "queue.yaml")
+    return parse_queue(path.read_text(encoding="utf-8"), str(path))
 
 
 def _tickets(data: dict[str, Any]) -> list[Ticket]:
@@ -160,13 +169,6 @@ def _tickets(data: dict[str, Any]) -> list[Ticket]:
     for index, item in enumerate(raw):
         where = f"tickets[{index}]"
         entry = _mapping(item, where)
-        depends_raw = entry.get("depends_on")
-        if depends_raw is None:
-            depends: tuple[str, ...] = ()
-        elif isinstance(depends_raw, list):
-            depends = tuple(_text(dep, f"{where}.depends_on") for dep in depends_raw)
-        else:
-            raise QueueError(f"{where}.depends_on: ожидался список")
         blocker_raw = entry.get("blocker")
         blocker: dict[str, str] | None = None
         if blocker_raw is not None:
@@ -178,9 +180,6 @@ def _tickets(data: dict[str, Any]) -> list[Ticket]:
         claim = None
         if claim_raw is not None:
             claim = dict(_mapping(claim_raw, f"{where}.claim"))
-        legacy = entry.get("claim_legacy")
-        if legacy is not None and not isinstance(legacy, bool):
-            raise QueueError(f"{where}.claim_legacy: ожидалось true/false")
         tickets.append(
             Ticket(
                 id=_text(entry.get("id"), f"{where}.id"),
@@ -193,11 +192,11 @@ def _tickets(data: dict[str, Any]) -> list[Ticket]:
                 merged_sha=_optional_text(entry.get("merged_sha"), f"{where}.merged_sha"),
                 refinement=_optional_text(entry.get("refinement"), f"{where}.refinement"),
                 claim=claim,
-                claim_legacy=bool(legacy),
                 blocker=blocker,
                 note=_optional_text(entry.get("note"), f"{where}.note"),
                 evidence=_optional_text(entry.get("evidence"), f"{where}.evidence"),
-                depends_on=depends,
+                depends_on=_string_tuple(entry.get("depends_on"), f"{where}.depends_on"),
+                scope=_string_tuple(entry.get("scope"), f"{where}.scope"),
                 raw=entry,
             )
         )
@@ -242,15 +241,9 @@ def _evidence_names_release(evidence: str, pr: int, merged_sha: str) -> bool:
 
 
 def _check_claim_shape(ticket: Ticket, revision: int) -> list[str]:
-    """Проверяет записи claim без сети: ref, SHA, base_main и ревизию базы."""
     errors: list[str] = []
     claim = ticket.claim
     assert claim is not None
-    expected_ref = claim_ref(ticket.id)
-    if claim.get("ref") != expected_ref:
-        errors.append(
-            f"ticket {ticket.id}: claim.ref {claim.get('ref')!r}, ожидалось {expected_ref!r}"
-        )
     base_main = claim.get("base_main")
     if not isinstance(base_main, str) or not SHA1.match(base_main):
         errors.append(f"ticket {ticket.id}: claim.base_main должен быть полным 40-hex SHA")
@@ -273,12 +266,8 @@ def _check_claim_shape(ticket: Ticket, revision: int) -> list[str]:
     return errors
 
 
-def validate(
-    data: dict[str, Any],
-    root: Path = ROOT,
-    previous: dict[str, Any] | None = None,
-) -> list[str]:
-    """Возвращает список ошибок; пустой список означает корректную очередь."""
+def validate(data: dict[str, Any], root: Path = ROOT) -> list[str]:
+    """Проверяет схему и инварианты очереди без сети."""
     errors: list[str] = []
     if data.get("version") != VERSION:
         errors.append(f"version: поддерживается только {VERSION}")
@@ -295,6 +284,10 @@ def validate(
                 errors.append(f"{name}: обязателен при mode=paused")
     if data.get("updated_by") not in WRITERS:
         errors.append(f"updated_by: ожидалось одно из {', '.join(WRITERS)}")
+    for name in ("mode_order", "worktrees_order"):
+        order = data.get(name)
+        if order is not None and not isinstance(order, dict):
+            errors.append(f"{name}: ожидался объект или null")
 
     worktrees = _approved_worktrees(data)
     for name, entry in worktrees.items():
@@ -311,7 +304,6 @@ def validate(
     by_id = {ticket.id: ticket for ticket in tickets}
     seen: set[str] = set()
     busy: dict[str, str] = {}
-    claimed_refs: dict[str, str] = {}
     for ticket in tickets:
         where = f"ticket {ticket.id}"
         if ticket.id in seen:
@@ -319,6 +311,8 @@ def validate(
         seen.add(ticket.id)
         if ticket.status not in STATUSES:
             errors.append(f"{where}: неизвестный status {ticket.status!r}")
+        if len(set(ticket.scope)) != len(ticket.scope):
+            errors.append(f"{where}: scope содержит повторы")
         if ticket.worktree is not None:
             if ticket.worktree not in worktrees:
                 errors.append(f"{where}: worktree {ticket.worktree!r} отсутствует в worktrees")
@@ -346,7 +340,7 @@ def validate(
                 errors.append(f"{where}: нет файла пакета {ticket.refinement}")
             if ticket.blocker is not None:
                 errors.append(f"{where}: ready не может иметь blocker")
-            if ticket.claim is not None or ticket.claim_legacy:
+            if ticket.claim is not None:
                 errors.append(f"{where}: ready не может иметь claim")
             unmet = [
                 dep
@@ -364,9 +358,7 @@ def validate(
                 errors.append(f"{where}: done требует evidence")
             elif ticket.pr is not None and ticket.merged_sha and SHA1.match(ticket.merged_sha):
                 if not _evidence_names_release(ticket.evidence, ticket.pr, ticket.merged_sha):
-                    errors.append(
-                        f"{where}: evidence должно ссылаться на #{ticket.pr} или merge SHA"
-                    )
+                    errors.append(f"{where}: evidence должно ссылаться на #{ticket.pr} или SHA")
             if ticket.claim is not None:
                 errors.append(f"{where}: done требует освобождённый claim")
         if ticket.status in ACTIVE:
@@ -374,18 +366,12 @@ def validate(
                 errors.append(f"{where}: {ticket.status} требует worktree и branch")
             if ticket.status == "in_review" and ticket.pr is None:
                 errors.append(f"{where}: in_review требует номер PR")
-            if ticket.claim is None and not ticket.claim_legacy:
+            if ticket.claim is None:
                 errors.append(
-                    f"{where}: {ticket.status} требует claim (ref {claim_ref(ticket.id)})"
+                    f"{where}: {ticket.status} требует claim — зарезервируйте тикет и worktree"
                 )
-            if ticket.claim is not None and ticket.claim_legacy:
-                errors.append(f"{where}: claim и claim_legacy взаимоисключающие")
             if ticket.claim is not None:
                 errors.extend(_check_claim_shape(ticket, revision))
-                ref = str(ticket.claim.get("ref"))
-                if ref in claimed_refs and claimed_refs[ref] != ticket.id:
-                    errors.append(f"{where}: claim.ref {ref} уже занят тикетом {claimed_refs[ref]}")
-                claimed_refs[ref] = ticket.id
             if ticket.worktree is not None:
                 if ticket.worktree in busy:
                     errors.append(
@@ -400,26 +386,22 @@ def validate(
                 errors.append(f"{where}: неизвестная зависимость {dep}")
 
     errors.extend(_check_cycles(tickets))
-    if previous is not None:
-        errors.extend(validate_transitions(previous, data, root))
     return errors
 
 
-def _changed_fields(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
+def _changed_fields(before: Mapping[str, Any], after: Mapping[str, Any]) -> set[str]:
     keys = {key for key in set(before) | set(after) if key not in {"updated_at", "updated_by"}}
     return {key for key in keys if before.get(key) != after.get(key)}
 
 
-def validate_transitions(
-    previous: dict[str, Any],
-    data: dict[str, Any],
-    root: Path = ROOT,
-) -> list[str]:
-    """Проверяет ревизию, допустимость переходов и владение полями.
+def _order_is_verified(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    return all(isinstance(value.get(name), str) and value[name] for name in ("url", "author"))
 
-    `root` не используется и оставлен для единой сигнатуры; путь пакета проверяет
-    `validate`.
-    """
+
+def validate_transitions(previous: dict[str, Any], data: dict[str, Any]) -> list[str]:
+    """Проверяет ревизию и переходы. Вызывается только там, где меняется очередь."""
     errors: list[str] = []
     old_revision = previous.get("revision")
     new_revision = data.get("revision")
@@ -432,13 +414,19 @@ def validate_transitions(
     else:
         errors.append("revision: база сравнения без целочисленной ревизии")
 
-    writer = str(data.get("updated_by"))
-    if previous.get("mode") != data.get("mode") and writer != "owner":
-        errors.append("mode: менять режим проекта вправе только Owner")
-    if previous.get("worktrees") != data.get("worktrees") and writer != "owner":
-        errors.append("worktrees: менять закрытый список worktrees вправе только Owner")
-    if previous.get("resume_requires") != data.get("resume_requires") and writer != "owner":
-        errors.append("resume_requires: условие снятия паузы задаёт Owner")
+    if previous.get("mode") != data.get("mode"):
+        if not _order_is_verified(data.get("mode_order")):
+            errors.append(
+                "mode: смена режима требует проверяемого распоряжения Owner (mode_order.url/author)"
+            )
+        elif data.get("mode_order") == previous.get("mode_order"):
+            errors.append("mode: распоряжение Owner должно быть новым, а не прошлым")
+    if previous.get("worktrees") != data.get("worktrees"):
+        if not _order_is_verified(data.get("worktrees_order")):
+            errors.append(
+                "worktrees: изменение закрытого списка требует распоряжения Owner "
+                "(worktrees_order.url/author)"
+            )
 
     try:
         old_tickets = {ticket.id: ticket.raw for ticket in _tickets(previous)}
@@ -449,43 +437,20 @@ def validate_transitions(
     except QueueError:
         return errors
 
-    removed = sorted(set(old_tickets) - set(new_tickets))
-    for ticket_id in removed:
+    for ticket_id in sorted(set(old_tickets) - set(new_tickets)):
         errors.append(f"ticket {ticket_id}: тикеты не удаляются; переведите в done или paused")
 
     for ticket_id, ticket in new_tickets.items():
         before = old_tickets.get(ticket_id)
         if before is None:
-            if ticket.raw.get("updated_by") not in ("buffy", "owner"):
-                errors.append(
-                    f"ticket {ticket_id}: новый тикет добавляет Buffy (updated_by="
-                    f"{ticket.raw.get('updated_by')!r})"
-                )
             continue
         changed = _changed_fields(before, ticket.raw)
         if not changed:
             continue
-        owner = ticket.raw.get("updated_by")
-        if owner not in WRITERS:
-            errors.append(f"ticket {ticket_id}: изменение без корректного updated_by")
-            continue
         if ticket.raw.get("updated_at") == before.get("updated_at"):
-            errors.append(
-                f"ticket {ticket_id}: изменение без нового updated_at (пишите ISO-время, а не дату)"
-            )
-        if not isinstance(ticket.raw.get("updated_at"), str):
-            errors.append(f"ticket {ticket_id}: updated_at обязателен")
-        allowed = ROLE_FIELDS[str(owner)]
-        if "*" not in allowed:
-            for name in sorted(changed):
-                if name not in allowed:
-                    errors.append(f"ticket {ticket_id}: поле {name} не принадлежит роли {owner}")
+            errors.append(f"ticket {ticket_id}: изменение без нового updated_at (пишите ISO-время)")
         old_status = str(before.get("status"))
         if ticket.status != old_status:
-            if ticket.status not in ROLE_STATUSES[str(owner)]:
-                errors.append(
-                    f"ticket {ticket_id}: роль {owner} не вправе ставить status {ticket.status!r}"
-                )
             if ticket.status not in ALLOWED_TRANSITIONS.get(old_status, frozenset()):
                 errors.append(
                     f"ticket {ticket_id}: переход {old_status} -> {ticket.status} недопустим"
@@ -493,13 +458,7 @@ def validate_transitions(
             entering = ticket.status in ACTIVE and old_status not in ACTIVE
             if entering and ticket.claim is None:
                 errors.append(
-                    f"ticket {ticket_id}: старт без claim; сначала атомарный claim-ref "
-                    f"{claim_ref(ticket_id)}, потом реализация"
-                )
-            if entering and ticket.claim_legacy:
-                errors.append(
-                    f"ticket {ticket_id}: claim_legacy нельзя выставлять — это только "
-                    "миграционная запись для PR, открытых до включения протокола"
+                    f"ticket {ticket_id}: старт без claim; сначала зарезервируйте тикет и worktree"
                 )
             if ticket.status == "done" and not ticket.merged_sha:
                 errors.append(f"ticket {ticket_id}: done без merge SHA")
@@ -513,11 +472,7 @@ def _active_table(tickets: list[Ticket]) -> list[str]:
     ]
     for ticket in tickets:
         pr = f"#{ticket.pr}" if ticket.pr is not None else "—"
-        claim = (
-            ticket.claim.get("ref", "—")
-            if ticket.claim
-            else ("legacy" if ticket.claim_legacy else "—")
-        )
+        claim = "зарезервирован" if ticket.claim else "—"
         worktree = ticket.worktree or "—"
         blocker = ticket.blocker["reason"] if ticket.blocker else "—"
         rows.append(f"| {ticket.id} | {ticket.status} | {pr} | {claim} | {worktree} | {blocker} |")
@@ -534,12 +489,14 @@ def _blocker_line(ticket: Ticket) -> str:
     return f"- **{ticket.id}** — " + ". ".join(part.rstrip(".") for part in parts) + "."
 
 
-def render(data: dict[str, Any], root: Path = ROOT) -> str:
-    """Строит детерминированный текст проекции между маркерами."""
+def render(data: dict[str, Any], commit: str | None = None) -> str:
+    """Строит детерминированную проекцию очереди."""
     tickets = sorted(_tickets(data), key=lambda item: (item.priority, item.id))
     mode = str(data.get("mode"))
     mode_label = "PAUSED" if mode == "paused" else "ACTIVE"
     lines = [f"**Режим:** {mode_label} · ревизия {data.get('revision')}"]
+    if commit:
+        lines.append(f"**Commit очереди:** `{commit}`")
     if mode == "paused":
         lines.append(f"**Причина:** {data.get('mode_reason')}")
         lines.append(f"**Снятие паузы:** {data.get('resume_requires')}")
@@ -571,7 +528,6 @@ def render(data: dict[str, Any], root: Path = ROOT) -> str:
         for ticket in waiting:
             reason = ticket.note or "пакет не готов"
             lines.append(f"- **{ticket.id}** — {reason.rstrip('.')}.")
-            # Блокер не прячется за note: причина и условие снятия видны всегда.
             if ticket.blocker is not None:
                 lines.append(f"  - Блокер: {ticket.blocker['reason'].rstrip('.')}")
                 if ticket.blocker.get("gate"):
@@ -579,12 +535,14 @@ def render(data: dict[str, Any], root: Path = ROOT) -> str:
                 lines.append(f"  - Снять: {ticket.blocker['unblock']}")
                 lines.append(f"  - Решает: {ticket.blocker.get('owner', '—')}")
 
-    warnings: list[str] = []
     if mode == "paused":
-        warnings.append("новые implementation-старты запрещены до распоряжения Owner")
-    if warnings:
-        lines.extend(["", "### Предупреждения"])
-        lines.extend(f"- {warning}" for warning in warnings)
+        lines.extend(
+            [
+                "",
+                "### Предупреждения",
+                "- новые implementation-старты запрещены до распоряжения Owner",
+            ]
+        )
 
     counts = {
         status: sum(1 for ticket in tickets if ticket.status == status) for status in STATUSES
@@ -594,106 +552,137 @@ def render(data: dict[str, Any], root: Path = ROOT) -> str:
     return "\n".join(lines)
 
 
-def replace_block(state_text: str, block: str) -> str:
-    """Подставляет блок между маркерами, сохраняя остальной текст STATE.md."""
-    if BEGIN not in state_text or END not in state_text:
-        raise QueueError(f"в STATE.md нет маркеров {BEGIN} / {END}")
-    head, rest = state_text.split(BEGIN, 1)
-    _old, tail = rest.split(END, 1)
-    return f"{head}{BEGIN}\n{block}\n{END}{tail}"
-
-
-def projection_errors(data: dict[str, Any], state_text: str) -> list[str]:
-    """Сверяет маркерный блок STATE.md с queue.yaml."""
-    expected = replace_block(state_text, render(data))
-    if expected != state_text:
-        return [
-            "STATE.md расходится с queue.yaml; выполните "
-            "python scripts/team/queue.py write (проверка queue-check внутри make check)"
-        ]
-    return []
-
-
-def _git(root: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", *args],
-        cwd=root,
-        check=False,
-        capture_output=True,
-        text=True,
+def state_document(data: dict[str, Any], commit: str | None = None) -> str:
+    """Содержимое STATE.md на ветке очереди: только проекция, без второй копии."""
+    return (
+        "# SlavikAI — проекция очереди\n\n"
+        "Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).\n"
+        "Факты о PR, checks и merge берутся из GitHub, а не из этого файла.\n\n"
+        f"{render(data, commit)}\n"
     )
-    if result.returncode != 0:
-        raise QueueError(f"git {' '.join(args)}: {result.stderr.strip()}")
-    return result.stdout.strip()
+
+
+def _run(
+    root: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    allow_failure: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            [*args],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise QueueError(f"команда недоступна: {args[0]}") from exc
+    if result.returncode != 0 and not allow_failure:
+        raise QueueError(f"{' '.join(args)}: {result.stderr.strip() or result.stdout.strip()}")
+    return result
+
+
+def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    return _run(root, "git", *args, env=env).stdout.strip()
 
 
 def _git_or_none(root: Path, *args: str) -> str | None:
-    try:
-        return _git(root, *args)
-    except (QueueError, FileNotFoundError):
-        return None
-
-
-def verify_claims(
-    data: dict[str, Any],
-    root: Path = ROOT,
-    remote: str = "origin",
-    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
-) -> list[str]:
-    """Сверяет claim-записи с фактическими refs удалённого репозитория.
-
-    Ловит случай, который не видно в одном снимке файла: ref отсутствует,
-    указывает на чужой коммит или claim-файл в нём не совпадает с очередью.
-    """
-    run = runner or subprocess.run
-    result = run(
-        ["git", "ls-remote", "--heads", remote, "refs/heads/claims/*"],
-        cwd=root,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    result = _run(root, "git", *args, allow_failure=True)
     if result.returncode != 0:
-        return [f"git ls-remote {remote}: {result.stderr.strip()}"]
-    refs = {}
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) == 2:
-            refs[parts[1]] = parts[0]
-    errors: list[str] = []
-    try:
-        tickets = _tickets(data)
-    except QueueError as exc:
-        return [str(exc)]
-    for ticket in tickets:
-        if ticket.claim is None:
-            continue
-        ref = claim_ref(ticket.id)
-        sha = refs.get(ref)
-        if sha is None:
-            errors.append(f"ticket {ticket.id}: claim-ref {ref} отсутствует на {remote}")
-            continue
-        path = f"{CLAIMS_DIR.as_posix()}/{ticket.id}.yaml"
-        try:
-            shown = run(
-                ["git", "show", f"{sha}:{path}"],
-                cwd=root,
-                check=False,
-                capture_output=True,
-                text=True,
+        return None
+    return result.stdout.strip()
+
+
+def fetch_queue(root: Path, remote: str, ref: str) -> tuple[dict[str, Any], str]:
+    """Читает очередь с удалённой ветки и возвращает данные и commit."""
+    result = _run(root, "git", "fetch", "--quiet", "--no-tags", remote, ref, allow_failure=True)
+    if result.returncode != 0:
+        raise QueueError(
+            f"ветка очереди {ref} недоступна на {remote}: {result.stderr.strip()}; "
+            "создайте её командой queue.py init"
+        )
+    commit = _git(root, "rev-parse", "FETCH_HEAD")
+    shown = _git(root, "show", f"{commit}:{QUEUE_FILE}")
+    return parse_queue(shown, f"{commit}:{QUEUE_FILE}"), commit
+
+
+def queue_at(root: Path, ref: str) -> tuple[dict[str, Any], str]:
+    """Читает очередь из произвольного локального ref (для --previous)."""
+    commit = _git(root, "rev-parse", "--verify", ref)
+    shown = _git(root, "show", f"{commit}:{QUEUE_FILE}")
+    return parse_queue(shown, f"{commit}:{QUEUE_FILE}"), commit
+
+
+def _write_tree(root: Path, files: Mapping[str, str], parent: str | None) -> str:
+    with tempfile.TemporaryDirectory(prefix="slavikai-queue-") as tmp:
+        index = Path(tmp) / "index"
+        env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+        if parent is None:
+            _git(root, "read-tree", "--empty", env=env)
+        else:
+            _git(root, "read-tree", parent, env=env)
+        for path, content in files.items():
+            blob_path = Path(tmp) / ("blob-" + path.replace("/", "_"))
+            blob_path.write_text(content, encoding="utf-8")
+            blob_sha = _git(root, "hash-object", "-w", str(blob_path), env=env)
+            _git(
+                root,
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"100644,{blob_sha},{path}",
+                env=env,
             )
-        except FileNotFoundError:
-            errors.append(f"ticket {ticket.id}: git недоступен для проверки {ref}")
-            continue
-        if shown.returncode != 0:
-            errors.append(f"ticket {ticket.id}: в {ref} нет {path}")
-            continue
-        record = _mapping(yaml.safe_load(shown.stdout), path)
-        if record.get("base_main") != ticket.claim.get("base_main"):
-            errors.append(f"ticket {ticket.id}: claim-ref base_main не совпадает с очередью")
-        if record.get("queue_revision") != ticket.claim.get("queue_revision"):
-            errors.append(f"ticket {ticket.id}: claim-ref queue_revision не совпадает с очередью")
-    return errors
+        return _git(root, "write-tree", env=env)
+
+
+def cas_write(
+    root: Path,
+    data: dict[str, Any],
+    parent: str,
+    message: str,
+    remote: str,
+    ref: str,
+    extra: Mapping[str, str] | None = None,
+) -> str:
+    """Публикует очередь поверх прочитанного commit; non-fast-forward = отказ."""
+    files = {
+        QUEUE_FILE: dump_queue(data),
+        STATE_FILE: state_document(data),
+    }
+    if extra:
+        files.update(extra)
+    tree = _write_tree(root, files, parent)
+    commit = _git(root, "commit-tree", tree, "-p", parent, "-m", message)
+    result = _run(root, "git", "push", remote, f"{commit}:{ref}", allow_failure=True)
+    if result.returncode != 0:
+        raise QueueConflict(
+            "запись отклонена: очередь уже изменена другим исполнителем или паузой; "
+            f"перечитайте {ref} и повторите. git: {result.stderr.strip()}"
+        )
+    tip = _git(root, "ls-remote", "--heads", remote, ref).split()
+    if not tip or tip[0] != commit:
+        raise QueueConflict(
+            f"после push {ref} указывает не на {commit}; состояние перечитано, запись не принята"
+        )
+    return commit
+
+
+def dump_queue(data: dict[str, Any]) -> str:
+    """Сериализует очередь в стабильном порядке полей."""
+    payload = copy.deepcopy(data)
+    tickets = payload.get("tickets")
+    if isinstance(tickets, list):
+        payload["tickets"] = [_ordered(_mapping(item, "ticket")) for item in tickets]
+    return yaml.safe_dump(
+        payload,
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+        width=100,
+    )
 
 
 TICKET_ORDER = (
@@ -704,6 +693,7 @@ TICKET_ORDER = (
     "status",
     "priority",
     "depends_on",
+    "scope",
     "worktree",
     "branch",
     "pr",
@@ -711,7 +701,6 @@ TICKET_ORDER = (
     "refinement",
     "evidence",
     "claim",
-    "claim_legacy",
     "blocker",
     "audit",
     "note",
@@ -728,31 +717,12 @@ def _ordered(ticket: dict[str, Any]) -> dict[str, Any]:
     return ordered
 
 
-def dump_queue(data: dict[str, Any]) -> str:
-    """Сериализует очередь в стабильном порядке полей."""
-    payload = dict(data)
-    tickets = payload.get("tickets")
-    if isinstance(tickets, list):
-        payload["tickets"] = [_ordered(_mapping(item, "ticket")) for item in tickets]
-    return yaml.safe_dump(
-        payload,
-        sort_keys=False,
-        allow_unicode=True,
-        default_flow_style=False,
-        width=100,
-    )
-
-
 def _today() -> str:
-    from datetime import date
-
     return date.today().isoformat()
 
 
 def _now() -> str:
-    from datetime import datetime
-
-    return datetime.now(UTC).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _ticket_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -762,6 +732,30 @@ def _ticket_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
     return [_mapping(item, "ticket") for item in raw]
 
 
+def _ticket(data: dict[str, Any], ticket_id: str) -> Ticket:
+    for ticket in _tickets(data):
+        if ticket.id == ticket_id:
+            return ticket
+    raise QueueError(f"нет тикета {ticket_id}")
+
+
+def _eligible_ready(data: dict[str, Any]) -> list[Ticket]:
+    by_id = {ticket.id: ticket for ticket in _tickets(data)}
+    return sorted(
+        (
+            ticket
+            for ticket in by_id.values()
+            if ticket.status == "ready"
+            and all(
+                by_id.get(dep) is not None and by_id[dep].status == "done"
+                for dep in ticket.depends_on
+            )
+            and ticket.blocker is None
+        ),
+        key=lambda item: (item.priority, item.id),
+    )
+
+
 def claim_plan(
     data: dict[str, Any],
     ticket_id: str,
@@ -769,24 +763,18 @@ def claim_plan(
     branch: str,
     base_main: str,
     author: str = "muse",
-    now: str | None = None,
     root: Path = ROOT,
+    now: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Строит новую очередь и claim-запись. Ничего не пишет на диск.
-
-    Вызывать до первой строки реализации: ref публикуется отдельным push и
-    именно он решает гонку двух претендентов.
-    """
+    """Строит очередь с зарезервированными тикетом и worktree. Ничего не пишет."""
     errors: list[str] = []
     if not SHA1.match(base_main):
         errors.append("base_main: ожидался полный 40-hex SHA origin/main")
     if data.get("mode") != "active":
         errors.append("mode: claim запрещён, режим не active")
-    entries = _ticket_entries(data)
-    target = next((entry for entry in entries if entry.get("id") == ticket_id), None)
-    if target is None:
-        raise QueueError(f"нет тикета {ticket_id}")
-    ticket = next(item for item in _tickets(data) if item.id == ticket_id)
+    if author not in WRITERS:
+        errors.append(f"by: ожидалось одно из {', '.join(WRITERS)}")
+    ticket = _ticket(data, ticket_id)
     if ticket.status != "ready":
         errors.append(f"ticket {ticket_id}: claim возможен только из ready, сейчас {ticket.status}")
     if ticket.blocker is not None:
@@ -806,11 +794,9 @@ def claim_plan(
         ]
         if busy:
             errors.append(f"worktree {worktree}: уже занят тикетом {busy[0]}")
+    by_id = {item.id: item for item in _tickets(data)}
     unmet = [
-        dep
-        for dep in ticket.depends_on
-        if dep not in {item.id for item in _tickets(data)}
-        or next(item for item in _tickets(data) if item.id == dep).status != "done"
+        dep for dep in ticket.depends_on if by_id.get(dep) is None or by_id[dep].status != "done"
     ]
     if unmet:
         errors.append(f"ticket {ticket_id}: незакрытые зависимости {', '.join(unmet)}")
@@ -819,8 +805,6 @@ def claim_plan(
 
     revision = int(data.get("revision", 0))
     record = {
-        "ticket": ticket_id,
-        "ref": claim_ref(ticket_id),
         "base_main": base_main,
         "queue_revision": revision,
         "worktree": worktree,
@@ -828,16 +812,17 @@ def claim_plan(
         "by": author,
         "at": now or _now(),
     }
-    new_data = dict(data)
+    new_data = copy.deepcopy(data)
     new_data["revision"] = revision + 1
     new_data["updated_at"] = _today()
     new_data["updated_by"] = author
-    new_tickets: list[dict[str, Any]] = []
+    entries = _ticket_entries(data)
+    new_entries: list[dict[str, Any]] = []
     for entry in entries:
         if entry.get("id") != ticket_id:
-            new_tickets.append(entry)
+            new_entries.append(entry)
             continue
-        updated = dict(entry)
+        updated = copy.deepcopy(entry)
         updated.update(
             {
                 "status": "in_progress",
@@ -847,13 +832,16 @@ def claim_plan(
                 "merged_sha": None,
                 "evidence": None,
                 "claim": record,
-                "claim_legacy": False,
                 "updated_by": author,
                 "updated_at": _now(),
             }
         )
-        new_tickets.append(updated)
-    new_data["tickets"] = new_tickets
+        new_entries.append(updated)
+    new_data["tickets"] = new_entries
+    errors = validate(new_data, root)
+    errors.extend(validate_transitions(data, new_data))
+    if errors:
+        raise QueueError("; ".join(errors))
     return new_data, record
 
 
@@ -864,29 +852,29 @@ def release_plan(
     note: str,
     author: str = "muse",
 ) -> dict[str, Any]:
-    """Освобождает claim: тикет возвращается в ready/paused с причиной."""
+    """Освобождает claim и слот: тикет возвращается в ready/paused/needs_refinement."""
     if status not in ("ready", "paused", "needs_refinement"):
         raise QueueError("release: status должен быть ready, paused или needs_refinement")
     if not note.strip():
         raise QueueError("release: нужна причина в note")
-    entries = _ticket_entries(data)
-    if not any(entry.get("id") == ticket_id for entry in entries):
-        raise QueueError(f"нет тикета {ticket_id}")
-    new_data = dict(data)
+    if author not in WRITERS:
+        raise QueueError(f"release: by вне списка {', '.join(WRITERS)}")
+    _ticket(data, ticket_id)
+    new_data = copy.deepcopy(data)
     new_data["revision"] = int(data.get("revision", 0)) + 1
     new_data["updated_at"] = _today()
     new_data["updated_by"] = author
-    new_tickets = []
+    entries = _ticket_entries(data)
+    new_entries: list[dict[str, Any]] = []
     for entry in entries:
         if entry.get("id") != ticket_id:
-            new_tickets.append(entry)
+            new_entries.append(entry)
             continue
-        updated = dict(entry)
+        updated = copy.deepcopy(entry)
         updated.update(
             {
                 "status": status,
                 "claim": None,
-                "claim_legacy": False,
                 "worktree": None,
                 "branch": None,
                 "pr": None,
@@ -895,182 +883,456 @@ def release_plan(
                 "updated_at": _now(),
             }
         )
-        new_tickets.append(updated)
-    new_data["tickets"] = new_tickets
+        new_entries.append(updated)
+    new_data["tickets"] = new_entries
+    errors = validate(new_data)
+    errors.extend(validate_transitions(data, new_data))
+    if errors:
+        raise QueueError("; ".join(errors))
     return new_data
+
+
+def review_plan(
+    data: dict[str, Any],
+    ticket_id: str,
+    pr: int,
+    author: str = "muse",
+) -> dict[str, Any]:
+    """Переводит зарезервированный тикет в in_review с номером PR."""
+    if pr < 1:
+        raise QueueError("review: нужен номер PR")
+    if author not in WRITERS:
+        raise QueueError(f"by: ожидалось одно из {', '.join(WRITERS)}")
+    ticket = _ticket(data, ticket_id)
+    if ticket.status != "in_progress":
+        raise QueueError(f"review: тикет в статусе {ticket.status!r}, ожидался in_progress")
+    new_data = copy.deepcopy(data)
+    new_data["revision"] = int(data.get("revision", 0)) + 1
+    new_data["updated_at"] = _today()
+    new_data["updated_by"] = author
+    entries = _ticket_entries(data)
+    new_entries: list[dict[str, Any]] = []
+    for entry in entries:
+        if entry.get("id") != ticket_id:
+            new_entries.append(entry)
+            continue
+        updated = copy.deepcopy(entry)
+        updated.update(
+            {
+                "status": "in_review",
+                "pr": pr,
+                "updated_by": author,
+                "updated_at": _now(),
+            }
+        )
+        new_entries.append(updated)
+    new_data["tickets"] = new_entries
+    errors = validate(new_data)
+    errors.extend(validate_transitions(data, new_data))
+    if errors:
+        raise QueueError("; ".join(errors))
+    return new_data
+
+
+def parse_scope(body: str) -> frozenset[str]:
+    match = SCOPE_MARKER.search(body)
+    if not match:
+        return frozenset()
+    return frozenset(part.strip() for part in match.group(1).split(",") if part.strip())
 
 
 def close_plan(
     data: dict[str, Any],
     ticket_id: str,
-    pr: int,
+    pr_info: PRInfo,
     merged_sha: str,
-    evidence: str,
     author: str = "muse",
-) -> dict[str, Any]:
-    """Закрывает тикет после merge: done + merge SHA + evidence, claim освобождён."""
+) -> tuple[dict[str, Any], list[Ticket]]:
+    """Закрывает принятый объём после merge. Частичный срез тикет не закрывает."""
     errors: list[str] = []
-    if pr < 1:
-        errors.append("pr: ожидался номер PR")
+    if author not in WRITERS:
+        errors.append(f"by: ожидалось одно из {', '.join(WRITERS)}")
     if not SHA1.match(merged_sha):
-        errors.append("merged_sha: ожидался полный 40-hex SHA merge-коммита")
-    if not evidence.strip():
-        errors.append("evidence: обязательна ссылка на CI/review/тесты")
-    elif merged_sha and pr and not _evidence_names_release(evidence, pr, merged_sha):
-        errors.append("evidence: должна ссылаться на номер PR или merge SHA")
-    entries = _ticket_entries(data)
-    target = next((entry for entry in entries if entry.get("id") == ticket_id), None)
-    if target is None:
-        raise QueueError(f"нет тикета {ticket_id}")
-    if target.get("status") != "in_review":
-        errors.append(f"close: тикет в статусе {target.get('status')!r}, ожидался in_review")
-    if target.get("claim_legacy") and target.get("claim") is None:
-        pass  # миграционный PR без claim-ref: закрытие допустимо
+        errors.append("merged_sha: ожидался полный 40-hex SHA")
+    ticket = _ticket(data, ticket_id)
+    if ticket.status != "in_review":
+        errors.append(f"close: тикет в статусе {ticket.status!r}, ожидался in_review")
+    if ticket.pr is not None and ticket.pr != pr_info.number:
+        errors.append(f"close: PR #{pr_info.number} не совпадает с тикетом (PR #{ticket.pr})")
+    if not pr_info.merged:
+        errors.append(f"close: PR #{pr_info.number} не влит по данным GitHub")
+    if pr_info.base_ref != "main":
+        errors.append(f"close: PR #{pr_info.number} направлен в {pr_info.base_ref!r}, не в main")
+    if merged_sha not in {pr_info.head_sha, pr_info.merge_commit_sha}:
+        errors.append(
+            f"close: SHA {merged_sha} не совпадает ни с head, ни с merge SHA PR #{pr_info.number}"
+        )
+    if ticket.scope:
+        delivered = parse_scope(pr_info.body)
+        missing = sorted(set(ticket.scope) - delivered)
+        if missing:
+            errors.append(
+                f"close: PR #{pr_info.number} принял не весь объём {ticket_id}; "
+                f"нет срезов: {', '.join(missing)}"
+            )
     if errors:
+        if any("не весь объём" in error for error in errors):
+            raise PartialScope("; ".join(errors))
         raise QueueError("; ".join(errors))
-    new_data = dict(data)
+
+    new_data = copy.deepcopy(data)
     new_data["revision"] = int(data.get("revision", 0)) + 1
     new_data["updated_at"] = _today()
     new_data["updated_by"] = author
-    new_tickets = []
+    entries = _ticket_entries(data)
+    new_entries: list[dict[str, Any]] = []
     for entry in entries:
         if entry.get("id") != ticket_id:
-            new_tickets.append(entry)
+            new_entries.append(entry)
             continue
-        updated = dict(entry)
+        updated = copy.deepcopy(entry)
         updated.update(
             {
                 "status": "done",
-                "pr": pr,
+                "pr": pr_info.number,
                 "merged_sha": merged_sha,
-                "evidence": evidence,
+                "evidence": f"PR #{pr_info.number} merged at {merged_sha}",
                 "claim": None,
-                "claim_legacy": False,
                 "blocker": None,
                 "updated_by": author,
                 "updated_at": _now(),
             }
         )
-        new_tickets.append(updated)
-    new_data["tickets"] = new_tickets
+        new_entries.append(updated)
+    new_data["tickets"] = new_entries
+    errors = validate(new_data)
+    errors.extend(validate_transitions(data, new_data))
+    if errors:
+        raise QueueError("; ".join(errors))
+    return new_data, _eligible_ready(new_data)
+
+
+def repo_slug(root: Path) -> str:
+    url = _git(root, "remote", "get-url", "origin")
+    match = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", url)
+    if not match:
+        raise QueueError(f"не удалось определить owner/repo из {url!r}")
+    return f"{match.group(1)}/{match.group(2)}"
+
+
+def _gh_api(root: Path, endpoint: str) -> dict[str, Any]:
+    result = _run(root, "gh", "api", endpoint, allow_failure=True)
+    if result.returncode != 0:
+        raise QueueError(f"gh api {endpoint}: {result.stderr.strip()}")
+    raw: Any = json.loads(result.stdout)
+    return _mapping(raw, endpoint)
+
+
+def github_pr(root: Path, pr: int) -> PRInfo:
+    """Читает факты PR из GitHub; fixture используется только в тестах."""
+    fixture = os.environ.get("SLAVIK_QUEUE_PR_FIXTURE")
+    if fixture:
+        raw = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        payload = _mapping(raw, fixture)
+    else:
+        payload = _gh_api(root, f"repos/{repo_slug(root)}/pulls/{pr}")
+    base = payload.get("base")
+    base_ref = ""
+    if isinstance(base, dict):
+        base_ref = str(base.get("ref", ""))
+    merge_sha = payload.get("merge_commit_sha")
+    return PRInfo(
+        number=pr,
+        merged=payload.get("merged") is True,
+        head_sha=str(payload.get("head_sha") or _nested(payload, "head", "sha")),
+        merge_commit_sha=str(merge_sha) if merge_sha else None,
+        base_ref=base_ref,
+        body=str(payload.get("body") or ""),
+    )
+
+
+def _nested(payload: Mapping[str, Any], key: str, sub: str) -> str:
+    value = payload.get(key)
+    if isinstance(value, dict):
+        return str(value.get(sub, ""))
+    return ""
+
+
+def verify_owner_order(root: Path, url: str, action: str) -> dict[str, str]:
+    """Проверяет распоряжение Owner по GitHub-источнику, а не по updated_by."""
+    marker = OWNER_ORDER[action]
+    fixture = os.environ.get("SLAVIK_QUEUE_ORDER_FIXTURE")
+    if fixture:
+        payload = _mapping(json.loads(Path(fixture).read_text(encoding="utf-8")), fixture)
+        owner = str(payload.get("repo_owner", ""))
+    else:
+        owner = str(_gh_api(root, f"repos/{repo_slug(root)}").get("owner", {}).get("login", ""))
+        payload = _gh_api(root, url)
+    author = str(payload.get("author") or _nested(payload, "user", "login"))
+    body = str(payload.get("body") or "")
+    if not owner or author != owner:
+        raise OwnerOrderError(f"распоряжение {action} должен подтвердить Owner, а не {author!r}")
+    if marker not in body:
+        raise OwnerOrderError(f"в распоряжении {action} нет маркера {marker}")
+    return {
+        "url": url,
+        "author": author,
+        "marker": marker,
+        "verified_at": _now(),
+        "source": "github",
+    }
+
+
+def set_mode_plan(
+    data: dict[str, Any],
+    mode: str,
+    order: dict[str, str],
+    reason: str | None,
+    author: str = "owner",
+) -> dict[str, Any]:
+    if mode not in ("active", "paused"):
+        raise QueueError("mode: ожидалось active или paused")
+    if author not in WRITERS:
+        raise QueueError(f"by: ожидалось одно из {', '.join(WRITERS)}")
+    new_data = copy.deepcopy(data)
+    new_data["mode"] = mode
+    new_data["mode_changed_at"] = _today()
+    new_data["mode_order"] = order
+    new_data["revision"] = int(data.get("revision", 0)) + 1
+    new_data["updated_at"] = _today()
+    new_data["updated_by"] = author
+    if mode == "paused":
+        if not reason or not reason.strip():
+            raise QueueError("pause: нужна причина --reason")
+        new_data["mode_reason"] = reason
+        new_data.setdefault(
+            "resume_requires",
+            "Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины.",
+        )
+    errors = validate(new_data)
+    errors.extend(validate_transitions(data, new_data))
+    if errors:
+        raise QueueError("; ".join(errors))
     return new_data
 
 
-def write_state(data: dict[str, Any], state_path: Path = STATE_PATH) -> bool:
-    """Перегенерирует блок STATE.md; возвращает True, если файл изменился."""
-    current = state_path.read_text(encoding="utf-8")
-    expected = replace_block(current, render(data))
-    if expected == current:
-        return False
-    state_path.write_text(expected, encoding="utf-8")
-    return True
+def commit_queue(
+    root: Path,
+    data: dict[str, Any],
+    parent: str,
+    message: str,
+    remote: str,
+    ref: str,
+) -> str:
+    return cas_write(root, data, parent, message, remote, ref)
 
 
-def _previous_from_ref(root: Path, ref: str) -> dict[str, Any] | None:
-    shown = _git_or_none(root, "show", f"{ref}:docs/team/queue.yaml")
-    if shown is None:
-        return None
-    raw: Any = yaml.safe_load(shown)
-    return _mapping(raw, f"{ref}:docs/team/queue.yaml")
+def _read_after_write(
+    root: Path, remote: str, ref: str, ticket_id: str, worktree: str
+) -> dict[str, Any]:
+    fresh, commit = fetch_queue(root, remote, ref)
+    ticket = _ticket(fresh, ticket_id)
+    if ticket.status not in ACTIVE or ticket.claim is None:
+        raise QueueConflict(
+            f"после записи тикет {ticket_id} не зарезервирован (commit {commit}); "
+            "перечитайте очередь"
+        )
+    if ticket.worktree != worktree:
+        raise QueueConflict(
+            f"после записи worktree {ticket.worktree!r} не совпадает с {worktree!r}"
+        )
+    return fresh
+
+
+def _error_code(exc: QueueError) -> int:
+    if isinstance(exc, QueueConflict):
+        return 2
+    if isinstance(exc, PartialScope):
+        return 3
+    if isinstance(exc, OwnerOrderError):
+        return 4
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Единая очередь SlavikAI")
-    parser.add_argument("action", choices=("check", "write", "show", "claim", "release", "close"))
-    parser.add_argument("ticket", nargs="?", help="ID тикета для claim/release/close")
+    parser.add_argument(
+        "action",
+        choices=("show", "check", "claim", "review", "release", "close", "mode", "init"),
+    )
+    parser.add_argument("ticket", nargs="?")
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--remote", default=DEFAULT_REMOTE)
+    parser.add_argument("--ref", default=DEFAULT_REF)
+    parser.add_argument("--expect-commit", help="commit очереди, прочитанный перед записью")
     parser.add_argument("--previous", help="git-ref базы для проверки ревизии и переходов")
-    parser.add_argument("--remote", help="проверить claim-ref на удалённом репозитории")
+    parser.add_argument("--since-previous", action="store_true", help="сравнить с родителем ветки")
     parser.add_argument("--worktree")
     parser.add_argument("--branch")
     parser.add_argument("--base-main")
+    parser.add_argument("--by", default="muse")
     parser.add_argument("--status")
     parser.add_argument("--note", default="")
     parser.add_argument("--pr", type=int)
     parser.add_argument("--sha")
-    parser.add_argument("--evidence", default="")
+    parser.add_argument("--order", help="GitHub API URL распоряжения Owner")
+    parser.add_argument("--reason", default="")
+    parser.add_argument("--pause", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--from", dest="source", type=Path, help="queue.yaml для init")
     args = parser.parse_args(argv)
+    root: Path = args.root.resolve()
 
     try:
-        data = load_queue()
-        if args.action in ("claim", "release", "close"):
-            if not args.ticket:
-                raise QueueError(f"{args.action}: нужен ID тикета")
-            if args.action == "claim":
-                if not args.worktree or not args.branch:
-                    raise QueueError("claim: нужны --worktree и --branch")
-                base_main = args.base_main or _git(ROOT, "rev-parse", "origin/main")
-                new_data, record = claim_plan(
-                    data, args.ticket, args.worktree, args.branch, base_main
-                )
-                claim_path = ROOT / CLAIMS_DIR / f"{args.ticket}.yaml"
-                claim_path.parent.mkdir(parents=True, exist_ok=True)
-                claim_path.write_text(
-                    yaml.safe_dump(record, sort_keys=False, allow_unicode=True),
-                    encoding="utf-8",
-                )
-                QUEUE_PATH.write_text(dump_queue(new_data), encoding="utf-8")
-                write_state(new_data)
-                print(f"claim записан: {claim_path.relative_to(ROOT)}")
-                print("Опубликуйте его ДО реализации:")
-                print(f"  git add {claim_path.relative_to(ROOT)} docs/team/queue.yaml STATE.md")
-                print(f'  git commit -m "claim {args.ticket}"')
-                print(f"  git push origin HEAD:refs/heads/claims/{args.ticket}")
-                print(
-                    "  push отклонён (non-fast-forward) — claim проигран: не начинайте работу, "
-                    "перечитайте очередь"
-                )
-                return 0
-            if args.action == "release":
-                if not args.status:
-                    raise QueueError("release: нужен --status")
-                new_data = release_plan(data, args.ticket, args.status, args.note)
-                QUEUE_PATH.write_text(dump_queue(new_data), encoding="utf-8")
-                write_state(new_data)
-                print(f"claim освобождён: {args.ticket} -> {args.status}")
-                print(f"  git push origin :refs/heads/claims/{args.ticket}")
-                return 0
-            if args.pr is None or not args.sha:
-                raise QueueError("close: нужны --pr и --sha")
-            new_data = close_plan(data, args.ticket, args.pr, args.sha, args.evidence)
-            QUEUE_PATH.write_text(dump_queue(new_data), encoding="utf-8")
-            write_state(new_data)
-            print(f"тикет закрыт: {args.ticket} done ({args.sha})")
-            print(f"  git push origin :refs/heads/claims/{args.ticket}")
+        if args.action == "init":
+            if args.source is None:
+                raise QueueError("init: нужен --from <queue.yaml>")
+            data = load_queue(args.source)
+            errors = validate(data, root)
+            if errors:
+                raise QueueError("; ".join(errors))
+            tree = _write_tree(
+                root, {QUEUE_FILE: dump_queue(data), STATE_FILE: state_document(data)}, None
+            )
+            commit = _git(root, "commit-tree", tree, "-m", "queue: initialize")
+            result = _run(
+                root, "git", "push", args.remote, f"{commit}:{args.ref}", allow_failure=True
+            )
+            if result.returncode != 0:
+                raise QueueError(f"init: push отклонён: {result.stderr.strip()}")
+            print(f"очередь создана: {args.ref} @ {commit}")
             return 0
 
-        errors = validate(data)
-        if args.previous:
-            previous = _previous_from_ref(ROOT, args.previous)
-            if previous is None:
-                print(
-                    f"queue-check: база {args.previous} не содержит docs/team/queue.yaml — "
-                    "проверка ревизии и переходов пропущена (первое введение очереди)"
-                )
-            else:
-                errors.extend(validate_transitions(previous, data))
-        if args.remote:
-            errors.extend(verify_claims(data, ROOT, args.remote))
-        if errors:
-            for error in errors:
-                print(f"ERROR: {error}", file=sys.stderr)
-            return 1
+        data, commit = fetch_queue(root, args.remote, args.ref)
+        if args.expect_commit and commit != args.expect_commit:
+            raise QueueConflict(
+                f"очередь уже изменена: прочитан {args.expect_commit}, сейчас {commit}; "
+                "перечитайте состояние и повторите"
+            )
+
         if args.action == "show":
-            print(render(data))
+            print(render(data, commit))
             return 0
-        if args.action == "write":
-            changed = write_state(data)
-            print("STATE.md обновлён" if changed else "STATE.md уже актуален")
+
+        if args.action == "check":
+            errors = validate(data, root)
+            if args.since_previous or args.previous:
+                previous_ref = args.previous or f"{commit}^"
+                if _git_or_none(root, "rev-parse", "--verify", previous_ref) is None:
+                    print("queue: предыдущего commit нет — проверка переходов пропущена")
+                else:
+                    previous, _ = queue_at(root, previous_ref)
+                    errors.extend(validate_transitions(previous, data))
+            if errors:
+                raise QueueError("; ".join(errors))
+            print(f"queue: OK ({commit})")
             return 0
-        state_errors = projection_errors(data, STATE_PATH.read_text(encoding="utf-8"))
-        if state_errors:
-            for error in state_errors:
-                print(f"ERROR: {error}", file=sys.stderr)
-            return 1
-        print("queue.yaml и STATE.md согласованы")
+
+        if args.action == "claim":
+            if not args.ticket or not args.worktree or not args.branch:
+                raise QueueError("claim: нужны TICKET, --worktree и --branch")
+            base_main = args.base_main or _git(root, "rev-parse", "origin/main")
+            new_data, _record = claim_plan(
+                data,
+                args.ticket,
+                args.worktree,
+                args.branch,
+                base_main,
+                args.by,
+                root,
+            )
+            new_commit = commit_queue(
+                root,
+                new_data,
+                commit,
+                f"queue: claim {args.ticket} on {args.worktree}",
+                args.remote,
+                args.ref,
+            )
+            fresh = _read_after_write(root, args.remote, args.ref, args.ticket, args.worktree)
+            ticket = _ticket(fresh, args.ticket)
+            print(f"claim принят: {args.ticket} -> in_progress, worktree {args.worktree}")
+            print(f"queue commit: {new_commit} (revision {fresh.get('revision')})")
+            base_main = ticket.claim["base_main"] if ticket.claim else "—"
+            print(f"branch: {ticket.branch}; base_main: {base_main}")
+            print("состояние перечитано; можно начинать реализацию")
+            return 0
+
+        if args.action == "review":
+            if not args.ticket or args.pr is None:
+                raise QueueError("review: нужны TICKET и --pr")
+            new_data = review_plan(data, args.ticket, args.pr, args.by)
+            new_commit = commit_queue(
+                root,
+                new_data,
+                commit,
+                f"queue: {args.ticket} in review (PR #{args.pr})",
+                args.remote,
+                args.ref,
+            )
+            print(f"тикет в review: {args.ticket} PR #{args.pr} ({new_commit})")
+            return 0
+
+        if args.action == "release":
+            if not args.ticket or not args.status:
+                raise QueueError("release: нужны TICKET и --status")
+            new_data = release_plan(data, args.ticket, args.status, args.note, args.by)
+            new_commit = commit_queue(
+                root,
+                new_data,
+                commit,
+                f"queue: release {args.ticket} -> {args.status}",
+                args.remote,
+                args.ref,
+            )
+            print(f"claim освобождён: {args.ticket} -> {args.status} ({new_commit})")
+            return 0
+
+        if args.action == "close":
+            if not args.ticket or args.pr is None or not args.sha:
+                raise QueueError("close: нужны TICKET, --pr и --sha")
+            info = github_pr(root, args.pr)
+            new_data, next_ready = close_plan(data, args.ticket, info, args.sha, args.by)
+            new_commit = commit_queue(
+                root,
+                new_data,
+                commit,
+                f"queue: close {args.ticket} after PR #{args.pr}",
+                args.remote,
+                args.ref,
+            )
+            print(f"тикет закрыт: {args.ticket} -> done ({new_commit})")
+            print(f"PR #{args.pr} merged at {args.sha}; слот worktree освобождён")
+            if next_ready:
+                print("следующие READY: " + ", ".join(ticket.id for ticket in next_ready))
+            else:
+                print("следующих READY нет")
+            return 0
+
+        if args.action == "mode":
+            if args.pause == args.resume:
+                raise QueueError("mode: укажите ровно одно из --pause/--resume")
+            if not args.order:
+                raise QueueError("mode: нужен --order со ссылкой на распоряжение Owner")
+            action = "pause" if args.pause else "resume"
+            order = verify_owner_order(root, args.order, action)
+            mode = "paused" if args.pause else "active"
+            new_data = set_mode_plan(data, mode, order, args.reason)
+            new_commit = commit_queue(
+                root,
+                new_data,
+                commit,
+                f"queue: {action} by owner order",
+                args.remote,
+                args.ref,
+            )
+            print(f"режим: {mode} ({new_commit}); распоряжение {order['url']}")
+            return 0
+
+        raise QueueError(f"неизвестное действие {args.action}")
     except QueueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-    return 0
+        return _error_code(exc)
 
 
 if __name__ == "__main__":
