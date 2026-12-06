@@ -521,9 +521,7 @@ def test_pause_from_explicit_null_resume_requires_survives_pause_resume_pause(
 
     # Resume.
     _order_fixture(tmp_path, monkeypatch, body="[QUEUE-RESUME] audit complete")
-    resumed = _cli(
-        stand, "mode", "--resume", "--order", "https://api.github.com/order-resume"
-    )
+    resumed = _cli(stand, "mode", "--resume", "--order", "https://api.github.com/order-resume")
     assert resumed.returncode == 0, resumed.stderr
     data, tip = _remote_queue(stand)
     assert data["mode"] == "active"
