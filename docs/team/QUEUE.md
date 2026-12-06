@@ -28,17 +28,22 @@ GitHub assign не является захватом задачи, CODEOWNERS н
 В `main` и в implementation PR файла `docs/team/queue.yaml` нет. Поэтому implementation PR
 не может содержать вторую копию очереди и не требует `revision +1`.
 
-Чтение и запись идут через `scripts/team/queue.py`; ветка не checkout-ится.
+Чтение идёт через `scripts/team/queue.py`; запись — командами того же скрипта, а там, где
+команды нет (добавление тикета, точечная правка полей), — ручной CAS-записью по §12. Ветка не
+checkout-ится.
 
 ## 3. Схема
 
+Пример ниже показывает поля, а не текущее состояние: фактические значения — только в
+`queue.yaml`. Не читайте `mode` из этого документа.
+
 ```yaml
 version: 2
-revision: 2                 # целое, +1 на каждый commit очереди
-mode: paused                # active | paused
-mode_reason: "..."          # обязательно при paused
+revision: 6                 # целое, +1 на каждый commit очереди
+mode: active                # active | paused
+mode_reason: null           # обязателен при paused
 mode_changed_at: "YYYY-MM-DD"
-resume_requires: "..."      # при paused
+resume_requires: null       # при paused
 mode_order: null            # или {url, author, marker, verified_at}
 worktrees_order: null       # обязательно при изменении worktrees
 updated_at: "YYYY-MM-DD"
@@ -200,7 +205,34 @@ implementation PR не меняются.
 - Частичный срез, закрывающий весь тикет.
 - `revert -m 1` для отката governance PR: в линейной истории нет merge-коммита.
 
-## 12. Откат
+## 12. Чего нет в `queue.py`
+
+`main()` принимает только `show`, `check`, `claim`, `review`, `release`, `close`, `mode`,
+`init`. Двух операций нет:
+
+1. **Добавление тикета.** Отдельной подкоманды нет — тикет появляется ручной CAS-записью:
+   прочитать `origin/governance/queue`, добавить запись в `queue.yaml`, пересобрать `STATE.md`
+   (`queue.state_document`), собрать commit с родителем ровно прочитанного tip
+   (`git commit-tree <tree> -p <tip>`), запушить без force, затем
+   `python scripts/team/queue.py check --since-previous`.
+2. **Точечная правка полей.** `release` умеет только `ready|paused|needs_refinement` и
+   обнуляет `worktree`/`branch`/`pr`/`claim`; `close` требует `in_review` и факта PR из
+   GitHub. Любая другая правка — та же ручная CAS-запись.
+
+`ALLOWED_TRANSITIONS` вдобавок не покрывает уже случившийся merge:
+
+- `blocked -> done` недопустим, поэтому тикет, влитый без предварительного `in_review`,
+  нельзя закрыть штатным `close`;
+- `in_review -> needs_refinement` недопустим, поэтому частичный merge (срез влит, тикет
+  остаётся неготовым) нельзя записать штатным `release`.
+
+Ручная запись CAS не обходит: родитель — прочитанный tip, push без force, повтор отклоняется
+как non-fast-forward. Отличие одно: `check --since-previous` на таком commit сообщает
+недопустимый переход. Это известный разрыв валидатора, а не признак подлога; он указывается в
+commit message. `queue.py` исполнитель очереди не правит — нужен отдельный тикет на подкоманды
+`add`/`edit` и переходы для post-merge (`merged`, `partial-merge`).
+
+## 13. Откат
 
 Откат выполняется под паузой, до новых стартов, одним обратным commit, который восстанавливает
 дерево до состояния перед governance PR. Диапазон коммитов берётся из фактической истории
