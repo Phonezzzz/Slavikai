@@ -1,5 +1,5 @@
 version: 2
-revision: 4
+revision: 5
 mode: active
 mode_reason: ''
 mode_changed_at: '2026-12-06'
@@ -240,6 +240,58 @@ tickets:
     DONE: PR #164, main 7affb3f.'
   updated_by: buffy
   updated_at: '2026-12-06T04:10:00+00:00'
+- id: E04-T04
+  title: 'Workspace Executor: tool qualification (health -> model tool list)'
+  epic: E04
+  stream: E
+  status: needs_refinement
+  priority: 33
+  depends_on:
+  - E04-T03
+  worktree: null
+  branch: null
+  pr: null
+  merged_sha: null
+  refinement: docs/refinement/E04-T04.md
+  evidence: null
+  claim: null
+  blocker: null
+  audit:
+    state: none
+    report: null
+  note: 'Пакет в docs/refinement/E04-T04.md помечен как НЕПОЛНЫЙ: исходный чат refinement завершился без
+    итогового текста (утрачены авторские таблица состояний, раздел is_available, открытые вопросы). Восстановлены
+    только touchpoints и инварианты, перепроверенные по коду на 32fcaca. READY невозможен: нужен полный
+    пакет и решение TD по кэшу health, частичной доступности и владельцу скрытия tool.'
+  updated_by: buffy
+  updated_at: '2026-12-06T04:39:53.878112+00:00'
+- id: E04-T05
+  title: 'Workspace Executor: long-running process registry (stable IDs, poll/log/kill, persistence)'
+  epic: E04
+  stream: E
+  status: needs_refinement
+  priority: 34
+  depends_on:
+  - E04-T03
+  - E04-T04
+  worktree: null
+  branch: null
+  pr: null
+  merged_sha: null
+  refinement: docs/refinement/E04-T05.md
+  evidence: null
+  claim: null
+  blocker: null
+  audit:
+    state: none
+    report: null
+  note: 'Пакет в docs/refinement/E04-T05.md помечен как НЕПОЛНЫЙ: исходный чат refinement завершился без
+    итогового текста (утрачены контракт poll/log/kill, стабильный ID, персистенция, правило ''исчезнувший
+    процесс не живой'', acceptance и тесты). Восстановлены только проверенные touchpoints, включая host_bridge
+    registry как источник ограничений. READY невозможен до полного пакета и решений TD по identity и месту
+    хранения реестра.'
+  updated_by: buffy
+  updated_at: '2026-12-06T04:39:53.878134+00:00'
 mode_order:
   url: repos/Phonezzzz/Slavikai/issues/221
   author: Phonezzzz
