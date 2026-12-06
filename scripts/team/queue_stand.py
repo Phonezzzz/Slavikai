@@ -30,8 +30,20 @@ OWNER = "Phonezzzz"
 SHA = "a" * 40
 
 
-def git(cwd: Path, *args: str, check: bool = True) -> str:
-    result = subprocess.run(["git", *args], cwd=cwd, check=False, capture_output=True, text=True)
+def git(
+    cwd: Path,
+    *args: str,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
+        env={**os.environ, **(env or {})},
+    )
     if check and result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {result.stderr}")
     return result.stdout.strip()
@@ -126,6 +138,7 @@ def queue_data(main_sha: str) -> dict[str, Any]:
 
 
 def make_stand(base: Path) -> tuple[Path, Path, str]:
+    base.mkdir(parents=True, exist_ok=True)
     origin = base / "origin.git"
     git(base, "init", "--bare", "-q", str(origin))
     work = base / "work"
@@ -233,7 +246,7 @@ def _seed_scoped_queue(base: Path, work: Path, origin: Path, main_sha: str) -> N
     tip = git(work, "rev-parse", "FETCH_HEAD")
     index = base / "index"
     env = {**os.environ, "GIT_INDEX_FILE": str(index)}
-    git(work, "read-tree", tip)
+    git(work, "read-tree", tip, env=env)
     blob = subprocess.run(
         ["git", "hash-object", "-w", "--stdin"],
         cwd=work,
@@ -242,7 +255,14 @@ def _seed_scoped_queue(base: Path, work: Path, origin: Path, main_sha: str) -> N
         capture_output=True,
         check=True,
     ).stdout.strip()
-    git(work, "update-index", "--add", "--cacheinfo", f"100644,{blob},docs/team/queue.yaml")
+    git(
+        work,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"100644,{blob},docs/team/queue.yaml",
+        env=env,
+    )
     tree = subprocess.run(
         ["git", "write-tree"], cwd=work, env=env, capture_output=True, text=True, check=True
     ).stdout.strip()
@@ -255,7 +275,9 @@ def scenario_close(base: Path) -> None:
     _seed_scoped_queue(base, work, origin, main_sha)
 
     reserved = claim(work, origin, "T1", "pr-t1", main_sha)
-    check(reserved.returncode == 0, "close-claim", "тикет зарезервирован")
+    check(
+        reserved.returncode == 0, "close-claim", reserved.stderr.strip() or "тикет зарезервирован"
+    )
     reviewed = cli(work, origin, "review", "T1", "--pr", "101")
     check(reviewed.returncode == 0, "close-review", "тикет в in_review")
     pr = base / "pr.json"
@@ -285,6 +307,7 @@ def scenario_close(base: Path) -> None:
 
 
 def scenario_rollback(base: Path, base_sha: str, head_sha: str) -> None:
+    base.mkdir(parents=True, exist_ok=True)
     repo = base / "rollback"
     git(base, "init", "-q", "-b", "main", str(repo))
     git(repo, "config", "user.email", "stand@example.com")
@@ -316,8 +339,13 @@ def scenario_rollback(base: Path, base_sha: str, head_sha: str) -> None:
         "rollback-tree",
         "дерево восстановлено до #219",
     )
-    merges = git(repo, "rev-list", "--merges", "--count", "HEAD")
-    check(merges == "0", "rollback-linear", "история линейна")
+    merges = git(repo, "rev-list", "--merges", "--count", f"{head_sha}..HEAD")
+    single_parent = len(git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()) == 2
+    check(
+        merges == "0" and single_parent,
+        "rollback-linear",
+        "revert-коммит линейный, без merge-родителя",
+    )
     ancestor = subprocess.run(
         ["git", "merge-base", "--is-ancestor", base_sha, "HEAD"], cwd=repo, check=False
     )
