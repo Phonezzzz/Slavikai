@@ -1,11 +1,11 @@
 version: 2
-revision: 6
-mode: active
-mode_reason: ''
+revision: 7
+mode: paused
+mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-06'
-resume_requires: null
+resume_requires: Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины.
 updated_at: '2026-12-06'
-updated_by: buffy
+updated_by: owner
 policy:
   stall_after_hours:
     ready: 24
@@ -287,9 +287,9 @@ tickets:
   updated_by: buffy
   updated_at: '2026-12-06T04:39:53.878134+00:00'
 mode_order:
-  url: repos/Phonezzzz/Slavikai/issues/221
+  url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/225
   author: Phonezzzz
-  marker: '[QUEUE-RESUME]'
-  verified_at: '2026-12-06T03:24:27.558712+00:00'
+  marker: '[QUEUE-PAUSE]'
+  verified_at: '2026-12-06T21:07:31.801527+00:00'
   source: github
 worktrees_order: null
