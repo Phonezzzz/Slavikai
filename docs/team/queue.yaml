@@ -1,13 +1,13 @@
 version: 2
-revision: 2
-mode: paused
+revision: 3
+mode: active
 mode_reason: 'Решение Owner 2026-12-05: основная разработка на паузе, разрешена организационная реорганизация
   и проверки.'
-mode_changed_at: '2026-12-05'
+mode_changed_at: '2026-12-06'
 resume_requires: Отдельное распоряжение Owner после проверки доставки промптов и расписаний; см. docs/team/TEAM.md
   §11, docs/team/rollout.md.
-updated_at: '2026-12-05'
-updated_by: buffy
+updated_at: '2026-12-06'
+updated_by: owner
 policy:
   stall_after_hours:
     ready: 24
@@ -213,5 +213,10 @@ tickets:
   note: Статические срезы не доказывают crash/restart; пакет не готов.
   updated_by: buffy
   updated_at: '2026-12-05'
-mode_order: null
+mode_order:
+  url: repos/Phonezzzz/Slavikai/issues/221
+  author: Phonezzzz
+  marker: '[QUEUE-RESUME]'
+  verified_at: '2026-12-06T03:24:27.558712+00:00'
+  source: github
 worktrees_order: null
