@@ -1,5 +1,5 @@
 version: 2
-revision: 5
+revision: 6
 mode: active
 mode_reason: ''
 mode_changed_at: '2026-12-06'
@@ -67,60 +67,54 @@ tickets:
   title: 'Fix 2 MergeStorm findings on #212 (mmap_wx truncation, compat platform gate)'
   epic: E03
   stream: A
-  status: blocked
+  status: done
   priority: 11
   depends_on: []
   worktree: Slavikai-mergestorm-212-fix
   branch: fix/mergestorm-212-test-bugs
   pr: 214
-  merged_sha: null
+  merged_sha: 4ec765aed8f0b3c457613b484ff1c39cf349bfa9
   refinement: null
-  evidence: null
+  evidence: 'PR #214 merged at 4ec765aed8f0b3c457613b484ff1c39cf349bfa9'
   claim: null
-  blocker:
-    reason: Дерево Slavikai-mergestorm-212-fix не входит в закрытый список worktrees; база отстала от
-      origin/main, review текущего HEAD нет.
-    gate: решение Owner по worktree; после него — JIT rebase и review нового HEAD
-    unblock: 'Owner узаконивает дерево или переносит #214 в стрим A; затем claim, rebase, проверки и review'
-    owner: owner
+  blocker: null
   audit:
     state: none
     report: null
-  note: До решения Owner работа в дереве не ведётся; PR сохраняется.
+  note: 'PR #214 влит в main fast-forward без merge-коммита (head = merge SHA 4ec765a, 2026-12-06). Дерево
+    Slavikai-mergestorm-212-fix остаётся approved: false: merge закрыл работу, но не узаконил дерево;
+    новая работа в нём не начата.'
   updated_by: buffy
-  updated_at: '2026-12-05'
+  updated_at: '2026-12-06T05:03:22+00:00'
 - id: E05-T03
-  title: 'Verification/recovery slices: T-A dead runner removal merged, T-D combine guard in review'
+  title: 'Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты'
   epic: E05
   stream: D
-  status: in_review
+  status: needs_refinement
   priority: 12
   depends_on: []
-  worktree: Slavikai-verification
-  branch: e05-t03-td-combine-guard
+  worktree: null
+  branch: null
   pr: 217
   merged_sha: null
   refinement: null
-  evidence: null
-  claim:
-    base_main: 701bba4780a8992924914429d70311286e2345bf
-    queue_revision: 1
-    worktree: Slavikai-verification
-    branch: e05-t03-td-combine-guard
-    by: muse
-    at: '2026-12-05T00:00:00+00:00'
+  evidence: 'T-D slice merged: PR #217 at 4b6dff054bf3e8135fc1f74d14185545ac9f7b14'
+  claim: null
   blocker:
-    reason: Нет чистого независимого review на HEAD 8450942; тикет целиком NOT READY (D1 unchanged).
-    gate: review текущего HEAD + оставшийся scope
-    unblock: review на точном HEAD; оставшиеся срезы требуют отдельного пакета
-    owner: muse
+    reason: 'Срез T-D влит (#217), но тикет целиком не закрыт: D1 (DEC-E05-T03-D1-001 — UNVERIFIED/BLOCKED)
+      и остальные срезы не реализованы, пакета на них нет.'
+    gate: полный пакет на оставшиеся срезы и решение по D1
+    unblock: пакет E05-T03 на оставшийся объём + D1 приведён к исполнимому состоянию
+    owner: td
   audit:
     state: none
     report: null
-  note: 'PR открыт до внедрения протокола; резервация записана при переносе очереди на ветку governance/queue.
-    T-A удалён из дерева: PR #215 merged (main 4ffd7f6). D1: DEC-E05-T03-D1-001 — UNVERIFIED/BLOCKED.'
+  note: 'PR #217 влит в main fast-forward (4b6dff0, 2026-12-06): закрыт только срез T-D (guard _combine_outcomes
+    против пустого списка). T-A закрыт ранее (#215, main 4ffd7f6). Тикет целиком не done: D1 и остальные
+    срезы открыты; слот Slavikai-verification освобождён. Переход in_review -> needs_refinement записан
+    ручным CAS: ALLOWED_TRANSITIONS его не допускает (docs/team/QUEUE.md §12).'
   updated_by: buffy
-  updated_at: '2026-12-05'
+  updated_at: '2026-12-06T05:03:22+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
