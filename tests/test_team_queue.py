@@ -643,3 +643,78 @@ def test_rollback_restores_pre_220_tree_after_fast_forward(tmp_path: Path) -> No
     assert (repo / "docs" / "219.txt").exists()
     assert not (repo / "docs" / "team").exists()
     assert _git(repo, "rev-list", "--merges", "--count", "HEAD") == "0"
+
+
+def test_paused_mode_rejects_every_write_and_resume_reopens_cas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stand = _stand(tmp_path, _queue_data([_ticket("T1"), _ticket("T2", priority=20)]))
+    assert (
+        _cli(
+            stand,
+            "claim",
+            "T1",
+            "--worktree",
+            "W1",
+            "--branch",
+            "pr-t1",
+            "--base-main",
+            stand.main_sha,
+        ).returncode
+        == 0
+    )
+    assert _cli(stand, "review", "T1", "--pr", "101").returncode == 0
+    _pr_fixture(tmp_path, monkeypatch, head_sha=SHA_A)
+    _order_fixture(tmp_path, monkeypatch)
+    assert (
+        _cli(
+            stand,
+            "mode",
+            "--pause",
+            "--order",
+            "https://api.github.com/order-pause",
+            "--reason",
+            "audit prompts, Goals and schedules",
+        ).returncode
+        == 0
+    )
+    _, paused_tip = _remote_queue(stand)
+    assert _cli(stand, "check").returncode == 0
+
+    writes = {
+        "claim": (
+            "claim",
+            "T2",
+            "--worktree",
+            "W2",
+            "--branch",
+            "pr-t2",
+            "--base-main",
+            stand.main_sha,
+        ),
+        "review": ("review", "T1", "--pr", "101"),
+        "release": ("release", "T1", "--status", "ready", "--note", "hold"),
+        "close": ("close", "T1", "--pr", "101", "--sha", SHA_A),
+    }
+    for name, args in writes.items():
+        result = _cli(stand, *args)
+        assert result.returncode == 1, (name, result.stderr)
+        assert "не active" in result.stderr, (name, result.stderr)
+        _, tip = _remote_queue(stand)
+        assert tip == paused_tip, f"{name} изменил очередь под паузой"
+
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-RESUME] audit complete")
+    resumed = _cli(
+        stand,
+        "mode",
+        "--resume",
+        "--order",
+        "https://api.github.com/order-resume",
+    )
+    assert resumed.returncode == 0, resumed.stderr
+    closed = _cli(stand, "close", "T1", "--pr", "101", "--sha", SHA_A)
+    assert closed.returncode == 0, closed.stderr
+    data, _ = _remote_queue(stand)
+    ticket = next(item for item in data["tickets"] if item["id"] == "T1")
+    assert ticket["status"] == "done"
+    assert data["mode"] == "active"

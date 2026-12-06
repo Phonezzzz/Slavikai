@@ -51,6 +51,10 @@ Buffy не обязана быть онлайн постоянно: её фун�
 
 Если `updated_at` старше 7 дней при активной работе — это простой, а не норма.
 
+Под объявленной паузой запись очереди отклоняется закрыто (`claim`, `review`, `release`,
+`close`), а `show`/`check` и сверка артефактов работают: `python scripts/team/queue_audit.py`,
+результат — `docs/team/pause-audit.md`. Resume — отдельное распоряжение Owner.
+
 ## 5. Что нужно настроить
 
 Настройка выполняется только под паузой основной разработки, после влитого governance PR
@@ -82,7 +86,7 @@ Buffy не обязана быть онлайн постоянно: её фун�
 | Участник | Проверочное действие |
 |---|---|
 | DOT | плановый обход заканчивается docs-only PR `audit/<date>-<slug>` |
-| Buffy | событие `[BUFFY]` даёт правку `queue.yaml` (`revision` +1) в PR |
+| Buffy | событие `[BUFFY]` даёт CAS-правку `queue.yaml` в ветке `governance/queue` |
 | Muse | событие о `ready` даёт успешный CAS-claim в ветке `governance/queue` |
 | Technical Director | ответ на развилку записан в ADR или пакет |
 

@@ -306,6 +306,100 @@ def scenario_close(base: Path) -> None:
     check(heads == {"refs/heads/main", QUEUE_REF}, "close-no-extra-branch", "close PR нет")
 
 
+def scenario_pause_writes(base: Path) -> None:
+    origin, work, main_sha = make_stand(base)
+    reserved = claim(work, origin, "T1", "pr-t1", main_sha)
+    check(reserved.returncode == 0, "pause-write-setup", "тикет зарезервирован до паузы")
+    reviewed = cli(work, origin, "review", "T1", "--pr", "101")
+    check(reviewed.returncode == 0, "pause-write-review-before", "тикет в in_review до паузы")
+    pr = base / "pr.json"
+    pr.write_text(
+        json.dumps(
+            {
+                "merged": True,
+                "head_sha": SHA,
+                "merge_commit_sha": None,
+                "base": {"ref": "main"},
+                "body": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    order = base / "order.json"
+    order.write_text(
+        json.dumps({"repo_owner": OWNER, "author": OWNER, "body": "[QUEUE-PAUSE] audit"}),
+        encoding="utf-8",
+    )
+    env = {"SLAVIK_QUEUE_ORDER_FIXTURE": str(order), "SLAVIK_QUEUE_PR_FIXTURE": str(pr)}
+    paused = cli(
+        work,
+        origin,
+        "mode",
+        "--pause",
+        "--order",
+        "https://api.github.com/order-pause",
+        "--reason",
+        "audit prompts, Goals and schedules",
+        env=env,
+    )
+    check(paused.returncode == 0, "pause-write-pause", "пауза объявлена распоряжением Owner")
+    _, paused_tip = remote_queue(work, origin)
+    check(
+        cli(work, origin, "check").returncode == 0, "pause-write-read", "check под паузой работает"
+    )
+
+    attempts = {
+        "claim": (
+            "claim",
+            "T2",
+            "--worktree",
+            "W1",
+            "--branch",
+            "pr-t2",
+            "--base-main",
+            main_sha,
+        ),
+        "review": ("review", "T1", "--pr", "101"),
+        "release": ("release", "T1", "--status", "ready", "--note", "hold"),
+        "close": ("close", "T1", "--pr", "101", "--sha", SHA),
+    }
+    for name, args in attempts.items():
+        result = cli(work, origin, *args, env=env)
+        check(
+            result.returncode == 1 and "не active" in result.stderr,
+            f"pause-write-{name}",
+            result.stderr.strip(),
+        )
+        _, tip = remote_queue(work, origin)
+        check(tip == paused_tip, f"pause-write-{name}-cas", "очередь не изменилась")
+
+    resume_order = base / "resume.json"
+    resume_order.write_text(
+        json.dumps({"repo_owner": OWNER, "author": OWNER, "body": "[QUEUE-RESUME] done"}),
+        encoding="utf-8",
+    )
+    env["SLAVIK_QUEUE_ORDER_FIXTURE"] = str(resume_order)
+    resumed = cli(
+        work,
+        origin,
+        "mode",
+        "--resume",
+        "--order",
+        "https://api.github.com/order-resume",
+        env=env,
+    )
+    check(resumed.returncode == 0, "pause-write-resume", "resume принят распоряжением Owner")
+    closed = cli(work, origin, "close", "T1", "--pr", "101", "--sha", SHA, env=env)
+    check(
+        closed.returncode == 0,
+        "pause-write-resume-close",
+        closed.stderr.strip() or "CAS-запись прошла",
+    )
+    data, _ = remote_queue(work, origin)
+    ticket = next(item for item in data["tickets"] if item["id"] == "T1")
+    check(ticket["status"] == "done", "pause-write-resume-status", "тикет закрыт после resume")
+
+
 def scenario_rollback(base: Path, base_sha: str, head_sha: str) -> None:
     base.mkdir(parents=True, exist_ok=True)
     repo = base / "rollback"
@@ -363,6 +457,7 @@ def main() -> int:
         scenario_pause(base / "pause")
         scenario_normal_pr(base / "normal")
         scenario_close(base / "close")
+        scenario_pause_writes(base / "pause-writes")
         scenario_rollback(base / "rollback", args.base, args.head)
     print("STAND OK")
     return 0

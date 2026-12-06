@@ -151,6 +151,11 @@ python scripts/team/queue.py mode --resume --order <github-api-url>
 
 Изменение `worktrees` требует `worktrees_order` с той же проверкой.
 
+Под паузой `claim`, `review`, `release` и `close` завершаются отказом (код 1) и не меняют
+ветку; `show` и `check` работают. Сверка промптов, Goals и расписаний — read-only:
+`python scripts/team/queue_audit.py`, результат и текст resume-распоряжения —
+`docs/team/pause-audit.md`.
+
 ## 8. Закрытие после merge
 
 Close PR не создаётся. Muse после merge:

@@ -756,6 +756,12 @@ def _eligible_ready(data: dict[str, Any]) -> list[Ticket]:
     )
 
 
+def _require_active(data: Mapping[str, Any], action: str) -> None:
+    """Под объявленной паузой любая запись очереди отклоняется закрыто."""
+    if data.get("mode") != "active":
+        raise QueueError(f"mode: {action} запрещён, режим не active (paused)")
+
+
 def claim_plan(
     data: dict[str, Any],
     ticket_id: str,
@@ -853,6 +859,7 @@ def release_plan(
     author: str = "muse",
 ) -> dict[str, Any]:
     """Освобождает claim и слот: тикет возвращается в ready/paused/needs_refinement."""
+    _require_active(data, "release")
     if status not in ("ready", "paused", "needs_refinement"):
         raise QueueError("release: status должен быть ready, paused или needs_refinement")
     if not note.strip():
@@ -899,6 +906,7 @@ def review_plan(
     author: str = "muse",
 ) -> dict[str, Any]:
     """Переводит зарезервированный тикет в in_review с номером PR."""
+    _require_active(data, "review")
     if pr < 1:
         raise QueueError("review: нужен номер PR")
     if author not in WRITERS:
@@ -949,6 +957,7 @@ def close_plan(
     author: str = "muse",
 ) -> tuple[dict[str, Any], list[Ticket]]:
     """Закрывает принятый объём после merge. Частичный срез тикет не закрывает."""
+    _require_active(data, "close")
     errors: list[str] = []
     if author not in WRITERS:
         errors.append(f"by: ожидалось одно из {', '.join(WRITERS)}")
