@@ -1,13 +1,11 @@
 version: 2
-revision: 3
+revision: 4
 mode: active
-mode_reason: 'Решение Owner 2026-12-05: основная разработка на паузе, разрешена организационная реорганизация
-  и проверки.'
+mode_reason: ''
 mode_changed_at: '2026-12-06'
-resume_requires: Отдельное распоряжение Owner после проверки доставки промптов и расписаний; см. docs/team/TEAM.md
-  §11, docs/team/rollout.md.
+resume_requires: null
 updated_at: '2026-12-06'
-updated_by: owner
+updated_by: buffy
 policy:
   stall_after_hours:
     ready: 24
@@ -176,7 +174,7 @@ tickets:
   branch: null
   pr: null
   merged_sha: null
-  refinement: null
+  refinement: docs/refinement/E04-T02.md
   evidence: null
   claim: null
   blocker:
@@ -187,10 +185,11 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Prerequisite E04-T01 выполнен (архитектурный выбор Owner 2026-12-03) и потому не входит в depends_on:
-    очередь хранит только тикеты. T03 покрыт лишь verifier-срезом #164.'
+  note: 'Пакет опубликован частично (docs/refinement/E04-T02.md): маршрут workspace_write и открытые вопросы
+    восстановлены, разделы 2-6 отсутствуют. READY невозможен до восстановления полного пакета и решения
+    TD по Q1.'
   updated_by: buffy
-  updated_at: '2026-12-05'
+  updated_at: '2026-12-06T04:10:00+00:00'
 - id: E05-T04
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
@@ -213,6 +212,34 @@ tickets:
   note: Статические срезы не доказывают crash/restart; пакет не готов.
   updated_by: buffy
   updated_at: '2026-12-05'
+- id: E04-T03
+  title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
+  epic: E04
+  stream: E
+  status: needs_refinement
+  priority: 25
+  depends_on: []
+  worktree: null
+  branch: null
+  pr: null
+  merged_sha: null
+  refinement: docs/refinement/E04-T03.md
+  evidence: null
+  claim: null
+  blocker:
+    reason: Пакет опубликован, но implementation упирается в решение TD по механизму identity процесса
+      и в отсутствие worktree потока E.
+    gate: решение TD по Q2 пакета и создание Slavikai-workspace
+    unblock: decision_id по identity (container_id+engine generation | host PID+start ticks+cgroup) и
+      worktree в git worktree list
+    owner: td
+  audit:
+    state: none
+    report: null
+  note: 'Пакет в docs/refinement/E04-T03.md (baseline 4ffd7f6; код на 32fcaca не менялся). Verifier-срез
+    DONE: PR #164, main 7affb3f.'
+  updated_by: buffy
+  updated_at: '2026-12-06T04:10:00+00:00'
 mode_order:
   url: repos/Phonezzzz/Slavikai/issues/221
   author: Phonezzzz
