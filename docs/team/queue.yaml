@@ -1,0 +1,217 @@
+version: 2
+revision: 2
+mode: paused
+mode_reason: 'Решение Owner 2026-12-05: основная разработка на паузе, разрешена организационная реорганизация
+  и проверки.'
+mode_changed_at: '2026-12-05'
+resume_requires: Отдельное распоряжение Owner после проверки доставки промптов и расписаний; см. docs/team/TEAM.md
+  §11, docs/team/rollout.md.
+updated_at: '2026-12-05'
+updated_by: buffy
+policy:
+  stall_after_hours:
+    ready: 24
+    in_progress: 8
+    in_review: 12
+    main_red: 2
+worktrees:
+  Slavikai-rebuild:
+    path: /home/ki/Project/Slavikai-rebuild
+    stream: A
+    approved: true
+  Slavikai-foundation:
+    path: /home/ki/Project/Slavikai-foundation
+    stream: C
+    approved: true
+  Slavikai-verification:
+    path: /home/ki/Project/Slavikai-verification
+    stream: D
+    approved: true
+  Slavikai-workspace:
+    path: /home/ki/Project/Slavikai-workspace
+    stream: E
+    approved: true
+    note: Создаётся после решения E04-T01 и refinement E04-T02; считать существующим только по git worktree
+      list.
+  Slavikai-mergestorm-212-fix:
+    path: /home/ki/Project/Slavikai-mergestorm-212-fix
+    stream: A
+    approved: false
+    note: Дерево не входит в закрытый список AGENTS.md; работа в нём заблокирована до решения Owner.
+tickets:
+- id: E03-T10
+  title: Hybrid DesktopBackend via pinned CUL v0.7.62
+  epic: E03
+  stream: A
+  status: blocked
+  priority: 10
+  depends_on: []
+  worktree: Slavikai-rebuild
+  branch: pr-e03-t10-hybrid-desktop-backend
+  pr: 213
+  merged_sha: null
+  refinement: null
+  evidence: null
+  claim: null
+  blocker:
+    reason: Нет чистого независимого review на текущем HEAD b0be1f8; открыты контрактные и live-гейты
+      (A14/PD-002).
+    gate: независимый review текущего HEAD + контрактное evidence
+    unblock: review на точном HEAD и закрытие конкретных гейтов; зелёный CI их не заменяет
+    owner: owner
+  audit:
+    state: none
+    report: null
+  note: 'Пауза Owner: новые старты запрещены; PR сохраняется.'
+  updated_by: buffy
+  updated_at: '2026-12-05'
+- id: MERGESTORM-212
+  title: 'Fix 2 MergeStorm findings on #212 (mmap_wx truncation, compat platform gate)'
+  epic: E03
+  stream: A
+  status: blocked
+  priority: 11
+  depends_on: []
+  worktree: Slavikai-mergestorm-212-fix
+  branch: fix/mergestorm-212-test-bugs
+  pr: 214
+  merged_sha: null
+  refinement: null
+  evidence: null
+  claim: null
+  blocker:
+    reason: Дерево Slavikai-mergestorm-212-fix не входит в закрытый список worktrees; база отстала от
+      origin/main, review текущего HEAD нет.
+    gate: решение Owner по worktree; после него — JIT rebase и review нового HEAD
+    unblock: 'Owner узаконивает дерево или переносит #214 в стрим A; затем claim, rebase, проверки и review'
+    owner: owner
+  audit:
+    state: none
+    report: null
+  note: До решения Owner работа в дереве не ведётся; PR сохраняется.
+  updated_by: buffy
+  updated_at: '2026-12-05'
+- id: E05-T03
+  title: 'Verification/recovery slices: T-A dead runner removal merged, T-D combine guard in review'
+  epic: E05
+  stream: D
+  status: in_review
+  priority: 12
+  depends_on: []
+  worktree: Slavikai-verification
+  branch: e05-t03-td-combine-guard
+  pr: 217
+  merged_sha: null
+  refinement: null
+  evidence: null
+  claim:
+    base_main: 701bba4780a8992924914429d70311286e2345bf
+    queue_revision: 1
+    worktree: Slavikai-verification
+    branch: e05-t03-td-combine-guard
+    by: muse
+    at: '2026-12-05T00:00:00+00:00'
+  blocker:
+    reason: Нет чистого независимого review на HEAD 8450942; тикет целиком NOT READY (D1 unchanged).
+    gate: review текущего HEAD + оставшийся scope
+    unblock: review на точном HEAD; оставшиеся срезы требуют отдельного пакета
+    owner: muse
+  audit:
+    state: none
+    report: null
+  note: 'PR открыт до внедрения протокола; резервация записана при переносе очереди на ветку governance/queue.
+    T-A удалён из дерева: PR #215 merged (main 4ffd7f6). D1: DEC-E05-T03-D1-001 — UNVERIFIED/BLOCKED.'
+  updated_by: buffy
+  updated_at: '2026-12-05'
+- id: E05-T02
+  title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
+  epic: E05
+  stream: D
+  status: paused
+  priority: 20
+  depends_on: []
+  worktree: null
+  branch: null
+  pr: 211
+  merged_sha: null
+  refinement: null
+  evidence: null
+  claim: null
+  blocker: null
+  audit:
+    state: none
+    report: null
+  note: Принят как срез; остальной scope требует пакета и проверки зависимостей.
+  updated_by: buffy
+  updated_at: '2026-12-05'
+- id: E03-T11
+  title: 'Host Bridge: открытые обязательства T11'
+  epic: E03
+  stream: A
+  status: needs_refinement
+  priority: 30
+  depends_on: []
+  worktree: null
+  branch: null
+  pr: null
+  merged_sha: null
+  refinement: null
+  evidence: null
+  claim: null
+  blocker: null
+  audit:
+    state: none
+    report: null
+  note: Пакет отсутствует; статус claim runtime.host_bridge.daemon остаётся partial.
+  updated_by: buffy
+  updated_at: '2026-12-05'
+- id: E04-T02
+  title: 'Workspace Executor: T02 после архитектурного выбора rootless Podman'
+  epic: E04
+  stream: E
+  status: needs_refinement
+  priority: 31
+  depends_on: []
+  worktree: null
+  branch: null
+  pr: null
+  merged_sha: null
+  refinement: null
+  evidence: null
+  claim: null
+  blocker:
+    reason: Открытый вопрос Q1 о каноническом backend ждёт Technical Director.
+    gate: решение Technical Director
+    unblock: записанное решение TD по Q1 и полный пакет T02
+    owner: td
+  audit:
+    state: none
+    report: null
+  note: 'Prerequisite E04-T01 выполнен (архитектурный выбор Owner 2026-12-03) и потому не входит в depends_on:
+    очередь хранит только тикеты. T03 покрыт лишь verifier-срезом #164.'
+  updated_by: buffy
+  updated_at: '2026-12-05'
+- id: E05-T04
+  title: 'Verification/recovery: T04–T06 после принятия T02/T03'
+  epic: E05
+  stream: D
+  status: needs_refinement
+  priority: 32
+  depends_on:
+  - E05-T03
+  worktree: null
+  branch: null
+  pr: null
+  merged_sha: null
+  refinement: null
+  evidence: null
+  claim: null
+  blocker: null
+  audit:
+    state: none
+    report: null
+  note: Статические срезы не доказывают crash/restart; пакет не готов.
+  updated_by: buffy
+  updated_at: '2026-12-05'
+mode_order: null
+worktrees_order: null
