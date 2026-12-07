@@ -1045,3 +1045,50 @@ def test_edit_validates_priority_and_drops_null_blocker_fields() -> None:
     )
     blocker = queue._ticket(new_data, "T1").blocker
     assert blocker == {"reason": "waiting", "unblock": "fix"}
+
+
+def test_worktrees_requires_a_new_owner_order_each_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _queue_data([_ticket("T1", epic="E05", stream="D")])
+    stand = _stand(tmp_path, data)
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+    order = "https://github.com/o/r/issues/1#issuecomment-7"
+    first = _cli(
+        stand,
+        "worktrees",
+        "--name",
+        "W3",
+        "--path",
+        str(stand.work),
+        "--by",
+        "buffy",
+        "--order",
+        order,
+    )
+    assert first.returncode == 0, first.stderr
+    second = _cli(
+        stand,
+        "worktrees",
+        "--name",
+        "W5",
+        "--path",
+        str(stand.work),
+        "--by",
+        "buffy",
+        "--order",
+        order,
+    )
+    assert second.returncode != 0
+    assert "должно быть новым" in second.stderr
+    fresh, _commit = _remote_queue(stand)
+    assert "W5" not in fresh["worktrees"]
+
+
+def test_edit_cli_strips_whitespace_around_values(tmp_path: Path) -> None:
+    data = _queue_data([_ticket("T1", status="needs_refinement", note="n")])
+    stand = _stand(tmp_path, data)
+    result = _cli(stand, "edit", "T1", "--set", "status = ready", "--by", "buffy")
+    assert result.returncode == 0, result.stderr
+    fresh, _commit = _remote_queue(stand)
+    assert queue._ticket(fresh, "T1").status == "ready"

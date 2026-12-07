@@ -431,6 +431,14 @@ def _order_is_verified(value: object) -> bool:
     return all(isinstance(value.get(name), str) and value[name] for name in ("url", "author"))
 
 
+def _order_url(value: object) -> str | None:
+    """Источник распоряжения: новизна проверяется по url, а не по verified_at."""
+    if not isinstance(value, dict):
+        return None
+    url = value.get("url")
+    return url if isinstance(url, str) and url else None
+
+
 def validate_transitions(previous: dict[str, Any], data: dict[str, Any]) -> list[str]:
     """Проверяет ревизию и переходы. Вызывается только там, где меняется очередь."""
     errors: list[str] = []
@@ -450,13 +458,18 @@ def validate_transitions(previous: dict[str, Any], data: dict[str, Any]) -> list
             errors.append(
                 "mode: смена режима требует проверяемого распоряжения Owner (mode_order.url/author)"
             )
-        elif data.get("mode_order") == previous.get("mode_order"):
+        elif _order_url(data.get("mode_order")) == _order_url(previous.get("mode_order")):
             errors.append("mode: распоряжение Owner должно быть новым, а не прошлым")
     if previous.get("worktrees") != data.get("worktrees"):
         if not _order_is_verified(data.get("worktrees_order")):
             errors.append(
                 "worktrees: изменение закрытого списка требует распоряжения Owner "
                 "(worktrees_order.url/author)"
+            )
+        elif _order_url(data.get("worktrees_order")) == _order_url(previous.get("worktrees_order")):
+            errors.append(
+                "worktrees: распоряжение Owner должно быть новым, а не прошлым "
+                "(нельзя повторно использовать worktrees_order)"
             )
 
     try:
@@ -1647,6 +1660,7 @@ def main(argv: list[str] | None = None) -> int:
             for item in args.changes:
                 field, sep, raw = item.partition("=")
                 field = field.strip()
+                raw = raw.strip()
                 if not sep or not field:
                     raise QueueError(f"edit: ожидалось FIELD=VALUE, получено {item!r}")
                 if field in changes:
