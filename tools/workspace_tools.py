@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.patch import apply_unified_patch, validate_patch_contract
@@ -119,37 +119,193 @@ def _ensure_in_workspace(raw_path: str) -> Path:
     return candidate
 
 
-def _classify_workspace_entry(item: Path, *, base_root: Path) -> str | None:
-    """Classify one traversal entry for list/search (S5, DOT P1 GAP-WALK fix).
+_MAX_SYMLINK_DEPTH = 40  # kernel MAXSYMLINKS bound: a symlink loop ends in ELOOP.
 
-    The single shared mechanism for ListFilesTool and SearchFilesTool.
-    Returns "dir" / "file" when the entry is visible, None when it must be
-    skipped. On every step it checks boundary — the entry resolves under
-    base_root (escape rejected) — and visibility — hidden name, private
-    runtime path, ignored directory name. Symlinks resolve to their target:
-    a link staying inside the root is visible as its target kind, a link
-    escaping the root (or a loop / unresolvable link) is invisible.
+
+class _PinnedWorkspace:
+    """A pinned workspace-root directory descriptor (S5, DOT RESEARCH 16:55).
+
+    Opens the workspace root once and keeps its file descriptor. Every
+    entry a read traversal touches is opened relative to a pinned directory
+    descriptor (openat-style, dir_fd), never by re-resolving a path string
+    against the live filesystem. A symlink component is resolved by
+    readlink plus a walk from the pinned root fd, so a link swapped after
+    classification cannot redirect the open outside the pinned root: the
+    walk starts at the pinned root fd, and a target escaping the root is
+    rejected before any open. The boundary check happens at open time, on
+    the pinned object — ``resolve()`` alone is a verified path string, not
+    a pinned object, and is never the proof here.
+
+    Display (lexical) paths are tracked separately by the callers: the
+    user sees the alias path, the pinned open returns the resolved target
+    path used for classification.
     """
-    if item.name.startswith("."):
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+
+    def close(self) -> None:
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+    def __enter__(self) -> _PinnedWorkspace:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def open(self, rel: Path) -> tuple[int, Path]:
+        """Open root-relative ``rel`` via the pinned root fd.
+
+        Returns ``(fd, resolved_rel)``: ``fd`` is a descriptor to the entry
+        itself (a directory fd for a directory, a file fd otherwise) and
+        ``resolved_rel`` is the root-relative path of the actual target
+        after resolving every symlink component. Raises FileNotFoundError
+        when the entry does not exist, ValueError when a symlink target
+        escapes the root or loops, NotADirectoryError when a non-final
+        component is not a directory. The caller owns the returned fd.
+        """
+        parts = [part for part in rel.parts if part not in ("", ".")]
+        return self._open_parts(parts, parent_fd=self.fd, parent_rel=Path("."), depth=0)
+
+    def _open_parts(
+        self,
+        parts: list[str],
+        *,
+        parent_fd: int,
+        parent_rel: Path,
+        depth: int,
+    ) -> tuple[int, Path]:
+        if not parts:
+            return os.dup(parent_fd), parent_rel
+        part, *rest = parts
+        if part == "..":
+            raise ValueError("Путь вне рабочей директории запрещён.")
+        try:
+            fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError as exc:
+            # A symlink is refused by O_NOFOLLOW (ELOOP, or ENOTDIR when a
+            # directory was requested). Confirm it is a link with readlink;
+            # any other failure keeps the original error.
+            try:
+                target = os.readlink(part, dir_fd=parent_fd)
+            except OSError:
+                raise exc from None
+            target_rel = self._resolve_link_target(parent_rel, target)
+            if depth >= _MAX_SYMLINK_DEPTH:
+                raise ValueError("Слишком много уровней символических ссылок.") from None
+            target_fd, target_resolved = self._open_parts(
+                [p for p in target_rel.parts if p not in ("", ".")],
+                parent_fd=self.fd,
+                parent_rel=Path("."),
+                depth=depth + 1,
+            )
+            if not rest:
+                return target_fd, target_resolved
+            try:
+                return self._open_parts(
+                    rest, parent_fd=target_fd, parent_rel=target_resolved, depth=depth + 1
+                )
+            finally:
+                os.close(target_fd)
+        if not rest:
+            return fd, parent_rel / part
+        try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise NotADirectoryError(f"Не директория: {parent_rel / part}")
+            return self._open_parts(rest, parent_fd=fd, parent_rel=parent_rel / part, depth=depth)
+        finally:
+            os.close(fd)
+
+    def _resolve_link_target(self, parent_rel: Path, target: str) -> Path:
+        """Resolve a readlink target to a root-relative path (lexical only).
+
+        Absolute targets must stay under the root; relative targets resolve
+        against the link's parent directory, normalising "." and ".."
+        lexically. Raises ValueError when the target escapes the root.
+        No filesystem access happens here: the caller walks the result
+        from the pinned root fd, so a later swap cannot redirect it.
+        """
+        if os.path.isabs(target):
+            try:
+                rel = Path(target).relative_to(self.root)
+            except ValueError as exc:
+                raise ValueError("Путь вне рабочей директории запрещён.") from exc
+            return _normalize_rel_parts(list(rel.parts))
+        parent_parts: list[str] = [] if str(parent_rel) == "." else list(parent_rel.parts)
+        return _normalize_rel_parts(parent_parts + list(Path(target).parts))
+
+
+def _normalize_rel_parts(parts: list[str]) -> Path:
+    """Normalise root-relative parts lexically ("." and "..").
+
+    Raises ValueError when ".." would escape the root. A target such as
+    "/root/real/../other" stays inside the root and must not be rejected
+    just because ``relative_to`` keeps the ".." component.
+    """
+    out: list[str] = []
+    for piece in parts:
+        if piece in ("", "."):
+            continue
+        if piece == "..":
+            if not out:
+                raise ValueError("Путь вне рабочей директории запрещён.")
+            out.pop()
+            continue
+        out.append(piece)
+    return Path(*out) if out else Path(".")
+
+
+def _workspace_rel_from_raw(raw_path: str, *, base_root: Path) -> Path:
+    """Turn a user-supplied workspace path into a lexical root-relative path.
+
+    Normalises "." and ".." lexically (no filesystem access) and rejects
+    absolute paths outside the root and ".." escaping the root. Symlinks
+    are NOT resolved here: the caller opens the result via the pinned root
+    descriptor, which resolves symlinks under the pinned root.
+    """
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        try:
+            rel = candidate.relative_to(base_root)
+        except ValueError as exc:
+            raise ValueError("Путь вне рабочей директории запрещён.") from exc
+        return _normalize_rel_parts(list(rel.parts))
+    return _normalize_rel_parts(list(candidate.parts))
+
+
+def _classify_pinned_entry(
+    display_name: str, resolved_rel: Path, fd: int, *, base_root: Path
+) -> str | None:
+    """Classify one pinned entry for list/search (S5, DOT RESEARCH 16:55).
+
+    ``fd`` is a pinned descriptor to the entry (opened via _PinnedWorkspace)
+    and ``resolved_rel`` is the root-relative path of its actual target.
+    Returns "dir" / "file" when the entry is visible, None when it must be
+    skipped. Boundary is already enforced by the pinned open; this checks
+    only visibility on the resolved target — hidden name, private runtime
+    path, ignored directory name, allowed extension — plus the lexical
+    display name (a hidden alias name stays hidden even when its target
+    is visible). The entry kind comes from the pinned fd, never from a
+    re-resolved path.
+    """
+    if display_name.startswith("."):
         return None
-    try:
-        resolved = item.resolve()
-    except (OSError, RuntimeError):
-        return None
-    try:
-        rel = resolved.relative_to(base_root)
-    except ValueError:
-        return None
+    resolved = base_root / resolved_rel
     if is_private_runtime_path(resolved):
         return None
-    for part in rel.parts:
+    for part in resolved_rel.parts:
         if part.startswith("."):
             return None
         if part in IGNORED_DIR_NAMES:
             return None
-    if resolved.is_dir():
+    mode = os.fstat(fd).st_mode
+    if stat.S_ISDIR(mode):
         return "dir"
-    if resolved.is_file() and _is_allowed_workspace_file(resolved):
+    if stat.S_ISREG(mode) and _is_allowed_workspace_file(resolved):
         return "file"
     return None
 
@@ -175,17 +331,8 @@ def _check_start_path(target: Path, *, base_root: Path) -> None:
             raise ValueError("Каталог недоступен для просмотра.")
 
 
-def _read_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int, bool]:
-    if not path.exists() or not path.is_file():
-        raise FileNotFoundError(f"Файл не найден: {path}")
-    size = path.stat().st_size
-    if size > MAX_FILE_BYTES:
-        raise ValueError("Файл слишком большой для чтения.")
-    if max_bytes is not None and (max_bytes <= 0 or max_bytes > MAX_FILE_BYTES):
-        raise ValueError(f"max_bytes должен быть в диапазоне 1..{MAX_FILE_BYTES}.")
-    limit = max_bytes or MAX_FILE_BYTES
-    with path.open("rb") as handle:
-        raw = handle.read(limit + 1)
+def _read_binary_handle(handle: BinaryIO, *, limit: int) -> tuple[str, int, bool]:
+    raw = handle.read(limit + 1)
     truncated = len(raw) > limit
     prefix = raw[:limit]
     while prefix:
@@ -199,6 +346,38 @@ def _read_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int, b
     else:
         content = ""
     return content, len(prefix), truncated
+
+
+def _read_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int, bool]:
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(f"Файл не найден: {path}")
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        raise ValueError("Файл слишком большой для чтения.")
+    if max_bytes is not None and (max_bytes <= 0 or max_bytes > MAX_FILE_BYTES):
+        raise ValueError(f"max_bytes должен быть в диапазоне 1..{MAX_FILE_BYTES}.")
+    limit = max_bytes or MAX_FILE_BYTES
+    with path.open("rb") as handle:
+        return _read_binary_handle(handle, limit=limit)
+
+
+def _read_fd_content(fd: int, *, max_bytes: int | None = None) -> tuple[str, int, bool]:
+    """Read a file from an already-open pinned descriptor (S5).
+
+    The caller owns ``fd`` (it is not closed here). The size cap and UTF-8
+    decoding are the same as _read_file; the bytes come from the pinned
+    descriptor, not from a path re-resolved after the check.
+    """
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise FileNotFoundError("Файл не найден.")
+    size = os.fstat(fd).st_size
+    if size > MAX_FILE_BYTES:
+        raise ValueError("Файл слишком большой для чтения.")
+    if max_bytes is not None and (max_bytes <= 0 or max_bytes > MAX_FILE_BYTES):
+        raise ValueError(f"max_bytes должен быть в диапазоне 1..{MAX_FILE_BYTES}.")
+    limit = max_bytes or MAX_FILE_BYTES
+    with os.fdopen(fd, "rb", closefd=False) as handle:
+        return _read_binary_handle(handle, limit=limit)
 
 
 def _is_allowed_workspace_file(path: Path) -> bool:
@@ -284,113 +463,180 @@ class ListFilesTool:
         state = self._WalkState(max_depth_applied=max_depth_applied)
 
         try:
-            target = root if not raw_path else _ensure_in_workspace(raw_path)
+            rel = Path(".") if not raw_path else _workspace_rel_from_raw(raw_path, base_root=root)
+            with _PinnedWorkspace(root) as pinned:
+                target_fd, target_resolved = pinned.open(rel)
+                try:
+                    _check_start_path(root / target_resolved, base_root=root)
+                    if not stat.S_ISDIR(os.fstat(target_fd).st_mode):
+                        return ToolResult.failure(
+                            f"Директория не найдена: {root / target_resolved}"
+                        )
+                    tree, _ = self._walk(
+                        pinned,
+                        target_fd,
+                        display_rel=target_resolved,
+                        base_root=root,
+                        recursive=recursive,
+                        depth=0,
+                        max_depth=max_depth,
+                        state=state,
+                    )
+                finally:
+                    os.close(target_fd)
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
-        if not target.exists() or not target.is_dir():
-            return ToolResult.failure(f"Директория не найдена: {target}")
-        try:
-            _check_start_path(target, base_root=root)
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult.failure(str(exc))
-
-        tree, _ = self._walk(
-            target,
-            base_root=root,
-            recursive=recursive,
-            depth=0,
-            max_depth=max_depth,
-            state=state,
-        )
         return ToolResult.success(
             {
                 "output": "ok",
                 "tree": tree,
-                "path": str(target.relative_to(root)) if target != root else "",
+                "path": str(target_resolved) if target_resolved != Path(".") else "",
                 "tree_meta": state.meta(),
             }
         )
 
-    def _dir_has_visible_children(self, path: Path, *, base_root: Path) -> bool:
+    def _dir_has_visible_children(
+        self,
+        pinned: _PinnedWorkspace,
+        dir_fd: int,
+        *,
+        display_rel: Path,
+        base_root: Path,
+    ) -> bool:
+        """Whether a pinned directory has any visible child (S5).
+
+        ``dir_fd`` is a pinned descriptor to the directory and
+        ``display_rel`` its lexical path relative to the root. Children are
+        classified from their pinned open, so a swapped link cannot fake a
+        visible child outside the root.
+        """
         try:
-            for item in path.iterdir():
-                if _classify_workspace_entry(item, base_root=base_root) is not None:
-                    return True
+            with os.scandir(dir_fd) as entries:
+                names = [entry.name for entry in entries]
         except Exception:  # noqa: BLE001
             return False
+        for name in names:
+            display = display_rel / name
+            try:
+                fd, resolved_rel = pinned.open(display)
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                if _classify_pinned_entry(name, resolved_rel, fd, base_root=base_root) is not None:
+                    return True
+            finally:
+                os.close(fd)
         return False
 
     def _walk(
         self,
-        path: Path,
+        pinned: _PinnedWorkspace,
+        dir_fd: int,
         *,
+        display_rel: Path,
         base_root: Path,
         recursive: bool,
         depth: int,
         max_depth: int,
         state: _WalkState,
     ) -> tuple[list[dict[str, JSONValue]], bool]:
+        """Walk one pinned directory (S5).
+
+        ``dir_fd`` is a pinned descriptor to the directory being listed and
+        ``display_rel`` its lexical path relative to the root (what the user
+        sees). Every child is opened via the pinned root before it is
+        classified or read, so the listing, ``has_children`` and the
+        recursion all act on the pinned object, never on a path string
+        re-resolved after the check.
+        """
         entries: list[dict[str, JSONValue]] = []
         children_truncated = False
         try:
-            iter_items = sorted(
-                path.iterdir(), key=lambda item: (item.is_file(), item.name.lower())
-            )
+            with os.scandir(dir_fd) as it:
+                dir_entries = list(it)
         except Exception:  # noqa: BLE001
             return entries, children_truncated
 
-        visible_children = 0
-        for item in iter_items:
-            kind = _classify_workspace_entry(item, base_root=base_root)
-            if kind is None:
-                continue
-            is_dir = kind == "dir"
-            if visible_children >= MAX_CHILDREN_PER_DIR:
-                state._mark("max_children_per_dir")
-                children_truncated = True
-                break
-            visible_children += 1
-            if is_dir:
-                if not state.can_append_dir():
-                    children_truncated = True
-                    break
-                state.consume_dir()
-                rel_path = str(item.relative_to(base_root))
-                node: dict[str, JSONValue] = {
-                    "name": item.name,
-                    "type": "dir",
-                    "path": rel_path,
-                    "has_children": self._dir_has_visible_children(item, base_root=base_root),
-                }
-                if recursive and depth < max_depth:
-                    children, node_children_truncated = self._walk(
-                        item,
-                        base_root=base_root,
-                        recursive=recursive,
-                        depth=depth + 1,
-                        max_depth=max_depth,
-                        state=state,
-                    )
-                    node["children"] = children
-                    if node_children_truncated:
-                        node["children_truncated"] = True
-                entries.append(node)
-                if state.global_limit_reached() and state.truncated_reasons:
-                    children_truncated = True
-                    break
-                continue
+        # Sort dirs first, then files, each by name. A symlink's kind is
+        # its target's kind, so resolve symlinks once to learn it; the
+        # descriptor is closed right away and the entry is re-opened
+        # (pinned) when processed, so a swap in between cannot redirect it.
+        def sort_key(entry: os.DirEntry[str]) -> tuple[bool, str]:
+            if entry.is_symlink():
+                try:
+                    fd, _resolved = pinned.open(display_rel / entry.name)
+                except Exception:  # noqa: BLE001
+                    return (True, entry.name.lower())
+                try:
+                    return (not stat.S_ISDIR(os.fstat(fd).st_mode), entry.name.lower())
+                finally:
+                    os.close(fd)
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            return (not is_dir, entry.name.lower())
 
-            if not state.can_append_file():
-                children_truncated = True
-                break
-            state.consume_file()
-            entries.append(
-                {
-                    "name": item.name,
-                    "type": "file",
-                    "path": str(item.relative_to(base_root)),
-                }
-            )
+        dir_entries.sort(key=sort_key)
+
+        visible_children = 0
+        for entry in dir_entries:
+            name = entry.name
+            display = display_rel / name
+            try:
+                fd, child_resolved = pinned.open(display)
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                kind = _classify_pinned_entry(name, child_resolved, fd, base_root=base_root)
+                if kind is None:
+                    continue
+                is_dir = kind == "dir"
+                if visible_children >= MAX_CHILDREN_PER_DIR:
+                    state._mark("max_children_per_dir")
+                    children_truncated = True
+                    break
+                visible_children += 1
+                if is_dir:
+                    if not state.can_append_dir():
+                        children_truncated = True
+                        break
+                    state.consume_dir()
+                    node: dict[str, JSONValue] = {
+                        "name": name,
+                        "type": "dir",
+                        "path": str(display),
+                        "has_children": self._dir_has_visible_children(
+                            pinned, fd, display_rel=display, base_root=base_root
+                        ),
+                    }
+                    if recursive and depth < max_depth:
+                        children, node_children_truncated = self._walk(
+                            pinned,
+                            fd,
+                            display_rel=display,
+                            base_root=base_root,
+                            recursive=recursive,
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                            state=state,
+                        )
+                        node["children"] = children
+                        if node_children_truncated:
+                            node["children_truncated"] = True
+                    entries.append(node)
+                    if state.global_limit_reached() and state.truncated_reasons:
+                        children_truncated = True
+                        break
+                    continue
+
+                if not state.can_append_file():
+                    children_truncated = True
+                    break
+                state.consume_file()
+                entries.append({"name": name, "type": "file", "path": str(display)})
+            finally:
+                os.close(fd)
         return entries, children_truncated
 
 
@@ -404,14 +650,23 @@ class ReadFileTool:
             return ToolResult.failure("max_bytes должен быть целым числом.")
         max_bytes = max_bytes_raw if type(max_bytes_raw) is int else None
         try:
-            path = _ensure_in_workspace(raw_path)
-            if not _is_allowed_workspace_file(path):
-                return ToolResult.failure("Расширение файла запрещено для чтения.")
-            content, bytes_read, truncated = _read_file(path, max_bytes=max_bytes)
+            root = get_workspace_root()
+            rel = _workspace_rel_from_raw(raw_path, base_root=root)
+            with _PinnedWorkspace(root) as pinned:
+                fd, resolved_rel = pinned.open(rel)
+                try:
+                    resolved = root / resolved_rel
+                    if is_private_runtime_path(resolved):
+                        raise ValueError("Путь относится к закрытому состоянию SlavikAI.")
+                    if not _is_allowed_workspace_file(resolved):
+                        return ToolResult.failure("Расширение файла запрещено для чтения.")
+                    content, bytes_read, truncated = _read_fd_content(fd, max_bytes=max_bytes)
+                finally:
+                    os.close(fd)
             return ToolResult.success(
                 {
                     "output": content,
-                    "path": str(path),
+                    "path": str(root / resolved_rel),
                     "bytes_read": bytes_read,
                     "truncated": truncated,
                 }
@@ -720,12 +975,13 @@ class SearchFilesTool:
 
     Uses the same visibility rules as ListFilesTool (dotfiles, ignored
     directories and private runtime paths are skipped; only allowed text
-    extensions are read). Both tools share one path check
-    (_classify_workspace_entry): symlinks resolve to their target, a link
-    escaping the workspace root is invisible, a link staying inside is
-    visible as its target kind. Never writes; the gateway applies the
-    inspection guard, and without a binding the call is refused before
-    this handler.
+    extensions are read). Both tools share one pinned path check
+    (_classify_pinned_entry): entries are opened via the pinned root
+    descriptor, a link escaping the workspace root is invisible, a link
+    staying inside is visible as its target kind, and file contents are
+    read from the pinned descriptor — never from a path re-resolved after
+    the check. Never writes; the gateway applies the inspection guard,
+    and without a binding the call is refused before this handler.
     """
 
     def handle(self, request: ToolRequest) -> ToolResult:
@@ -741,82 +997,106 @@ class SearchFilesTool:
         try:
             root = get_workspace_root()
             raw_path = str(request.args.get("path") or "").strip()
-            base = root if not raw_path else _ensure_in_workspace(raw_path)
-            if not base.exists() or not base.is_dir():
-                return ToolResult.failure(f"Директория не найдена: {base}")
-            _check_start_path(base, base_root=root)
+            rel = Path(".") if not raw_path else _workspace_rel_from_raw(raw_path, base_root=root)
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
         needle = query.casefold()
         matches: list[dict[str, JSONValue]] = []
         files_searched = 0
         truncated = False
-        stack: list[Path] = [base]
-        # Each resolved directory is visited once: a link may point at a
-        # directory already reached via another path (e.g. two branches
-        # both linking back to the root). Without this, directory-only
-        # branches loop forever — neither files_searched nor matches ever
-        # grows there, and search has no depth cap (unlike list).
         try:
-            visited_dirs: set[Path] = {base.resolve()}
+            with _PinnedWorkspace(root) as pinned:
+                base_fd, base_resolved = pinned.open(rel)
+                try:
+                    _check_start_path(root / base_resolved, base_root=root)
+                    if not stat.S_ISDIR(os.fstat(base_fd).st_mode):
+                        return ToolResult.failure(f"Директория не найдена: {root / base_resolved}")
+                    # Each resolved directory is visited once: a link may
+                    # point at a directory already reached via another path
+                    # (e.g. two branches both linking back to the root).
+                    # Without this, directory-only branches loop forever —
+                    # neither files_searched nor matches ever grows there,
+                    # and search has no depth cap (unlike list).
+                    visited_dirs: set[Path] = {base_resolved}
+                    # Stack of display paths (lexical, relative to root) of
+                    # directories still to search. Descriptors are NOT kept
+                    # on the stack: each directory is re-opened via the
+                    # pinned root when popped, so a swap cannot redirect it.
+                    stack: list[Path] = [base_resolved]
+                    while stack and len(matches) < max_matches and files_searched < MAX_TREE_FILES:
+                        current_display = stack.pop()
+                        try:
+                            current_fd, _current_resolved = pinned.open(current_display)
+                        except Exception:  # noqa: BLE001
+                            continue
+                        try:
+                            try:
+                                with os.scandir(current_fd) as it:
+                                    names = sorted((entry.name for entry in it), key=str.lower)
+                            except Exception:  # noqa: BLE001
+                                continue
+                            for name in names:
+                                if len(matches) >= max_matches or files_searched >= MAX_TREE_FILES:
+                                    truncated = True
+                                    break
+                                display = current_display / name
+                                try:
+                                    fd, resolved_rel = pinned.open(display)
+                                except Exception:  # noqa: BLE001
+                                    continue
+                                try:
+                                    kind = _classify_pinned_entry(
+                                        name, resolved_rel, fd, base_root=root
+                                    )
+                                    if kind is None:
+                                        continue
+                                    if kind == "dir":
+                                        if resolved_rel in visited_dirs:
+                                            continue
+                                        visited_dirs.add(resolved_rel)
+                                        stack.append(display)
+                                        continue
+                                    files_searched += 1
+                                    if needle in name.casefold():
+                                        matches.append(
+                                            {
+                                                "path": str(display),
+                                                "line": None,
+                                                "text": name,
+                                            }
+                                        )
+                                        if len(matches) >= max_matches:
+                                            truncated = True
+                                            break
+                                    try:
+                                        content, _, _ = _read_fd_content(fd)
+                                    except Exception:  # noqa: BLE001
+                                        continue
+                                    for lineno, line in enumerate(content.splitlines(), start=1):
+                                        if len(matches) >= max_matches:
+                                            truncated = True
+                                            break
+                                        if needle in line.casefold():
+                                            matches.append(
+                                                {
+                                                    "path": str(display),
+                                                    "line": lineno,
+                                                    "text": line.strip()[:MAX_SEARCH_LINE_CHARS],
+                                                }
+                                            )
+                                finally:
+                                    os.close(fd)
+                        finally:
+                            os.close(current_fd)
+                finally:
+                    os.close(base_fd)
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
-        while stack and len(matches) < max_matches and files_searched < MAX_TREE_FILES:
-            current = stack.pop()
-            try:
-                entries = sorted(current.iterdir(), key=lambda item: item.name.lower())
-            except Exception:  # noqa: BLE001
-                continue
-            for item in entries:
-                if len(matches) >= max_matches or files_searched >= MAX_TREE_FILES:
-                    truncated = True
-                    break
-                kind = _classify_workspace_entry(item, base_root=root)
-                if kind is None:
-                    continue
-                if kind == "dir":
-                    try:
-                        resolved_dir = item.resolve()
-                    except (OSError, RuntimeError):
-                        continue
-                    if resolved_dir in visited_dirs:
-                        continue
-                    visited_dirs.add(resolved_dir)
-                    stack.append(item)
-                    continue
-                files_searched += 1
-                if needle in item.name.casefold():
-                    matches.append(
-                        {
-                            "path": str(item.relative_to(root)),
-                            "line": None,
-                            "text": item.name,
-                        }
-                    )
-                    if len(matches) >= max_matches:
-                        truncated = True
-                        break
-                try:
-                    content, _, _ = _read_file(item)
-                except Exception:  # noqa: BLE001
-                    continue
-                for lineno, line in enumerate(content.splitlines(), start=1):
-                    if len(matches) >= max_matches:
-                        truncated = True
-                        break
-                    if needle in line.casefold():
-                        matches.append(
-                            {
-                                "path": str(item.relative_to(root)),
-                                "line": lineno,
-                                "text": line.strip()[:MAX_SEARCH_LINE_CHARS],
-                            }
-                        )
         return ToolResult.success(
             {
                 "output": "ok",
                 "query": query,
-                "path": str(base.relative_to(root)) if base != root else "",
+                "path": str(base_resolved) if base_resolved != Path(".") else "",
                 "matches": matches,
                 "files_searched": files_searched,
                 "truncated": truncated or len(matches) >= max_matches,

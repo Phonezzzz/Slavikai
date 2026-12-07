@@ -533,6 +533,21 @@ def test_list_follows_symlink_inside_root(tmp_path: Path) -> None:
     assert "alias" in names and "real" in names and "inner.txt" in names
 
 
+def test_list_follows_symlink_with_dotdot_inside_root(tmp_path: Path) -> None:
+    # A link whose absolute target contains ".." but stays inside the root
+    # is visible as its target kind (the ".." is normalised lexically).
+    workspace, access = _make_workspace(tmp_path)
+    real = workspace.root / "real"
+    real.mkdir()
+    (real / "inner.txt").write_text("inner\n")
+    sub = workspace.root / "sub"
+    sub.mkdir()
+    (sub / "alias").symlink_to(workspace.root / "real" / ".." / "real", target_is_directory=True)
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    names = _tree_names(tree)
+    assert "alias" in names and "real" in names and "inner.txt" in names
+
+
 def test_list_symlink_loop_does_not_hang(tmp_path: Path) -> None:
     workspace, access = _make_workspace(tmp_path)
     (workspace.root / "loop").symlink_to(workspace.root / "loop", target_is_directory=True)
@@ -578,6 +593,106 @@ def test_search_follows_symlink_inside_root(tmp_path: Path) -> None:
     assert result.ok
     matches = result.data.get("matches") or []
     assert any(m.get("path") == "alias/inner.txt" for m in matches)
+
+
+# --- S5 TOCTOU fix (DOT RESEARCH 16:55): opens are bound to the pinned root
+# --- descriptor; a link swapped after classification cannot redirect the
+# --- open outside the root. These tests re-point the link on the first
+# --- pinned open of the entry and assert no outside content leaks. ---
+
+
+def _swap_link_on_first_pinned_open(monkeypatch, link: Path, target: Path, rel: Path) -> dict:
+    """Re-point ``link`` at ``target`` on the first pinned open of ``rel``.
+
+    Monkeypatches _PinnedWorkspace.open so the swap happens inside the
+    traversal, between the entry being listed and the open that uses it.
+    Returns the ``swapped`` flag dict; tests assert it to prove the swap
+    was actually exercised (a test that never swaps proves nothing).
+    """
+    from tools import workspace_tools as wt
+
+    orig_open = wt._PinnedWorkspace.open
+    swapped = {"done": False}
+
+    def swapping_open(self, r: Path):
+        if r == rel and not swapped["done"]:
+            swapped["done"] = True
+            link.unlink()
+            link.symlink_to(target)
+        return orig_open(self, r)
+
+    monkeypatch.setattr(wt._PinnedWorkspace, "open", swapping_open)
+    return swapped
+
+
+def test_search_read_uses_pinned_open_not_swapped_link(monkeypatch, tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("topsecret-needle\n")
+    (workspace.root / "real.txt").write_text("nothing\n")
+    link = workspace.root / "link.txt"
+    link.symlink_to(workspace.root / "real.txt")
+    swapped = _swap_link_on_first_pinned_open(monkeypatch, link, outside, Path("link.txt"))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "topsecret-needle"}))
+    assert result.ok
+    assert result.data.get("matches") == []
+    assert swapped["done"], "the link swap must have been exercised"
+    assert link.resolve() == outside
+
+
+def test_list_recursion_uses_pinned_open_not_swapped_link(monkeypatch, tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "evil.txt").write_text("topsecret\n")
+    real = workspace.root / "real"
+    real.mkdir()
+    (real / "inner.txt").write_text("inner\n")
+    alias = workspace.root / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    swapped = _swap_link_on_first_pinned_open(monkeypatch, alias, outside, Path("alias"))
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    assert "evil.txt" not in _tree_names(tree)
+    assert not any("evil" in p for p in _tree_paths(tree))
+    assert "real" in _tree_names(tree) and "inner.txt" in _tree_names(tree)
+    assert swapped["done"], "the link swap must have been exercised"
+    assert alias.resolve() == outside
+
+
+def test_read_uses_pinned_open_not_swapped_link(monkeypatch, tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("topsecret\n")
+    (workspace.root / "real.txt").write_text("real\n")
+    link = workspace.root / "link.txt"
+    link.symlink_to(workspace.root / "real.txt")
+    swapped = _swap_link_on_first_pinned_open(monkeypatch, link, outside, Path("link.txt"))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_read", {"path": "link.txt"}))
+    assert not result.ok
+    assert "topsecret" not in (result.error or "")
+    assert swapped["done"], "the link swap must have been exercised"
+    assert link.resolve() == outside
+
+
+def test_read_via_in_root_link(tmp_path: Path) -> None:
+    # Regression: an in-root link is still readable as its target kind.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    real = workspace.root / "real"
+    real.mkdir()
+    (real / "inner.txt").write_text("inner\n")
+    (workspace.root / "alias").symlink_to(real, target_is_directory=True)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_read", {"path": "alias/inner.txt"}))
+    assert result.ok, result.error
+    assert result.data.get("output") == "inner\n"
 
 
 def test_search_symlink_cycle_terminates(tmp_path: Path) -> None:
