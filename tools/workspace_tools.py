@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import errno
 import logging
 import os
 import stat
@@ -7,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO
+from typing import TYPE_CHECKING, BinaryIO, Final
 
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.patch import apply_unified_patch, validate_patch_contract
@@ -120,6 +122,55 @@ def _ensure_in_workspace(raw_path: str) -> Path:
 
 _MAX_SYMLINK_DEPTH = 40  # kernel MAXSYMLINKS bound: a symlink loop ends in ELOOP.
 
+_RENAME_NOREPLACE: Final = 1  # renameat2(2) flag: refuse when the destination exists.
+
+
+def _rename_noreplace(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name: str) -> None:
+    """Atomically rename ``src_name`` to ``dst_name`` without overwriting.
+
+    Linux ``renameat2`` with ``RENAME_NOREPLACE`` (S5, DOT FINDING 21:27):
+    the rename itself refuses with ``EEXIST`` when the destination
+    appeared — no separate absence check can close that window, because
+    a concurrent actor (or an external process) can create the
+    destination between the check and the rename. The names are single
+    components inside the already pinned parent directories, so the
+    operation cannot escape the root. There is deliberately no fallback
+    to plain ``os.rename``: a fallback would silently reintroduce the
+    overwrite race. When the syscall is unavailable (non-Linux kernel,
+    old libc, unsupported filesystem) the rename is refused with
+    ``ENOSYS`` instead of being performed unsafely.
+
+    Raises OSError with the syscall errno (EEXIST when the destination
+    exists).
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        renameat2 = libc.renameat2
+    except AttributeError as exc:
+        raise OSError(
+            errno.ENOSYS,
+            "renameat2 unavailable: atomic no-overwrite rename is not supported",
+        ) from exc
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    if (
+        renameat2(
+            src_dir_fd,
+            os.fsencode(src_name),
+            dst_dir_fd,
+            os.fsencode(dst_name),
+            _RENAME_NOREPLACE,
+        )
+        != 0
+    ):
+        raise OSError(ctypes.get_errno(), "atomic no-overwrite rename failed")
+
 
 class _PinnedWorkspace:
     """A pinned workspace-root directory descriptor (S5, DOT RESEARCH 16:55).
@@ -173,7 +224,9 @@ class _PinnedWorkspace:
         parts = [part for part in rel.parts if part not in ("", ".")]
         return self._open_parts(parts, parent_fd=self.fd, parent_rel=Path("."), depth=0)
 
-    def open_for_write(self, rel: Path, *, create: bool = False) -> tuple[int, Path]:
+    def open_for_write(
+        self, rel: Path, *, create: bool = False, exclusive: bool = False
+    ) -> tuple[int, Path]:
         """Open root-relative ``rel`` for writing via the pinned root fd.
 
         Returns ``(fd, resolved_rel)``: ``fd`` is a write descriptor to a
@@ -189,10 +242,21 @@ class _PinnedWorkspace:
         rejected by the fstat check before any byte is written or
         truncated. The caller owns the returned fd.
 
+        When ``create`` and ``exclusive`` are both true the open uses
+        ``O_CREAT | O_EXCL``: the open itself fails with ``EEXIST`` when
+        the file appeared concurrently (S5, DOT FINDING 21:27), so a
+        create without overwrite can never truncate a file that another
+        actor created between the existence check and the open. The
+        exclusivity follows every symlink-resolution step to the final
+        target. ``exclusive`` without ``create`` is meaningless and
+        ignored.
+
         Raises FileNotFoundError when the entry (or its parent) does not
-        exist and ``create`` is False, ValueError when a symlink target
-        escapes the root or loops, or the entry is not a regular file,
-        NotADirectoryError when a non-final component is not a directory.
+        exist and ``create`` is False, FileExistsError when the entry
+        already exists and ``exclusive`` creation was requested, ValueError
+        when a symlink target escapes the root or loops, or the entry is
+        not a regular file, NotADirectoryError when a non-final component
+        is not a directory.
         """
         parts = [part for part in rel.parts if part not in ("", ".")]
         if not parts:
@@ -201,7 +265,14 @@ class _PinnedWorkspace:
         name = parts[-1]
         parent_fd, parent_resolved = self.open(parent_rel)
         try:
-            return self._open_write_final(parent_fd, parent_resolved, name, create=create, depth=0)
+            return self._open_write_final(
+                parent_fd,
+                parent_resolved,
+                name,
+                create=create,
+                exclusive=exclusive,
+                depth=0,
+            )
         finally:
             os.close(parent_fd)
 
@@ -212,21 +283,30 @@ class _PinnedWorkspace:
         name: str,
         *,
         create: bool,
+        exclusive: bool = False,
         depth: int = 0,
     ) -> tuple[int, Path]:
         """Open the final path component for writing, relative to a pinned parent fd.
 
         Opens with ``O_WRONLY | O_NONBLOCK | O_NOFOLLOW`` (plus
-        ``O_CREAT`` when ``create``) and fstat-checks the obtained
-        descriptor: only a regular file is accepted, before any
-        truncation. A symlink is resolved by readlink plus a walk from
-        the pinned root fd, so a link swapped after the path check cannot
-        redirect the write outside the pinned root.
+        ``O_CREAT`` when ``create``, plus ``O_EXCL`` when ``create`` and
+        ``exclusive``) and fstat-checks the obtained descriptor: only a
+        regular file is accepted, before any truncation. A symlink is
+        resolved by readlink plus a walk from the pinned root fd, so a
+        link swapped after the path check cannot redirect the write
+        outside the pinned root. With ``exclusive`` the ``O_EXCL`` flag
+        is passed to every open along the resolution chain, so a file
+        that appeared concurrently is refused by the open itself
+        (``EEXIST``) instead of being truncated.
         """
         try:
             fd = os.open(
                 name,
-                os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | (os.O_CREAT if create else 0),
+                os.O_WRONLY
+                | os.O_NONBLOCK
+                | os.O_NOFOLLOW
+                | (os.O_CREAT if create else 0)
+                | (os.O_EXCL if create and exclusive else 0),
                 0o666,
                 dir_fd=parent_fd,
             )
@@ -240,7 +320,9 @@ class _PinnedWorkspace:
             target_rel = self._resolve_link_target(parent_rel, target)
             if depth >= _MAX_SYMLINK_DEPTH:
                 raise ValueError("Слишком много уровней символических ссылок.") from None
-            return self._open_write_rel(target_rel, create=create, depth=depth + 1)
+            return self._open_write_rel(
+                target_rel, create=create, exclusive=exclusive, depth=depth + 1
+            )
         # Metadata check, separate from the open, on the actually obtained
         # descriptor — and before any truncation: only a regular file may
         # be written. A FIFO, socket or device is rejected here; nothing
@@ -251,7 +333,9 @@ class _PinnedWorkspace:
             raise ValueError(f"Запись в специальный файл запрещена: {parent_rel / name}")
         return fd, parent_rel / name
 
-    def _open_write_rel(self, rel: Path, *, create: bool, depth: int) -> tuple[int, Path]:
+    def _open_write_rel(
+        self, rel: Path, *, create: bool, exclusive: bool = False, depth: int
+    ) -> tuple[int, Path]:
         """Open a symlink target (root-relative) for writing, from the pinned root."""
         parts = [part for part in rel.parts if part not in ("", ".")]
         if not parts:
@@ -261,7 +345,7 @@ class _PinnedWorkspace:
         parent_fd, parent_resolved = self.open(parent_rel)
         try:
             return self._open_write_final(
-                parent_fd, parent_resolved, name, create=create, depth=depth
+                parent_fd, parent_resolved, name, create=create, exclusive=exclusive, depth=depth
             )
         finally:
             os.close(parent_fd)
@@ -406,16 +490,21 @@ class _PinnedWorkspace:
         """Rename root-relative ``src_rel`` to root-relative ``dst_rel`` via pinned fds.
 
         Both parent directories are opened via the pinned root, and the
-        rename runs with ``os.rename(src_name, dst_name,
-        src_dir_fd=..., dst_dir_fd=...)`` — so a link swapped after the
-        path check cannot redirect the rename outside the pinned root:
-        the source and destination names are single components inside
-        pinned directories. The destination parent is created (pinned)
-        only after the destination is confirmed absent, so a refusal
-        leaves no created folder behind. Returns True when the renamed
-        entry is a directory, determined by ``os.stat`` on the source
-        name via the pinned source parent fd immediately before the
-        rename — the type is fixed at effect time. Raises
+        rename runs with ``renameat2`` (``RENAME_NOREPLACE``) on the
+        pinned parent fds — so a link swapped after the path check cannot
+        redirect the rename outside the pinned root: the source and
+        destination names are single components inside pinned directories.
+        No-overwrite is a property of the rename itself (S5, DOT FINDING
+        21:27): the kernel refuses with ``EEXIST`` when the destination
+        appeared concurrently; the ``lstat`` absence check below is only
+        an early refusal with a clear message, not the guarantee. The
+        destination parent is created (pinned) only when it does not
+        exist yet — and hence the destination cannot exist at that
+        moment — so a refusal before the creation leaves no created
+        folder behind. Returns True when the renamed entry is a
+        directory, determined by ``os.stat`` on the source name via the
+        pinned source parent fd immediately before the rename — the type
+        is fixed at effect time. Raises
         FileNotFoundError when the source (or its parent) does not
         exist, FileExistsError when the destination exists, ValueError
         when a symlink target escapes the root or loops, or a parent
@@ -453,15 +542,26 @@ class _PinnedWorkspace:
                         dst_parent_parts, parent_fd=self.fd, parent_rel=Path("."), depth=0
                     )
             try:
-                # The destination must not exist: checked via the pinned
-                # destination parent fd immediately before the rename.
+                # Early refusal with a clear message when the destination
+                # already exists. This check is NOT the no-overwrite
+                # guarantee: a destination created concurrently after it
+                # is refused by the atomic renameat2 below (EEXIST),
+                # never overwritten.
                 try:
                     os.lstat(dst_name, dir_fd=dst_parent_fd)
                 except FileNotFoundError:
                     pass
                 else:
                     raise FileExistsError(f"Целевой путь уже существует: {dst_rel}")
-                os.rename(src_name, dst_name, src_dir_fd=src_parent_fd, dst_dir_fd=dst_parent_fd)
+                try:
+                    _rename_noreplace(src_parent_fd, src_name, dst_parent_fd, dst_name)
+                except OSError as exc:
+                    if exc.errno == errno.EEXIST:
+                        # RENAME_NOREPLACE: the destination appeared
+                        # between the check above and the rename —
+                        # refuse, do not overwrite.
+                        raise FileExistsError(f"Целевой путь уже существует: {dst_rel}") from None
+                    raise
             finally:
                 os.close(dst_parent_fd)
             return is_dir
@@ -735,7 +835,7 @@ def _read_fd_content(fd: int, *, max_bytes: int | None = None) -> tuple[str, int
         return _read_binary_handle(handle, limit=limit)
 
 
-def _write_text_file(path: Path, content: str, *, create: bool) -> None:
+def _write_text_file(path: Path, content: str, *, create: bool, exclusive: bool = False) -> None:
     """Write UTF-8 text to a workspace file through the pinned root.
 
     The write-side choke point (DEC-E04-T02-BUDGET-001, S5; DOT FINDING
@@ -763,13 +863,20 @@ def _write_text_file(path: Path, content: str, *, create: bool) -> None:
     created folder behind it. When ``create`` is False the parent must
     already exist (the file was just read pinned); no directory is
     created.
+
+    When ``create`` and ``exclusive`` are both true, the open uses
+    ``O_CREAT | O_EXCL`` (S5, DOT FINDING 21:27): a file that appeared
+    concurrently between the handler's existence check and the open is
+    refused with ``EEXIST`` instead of being truncated. Only a create
+    without overwrite passes ``exclusive``; an unconditional write
+    (``overwrite``) and a patch never do.
     """
     root = get_workspace_root()
     rel = path.relative_to(root)
     with _PinnedWorkspace(root) as pinned:
         if create:
             pinned.ensure_parent_dirs(rel)
-        fd, _resolved_rel = pinned.open_for_write(rel, create=create)
+        fd, _resolved_rel = pinned.open_for_write(rel, create=create, exclusive=exclusive)
         try:
             os.ftruncate(fd, 0)
             with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as handle:
@@ -1204,7 +1311,14 @@ class CreateFileTool:
             effects = _admit_workspace_write(request, path, create_parents=True, writes_bytes=True)
             # Parents are created pinned inside _write_text_file (S5,
             # DOT FINDING 20:44) — see WriteFileTool.
-            _write_text_file(path, content, create=True)
+            try:
+                # O_EXCL when the file must not already exist (S5, DOT
+                # FINDING 21:27): a file created concurrently between
+                # the existence check above and the open is refused by
+                # the open itself, never truncated.
+                _write_text_file(path, content, create=True, exclusive=not overwrite)
+            except FileExistsError:
+                return ToolResult.failure("Файл уже существует. Укажите overwrite=true.")
             return ToolResult.success(
                 {"output": "Файл создан.", "path": str(path), "existed": existed}, meta=effects
             )

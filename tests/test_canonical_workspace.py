@@ -1216,12 +1216,15 @@ def _swap_file_for_link_on_first_write_open(
     orig_final = wt._PinnedWorkspace._open_write_final
     swapped = {"done": False}
 
-    def swapping_final(self, parent_fd, parent_rel, n, *, create, depth=0):
+    # **kwargs keeps the wrapper transparent across the _open_write_final
+    # signature (the seventh fix-pass added `exclusive`): the caller
+    # decides which keyword arguments exist, the wrapper forwards them.
+    def swapping_final(self, parent_fd, parent_rel, n, *, create, depth=0, **kwargs):
         if n == name and not swapped["done"]:
             swapped["done"] = True
             target_file.unlink()
             target_file.symlink_to(outside)
-        return orig_final(self, parent_fd, parent_rel, n, create=create, depth=depth)
+        return orig_final(self, parent_fd, parent_rel, n, create=create, depth=depth, **kwargs)
 
     monkeypatch.setattr(wt._PinnedWorkspace, "_open_write_final", swapping_final)
     return swapped
@@ -1682,6 +1685,229 @@ def test_write_fifo_refusal_creates_no_parent(tmp_path: Path) -> None:
     assert not result.ok
     after = {str(p.relative_to(workspace.root)) for p in workspace.root.rglob("*")}
     assert before == after
+
+
+# --- S5 no-overwrite under concurrent change (DOT FINDING 21:27): the
+# --- sixth fix-pass bound rename/create to pinned parent fds, but the
+# --- absence check stayed separate from the operation: a destination (or
+# --- file) created between the check and the rename (or write) was
+# --- silently overwritten. No-overwrite is a property of the operation
+# --- itself now: rename uses renameat2 RENAME_NOREPLACE, create without
+# --- overwrite opens O_CREAT|O_EXCL. A refusal leaves the tree
+# --- byte-for-byte unchanged apart from what the concurrent actor
+# --- created. ---
+
+
+def _tree_snapshot(root: Path) -> dict[str, str]:
+    """Snapshot the workspace tree: relative path -> file content, "dir", or "link:<target>"."""
+    snapshot: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        rel = str(path.relative_to(root))
+        if path.is_symlink():
+            snapshot[rel] = f"link:{os.readlink(path)}"
+        elif path.is_dir():
+            snapshot[rel] = "dir"
+        else:
+            snapshot[rel] = path.read_text()
+    return snapshot
+
+
+def _race_destination_into_existence(monkeypatch, dest_abs: Path, name: str) -> dict:
+    """Create ``dest_abs`` when the rename destination absence check runs.
+
+    Monkeypatches ``os.lstat`` so the destination file appears in the
+    window between the absence check and the rename: the first lstat for
+    ``name`` (a single component, with a dir_fd — the pinned destination
+    parent) that finds nothing creates the file, exactly as an external
+    actor would. Returns the ``created`` flag dict; tests assert it to
+    prove the race was actually exercised. Both the old (check-then-
+    rename) and the new (check-then-renameat2) code call the lstat, so
+    the same hook is a true negative control: on the unfixed code the
+    plain rename overwrites the raced-in file; on the fixed code
+    RENAME_NOREPLACE refuses it.
+    """
+    orig_lstat = os.lstat
+    created = {"done": False}
+
+    def racing_lstat(path, *, dir_fd=None):
+        try:
+            return orig_lstat(path, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if not created["done"] and str(path) == name and dir_fd is not None:
+                created["done"] = True
+                dest_abs.write_text("concurrent\n")
+            raise
+
+    monkeypatch.setattr(os, "lstat", racing_lstat)
+    return created
+
+
+def test_rename_refuses_destination_created_in_race_window(monkeypatch, tmp_path: Path) -> None:
+    # A concurrent actor creates the destination between the absence
+    # check and the rename. On the unfixed code the plain rename
+    # silently overwrites it (and reports success); on the fixed code
+    # RENAME_NOREPLACE refuses, the raced-in file keeps its content,
+    # the source stays in place, and the tree is unchanged apart from
+    # the raced-in file.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "src.txt").write_text("source\n")
+    dest = workspace.root / "dest"
+    dest.mkdir()
+    before = _tree_snapshot(workspace.root)
+    created = _race_destination_into_existence(monkeypatch, dest / "moved.txt", "moved.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_rename", {"old_path": "src.txt", "new_path": "dest/moved.txt"})
+        )
+    assert not result.ok
+    assert "уже существует" in (result.error or "")
+    assert created["done"], "the raced-in destination must have been created"
+    assert (dest / "moved.txt").read_text() == "concurrent\n"
+    assert (workspace.root / "src.txt").read_text() == "source\n"
+    after = _tree_snapshot(workspace.root)
+    assert after == {**before, "dest/moved.txt": "concurrent\n"}
+
+
+def test_move_refuses_destination_created_in_race_window(monkeypatch, tmp_path: Path) -> None:
+    # Same race as the rename test, through the move tool (same pinned
+    # rename underneath).
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "src.txt").write_text("source\n")
+    dest = workspace.root / "dest"
+    dest.mkdir()
+    before = _tree_snapshot(workspace.root)
+    created = _race_destination_into_existence(monkeypatch, dest / "moved.txt", "moved.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_move", {"from_path": "src.txt", "to_path": "dest/moved.txt"})
+        )
+    assert not result.ok
+    assert "уже существует" in (result.error or "")
+    assert created["done"], "the raced-in destination must have been created"
+    assert (dest / "moved.txt").read_text() == "concurrent\n"
+    assert (workspace.root / "src.txt").read_text() == "source\n"
+    after = _tree_snapshot(workspace.root)
+    assert after == {**before, "dest/moved.txt": "concurrent\n"}
+
+
+def test_rename_to_missing_parent_refuses_raced_destination(monkeypatch, tmp_path: Path) -> None:
+    # Same race, but the destination parent does not exist yet: our own
+    # mkdir creates it before the rename, and the concurrent actor
+    # creates the destination inside it. The rename still refuses and
+    # the raced-in file keeps its content; the freshly created parent
+    # directory may remain (documented residual, §12.15) — it holds only
+    # the raced-in file and is inside the root.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "src.txt").write_text("source\n")
+    dest = workspace.root / "dest"
+    created = _race_destination_into_existence(monkeypatch, dest / "moved.txt", "moved.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_rename", {"old_path": "src.txt", "new_path": "dest/moved.txt"})
+        )
+    assert not result.ok
+    assert "уже существует" in (result.error or "")
+    assert created["done"], "the raced-in destination must have been created"
+    assert (dest / "moved.txt").read_text() == "concurrent\n"
+    assert (workspace.root / "src.txt").read_text() == "source\n"
+    after = _tree_snapshot(workspace.root)
+    assert after == {"src.txt": "source\n", "dest": "dir", "dest/moved.txt": "concurrent\n"}
+
+
+def test_create_refuses_file_created_in_race_window(monkeypatch, tmp_path: Path) -> None:
+    # A concurrent actor creates the file between the existence check
+    # and the write. On the unfixed code the O_CREAT open truncates it
+    # (and reports success); on the fixed code O_CREAT|O_EXCL refuses,
+    # the raced-in file keeps its content, and the tree is unchanged
+    # apart from the raced-in file.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    target = workspace.root / "new.txt"
+    before = _tree_snapshot(workspace.root)
+    swapped = _swap_on_admit(monkeypatch, lambda: target.write_text("concurrent\n"))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_create", {"path": "new.txt", "content": "created\n"})
+        )
+    assert not result.ok
+    assert "уже существует" in (result.error or "")
+    assert swapped["done"], "the raced-in file must have been created"
+    assert target.read_text() == "concurrent\n"
+    after = _tree_snapshot(workspace.root)
+    assert after == {**before, "new.txt": "concurrent\n"}
+
+
+def test_create_to_missing_parent_refuses_raced_file(monkeypatch, tmp_path: Path) -> None:
+    # Same race, but the parent does not exist yet: the concurrent actor
+    # creates the parent and the file between the check and the write.
+    # The create still refuses and the raced-in file keeps its content;
+    # our own mkdir is a no-op (the parent already exists by then), so
+    # the tree is unchanged apart from the raced-in parent and file.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    sub = workspace.root / "sub"
+    target = sub / "new.txt"
+    before = _tree_snapshot(workspace.root)
+
+    def _race() -> None:
+        sub.mkdir()
+        target.write_text("concurrent\n")
+
+    swapped = _swap_on_admit(monkeypatch, _race)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_create", {"path": "sub/new.txt", "content": "created\n"})
+        )
+    assert not result.ok
+    assert "уже существует" in (result.error or "")
+    assert swapped["done"], "the raced-in file must have been created"
+    assert target.read_text() == "concurrent\n"
+    after = _tree_snapshot(workspace.root)
+    assert after == {**before, "sub": "dir", "sub/new.txt": "concurrent\n"}
+
+
+def test_create_with_overwrite_still_replaces_raced_file(monkeypatch, tmp_path: Path) -> None:
+    # overwrite=true is an explicit permission to replace: the same
+    # race must NOT refuse — the create succeeds and the file gets the
+    # new content. This proves O_EXCL is applied only when the file
+    # must not already exist.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    target = workspace.root / "new.txt"
+    swapped = _swap_on_admit(monkeypatch, lambda: target.write_text("concurrent\n"))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_create",
+                {"path": "new.txt", "content": "created\n", "overwrite": True},
+            )
+        )
+    assert result.ok, result.error
+    assert swapped["done"], "the raced-in file must have been created"
+    assert target.read_text() == "created\n"
+
+
+def test_create_new_file_with_exclusive_open_still_works(tmp_path: Path) -> None:
+    # A genuinely new create (no race) succeeds: O_EXCL refuses only an
+    # existing file, it does not block creation.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_create", {"path": "new.txt", "content": "created\n"})
+        )
+    assert result.ok, result.error
+    assert (workspace.root / "new.txt").read_text() == "created\n"
 
 
 # --- S6: publication is atomic and verifies the principal --------------------
