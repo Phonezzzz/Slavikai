@@ -108,10 +108,10 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 | `scripts/team/queue.py:955` | `close_plan`; `:970` — только из `in_review` |
 | `scripts/team/queue.py:1172` | `choices=(...)` — `show, check, claim, review, release, close, mode, init` |
 | `scripts/team/queue.py:1228-1240` | обработка `check`, включая `--since-previous` |
-| `scripts/team/queue.py:1270-1283` | dispatch `review` |
-| `scripts/team/queue.py:1285-1298` | dispatch `release` |
-| `scripts/team/queue.py:1300-1320` | dispatch `close` |
-| `scripts/team/queue.py:1321-…` | dispatch `mode` |
+| `scripts/team/queue.py:1272-1285` | dispatch `review` |
+| `scripts/team/queue.py:1287-1300` | dispatch `release` |
+| `scripts/team/queue.py:1302-1321` | dispatch `close` |
+| `scripts/team/queue.py:1323-…` | dispatch `mode` |
 | `docs/team/QUEUE.md:88-94` | §4 — один канонический список `depends_on` |
 | `docs/team/QUEUE.md:95-123` | §5 — claim и порядок записи |
 | `docs/team/QUEUE.md:124-137` | §6 — CAS и не-fast-forward = отказ |
