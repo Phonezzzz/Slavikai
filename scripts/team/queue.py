@@ -991,16 +991,24 @@ def _parse_edit_blocker(raw: str) -> dict[str, str] | None:
     unblock = str(mapping.get("unblock") or "").strip()
     if not reason or not unblock:
         raise QueueError("edit: blocker требует непустые reason и unblock")
-    return {str(key): str(value) for key, value in mapping.items()}
+    # None не превращается в строку "None": пустые значения просто не пишутся.
+    return {
+        str(key): str(value)
+        for key, value in mapping.items()
+        if value is not None and str(value).strip()
+    }
 
 
 def _edit_value(field: str, raw: str) -> Any:
     """Приводит значение ``--set`` к типу поля очереди."""
     if field == "priority":
         try:
-            return int(raw)
+            priority = int(raw)
         except ValueError:
             raise QueueError(f"edit: priority ожидался целым, получено {raw!r}") from None
+        if priority < 1:
+            raise QueueError("edit: priority должно быть >= 1")
+        return priority
     if field in ("depends_on", "scope"):
         return [part.strip() for part in raw.split(",") if part.strip()]
     if field == "blocker":
@@ -1181,12 +1189,14 @@ def register_worktree_plan(
         errors.append(f"worktrees.{name}: уже зарегистрировано")
     if not path.is_absolute():
         errors.append(f"worktrees.{name}: путь должен быть абсолютным, получено {str(path)!r}")
+    # Сравнение по каноническому пути: `..`, `.` и симлинки не должны обходить проверку.
+    resolved = path.resolve()
     registered = {
-        line.removeprefix("worktree ")
+        str(Path(line.removeprefix("worktree ")).resolve())
         for line in (_git_or_none(root, "worktree", "list", "--porcelain") or "").splitlines()
         if line.startswith("worktree ")
     }
-    if str(path) not in registered:
+    if str(resolved) not in registered:
         errors.append(
             f"worktrees.{name}: {path} нет в `git worktree list` этого репозитория "
             "— новые физические деревья этой операцией не создаются"
@@ -1204,7 +1214,7 @@ def register_worktree_plan(
         raise QueueError("; ".join(errors))
 
     entry: dict[str, Any] = {
-        "path": str(path),
+        "path": str(resolved),
         "approved": True,
         "purpose": purpose,
         "note": (

@@ -1025,3 +1025,23 @@ def test_worktrees_rejects_unregistered_path(
     fresh, _commit = _remote_queue(stand)
     assert "W4" not in fresh["worktrees"]
     assert fresh["revision"] == data["revision"]
+
+
+def test_edit_validates_priority_and_drops_null_blocker_fields() -> None:
+    data = _queue_data([_ticket("T1", status="needs_refinement", note="n")])
+    with pytest.raises(queue.QueueError, match="priority должно быть >= 1"):
+        queue.edit_plan(data, "T1", {"priority": "0"})
+    with pytest.raises(queue.QueueError, match="priority ожидался целым"):
+        queue.edit_plan(data, "T1", {"priority": "high"})
+    new_data = queue.edit_plan(
+        data,
+        "T1",
+        {
+            "status": "blocked",
+            "blocker": json.dumps(
+                {"reason": "waiting", "unblock": "fix", "owner": None, "gate": ""}
+            ),
+        },
+    )
+    blocker = queue._ticket(new_data, "T1").blocker
+    assert blocker == {"reason": "waiting", "unblock": "fix"}
