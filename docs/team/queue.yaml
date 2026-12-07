@@ -1,5 +1,5 @@
 version: 2
-revision: 20
+revision: 21
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -52,17 +52,20 @@ tickets:
   evidence: null
   claim: null
   blocker:
-    reason: Нет чистого независимого review на текущем HEAD b0be1f8; открыты контрактные и live-гейты
-      (A14/PD-002).
-    gate: независимый review текущего HEAD + контрактное evidence
-    unblock: review на точном HEAD и закрытие конкретных гейтов; зелёный CI их не заменяет
-    owner: owner
+    reason: 'HEAD 015499ed: CI красный по подтверждённой причине — stdlib import queue в host_bridge/cul_mcp.py
+      резолвится в scripts/team/queue.py (нет __init__), mypy даёт 4 ошибки; оба P2 Greptile закрыты
+      кодом (_StoppingBackend, host.process.stop), P1-тред STOP-гонки ждёт review на зелёном HEAD.'
+    gate: зелёный CI x2 на точном HEAD после фикса mypy-коллизии + независимый review на нём
+    unblock: 'исправить mypy-коллизию queue (выбор TD: explicit_package_bases/mypy_path или scripts/__init__.py),
+      новый HEAD, CI x2, review PASS; live A14 — по договорённости с Owner непосредственно перед прогоном'
+    owner: muse
   audit:
     state: none
     report: null
-  note: 'Пауза Owner: новые старты запрещены; PR сохраняется.'
+  note: 'PD-002/A14 решены Owner (PR #213 comment 7490302299): техническая работа не ждёт live. Полный
+    прогон mypy ловит коллизию queue, проверка одного файла — нет.'
   updated_by: buffy
-  updated_at: '2026-12-05'
+  updated_at: '2026-12-07'
 - id: MERGESTORM-212
   title: 'Fix 2 MergeStorm findings on #212 (mmap_wx truncation, compat platform gate)'
   epic: E03
@@ -223,7 +226,7 @@ tickets:
   evidence: null
   claim: null
   blocker:
-    reason: 'Срез S1-S6 не подтверждён на main: он есть только в PR #234 (актуальный HEAD 34bf4f7), PR
+    reason: 'Срез S1-S6 не подтверждён на main: он есть только в PR #234 (актуальный HEAD 1741079), PR
       не влит. Независимый review 34bf4f7 дал новые замечания: P2+security ''Rename/delete can still escape
       the root'' (rename/move/delete не идут через pinned-обход) — прямо противоречит S5/S6; P2 ''Запись
       требует лишних прав'' (open_for_write открывает родителя через self.open, PermissionError при проходе+записи
@@ -243,8 +246,7 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6
-    присутствует в коде PR #234 (HEAD 34bf4f7) и покрыт tests/test_canonical_workspace.py, но не влит
+  note: 'Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6 присутствует в коде PR #234 (HEAD 1741079) и покрыт tests/test_canonical_workspace.py, но не влит
     и не принят: открыты P1 (read/write на ''link/../''), P2+security (escape через rename/delete), P2
     (лишние права на запись) и P2 (лимиты обхода workspace_search). READY не выставлен: непринятый срез
     не удовлетворяет DEC-E04-T03-DEP-001/DEP-002.'
