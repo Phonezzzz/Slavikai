@@ -1,5 +1,5 @@
 version: 2
-revision: 10
+revision: 11
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -90,31 +90,26 @@ tickets:
   title: 'Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты'
   epic: E05
   stream: D
-  status: needs_refinement
+  status: ready
   priority: 12
   depends_on: []
   worktree: null
   branch: null
-  pr: 217
+  pr: null
   merged_sha: null
-  refinement: null
+  refinement: docs/refinement/E05-T03.md
   evidence: 'T-D slice merged: PR #217 at 4b6dff054bf3e8135fc1f74d14185545ac9f7b14'
   claim: null
-  blocker:
-    reason: 'Срез T-D влит (#217), но тикет целиком не закрыт: D1 (DEC-E05-T03-D1-001 — UNVERIFIED/BLOCKED)
-      и остальные срезы не реализованы, пакета на них нет.'
-    gate: полный пакет на оставшиеся срезы и решение по D1
-    unblock: пакет E05-T03 на оставшийся объём + D1 приведён к исполнимому состоянию
-    owner: td
+  blocker: null
   audit:
     state: none
     report: null
-  note: 'PR #217 влит в main fast-forward (4b6dff0, 2026-12-06): закрыт только срез T-D (guard _combine_outcomes
-    против пустого списка). T-A закрыт ранее (#215, main 4ffd7f6). Тикет целиком не done: D1 и остальные
-    срезы открыты; слот Slavikai-verification освобождён. Переход in_review -> needs_refinement записан
-    ручным CAS: ALLOWED_TRANSITIONS его не допускает (docs/team/QUEUE.md §12).'
+  note: 'Пакет опубликован (PR #233, main 2dcaef9): оставшийся объём E05-T03 после T-A (#215) и T-D (#217)
+    — desktop-канал верификации возвращает PASSED на read-only прогоне без проверенного эффекта; scope,
+    acceptance, тесты и fail-closed поведение gate описаны. D1 = UNVERIFIED (DEC-E05-T03-D1-001) учтён.
+    Q1/Q2 — подтверждение TD, старт не блокируют. Свободность Slavikai-verification проверяется в claim.'
   updated_by: buffy
-  updated_at: '2026-12-06T05:03:22+00:00'
+  updated_at: '2026-12-07T11:59:43.894004+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
