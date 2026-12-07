@@ -22,6 +22,7 @@ session); they follow the pattern of ``tests/test_host_bridge_desktop.py``.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -1000,6 +1001,97 @@ def test_stop_reprobes_unconfirmed_kill(config: DesktopConfig, tmp_path: Path) -
             os.kill(child_pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+
+def test_stop_reprobe_does_not_upgrade_when_leader_not_reaped(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [FINDING] 2026-12-07 22:50: the re-probe must use the SAME
+    # criterion as the first STOP (leader reaped AND group dead), not
+    # group absence alone. The leader's exit is never observed (the
+    # stub's poll() always returns None) while the real group is really
+    # dead by the second stop, so the outcome must stay False. On
+    # unfixed code the re-probe upgraded on group absence alone and
+    # this fails.
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        backend = CulMcpBackend(config)
+        backend._proc = _NeverExitingProc(proc.pid)  # type: ignore[assignment]
+        monkeypatch.setattr("host_bridge.cul_mcp.CUL_STOP_WAIT_S", 0.2)
+        assert backend.stop() is False
+        # The real process died on the first stop's SIGTERM; reap it so
+        # the group is really gone for the re-probe.
+        proc.wait(timeout=5.0)
+        assert backend.stop() is False
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5.0)
+
+
+def test_stop_reprobe_does_not_upgrade_on_group_check_error(
+    config: DesktopConfig, tmp_path: Path
+) -> None:
+    # DOT [FINDING] 2026-12-07 22:50 (composition): the re-probe must
+    # not upgrade when the group check itself errors — an OSError from
+    # killpg is not evidence the group is gone. The first stop is
+    # unconfirmed (group faked alive) with the leader really reaped,
+    # so only the erroring group check stands between the outcome and
+    # an upgrade. On unfixed code the OSError read as absence and the
+    # second stop returned True.
+    proc, child_pid = _spawn_leader_with_ignoring_child(tmp_path, leader_exits=False)
+    backend = CulMcpBackend(config)
+    backend._proc = proc  # type: ignore[assignment]
+    try:
+        with mock.patch.object(backend, "_group_alive", return_value=True):
+            assert backend.stop() is False
+        assert _wait_pid_dead(child_pid, timeout=5.0)
+
+        def _raise_einval(pgid: int, sig: int) -> None:
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        with mock.patch("os.killpg", side_effect=_raise_einval):
+            assert backend.stop() is False
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def test_group_alive_returns_true_on_unexpected_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # DOT [FINDING] 2026-12-07 22:50: a check error is not evidence
+    # the group is gone (fail-closed) — an unexpected killpg failure
+    # must read as alive, never as absence. On unfixed code this
+    # returned False.
+    def _raise_einval(pgid: int, sig: int) -> None:
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr("os.killpg", _raise_einval)
+    assert CulMcpBackend._group_alive(12345) is True
+
+
+def test_group_alive_lookup_and_permission_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No regression: ESRCH still means gone, EACCES still means alive.
+    def _raise_lookup(pgid: int, sig: int) -> None:
+        raise ProcessLookupError(errno.ESRCH, "No such process")
+
+    def _raise_permission(pgid: int, sig: int) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr("os.killpg", _raise_lookup)
+    assert CulMcpBackend._group_alive(12345) is False
+    monkeypatch.setattr("os.killpg", _raise_permission)
+    assert CulMcpBackend._group_alive(12345) is True
 
 
 # --- Codex #213 wave 8, P2 4783631561: D-Bus calls must not take the

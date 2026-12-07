@@ -474,6 +474,16 @@ class CulMcpBackend(DesktopBackend):
         # pgid of the last killed tree, for the re-probe in _kill_tree
         # (None until the first kill). Guarded by _state_lock.
         self._kill_pgid: int | None = None
+        # Popen of the last killed leader, for the re-probe in
+        # _kill_tree: the re-probe uses the SAME confirmation criterion
+        # as the first kill (leader reaped AND group dead — DOT
+        # [FINDING] 2026-12-07 22:50), and poll() on the stored Popen
+        # reaps the leader if it exited since the first kill, so the
+        # criterion is evaluated fresh instead of frozen. None until
+        # the first kill; same lifetime as _kill_pgid (the backend is
+        # terminal after stop, so the reference dies with it and never
+        # resurrects a stopped backend). Guarded by _state_lock.
+        self._kill_proc: subprocess.Popen[str] | None = None
         # Requests currently inside _call (see the _call wrapper):
         # RLock exposes no locked(), so the backstop reads this
         # counter instead. Guarded by _state_lock.
@@ -738,8 +748,10 @@ class CulMcpBackend(DesktopBackend):
         is confirmed dead (leader reaped and no group member alive)
         or there was no process to kill; False when the kill ran but
         completion is unconfirmed (DOT [FINDING] P1 2026-12-07 21:21).
-        A repeat call re-probes the recorded group (read-only — it
-        never re-signals) and may upgrade an unconfirmed outcome.
+        A repeat call re-probes the recorded tree (read-only — it
+        never re-signals) using the same confirmation criterion and
+        may upgrade an unconfirmed outcome (DOT [FINDING] 2026-12-07
+        22:50: group absence alone is not confirmation).
         """
         return self._kill_tree()
 
@@ -758,10 +770,12 @@ class CulMcpBackend(DesktopBackend):
         normally in both cases and the service read that as
         ``stopped: true``). The confirmation is a point-in-time check
         at the end of the kill; a repeat stop() re-probes the recorded
-        group (read-only — a pgid cannot be recycled while its group
+        tree (read-only — a pgid cannot be recycled while its group
         is alive, and the probe never re-signals, so a recycled pgid
-        is never killed) and may upgrade an unconfirmed outcome when
-        the tree has died since.
+        is never killed) using the SAME criterion (``_tree_confirmed_dead``
+        on the stored leader Popen — DOT [FINDING] 2026-12-07 22:50:
+        group absence alone is not confirmation) and may upgrade an
+        unconfirmed outcome when the tree has died since.
 
         The group is checked independently of the leader (Codex #213
         wave 3, P1 4765426210): a SIGTERM-ignoring child can outlive the
@@ -791,15 +805,28 @@ class CulMcpBackend(DesktopBackend):
                     # This call owns the kill.
                     self._kill_done.clear()
                     self._kill_pgid = proc.pid
+                    # Keep the leader Popen for the re-probe: it uses
+                    # the same confirmation criterion as the first kill
+                    # (DOT [FINDING] 2026-12-07 22:50).
+                    self._kill_proc = proc
                     break
                 if self._kill_done.is_set():
                     # No process to kill (or a kill already finished):
                     # report the last kill's outcome, re-probing a
                     # still-unconfirmed one — the tree may have died
-                    # since (a pending SIGKILL taking effect).
-                    if not self._kill_confirmed and self._kill_pgid is not None:
-                        if not self._group_alive(self._kill_pgid):
-                            self._kill_confirmed = True
+                    # since (a pending SIGKILL taking effect). The
+                    # re-probe uses the SAME criterion as the first
+                    # kill (leader reaped AND group dead); a missing
+                    # stored proc cannot confirm, so the outcome stays
+                    # unconfirmed instead of upgrading on group
+                    # absence alone.
+                    if (
+                        not self._kill_confirmed
+                        and self._kill_pgid is not None
+                        and self._kill_proc is not None
+                        and self._tree_confirmed_dead(self._kill_proc, self._kill_pgid)
+                    ):
+                        self._kill_confirmed = True
                     return self._kill_confirmed
             # A kill is in flight (another thread claimed _proc): wait
             # for it outside the lock, then re-check. A new proc cannot
@@ -848,12 +875,28 @@ class CulMcpBackend(DesktopBackend):
             # member alive. The bounded waits above can expire with
             # either still alive (leader in D-state past SIGKILL, or
             # a child surviving it) — that is unconfirmed, not stopped.
-            confirmed = proc.poll() is not None and not self._group_alive(pgid)
+            # The criterion lives in _tree_confirmed_dead so the
+            # repeat stop() re-probe evaluates exactly the same
+            # condition (DOT [FINDING] 2026-12-07 22:50).
+            confirmed = self._tree_confirmed_dead(proc, pgid)
             with self._state_lock:
                 self._kill_confirmed = confirmed
             return confirmed
         finally:
             self._kill_done.set()
+
+    def _tree_confirmed_dead(self, proc: subprocess.Popen[str], pgid: int) -> bool:
+        """One confirmation criterion for both STOP paths.
+
+        DOT [FINDING] 2026-12-07 22:50: the first STOP and the repeat
+        STOP must agree on what "dead" means — the leader reaped AND
+        no group member alive. poll() on the Popen reaps the leader
+        if it exited since the first kill, so a re-probe on the stored
+        Popen evaluates the criterion fresh instead of freezing it;
+        a leader never observed reaped never confirms, even when the
+        group is already gone.
+        """
+        return proc.poll() is not None and not self._group_alive(pgid)
 
     @staticmethod
     def _signal_group(pgid: int, sig: int) -> None:
@@ -871,6 +914,12 @@ class CulMcpBackend(DesktopBackend):
         cannot have been recycled yet (the leader's PID is freed only
         once it is reaped, microseconds before this call). A zombie-only
         group reports alive — SIGKILLing it is a harmless no-op.
+
+        A check error is not evidence the group is gone (DOT
+        [FINDING] 2026-12-07 22:50, fail-closed): only
+        ProcessLookupError means "gone"; an unexpected OSError is
+        read as alive so it can never upgrade an unconfirmed stop
+        to confirmed.
         """
         try:
             os.killpg(pgid, 0)
@@ -881,7 +930,9 @@ class CulMcpBackend(DesktopBackend):
             # let the SIGKILL attempt fail the same way.
             return True
         except OSError:
-            return False
+            # Fail-closed: an unexpected killpg failure (e.g. EINVAL
+            # on a stale pgid) is not process absence.
+            return True
         return True
 
     def _read_lines(self) -> None:
