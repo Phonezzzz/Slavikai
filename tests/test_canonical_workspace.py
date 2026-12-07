@@ -993,6 +993,207 @@ def test_budget_counts_distinct_files_not_rewrites(tmp_path: Path) -> None:
     assert not (workspace.root / "b.txt").exists()
 
 
+# --- DEC-E04-T02-BUDGET-001: the Auto file-effects budget is a server-side
+# --- property of the Auto run's gateway (auto_preset.py:443 sets
+# --- auto_file_effects on a gateway built for the run); the manual path
+# --- builds its gateway without it (_build_tool_gateway never sets it),
+# --- and the gateway overwrites workspace_binding/workspace_file_budget in
+# --- every request (tool_gateway.py:228), so model args cannot smuggle
+# --- either. A manual write must not consume the Auto budget, and an agent
+# --- Auto call must not bypass the budget through the manual path. ---
+
+
+def test_manual_write_does_not_consume_auto_budget(tmp_path: Path) -> None:
+    """A manual write (fresh unbudgeted gateway, as _call_tool_logged builds
+    it) succeeds and leaves the Auto run's budget untouched; the Auto budget
+    still refuses the next Auto write once exhausted."""
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    effects = AutoFileEffects(limit=1)
+    auto_gateway = _gateway(registry, access=access, effects=effects)
+    manual_gateway = _gateway(registry, access=access)
+    with workspace_root_context(workspace.root):
+        assert auto_gateway.call(
+            ToolRequest("workspace_write", {"path": "a.txt", "content": "A"})
+        ).ok
+        assert effects.touched_paths == {"a.txt"}
+        manual = manual_gateway.call(
+            ToolRequest("workspace_write", {"path": "b.txt", "content": "B"})
+        )
+        assert manual.ok
+        assert (workspace.root / "b.txt").read_text() == "B"
+        # The manual write did not touch the Auto budget.
+        assert effects.touched_paths == {"a.txt"}
+        assert effects.count == 1
+        second_auto = auto_gateway.call(
+            ToolRequest("workspace_write", {"path": "c.txt", "content": "C"})
+        )
+    assert not second_auto.ok
+    assert (second_auto.meta or {}).get("reason_code") == "workspace_file_budget_exhausted"
+    assert (second_auto.meta or {}).get("execution_started") is False
+    assert not (workspace.root / "c.txt").exists()
+
+
+def test_forged_budget_in_request_cannot_bypass_auto_budget(tmp_path: Path) -> None:
+    """Model args cannot smuggle a budget: the gateway overwrites
+    workspace_file_budget (and workspace_binding) in every request, so a
+    forged budget in the ToolRequest does not lift the exhausted Auto
+    budget."""
+    from shared.workspace_binding import WorkspaceFileBudget
+
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    effects = AutoFileEffects(limit=1)
+    gateway = _gateway(registry, access=access, effects=effects)
+    with workspace_root_context(workspace.root):
+        assert gateway.call(ToolRequest("workspace_write", {"path": "a.txt", "content": "A"})).ok
+        forged = ToolRequest(
+            "workspace_write",
+            {"path": "b.txt", "content": "B"},
+            workspace_file_budget=WorkspaceFileBudget(100, frozenset()),
+        )
+        refused = gateway.call(forged)
+    assert not refused.ok
+    assert (refused.meta or {}).get("reason_code") == "workspace_file_budget_exhausted"
+    assert (refused.meta or {}).get("execution_started") is False
+    assert not (workspace.root / "b.txt").exists()
+
+
+def test_build_tool_gateway_never_sets_auto_file_effects(tmp_path: Path) -> None:
+    """The manual path builds its gateway without a file budget: Agent
+    ._build_tool_gateway never sets auto_file_effects (only auto_preset
+    sets it, on the Auto run's own gateway). A manual call therefore
+    cannot inherit an Auto budget, and an Auto call cannot lose its own
+    by being routed through the manual gateway — the gateway is chosen by
+    the server-side entrypoint, not by model args."""
+    from core.agent import Agent
+    from llm.brain_base import Brain
+    from llm.types import LLMResult, ModelConfig
+    from shared.models import LLMMessage
+
+    class StaticBrain(Brain):
+        def generate(
+            self, messages: list[LLMMessage], config: ModelConfig | None = None
+        ) -> LLMResult:
+            del messages, config
+            return LLMResult(text="ok")
+
+    agent = Agent(
+        brain=StaticBrain(),
+        memory_companion_db_path=str(tmp_path / "mc.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+    )
+    assert agent._build_tool_gateway().auto_file_effects is None
+
+
+# --- S5 write-side special files (DEC-E04-T02-BUDGET-001): the read side
+# --- rejects FIFO/socket/device before any read (O_NONBLOCK + fstat), but
+# --- write_text opened the path with a blocking open and no type check at
+# --- all — so a manual write to a FIFO hung the handler, and a write to a
+# --- device would have had an effect before any check. The write-side
+# --- choke point _write_text_file opens O_NONBLOCK and fstats the obtained
+# --- descriptor; only a regular file is accepted, before any byte is
+# --- written. A FIFO here has no writer, so each test below would hang
+# --- forever on the unfixed code (proven by timeout-124 repro). ---
+
+
+def test_write_fifo_rejected_without_hanging(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    os.mkfifo(workspace.root / "pipe.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "pipe.txt", "content": "x\n"})
+        )
+    assert not result.ok
+
+
+def test_create_fifo_rejected_without_hanging(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    os.mkfifo(workspace.root / "pipe.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_create",
+                {"path": "pipe.txt", "content": "x\n", "overwrite": True},
+            )
+        )
+    assert not result.ok
+
+
+def test_write_symlink_to_fifo_rejected_without_hanging(tmp_path: Path) -> None:
+    # The FIFO is reached through an in-root link: the write follows the
+    # link to the FIFO target and must reject it without hanging.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    os.mkfifo(workspace.root / "pipe.txt")
+    (workspace.root / "alias.txt").symlink_to(workspace.root / "pipe.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "alias.txt", "content": "x\n"})
+        )
+    assert not result.ok
+
+
+def test_patch_fifo_rejected_without_hanging(tmp_path: Path) -> None:
+    # The patch original is read from the pinned root: a FIFO is rejected
+    # by the pinned fstat before any read, so the patch fails, not hangs.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    os.mkfifo(workspace.root / "pipe.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_patch",
+                {"path": "pipe.txt", "patch": "@@ -1,2 +1,2 @@\n-hello\n+HELLO\n world\n"},
+            )
+        )
+    assert not result.ok
+
+
+def test_patch_symlink_to_regular_file_still_works(tmp_path: Path) -> None:
+    # The pinned patch read preserves in-root-link behaviour: patching
+    # through a link to a regular file reads the target and writes it back.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "real.txt").write_text("hello\nworld\n")
+    (workspace.root / "alias.txt").symlink_to(workspace.root / "real.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_patch",
+                {"path": "alias.txt", "patch": "@@ -1,2 +1,2 @@\n-hello\n+HELLO\n world\n"},
+            )
+        )
+    assert result.ok
+    assert (workspace.root / "real.txt").read_text().startswith("HELLO")
+
+
+def test_rename_and_delete_fifo_do_not_hang(tmp_path: Path) -> None:
+    # Rename/move/delete never open the entry (rename/unlink only), so a
+    # FIFO is renamed and deleted without hanging and without any effect.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    os.mkfifo(workspace.root / "pipe.txt")
+    with workspace_root_context(workspace.root):
+        renamed = gateway.call(
+            ToolRequest("workspace_rename", {"old_path": "pipe.txt", "new_path": "moved.txt"})
+        )
+        assert renamed.ok
+        assert (workspace.root / "moved.txt").exists()
+        assert not (workspace.root / "pipe.txt").exists()
+        deleted = gateway.call(ToolRequest("workspace_delete", {"path": "moved.txt"}))
+        assert deleted.ok
+        assert not (workspace.root / "moved.txt").exists()
+
+
 # --- S6: publication is atomic and verifies the principal --------------------
 
 

@@ -363,19 +363,6 @@ def _read_binary_handle(handle: BinaryIO, *, limit: int) -> tuple[str, int, bool
     return content, len(prefix), truncated
 
 
-def _read_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int, bool]:
-    if not path.exists() or not path.is_file():
-        raise FileNotFoundError(f"Файл не найден: {path}")
-    size = path.stat().st_size
-    if size > MAX_FILE_BYTES:
-        raise ValueError("Файл слишком большой для чтения.")
-    if max_bytes is not None and (max_bytes <= 0 or max_bytes > MAX_FILE_BYTES):
-        raise ValueError(f"max_bytes должен быть в диапазоне 1..{MAX_FILE_BYTES}.")
-    limit = max_bytes or MAX_FILE_BYTES
-    with path.open("rb") as handle:
-        return _read_binary_handle(handle, limit=limit)
-
-
 def _read_fd_content(fd: int, *, max_bytes: int | None = None) -> tuple[str, int, bool]:
     """Read a file from an already-open pinned descriptor (S5).
 
@@ -393,6 +380,33 @@ def _read_fd_content(fd: int, *, max_bytes: int | None = None) -> tuple[str, int
     limit = max_bytes or MAX_FILE_BYTES
     with os.fdopen(fd, "rb", closefd=False) as handle:
         return _read_binary_handle(handle, limit=limit)
+
+
+def _write_text_file(path: Path, content: str) -> None:
+    """Write UTF-8 text to a workspace file without opening a special file.
+
+    The write-side choke point (DEC-E04-T02-BUDGET-001, S5): opens with
+    O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK and fstats the obtained
+    descriptor — only a regular file is accepted, before any byte is
+    written. A FIFO can neither block the open (O_NONBLOCK) nor receive
+    bytes (fstat rejects it first); a socket fails the open (ENXIO); a
+    device is rejected by fstat before any byte is written. The type check
+    is on the actually opened descriptor, not on a pre-open stat, so a swap
+    between check and open cannot redirect the write. Symlinks are followed
+    (no O_NOFOLLOW): the target was verified inside the root by
+    _ensure_in_workspace, and fstat checks the target that is actually
+    written. Like the read side, this does not prove device-open safety:
+    opening a device may have driver-level side effects; only the absence
+    of written bytes and of a hang is guaranteed.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK, 0o666)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Запись в специальный файл запрещена: {path}")
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as handle:
+            handle.write(content)
+    finally:
+        os.close(fd)
 
 
 def _is_allowed_workspace_file(path: Path) -> bool:
@@ -781,7 +795,7 @@ class WriteFileTool:
             existed = path.exists()
             effects = _admit_workspace_write(request, path, create_parents=True, writes_bytes=True)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            _write_text_file(path, content)
             return ToolResult.success(
                 {"output": "Файл сохранён.", "path": str(path), "existed": existed}, meta=effects
             )
@@ -816,7 +830,7 @@ class CreateFileTool:
                 return ToolResult.failure("Файл уже существует. Укажите overwrite=true.")
             effects = _admit_workspace_write(request, path, create_parents=True, writes_bytes=True)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            _write_text_file(path, content)
             return ToolResult.success(
                 {"output": "Файл создан.", "path": str(path), "existed": existed}, meta=effects
             )
@@ -950,10 +964,21 @@ class ApplyPatchTool:
         if contract_error is not None:
             return ToolResult.failure(contract_error)
         try:
+            root = get_workspace_root()
             path = _ensure_in_workspace(raw_path)
             if not _is_allowed_workspace_file(path):
                 return ToolResult.failure("Расширение файла запрещено для patch.")
-            original, _, _ = _read_file(path)
+            # The original is read from the pinned root, not by re-resolving
+            # the path (S5, DEC-E04-T02-BUDGET-001): _read_file stats the path
+            # and then opens it, so a swap between the check and the open
+            # could redirect the read to a FIFO (hang) or a device; the
+            # pinned open fstats the obtained descriptor instead.
+            with _PinnedWorkspace(root) as pinned:
+                fd, _resolved_rel = pinned.open(path.relative_to(root))
+                try:
+                    original, _, _ = _read_fd_content(fd)
+                finally:
+                    os.close(fd)
             try:
                 patched = _apply_unified_patch(original, diff_text)
             except Exception as exc:  # noqa: BLE001
@@ -963,7 +988,7 @@ class ApplyPatchTool:
             )
             if not dry_run:
                 effects = _admit_workspace_write(request, path, writes_bytes=True) or {}
-                path.write_text(patched, encoding="utf-8")
+                _write_text_file(path, patched)
             return ToolResult.success(
                 {
                     "output": "Патч применён." if not dry_run else "Патч проверен (dry run).",

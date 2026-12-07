@@ -354,6 +354,62 @@ class WorkspaceDecisionAgent(DummyAgent):
         return ToolResult.failure(f"unsupported tool {name}")
 
 
+class RealWorkspaceAgent(DummyAgent):
+    """UI test agent wired to the REAL workspace tools through the REAL gateway.
+
+    Unlike DummyAgent/WorkspaceDecisionAgent (canned tool results), this one
+    registers the real workspace handlers and dispatches through
+    _build_tool_gateway (no auto_file_effects — the manual UI path), so an
+    HTTP file_put exercises binding/policy/approval/guard/revision for real.
+    The managed workspace is the DummyAgent one; set the hub session root to
+    agent._managed_workspace.root for a valid binding, or elsewhere for an
+    invalid one.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        from tools.workspace_tools import (
+            ApplyPatchTool,
+            CreateFileTool,
+            DeleteFileTool,
+            ListFilesTool,
+            MoveFileTool,
+            ReadFileTool,
+            RenameFileTool,
+            SearchFilesTool,
+            WriteFileTool,
+        )
+
+        self.tool_registry = ToolRegistry()
+        self.tool_registry.register("workspace_list", ListFilesTool(), capability="read")
+        self.tool_registry.register("workspace_read", ReadFileTool(), capability="read")
+        self.tool_registry.register("workspace_write", WriteFileTool(), capability="write")
+        self.tool_registry.register("workspace_create", CreateFileTool(), capability="write")
+        self.tool_registry.register("workspace_rename", RenameFileTool(), capability="write")
+        self.tool_registry.register("workspace_move", MoveFileTool(), capability="write")
+        self.tool_registry.register(
+            "workspace_delete",
+            DeleteFileTool(),
+            capability="write",
+            risk_classes=["write", "destructive"],
+        )
+        self.tool_registry.register("workspace_patch", ApplyPatchTool(), capability="write")
+        self.tool_registry.register("workspace_search", SearchFilesTool(), capability="read")
+        self.tool_registry.set_execution_policy(mode="auto")
+
+    def call_tool(
+        self,
+        name: str,
+        args: dict[str, JSONValue] | None = None,
+        raw_input: str | None = None,
+    ) -> ToolResult:
+        # Mirror Agent._call_tool_logged minus logging/diff hooks: a fresh
+        # gateway per call, built without auto_file_effects (manual UI path).
+        del raw_input
+        gateway = self._build_tool_gateway()
+        return gateway.call(ToolRequest(name=name, args=args or {}))
+
+
 class LongCodeAgent(DummyAgent):
     def respond(self, messages) -> AgentResponse:
         del messages

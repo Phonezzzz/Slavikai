@@ -543,6 +543,176 @@ def test_ui_workspace_file_put_version_conflict_returns_409(tmp_path) -> None:
     asyncio.run(run())
 
 
+async def _switch_session_to_act(client, session_id: str) -> None:
+    """Move the session ask -> plan -> act through the public mode API.
+
+    file_put writes go through the run policy, and ask mode only allows
+    read-only tools (ASK_READ_ONLY_BLOCK); a manual UI write needs act mode.
+    Same flow as _prepare_approved_plan in test_modes_and_plan.py.
+    """
+    mode_resp = await client.post(
+        "/ui/api/mode",
+        headers={"X-Slavik-Session": session_id},
+        json={"mode": "plan"},
+    )
+    assert mode_resp.status == 200
+    draft_resp = await client.post(
+        "/ui/api/plan/draft",
+        headers={"X-Slavik-Session": session_id},
+        json={"goal": "Switch to act for a manual UI write test"},
+    )
+    assert draft_resp.status == 200
+    draft_plan = (await draft_resp.json())["active_plan"]
+    approve_resp = await client.post(
+        "/ui/api/plan/approve",
+        headers={"X-Slavik-Session": session_id},
+        json=_plan_binding(draft_plan),
+    )
+    assert approve_resp.status == 200
+    to_act = await client.post(
+        "/ui/api/mode",
+        headers={"X-Slavik-Session": session_id},
+        json={"mode": "act", "confirm": True},
+    )
+    assert to_act.status == 200
+
+
+def test_ui_workspace_file_put_succeeds_with_binding_and_bumps_revision(tmp_path) -> None:
+    # DEC-E04-T02-BUDGET-001: a manual HTTP UI write with a correct binding
+    # succeeds through binding/policy/approval/guard/revision — and does not
+    # consume any Auto budget (the UI gateway has none). The session root
+    # must equal the agent's managed workspace root for a valid binding.
+    agent = RealWorkspaceAgent()
+    target = agent._managed_workspace.root / "main.txt"
+    target.write_text("current\n", encoding="utf-8")
+
+    async def run() -> None:
+        client = await _create_client(agent)
+        try:
+            status_resp = await client.get("/ui/api/status")
+            status_payload = await status_resp.json()
+            session_id = status_payload.get("session_id")
+            assert isinstance(session_id, str)
+            hub: UIHub = client.server.app["ui_hub"]
+            await hub.set_workspace_root(session_id, str(agent._managed_workspace.root))
+            await _switch_session_to_act(client, session_id)
+            # The write needs the FS_DELETE_OVERWRITE category approved for
+            # the session (same as the UI approval flow); without it the
+            # gateway raises ApprovalRequired and file_put answers 202.
+            from server.agent_provider import AgentScope
+
+            scope = AgentScope(
+                principal_id=await hub.get_session_principal_id(session_id),
+                session_id=session_id,
+            )
+            await client.server.app["session_store"].approve(scope, {"FS_DELETE_OVERWRITE"})
+            before = agent._managed_workspace.bind(
+                principal_id="local", session_id=session_id
+            ).revision
+
+            response = await client.put(
+                "/ui/api/workspace/file",
+                headers={"X-Slavik-Session": session_id},
+                json={"path": "main.txt", "content": "next\n"},
+            )
+            assert response.status == 200
+            payload = await response.json()
+            assert payload.get("saved") is True
+            assert target.read_text(encoding="utf-8") == "next\n"
+            after = agent._managed_workspace.bind(
+                principal_id="local", session_id=session_id
+            ).revision
+            assert after != before
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_ui_workspace_file_put_invalid_binding_refused(tmp_path) -> None:
+    # Same agent, but the session root is a different directory: no binding
+    # -> typed refusal through the HTTP layer, no effect, no revision bump.
+    agent = RealWorkspaceAgent()
+    other_root = tmp_path / "other-root"
+    other_root.mkdir(parents=True, exist_ok=True)
+
+    async def run() -> None:
+        client = await _create_client(agent)
+        try:
+            status_resp = await client.get("/ui/api/status")
+            status_payload = await status_resp.json()
+            session_id = status_payload.get("session_id")
+            assert isinstance(session_id, str)
+            hub: UIHub = client.server.app["ui_hub"]
+            await hub.set_workspace_root(session_id, str(other_root))
+            before = agent._managed_workspace.bind(
+                principal_id="local", session_id=session_id
+            ).revision
+
+            response = await client.put(
+                "/ui/api/workspace/file",
+                headers={"X-Slavik-Session": session_id},
+                json={"path": "main.txt", "content": "next\n"},
+            )
+            assert response.status == 400
+            payload = await response.json()
+            error = payload.get("error")
+            assert isinstance(error, dict)
+            assert error.get("code") == "workspace_write_failed"
+            assert not (other_root / "main.txt").exists()
+            after = agent._managed_workspace.bind(
+                principal_id="local", session_id=session_id
+            ).revision
+            assert after == before
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_ui_workspace_file_put_fifo_rejected_without_hanging(tmp_path) -> None:
+    # DEC-E04-T02-BUDGET-001, S5: a manual HTTP UI write to a FIFO must fail,
+    # not hang the handler (the write-side choke point rejects it).
+    agent = RealWorkspaceAgent()
+    os.mkfifo(agent._managed_workspace.root / "pipe.txt")
+
+    async def run() -> None:
+        client = await _create_client(agent)
+        try:
+            status_resp = await client.get("/ui/api/status")
+            status_payload = await status_resp.json()
+            session_id = status_payload.get("session_id")
+            assert isinstance(session_id, str)
+            hub: UIHub = client.server.app["ui_hub"]
+            await hub.set_workspace_root(session_id, str(agent._managed_workspace.root))
+            await _switch_session_to_act(client, session_id)
+            # The write needs the FS_DELETE_OVERWRITE category approved for
+            # the session (same as the UI approval flow); without it the
+            # gateway raises ApprovalRequired and file_put answers 202.
+            from server.agent_provider import AgentScope
+
+            scope = AgentScope(
+                principal_id=await hub.get_session_principal_id(session_id),
+                session_id=session_id,
+            )
+            await client.server.app["session_store"].approve(scope, {"FS_DELETE_OVERWRITE"})
+
+            response = await client.put(
+                "/ui/api/workspace/file",
+                headers={"X-Slavik-Session": session_id},
+                json={"path": "pipe.txt", "content": "x\n"},
+            )
+            assert response.status == 400
+            payload = await response.json()
+            error = payload.get("error")
+            assert isinstance(error, dict)
+            assert error.get("code") == "workspace_write_failed"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_ui_workspace_terminal_and_create_require_approval() -> None:
     async def run() -> None:
         client = await _create_client(WorkspaceDecisionAgent())
