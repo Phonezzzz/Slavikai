@@ -1,5 +1,5 @@
 version: 2
-revision: 27
+revision: 28
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -159,17 +159,26 @@ tickets:
   refinement: docs/refinement/E03-T11.md
   evidence: null
   claim: null
-  blocker: null
+  blocker:
+    reason: 'Узкое место — не кодовая зависимость, а слот worktree: Slavikai-rebuild (стрим A) занят E03-T10
+      (#213, blocked на пяти review-находках), Slavikai-mergestorm-212-fix остаётся approved:false, а
+      DEC-E03-T11-ARCH-001 Q4 прямо запрещает занимать worktree T10 под T11.'
+    gate: 'освобождение Slavikai-rebuild после merge #213 либо решение Owner о новом разрешённом worktree
+      стрима A'
+    unblock: после освобождения дерева — claim, реализация открытых обязательств T11 и полная acceptance
+      после T10 (E2E Desktop-target); offline-проверки по ARCH-001 Q4 допустимы параллельно
+    owner: owner
   audit:
     state: none
     report: null
-  note: 'Пакет синхронизирован с DEC-E03-T11-ARCH-001 (все Q1-Q5 закрыты) и влит: PR #237 MERGED, main
-    290c90d; шапка приведена к текущему режиму (PR #242 MERGED 38378dd); A14/PD-002 решены Owner. READY
-    не выставлен: полная acceptance T11 идёт после T10, а Slavikai-rebuild занят T10; offline-проверки
-    по ARCH-001 Q4 допустимы параллельно. ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец
-    Muse).'
+  note: 'Пакет полон и синхронизирован с DEC-E03-T11-ARCH-001 Q1-Q5 (влит PR #237 MERGED, main 290c90d;
+    шапка приведена к режиму ACTIVE в PR #242 MERGED 38378dd); A14/PD-002 решены Owner. depends_on пуст
+    намеренно: DEC Q4 фиксирует T10 как порядок, а не ребро очереди, и разрешает refinement и независимые
+    offline-проверки параллельно. READY не выставлен: старт упирается в отсутствие свободного разрешённого
+    worktree стрима A — Slavikai-rebuild занят E03-T10 (#213), а DEC Q4 запрещает занимать его под T11;
+    подробности в blocker. Полная acceptance T11 (E2E Desktop-target) — после T10.'
   updated_by: buffy
-  updated_at: '2026-12-07T20:58:14.600600+00:00'
+  updated_at: '2026-12-07T22:51:10.321312+00:00'
 - id: E04-T02
   title: 'Workspace Executor: T02 после архитектурного выбора rootless Podman'
   epic: E04
