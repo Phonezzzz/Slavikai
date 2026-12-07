@@ -1,11 +1,11 @@
 version: 2
-revision: 8
+revision: 9
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
 resume_requires: Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины.
 updated_at: '2026-12-07'
-updated_by: owner
+updated_by: buffy
 policy:
   stall_after_hours:
     ready: 24
@@ -147,16 +147,18 @@ tickets:
   branch: null
   pr: null
   merged_sha: null
-  refinement: null
+  refinement: docs/refinement/E03-T11.md
   evidence: null
   claim: null
   blocker: null
   audit:
     state: none
     report: null
-  note: Пакет отсутствует; статус claim runtime.host_bridge.daemon остаётся partial.
+  note: 'Пакет опубликован (PR #227, main 8a94616): аудит T11, acceptance, зависимости и границы. READY
+    не выставляется: T11 идёт шагом 7 после E03-T10, а PR #213 остаётся blocked (review-гейт с двумя P2
+    Greptile + A14/PD-002).'
   updated_by: buffy
-  updated_at: '2026-12-05'
+  updated_at: '2026-12-07T08:37:24.991568+00:00'
 - id: E04-T02
   title: 'Workspace Executor: T02 после архитектурного выбора rootless Podman'
   epic: E04
@@ -179,11 +181,10 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Пакет опубликован частично (docs/refinement/E04-T02.md): маршрут workspace_write и открытые вопросы
-    восстановлены, разделы 2-6 отсутствуют. READY невозможен до восстановления полного пакета и решения
-    TD по Q1.'
+  note: 'Пакет опубликован частично (PR #222, main a3640d1): маршрут workspace_write, UI-чтения/записи,
+    открытые вопросы. READY невозможен до полного пакета (разделы 2-6) и решения TD по Q1.'
   updated_by: buffy
-  updated_at: '2026-12-06T04:10:00+00:00'
+  updated_at: '2026-12-07T08:37:24.991584+00:00'
 - id: E05-T04
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
@@ -196,16 +197,17 @@ tickets:
   branch: null
   pr: null
   merged_sha: null
-  refinement: null
+  refinement: docs/refinement/E05-T04.md
   evidence: null
   claim: null
   blocker: null
   audit:
     state: none
     report: null
-  note: Статические срезы не доказывают crash/restart; пакет не готов.
+  note: 'Полный пакет опубликован (PR #227, main 8a94616): durable RunState, restart recovery, admission
+    idempotency, поздняя evidence и тесты. Остаётся depends_on E05-T03 (needs_refinement).'
   updated_by: buffy
-  updated_at: '2026-12-05'
+  updated_at: '2026-12-07T08:37:24.991588+00:00'
 - id: E04-T03
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
@@ -230,10 +232,10 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Пакет в docs/refinement/E04-T03.md (baseline 4ffd7f6; код на 32fcaca не менялся). Verifier-срез
-    DONE: PR #164, main 7affb3f.'
+  note: 'Пакет опубликован (PR #222, main a3640d1; baseline 4ffd7f6). Verifier-срез DONE: PR #164, main
+    7affb3f.'
   updated_by: buffy
-  updated_at: '2026-12-06T04:10:00+00:00'
+  updated_at: '2026-12-07T08:37:24.991590+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
@@ -253,12 +255,10 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Пакет в docs/refinement/E04-T04.md помечен как НЕПОЛНЫЙ: исходный чат refinement завершился без
-    итогового текста (утрачены авторские таблица состояний, раздел is_available, открытые вопросы). Восстановлены
-    только touchpoints и инварианты, перепроверенные по коду на 32fcaca. READY невозможен: нужен полный
-    пакет и решение TD по кэшу health, частичной доступности и владельцу скрытия tool.'
+  note: 'Полный пакет опубликован (PR #223, main 23f2eae): состояния health, is_available, открытые вопросы,
+    acceptance и тесты восстановлены. depends_on E04-T03 остаётся needs_refinement.'
   updated_by: buffy
-  updated_at: '2026-12-06T04:39:53.878112+00:00'
+  updated_at: '2026-12-07T08:37:24.991592+00:00'
 - id: E04-T05
   title: 'Workspace Executor: long-running process registry (stable IDs, poll/log/kill, persistence)'
   epic: E04
@@ -279,13 +279,11 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Пакет в docs/refinement/E04-T05.md помечен как НЕПОЛНЫЙ: исходный чат refinement завершился без
-    итогового текста (утрачены контракт poll/log/kill, стабильный ID, персистенция, правило ''исчезнувший
-    процесс не живой'', acceptance и тесты). Восстановлены только проверенные touchpoints, включая host_bridge
-    registry как источник ограничений. READY невозможен до полного пакета и решений TD по identity и месту
-    хранения реестра.'
+  note: 'Полный пакет опубликован (PR #223, main 23f2eae): контракт poll/log/kill, стабильный ID, персистенция,
+    правило «исчезнувший процесс не живой», acceptance и тесты; решения TD Q2-Q7 зафиксированы в §12.1.
+    depends_on E04-T03/E04-T04 остаются needs_refinement.'
   updated_by: buffy
-  updated_at: '2026-12-06T04:39:53.878134+00:00'
+  updated_at: '2026-12-07T08:37:24.991593+00:00'
 mode_order:
   url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/229
   author: Phonezzzz

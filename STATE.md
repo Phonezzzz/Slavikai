@@ -3,8 +3,8 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 8
-**Очередь сверена:** 2026-12-07 · owner
+**Режим:** ACTIVE · ревизия 9
+**Очередь сверена:** 2026-12-07 · buffy
 
 ### Активная работа (0)
 Нет тикетов с claim и PR.
@@ -22,19 +22,19 @@
   - Снять: пакет E05-T03 на оставшийся объём + D1 приведён к исполнимому состоянию
   - Решает: td
 - **E05-T02** — Принят как срез; остальной scope требует пакета и проверки зависимостей.
-- **E04-T03** — Пакет в docs/refinement/E04-T03.md (baseline 4ffd7f6; код на 32fcaca не менялся). Verifier-срез DONE: PR #164, main 7affb3f.
+- **E04-T03** — Пакет опубликован (PR #222, main a3640d1; baseline 4ffd7f6). Verifier-срез DONE: PR #164, main 7affb3f.
   - Блокер: Пакет опубликован, но implementation упирается в решение TD по механизму identity процесса и в отсутствие worktree потока E
   - Гейт: решение TD по Q2 пакета и создание Slavikai-workspace
   - Снять: decision_id по identity (container_id+engine generation | host PID+start ticks+cgroup) и worktree в git worktree list
   - Решает: td
-- **E03-T11** — Пакет отсутствует; статус claim runtime.host_bridge.daemon остаётся partial.
-- **E04-T02** — Пакет опубликован частично (docs/refinement/E04-T02.md): маршрут workspace_write и открытые вопросы восстановлены, разделы 2-6 отсутствуют. READY невозможен до восстановления полного пакета и решения TD по Q1.
+- **E03-T11** — Пакет опубликован (PR #227, main 8a94616): аудит T11, acceptance, зависимости и границы. READY не выставляется: T11 идёт шагом 7 после E03-T10, а PR #213 остаётся blocked (review-гейт с двумя P2 Greptile + A14/PD-002).
+- **E04-T02** — Пакет опубликован частично (PR #222, main a3640d1): маршрут workspace_write, UI-чтения/записи, открытые вопросы. READY невозможен до полного пакета (разделы 2-6) и решения TD по Q1.
   - Блокер: Открытый вопрос Q1 о каноническом backend ждёт Technical Director
   - Гейт: решение Technical Director
   - Снять: записанное решение TD по Q1 и полный пакет T02
   - Решает: td
-- **E05-T04** — Статические срезы не доказывают crash/restart; пакет не готов.
-- **E04-T04** — Пакет в docs/refinement/E04-T04.md помечен как НЕПОЛНЫЙ: исходный чат refinement завершился без итогового текста (утрачены авторские таблица состояний, раздел is_available, открытые вопросы). Восстановлены только touchpoints и инварианты, перепроверенные по коду на 32fcaca. READY невозможен: нужен полный пакет и решение TD по кэшу health, частичной доступности и владельцу скрытия tool.
-- **E04-T05** — Пакет в docs/refinement/E04-T05.md помечен как НЕПОЛНЫЙ: исходный чат refinement завершился без итогового текста (утрачены контракт poll/log/kill, стабильный ID, персистенция, правило 'исчезнувший процесс не живой', acceptance и тесты). Восстановлены только проверенные touchpoints, включая host_bridge registry как источник ограничений. READY невозможен до полного пакета и решений TD по identity и месту хранения реестра.
+- **E05-T04** — Полный пакет опубликован (PR #227, main 8a94616): durable RunState, restart recovery, admission idempotency, поздняя evidence и тесты. Остаётся depends_on E05-T03 (needs_refinement).
+- **E04-T04** — Полный пакет опубликован (PR #223, main 23f2eae): состояния health, is_available, открытые вопросы, acceptance и тесты восстановлены. depends_on E04-T03 остаётся needs_refinement.
+- **E04-T05** — Полный пакет опубликован (PR #223, main 23f2eae): контракт poll/log/kill, стабильный ID, персистенция, правило «исчезнувший процесс не живой», acceptance и тесты; решения TD Q2-Q7 зафиксированы в §12.1. depends_on E04-T03/E04-T04 остаются needs_refinement.
 
 Всего тикетов: 10 · blocked: 1 · needs_refinement: 7 · paused: 1 · done: 1
