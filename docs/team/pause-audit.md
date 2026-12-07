@@ -97,7 +97,7 @@ python scripts/team/queue.py mode --resume --order <URL этого распор�
 |---|---|---|
 | `origin/main` | `fcae4b0fb1c3de7eaff2c4c5ed90043e161f1e87` («style: ruff format test_team_queue.py») | `git fetch --prune` + `git rev-parse`/`git ls-remote` |
 | Очередь | `b59827f669a3c2a6fd1aaf2e6919c880b668ee42`, revision 7, `mode: paused`, reason «Governance/runtime synchronization audit», `mode_order` = issue #225 | `git show origin/governance/queue:docs/team/queue.yaml`, `queue.py show` |
-| Активная работа / ready | 0 claim, 0 `ready`, 1 блокер (E03-T10) | `queue.py show` |
+| Активная работа / ready | 0 claim, 0 `ready`; статус `blocked` — у одного тикета (E03-T10); поле `blocker` заполнено у E03-T10, E04-T02, E04-T03, E05-T03 | `queue.py show` |
 | Открытые PR | #213 (E03-T10, blocked), #222, #223, #224, #227, dependabot #168–#179 | `gh pr list` |
 | CI docs-PR | `quality` SUCCESS на всех четырёх | `gh pr view --json statusCheckRollup` |
 | Независимое review | отсутствует (`reviewDecision` пуст) | `gh pr view` |
@@ -109,7 +109,7 @@ python scripts/team/queue.py mode --resume --order <URL этого распор�
 `docs/team/queue.yaml` (ветка `governance/queue`), `ROADMAP.md`, `docs/team/rollout.md`,
 `docs/team/pause-audit.md`.
 
-### 4.2 Что опубликовано в этом ходе
+### 4.2 Что опубликовано в этом ходе (состояние на 2026-12-06 23:49; это не текущие HEAD — см. §4.8–§4.9)
 
 | PR | HEAD | Содержание |
 |---|---|---|
@@ -163,7 +163,7 @@ $ git merge-base origin/main origin/governance/queue                            
 
 | # | Тикет | Изменение | Основание |
 |---|---|---|---|
-| 1 | E04-T02 | `blocker: null`; `note` → «пакет полон (S1–S6), Q1 решён `DEC-E04-T02-Q1-001`; старт упирается только в worktree`» | решение TD записано, пакет полон |
+| 1 | E04-T02 | `blocker: null`; `note` → «пакет полон (S1–S6), Q1 решён `DEC-E04-T02-Q1-001`; старт возможен после сверки свободности слота в момент `claim`» | решение TD записано, пакет полон |
 | 2 | E04-T03 | `blocker` сузить до worktree (убрать «решение TD по Q2»). `depends_on` литералом `[E04-T02]` **не записывать**: валидатор (`queue.py:349-355`) требует `status == done` у каждого dep и примечаний не читает, то есть литерал блокирует T03 на весь T02. Срез S1–S6 (`DEC-E04-T03-DEP-001`) в очереди пока не представлен согласованным способом; до этого ребро не записывается и T03 в `ready` не выдаётся | `DEC-E04-T03-Q2-001`; `DEC-E04-T03-DEP-001` (форма записи среза не согласована) |
 | 3 | E04-T04 | `note` → «пакет полон; Q1, Q4–Q8 решены `DEC-E04-T04-Q1Q4-001`, новых развилок нет» | PR #223 §12.1 |
 | 4 | E04-T05 | `note` → «пакет полон; identity решена; Q2–Q6 решены пакетом TD 2026-12-06 21:43» | PR #223 §12.1 |
