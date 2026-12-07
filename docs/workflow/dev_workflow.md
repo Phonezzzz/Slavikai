@@ -4,12 +4,13 @@
 
 ## Рабочие деревья и изоляция — решение владельца от 2026-11-25 (параллельная разработка)
 
-- **Исходный worktree владельца:** `/home/ki/Project/Slavikai`, сейчас `main`. Muse не переключает в нём ветки, не меняет файлы, не делает merge. Состояние и неотслеживаемые файлы владельца сохраняются.
+- **Исходный worktree владельца:** `/home/ki/Project/Slavikai`, сейчас `main`. Muse и Buffy не переключают в нём ветки, не меняют файлы, не делают merge. Состояние и неотслеживаемые файлы владельца сохраняются.
 - **Именованные рабочие worktrees Muse** (стримы, см. AGENTS.md):
   - `/home/ki/Project/Slavikai-rebuild` — стрим A (Host Bridge), ветка `muse/slavikai-rebuild`;
   - `/home/ki/Project/Slavikai-foundation` — стрим C (Foundation), ветка `muse/slavikai-foundation`;
   - `/home/ki/Project/Slavikai-verification` — стрим D (Verification & Recovery), ветка `muse/slavikai-verification`;
   - `/home/ki/Project/Slavikai-workspace` — стрим E (Workspace Executor), создаётся после refinement E04-T02; решение E04-T01 принято 2026-12-03.
+- **Integration worktree Buffy:** `/home/ki/Project/Slavikai-integration`, служебная ветка `buffy/integration` (решение Owner 2026-12-07). Используется только для JIT rebase переданных PR-веток, `make check`/`make git-check` и fast-forward push в `main`; продуктовый код здесь не меняется, активные ветки Muse не трогаются.
 - Служебные ветки `muse/slavikai-*` не принимают изменения тикетов. Muse создаёт новую `pr-* ` ветку от актуального `origin/main` в своём worktree на каждый тикет; после успешного merge возвращается на служебную ветку и обновляет её fast-forward. **Один активный implementation-тикет на worktree.**
 - Новое worktree — только решением владельца (новый стрим); список выше — закрытый. Копия репозитория без отдельного согласия владельца запрещена. Muse не должна создавать другие деревья сама.
 - Git worktree — не резервная копия. Recovery baseline фиксируется неизменяемым SHA исходного `main` (`470a9a63280f9dac392f559a6fe99115db2e50d0`); за дополнительным backup/тегом обратиться к владельцу.
@@ -52,10 +53,11 @@
    повторить `make check`, push и необходимые проверки/review. После синхронизации
    запустить `make git-check`: он требует clean worktree, upstream без ahead/behind,
    актуальную базу `origin/main` и повторяет canonical check. Очередь интеграции:
-   rebase — только выбранного PR (just-in-time, делает Muse); остальные PR при этом
+   rebase — только выбранного PR (just-in-time, делает интегратор); остальные PR при этом
    не трогаются.
 7. Пауза сама по себе не разрешает интеграцию: PR, открытый до паузы, вливается только по явному распоряжению Owner на этот PR. При таком распоряжении, после `make git-check`, CI и независимого чистого review **текущего опубликованного HEAD**, при отсутствии блокеров, выполнить без повторного согласования Owner обычный **ручной fast-forward merge**:
    - Для Muse (в своём worktree): повторить `git fetch origin`; убедиться, что `origin/main` является предком текущей PR-ветки и remote PR HEAD равен локальному; выполнить `git push origin <pr-branch>:refs/heads/main`. Non-fast-forward push Git отклонит. Это обновляет `main` непосредственно без merge-коммита и без работы в исходном worktree.
+   - Для Buffy (в `/home/ki/Project/Slavikai-integration`): то же самое; JIT rebase переданной PR-ветки выполняется здесь и публикуется через `git push --force-with-lease=<branch>:<expected-remote-sha>`, затем `make check`, независимое review нового HEAD и `make git-check`. Force-push в `main` и в активные ветки Muse запрещён.
    - Для владельца/исполнителя в исходном дереве прежний порядок остаётся: `git merge --ff-only <pr-branch>` в `main` и `git push origin main`.
    - GitHub auto-merge и встроенную merge queue GitHub не включать. Если branch protection отвергает прямой push, `origin/main` изменился или есть blocker/неразрешённая развилка — **STOP**, сообщить владельцу, не выполнять обходов.
 8. Подтвердить `git ls-remote origin refs/heads/main` == точный PR HEAD и статус `merged` на GitHub; `closed` без `merged` недостаточно. Если GitHub не отображает PR как merged, выяснить причину до перехода к следующему тикету.
@@ -107,7 +109,7 @@ reviewers обязательны, если их требует GitHub или д�
 или настроек и без автоматической подмены отзыва.
 
 CI подтверждает автоматические проверки. Результаты независимых reviewer учитываются отдельно.
-Разрешение на штатный merge задано Owner заранее; merge выполняет Muse. Review является гейтом,
+Разрешение на штатный merge задано Owner заранее; merge выполняет Muse или Buffy как единственный интегратор PR. Review является гейтом,
 а не новым источником полномочий. Режим `paused` в `queue.yaml` отменяет новые старты до
 явного распоряжения Owner.
 

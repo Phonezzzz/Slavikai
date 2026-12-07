@@ -158,7 +158,7 @@ python scripts/team/queue.py mode --resume --order <github-api-url>
 
 ## 8. Закрытие после merge
 
-Close PR не создаётся. Muse после merge:
+Close PR не создаётся. Интегратор, выполнивший merge (Muse или Buffy), после merge:
 
 1. Берёт факты из GitHub: PR merged, base `main`, head SHA и merge SHA.
 2. Передаёт точный SHA в `close`.
@@ -170,7 +170,7 @@ Close PR не создаётся. Muse после merge:
 5. Печатает следующий `READY`, у которого закрыты зависимости.
 
 ```bash
-python scripts/team/queue.py close E03-T10 --pr 220 --sha <40-hex>
+python scripts/team/queue.py close E03-T10 --pr 220 --sha <40-hex> --by <интегратор>
 ```
 
 Повторное review ради переноса уже подтверждённого факта не требуется. Гейты самого
