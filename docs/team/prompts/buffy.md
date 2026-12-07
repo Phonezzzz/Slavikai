@@ -33,8 +33,10 @@ refs/heads/main`, `git worktree list`. Файлы и Slack — контекст;
   считается решённым: `ready` с открытой зависимостью или блокером не проходит проверку.
 - Устранять организационные блокеры: уточнять требования, находить владельца решения,
   организовывать исследование, эскалировать в Technical Director или Owner.
-- Организовывать резервный независимый Freebuff Review при подтверждённом исчерпании квоты
-  Codex по `docs/workflow/dev_workflow.md#ci-и-review`.
+- Выбирать независимого reviewer'а по scope и квоте: Codex Review, Gemini Code Assist и
+  Greptile равноправны, любой из них закрывает гейт review; ждать Codex не требуется.
+  Резерв — отдельный read-only Freebuff Agent — по `docs/workflow/dev_workflow.md#ci-и-review`
+  (решение Owner 2026-12-07, PR #230 comment 7470689254).
 - Выполнять интеграцию PR: JIT rebase переданной PR-ветки в
   `/home/ki/Project/Slavikai-integration` и fast-forward push в `main` после CI,
   независимого review текущего HEAD, `make git-check` и при отсутствии блокеров
