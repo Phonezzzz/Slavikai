@@ -3,7 +3,7 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 22
+**Режим:** ACTIVE · ревизия 23
 **Очередь сверена:** 2026-12-07 · buffy
 
 ### Активная работа (1)
@@ -15,7 +15,7 @@
 1. **E05-T03** — Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты
 
 ### Блокеры (1)
-- **E03-T10** — HEAD 015499ed: CI красный по подтверждённой причине — stdlib import queue в host_bridge/cul_mcp.py резолвится в scripts/team/queue.py (нет __init__), mypy даёт 4 ошибки; оба P2 Greptile закрыты кодом (_StoppingBackend, host.process.stop), P1-тред STOP-гонки ждёт review на зелёном HEAD. Гейт: зелёный CI x2 на точном HEAD после фикса mypy-коллизии + независимый review на нём. Снять: исправить mypy-коллизию queue (выбор TD: explicit_package_bases/mypy_path или scripts/__init__.py), новый HEAD, CI x2, review PASS; live A14 — по договорённости с Owner непосредственно перед прогоном. Решает: muse.
+- **E03-T10** — HEAD ae7f1d7: mypy-коллизия queue закрыта (scripts/team/__init__.py), CI x2 success, но два независимых review дали 5 новых блокирующих находок: неподтверждённый kill в проекции STOP после истечения stopped-run mark (security), гонка _a11y_bus_address_tried (critical, cul_mcp.py:1959), две гонки respawn в _read_lines/_drain_stderr (cul_mcp.py:933/968) и bool window_id (bridge_effect_recorder.py:651). P1-тред STOP закрыт кодом, но не подтверждён review. Гейт: новый HEAD Muse с закрытыми пятью находками + CI x2 + независимый review на нём. Снять: Muse исправляет гонки cul_mcp, неподтверждённый kill в _process_stop и bool window_id, затем review на зелёном HEAD; live A14 — по договорённости с Owner непосредственно перед прогоном. Решает: muse.
 
 ### Ожидают пакета или решения (6)
 - **E05-T02** — Принят как срез; остальной scope требует пакета и проверки зависимостей.

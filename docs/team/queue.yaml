@@ -1,5 +1,5 @@
 version: 2
-revision: 22
+revision: 23
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -52,20 +52,23 @@ tickets:
   evidence: null
   claim: null
   blocker:
-    reason: 'HEAD 015499ed: CI красный по подтверждённой причине — stdlib import queue в host_bridge/cul_mcp.py
-      резолвится в scripts/team/queue.py (нет __init__), mypy даёт 4 ошибки; оба P2 Greptile закрыты кодом
-      (_StoppingBackend, host.process.stop), P1-тред STOP-гонки ждёт review на зелёном HEAD.'
-    gate: зелёный CI x2 на точном HEAD после фикса mypy-коллизии + независимый review на нём
-    unblock: 'исправить mypy-коллизию queue (выбор TD: explicit_package_bases/mypy_path или scripts/__init__.py),
-      новый HEAD, CI x2, review PASS; live A14 — по договорённости с Owner непосредственно перед прогоном'
+    reason: 'HEAD ae7f1d7: mypy-коллизия queue закрыта (scripts/team/__init__.py), CI x2 success, но два
+      независимых review дали 5 новых блокирующих находок: неподтверждённый kill в проекции STOP после
+      истечения stopped-run mark (security), гонка _a11y_bus_address_tried (critical, cul_mcp.py:1959),
+      две гонки respawn в _read_lines/_drain_stderr (cul_mcp.py:933/968) и bool window_id (bridge_effect_recorder.py:651).
+      P1-тред STOP закрыт кодом, но не подтверждён review.'
+    gate: новый HEAD Muse с закрытыми пятью находками + CI x2 + независимый review на нём
+    unblock: Muse исправляет гонки cul_mcp, неподтверждённый kill в _process_stop и bool window_id, затем
+      review на зелёном HEAD; live A14 — по договорённости с Owner непосредственно перед прогоном
     owner: muse
   audit:
     state: none
     report: null
   note: 'PD-002/A14 решены Owner (PR #213 comment 7490302299): техническая работа не ждёт live. Полный
-    прогон mypy ловит коллизию queue, проверка одного файла — нет.'
+    прогон mypy ловил коллизию queue, однострочная проверка файла — нет; коллизия закрыта в ae7f1d7. Merge
+    заблокирован только новыми review-находками.'
   updated_by: buffy
-  updated_at: '2026-12-07'
+  updated_at: '2026-12-07T21:13:47.136287+00:00'
 - id: MERGESTORM-212
   title: 'Fix 2 MergeStorm findings on #212 (mmap_wx truncation, compat platform gate)'
   epic: E03
