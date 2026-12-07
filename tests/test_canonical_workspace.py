@@ -2078,6 +2078,210 @@ def test_write_partial_reports_truncated_file(monkeypatch, tmp_path: Path) -> No
     assert target.read_text() == "", "the file was truncated before the write failed"
 
 
+# --- S5 partial-effect accounting (tenth fix-pass, DOT FINDING 22:58, PR
+# --- #234, 2026-12-07): AutoFileEffects read the changed paths only on
+# --- success — a partial failure marked the accounting incomplete instead
+# --- of confirming the paths, and a failed rollback of created parent
+# --- directories was silent (_remove_created_dirs swallowed the error
+# --- and returned nothing). The observer now records the paths a partial
+# --- failure reports, and a failed rollback is reported as a remaining
+# --- effect. ---
+
+
+def test_partial_write_observed_by_auto_file_effects(monkeypatch, tmp_path: Path) -> None:
+    # The write truncates the file and then fails (disk full). The
+    # failure must report the truncated file — and the Auto budget
+    # observer must record exactly that path and keep the accounting
+    # complete, so the run can continue: on the unfixed code the
+    # observer marked the accounting incomplete and the next write in
+    # the same run was refused with workspace_file_effects_unknown.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    effects = AutoFileEffects(limit=10)
+    gateway = _gateway(registry, access=access, effects=effects)
+    target = workspace.root / "note.txt"
+    target.write_text("original\n")
+    before_revision = workspace.bind(principal_id="alice", session_id="chat-a").revision
+    orig_fdopen = os.fdopen
+
+    def failing_fdopen(fd, mode="r", *args, **kwargs):
+        if mode == "w":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_fdopen(fd, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "note.txt", "content": "replacement\n"})
+        )
+        assert not result.ok
+        assert result.data.get("partial_effect") == "write"
+        assert (result.meta or {}).get("workspace_changed_paths") == ["note.txt"]
+        assert target.read_text() == "", "the file was truncated before the write failed"
+        # The observer confirmed the exact effect: the accounting stays
+        # complete, and the run can continue with the next write.
+        assert effects.touched_paths == {"note.txt"}
+        assert effects.complete is True
+        assert effects.count == 1
+        after_revision = workspace.bind(principal_id="alice", session_id="chat-a").revision
+        assert after_revision != before_revision, "the revision must account for the effect"
+        monkeypatch.setattr(os, "fdopen", orig_fdopen)
+        followup = gateway.call(
+            ToolRequest("workspace_write", {"path": "other.txt", "content": "ok\n"})
+        )
+    assert followup.ok, followup.error
+    assert effects.touched_paths == {"note.txt", "other.txt"}
+
+
+def test_partial_delete_observed_by_auto_file_effects(monkeypatch, tmp_path: Path) -> None:
+    # A recursive delete removes some entries and then fails. The
+    # failure must report exactly which paths were deleted — and the
+    # observer must record exactly those paths and keep the accounting
+    # complete, so the run can continue.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    effects = AutoFileEffects(limit=10)
+    gateway = _gateway(registry, access=access, effects=effects)
+    tree = workspace.root / "tree"
+    tree.mkdir()
+    (tree / "a.txt").write_text("a\n")
+    (tree / "b.txt").write_text("b\n")
+    (tree / "c.txt").write_text("c\n")
+    before = _tree_snapshot(workspace.root)
+    orig_unlink = os.unlink
+    calls = {"n": 0}
+
+    def failing_unlink(path, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(errno.EIO, "simulated unlink failure")
+        return orig_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", failing_unlink)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_delete", {"path": "tree", "recursive": True}))
+    assert not result.ok
+    assert calls["n"] == 2, "the second unlink must have been attempted"
+    assert result.data.get("partial_effect") == "delete"
+    deleted = result.data.get("deleted_paths")
+    assert isinstance(deleted, list) and deleted
+    after = _tree_snapshot(workspace.root)
+    gone = set(before) - set(after)
+    assert set(deleted) == gone, "reported deletions must match the actual effect"
+    assert set((result.meta or {}).get("workspace_changed_paths", [])) == gone
+    assert effects.touched_paths == gone, "the observer must record exactly the deleted paths"
+    assert effects.complete is True
+    assert effects.count == len(gone)
+
+
+def test_failed_rollback_reports_remaining_dirs(monkeypatch, tmp_path: Path) -> None:
+    # The parent creation fails partway (second mkdir), and the rollback
+    # of the first created component fails too (rmdir refuses). The
+    # refusal must report the directory left behind as a remaining
+    # effect instead of pretending the refusal left nothing — and the
+    # observer must record it.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    effects = AutoFileEffects(limit=10)
+    gateway = _gateway(registry, access=access, effects=effects)
+    (workspace.root / "keep.txt").write_text("keep\n")
+    orig_mkdir = os.mkdir
+    mkdir_calls = {"n": 0}
+
+    def failing_mkdir(path, *args, **kwargs):
+        mkdir_calls["n"] += 1
+        if mkdir_calls["n"] == 2:
+            raise PermissionError("simulated mkdir failure")
+        return orig_mkdir(path, *args, **kwargs)
+
+    def failing_rmdir(path, *args, **kwargs):
+        raise OSError(errno.EACCES, "simulated rmdir failure")
+
+    monkeypatch.setattr(os, "mkdir", failing_mkdir)
+    monkeypatch.setattr(os, "rmdir", failing_rmdir)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "x/y/z.txt", "content": "x\n"})
+        )
+    assert not result.ok
+    assert mkdir_calls["n"] == 2, "the second mkdir must have been attempted"
+    assert result.data.get("partial_effect") == "rollback"
+    assert result.data.get("remaining_paths") == ["x"]
+    assert (result.meta or {}).get("workspace_changed_paths") == ["x"]
+    assert (workspace.root / "x").is_dir(), "the unrolled-back directory stays behind"
+    assert not (workspace.root / "x" / "y").exists()
+    assert effects.touched_paths == {"x"}
+    assert effects.complete is True
+
+
+def test_failed_rollback_on_rename_reports_remaining_dirs(monkeypatch, tmp_path: Path) -> None:
+    # A rename to a nested new path creates the destination parents and
+    # then the rename itself fails. The rollback of the created parents
+    # fails too: the refusal must report the directories left behind.
+    from tools import workspace_tools as wt
+
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    effects = AutoFileEffects(limit=10)
+    gateway = _gateway(registry, access=access, effects=effects)
+    (workspace.root / "a.txt").write_text("a\n")
+    calls = {"n": 0}
+
+    def failing_rename(*args, **kwargs):
+        calls["n"] += 1
+        raise OSError(errno.EIO, "simulated rename failure")
+
+    def failing_rmdir(path, *args, **kwargs):
+        raise OSError(errno.EACCES, "simulated rmdir failure")
+
+    monkeypatch.setattr(wt, "_rename_noreplace", failing_rename)
+    monkeypatch.setattr(os, "rmdir", failing_rmdir)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_rename", {"old_path": "a.txt", "new_path": "x/y/b.txt"})
+        )
+    assert not result.ok
+    assert calls["n"] == 1, "the rename must have been attempted"
+    assert result.data.get("partial_effect") == "rollback"
+    # Root-relative paths: the created parents are "x" and "x/y".
+    assert result.data.get("remaining_paths") == ["x", "x/y"]
+    assert (result.meta or {}).get("workspace_changed_paths") == ["x", "x/y"]
+    assert (workspace.root / "a.txt").read_text() == "a\n", "the source must be untouched"
+    assert (workspace.root / "x" / "y").is_dir(), "the unrolled-back directories stay behind"
+    assert effects.touched_paths == {"x", "x/y"}
+    assert effects.complete is True
+
+
+def test_successful_rollback_reports_no_effect(monkeypatch, tmp_path: Path) -> None:
+    # The parent creation fails partway and the rollback succeeds: the
+    # refusal leaves nothing behind, so it must report no partial
+    # effect at all — a successful rollback must not invent one.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "keep.txt").write_text("keep\n")
+    before = _tree_snapshot(workspace.root)
+    orig_mkdir = os.mkdir
+    calls = {"n": 0}
+
+    def failing_mkdir(path, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise PermissionError("simulated mkdir failure")
+        return orig_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", failing_mkdir)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "x/y/z.txt", "content": "x\n"})
+        )
+    assert not result.ok
+    assert calls["n"] == 2, "the second mkdir must have been attempted"
+    assert result.data.get("partial_effect") is None
+    assert (result.meta or {}).get("workspace_changed_paths") is None
+    assert _tree_snapshot(workspace.root) == before
+
+
 # --- S6: publication is atomic and verifies the principal --------------------
 
 

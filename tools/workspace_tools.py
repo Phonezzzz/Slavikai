@@ -156,6 +156,24 @@ class _PartialDeleteError(OSError):
         self.deleted = deleted
 
 
+class _PartialRollbackError(OSError):
+    """A refusal that left created parent directories behind.
+
+    Raised when the rollback of parent directories created for a refused
+    operation could not remove some of them (S5, DOT FINDING 22:58 —
+    AutoFileEffects / rollback accounting): the directories were created
+    by this operation and the rollback is best-effort, so a directory a
+    concurrent actor has since populated, or one whose parent vanished,
+    stays behind — and the failure result must report it as a remaining
+    effect instead of pretending the refusal left nothing. Carries
+    ``remaining``, the root-relative paths actually left behind.
+    """
+
+    def __init__(self, remaining: list[str], message: str) -> None:
+        super().__init__(message)
+        self.remaining = remaining
+
+
 def _rename_noreplace(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name: str) -> None:
     """Atomically rename ``src_name`` to ``dst_name`` without overwriting.
 
@@ -431,13 +449,18 @@ class _PinnedWorkspace:
             fd, resolved = self._mkdir_parts(
                 parts[:-1], parent_fd=self.fd, parent_rel=Path("."), depth=0, created=created
             )
-        except Exception:
-            self._remove_created_dirs(created)
+        except Exception as exc:
+            remaining = self._remove_created_dirs(created)
+            if remaining:
+                raise _PartialRollbackError(
+                    [p.as_posix() for p in remaining],
+                    f"Откат созданных каталогов не выполнен полностью ({exc})",
+                ) from exc
             raise
         os.close(fd)
         return resolved, created
 
-    def _remove_created_dirs(self, created: list[Path]) -> None:
+    def _remove_created_dirs(self, created: list[Path]) -> list[Path]:
         """Best-effort rollback of directories created by ``_mkdir_parts``.
 
         Removes the created directories deepest first with ``os.rmdir``
@@ -446,11 +469,15 @@ class _PinnedWorkspace:
         populated is left alone — removing it would destroy the actor's
         file, and leaving it is the correct outcome (the refusal then
         reports a directory that holds another actor's file, not an
-        empty folder we made). Failures are ignored: the rollback is
-        best-effort, and a directory that is already gone or not empty
-        is not an error. Never raises, so it cannot mask the refusal
-        it is cleaning up after.
+        empty folder we made). A directory that is already gone is not
+        an error: the rollback is achieved for it. Returns the
+        root-relative paths the rollback could NOT remove (S5, DOT
+        FINDING 22:58): the caller must report them as a remaining
+        effect of the refused operation instead of pretending the
+        refusal left nothing. Never raises, so it cannot mask the
+        refusal it is cleaning up after.
         """
+        remaining: list[Path] = []
         for rel in sorted(created, key=lambda p: len(p.parts), reverse=True):
             parts = [part for part in rel.parts if part not in ("", ".")]
             if not parts:
@@ -458,14 +485,23 @@ class _PinnedWorkspace:
             parent_rel = Path(*parts[:-1]) if len(parts) > 1 else Path(".")
             try:
                 parent_fd, _parent_resolved = self.open(parent_rel)
+            except FileNotFoundError:
+                # The parent is gone, so the directory is gone with it:
+                # the rollback is achieved, nothing remains.
+                continue
             except Exception:  # noqa: BLE001 - best-effort rollback
+                remaining.append(rel)
                 continue
             try:
                 os.rmdir(parts[-1], dir_fd=parent_fd)
-            except OSError:
+            except FileNotFoundError:
+                # Already gone: the rollback is achieved.
                 pass
+            except OSError:
+                remaining.append(rel)
             finally:
                 os.close(parent_fd)
+        return remaining
 
     def _mkdir_parts(
         self,
@@ -667,8 +703,13 @@ class _PinnedWorkspace:
                             depth=0,
                             created=created,
                         )
-                    except Exception:
-                        self._remove_created_dirs(created)
+                    except Exception as exc:
+                        remaining = self._remove_created_dirs(created)
+                        if remaining:
+                            raise _PartialRollbackError(
+                                [p.as_posix() for p in remaining],
+                                f"Откат созданных каталогов не выполнен полностью ({exc})",
+                            ) from exc
                         raise
             try:
                 # Early refusal with a clear message when the destination
@@ -691,11 +732,16 @@ class _PinnedWorkspace:
                         # refuse, do not overwrite.
                         raise FileExistsError(f"Целевой путь уже существует: {dst_rel}") from None
                     raise
-            except Exception:
+            except Exception as exc:
                 # A refusal after the parent creation (destination
                 # raced in, or the rename failed): roll the created
                 # parent folders back before reporting the refusal.
-                self._remove_created_dirs(created)
+                remaining = self._remove_created_dirs(created)
+                if remaining:
+                    raise _PartialRollbackError(
+                        [p.as_posix() for p in remaining],
+                        f"Откат созданных каталогов не выполнен полностью ({exc})",
+                    ) from exc
                 raise
             finally:
                 os.close(dst_parent_fd)
@@ -1056,10 +1102,15 @@ def _write_text_file(path: Path, content: str, *, create: bool, exclusive: bool 
                     fd, _resolved_rel = pinned.open_for_write(rel, create=True, exclusive=exclusive)
             else:
                 fd, _resolved_rel = pinned.open_for_write(rel, create=False, exclusive=False)
-        except Exception:
+        except Exception as exc:
             # A refusal after the parent creation (the retry open
             # failed): roll the created parents back before reporting.
-            pinned._remove_created_dirs(created)
+            remaining = pinned._remove_created_dirs(created)
+            if remaining:
+                raise _PartialRollbackError(
+                    [p.as_posix() for p in remaining],
+                    f"Откат созданных каталогов не выполнен полностью ({exc})",
+                ) from exc
             raise
         truncated = False
         try:
@@ -1485,6 +1536,15 @@ class WriteFileTool:
                 meta={"workspace_changed_paths": [exc.rel]},
                 data={"partial_effect": "write", "affected_paths": [exc.rel]},
             )
+        except _PartialRollbackError as exc:
+            # The refusal left created parent directories behind:
+            # report them as a remaining effect (S5, DOT FINDING
+            # 22:58) instead of pretending the refusal left nothing.
+            return ToolResult.failure(
+                str(exc),
+                meta={"workspace_changed_paths": sorted(exc.remaining)},
+                data={"partial_effect": "rollback", "remaining_paths": sorted(exc.remaining)},
+            )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
@@ -1537,6 +1597,15 @@ class CreateFileTool:
                 meta={"workspace_changed_paths": [exc.rel]},
                 data={"partial_effect": "write", "affected_paths": [exc.rel]},
             )
+        except _PartialRollbackError as exc:
+            # The refusal left created parent directories behind:
+            # report them as a remaining effect (S5, DOT FINDING
+            # 22:58) instead of pretending the refusal left nothing.
+            return ToolResult.failure(
+                str(exc),
+                meta={"workspace_changed_paths": sorted(exc.remaining)},
+                data={"partial_effect": "rollback", "remaining_paths": sorted(exc.remaining)},
+            )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
@@ -1588,6 +1657,15 @@ class RenameFileTool:
             )
         except WorkspaceUnavailable:
             raise  # ToolRegistry records the refusal before execution.
+        except _PartialRollbackError as exc:
+            # The refusal left created parent directories behind:
+            # report them as a remaining effect (S5, DOT FINDING
+            # 22:58) instead of pretending the refusal left nothing.
+            return ToolResult.failure(
+                str(exc),
+                meta={"workspace_changed_paths": sorted(exc.remaining)},
+                data={"partial_effect": "rollback", "remaining_paths": sorted(exc.remaining)},
+            )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
@@ -1630,6 +1708,15 @@ class MoveFileTool:
             )
         except WorkspaceUnavailable:
             raise  # ToolRegistry records the refusal before execution.
+        except _PartialRollbackError as exc:
+            # The refusal left created parent directories behind:
+            # report them as a remaining effect (S5, DOT FINDING
+            # 22:58) instead of pretending the refusal left nothing.
+            return ToolResult.failure(
+                str(exc),
+                meta={"workspace_changed_paths": sorted(exc.remaining)},
+                data={"partial_effect": "rollback", "remaining_paths": sorted(exc.remaining)},
+            )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
@@ -1731,6 +1818,15 @@ class ApplyPatchTool:
                 str(exc),
                 meta={"workspace_changed_paths": [exc.rel]},
                 data={"partial_effect": "write", "affected_paths": [exc.rel]},
+            )
+        except _PartialRollbackError as exc:
+            # The refusal left created parent directories behind:
+            # report them as a remaining effect (S5, DOT FINDING
+            # 22:58) instead of pretending the refusal left nothing.
+            return ToolResult.failure(
+                str(exc),
+                meta={"workspace_changed_paths": sorted(exc.remaining)},
+                data={"partial_effect": "rollback", "remaining_paths": sorted(exc.remaining)},
             )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))

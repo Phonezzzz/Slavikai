@@ -85,6 +85,20 @@ class AutoFileEffects:
             and meta.get("reason_code") == WorkspaceFileBudgetExceeded.reason_code
         ):
             return
+        elif name in _WORKSPACE_WRITERS:
+            # A writer failure after execution started is a partial effect
+            # (S5, DOT FINDING 22:58): the handler reports the paths that
+            # actually changed in meta.workspace_changed_paths. Record
+            # them exactly like a success instead of marking the
+            # accounting incomplete — the report is exhaustive for the
+            # operation (the truncated file, the deleted paths, or the
+            # parent dirs a failed rollback left behind). A failure
+            # without a reported path list falls through to paths = None
+            # below and still marks the accounting incomplete. This branch
+            # runs only after the execution_started early return above,
+            # so a pre-execution refusal (no effect, no paths) still
+            # leaves the accounting untouched.
+            paths = meta.get("workspace_changed_paths")
         else:
             paths = None
         if isinstance(paths, list) and all(
