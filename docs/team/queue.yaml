@@ -1,5 +1,5 @@
 version: 2
-revision: 28
+revision: 29
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -341,18 +341,27 @@ tickets:
   refinement: null
   evidence: null
   claim: null
-  blocker: null
+  blocker:
+    reason: 'Q7 reconcile-merge по DEC-GOV-QUEUE-01-001 выполняется отдельным планом: нужен trusted GitHub
+      MERGED/base main, точный merge SHA, ancestor текущего main, объявленный scope против доставленного
+      с проверяемым durable evidence. Сейчас нет ни застрявшего тикета, которому нужен reconcile, ни утверждённого
+      плана на него; контракт требует сначала минимальные реально нужные операции.'
+    gate: утверждённый TD план reconcile-merge с проверкой ancestor и durable evidence
+    unblock: TD публикует план reconcile (условия, evidence-формат, проверка validator/check); затем отдельный
+      implementation-PR добавляет операцию со своим тестом, не расширяя обычную таблицу переходов
+    owner: td
   audit:
     state: none
     report: null
-  note: 'Узкая governance maintenance задача по DEC-GOV-QUEUE-01-001 Q1 (нового epic/ROADMAP scope нет).
-    Сделано и влито PR #247 (main 5d6c3ac0): validated edit/add/worktrees со штатным CAS, whitelist Q3,
-    add в needs_refinement Q4, owner-order worktrees с маркером [QUEUE-WORKTREES]. Остаток: Q7 reconcile-merge
-    отдельным планом (доверенный GitHub MERGED/base main, точный merge SHA, ancestor текущего main, объявленный
-    scope против доставленного) и Q5 — зафиксировать исторический обход rev5→6 в docs/team/QUEUE.md как
-    факт, не легализуя его. Pause/claim/close guards и таблица переходов не расширяются.'
+  note: 'Узкая governance maintenance задача по DEC-GOV-QUEUE-01-001 Q1. Доведено и влито: Q3/Q4/worktrees
+    — PR #247 MERGED (main 5d6c3ac0): validated edit/add/worktrees со штатным CAS, whitelist Q3, add в
+    needs_refinement Q4, owner-order worktrees с маркером [QUEUE-WORKTREES]; Q5 — PR #248 MERGED (main
+    e5085252): исторический обход rev5→6 зафиксирован в docs/team/QUEUE.md §13 как факт (оба перехода
+    blocked→done и in_review→needs_refinement недопустимы таблицей и сейчас), без легализации. Q7 reconcile-merge
+    контракт относит к отдельному плану и требует минимальных нужных операций, поэтому в этом тикете не
+    реализуется — см. blocker. Pause/claim/close guards и ALLOWED_TRANSITIONS не расширялись.'
   updated_by: buffy
-  updated_at: '2026-12-07T22:48:07.188498+00:00'
+  updated_at: '2026-12-07T23:15:58.494319+00:00'
 mode_order:
   url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/229
   author: Phonezzzz
