@@ -1,5 +1,5 @@
 version: 2
-revision: 26
+revision: 27
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -317,6 +317,33 @@ tickets:
     (GOV-QUEUE-01 §12 Q3, владелец Muse).'
   updated_by: buffy
   updated_at: '2026-12-07T20:58:16.600600+00:00'
+- id: GOV-QUEUE-01
+  title: 'Governance maintenance: validated queue operations'
+  epic: E03
+  stream: A
+  status: needs_refinement
+  priority: 5
+  depends_on: []
+  scope: []
+  worktree: null
+  branch: null
+  pr: null
+  merged_sha: null
+  refinement: null
+  evidence: null
+  claim: null
+  blocker: null
+  audit:
+    state: none
+    report: null
+  note: 'Узкая governance maintenance задача по DEC-GOV-QUEUE-01-001 Q1 (нового epic/ROADMAP scope нет).
+    Сделано и влито PR #247 (main 5d6c3ac0): validated edit/add/worktrees со штатным CAS, whitelist Q3,
+    add в needs_refinement Q4, owner-order worktrees с маркером [QUEUE-WORKTREES]. Остаток: Q7 reconcile-merge
+    отдельным планом (доверенный GitHub MERGED/base main, точный merge SHA, ancestor текущего main, объявленный
+    scope против доставленного) и Q5 — зафиксировать исторический обход rev5→6 в docs/team/QUEUE.md как
+    факт, не легализуя его. Pause/claim/close guards и таблица переходов не расширяются.'
+  updated_by: buffy
+  updated_at: '2026-12-07T22:48:07.188498+00:00'
 mode_order:
   url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/229
   author: Phonezzzz
