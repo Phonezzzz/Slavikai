@@ -10,6 +10,7 @@ and is not part of the file scope.
 
 from __future__ import annotations
 
+import errno
 import os
 from contextlib import nullcontext
 from pathlib import Path
@@ -1798,9 +1799,10 @@ def test_rename_to_missing_parent_refuses_raced_destination(monkeypatch, tmp_pat
     # Same race, but the destination parent does not exist yet: our own
     # mkdir creates it before the rename, and the concurrent actor
     # creates the destination inside it. The rename still refuses and
-    # the raced-in file keeps its content; the freshly created parent
-    # directory may remain (documented residual, §12.15) — it holds only
-    # the raced-in file and is inside the root.
+    # the raced-in file keeps its content; the created parent remains
+    # only because it now holds the raced-in file — the rollback
+    # (``_remove_created_dirs``) removes only empty directories, so a
+    # populated one is left alone (S5, DOT FINDING 22:11).
     workspace, access = _make_workspace(tmp_path)
     registry = _registry(tmp_path)
     gateway = _gateway(registry, access=access)
@@ -1908,6 +1910,172 @@ def test_create_new_file_with_exclusive_open_still_works(tmp_path: Path) -> None
         )
     assert result.ok, result.error
     assert (workspace.root / "new.txt").read_text() == "created\n"
+
+
+# --- S5 refusal without changes (DOT FINDING 22:11): the no-overwrite
+# --- fix made the operation itself refuse, but a refusal could still
+# --- leave a partial effect behind: the rename created the destination
+# --- parent before the renameat2, the writer created the parents before
+# --- the open, a failed write left a truncated file, and a failed
+# --- recursive delete left removed entries unreported. A refusal now
+# --- either leaves the tree exactly as before (created parents are
+# --- rolled back) or reports the actual partial effect in the result
+# --- (data + meta), so the revision accounts for it. ---
+
+
+def test_rename_refusal_rolls_back_created_parent(monkeypatch, tmp_path: Path) -> None:
+    # The destination parent does not exist: our own mkdir creates it,
+    # then the rename itself fails. On the unfixed code the created
+    # parent stays behind; on the fixed code the refusal rolls it back
+    # and the tree is exactly as before.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "src.txt").write_text("source\n")
+    before = _tree_snapshot(workspace.root)
+    from tools import workspace_tools as wt
+
+    calls = {"n": 0}
+
+    def failing_rename(src_dir_fd, src_name, dst_dir_fd, dst_name):
+        calls["n"] += 1
+        raise OSError(errno.ENOSYS, "Function not implemented")
+
+    monkeypatch.setattr(wt, "_rename_noreplace", failing_rename)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_rename", {"old_path": "src.txt", "new_path": "dest/moved.txt"})
+        )
+    assert not result.ok
+    assert calls["n"] == 1, "the rename must have been attempted"
+    assert _tree_snapshot(workspace.root) == before
+
+
+def test_write_refusal_rolls_back_created_parent(monkeypatch, tmp_path: Path) -> None:
+    # The parents do not exist: the first open fails with
+    # FileNotFoundError, the parents are created, and the retry open
+    # fails. On the unfixed code the parents are created before the
+    # (only) open, so the refusal leaves them behind; on the fixed code
+    # the refusal rolls them back and the tree is exactly as before.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "keep.txt").write_text("keep\n")
+    before = _tree_snapshot(workspace.root)
+    from tools import workspace_tools as wt
+
+    orig_open = wt._PinnedWorkspace.open_for_write
+
+    def failing_open(self, rel, **kwargs):
+        if (workspace.root / rel.parent).exists():
+            raise PermissionError("simulated open failure after parent creation")
+        return orig_open(self, rel, **kwargs)
+
+    monkeypatch.setattr(wt._PinnedWorkspace, "open_for_write", failing_open)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "a/b/c.txt", "content": "x\n"})
+        )
+    assert not result.ok
+    assert "simulated open failure" in (result.error or "")
+    assert _tree_snapshot(workspace.root) == before
+
+
+def test_mkdir_partial_failure_rolls_back_created_parents(monkeypatch, tmp_path: Path) -> None:
+    # The parent creation itself fails partway: the first component is
+    # created, the second mkdir fails. On the unfixed code the first
+    # component stays behind; on the fixed code the creation rolls it
+    # back and the tree is exactly as before.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "keep.txt").write_text("keep\n")
+    before = _tree_snapshot(workspace.root)
+    orig_mkdir = os.mkdir
+    calls = {"n": 0}
+
+    def failing_mkdir(path, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise PermissionError("simulated mkdir failure")
+        return orig_mkdir(path, *args, **kwargs)
+
+    # Installed after setup: Path.mkdir above uses os.mkdir too.
+    monkeypatch.setattr(os, "mkdir", failing_mkdir)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "x/y/z.txt", "content": "x\n"})
+        )
+    assert not result.ok
+    assert calls["n"] == 2, "the second mkdir must have been attempted"
+    assert _tree_snapshot(workspace.root) == before
+
+
+def test_delete_partial_reports_deleted_paths(monkeypatch, tmp_path: Path) -> None:
+    # A recursive delete removes one entry and then fails. The failure
+    # must report exactly which paths were actually deleted (and the
+    # revision must account for them), instead of pretending nothing
+    # happened. The removed set is compared as a set: scandir order is
+    # not deterministic.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    tree = workspace.root / "tree"
+    tree.mkdir()
+    (tree / "a.txt").write_text("a\n")
+    (tree / "b.txt").write_text("b\n")
+    (tree / "c.txt").write_text("c\n")
+    before = _tree_snapshot(workspace.root)
+    orig_unlink = os.unlink
+    calls = {"n": 0}
+
+    def failing_unlink(path, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(errno.EIO, "simulated unlink failure")
+        return orig_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", failing_unlink)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_delete", {"path": "tree", "recursive": True}))
+    assert not result.ok
+    assert calls["n"] == 2, "the second unlink must have been attempted"
+    assert result.data.get("partial_effect") == "delete"
+    deleted = result.data.get("deleted_paths")
+    assert isinstance(deleted, list) and deleted
+    after = _tree_snapshot(workspace.root)
+    gone = set(before) - set(after)
+    assert set(deleted) == gone, "reported deletions must match the actual effect"
+    assert set((result.meta or {}).get("workspace_changed_paths", [])) == gone
+    assert (workspace.root / "tree").is_dir(), "the directory itself must remain"
+
+
+def test_write_partial_reports_truncated_file(monkeypatch, tmp_path: Path) -> None:
+    # The write truncates the file and then fails (disk full). The
+    # failure must report the truncated file as the actual effect,
+    # instead of pretending nothing happened.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    target = workspace.root / "note.txt"
+    target.write_text("original\n")
+    orig_fdopen = os.fdopen
+
+    def failing_fdopen(fd, mode="r", *args, **kwargs):
+        if mode == "w":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_fdopen(fd, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "note.txt", "content": "replacement\n"})
+        )
+    assert not result.ok
+    assert result.data.get("partial_effect") == "write"
+    assert result.data.get("affected_paths") == ["note.txt"]
+    assert (result.meta or {}).get("workspace_changed_paths") == ["note.txt"]
+    assert target.read_text() == "", "the file was truncated before the write failed"
 
 
 # --- S6: publication is atomic and verifies the principal --------------------

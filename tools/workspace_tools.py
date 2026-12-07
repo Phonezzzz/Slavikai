@@ -125,6 +125,37 @@ _MAX_SYMLINK_DEPTH = 40  # kernel MAXSYMLINKS bound: a symlink loop ends in ELOO
 _RENAME_NOREPLACE: Final = 1  # renameat2(2) flag: refuse when the destination exists.
 
 
+class _PartialWriteError(OSError):
+    """A write that failed after the first effect (truncation).
+
+    Raised by ``_write_text_file`` when the file was already truncated
+    (``os.ftruncate`` succeeded) and the subsequent write failed (for
+    example, disk full): the file on disk is truncated or partially
+    written, and the failure result must report that actual effect
+    instead of pretending nothing happened (S5, DOT FINDING 22:11 —
+    audit of mutations after the first effect). Carries ``rel``, the
+    root-relative path of the partially written file.
+    """
+
+    def __init__(self, rel: str, message: str) -> None:
+        super().__init__(message)
+        self.rel = rel
+
+
+class _PartialDeleteError(OSError):
+    """A recursive delete that failed after removing some entries.
+
+    Raised by ``_PinnedWorkspace.delete`` when ``_rmtree_pinned``
+    removed some entries and then failed: the failure result must
+    report which paths were actually deleted (S5, DOT FINDING 22:11).
+    Carries ``deleted``, the root-relative paths actually removed.
+    """
+
+    def __init__(self, deleted: list[str], message: str) -> None:
+        super().__init__(message)
+        self.deleted = deleted
+
+
 def _rename_noreplace(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name: str) -> None:
     """Atomically rename ``src_name`` to ``dst_name`` without overwriting.
 
@@ -350,10 +381,12 @@ class _PinnedWorkspace:
         finally:
             os.close(parent_fd)
 
-    def ensure_parent_dirs(self, rel: Path) -> Path:
+    def ensure_parent_dirs(self, rel: Path) -> tuple[Path, list[Path]]:
         """Create the parent directories of root-relative ``rel`` via pinned fds.
 
-        Returns the resolved root-relative path of the parent directory.
+        Returns ``(resolved, created)``: the resolved root-relative path
+        of the parent directory and the root-relative paths actually
+        created by this call (empty when every parent already existed).
         Each missing component is created with ``os.mkdir`` relative to
         the pinned parent fd, then opened and fstat-checked (directory
         only) before descending. A symlink component is resolved by
@@ -362,22 +395,60 @@ class _PinnedWorkspace:
         pinned root: the walk starts at the pinned root fd, and a target
         escaping the root is rejected before any creation under it. The
         creation happens one component at a time, so a refusal at a
-        symlink leaves no created folder behind it. Raises
-        FileNotFoundError when a component cannot be created, ValueError
-        when a symlink target escapes the root or loops, or a component
-        is not a directory, NotADirectoryError when a non-final
-        component is not a directory.
+        symlink leaves no created folder behind it. When the creation
+        itself fails partway (S5, DOT FINDING 22:11), the components
+        created so far are rolled back (``_remove_created_dirs``) before
+        the error propagates, so the caller never sees a partial
+        creation it did not ask for. Raises FileNotFoundError when a
+        component cannot be created, ValueError when a symlink target
+        escapes the root or loops, or a component is not a directory,
+        NotADirectoryError when a non-final component is not a directory.
         """
         parts = [part for part in rel.parts if part not in ("", ".")]
         if not parts:
             raise ValueError("Запись в корень рабочей директории запрещена.")
         if len(parts) == 1:
-            return Path(".")
-        fd, resolved = self._mkdir_parts(
-            parts[:-1], parent_fd=self.fd, parent_rel=Path("."), depth=0
-        )
+            return Path("."), []
+        created: list[Path] = []
+        try:
+            fd, resolved = self._mkdir_parts(
+                parts[:-1], parent_fd=self.fd, parent_rel=Path("."), depth=0, created=created
+            )
+        except Exception:
+            self._remove_created_dirs(created)
+            raise
         os.close(fd)
-        return resolved
+        return resolved, created
+
+    def _remove_created_dirs(self, created: list[Path]) -> None:
+        """Best-effort rollback of directories created by ``_mkdir_parts``.
+
+        Removes the created directories deepest first with ``os.rmdir``
+        relative to a pinned parent fd. ``rmdir`` only removes empty
+        directories, so a directory a concurrent actor has since
+        populated is left alone — removing it would destroy the actor's
+        file, and leaving it is the correct outcome (the refusal then
+        reports a directory that holds another actor's file, not an
+        empty folder we made). Failures are ignored: the rollback is
+        best-effort, and a directory that is already gone or not empty
+        is not an error. Never raises, so it cannot mask the refusal
+        it is cleaning up after.
+        """
+        for rel in sorted(created, key=lambda p: len(p.parts), reverse=True):
+            parts = [part for part in rel.parts if part not in ("", ".")]
+            if not parts:
+                continue
+            parent_rel = Path(*parts[:-1]) if len(parts) > 1 else Path(".")
+            try:
+                parent_fd, _parent_resolved = self.open(parent_rel)
+            except Exception:  # noqa: BLE001 - best-effort rollback
+                continue
+            try:
+                os.rmdir(parts[-1], dir_fd=parent_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(parent_fd)
 
     def _mkdir_parts(
         self,
@@ -386,6 +457,7 @@ class _PinnedWorkspace:
         parent_fd: int,
         parent_rel: Path,
         depth: int,
+        created: list[Path],
     ) -> tuple[int, Path]:
         """Walk ``parts`` from a pinned parent fd, creating missing directories.
 
@@ -398,8 +470,12 @@ class _PinnedWorkspace:
         descended into. A symlink component is resolved by readlink plus
         a walk from the pinned root fd (``_mkdir_follow_link``), so a
         link swapped after the path check cannot redirect the creation
-        outside the pinned root. Returns ``(fd, resolved_rel)`` for the
-        final component; the caller owns the fd.
+        outside the pinned root. Every component actually created by
+        this walk is appended to ``created`` (root-relative resolved
+        paths); the caller owns the rollback (``_remove_created_dirs``)
+        when the operation that needed the parents is refused
+        afterwards. Returns ``(fd, resolved_rel)`` for the final
+        component; the caller owns the fd.
         """
         if not parts:
             return os.dup(parent_fd), parent_rel
@@ -423,12 +499,22 @@ class _PinnedWorkspace:
                 os.mkdir(part, 0o777, dir_fd=parent_fd)
             except FileExistsError:
                 pass
+            else:
+                # Created by this walk (a concurrent creator's
+                # FileExistsError above is not ours): record it so the
+                # caller can roll it back on a later refusal (S5, DOT
+                # FINDING 22:11).
+                created.append(parent_rel / part)
             try:
                 fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
             except OSError as exc:
-                return self._mkdir_follow_link(part, parent_fd, parent_rel, rest, depth, exc)
+                return self._mkdir_follow_link(
+                    part, parent_fd, parent_rel, rest, depth, exc, created=created
+                )
         except OSError as exc:
-            return self._mkdir_follow_link(part, parent_fd, parent_rel, rest, depth, exc)
+            return self._mkdir_follow_link(
+                part, parent_fd, parent_rel, rest, depth, exc, created=created
+            )
         # Metadata check, separate from the open, on the actually
         # obtained descriptor: only a directory may be descended into.
         mode = os.fstat(fd).st_mode
@@ -438,7 +524,9 @@ class _PinnedWorkspace:
         if not rest:
             return fd, parent_rel / part
         try:
-            return self._mkdir_parts(rest, parent_fd=fd, parent_rel=parent_rel / part, depth=depth)
+            return self._mkdir_parts(
+                rest, parent_fd=fd, parent_rel=parent_rel / part, depth=depth, created=created
+            )
         finally:
             os.close(fd)
 
@@ -450,6 +538,7 @@ class _PinnedWorkspace:
         rest: list[str],
         depth: int,
         exc: OSError,
+        created: list[Path],
     ) -> tuple[int, Path]:
         """Resolve a symlink component (refused by O_NOFOLLOW) via the pinned root.
 
@@ -458,9 +547,11 @@ class _PinnedWorkspace:
         target escaping the root is rejected before any creation under
         it; the continuation for ``rest`` uses the mkdir walk, so missing
         components under the resolved target are created pinned as well.
-        Raises the original ``exc`` when the component is not a symlink,
-        ValueError when the target escapes the root or loops.
-        Returns ``(fd, resolved_rel)``; the caller owns the fd.
+        Components created under the resolved target are appended to
+        ``created`` (see ``_mkdir_parts``). Raises the original ``exc``
+        when the component is not a symlink, ValueError when the target
+        escapes the root or loops. Returns ``(fd, resolved_rel)``; the
+        caller owns the fd.
         """
         try:
             target = os.readlink(part, dir_fd=parent_fd)
@@ -481,7 +572,11 @@ class _PinnedWorkspace:
             if not stat.S_ISDIR(os.fstat(target_fd).st_mode):
                 raise NotADirectoryError(f"Не директория: {target_resolved}")
             return self._mkdir_parts(
-                rest, parent_fd=target_fd, parent_rel=target_resolved, depth=depth + 1
+                rest,
+                parent_fd=target_fd,
+                parent_rel=target_resolved,
+                depth=depth + 1,
+                created=created,
             )
         finally:
             os.close(target_fd)
@@ -501,7 +596,11 @@ class _PinnedWorkspace:
         destination parent is created (pinned) only when it does not
         exist yet — and hence the destination cannot exist at that
         moment — so a refusal before the creation leaves no created
-        folder behind. Returns True when the renamed entry is a
+        folder behind. A refusal after the creation (the destination
+        appeared concurrently, or the rename itself failed) rolls the
+        created parent folders back (``_remove_created_dirs``, S5, DOT
+        FINDING 22:11), so the refusal leaves the tree as it was.
+        Returns True when the renamed entry is a
         directory, determined by ``os.stat`` on the source name via the
         pinned source parent fd immediately before the rename — the type
         is fixed at effect time. Raises
@@ -528,6 +627,11 @@ class _PinnedWorkspace:
                 raise FileNotFoundError(f"Исходный путь не найден: {src_rel}") from None
             # Open the destination parent without creating it yet: the
             # destination cannot exist when its parent does not exist.
+            # ``created`` tracks the parent folders this rename creates
+            # (if any): every refusal after the creation rolls them back
+            # (S5, DOT FINDING 22:11), so the refusal leaves the tree
+            # as it was.
+            created: list[Path] = []
             try:
                 dst_parent_fd, _dst_resolved = self.open(dst_parent_rel)
             except FileNotFoundError:
@@ -538,9 +642,17 @@ class _PinnedWorkspace:
                 if not dst_parent_parts:
                     dst_parent_fd, _dst_resolved = os.dup(self.fd), Path(".")
                 else:
-                    dst_parent_fd, _dst_resolved = self._mkdir_parts(
-                        dst_parent_parts, parent_fd=self.fd, parent_rel=Path("."), depth=0
-                    )
+                    try:
+                        dst_parent_fd, _dst_resolved = self._mkdir_parts(
+                            dst_parent_parts,
+                            parent_fd=self.fd,
+                            parent_rel=Path("."),
+                            depth=0,
+                            created=created,
+                        )
+                    except Exception:
+                        self._remove_created_dirs(created)
+                        raise
             try:
                 # Early refusal with a clear message when the destination
                 # already exists. This check is NOT the no-overwrite
@@ -562,6 +674,12 @@ class _PinnedWorkspace:
                         # refuse, do not overwrite.
                         raise FileExistsError(f"Целевой путь уже существует: {dst_rel}") from None
                     raise
+            except Exception:
+                # A refusal after the parent creation (destination
+                # raced in, or the rename failed): roll the created
+                # parent folders back before reporting the refusal.
+                self._remove_created_dirs(created)
+                raise
             finally:
                 os.close(dst_parent_fd)
             return is_dir
@@ -596,13 +714,28 @@ class _PinnedWorkspace:
             if stat.S_ISDIR(mode):
                 if not recursive:
                     raise ValueError("Удаление директории требует recursive=true.")
-                self._rmtree_pinned(parent_fd, name)
+                deleted: list[str] = []
+                try:
+                    self._rmtree_pinned(parent_fd, name, base_rel=rel, deleted=deleted)
+                except OSError as exc:
+                    # A partial delete (S5, DOT FINDING 22:11): some
+                    # entries were already removed, and the failure
+                    # must report exactly which ones instead of
+                    # pretending nothing happened. With nothing removed
+                    # it is a plain refusal: re-raise the original.
+                    if deleted:
+                        raise _PartialDeleteError(
+                            deleted, f"Удаление частично выполнено: {rel} ({exc})"
+                        ) from exc
+                    raise
             else:
                 os.unlink(name, dir_fd=parent_fd)
         finally:
             os.close(parent_fd)
 
-    def _rmtree_pinned(self, parent_fd: int, name: str) -> None:
+    def _rmtree_pinned(
+        self, parent_fd: int, name: str, *, base_rel: Path, deleted: list[str]
+    ) -> None:
         """Recursively delete directory ``name`` relative to pinned ``parent_fd``.
 
         Walks the directory via ``os.scandir`` on a pinned directory fd
@@ -610,22 +743,31 @@ class _PinnedWorkspace:
         symlink is unlinked, never followed. A directory entry is
         recursed into and removed with ``os.rmdir``. The directory
         itself is removed with ``os.rmdir`` relative to ``parent_fd``
-        after its contents. Raises OSError on failure; a partial delete
-        may leave entries behind (the same as ``shutil.rmtree`` on
-        error). A very deep tree may hit the Python recursion limit
-        (the same bound as the budget subtree walk).
+        after its contents. Every entry actually removed is appended to
+        ``deleted`` (root-relative paths, children before their parent),
+        so the caller can report the actual partial effect when the
+        walk fails partway (S5, DOT FINDING 22:11) instead of
+        pretending nothing happened. Raises OSError on failure; a
+        partial delete may leave entries behind (the same as
+        ``shutil.rmtree`` on error). A very deep tree may hit the
+        Python recursion limit (the same bound as the budget subtree
+        walk).
         """
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
         try:
             with os.scandir(fd) as entries:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
-                        self._rmtree_pinned(fd, entry.name)
+                        self._rmtree_pinned(
+                            fd, entry.name, base_rel=base_rel / entry.name, deleted=deleted
+                        )
                     else:
                         os.unlink(entry.name, dir_fd=fd)
+                        deleted.append((base_rel / entry.name).as_posix())
         finally:
             os.close(fd)
         os.rmdir(name, dir_fd=parent_fd)
+        deleted.append(base_rel.as_posix())
 
     def _open_parts(
         self,
@@ -856,13 +998,20 @@ def _write_text_file(path: Path, content: str, *, create: bool, exclusive: bool 
     truncation, and of a hang is guaranteed.
 
     Parent directories are created through the pinned root as well (DOT
-    FINDING 20:44): when ``create`` is True, ``ensure_parent_dirs``
-    creates the missing parents one component at a time via pinned fds,
-    so a parent link swapped after the path check cannot redirect the
-    creation outside the root, and a refusal at a symlink leaves no
-    created folder behind it. When ``create`` is False the parent must
-    already exist (the file was just read pinned); no directory is
-    created.
+    FINDING 20:44): when ``create`` is True, the missing parents are
+    created one component at a time via pinned fds — but only after the
+    write open itself fails with FileNotFoundError (S5, DOT FINDING
+    22:11): a refusal that does not need a parent (EEXIST, a special
+    file, a permission error) never creates anything, and a refusal
+    after the creation rolls the created parents back
+    (``_remove_created_dirs``), so the refusal leaves the tree as it
+    was. A parent link swapped after the path check cannot redirect
+    the creation outside the root, and a refusal at a symlink leaves
+    no created folder behind it. When ``create`` is False the parent
+    must already exist (the file was just read pinned); no directory
+    is created. If the write itself fails after the truncation (S5,
+    DOT FINDING 22:11), ``_PartialWriteError`` reports the truncated
+    file, so the failure result accounts for the actual effect.
 
     When ``create`` and ``exclusive`` are both true, the open uses
     ``O_CREAT | O_EXCL`` (S5, DOT FINDING 21:27): a file that appeared
@@ -874,13 +1023,42 @@ def _write_text_file(path: Path, content: str, *, create: bool, exclusive: bool 
     root = get_workspace_root()
     rel = path.relative_to(root)
     with _PinnedWorkspace(root) as pinned:
-        if create:
-            pinned.ensure_parent_dirs(rel)
-        fd, _resolved_rel = pinned.open_for_write(rel, create=create, exclusive=exclusive)
+        # Open first, create parents only on FileNotFoundError (S5, DOT
+        # FINDING 22:11): a refusal that does not need a parent (EEXIST,
+        # a special file, a permission error) must not leave created
+        # folders behind. The open creates nothing on failure (O_CREAT
+        # creates only a regular file, which passes the fstat check), so
+        # retrying after the parent creation is safe.
+        created: list[Path] = []
+        try:
+            if create:
+                try:
+                    fd, _resolved_rel = pinned.open_for_write(rel, create=True, exclusive=exclusive)
+                except FileNotFoundError:
+                    _resolved, created = pinned.ensure_parent_dirs(rel)
+                    fd, _resolved_rel = pinned.open_for_write(rel, create=True, exclusive=exclusive)
+            else:
+                fd, _resolved_rel = pinned.open_for_write(rel, create=False, exclusive=False)
+        except Exception:
+            # A refusal after the parent creation (the retry open
+            # failed): roll the created parents back before reporting.
+            pinned._remove_created_dirs(created)
+            raise
+        truncated = False
         try:
             os.ftruncate(fd, 0)
+            truncated = True
             with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as handle:
                 handle.write(content)
+        except Exception as exc:
+            # The file is already truncated (or partially written): the
+            # failure must report that actual effect (S5, DOT FINDING
+            # 22:11) instead of pretending nothing happened.
+            if truncated:
+                raise _PartialWriteError(
+                    rel.as_posix(), f"Запись частично выполнена: {rel} ({exc})"
+                ) from exc
+            raise
         finally:
             os.close(fd)
 
@@ -1281,6 +1459,15 @@ class WriteFileTool:
             )
         except WorkspaceUnavailable:
             raise  # ToolRegistry records the refusal before execution.
+        except _PartialWriteError as exc:
+            # The file was truncated (or partially written) before the
+            # write failed: report the actual effect (S5, DOT FINDING
+            # 22:11) instead of pretending nothing happened.
+            return ToolResult.failure(
+                str(exc),
+                meta={"workspace_changed_paths": [exc.rel]},
+                data={"partial_effect": "write", "affected_paths": [exc.rel]},
+            )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
@@ -1324,6 +1511,15 @@ class CreateFileTool:
             )
         except WorkspaceUnavailable:
             raise  # ToolRegistry records the refusal before execution.
+        except _PartialWriteError as exc:
+            # The file was truncated (or partially written) before the
+            # write failed: report the actual effect (S5, DOT FINDING
+            # 22:11) instead of pretending nothing happened.
+            return ToolResult.failure(
+                str(exc),
+                meta={"workspace_changed_paths": [exc.rel]},
+                data={"partial_effect": "write", "affected_paths": [exc.rel]},
+            )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
@@ -1450,6 +1646,15 @@ class DeleteFileTool:
             return ToolResult.success({"output": "Удалено.", "path": str(target)}, meta=effects)
         except WorkspaceUnavailable:
             raise  # ToolRegistry records the refusal before execution.
+        except _PartialDeleteError as exc:
+            # Some entries were already removed before the delete
+            # failed: report exactly which ones (S5, DOT FINDING
+            # 22:11) instead of pretending nothing happened.
+            return ToolResult.failure(
+                str(exc),
+                meta={"workspace_changed_paths": sorted(exc.deleted)},
+                data={"partial_effect": "delete", "deleted_paths": sorted(exc.deleted)},
+            )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
@@ -1501,6 +1706,15 @@ class ApplyPatchTool:
             )
         except WorkspaceUnavailable:
             raise  # ToolRegistry records the refusal before execution.
+        except _PartialWriteError as exc:
+            # The file was truncated (or partially written) before the
+            # write failed: report the actual effect (S5, DOT FINDING
+            # 22:11) instead of pretending nothing happened.
+            return ToolResult.failure(
+                str(exc),
+                meta={"workspace_changed_paths": [exc.rel]},
+                data={"partial_effect": "write", "affected_paths": [exc.rel]},
+            )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
 
