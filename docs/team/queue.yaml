@@ -1,5 +1,5 @@
 version: 2
-revision: 17
+revision: 18
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -148,11 +148,12 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Пакет опубликован (PR #227, main 8a94616): аудит T11, acceptance, зависимости и границы. READY
-    не выставляется: T11 идёт шагом 7 после E03-T10, а PR #213 остаётся blocked (review-гейт с двумя P2
-    Greptile + A14/PD-002).'
+  note: 'Пакет синхронизирован с DEC-E03-T11-ARCH-001 (все Q1-Q5 закрыты) и влит: PR #237 MERGED, main
+    290c90d; A14/PD-002 помечены решёнными Owner. READY не выставлен: полная acceptance T11 идёт после
+    T10, а Slavikai-rebuild занят T10; offline-проверки по DEC-E03-T11-ARCH-001 Q4 допустимы параллельно
+    без занятия этого worktree.'
   updated_by: buffy
-  updated_at: '2026-12-07T08:37:24.991568+00:00'
+  updated_at: '2026-12-07T18:36:59.652779+00:00'
 - id: E04-T02
   title: 'Workspace Executor: T02 после архитектурного выбора rootless Podman'
   epic: E04
