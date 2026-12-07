@@ -3,7 +3,7 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 23
+**Режим:** ACTIVE · ревизия 24
 **Очередь сверена:** 2026-12-07 · buffy
 
 ### Активная работа (1)
@@ -19,13 +19,13 @@
 
 ### Ожидают пакета или решения (6)
 - **E05-T02** — Принят как срез; остальной scope требует пакета и проверки зависимостей.
-- **E04-T03** — Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6 присутствует в коде PR #234 (HEAD 1741079, CI x2 success) и покрыт tests/test_canonical_workspace.py, но не влит и не принят: security escape через rename/delete закрыт в a541b454 закреплёнными дескрипторами (14 тестов, negative control на 34bf4f7); остаются открытыми P1 read/write на 'link/../', права на родителя при записи, лимиты обхода workspace_search, формулировка §12.14 и high-находка независимого review (exclusive не проверяется после резолва симлинка, tools/workspace_tools.py:320). READY не выставлен: непринятый срез не удовлетворяет DEC-E04-T03-DEP-001/DEP-002; снятие blocker и ready требуют штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
-  - Блокер: Срез S1-S6 не подтверждён на main: он есть только в PR #234 (HEAD 1741079, CI x2 success), PR не влит. Review на 1741079 оставил 7 незакрытых тредов и high-находку: exclusive не проверяется после os.readlink в _open_write_final, из-за чего overwrite=false обходится через симлинк
-  - Гейт: merge PR #234 с закрытыми P1/P2 и high-находкой + независимый review на точном HEAD
-  - Снять: Muse закрывает exclusive-фикс, P1 read/write, права на родителя, лимиты поиска и формулировку §12.14; после merge #234 прогнать S1-S6 на merge-SHA и опубликовать evidence; снятие blocker и ready — только операцией edit (GOV-QUEUE-01 §12 Q3)
+- **E04-T03** — Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6 есть в коде PR #234 (HEAD a8ee3a9, CI x2 success), но не влит и не принят: security escape rename/delete закрыт в a541b454 (pinned fds, 14 тестов, negative control на 34bf4f7); обход overwrite=false через симлинк в _open_write_final не закрыт (воспроизведено), открыты треды P1 read/write, права на родителя, лимиты workspace_search и формулировка §12.14. READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready требует операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
+  - Блокер: HEAD a8ee3a9: CI x2 success, но независимого review на этом SHA нет (последний — Gemini на 1741079), 8 unresolved-тредов; обход overwrite=false через симлинк не закрыт — воспроизведено на коде: open_for_write(exclusive=True) по in-root ссылке на отсутствующую цель открывается и создаёт файл, _open_write_final не проверяет exclusive после readlink
+  - Гейт: новый HEAD с exclusive-отказом после readlink и регрессией, закрытыми остальными тредами, CI x2 и одним независимым review на этом HEAD
+  - Снять: Muse: guard после readlink + тест (FileExistsError, цель не создана) и остальные треды; после merge #234 прогнать S1-S6 на merge-SHA, затем снять blocker и ready операцией edit (GOV-QUEUE-01 §12 Q3)
   - Решает: muse
 - **E03-T11** — Пакет синхронизирован с DEC-E03-T11-ARCH-001 (все Q1-Q5 закрыты) и влит: PR #237 MERGED, main 290c90d; шапка приведена к текущему режиму (PR #242 MERGED 38378dd); A14/PD-002 решены Owner. READY не выставлен: полная acceptance T11 идёт после T10, а Slavikai-rebuild занят T10; offline-проверки по ARCH-001 Q4 допустимы параллельно. ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
-- **E05-T04** — Пакет полон и синхронизирован с DEC-E05-T04-DEP-001 (ребро E05-T03 снято, rev 20 f1bfd38) и DEC-E05-T04-ARCH-001 Q1-Q4 (PR #242 MERGED 38378dd): один durable authority в TaskRunStore, версионированный bounded continuation record без pickle/секретов, retention по storage contract без нового GC, policy hash по canonical JSON RunPolicy с fail-closed mismatch. READY не выставлен: конкретный scope сверяется при старте по пакету; ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
+- **E05-T04** — Пакет полон и синхронизирован с DEC-E05-T04-DEP-001 (ребро E05-T03 снято, rev 20 f1bfd38) и DEC-E05-T04-ARCH-001 Q1-Q4 (PR #242 MERGED 38378dd): один durable authority в TaskRunStore, версионированный bounded continuation record без pickle/секретов, retention по storage contract без нового GC, policy hash по canonical JSON RunPolicy с fail-closed mismatch. READY не выставлен: конкретный scope сверяется при старте по пакету; ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse). Проверка зависимостей для READY выполнена: жёстких depends_on нет, E05-T01 DONE, пакет и решения ARCH-001 закрыты — тикет готов к ready, но перевод заблокирован отсутствием операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
 - **E04-T04** — Полный пакет опубликован (PR #223, main 23f2eae): состояния health, is_available, открытые вопросы, acceptance и тесты восстановлены. depends_on E04-T03 остаётся needs_refinement. Перевод в ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
 - **E04-T05** — Полный пакет опубликован (PR #223, main 23f2eae): контракт poll/log/kill, стабильный ID, персистенция, правило «исчезнувший процесс не живой», acceptance и тесты; решения TD Q2-Q7 зафиксированы в §12.1. depends_on E04-T03/E04-T04 остаются needs_refinement. Перевод в ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
 

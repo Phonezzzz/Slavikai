@@ -1,5 +1,5 @@
 version: 2
-revision: 23
+revision: 24
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -213,9 +213,11 @@ tickets:
     Q1-Q4 (PR #242 MERGED 38378dd): один durable authority в TaskRunStore, версионированный bounded continuation
     record без pickle/секретов, retention по storage contract без нового GC, policy hash по canonical
     JSON RunPolicy с fail-closed mismatch. READY не выставлен: конкретный scope сверяется при старте по
-    пакету; ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).'
+    пакету; ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse). Проверка зависимостей
+    для READY выполнена: жёстких depends_on нет, E05-T01 DONE, пакет и решения ARCH-001 закрыты — тикет
+    готов к ready, но перевод заблокирован отсутствием операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).'
   updated_by: buffy
-  updated_at: '2026-12-07T20:58:13.600600+00:00'
+  updated_at: '2026-12-07T21:20:10.463673+00:00'
 - id: E04-T03
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
@@ -231,27 +233,27 @@ tickets:
   evidence: null
   claim: null
   blocker:
-    reason: 'Срез S1-S6 не подтверждён на main: он есть только в PR #234 (HEAD 1741079, CI x2 success),
-      PR не влит. Review на 1741079 оставил 7 незакрытых тредов и high-находку: exclusive не проверяется
-      после os.readlink в _open_write_final, из-за чего overwrite=false обходится через симлинк.'
-    gate: 'merge PR #234 с закрытыми P1/P2 и high-находкой + независимый review на точном HEAD'
-    unblock: 'Muse закрывает exclusive-фикс, P1 read/write, права на родителя, лимиты поиска и формулировку
-      §12.14; после merge #234 прогнать S1-S6 на merge-SHA и опубликовать evidence; снятие blocker и ready
-      — только операцией edit (GOV-QUEUE-01 §12 Q3)'
+    reason: 'HEAD a8ee3a9: CI x2 success, но независимого review на этом SHA нет (последний — Gemini на
+      1741079), 8 unresolved-тредов; обход overwrite=false через симлинк не закрыт — воспроизведено на
+      коде: open_for_write(exclusive=True) по in-root ссылке на отсутствующую цель открывается и создаёт
+      файл, _open_write_final не проверяет exclusive после readlink.'
+    gate: новый HEAD с exclusive-отказом после readlink и регрессией, закрытыми остальными тредами, CI
+      x2 и одним независимым review на этом HEAD
+    unblock: 'Muse: guard после readlink + тест (FileExistsError, цель не создана) и остальные треды;
+      после merge #234 прогнать S1-S6 на merge-SHA, затем снять blocker и ready операцией edit (GOV-QUEUE-01
+      §12 Q3)'
     owner: muse
   audit:
     state: none
     report: null
   note: 'Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6
-    присутствует в коде PR #234 (HEAD 1741079, CI x2 success) и покрыт tests/test_canonical_workspace.py,
-    но не влит и не принят: security escape через rename/delete закрыт в a541b454 закреплёнными дескрипторами
-    (14 тестов, negative control на 34bf4f7); остаются открытыми P1 read/write на ''link/../'', права
-    на родителя при записи, лимиты обхода workspace_search, формулировка §12.14 и high-находка независимого
-    review (exclusive не проверяется после резолва симлинка, tools/workspace_tools.py:320). READY не выставлен:
-    непринятый срез не удовлетворяет DEC-E04-T03-DEP-001/DEP-002; снятие blocker и ready требуют штатной
-    операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).'
+    есть в коде PR #234 (HEAD a8ee3a9, CI x2 success), но не влит и не принят: security escape rename/delete
+    закрыт в a541b454 (pinned fds, 14 тестов, negative control на 34bf4f7); обход overwrite=false через
+    симлинк в _open_write_final не закрыт (воспроизведено), открыты треды P1 read/write, права на родителя,
+    лимиты workspace_search и формулировка §12.14. READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready
+    требует операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).'
   updated_by: buffy
-  updated_at: '2026-12-07T20:58:12.600600+00:00'
+  updated_at: '2026-12-07T21:20:09.463673+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
