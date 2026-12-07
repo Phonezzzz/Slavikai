@@ -2,7 +2,7 @@
 
 **Baseline:** `fcae4b0fb1c3de7eaff2c4c5ed90043e161f1e87` (`origin/main`, `git fetch` 2026-12-06).
 **Сверка с прежним baseline:** `4b6dff0` → `fcae4b0` меняет `scripts/team/queue.py` (`5ed9a46`:
-`DEFAULT_RESUME_REQUIRES`, +3 строки), `tests/test_team_queue.py` и `tests/test_run_outcome.py`.
+`DEFAULT_RESUME_REQUIRES`, +3 строки), `tests/test_team_queue.py`.
 Номера строк ниже перепроверены на `fcae4b0`.
 Ветка `governance/queue` (`b59827f`, ревизия 7, `mode: paused`) — **orphan**: `git merge-base
 origin/main origin/governance/queue` возвращает exit 1, общей истории нет; в дереве ровно два файла
@@ -16,7 +16,7 @@ origin/main origin/governance/queue` возвращает exit 1, общей и�
 обычные `close`/`release` ради ревизии 6 **не расширяются**. Переход ревизии 5 → 6 (`blocked -> done`,
 `in_review -> needs_refinement`) задним числом **не легализуется**: он остаётся фактом опубликованной
 истории с записанной причиной обхода.
-**Статус пакета:** `needs_refinement` — открытые вопросы §12 (Q1, Q3–Q4, Q6; Q2 и Q7 закрыты TD). Статус тикета в этом ходе не
+**Статус пакета:** `needs_refinement` — открытые вопросы §12 (Q1, Q3–Q6; Q2 и Q7 закрыты TD). Статус тикета в этом ходе не
 меняется: `mode: paused` (#225). Идентификатор `GOV-QUEUE-01` остаётся предложением — в `queue.yaml`
 такого тикета нет.
 
@@ -30,11 +30,11 @@ origin/main origin/governance/queue` возвращает exit 1, общей и�
 - `MERGESTORM-212`: `blocked -> done`;
 - `E05-T03`: `in_review -> needs_refinement`.
 
-Проверка: `git diff f202967 befccda -- docs/team/queue.yaml` меняет ровно `revision: 5 -> 6`
-(`queue.yaml:2`) и два блока статуса (`queue.yaml:66,70` и `queue.yaml:89,93`). Commit — `befccda`,
+Проверка: `git diff f202967 befccda -- docs/team/queue.yaml` меняет `revision: 5 -> 6` (`queue.yaml:2`) и содержимое двух блоков статуса (`queue.yaml:66,70` и
+`queue.yaml:89,93`): сами статусы плюс сопутствующие поля блоков (`note`, `evidence`, `merged_sha`). Commit — `befccda`,
 сообщение фиксирует и сам обход.
 
-`scripts/team/queue.py:54-62` — таблица `ALLOWED_TRANSITIONS`:
+`scripts/team/queue.py:57-65` — таблица `ALLOWED_TRANSITIONS`:
 
 ```python
 "in_review": frozenset({"done", "in_progress", "blocked"}),
@@ -43,7 +43,7 @@ origin/main origin/governance/queue` возвращает exit 1, общей и�
 
 `blocked -> done` и `in_review -> needs_refinement` в ней отсутствуют. Валидатор
 `validate_transitions` проверяет переход именно по этой таблице
-(`scripts/team/queue.py:452-457`, проверка на `:454`).
+(`scripts/team/queue.py:457`, текст ошибки — `:459`).
 
 Текущее следствие перепроверено запуском 2026-12-06 на `fcae4b0` с `origin/governance/queue` =
 `b59827f` (ревизия 7):
@@ -74,7 +74,7 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 
 Все пути — от корня repo. Номера строк сняты по `origin/main` = `fcae4b0`; авторитетные якоря:
 
-`ALLOWED_TRANSITIONS:57-65`, `validate:272`, `validate_transitions:406`, проверка перехода `:459`,
+`ALLOWED_TRANSITIONS:57-65`, `validate:272`, `validate_transitions:406`, проверка перехода `:457`,
 `claim_plan:768`, `release_plan:857`, `review_plan:905`, `parse_scope:948`, `close_plan:955`,
 `set_mode_plan:1098`, `DEFAULT_RESUME_REQUIRES:53`, `cas_write:644`, `make queue-check` `Makefile:223-228`.
 Строки в таблице ниже, указанные по `4b6dff0`, смещены на +3 ниже `:50`; ориентируйтесь на якоря.
@@ -83,8 +83,8 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 |---|---|
 | `scripts/team/queue.py:39-47` | `STATUSES` — закрытый список статусов |
 | `scripts/team/queue.py:48` | `ACTIVE = ("in_progress", "in_review")` |
-| `scripts/team/queue.py:54-62` | `ALLOWED_TRANSITIONS` — единственная таблица переходов |
-| `scripts/team/queue.py:57` | строка `in_review -> {done, in_progress, blocked}` |
+| `scripts/team/queue.py:57-65` | `ALLOWED_TRANSITIONS` — единственная таблица переходов |
+| `scripts/team/queue.py:61` | строка `in_review -> {done, in_progress, blocked}` |
 | `scripts/team/queue.py:59` | строка `blocked -> {ready, in_progress, needs_refinement, paused}` |
 | `scripts/team/queue.py:269-379` | `validate` — инварианты статусов и полей |
 | `scripts/team/queue.py:327-333` | `blocked` требует `blocker`, не держит `claim` |
@@ -94,7 +94,7 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 | `scripts/team/queue.py:364-378` | `in_progress`/`in_review` требуют `worktree`, `branch`, `claim`; `in_review` — ещё и `pr` |
 | `scripts/team/queue.py:403-465` | `validate_transitions` |
 | `scripts/team/queue.py:440-441` | тикеты нельзя удалять |
-| `scripts/team/queue.py:452-457` | проверка перехода по `ALLOWED_TRANSITIONS` |
+| `scripts/team/queue.py:457` | проверка перехода по `ALLOWED_TRANSITIONS` |
 | `scripts/team/queue.py:458-462` | вход в ACTIVE требует `claim` |
 | `scripts/team/queue.py:463-464` | `done` требует `merged_sha` |
 | `scripts/team/queue.py:555-562` | `state_document` — проекция `STATE.md` |
@@ -106,7 +106,7 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 | `scripts/team/queue.py:902-943` | `review_plan`; `:916` — только из `in_progress` |
 | `scripts/team/queue.py:945-950` | `parse_scope` — маркер `queue-scope` в теле PR |
 | `scripts/team/queue.py:952-1010` | `close_plan`; `:968` — только из `in_review` |
-| `scripts/team/queue.py:1170` | `choices=(...)` — `show, check, claim, review, release, close, mode, init` |
+| `scripts/team/queue.py:1172` | `choices=(...)` — `show, check, claim, review, release, close, mode, init` |
 | `scripts/team/queue.py:1226-1237` | обработка `check`, включая `--since-previous` |
 | `scripts/team/queue.py:1270-1283` | dispatch `review` |
 | `scripts/team/queue.py:1285-1298` | dispatch `release` |
@@ -120,7 +120,7 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 | `docs/team/QUEUE.md:179-186` | §9 — где и когда проверяются переходы |
 | `docs/team/QUEUE.md:193-202` | §11 — что запрещено |
 | `docs/team/QUEUE.md:203-208` | §12 — откат |
-| `Makefile:222-228` | `make queue-check` — `check --since-previous` |
+| `Makefile:223-228` | `make queue-check` — `check --since-previous` |
 | `tests/test_team_queue.py:148-163` | `done` требует merge SHA и evidence |
 | `tests/test_team_queue.py:172-181` | ревизия +1 только при изменении очереди |
 | `tests/test_team_queue.py:408-445` | пауза между чтением и записью отклоняет запись |
@@ -158,7 +158,7 @@ Legacy/fallback-путей записи нет: прямой правки `queue
 
 Что обязано сохраниться при новом плане перехода (reconcile-merge):
 
-1. **Таблица не расширяется.** `ALLOWED_TRANSITIONS` (`:54-62`) остаётся как есть: reconcile-merge не
+1. **Таблица не расширяется.** `ALLOWED_TRANSITIONS` (`:57-65`) остаётся как есть: reconcile-merge не
    добавляет рёбер и не даёт `validate_transitions` второй список допустимых переходов. Отдельный план
    проверяет свой факт продукта до записи, а таблица продолжает отклонять ручную смену статуса без него.
 2. **CAS не меняется.** `cas_write` (`:641-671`) остаётся commit-tree поверх прочитанного commit и push
@@ -357,21 +357,21 @@ scope — полный объявленный объём тикета проти
 переписывается. Rebase и force-push исключены: reconcile не перезаписывает опубликованные ревизии.
 
 **Q6 — состояние `STATE.md` (TD).** Проекция `STATE.md` повторила ручной CAS и ту же неверную ссылку на
-§12 (`STATE.md:19`). Обновляется ли проекция после исправления таблицы отдельной записью очереди или
+§12 (`STATE.md:21`). Обновляется ли проекция после исправления таблицы отдельной записью очереди или
 остаётся как есть до следующего изменения.
 
 ## 13. Проверено / не подтверждено
 
 Проверено по коду на `4b6dff0`:
 
-- состав `ALLOWED_TRANSITIONS` и отсутствие двух переходов (`:54-62`);
-- что проверка перехода идёт по этой таблице (`:452-457`) и что `check --since-previous` на 5 → 6
+- состав `ALLOWED_TRANSITIONS` и отсутствие двух переходов (`:57-65`);
+- что проверка перехода идёт по этой таблице (`:457`) и что `check --since-previous` на 5 → 6
   даёт exit 1 с двумя строками (фактический запуск);
 - что `close_plan` требует `in_review` (`:968`) и фактов GitHub (`:970-999`);
 - что `release_plan` принимает `ready|paused|needs_refinement` (`:864`) и не ограничивает исходный
   статус;
 - что `claim` возможен только из `ready` (`:785`);
-- что подкоманд `add`/`edit` нет (`:1170`);
+- что подкоманд `add`/`edit` нет (`:1172`);
 - состав `queue.yaml` ревизии 6 и diff 5 → 6 (`git diff f202967 befccda`);
 - что `make queue-check` использует тот же вызов (`Makefile:224-228`).
 
