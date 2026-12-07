@@ -3492,6 +3492,103 @@ def test_shutdown_kills_all_backends(service: HostDesktopService, fake: FakeBack
     assert fake.stopped is True
 
 
+def _blocking_stop(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    started: threading.Event,
+    release: threading.Event,
+    calls: list[None],
+    timeout: float = 10.0,
+) -> None:
+    """Patch FakeBackend.stop to block until `release` (or `timeout`).
+
+    Models a slow CUL kill (SIGTERM wait + SIGKILL). The timeout keeps
+    a red test failing instead of hanging: before the fix, a repeat
+    STOP returned None at once (and shutdown() returned at once);
+    after the fix both join the in-flight kill.
+    """
+    orig_stop = FakeBackend.stop
+
+    def blocking_stop(self: FakeBackend) -> None:
+        calls.append(None)
+        started.set()
+        assert release.wait(timeout=timeout)
+        orig_stop(self)
+
+    monkeypatch.setattr(FakeBackend, "stop", blocking_stop)
+
+
+def test_repeat_stop_run_joins_inflight_stop(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Greptile #213 (STOP/shutdown race): stop_run() popped the
+    # backend before backend.stop() returned, so a repeat STOP saw
+    # None and reported success while CUL was still alive. The repeat
+    # STOP must join the in-flight kill and report stopped only after
+    # it finishes — and must not kill twice.
+    _call(service, "host.desktop.list_windows", {})
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[None] = []
+    _blocking_stop(monkeypatch, started=started, release=release, calls=calls)
+    first: list[dict[str, object] | None] = []
+    second: list[dict[str, object] | None] = []
+    t1 = threading.Thread(target=lambda: first.append(service.stop_run("owner", "run-1")))
+    t1.start()
+    assert started.wait(timeout=5.0)
+    t2 = threading.Thread(target=lambda: second.append(service.stop_run("owner", "run-1")))
+    t2.start()
+    try:
+        t2.join(timeout=1.0)
+        assert not second, "repeat STOP answered while the first kill was still running"
+    finally:
+        # Always release: on unfixed code the assert above fails and
+        # the first STOP would otherwise sit blocked for the full
+        # 10s stop timeout with no one left to release it.
+        release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert first == [{"run_id": "run-1", "desktop": {"stopped": True}}]
+    assert second == [{"run_id": "run-1", "desktop": {"stopped": True}}]
+    assert len(calls) == 1
+    assert fake.stopped is True
+
+
+def test_shutdown_waits_for_inflight_stop(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Greptile #213 (STOP/shutdown race): shutdown() collected only
+    # _backends, so a backend popped by stop_run() but not yet stopped
+    # was missed and the daemon could exit with CUL still alive.
+    # shutdown() must wait for the in-flight kill.
+    _call(service, "host.desktop.list_windows", {})
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[None] = []
+    _blocking_stop(monkeypatch, started=started, release=release, calls=calls)
+    t1 = threading.Thread(target=lambda: service.stop_run("owner", "run-1"))
+    t1.start()
+    assert started.wait(timeout=5.0)
+    shutdown_done = threading.Event()
+    t2 = threading.Thread(target=lambda: (service.shutdown(), shutdown_done.set()))
+    t2.start()
+    try:
+        t2.join(timeout=1.0)
+        assert not shutdown_done.is_set(), "shutdown returned while a STOP kill was still running"
+    finally:
+        # Same as the repeat-STOP test: always release, so a failing
+        # assertion does not strand the first STOP for 10s.
+        release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert shutdown_done.is_set()
+    assert fake.stopped is True
+
+
 # --- Codex #213 wave 3, A6: spawn/doctor must not hold the lock -----------
 
 

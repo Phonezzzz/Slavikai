@@ -1541,6 +1541,22 @@ def _bounded_str_page(
     return page, total, total > len(page)
 
 
+class _StoppingBackend:
+    """One backend whose STOP is in flight (Greptile #213: STOP/shutdown race).
+
+    ``backend`` is the backend being stopped; ``done`` is set when its
+    stop() returns (or raises); ``stopped`` is True only when stop()
+    returned normally, i.e. the kill ran to completion. A repeat STOP
+    joins ``done`` and reports stopped only then; shutdown() waits for
+    it the same way.
+    """
+
+    def __init__(self, backend: DesktopBackend) -> None:
+        self.backend = backend
+        self.done = threading.Event()
+        self.stopped = False
+
+
 class _RunTxLockEntry:
     """One run's transaction lock + its live-reference count.
 
@@ -1705,6 +1721,15 @@ class HostDesktopService:
         # of their own — they are already registered (_doctor_backend
         # / _recovery_backends) before spawning.
         self._pre_spawn_backends: set[DesktopBackend] = set()
+        # In-flight STOPs (Greptile #213: STOP/shutdown race):
+        # stop_run() popped the backend from _backends before
+        # backend.stop() returned, so a repeat STOP saw None and
+        # reported success while CUL was still alive, and shutdown()
+        # missed the backend entirely. A stopping backend stays
+        # registered here — run_key -> _StoppingBackend — until its
+        # stop completes; a repeat STOP joins it and shutdown()
+        # waits for it.
+        self._stopping_backends: dict[tuple[str | None, str | None], _StoppingBackend] = {}
         # Cancelled-but-possibly-sent calls (U7 rev.2): the daemon
         # answers request_timeout and closes the connection before the
         # best-effort re-observe finishes, so the observed state is
@@ -2062,11 +2087,44 @@ class HostDesktopService:
             self._prune_stopped_marks_locked(time.monotonic())
             backend = self._backends.pop(run_key, None)
             self._backend_last_used.pop(run_key, None)
+            # Every STOP is an admission point (Codex #213 wave 11,
+            # P2 4787993801): the mark lands even when there is no
+            # live backend — a run with a pending spawn, an already
+            # stopped run, or a never-spawned run still refuses
+            # further control. Do not move this into the branch
+            # below: the prune above drops expired marks, and the
+            # mark must be (re-)set on every STOP call.
             self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
-        if backend is None:
-            return None
-        backend.stop()
-        return {"run_id": run_id, "desktop": {"stopped": True}}
+            if backend is None:
+                # Greptile #213 (STOP/shutdown race): a STOP may
+                # already be in flight for this run — the first STOP
+                # popped the backend above and is stopping it outside
+                # the lock. Join it below instead of reporting
+                # success while CUL is still alive.
+                stopping = self._stopping_backends.get(run_key)
+                if stopping is None:
+                    return None
+            else:
+                stopping = _StoppingBackend(backend)
+                self._stopping_backends[run_key] = stopping
+        if backend is not None:
+            try:
+                backend.stop()
+                stopping.stopped = True
+            finally:
+                with self._lock:
+                    self._stopping_backends.pop(run_key, None)
+                stopping.done.set()
+            return {"run_id": run_id, "desktop": {"stopped": True}}
+        # Join the in-flight stop (outside the lock: the first STOP
+        # needs the lock in its finally to unregister). The kill is
+        # bounded by the backend (CulMcpBackend.stop: SIGTERM wait +
+        # SIGKILL + joins), so the wait cannot hang past it. Only
+        # report stopped when the kill really ran to completion.
+        stopping.done.wait()
+        if stopping.stopped:
+            return {"run_id": run_id, "desktop": {"stopped": True}}
+        return None
 
     def stop_run_if_backend_stuck(
         self,
@@ -2138,6 +2196,12 @@ class HostDesktopService:
             # registered at reservation time, published nowhere yet.
             pre_spawn_backends = list(self._pre_spawn_backends)
             self._pre_spawn_backends.clear()
+            # Greptile #213 (STOP/shutdown race): a backend whose
+            # STOP is in flight was popped from _backends by
+            # stop_run() but is not stopped yet — take it here so
+            # shutdown() waits for its kill instead of returning
+            # while CUL is still alive.
+            stopping_backends = list(self._stopping_backends.values())
             inflight = self._doctor_inflight
             if inflight is not None:
                 inflight[0].set()
@@ -2167,6 +2231,19 @@ class HostDesktopService:
                 backend.stop()
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 pass
+        for stopping in stopping_backends:
+            # The first STOP owns the kill; wait for it to finish
+            # (bounded by the backend's own stop, ~2 * CUL_STOP_WAIT_S
+            # + joins). No lock held: the first STOP needs it in its
+            # finally to unregister. A timeout leaves a warning, as
+            # with the spawn-settle wait below.
+            if not stopping.done.wait(timeout=_SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S):
+                logger.warning(
+                    "shutdown() stop wait timed out after %.1fs "
+                    "with a STOP still in flight; returning with the "
+                    "backend possibly alive",
+                    _SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S,
+                )
         # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown recovery),
         # hardened 17:22: stopping the collected set alone cannot
         # guarantee no process starts after this returns — a spawn

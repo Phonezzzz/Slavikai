@@ -838,8 +838,19 @@ class HostBridgeDaemon:
             else:
                 # Process capabilities are hidden, not degraded: when
                 # the enforcement probe failed (or no profiles exist),
-                # the client must not see them at all.
-                capabilities = [c for c in capabilities if c not in PROCESS_CAPABILITIES]
+                # the client must not see them at all — except
+                # host.process.stop, which the desktop branch serves
+                # whenever a desktop service is configured and no
+                # profiles exist (see _process_stop): hiding it would
+                # make a supported STOP invisible to the client.
+                # (Greptile #213: only host.process.stop is kept; a
+                # failed probe with profiles still hides all of
+                # PROCESS_CAPABILITIES, and with no desktop service
+                # the STOP is unknown, not available.)
+                keep: set[str] = set()
+                if not self._process_service.has_profiles() and self._desktop_service is not None:
+                    keep.add(CAPABILITY_PROCESS_STOP)
+                capabilities = [c for c in capabilities if c not in PROCESS_CAPABILITIES - keep]
             if self._desktop_service is None:
                 # Desktop capabilities are hidden, not degraded:
                 # when the desktop section is absent, the client

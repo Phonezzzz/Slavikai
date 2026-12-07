@@ -1107,6 +1107,41 @@ def test_capabilities_hide_all_desktop_when_observe_unavailable(
     assert not any(c.startswith("host.desktop.") for c in caps)
 
 
+def test_capabilities_keep_process_stop_when_desktop_stop_available(
+    tmp_path: Path,
+) -> None:
+    # Greptile #213 (host.process.stop capability): with no profiles
+    # the process service is unavailable, so the listing hid all of
+    # PROCESS_CAPABILITIES — including host.process.stop, which the
+    # desktop branch serves whenever a desktop service is configured
+    # (see _process_stop). The supported STOP must stay visible; the
+    # other process capabilities stay hidden.
+    process = _FakeProcess(profiles=False, available=False)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    result = _dispatch(daemon, _request("bridge.capabilities"))
+    caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
+    assert "host.process.stop" in caps
+    assert "host.process.run" not in caps
+    assert "host.process.poll" not in caps
+    assert "host.process.kill" not in caps
+
+
+def test_capabilities_hide_process_stop_when_probe_failed(
+    tmp_path: Path,
+) -> None:
+    # The same listing with profiles but a failed enforcement probe:
+    # the STOP is refused (process_unavailable) before any mutation,
+    # so it stays hidden — only the no-profiles desktop branch keeps
+    # it visible.
+    process = _FakeProcess(profiles=True, available=False)
+    desktop = _FakeDesktop(live=True)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    result = _dispatch(daemon, _request("bridge.capabilities"))
+    caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
+    assert "host.process.stop" not in caps
+
+
 def test_observe_call_succeeds_when_only_control_unavailable(tmp_path: Path) -> None:
     desktop = _FakeDesktop(observe=True, control=False, handle_result={"windows": []})
     daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
