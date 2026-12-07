@@ -3,7 +3,7 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 19
+**Режим:** ACTIVE · ревизия 20
 **Очередь сверена:** 2026-12-07 · buffy
 
 ### Активная работа (1)
@@ -19,10 +19,10 @@
 
 ### Ожидают пакета или решения (6)
 - **E05-T02** — Принят как срез; остальной scope требует пакета и проверки зависимостей.
-- **E04-T03** — Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6 присутствует в коде PR #234 (HEAD 8f4a97e) и покрыт tests/test_canonical_workspace.py, но не влит и не принят: P1 (расхождение read/write на 'link/../', tools/workspace_tools.py:257-275) и два P2 (лимиты workspace_search) открыты. READY не выставлен: непринятый срез не удовлетворяет DEC-E04-T03-DEP-001/DEP-002.
-  - Блокер: Срез S1-S6 не подтверждён на main: он есть только в PR #234 (HEAD 8f4a97e), PR не влит и держится P1 + 2 P2 независимого review. Проверено чтением кода на 8f4a97e: S1 — core/managed_workspace.py:224-231 (bind выдаёт workspace_id/revision); S2 — WorkspaceAccess.bind() :638-651, тесты tests/test_canonical_workspace.py:257,291; S3 — revision меняется на каждом mutation (:239-256), тесты :305,319,340; S4 — typed отказ без binding, tools/workspace_tools.py:1159+, тесты :115,125,134,180; S5 — containment, тесты :405,421,438 (escape отвергается), но P1 даёт расхождение read/write на 'link/../' — S5 требует доведения после фикса; S6 — публикация со сверкой principal, core/managed_workspace.py:449-520, тест :340. Запуск тестов на SHA PR не выполнялся (ветка/дерево Muse), evidence ограничено чтением кода
-  - Гейт: merge PR #234 с закрытым P1 и независимым review на точном HEAD
-  - Снять: после merge #234 прогнать S1-S6 на merge-SHA в main (tests/test_canonical_workspace.py + P1-регрессии), опубликовать результат в note и снять blocker
+- **E04-T03** — Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6 присутствует в коде PR #234 (HEAD 34bf4f7) и покрыт tests/test_canonical_workspace.py, но не влит и не принят: открыты P1 (read/write на 'link/../'), P2+security (escape через rename/delete), P2 (лишние права на запись) и P2 (лимиты обхода workspace_search). READY не выставлен: непринятый срез не удовлетворяет DEC-E04-T03-DEP-001/DEP-002.
+  - Блокер: Срез S1-S6 не подтверждён на main: он есть только в PR #234 (актуальный HEAD 34bf4f7), PR не влит. Независимый review 34bf4f7 дал новые замечания: P2+security 'Rename/delete can still escape the root' (rename/move/delete не идут через pinned-обход) — прямо противоречит S5/S6; P2 'Запись требует лишних прав' (open_for_write открывает родителя через self.open, PermissionError при проходе+записи без чтения); P2 на лимиты обхода workspace_search остаётся открытым, несмотря на truncated_reasons; P1-тред (_normalize_rel_parts, read/write на 'link/../') открыт. Проверено чтением кода на 8f4a97e и 34bf4f7: S1 core/managed_workspace.py:224-231; S2 WorkspaceAccess.bind() :638-651, тесты tests/test_canonical_workspace.py:257,291; S3 revision на mutation :239-256, тесты :305,319,340; S4 typed отказ без binding tools/workspace_tools.py:1159+, тесты :115,125,134,180; S5 containment-тесты :405,421,438, но escape через rename/delete не закрыт; S6 публикация со сверкой principal core/managed_workspace.py:449-520, тест :340. Тесты на SHA PR не запускались (ветка/дерево Muse)
+  - Гейт: merge PR #234 с закрытыми P1/P2 (включая security-finding rename/delete) и независимым review на точном HEAD
+  - Снять: после merge #234 прогнать S1-S6 на merge-SHA в main (tests/test_canonical_workspace.py + регрессии на rename/delete escape, на link/../ и на лимиты поиска), опубликовать результат в note и снять blocker
   - Решает: muse
 - **E03-T11** — Пакет синхронизирован с DEC-E03-T11-ARCH-001 (все Q1-Q5 закрыты) и влит: PR #237 MERGED, main 290c90d; A14/PD-002 помечены решёнными Owner. READY не выставлен: полная acceptance T11 идёт после T10, а Slavikai-rebuild занят T10; offline-проверки по DEC-E03-T11-ARCH-001 Q4 допустимы параллельно без занятия этого worktree.
 - **E05-T04** — Полный пакет опубликован (PR #227, main 8a94616; решения TD внесены PR #236 MERGED 2b7d538). Ребро depends_on: [E05-T03] снято по DEC-E05-T04-DEP-001: durable-срезу нужен устойчивый структурированный RunOutcome и решение D1, а не полная реализация T03. Других избыточных зависимостей нет (E05-T01 DONE, E04-T05 — потребитель handle). READY не выставлен: конкретный scope сверяется при старте по пакету.
