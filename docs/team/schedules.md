@@ -86,8 +86,8 @@ Buffy не обязана быть онлайн постоянно: её фун�
 | Участник | Проверочное действие |
 |---|---|
 | DOT | плановый обход заканчивается docs-only PR `audit/<date>-<slug>` |
-| Buffy | событие `[BUFFY]` даёт CAS-правку `queue.yaml` в ветке `governance/queue` |
-| Muse | событие о `ready` даёт успешный CAS-claim в ветке `governance/queue` |
+| Buffy | событие `[BUFFY]` даёт безопасное действие без записи в рабочую очередь: сверку tip/`revision`/`mode`; CAS отрабатывается на стенде `scripts/team/queue_stand.py` |
+| Muse | событие о `ready` даёт первое живое действие после штатного resume — штатный CAS-claim в ветке `governance/queue` |
 | Technical Director | ответ на развилку записан в ADR или пакет |
 
 Если в течение суток после включения канала нет ни действия, ни явного отказа платформы,
