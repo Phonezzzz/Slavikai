@@ -1,11 +1,11 @@
 version: 2
-revision: 15
+revision: 16
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
 resume_requires: Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины.
 updated_at: '2026-12-07'
-updated_by: muse
+updated_by: buffy
 policy:
   stall_after_hours:
     ready: 24
@@ -90,7 +90,7 @@ tickets:
   title: 'Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты'
   epic: E05
   stream: D
-  status: ready
+  status: needs_refinement
   priority: 12
   depends_on: []
   worktree: null
@@ -104,12 +104,11 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Пакет опубликован (PR #233, main 2dcaef9): оставшийся объём E05-T03 после T-A (#215) и T-D (#217)
-    — desktop-канал верификации возвращает PASSED на read-only прогоне без проверенного эффекта; scope,
-    acceptance, тесты и fail-closed поведение gate описаны. D1 = UNVERIFIED (DEC-E05-T03-D1-001) учтён.
-    Q1/Q2 — подтверждение TD, старт не блокируют. Свободность Slavikai-verification проверяется в claim.'
+  note: 'TD DEC-E05-T03-Q1-Q2-001 (PR #233 comment 7490082840): преждевременный READY возвращён в needs_refinement;
+    пакет синхронизируется с Q1 (read-only verifier -> None) и Q2 (None-safe final gate), повторный READY
+    после исправления пакета.'
   updated_by: buffy
-  updated_at: '2026-12-07T11:59:43.894004+00:00'
+  updated_at: '2026-12-07T17:30:22.669315+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
