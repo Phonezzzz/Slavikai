@@ -251,7 +251,8 @@ python scripts/team/queue.py worktrees --name Slavikai-integration \
 - у `E05-T03` снят `claim` и статус изменён `in_review → needs_refinement` вручную, без `release`.
 
 Запись хранится как историческая и не легализуется: действующая таблица `ALLOWED_TRANSITIONS`
-не содержит `blocked → done`, поэтому `queue.py` отклонит такой переход и сегодня, а `merged_sha`
+не содержит ни `blocked → done`, ни `in_review → needs_refinement` (из `in_review` допустимы только
+`done`, `in_progress`, `blocked`), поэтому `queue.py` отклонит оба перехода и сегодня, а `merged_sha`
 и `evidence` из этого коммита не проходили проверку `close` по фактам GitHub (MERGED, base `main`,
 точный SHA, объявленный scope). Повторять этот путь запрещено: закрытие тикета — только штатной
 операцией после проверки факта merge; механизм reconcile (Q7 `DEC-GOV-QUEUE-01-001`) остаётся
