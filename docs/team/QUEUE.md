@@ -234,6 +234,22 @@ python scripts/team/queue.py worktrees --name Slavikai-integration \
 - Частичный срез, закрывающий весь тикет.
 - `revert -m 1` для отката governance PR: в линейной истории нет merge-коммита.
 
+## 13. Исторический обход ревизии 5→6 (факт, не легализация)
+
+Коммит `befccda1` (`queue: record #214 as merged and #217 as a merged slice`, автор Phonezzzz,
+2026-12-06) поднял ревизию 5 → 6 прямой правкой `docs/team/queue.yaml` и `STATE.md`, без `queue.py`,
+без CAS-проверки и без `validate_transitions`. Фактически в нём:
+
+- `MERGESTORM-212` переведён `blocked → done` с `merged_sha` и строковым `evidence`;
+- у `E05-T03` снят `claim` и статус изменён `in_review → needs_refinement` вручную, без `release`.
+
+Запись хранится как историческая и не легализуется: действующая таблица `ALLOWED_TRANSITIONS`
+не содержит `blocked → done`, поэтому `queue.py` отклонит такой переход и сегодня, а `merged_sha`
+и `evidence` из этого коммита не проходили проверку `close` по фактам GitHub (MERGED, base `main`,
+точный SHA, объявленный scope). Повторять этот путь запрещено: закрытие тикета — только штатной
+операцией после проверки факта merge; механизм reconcile (Q7 `DEC-GOV-QUEUE-01-001`) остаётся
+отдельным планом и здесь не вводится.
+
 ## 12. Откат
 
 Откат выполняется под паузой, до новых стартов, одним обратным commit, который восстанавливает
