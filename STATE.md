@@ -3,15 +3,16 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 13
-**Очередь сверена:** 2026-12-07 · buffy
+**Режим:** ACTIVE · ревизия 14
+**Очередь сверена:** 2026-12-07 · muse
 
-### Активная работа (0)
-Нет тикетов с claim и PR.
+### Активная работа (1)
+| Тикет | Статус | PR | Claim | Worktree | Что мешает |
+|---|---|---|---|---|---|
+| E04-T02 | in_progress | — | зарезервирован | Slavikai-workspace | — |
 
-### Следующие (2)
+### Следующие (1)
 1. **E05-T03** — Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты
-2. **E04-T02** — Workspace Executor: T02 после архитектурного выбора rootless Podman
 
 ### Блокеры (1)
 - **E03-T10** — Нет чистого независимого review на текущем HEAD b0be1f8; открыты контрактные и live-гейты (A14/PD-002). Гейт: независимый review текущего HEAD + контрактное evidence. Снять: review на точном HEAD и закрытие конкретных гейтов; зелёный CI их не заменяет. Решает: owner.
@@ -28,4 +29,4 @@
 - **E04-T04** — Полный пакет опубликован (PR #223, main 23f2eae): состояния health, is_available, открытые вопросы, acceptance и тесты восстановлены. depends_on E04-T03 остаётся needs_refinement.
 - **E04-T05** — Полный пакет опубликован (PR #223, main 23f2eae): контракт poll/log/kill, стабильный ID, персистенция, правило «исчезнувший процесс не живой», acceptance и тесты; решения TD Q2-Q7 зафиксированы в §12.1. depends_on E04-T03/E04-T04 остаются needs_refinement.
 
-Всего тикетов: 10 · ready: 2 · blocked: 1 · needs_refinement: 5 · paused: 1 · done: 1
+Всего тикетов: 10 · ready: 1 · in_progress: 1 · blocked: 1 · needs_refinement: 5 · paused: 1 · done: 1
