@@ -1,5 +1,5 @@
 version: 2
-revision: 16
+revision: 17
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -90,7 +90,7 @@ tickets:
   title: 'Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты'
   epic: E05
   stream: D
-  status: needs_refinement
+  status: ready
   priority: 12
   depends_on: []
   worktree: null
@@ -104,11 +104,11 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'TD DEC-E05-T03-Q1-Q2-001 (PR #233 comment 7490082840): преждевременный READY возвращён в needs_refinement;
-    пакет синхронизируется с Q1 (read-only verifier -> None) и Q2 (None-safe final gate), повторный READY
-    после исправления пакета.'
+  note: 'Пакет синхронизирован с DEC-E05-T03-Q1-Q2-001 и влит: PR #235 MERGED, main bc70069. Refinement
+    docs/refinement/E05-T03.md актуален, blocker null, depends_on пуст; READY восстановлен штатной validated
+    операцией после исправления противоречий.'
   updated_by: buffy
-  updated_at: '2026-12-07T17:30:22.669315+00:00'
+  updated_at: '2026-12-07T18:23:48.536084+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
