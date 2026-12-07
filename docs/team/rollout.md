@@ -14,7 +14,7 @@ Operational state (очередь, режим, claim) живёт в `queue.yaml`
 
 Ревизия 5 → 6 была записана ручным CAS, потому что `ALLOWED_TRANSITIONS` не допускала
 `blocked -> done` и `in_review -> needs_refinement`; этот переход не легализуется задним
-числом (пакет `docs/refinement/GOV-QUEUE-01.md`).
+числом (пакет `docs/refinement/GOV-QUEUE-01.md` — ещё не влит: PR #224, ветка `buffy/refinement-gov-queue-01`, статус `needs_refinement`).
 
 ## 1. Фазы
 
