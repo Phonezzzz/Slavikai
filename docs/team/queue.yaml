@@ -56,7 +56,9 @@ tickets:
       независимых review дали 5 новых блокирующих находок: неподтверждённый kill в проекции STOP после
       истечения stopped-run mark (security), гонка _a11y_bus_address_tried (critical, cul_mcp.py:1959),
       две гонки respawn в _read_lines/_drain_stderr (cul_mcp.py:933/968) и bool window_id (bridge_effect_recorder.py:651).
-      P1-тред STOP закрыт кодом, но не подтверждён review.'
+      P1-тред STOP закрыт кодом, но не подтверждён review. Greptile исчерпал review-кредиты организации
+      (его комментарий в PR), поэтому независимый review на новом HEAD — Gemini или Codex по правилу равноправия
+      (#230).'
     gate: новый HEAD Muse с закрытыми пятью находками + CI x2 + независимый review на нём
     unblock: Muse исправляет гонки cul_mcp, неподтверждённый kill в _process_stop и bool window_id, затем
       review на зелёном HEAD; live A14 — по договорённости с Owner непосредственно перед прогоном
@@ -68,7 +70,7 @@ tickets:
     прогон mypy ловил коллизию queue, однострочная проверка файла — нет; коллизия закрыта в ae7f1d7. Merge
     заблокирован только новыми review-находками.'
   updated_by: buffy
-  updated_at: '2026-12-07T21:13:47.136287+00:00'
+  updated_at: '2026-12-07T21:26:44.277457+00:00'
 - id: MERGESTORM-212
   title: 'Fix 2 MergeStorm findings on #212 (mmap_wx truncation, compat platform gate)'
   epic: E03
@@ -236,7 +238,9 @@ tickets:
     reason: 'HEAD a8ee3a9: CI x2 success, но независимого review на этом SHA нет (последний — Gemini на
       1741079), 8 unresolved-тредов; обход overwrite=false через симлинк не закрыт — воспроизведено на
       коде: open_for_write(exclusive=True) по in-root ссылке на отсутствующую цель открывается и создаёт
-      файл, _open_write_final не проверяет exclusive после readlink.'
+      файл, _open_write_final не проверяет exclusive после readlink. Greptile исчерпал review-кредиты
+      организации (его комментарий в PR), поэтому независимый review на новом HEAD — Gemini или Codex
+      по правилу равноправия (#230).'
     gate: новый HEAD с exclusive-отказом после readlink и регрессией, закрытыми остальными тредами, CI
       x2 и одним независимым review на этом HEAD
     unblock: 'Muse: guard после readlink + тест (FileExistsError, цель не создана) и остальные треды;
@@ -253,7 +257,7 @@ tickets:
     лимиты workspace_search и формулировка §12.14. READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready
     требует операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).'
   updated_by: buffy
-  updated_at: '2026-12-07T21:20:09.463673+00:00'
+  updated_at: '2026-12-07T21:26:44.277457+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
