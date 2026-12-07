@@ -238,15 +238,17 @@ tickets:
   evidence: null
   claim: null
   blocker:
-    reason: 'HEAD d052057: CI x2 success; обход overwrite=false через симлинк закрыт и проверен на коде
-      — open_for_write(create=True, exclusive=True) по in-root ссылке на отсутствующую цель даёт FileExistsError,
-      цель не создаётся; регрессионный тест и positive control в tests/test_canonical_workspace.py. Независимого
-      review на этом SHA нет (последний — Gemini на 1741079), 8 unresolved-тредов; Greptile исчерпал review-кредиты
-      организации, поэтому независимый review — Gemini или Codex по правилу равноправия (#230).'
-    gate: один независимый review (Gemini/Codex) на d052057 без блокирующих находок, закрытие оставшихся
-      тредов, затем make git-check и fast-forward merge
-    unblock: review на d052057; после merge прогнать S1-S6 на merge-SHA, затем снять blocker и ready операцией
-      edit (GOV-QUEUE-01 §12 Q3)
+    reason: 'HEAD d052057: CI x2 success, независимый review на этом SHA есть (Gemini 21:42); exclusive-обход
+      закрыт и проверен запуском (FileExistsError, цель не создана), тред :368 снят. Остаются открытыми
+      по коду: P1 _normalize_rel_parts снимает ''..'' до разрешения ссылок (read и write расходятся на
+      a/link/../note.txt); поиск без лимита по каталогам — MAX_TREE_DIRS=800 объявлен, но SearchFilesTool
+      его не использует, files_searched считает только разрешённые файлы (:1798/:1807/:1831/:1860, security-тег,
+      chat-exposed read без approval); запись требует чтения родителя (:301); описание §12.14 не учитывает
+      resolve() в DeleteFileTool.'
+    gate: новый HEAD, закрывающий пункты 1-4 в коде (+регрессионные тесты), CI x2 и один независимый review
+      на нём; затем make git-check и fast-forward merge
+    unblock: Muse закрывает четыре пункта; после merge прогнать S1-S6 на merge-SHA, затем снять blocker
+      и ready операцией edit (GOV-QUEUE-01 §12 Q3)
     owner: muse
   audit:
     state: none
@@ -254,10 +256,11 @@ tickets:
   note: 'Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6
     в PR #234 (HEAD d052057, CI x2 success): security escape rename/delete закрыт в a541b454 (pinned fds,
     14 тестов, negative control на 34bf4f7), обход overwrite=false через симлинк закрыт в d052057 (guard
-    после readlink, 2 теста). READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready требует операции
-    edit (GOV-QUEUE-01 §12 Q3, владелец Muse).'
+    после readlink, 2 теста, проверено запуском). Открыты 8 тредов, из них содержательны четыре пункта
+    blocker. READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready требует операции edit (GOV-QUEUE-01
+    §12 Q3, владелец Muse).'
   updated_by: buffy
-  updated_at: '2026-12-07T21:39:41.073976+00:00'
+  updated_at: '2026-12-07T21:45:38.282950+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
