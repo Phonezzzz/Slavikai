@@ -2130,3 +2130,125 @@ def test_every_workspace_file_tool_is_fail_closed_guarded() -> None:
     }
     assert file_tools, "no workspace file tools found in descriptors"
     assert file_tools == guarded, f"unguarded workspace file tools: {file_tools - guarded}"
+
+
+# --- S5 exclusive create through a symlink (Gemini high, PR #234,
+# --- 2026-12-07): the seventh fix-pass made no-overwrite a property of
+# --- the open (O_CREAT|O_EXCL), but `_open_write_final` resolved a
+# --- symlink final component with readlink and recursed to the target
+# --- without checking `exclusive` first — so an exclusive create
+# --- (overwrite=False) on a path occupied by a DANGLING symlink created
+# --- the link's target instead of refusing. The path is already occupied
+# --- by the link itself, so the exclusive create must refuse before any
+# --- recursion. NOTE on the setup: the handler resolves the requested
+# --- path (`_ensure_in_workspace`) before the pinned open, so a link
+# --- that already exists at call time is resolved away and never reaches
+# --- `_open_write_final` — the link must appear in the TOCTOU window
+# --- between the path check and the open, i.e. via `_swap_on_admit`,
+# --- exactly like the raced-file tests. ---
+
+
+def test_create_exclusive_refuses_dangling_symlink(monkeypatch, tmp_path: Path) -> None:
+    # A concurrent actor plants a dangling symlink at the create path
+    # between the handler's existence check and the pinned open: the
+    # exclusive create (overwrite=False, the default) must refuse with
+    # "already exists" and create nothing — neither the target nor any
+    # parent. On the unfixed code the open raises EEXIST on the link,
+    # the except branch readlinks it and recurses, and the target file
+    # is created — bypassing overwrite=False.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    before = _tree_snapshot(workspace.root)
+
+    def _plant() -> None:
+        (workspace.root / "new.txt").symlink_to("missing.txt")
+
+    swapped = _swap_on_admit(monkeypatch, _plant)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_create", {"path": "new.txt", "content": "created\n"})
+        )
+    assert not result.ok
+    assert "уже существует" in (result.error or "")
+    assert swapped["done"], "the link swap must have been exercised"
+    assert not (workspace.root / "missing.txt").exists()
+    assert _tree_snapshot(workspace.root) == {**before, "new.txt": "link:missing.txt"}
+
+
+def test_create_exclusive_refuses_symlink_to_existing_file(monkeypatch, tmp_path: Path) -> None:
+    # Same window, but the planted link points at an existing file: the
+    # exclusive create must refuse and leave the target untouched. This
+    # already held on the unfixed code (O_EXCL on the target open) — the
+    # test pins the behaviour so the fix cannot regress it.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "real.txt").write_text("original\n")
+    before = _tree_snapshot(workspace.root)
+
+    def _plant() -> None:
+        (workspace.root / "new.txt").symlink_to("real.txt")
+
+    swapped = _swap_on_admit(monkeypatch, _plant)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_create", {"path": "new.txt", "content": "created\n"})
+        )
+    assert not result.ok
+    assert "уже существует" in (result.error or "")
+    assert swapped["done"], "the link swap must have been exercised"
+    assert (workspace.root / "real.txt").read_text() == "original\n"
+    assert _tree_snapshot(workspace.root) == {**before, "new.txt": "link:real.txt"}
+
+
+def test_exclusive_create_refuses_symlink_chain(monkeypatch, tmp_path: Path) -> None:
+    # A chain of links to a missing target must refuse at the FIRST
+    # link: the exclusive check fires before any recursion, so no link
+    # in the chain is followed and nothing is created. On the unfixed
+    # code the chain is walked to the missing target and the file is
+    # created there.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "second.txt").symlink_to("missing.txt")
+    before = _tree_snapshot(workspace.root)
+
+    def _plant() -> None:
+        (workspace.root / "new.txt").symlink_to("second.txt")
+
+    swapped = _swap_on_admit(monkeypatch, _plant)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_create", {"path": "new.txt", "content": "created\n"})
+        )
+    assert not result.ok
+    assert "уже существует" in (result.error or "")
+    assert swapped["done"], "the link swap must have been exercised"
+    assert not (workspace.root / "missing.txt").exists()
+    assert _tree_snapshot(workspace.root) == {**before, "new.txt": "link:second.txt"}
+
+
+def test_overwrite_create_through_dangling_symlink_works(monkeypatch, tmp_path: Path) -> None:
+    # Non-exclusive (overwrite=True) is an explicit permission to
+    # create through the link: the fix must not refuse following a
+    # symlink on the normal path. This already held on the unfixed code
+    # — the test pins the behaviour so the fix cannot be too broad.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+
+    def _plant() -> None:
+        (workspace.root / "new.txt").symlink_to("missing.txt")
+
+    swapped = _swap_on_admit(monkeypatch, _plant)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_create",
+                {"path": "new.txt", "content": "created\n", "overwrite": True},
+            )
+        )
+    assert result.ok, result.error
+    assert swapped["done"], "the link swap must have been exercised"
+    assert (workspace.root / "missing.txt").read_text() == "created\n"

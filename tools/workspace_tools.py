@@ -277,10 +277,14 @@ class _PinnedWorkspace:
         ``O_CREAT | O_EXCL``: the open itself fails with ``EEXIST`` when
         the file appeared concurrently (S5, DOT FINDING 21:27), so a
         create without overwrite can never truncate a file that another
-        actor created between the existence check and the open. The
-        exclusivity follows every symlink-resolution step to the final
-        target. ``exclusive`` without ``create`` is meaningless and
-        ignored.
+        actor created between the existence check and the open. A
+        symlink as the final component refuses the exclusive create with
+        ``FileExistsError`` before any recursion — the path is
+        already occupied by the link, even when its target does not exist
+        yet, so a dangling link cannot bypass the guarantee (Gemini
+        high, PR #234, 2026-12-07). Along the resolution chain the
+        ``O_EXCL`` flag is passed to every open. ``exclusive`` without
+        ``create`` is meaningless and ignored.
 
         Raises FileNotFoundError when the entry (or its parent) does not
         exist and ``create`` is False, FileExistsError when the entry
@@ -328,7 +332,11 @@ class _PinnedWorkspace:
         outside the pinned root. With ``exclusive`` the ``O_EXCL`` flag
         is passed to every open along the resolution chain, so a file
         that appeared concurrently is refused by the open itself
-        (``EEXIST``) instead of being truncated.
+        (``EEXIST``) instead of being truncated. A symlink as the final
+        component refuses an exclusive create with ``FileExistsError``
+        before any recursion: the path is already occupied by the link,
+        even when its target does not exist yet (Gemini high, PR #234,
+        2026-12-07).
         """
         try:
             fd = os.open(
@@ -348,6 +356,15 @@ class _PinnedWorkspace:
                 target = os.readlink(name, dir_fd=parent_fd)
             except OSError:
                 raise exc from None
+            if create and exclusive:
+                # The path is already occupied by the symlink itself: an
+                # exclusive create (overwrite=False) must refuse here,
+                # even when the link target does not exist yet — otherwise
+                # the recursive open below would create the target and
+                # the no-overwrite guarantee (S5, DOT FINDING 21:27)
+                # would be bypassed through a dangling link (Gemini
+                # high, PR #234, 2026-12-07).
+                raise FileExistsError(f"Файл уже существует: {parent_rel / name}") from None
             target_rel = self._resolve_link_target(parent_rel, target)
             if depth >= _MAX_SYMLINK_DEPTH:
                 raise ValueError("Слишком много уровней символических ссылок.") from None
