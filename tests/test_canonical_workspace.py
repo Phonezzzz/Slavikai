@@ -1331,6 +1331,359 @@ def test_write_nested_new_path_still_works(tmp_path: Path) -> None:
     assert (workspace.root / "sub/dir/new.txt").read_text() == "x\n"
 
 
+# --- S5 mkdir/rename/move/delete containment (DOT FINDING P1 20:44): the
+# --- fifth fix-pass bound only the write open to the pinned root; parent
+# --- creation, rename/move and delete still ran on path strings after a
+# --- separate check. A link swapped after the check could create a folder,
+# --- move a file or delete an entry outside the root. All three are bound
+# --- to verified parent-directory descriptors now; where a guarantee
+# --- cannot be provided the operation refuses before the first effect. ---
+
+
+def _swap_on_admit(monkeypatch, swap) -> dict:
+    """Run ``swap`` inside _admit_workspace_write, after the path check and before the effect.
+
+    Monkeypatches tools.workspace_tools._admit_workspace_write so the
+    swap happens in the TOCTOU window between the handler's path check
+    (``_ensure_in_workspace``) and the mutation (mkdir/rename/delete):
+    the budget/mount checks have already passed on the pre-swap state,
+    and the pinned mutation runs after the swap. Returns the ``swapped``
+    flag dict; tests assert it to prove the swap was actually exercised.
+    Both the old (string-path) and the new (pinned) code call
+    _admit_workspace_write, so the same swap is a true negative control:
+    on the unfixed code the mutation follows the swapped link outside
+    the root; on the fixed code the pinned mutation refuses.
+    """
+    from tools import workspace_tools as wt
+
+    orig_admit = wt._admit_workspace_write
+    swapped = {"done": False}
+
+    def swapping_admit(request, path, **kwargs):
+        result = orig_admit(request, path, **kwargs)
+        if not swapped["done"]:
+            swapped["done"] = True
+            swap()
+        return result
+
+    monkeypatch.setattr(wt, "_admit_workspace_write", swapping_admit)
+    return swapped
+
+
+def _replace_dir_with_link(tmp_path: Path, path: Path, target: Path) -> Path:
+    """Move the directory ``path`` aside (outside the workspace) and put a
+    symlink to ``target`` in its place.
+
+    Returns the backup path. The swap is what an external actor does
+    between the handler's path check and the mutation.
+    """
+    backup = tmp_path / (path.name + "-backup")
+    path.rename(backup)
+    path.symlink_to(target)
+    return backup
+
+
+def test_write_mkdir_does_not_follow_swapped_parent_link(monkeypatch, tmp_path: Path) -> None:
+    # The parent directory is swapped for a symlink to an outside
+    # directory between the path check and the parent creation. On the
+    # unfixed code the string-path mkdir follows the link and creates
+    # the folder outside (and the write lands there too); the pinned
+    # mkdir refuses the escape and creates nothing, inside or outside.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sub = workspace.root / "sub"
+    sub.mkdir()
+    swapped = _swap_on_admit(monkeypatch, lambda: _replace_dir_with_link(tmp_path, sub, outside))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "sub/deep/new.txt", "content": "x\n"})
+        )
+    assert not result.ok
+    assert not (outside / "deep").exists()
+    assert swapped["done"], "the link swap must have been exercised"
+    assert sub.is_symlink() and sub.resolve() == outside
+
+
+def test_create_mkdir_does_not_follow_swapped_parent_link(monkeypatch, tmp_path: Path) -> None:
+    # Same swap as the write test, through the create tool.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sub = workspace.root / "sub"
+    sub.mkdir()
+    swapped = _swap_on_admit(monkeypatch, lambda: _replace_dir_with_link(tmp_path, sub, outside))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_create", {"path": "sub/deep/new.txt", "content": "x\n"})
+        )
+    assert not result.ok
+    assert not (outside / "deep").exists()
+    assert swapped["done"], "the link swap must have been exercised"
+    assert sub.is_symlink() and sub.resolve() == outside
+
+
+def test_rename_does_not_follow_swapped_dest_parent_link(monkeypatch, tmp_path: Path) -> None:
+    # The destination parent is swapped for a symlink to an outside
+    # directory between the path check and the rename. On the unfixed
+    # code the string-path mkdir creates the folder outside and the
+    # rename moves the file there; the pinned rename refuses the escape
+    # and the source stays in place.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (workspace.root / "src.txt").write_text("data\n")
+    dest = workspace.root / "dest"
+    dest.mkdir()
+    swapped = _swap_on_admit(monkeypatch, lambda: _replace_dir_with_link(tmp_path, dest, outside))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_rename", {"old_path": "src.txt", "new_path": "dest/sub/moved.txt"}
+            )
+        )
+    assert not result.ok
+    assert (workspace.root / "src.txt").read_text() == "data\n"
+    assert not (outside / "sub").exists()
+    assert swapped["done"], "the link swap must have been exercised"
+    assert dest.is_symlink() and dest.resolve() == outside
+
+
+def test_rename_does_not_follow_swapped_existing_dest_parent_link(
+    monkeypatch, tmp_path: Path
+) -> None:
+    # The destination parent already exists, so the mkdir is a no-op and
+    # the swap targets the rename itself: the parent is swapped for a
+    # symlink to an outside directory between the check and the rename.
+    # On the unfixed code the string-path rename follows the link and
+    # moves the file outside; the pinned rename refuses and the source
+    # stays in place.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (workspace.root / "src.txt").write_text("data\n")
+    dest = workspace.root / "dest"
+    dest.mkdir()
+    swapped = _swap_on_admit(monkeypatch, lambda: _replace_dir_with_link(tmp_path, dest, outside))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_rename", {"old_path": "src.txt", "new_path": "dest/moved.txt"})
+        )
+    assert not result.ok
+    assert (workspace.root / "src.txt").read_text() == "data\n"
+    assert not (outside / "moved.txt").exists()
+    assert swapped["done"], "the link swap must have been exercised"
+    assert dest.is_symlink() and dest.resolve() == outside
+
+
+def test_move_does_not_follow_swapped_dest_parent_link(monkeypatch, tmp_path: Path) -> None:
+    # Same swap as the rename test, through the move tool.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (workspace.root / "src.txt").write_text("data\n")
+    dest = workspace.root / "dest"
+    dest.mkdir()
+    swapped = _swap_on_admit(monkeypatch, lambda: _replace_dir_with_link(tmp_path, dest, outside))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_move", {"from_path": "src.txt", "to_path": "dest/moved.txt"})
+        )
+    assert not result.ok
+    assert (workspace.root / "src.txt").read_text() == "data\n"
+    assert not (outside / "moved.txt").exists()
+    assert swapped["done"], "the link swap must have been exercised"
+    assert dest.is_symlink() and dest.resolve() == outside
+
+
+def test_delete_does_not_follow_swapped_parent_link(monkeypatch, tmp_path: Path) -> None:
+    # The parent directory of the deleted file is swapped for a symlink
+    # to an outside directory between the path check and the unlink. On
+    # the unfixed code the string-path unlink follows the link and
+    # deletes the outside file; the pinned delete refuses the escape
+    # and the outside file stays untouched.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "victim.txt").write_text("topsecret\n")
+    sub = workspace.root / "sub"
+    sub.mkdir()
+    (sub / "victim.txt").write_text("mine\n")
+    swapped = _swap_on_admit(monkeypatch, lambda: _replace_dir_with_link(tmp_path, sub, outside))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_delete", {"path": "sub/victim.txt"}))
+    assert not result.ok
+    assert (outside / "victim.txt").read_text() == "topsecret\n"
+    assert swapped["done"], "the link swap must have been exercised"
+    assert sub.is_symlink() and sub.resolve() == outside
+
+
+def test_delete_dir_does_not_follow_swapped_parent_link(monkeypatch, tmp_path: Path) -> None:
+    # A recursive directory delete whose parent is swapped for a symlink
+    # to an outside directory between the check and the delete. On the
+    # unfixed code the string-path rmtree follows the link and deletes
+    # the outside tree; the pinned delete refuses the escape and the
+    # outside tree stays untouched.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside"
+    (outside / "b").mkdir(parents=True)
+    (outside / "b" / "victim.txt").write_text("topsecret\n")
+    a = workspace.root / "a"
+    (a / "b").mkdir(parents=True)
+    (a / "b" / "victim.txt").write_text("mine\n")
+    swapped = _swap_on_admit(monkeypatch, lambda: _replace_dir_with_link(tmp_path, a, outside))
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_delete", {"path": "a/b", "recursive": True}))
+    assert not result.ok
+    assert (outside / "b" / "victim.txt").read_text() == "topsecret\n"
+    assert swapped["done"], "the link swap must have been exercised"
+    assert a.is_symlink() and a.resolve() == outside
+
+
+def test_rename_to_nested_new_path_still_works(tmp_path: Path) -> None:
+    # The pinned rename creates the destination parent (pinned) when it
+    # is missing; a nested new destination is created and the file moved.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "src.txt").write_text("data\n")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_rename", {"old_path": "src.txt", "new_path": "newdir/sub/moved.txt"}
+            )
+        )
+    assert result.ok, result.error
+    assert (workspace.root / "newdir/sub/moved.txt").read_text() == "data\n"
+    assert not (workspace.root / "src.txt").exists()
+    assert result.data.get("destination_is_dir") is False
+
+
+def test_move_to_nested_new_path_still_works(tmp_path: Path) -> None:
+    # Same as the rename test, through the move tool.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "src.txt").write_text("data\n")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_move", {"from_path": "src.txt", "to_path": "newdir/sub/moved.txt"}
+            )
+        )
+    assert result.ok, result.error
+    assert (workspace.root / "newdir/sub/moved.txt").read_text() == "data\n"
+    assert not (workspace.root / "src.txt").exists()
+    assert result.data.get("destination_is_dir") is False
+
+
+def test_delete_dir_recursive_still_works(tmp_path: Path) -> None:
+    # The pinned recursive delete removes a directory tree (files,
+    # subdirectories and an in-root symlink) and leaves the rest alone.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    tree = workspace.root / "tree"
+    (tree / "inner").mkdir(parents=True)
+    (tree / "a.txt").write_text("a\n")
+    (tree / "inner" / "b.txt").write_text("b\n")
+    (tree / "alias.txt").symlink_to(tree / "a.txt")
+    (workspace.root / "keep.txt").write_text("keep\n")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_delete", {"path": "tree", "recursive": True}))
+    assert result.ok, result.error
+    assert not (workspace.root / "tree").exists()
+    assert (workspace.root / "keep.txt").read_text() == "keep\n"
+
+
+def test_write_nested_through_in_root_parent_link_still_works(tmp_path: Path) -> None:
+    # The pinned mkdir follows an in-root parent link: writing under an
+    # alias of an in-root directory creates the child inside the target.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    real = workspace.root / "real"
+    real.mkdir()
+    (workspace.root / "alias").symlink_to(real)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "alias/deep/new.txt", "content": "x\n"})
+        )
+    assert result.ok, result.error
+    assert (real / "deep/new.txt").read_text() == "x\n"
+
+
+def test_rename_through_in_root_parent_link_still_works(tmp_path: Path) -> None:
+    # The pinned rename follows an in-root destination parent link: the
+    # file lands in the link target, inside the root.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    real = workspace.root / "real"
+    real.mkdir()
+    (workspace.root / "alias").symlink_to(real)
+    (workspace.root / "src.txt").write_text("data\n")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_rename", {"old_path": "src.txt", "new_path": "alias/moved.txt"})
+        )
+    assert result.ok, result.error
+    assert (real / "moved.txt").read_text() == "data\n"
+    assert not (workspace.root / "src.txt").exists()
+
+
+def test_delete_through_in_root_parent_link_still_works(tmp_path: Path) -> None:
+    # The pinned delete follows an in-root parent link: the entry inside
+    # the link target is removed, the link itself stays.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    real = workspace.root / "real"
+    real.mkdir()
+    (real / "victim.txt").write_text("gone\n")
+    (workspace.root / "alias").symlink_to(real)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_delete", {"path": "alias/victim.txt"}))
+    assert result.ok, result.error
+    assert not (real / "victim.txt").exists()
+    assert (workspace.root / "alias").is_symlink()
+
+
+def test_write_fifo_refusal_creates_no_parent(tmp_path: Path) -> None:
+    # A refused write leaves no side change behind: the target is a FIFO
+    # (rejected by the fstat check before any truncation) and its parent
+    # already exists, so the pinned mkdir is a no-op and the workspace
+    # tree is byte-for-byte the same after the refusal.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    sub = workspace.root / "sub"
+    sub.mkdir()
+    os.mkfifo(sub / "pipe.txt")
+    before = {str(p.relative_to(workspace.root)) for p in workspace.root.rglob("*")}
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "sub/pipe.txt", "content": "x\n"})
+        )
+    assert not result.ok
+    after = {str(p.relative_to(workspace.root)) for p in workspace.root.rglob("*")}
+    assert before == after
+
+
 # --- S6: publication is atomic and verifies the principal --------------------
 
 

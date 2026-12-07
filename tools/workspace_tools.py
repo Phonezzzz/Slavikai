@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -267,6 +266,267 @@ class _PinnedWorkspace:
         finally:
             os.close(parent_fd)
 
+    def ensure_parent_dirs(self, rel: Path) -> Path:
+        """Create the parent directories of root-relative ``rel`` via pinned fds.
+
+        Returns the resolved root-relative path of the parent directory.
+        Each missing component is created with ``os.mkdir`` relative to
+        the pinned parent fd, then opened and fstat-checked (directory
+        only) before descending. A symlink component is resolved by
+        readlink plus a walk from the pinned root fd, so a link swapped
+        after the path check cannot redirect the creation outside the
+        pinned root: the walk starts at the pinned root fd, and a target
+        escaping the root is rejected before any creation under it. The
+        creation happens one component at a time, so a refusal at a
+        symlink leaves no created folder behind it. Raises
+        FileNotFoundError when a component cannot be created, ValueError
+        when a symlink target escapes the root or loops, or a component
+        is not a directory, NotADirectoryError when a non-final
+        component is not a directory.
+        """
+        parts = [part for part in rel.parts if part not in ("", ".")]
+        if not parts:
+            raise ValueError("Запись в корень рабочей директории запрещена.")
+        if len(parts) == 1:
+            return Path(".")
+        fd, resolved = self._mkdir_parts(
+            parts[:-1], parent_fd=self.fd, parent_rel=Path("."), depth=0
+        )
+        os.close(fd)
+        return resolved
+
+    def _mkdir_parts(
+        self,
+        parts: list[str],
+        *,
+        parent_fd: int,
+        parent_rel: Path,
+        depth: int,
+    ) -> tuple[int, Path]:
+        """Walk ``parts`` from a pinned parent fd, creating missing directories.
+
+        Like ``_open_parts`` but a missing component is created with
+        ``os.mkdir`` relative to the pinned parent fd (mode 0o777, the
+        process umask applies) and then opened, instead of raising
+        FileNotFoundError. Every component is opened with ``O_NOFOLLOW``
+        and fstat-checked (directory only) before descending, so a FIFO,
+        socket, device or regular file can neither block the walk nor be
+        descended into. A symlink component is resolved by readlink plus
+        a walk from the pinned root fd (``_mkdir_follow_link``), so a
+        link swapped after the path check cannot redirect the creation
+        outside the pinned root. Returns ``(fd, resolved_rel)`` for the
+        final component; the caller owns the fd.
+        """
+        if not parts:
+            return os.dup(parent_fd), parent_rel
+        part, *rest = parts
+        if part == "..":
+            raise ValueError("Путь вне рабочей директории запрещён.")
+        try:
+            # O_NONBLOCK: the entry type is not known yet, and a plain
+            # O_RDONLY open blocks on a FIFO until a writer appears (DOT
+            # FINDING P1, PR #234). A special file must never block the
+            # walk: it is rejected by the fstat check below.
+            fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        except FileNotFoundError:
+            # Missing component: create it relative to the pinned parent
+            # fd, then open it. A concurrent creator wins the race:
+            # mkdir raises FileExistsError and the open below retries.
+            # A symlink swapped in meanwhile is refused by O_NOFOLLOW
+            # and resolved by the except OSError branch, like on the
+            # first open.
+            try:
+                os.mkdir(part, 0o777, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            try:
+                fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+            except OSError as exc:
+                return self._mkdir_follow_link(part, parent_fd, parent_rel, rest, depth, exc)
+        except OSError as exc:
+            return self._mkdir_follow_link(part, parent_fd, parent_rel, rest, depth, exc)
+        # Metadata check, separate from the open, on the actually
+        # obtained descriptor: only a directory may be descended into.
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISDIR(mode):
+            os.close(fd)
+            raise ValueError(f"Не директория: {parent_rel / part}")
+        if not rest:
+            return fd, parent_rel / part
+        try:
+            return self._mkdir_parts(rest, parent_fd=fd, parent_rel=parent_rel / part, depth=depth)
+        finally:
+            os.close(fd)
+
+    def _mkdir_follow_link(
+        self,
+        part: str,
+        parent_fd: int,
+        parent_rel: Path,
+        rest: list[str],
+        depth: int,
+        exc: OSError,
+    ) -> tuple[int, Path]:
+        """Resolve a symlink component (refused by O_NOFOLLOW) via the pinned root.
+
+        Confirms the component is a link with readlink and resolves its
+        target by a walk from the pinned root fd (``_open_parts``), so a
+        target escaping the root is rejected before any creation under
+        it; the continuation for ``rest`` uses the mkdir walk, so missing
+        components under the resolved target are created pinned as well.
+        Raises the original ``exc`` when the component is not a symlink,
+        ValueError when the target escapes the root or loops.
+        Returns ``(fd, resolved_rel)``; the caller owns the fd.
+        """
+        try:
+            target = os.readlink(part, dir_fd=parent_fd)
+        except OSError:
+            raise exc from None
+        target_rel = self._resolve_link_target(parent_rel, target)
+        if depth >= _MAX_SYMLINK_DEPTH:
+            raise ValueError("Слишком много уровней символических ссылок.") from None
+        target_fd, target_resolved = self._open_parts(
+            [p for p in target_rel.parts if p not in ("", ".")],
+            parent_fd=self.fd,
+            parent_rel=Path("."),
+            depth=depth + 1,
+        )
+        if not rest:
+            return target_fd, target_resolved
+        try:
+            if not stat.S_ISDIR(os.fstat(target_fd).st_mode):
+                raise NotADirectoryError(f"Не директория: {target_resolved}")
+            return self._mkdir_parts(
+                rest, parent_fd=target_fd, parent_rel=target_resolved, depth=depth + 1
+            )
+        finally:
+            os.close(target_fd)
+
+    def rename(self, src_rel: Path, dst_rel: Path) -> bool:
+        """Rename root-relative ``src_rel`` to root-relative ``dst_rel`` via pinned fds.
+
+        Both parent directories are opened via the pinned root, and the
+        rename runs with ``os.rename(src_name, dst_name,
+        src_dir_fd=..., dst_dir_fd=...)`` — so a link swapped after the
+        path check cannot redirect the rename outside the pinned root:
+        the source and destination names are single components inside
+        pinned directories. The destination parent is created (pinned)
+        only after the destination is confirmed absent, so a refusal
+        leaves no created folder behind. Returns True when the renamed
+        entry is a directory, determined by ``os.stat`` on the source
+        name via the pinned source parent fd immediately before the
+        rename — the type is fixed at effect time. Raises
+        FileNotFoundError when the source (or its parent) does not
+        exist, FileExistsError when the destination exists, ValueError
+        when a symlink target escapes the root or loops, or a parent
+        component is not a directory.
+        """
+        src_parts = [part for part in src_rel.parts if part not in ("", ".")]
+        dst_parts = [part for part in dst_rel.parts if part not in ("", ".")]
+        if not src_parts or not dst_parts:
+            raise ValueError("Переименование корня рабочей директории запрещено.")
+        src_parent_rel = Path(*src_parts[:-1]) if len(src_parts) > 1 else Path(".")
+        dst_parent_rel = Path(*dst_parts[:-1]) if len(dst_parts) > 1 else Path(".")
+        src_name, dst_name = src_parts[-1], dst_parts[-1]
+        src_parent_fd, _src_resolved = self.open(src_parent_rel)
+        try:
+            # The source must exist; its type is fixed at effect time.
+            # os.stat follows symlinks (like Path.is_dir) and never
+            # blocks on a special file.
+            try:
+                is_dir = stat.S_ISDIR(os.stat(src_name, dir_fd=src_parent_fd).st_mode)
+            except FileNotFoundError:
+                raise FileNotFoundError(f"Исходный путь не найден: {src_rel}") from None
+            # Open the destination parent without creating it yet: the
+            # destination cannot exist when its parent does not exist.
+            try:
+                dst_parent_fd, _dst_resolved = self.open(dst_parent_rel)
+            except FileNotFoundError:
+                # Every refusal check has passed: create the parent
+                # (pinned) only now, so a refusal above leaves no
+                # created folder behind.
+                dst_parent_parts = dst_parts[:-1]
+                if not dst_parent_parts:
+                    dst_parent_fd, _dst_resolved = os.dup(self.fd), Path(".")
+                else:
+                    dst_parent_fd, _dst_resolved = self._mkdir_parts(
+                        dst_parent_parts, parent_fd=self.fd, parent_rel=Path("."), depth=0
+                    )
+            try:
+                # The destination must not exist: checked via the pinned
+                # destination parent fd immediately before the rename.
+                try:
+                    os.lstat(dst_name, dir_fd=dst_parent_fd)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise FileExistsError(f"Целевой путь уже существует: {dst_rel}")
+                os.rename(src_name, dst_name, src_dir_fd=src_parent_fd, dst_dir_fd=dst_parent_fd)
+            finally:
+                os.close(dst_parent_fd)
+            return is_dir
+        finally:
+            os.close(src_parent_fd)
+
+    def delete(self, rel: Path, *, recursive: bool) -> None:
+        """Delete root-relative ``rel`` via the pinned parent fd.
+
+        The parent directory is opened via the pinned root, and the
+        entry is removed relative to that fd: ``os.unlink`` for a file,
+        symlink or other non-directory entry, a pinned recursive walk
+        plus ``os.rmdir`` for a directory when ``recursive``. A link
+        swapped after the path check cannot redirect the delete outside
+        the pinned root: the entry name is a single component inside a
+        pinned directory, and a symlink is unlinked, never followed.
+        Raises FileNotFoundError when the entry does not exist,
+        ValueError when the entry is the workspace root or a directory
+        delete is requested without ``recursive``.
+        """
+        parts = [part for part in rel.parts if part not in ("", ".")]
+        if not parts:
+            raise ValueError("Удаление корня рабочей директории запрещено.")
+        parent_rel = Path(*parts[:-1]) if len(parts) > 1 else Path(".")
+        name = parts[-1]
+        parent_fd, _parent_resolved = self.open(parent_rel)
+        try:
+            try:
+                mode = os.lstat(name, dir_fd=parent_fd).st_mode
+            except FileNotFoundError:
+                raise FileNotFoundError(f"Путь не найден: {rel}") from None
+            if stat.S_ISDIR(mode):
+                if not recursive:
+                    raise ValueError("Удаление директории требует recursive=true.")
+                self._rmtree_pinned(parent_fd, name)
+            else:
+                os.unlink(name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+
+    def _rmtree_pinned(self, parent_fd: int, name: str) -> None:
+        """Recursively delete directory ``name`` relative to pinned ``parent_fd``.
+
+        Walks the directory via ``os.scandir`` on a pinned directory fd
+        and unlinks each entry relative to its pinned parent fd; a
+        symlink is unlinked, never followed. A directory entry is
+        recursed into and removed with ``os.rmdir``. The directory
+        itself is removed with ``os.rmdir`` relative to ``parent_fd``
+        after its contents. Raises OSError on failure; a partial delete
+        may leave entries behind (the same as ``shutil.rmtree`` on
+        error). A very deep tree may hit the Python recursion limit
+        (the same bound as the budget subtree walk).
+        """
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        self._rmtree_pinned(fd, entry.name)
+                    else:
+                        os.unlink(entry.name, dir_fd=fd)
+        finally:
+            os.close(fd)
+        os.rmdir(name, dir_fd=parent_fd)
+
     def _open_parts(
         self,
         parts: list[str],
@@ -494,10 +754,21 @@ def _write_text_file(path: Path, content: str, *, create: bool) -> None:
     this does not prove device-open safety: opening a device may have
     driver-level side effects; only the absence of written bytes, of
     truncation, and of a hang is guaranteed.
+
+    Parent directories are created through the pinned root as well (DOT
+    FINDING 20:44): when ``create`` is True, ``ensure_parent_dirs``
+    creates the missing parents one component at a time via pinned fds,
+    so a parent link swapped after the path check cannot redirect the
+    creation outside the root, and a refusal at a symlink leaves no
+    created folder behind it. When ``create`` is False the parent must
+    already exist (the file was just read pinned); no directory is
+    created.
     """
     root = get_workspace_root()
     rel = path.relative_to(root)
     with _PinnedWorkspace(root) as pinned:
+        if create:
+            pinned.ensure_parent_dirs(rel)
         fd, _resolved_rel = pinned.open_for_write(rel, create=create)
         try:
             os.ftruncate(fd, 0)
@@ -892,7 +1163,11 @@ class WriteFileTool:
             # fixed at effect time, and the binder consumes it.
             existed = path.exists()
             effects = _admit_workspace_write(request, path, create_parents=True, writes_bytes=True)
-            path.parent.mkdir(parents=True, exist_ok=True)
+            # Parents are created pinned inside _write_text_file (S5,
+            # DOT FINDING 20:44): a string-path mkdir here would run
+            # before the pinned write open and could create a folder
+            # outside the root on a swapped parent link — and a writer
+            # refusal would not undo it.
             _write_text_file(path, content, create=True)
             return ToolResult.success(
                 {"output": "Файл сохранён.", "path": str(path), "existed": existed}, meta=effects
@@ -927,7 +1202,8 @@ class CreateFileTool:
             if existed and not overwrite:
                 return ToolResult.failure("Файл уже существует. Укажите overwrite=true.")
             effects = _admit_workspace_write(request, path, create_parents=True, writes_bytes=True)
-            path.parent.mkdir(parents=True, exist_ok=True)
+            # Parents are created pinned inside _write_text_file (S5,
+            # DOT FINDING 20:44) — see WriteFileTool.
             _write_text_file(path, content, create=True)
             return ToolResult.success(
                 {"output": "Файл создан.", "path": str(path), "existed": existed}, meta=effects
@@ -960,14 +1236,19 @@ class RenameFileTool:
                 create_parents=True,
                 subtree=old_path.is_dir(),
             )
-            new_path.parent.mkdir(parents=True, exist_ok=True)
-            # F1 (Codex round 12): the binder must know the
-            # destination's type from a fact fixed at effect time,
-            # not from bind-time state. The destination never
-            # pre-existed — the handler fails when it does — and it
-            # has the source's type by construction.
-            destination_is_dir = old_path.is_dir()
-            old_path.rename(new_path)
+            # The rename itself is pinned (S5, DOT FINDING 20:44): both
+            # parents are opened via the pinned root and the rename runs
+            # with dir_fd, so a link swapped after the check cannot
+            # redirect it outside the pinned root. The destination
+            # parent is created (pinned) only after the destination is
+            # confirmed absent, so a refusal leaves no created folder
+            # behind. The destination type comes from the pinned rename
+            # (fixed at effect time), not from the pre-effect check.
+            root = get_workspace_root()
+            with _PinnedWorkspace(root) as pinned:
+                destination_is_dir = pinned.rename(
+                    old_path.relative_to(root), new_path.relative_to(root)
+                )
             return ToolResult.success(
                 {
                     "output": "Файл переименован.",
@@ -1002,12 +1283,14 @@ class MoveFileTool:
             effects = _admit_workspace_write(
                 request, source, destination=target, create_parents=True, subtree=source.is_dir()
             )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            # F1 (Codex round 12): see RenameFileTool — the
-            # destination never pre-existed and has the source's
-            # type by construction.
-            destination_is_dir = source.is_dir()
-            source.rename(target)
+            # Pinned rename (S5, DOT FINDING 20:44) — see RenameFileTool:
+            # the destination never pre-existed (the handler fails when
+            # it does) and it has the source's type by construction.
+            root = get_workspace_root()
+            with _PinnedWorkspace(root) as pinned:
+                destination_is_dir = pinned.rename(
+                    source.relative_to(root), target.relative_to(root)
+                )
             return ToolResult.success(
                 {
                     "output": "Файл перемещён.",
@@ -1040,10 +1323,16 @@ class DeleteFileTool:
                 if not recursive:
                     return ToolResult.failure("Удаление директории требует recursive=true.")
             effects = _admit_workspace_write(request, target, subtree=target.is_dir())
-            if target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
+            # The delete itself is pinned (S5, DOT FINDING 20:44): the
+            # parent is opened via the pinned root and the entry is
+            # removed relative to that fd, so a link swapped after the
+            # check cannot redirect the delete outside the pinned root.
+            # A symlink is unlinked, never followed. A directory is
+            # removed by a pinned recursive walk (no shutil.rmtree on a
+            # path string).
+            root = get_workspace_root()
+            with _PinnedWorkspace(root) as pinned:
+                pinned.delete(target.relative_to(root), recursive=recursive)
             return ToolResult.success({"output": "Удалено.", "path": str(target)}, meta=effects)
         except WorkspaceUnavailable:
             raise  # ToolRegistry records the refusal before execution.
