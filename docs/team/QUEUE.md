@@ -178,6 +178,38 @@ python scripts/team/queue.py close E03-T10 --pr 220 --sha <40-hex> --by <инт�
 Повторное review ради переноса уже подтверждённого факта не требуется. Гейты самого
 implementation PR не меняются.
 
+## 8.1. Правка, добавление и регистрация дерева (DEC-GOV-QUEUE-01-001)
+
+Три операции закрывают то, что раньше требовало ручной правки YAML. Все они идут тем же
+CAS-писателем (`cas_write`), поднимают `revision` на 1, пишут `updated_at`/`updated_by`,
+перегенерируют `STATE.md` и прогоняют `validate` + `validate_transitions` до push.
+
+```bash
+# Q3: незанятая non-DONE запись; whitelist полей
+python scripts/team/queue.py edit E05-T04 --set status=ready --set note="..." --by buffy
+
+# Q4: новая запись строго в needs_refinement
+python scripts/team/queue.py add GOV-QUEUE-01 --title "..." --epic E05 --stream D \
+  --priority 5 --note "..." --by buffy
+
+# worktrees: только существующее integration-дерево и только по распоряжению Owner
+python scripts/team/queue.py worktrees --name Slavikai-integration \
+  --path /home/ki/Project/Slavikai-integration --purpose integration \
+  --order <github-api-url> --by buffy
+```
+
+- `edit` разрешает только `priority`, `note`, `blocker`, `refinement`, `depends_on`, `scope` и
+  статус из `ready`/`needs_refinement`/`blocked`/`paused`. Запрещены `id`, `title`, `claim`,
+  `worktree`, `branch`, `pr`, `merged_sha`; занятые (`in_progress`/`in_review`) и `done` записи
+  не редактируются, старт/review/done остаются за `claim`/`review`/`close`. `blocker` задаётся
+  JSON-объектом (`reason`/`gate`/`unblock`/`owner`), снимается значением `none`.
+- `add` требует уникальный `id`, `title`, существующие `epic`/`stream`, `priority` и `note`;
+  создаёт `needs_refinement` без claim, READY, PR и worktree. Новый epic — решение Owner.
+- `worktrees` регистрирует только дерево с `purpose: integration`, путь обязан присутствовать в
+  `git worktree list`, физические деревья не создаются. Изменение `worktrees` требует
+  проверенного `worktrees_order` (маркер `[QUEUE-WORKTREES]`, автор — Owner, через GitHub).
+  Implementation-claim в integration-дереве отклоняется.
+
 ## 9. Проверки: где и когда
 
 - `make check` **не** проверяет ревизию и переходы очереди. Обычный PR без изменений очереди

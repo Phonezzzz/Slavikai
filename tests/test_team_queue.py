@@ -868,3 +868,160 @@ def test_claim_on_explicit_implementation_purpose_still_works(tmp_path: Path) ->
     new_data, record = queue.claim_plan(data, "T1", "W1", "pr-t1", SHA_A, root=tmp_path)
     assert record["worktree"] == "W1"
     assert queue.validate(new_data, root=tmp_path) == []
+
+
+# --------------------------------------------- DEC-GOV-QUEUE-01: edit/add/worktrees
+
+
+def test_edit_moves_refined_ticket_to_ready() -> None:
+    previous = _queue_data([_ticket("T1", status="needs_refinement", note="package ready")])
+    new_data = queue.edit_plan(previous, "T1", {"status": "ready", "note": "ready by edit"})
+    assert new_data["revision"] == previous["revision"] + 1
+    assert queue.validate_transitions(previous, new_data) == []
+    assert queue._ticket(new_data, "T1").status == "ready"
+    assert new_data["updated_by"] == "buffy"
+
+
+def test_edit_rejects_non_whitelisted_fields_and_busy_tickets() -> None:
+    data = _queue_data([_ticket("T1", status="needs_refinement", note="n")])
+    with pytest.raises(queue.QueueError, match="не разрешает поля title"):
+        queue.edit_plan(data, "T1", {"title": "renamed"})
+    active = _queue_data([_active_ticket("T2")])
+    with pytest.raises(queue.QueueError, match="edit запрещён, пока тикет занят"):
+        queue.edit_plan(active, "T2", {"note": "x"})
+    done = _queue_data(
+        [
+            _ticket(
+                "T3",
+                status="done",
+                pr=7,
+                merged_sha=SHA_A,
+                evidence="PR #7 merged at " + SHA_A,
+            )
+        ]
+    )
+    with pytest.raises(queue.QueueError, match="edit запрещён для done"):
+        queue.edit_plan(done, "T3", {"note": "x"})
+
+
+def test_edit_cannot_start_or_close_ticket() -> None:
+    data = _queue_data([_ticket("T1", status="needs_refinement", note="n")])
+    for status in ("in_progress", "in_review", "done"):
+        with pytest.raises(queue.QueueError, match="status может стать только"):
+            queue.edit_plan(data, "T1", {"status": status})
+
+
+def test_edit_cli_writes_new_revision_and_state(tmp_path: Path) -> None:
+    data = _queue_data([_ticket("T1", status="needs_refinement", note="package done")])
+    stand = _stand(tmp_path, data)
+    result = _cli(
+        stand,
+        "edit",
+        "T1",
+        "--set",
+        "status=ready",
+        "--set",
+        "note=ready by validated edit",
+        "--by",
+        "buffy",
+    )
+    assert result.returncode == 0, result.stderr
+    fresh, commit = _remote_queue(stand)
+    assert fresh["revision"] == data["revision"] + 1
+    assert queue._ticket(fresh, "T1").status == "ready"
+    state = _git(stand.work, "show", f"{commit}:STATE.md")
+    assert "ревизия 2" in state
+
+
+def test_add_creates_needs_refinement_ticket_without_claim() -> None:
+    data = _queue_data([_ticket("T1", epic="E05", stream="D")])
+    new_data = queue.add_plan(
+        data,
+        {
+            "id": "T2",
+            "title": "narrow governance maintenance",
+            "epic": "E05",
+            "stream": "D",
+            "priority": 5,
+            "note": "narrow governance task",
+        },
+    )
+    ticket = queue._ticket(new_data, "T2")
+    assert ticket.status == "needs_refinement"
+    assert ticket.claim is None and ticket.worktree is None and ticket.pr is None
+    assert new_data["revision"] == data["revision"] + 1
+    assert queue.validate_transitions(data, new_data) == []
+
+
+def test_add_rejects_duplicate_unknown_epic_and_empty_note() -> None:
+    data = _queue_data([_ticket("T1", epic="E05", stream="D")])
+    with pytest.raises(queue.QueueError, match="уже существует"):
+        queue.add_plan(
+            data,
+            {"id": "T1", "title": "t", "epic": "E05", "stream": "D", "priority": 1, "note": "n"},
+        )
+    with pytest.raises(queue.QueueError, match="не существует в очереди"):
+        queue.add_plan(
+            data,
+            {"id": "T9", "title": "t", "epic": "E99", "stream": "D", "priority": 1, "note": "n"},
+        )
+    with pytest.raises(queue.QueueError, match="note обязателен"):
+        queue.add_plan(
+            data,
+            {"id": "T8", "title": "t", "epic": "E05", "stream": "D", "priority": 1, "note": ""},
+        )
+
+
+def test_worktrees_registers_existing_integration_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _queue_data([_ticket("T1", epic="E05", stream="D")])
+    stand = _stand(tmp_path, data)
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+    result = _cli(
+        stand,
+        "worktrees",
+        "--name",
+        "W3",
+        "--path",
+        str(stand.work),
+        "--by",
+        "buffy",
+        "--order",
+        "https://github.com/o/r/issues/1#issuecomment-1",
+    )
+    assert result.returncode == 0, result.stderr
+    fresh, _commit = _remote_queue(stand)
+    entry = fresh["worktrees"]["W3"]
+    assert entry["path"] == str(stand.work)
+    assert entry["purpose"] == "integration"
+    assert entry["approved"] is True
+    assert fresh["worktrees_order"]["marker"] == "[QUEUE-WORKTREES]"
+    assert fresh["revision"] == data["revision"] + 1
+    with pytest.raises(queue.QueueError, match="integration-only"):
+        queue.claim_plan(fresh, "T1", "W3", "pr-x", SHA_A, "muse", stand.work)
+
+
+def test_worktrees_rejects_unregistered_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _queue_data([_ticket("T1", epic="E05", stream="D")])
+    stand = _stand(tmp_path, data)
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+    result = _cli(
+        stand,
+        "worktrees",
+        "--name",
+        "W4",
+        "--path",
+        "/tmp/definitely-not-a-worktree",
+        "--by",
+        "buffy",
+        "--order",
+        "https://github.com/o/r/issues/1#issuecomment-2",
+    )
+    assert result.returncode != 0
+    assert "git worktree list" in result.stderr
+    fresh, _commit = _remote_queue(stand)
+    assert "W4" not in fresh["worktrees"]
+    assert fresh["revision"] == data["revision"]

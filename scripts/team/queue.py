@@ -50,7 +50,14 @@ WORKTREE_PURPOSES = ("implementation", "integration")
 WRITERS = ("buffy", "muse", "dot", "td", "owner")
 SHA1 = re.compile(r"^[0-9a-f]{40}$")
 SCOPE_MARKER = re.compile(r"<!--\s*queue-scope:\s*([^>]*?)\s*-->")
-OWNER_ORDER = {"pause": "[QUEUE-PAUSE]", "resume": "[QUEUE-RESUME]"}
+OWNER_ORDER = {
+    "pause": "[QUEUE-PAUSE]",
+    "resume": "[QUEUE-RESUME]",
+    "worktrees": "[QUEUE-WORKTREES]",
+}
+# DEC-GOV-QUEUE-01-001 Q3: whitelist полей для штатной правки незанятых записей.
+EDITABLE_FIELDS = ("priority", "note", "blocker", "refinement", "depends_on", "scope", "status")
+EDITABLE_STATUSES = ("ready", "needs_refinement", "blocked", "paused")
 DEFAULT_RESUME_REQUIRES = (
     "Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины."
 )
@@ -968,6 +975,259 @@ def review_plan(
     return new_data
 
 
+def _parse_edit_blocker(raw: str) -> dict[str, str] | None:
+    """Строит блокер из ``--set blocker=JSON``; ``none`` снимает его."""
+    if raw.strip().lower() in {"none", "null"}:
+        return None
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise QueueError(f"edit: blocker ожидался JSON или none ({exc.msg})") from None
+    mapping = _mapping(payload, "edit.blocker")
+    unknown = set(mapping) - {"reason", "gate", "unblock", "owner"}
+    if unknown:
+        raise QueueError(f"edit: неизвестные поля blocker: {', '.join(sorted(unknown))}")
+    reason = str(mapping.get("reason") or "").strip()
+    unblock = str(mapping.get("unblock") or "").strip()
+    if not reason or not unblock:
+        raise QueueError("edit: blocker требует непустые reason и unblock")
+    return {str(key): str(value) for key, value in mapping.items()}
+
+
+def _edit_value(field: str, raw: str) -> Any:
+    """Приводит значение ``--set`` к типу поля очереди."""
+    if field == "priority":
+        try:
+            return int(raw)
+        except ValueError:
+            raise QueueError(f"edit: priority ожидался целым, получено {raw!r}") from None
+    if field in ("depends_on", "scope"):
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    if field == "blocker":
+        return _parse_edit_blocker(raw)
+    if field == "status":
+        if raw not in EDITABLE_STATUSES:
+            raise QueueError(
+                "edit: status может стать только "
+                f"{', '.join(EDITABLE_STATUSES)}; старт, review и done — штатные "
+                "claim/review/close"
+            )
+        return raw
+    if not raw.strip():
+        raise QueueError(f"edit: {field} не может быть пустым")
+    return raw
+
+
+def edit_plan(
+    data: dict[str, Any],
+    ticket_id: str,
+    changes: Mapping[str, str],
+    author: str = "buffy",
+    root: Path = ROOT,
+) -> dict[str, Any]:
+    """Штатная правка незанятой non-DONE записи (DEC-GOV-QUEUE-01-001 Q3)."""
+    _require_active(data, "edit")
+    errors: list[str] = []
+    if author not in WRITERS:
+        errors.append(f"edit: by вне списка {', '.join(WRITERS)}")
+    ticket = _ticket(data, ticket_id)
+    unknown = sorted(set(changes) - set(EDITABLE_FIELDS))
+    if unknown:
+        errors.append(
+            f"ticket {ticket_id}: edit не разрешает поля {', '.join(unknown)}; "
+            f"допустимы {', '.join(EDITABLE_FIELDS)}"
+        )
+    if ticket.claim is not None or ticket.status in ACTIVE:
+        errors.append(
+            f"ticket {ticket_id}: edit запрещён, пока тикет занят (сначала release или "
+            "закрытие штатной операцией)"
+        )
+    if ticket.status == "done":
+        errors.append(f"ticket {ticket_id}: edit запрещён для done")
+    parsed: dict[str, Any] = {}
+    for name, raw in changes.items():
+        if name not in EDITABLE_FIELDS:
+            continue
+        try:
+            parsed[name] = _edit_value(name, raw)
+        except QueueError as exc:
+            errors.append(str(exc))
+    if errors:
+        raise QueueError("; ".join(errors))
+
+    new_data = copy.deepcopy(data)
+    new_data["revision"] = int(data.get("revision", 0)) + 1
+    new_data["updated_at"] = _today()
+    new_data["updated_by"] = author
+    new_entries: list[dict[str, Any]] = []
+    for entry in _ticket_entries(data):
+        if entry.get("id") != ticket_id:
+            new_entries.append(entry)
+            continue
+        updated = copy.deepcopy(entry)
+        updated.update(parsed)
+        updated["updated_by"] = author
+        updated["updated_at"] = _now()
+        new_entries.append(updated)
+    new_data["tickets"] = new_entries
+    errors = validate(new_data, root)
+    errors.extend(validate_transitions(data, new_data))
+    if errors:
+        raise QueueError("; ".join(errors))
+    return new_data
+
+
+def add_plan(
+    data: dict[str, Any],
+    spec: Mapping[str, Any],
+    author: str = "buffy",
+    root: Path = ROOT,
+) -> dict[str, Any]:
+    """Заводит запись в needs_refinement без claim и READY (DEC-GOV-QUEUE-01-001 Q4)."""
+    _require_active(data, "add")
+    errors: list[str] = []
+    if author not in WRITERS:
+        errors.append(f"add: by вне списка {', '.join(WRITERS)}")
+    tickets = _tickets(data)
+    ticket_id = str(spec.get("id") or "").strip()
+    if not ticket_id:
+        errors.append("add: нужен уникальный id")
+    elif any(ticket.id == ticket_id for ticket in tickets):
+        errors.append(f"ticket {ticket_id}: уже существует")
+    for name in ("title", "epic", "stream", "note"):
+        if not str(spec.get(name) or "").strip():
+            errors.append(f"add: {name} обязателен и не может быть пустым")
+    epics = {str(ticket.raw.get("epic")) for ticket in tickets if ticket.raw.get("epic")}
+    epic = str(spec.get("epic") or "")
+    if epic and epic not in epics:
+        errors.append(
+            f"add: epic {epic!r} не существует в очереди ({', '.join(sorted(epics))}); "
+            "новый epic — решение Owner, не операция add"
+        )
+    streams = {str(ticket.raw.get("stream")) for ticket in tickets if ticket.raw.get("stream")}
+    stream = str(spec.get("stream") or "")
+    if stream and stream not in streams:
+        errors.append(
+            f"add: stream {stream!r} не существует в очереди ({', '.join(sorted(streams))})"
+        )
+    priority_raw = spec.get("priority")
+    try:
+        priority = int(priority_raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        errors.append(f"add: priority ожидался целым, получено {priority_raw!r}")
+        priority = 0
+    if priority < 1:
+        errors.append("add: priority должно быть >= 1")
+    if errors:
+        raise QueueError("; ".join(errors))
+
+    now = _now()
+    entry: dict[str, Any] = {
+        "id": ticket_id,
+        "title": str(spec["title"]),
+        "epic": epic,
+        "stream": stream,
+        "status": "needs_refinement",
+        "priority": priority,
+        "depends_on": [],
+        "scope": [],
+        "worktree": None,
+        "branch": None,
+        "pr": None,
+        "merged_sha": None,
+        "refinement": spec.get("refinement"),
+        "evidence": None,
+        "claim": None,
+        "blocker": None,
+        "audit": {"state": "none", "report": None},
+        "note": str(spec["note"]),
+        "updated_by": author,
+        "updated_at": now,
+    }
+    new_data = copy.deepcopy(data)
+    new_data["revision"] = int(data.get("revision", 0)) + 1
+    new_data["updated_at"] = _today()
+    new_data["updated_by"] = author
+    new_data["tickets"] = [*_ticket_entries(data), entry]
+    errors = validate(new_data, root)
+    errors.extend(validate_transitions(data, new_data))
+    if errors:
+        raise QueueError("; ".join(errors))
+    return new_data
+
+
+def register_worktree_plan(
+    data: dict[str, Any],
+    name: str,
+    path: Path,
+    order: Mapping[str, str],
+    purpose: str = "integration",
+    stream: str | None = None,
+    author: str = "buffy",
+    root: Path = ROOT,
+) -> dict[str, Any]:
+    """Регистрирует существующее integration-дерево по распоряжению Owner."""
+    _require_active(data, "worktrees")
+    errors: list[str] = []
+    if author not in WRITERS:
+        errors.append(f"worktrees: by вне списка {', '.join(WRITERS)}")
+    if purpose != "integration":
+        errors.append(
+            "worktrees: операция регистрирует только дерево purpose=integration; "
+            "implementation-слоты — решение Owner, не операция worktrees"
+        )
+    worktrees = _approved_worktrees(data)
+    if name in worktrees:
+        errors.append(f"worktrees.{name}: уже зарегистрировано")
+    if not path.is_absolute():
+        errors.append(f"worktrees.{name}: путь должен быть абсолютным, получено {str(path)!r}")
+    registered = {
+        line.removeprefix("worktree ")
+        for line in (_git_or_none(root, "worktree", "list", "--porcelain") or "").splitlines()
+        if line.startswith("worktree ")
+    }
+    if str(path) not in registered:
+        errors.append(
+            f"worktrees.{name}: {path} нет в `git worktree list` этого репозитория "
+            "— новые физические деревья этой операцией не создаются"
+        )
+    if stream is not None:
+        streams = {
+            str(ticket.raw.get("stream")) for ticket in _tickets(data) if ticket.raw.get("stream")
+        }
+        if stream not in streams:
+            errors.append(
+                f"worktrees.{name}: stream {stream!r} не существует в очереди "
+                f"({', '.join(sorted(streams))})"
+            )
+    if errors:
+        raise QueueError("; ".join(errors))
+
+    entry: dict[str, Any] = {
+        "path": str(path),
+        "approved": True,
+        "purpose": purpose,
+        "note": (
+            "Integration-only (JIT rebase переданных веток и fast-forward в main); "
+            f"зарегистрировано по распоряжению Owner {order.get('url')}; "
+            "claim под implementation отклоняется."
+        ),
+    }
+    if stream is not None:
+        entry["stream"] = stream
+    new_data = copy.deepcopy(data)
+    new_data["worktrees"] = {**worktrees, name: entry}
+    new_data["worktrees_order"] = dict(order)
+    new_data["revision"] = int(data.get("revision", 0)) + 1
+    new_data["updated_at"] = _today()
+    new_data["updated_by"] = author
+    errors = validate(new_data, root)
+    errors.extend(validate_transitions(data, new_data))
+    if errors:
+        raise QueueError("; ".join(errors))
+    return new_data
+
+
 def parse_scope(body: str) -> frozenset[str]:
     match = SCOPE_MARKER.search(body)
     if not match:
@@ -1192,7 +1452,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Единая очередь SlavikAI")
     parser.add_argument(
         "action",
-        choices=("show", "check", "claim", "review", "release", "close", "mode", "init"),
+        choices=(
+            "show",
+            "check",
+            "claim",
+            "review",
+            "release",
+            "close",
+            "mode",
+            "edit",
+            "add",
+            "worktrees",
+            "init",
+        ),
     )
     parser.add_argument("ticket", nargs="?")
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -1213,6 +1485,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reason", default="")
     parser.add_argument("--pause", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--set",
+        dest="changes",
+        action="append",
+        default=[],
+        metavar="FIELD=VALUE",
+        help="поле edit (priority/note/blocker/refinement/depends_on/scope/status)",
+    )
+    parser.add_argument("--priority", type=int, help="priority для add")
+    parser.add_argument("--title", help="title для add")
+    parser.add_argument("--epic", help="существующий epic для add")
+    parser.add_argument("--stream", help="существующий stream для add/worktrees")
+    parser.add_argument("--path", type=Path, help="абсолютный путь дерева для worktrees")
+    parser.add_argument("--name", help="имя дерева в worktrees")
+    parser.add_argument("--purpose", default="integration", help="назначение дерева")
     parser.add_argument("--from", dest="source", type=Path, help="queue.yaml для init")
     args = parser.parse_args(argv)
     root: Path = args.root.resolve()
@@ -1341,6 +1628,103 @@ def main(argv: list[str] | None = None) -> int:
                 print("следующие READY: " + ", ".join(ticket.id for ticket in next_ready))
             else:
                 print("следующих READY нет")
+            return 0
+
+        if args.action == "edit":
+            if not args.ticket or not args.changes:
+                raise QueueError("edit: нужны TICKET и хотя бы один --set FIELD=VALUE")
+            changes: dict[str, str] = {}
+            for item in args.changes:
+                field, sep, raw = item.partition("=")
+                field = field.strip()
+                if not sep or not field:
+                    raise QueueError(f"edit: ожидалось FIELD=VALUE, получено {item!r}")
+                if field in changes:
+                    raise QueueError(f"edit: поле {field} задано дважды")
+                changes[field] = raw
+            new_data = edit_plan(data, args.ticket, changes, args.by, root)
+            new_commit = commit_queue(
+                root,
+                new_data,
+                commit,
+                f"queue: edit {args.ticket} ({', '.join(sorted(changes))})",
+                args.remote,
+                args.ref,
+            )
+            fresh, _fresh_commit = fetch_queue(root, args.remote, args.ref)
+            ticket = _ticket(fresh, args.ticket)
+            print(
+                f"тикет изменён: {args.ticket} -> {ticket.status} "
+                f"({new_commit}, revision {fresh.get('revision')})"
+            )
+            return 0
+
+        if args.action == "add":
+            if (
+                not args.ticket
+                or not args.title
+                or not args.epic
+                or not args.stream
+                or args.priority is None
+                or not args.note
+            ):
+                raise QueueError("add: нужны ID, --title, --epic, --stream, --priority и --note")
+            spec = {
+                "id": args.ticket,
+                "title": args.title,
+                "epic": args.epic,
+                "stream": args.stream,
+                "priority": args.priority,
+                "note": args.note,
+            }
+            new_data = add_plan(data, spec, args.by, root)
+            new_commit = commit_queue(
+                root,
+                new_data,
+                commit,
+                f"queue: add {args.ticket}",
+                args.remote,
+                args.ref,
+            )
+            fresh, _fresh_commit = fetch_queue(root, args.remote, args.ref)
+            ticket = _ticket(fresh, args.ticket)
+            print(
+                f"тикет добавлен: {ticket.id} ({ticket.status})"
+                f" [{new_commit}, revision {fresh.get('revision')}]"
+            )
+            return 0
+
+        if args.action == "worktrees":
+            if not args.name or args.path is None:
+                raise QueueError("worktrees: нужны --name и --path")
+            if not args.order:
+                raise QueueError(
+                    "worktrees: нужен --order со ссылкой на распоряжение Owner "
+                    "с маркером [QUEUE-WORKTREES]"
+                )
+            order = verify_owner_order(root, args.order, "worktrees")
+            new_data = register_worktree_plan(
+                data,
+                args.name,
+                args.path,
+                order,
+                args.purpose,
+                args.stream,
+                args.by,
+                root,
+            )
+            new_commit = commit_queue(
+                root,
+                new_data,
+                commit,
+                f"queue: register worktree {args.name} ({args.purpose})",
+                args.remote,
+                args.ref,
+            )
+            print(
+                f"worktree зарегистрировано: {args.name} -> {args.path} "
+                f"({new_commit}, revision {new_data.get('revision')})"
+            )
             return 0
 
         if args.action == "mode":
