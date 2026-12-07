@@ -174,6 +174,99 @@ class _PinnedWorkspace:
         parts = [part for part in rel.parts if part not in ("", ".")]
         return self._open_parts(parts, parent_fd=self.fd, parent_rel=Path("."), depth=0)
 
+    def open_for_write(self, rel: Path, *, create: bool = False) -> tuple[int, Path]:
+        """Open root-relative ``rel`` for writing via the pinned root fd.
+
+        Returns ``(fd, resolved_rel)``: ``fd`` is a write descriptor to a
+        regular file and ``resolved_rel`` is the root-relative path of the
+        actual target after resolving every symlink component. The
+        descriptor is opened ``O_WRONLY | O_NONBLOCK`` (plus ``O_CREAT``
+        when ``create``) and is fstat-checked — only a regular file is
+        accepted — but it is NOT truncated yet: the caller truncates with
+        ``os.ftruncate`` after this call, on the same descriptor, so the
+        type check always happens before any truncation (there is no
+        ``O_TRUNC`` on the open). A FIFO without a reader fails the open
+        (``ENXIO``); a FIFO with a reader, a socket or a device is
+        rejected by the fstat check before any byte is written or
+        truncated. The caller owns the returned fd.
+
+        Raises FileNotFoundError when the entry (or its parent) does not
+        exist and ``create`` is False, ValueError when a symlink target
+        escapes the root or loops, or the entry is not a regular file,
+        NotADirectoryError when a non-final component is not a directory.
+        """
+        parts = [part for part in rel.parts if part not in ("", ".")]
+        if not parts:
+            raise ValueError("Запись в корень рабочей директории запрещена.")
+        parent_rel = Path(*parts[:-1]) if len(parts) > 1 else Path(".")
+        name = parts[-1]
+        parent_fd, parent_resolved = self.open(parent_rel)
+        try:
+            return self._open_write_final(parent_fd, parent_resolved, name, create=create, depth=0)
+        finally:
+            os.close(parent_fd)
+
+    def _open_write_final(
+        self,
+        parent_fd: int,
+        parent_rel: Path,
+        name: str,
+        *,
+        create: bool,
+        depth: int = 0,
+    ) -> tuple[int, Path]:
+        """Open the final path component for writing, relative to a pinned parent fd.
+
+        Opens with ``O_WRONLY | O_NONBLOCK | O_NOFOLLOW`` (plus
+        ``O_CREAT`` when ``create``) and fstat-checks the obtained
+        descriptor: only a regular file is accepted, before any
+        truncation. A symlink is resolved by readlink plus a walk from
+        the pinned root fd, so a link swapped after the path check cannot
+        redirect the write outside the pinned root.
+        """
+        try:
+            fd = os.open(
+                name,
+                os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | (os.O_CREAT if create else 0),
+                0o666,
+                dir_fd=parent_fd,
+            )
+        except OSError as exc:
+            # A symlink is refused by O_NOFOLLOW (ELOOP). Confirm it is a
+            # link with readlink; any other failure keeps the original error.
+            try:
+                target = os.readlink(name, dir_fd=parent_fd)
+            except OSError:
+                raise exc from None
+            target_rel = self._resolve_link_target(parent_rel, target)
+            if depth >= _MAX_SYMLINK_DEPTH:
+                raise ValueError("Слишком много уровней символических ссылок.") from None
+            return self._open_write_rel(target_rel, create=create, depth=depth + 1)
+        # Metadata check, separate from the open, on the actually obtained
+        # descriptor — and before any truncation: only a regular file may
+        # be written. A FIFO, socket or device is rejected here; nothing
+        # has been truncated yet (there is no O_TRUNC on the open).
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode):
+            os.close(fd)
+            raise ValueError(f"Запись в специальный файл запрещена: {parent_rel / name}")
+        return fd, parent_rel / name
+
+    def _open_write_rel(self, rel: Path, *, create: bool, depth: int) -> tuple[int, Path]:
+        """Open a symlink target (root-relative) for writing, from the pinned root."""
+        parts = [part for part in rel.parts if part not in ("", ".")]
+        if not parts:
+            raise ValueError("Запись в корень рабочей директории запрещена.")
+        parent_rel = Path(*parts[:-1]) if len(parts) > 1 else Path(".")
+        name = parts[-1]
+        parent_fd, parent_resolved = self.open(parent_rel)
+        try:
+            return self._open_write_final(
+                parent_fd, parent_resolved, name, create=create, depth=depth
+            )
+        finally:
+            os.close(parent_fd)
+
     def _open_parts(
         self,
         parts: list[str],
@@ -382,31 +475,36 @@ def _read_fd_content(fd: int, *, max_bytes: int | None = None) -> tuple[str, int
         return _read_binary_handle(handle, limit=limit)
 
 
-def _write_text_file(path: Path, content: str) -> None:
-    """Write UTF-8 text to a workspace file without opening a special file.
+def _write_text_file(path: Path, content: str, *, create: bool) -> None:
+    """Write UTF-8 text to a workspace file through the pinned root.
 
-    The write-side choke point (DEC-E04-T02-BUDGET-001, S5): opens with
-    O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK and fstats the obtained
-    descriptor — only a regular file is accepted, before any byte is
-    written. A FIFO can neither block the open (O_NONBLOCK) nor receive
-    bytes (fstat rejects it first); a socket fails the open (ENXIO); a
-    device is rejected by fstat before any byte is written. The type check
-    is on the actually opened descriptor, not on a pre-open stat, so a swap
-    between check and open cannot redirect the write. Symlinks are followed
-    (no O_NOFOLLOW): the target was verified inside the root by
-    _ensure_in_workspace, and fstat checks the target that is actually
-    written. Like the read side, this does not prove device-open safety:
-    opening a device may have driver-level side effects; only the absence
-    of written bytes and of a hang is guaranteed.
+    The write-side choke point (DEC-E04-T02-BUDGET-001, S5; DOT FINDING
+    20:03): the file is opened for writing through the pinned workspace
+    root (``_PinnedWorkspace.open_for_write``), never by re-opening a
+    path string. Every component is opened relative to a pinned directory
+    descriptor, and a symlink target escaping the root is rejected before
+    the write open — so a link swapped between the path check and the
+    open cannot redirect the write outside the pinned root. The obtained
+    descriptor is fstat-checked (only a regular file) and only then
+    truncated with ``os.ftruncate`` on the same descriptor, so the type
+    check always happens before any truncation: there is no ``O_TRUNC``
+    on the open. A FIFO without a reader fails the open (``ENXIO``); a
+    FIFO with a reader, a socket or a device is rejected by the fstat
+    check before any byte is written or truncated. Like the read side,
+    this does not prove device-open safety: opening a device may have
+    driver-level side effects; only the absence of written bytes, of
+    truncation, and of a hang is guaranteed.
     """
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK, 0o666)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"Запись в специальный файл запрещена: {path}")
-        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as handle:
-            handle.write(content)
-    finally:
-        os.close(fd)
+    root = get_workspace_root()
+    rel = path.relative_to(root)
+    with _PinnedWorkspace(root) as pinned:
+        fd, _resolved_rel = pinned.open_for_write(rel, create=create)
+        try:
+            os.ftruncate(fd, 0)
+            with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as handle:
+                handle.write(content)
+        finally:
+            os.close(fd)
 
 
 def _is_allowed_workspace_file(path: Path) -> bool:
@@ -795,7 +893,7 @@ class WriteFileTool:
             existed = path.exists()
             effects = _admit_workspace_write(request, path, create_parents=True, writes_bytes=True)
             path.parent.mkdir(parents=True, exist_ok=True)
-            _write_text_file(path, content)
+            _write_text_file(path, content, create=True)
             return ToolResult.success(
                 {"output": "Файл сохранён.", "path": str(path), "existed": existed}, meta=effects
             )
@@ -830,7 +928,7 @@ class CreateFileTool:
                 return ToolResult.failure("Файл уже существует. Укажите overwrite=true.")
             effects = _admit_workspace_write(request, path, create_parents=True, writes_bytes=True)
             path.parent.mkdir(parents=True, exist_ok=True)
-            _write_text_file(path, content)
+            _write_text_file(path, content, create=True)
             return ToolResult.success(
                 {"output": "Файл создан.", "path": str(path), "existed": existed}, meta=effects
             )
@@ -988,7 +1086,7 @@ class ApplyPatchTool:
             )
             if not dry_run:
                 effects = _admit_workspace_write(request, path, writes_bytes=True) or {}
-                _write_text_file(path, patched)
+                _write_text_file(path, patched, create=False)
             return ToolResult.success(
                 {
                     "output": "Патч применён." if not dry_run else "Патч проверен (dry run).",

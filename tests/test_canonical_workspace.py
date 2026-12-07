@@ -1194,6 +1194,143 @@ def test_rename_and_delete_fifo_do_not_hang(tmp_path: Path) -> None:
         assert not (workspace.root / "moved.txt").exists()
 
 
+# --- S5 write TOCTOU fix (DOT FINDING 20:03): the write open is bound to
+# --- the pinned root descriptor; a link swapped after the path check cannot
+# --- redirect the write outside the root, and the type check happens before
+# --- any truncation (no O_TRUNC on the open). ---
+
+
+def _swap_file_for_link_on_first_write_open(
+    monkeypatch, target_file: Path, outside: Path, name: str
+) -> dict:
+    """Replace ``target_file`` with a symlink to ``outside`` on the first write open of ``name``.
+
+    Monkeypatches _PinnedWorkspace._open_write_final so the swap happens
+    inside the write traversal, between the path check and the write open
+    that uses it. Returns the ``swapped`` flag dict; tests assert it to
+    prove the swap was actually exercised (a test that never swaps proves
+    nothing).
+    """
+    from tools import workspace_tools as wt
+
+    orig_final = wt._PinnedWorkspace._open_write_final
+    swapped = {"done": False}
+
+    def swapping_final(self, parent_fd, parent_rel, n, *, create, depth=0):
+        if n == name and not swapped["done"]:
+            swapped["done"] = True
+            target_file.unlink()
+            target_file.symlink_to(outside)
+        return orig_final(self, parent_fd, parent_rel, n, create=create, depth=depth)
+
+    monkeypatch.setattr(wt._PinnedWorkspace, "_open_write_final", swapping_final)
+    return swapped
+
+
+def test_write_uses_pinned_open_not_swapped_link(monkeypatch, tmp_path: Path) -> None:
+    # The target file is swapped for a symlink to an outside file between
+    # the path check and the write open. On the unfixed code the outside
+    # file is truncated and overwritten (repro: result.ok=True,
+    # outside='pwned\n'); the pinned write open rejects the escape and
+    # leaves the outside file untouched.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("topsecret\n")
+    real = workspace.root / "real.txt"
+    real.write_text("real\n")
+    swapped = _swap_file_for_link_on_first_write_open(monkeypatch, real, outside, "real.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "real.txt", "content": "pwned\n"})
+        )
+    assert not result.ok
+    # Never truncated, never written: the type check and the root binding
+    # happen before any truncation (no O_TRUNC on the open).
+    assert outside.read_text() == "topsecret\n"
+    assert swapped["done"], "the link swap must have been exercised"
+    assert real.is_symlink() and real.resolve() == outside
+
+
+def test_create_uses_pinned_open_not_swapped_link(monkeypatch, tmp_path: Path) -> None:
+    # Same swap as the write test, through the create tool (overwrite).
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("topsecret\n")
+    real = workspace.root / "real.txt"
+    real.write_text("real\n")
+    swapped = _swap_file_for_link_on_first_write_open(monkeypatch, real, outside, "real.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_create",
+                {"path": "real.txt", "content": "pwned\n", "overwrite": True},
+            )
+        )
+    assert not result.ok
+    assert outside.read_text() == "topsecret\n"
+    assert swapped["done"], "the link swap must have been exercised"
+    assert real.is_symlink() and real.resolve() == outside
+
+
+def test_patch_uses_pinned_open_not_swapped_link(monkeypatch, tmp_path: Path) -> None:
+    # The patch original is read from the pinned root; the swap happens on
+    # the write open that stores the patched result, so the outside file
+    # must stay untouched even though the read succeeded.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("topsecret\n")
+    real = workspace.root / "real.txt"
+    real.write_text("hello\nworld\n")
+    swapped = _swap_file_for_link_on_first_write_open(monkeypatch, real, outside, "real.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest(
+                "workspace_patch",
+                {"path": "real.txt", "patch": "@@ -1,2 +1,2 @@\n-hello\n+HELLO\n world\n"},
+            )
+        )
+    assert not result.ok
+    assert outside.read_text() == "topsecret\n"
+    assert swapped["done"], "the link swap must have been exercised"
+    assert real.is_symlink() and real.resolve() == outside
+
+
+def test_write_through_in_root_link_still_works(tmp_path: Path) -> None:
+    # The pinned write open preserves in-root-link behaviour: writing
+    # through a link to a regular file writes the target, as before.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "real.txt").write_text("hello\n")
+    (workspace.root / "alias.txt").symlink_to(workspace.root / "real.txt")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "alias.txt", "content": "new\n"})
+        )
+    assert result.ok, result.error
+    assert (workspace.root / "real.txt").read_text() == "new\n"
+
+
+def test_write_nested_new_path_still_works(tmp_path: Path) -> None:
+    # Parents are created before the pinned write open; a nested new file
+    # is created through the pinned parent walk.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_write", {"path": "sub/dir/new.txt", "content": "x\n"})
+        )
+    assert result.ok, result.error
+    assert (workspace.root / "sub/dir/new.txt").read_text() == "x\n"
+
+
 # --- S6: publication is atomic and verifies the principal --------------------
 
 
