@@ -3,7 +3,7 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 12
+**Режим:** ACTIVE · ревизия 13
 **Очередь сверена:** 2026-12-07 · buffy
 
 ### Активная работа (0)
@@ -18,10 +18,10 @@
 
 ### Ожидают пакета или решения (6)
 - **E05-T02** — Принят как срез; остальной scope требует пакета и проверки зависимостей.
-- **E04-T03** — Пакет опубликован (PR #222, main a3640d1; baseline 4ffd7f6). Verifier-срез DONE: PR #164, main 7affb3f.
-  - Блокер: Пакет опубликован, но implementation упирается в решение TD по механизму identity процесса и в отсутствие worktree потока E
-  - Гейт: решение TD по Q2 пакета и создание Slavikai-workspace
-  - Снять: decision_id по identity (container_id+engine generation | host PID+start ticks+cgroup) и worktree в git worktree list
+- **E04-T03** — Пакет опубликован (PR #222, main a3640d1; baseline 4ffd7f6). Verifier-срез DONE: PR #164, main 7affb3f. Блокер сужен: решения TD по Q2 записано, слот потока E существует; открыто только представление среза T02 в очереди.
+  - Блокер: Пакет полон (PR #222, main a3640d1), Q2 решён DEC-E04-T03-Q2-001, worktree Slavikai-workspace существует. Остаётся контрактное предусловие: по DEC-E04-T03-DEP-001 T03 стартует на проверяемом срезе T02 (S1-S6), а форма записи этого ребра в очереди не согласована (docs/team/pause-audit.md §4.5 п.2) — валидатор требует depends_on со статусом done
+  - Гейт: согласованная форма записи контрактного среза T02 в очереди
+  - Снять: решение по представлению среза S1-S6 (отдельный тикет либо согласованный способ) и старт T03 после него
   - Решает: td
 - **E03-T11** — Пакет опубликован (PR #227, main 8a94616): аудит T11, acceptance, зависимости и границы. READY не выставляется: T11 идёт шагом 7 после E03-T10, а PR #213 остаётся blocked (review-гейт с двумя P2 Greptile + A14/PD-002).
 - **E05-T04** — Полный пакет опубликован (PR #227, main 8a94616): durable RunState, restart recovery, admission idempotency, поздняя evidence и тесты. Остаётся depends_on E05-T03 (needs_refinement).

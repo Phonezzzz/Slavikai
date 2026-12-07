@@ -1,5 +1,5 @@
 version: 2
-revision: 12
+revision: 13
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -216,19 +216,22 @@ tickets:
   evidence: null
   claim: null
   blocker:
-    reason: Пакет опубликован, но implementation упирается в решение TD по механизму identity процесса
-      и в отсутствие worktree потока E.
-    gate: решение TD по Q2 пакета и создание Slavikai-workspace
-    unblock: decision_id по identity (container_id+engine generation | host PID+start ticks+cgroup) и
-      worktree в git worktree list
+    reason: 'Пакет полон (PR #222, main a3640d1), Q2 решён DEC-E04-T03-Q2-001, worktree Slavikai-workspace
+      существует. Остаётся контрактное предусловие: по DEC-E04-T03-DEP-001 T03 стартует на проверяемом
+      срезе T02 (S1-S6), а форма записи этого ребра в очереди не согласована (docs/team/pause-audit.md
+      §4.5 п.2) — валидатор требует depends_on со статусом done.'
+    gate: согласованная форма записи контрактного среза T02 в очереди
+    unblock: решение по представлению среза S1-S6 (отдельный тикет либо согласованный способ) и старт
+      T03 после него
     owner: td
   audit:
     state: none
     report: null
   note: 'Пакет опубликован (PR #222, main a3640d1; baseline 4ffd7f6). Verifier-срез DONE: PR #164, main
-    7affb3f.'
+    7affb3f. Блокер сужен: решения TD по Q2 записано, слот потока E существует; открыто только представление
+    среза T02 в очереди.'
   updated_by: buffy
-  updated_at: '2026-12-07T08:37:24.991590+00:00'
+  updated_at: '2026-12-07T12:07:58.274081+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
