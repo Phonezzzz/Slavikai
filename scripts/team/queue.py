@@ -46,6 +46,7 @@ STATUSES = (
     "done",
 )
 ACTIVE = ("in_progress", "in_review")
+WORKTREE_PURPOSES = ("implementation", "integration")
 WRITERS = ("buffy", "muse", "dot", "td", "owner")
 SHA1 = re.compile(r"^[0-9a-f]{40}$")
 SCOPE_MARKER = re.compile(r"<!--\s*queue-scope:\s*([^>]*?)\s*-->")
@@ -238,6 +239,14 @@ def _approved_worktrees(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     }
 
 
+def _worktree_purpose(entry: dict[str, Any]) -> str:
+    """Назначение дерева; отсутствие поля — implementation slot (обратно совместимо)."""
+    purpose = entry.get("purpose")
+    if purpose is None:
+        return "implementation"
+    return str(purpose)
+
+
 def _evidence_names_release(evidence: str, pr: int, merged_sha: str) -> bool:
     lowered = evidence.lower()
     return merged_sha in lowered or f"#{pr}" in lowered
@@ -297,6 +306,11 @@ def validate(data: dict[str, Any], root: Path = ROOT) -> list[str]:
         _text(entry.get("path"), f"worktrees.{name}.path")
         if not isinstance(entry.get("approved"), bool):
             errors.append(f"worktrees.{name}.approved: ожидалось true/false")
+        purpose = entry.get("purpose")
+        if purpose is not None and purpose not in WORKTREE_PURPOSES:
+            errors.append(
+                f"worktrees.{name}.purpose: ожидалось одно из {', '.join(WORKTREE_PURPOSES)}"
+            )
 
     try:
         tickets = _tickets(data)
@@ -326,6 +340,13 @@ def validate(data: dict[str, Any], root: Path = ROOT) -> list[str]:
                 errors.append(
                     f"{where}: worktree {ticket.worktree} не разрешён (approved: false); "
                     "активная работа в нём недопустима — нужен blocked с решением Owner"
+                )
+            elif _worktree_purpose(
+                worktrees[ticket.worktree]
+            ) == "integration" and ticket.status in (*ACTIVE, "ready"):
+                errors.append(
+                    f"{where}: worktree {ticket.worktree} integration-only; "
+                    "implementation-задача в нём недопустима"
                 )
         if ticket.status == "blocked":
             if ticket.blocker is None:
@@ -795,6 +816,8 @@ def claim_plan(
         errors.append(f"worktree {worktree}: отсутствует в worktrees")
     elif worktrees[worktree].get("approved") is not True:
         errors.append(f"worktree {worktree}: не разрешён (approved: false)")
+    elif _worktree_purpose(worktrees[worktree]) == "integration":
+        errors.append(f"worktree {worktree}: integration-only — implementation claim запрещён")
     else:
         busy = [
             item.id

@@ -801,3 +801,70 @@ def test_paused_mode_rejects_every_write_and_resume_reopens_cas(
     ticket = next(item for item in data["tickets"] if item["id"] == "T1")
     assert ticket["status"] == "done"
     assert data["mode"] == "active"
+
+
+# ------------------------------------------------------- integration-only worktrees
+
+
+def _integration_worktrees() -> dict[str, Any]:
+    return {
+        "W1": {"path": "/tmp/w1", "stream": "A", "approved": True, "purpose": "integration"},
+        "W2": {"path": "/tmp/w2", "stream": "A", "approved": True},
+    }
+
+
+def _refinement_fixture(tmp_path: Path) -> None:
+    target = tmp_path / "docs" / "refinement" / "README.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("# refinement packages\n", encoding="utf-8")
+
+
+def test_claim_on_integration_only_worktree_is_rejected(tmp_path: Path) -> None:
+    _refinement_fixture(tmp_path)
+    data = _queue_data([_ticket("T1")], worktrees=_integration_worktrees())
+    with pytest.raises(queue.QueueError, match="integration-only"):
+        queue.claim_plan(data, "T1", "W1", "pr-t1", SHA_A, root=tmp_path)
+
+
+def test_active_record_on_integration_only_worktree_is_rejected() -> None:
+    data = _queue_data([_active_ticket("T1")], worktrees=_integration_worktrees())
+    errors = queue.validate(data)
+    assert any("integration-only" in error for error in errors), errors
+
+
+def test_ready_record_on_integration_only_worktree_is_rejected() -> None:
+    data = _queue_data([_ticket("T1", worktree="W1")], worktrees=_integration_worktrees())
+    errors = queue.validate(data)
+    assert any("integration-only" in error for error in errors), errors
+
+
+def test_unknown_worktree_purpose_is_rejected() -> None:
+    worktrees = {
+        "W1": {"path": "/tmp/w1", "stream": "A", "approved": True, "purpose": "staging"},
+    }
+    errors = queue.validate(_queue_data([_ticket("T1")], worktrees=worktrees))
+    assert any("purpose" in error for error in errors), errors
+
+
+def test_claim_on_implementation_worktree_still_works(tmp_path: Path) -> None:
+    _refinement_fixture(tmp_path)
+    data = _queue_data([_ticket("T1")], worktrees=_integration_worktrees())
+    new_data, record = queue.claim_plan(data, "T1", "W2", "pr-t1", SHA_A, root=tmp_path)
+    assert record["worktree"] == "W2"
+    assert queue.validate(new_data, root=tmp_path) == []
+
+
+def test_claim_on_explicit_implementation_purpose_still_works(tmp_path: Path) -> None:
+    _refinement_fixture(tmp_path)
+    worktrees = {
+        "W1": {
+            "path": "/tmp/w1",
+            "stream": "A",
+            "approved": True,
+            "purpose": "implementation",
+        },
+    }
+    data = _queue_data([_ticket("T1")], worktrees=worktrees)
+    new_data, record = queue.claim_plan(data, "T1", "W1", "pr-t1", SHA_A, root=tmp_path)
+    assert record["worktree"] == "W1"
+    assert queue.validate(new_data, root=tmp_path) == []

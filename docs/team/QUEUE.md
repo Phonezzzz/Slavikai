@@ -52,6 +52,8 @@ worktrees:
     path: /home/ki/Project/Slavikai-rebuild
     stream: A
     approved: true
+    purpose: implementation  # implementation (по умолчанию) | integration —
+                              # только JIT rebase и FF, без implementation claim
 
 tickets:
   - id: E03-T10
