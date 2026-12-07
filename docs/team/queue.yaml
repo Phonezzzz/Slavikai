@@ -240,8 +240,8 @@ tickets:
   blocker:
     reason: 'HEAD a8ee3a9: CI x2 success, но независимого review на этом SHA нет (последний — Gemini на
       1741079), 8 unresolved-тредов; обход overwrite=false через симлинк не закрыт — воспроизведено на
-      коде: open_for_write(exclusive=True) по in-root ссылке на отсутствующую цель открывается и создаёт
-      файл, _open_write_final не проверяет exclusive после readlink. Greptile исчерпал review-кредиты
+      коде: open_for_write(create=True, exclusive=True) по in-root ссылке на отсутствующую цель открывается
+      и создаёт файл, _open_write_final не проверяет exclusive после readlink. Greptile исчерпал review-кредиты
       организации (его комментарий в PR), поэтому независимый review на новом HEAD — Gemini или Codex
       по правилу равноправия (#230).'
     gate: новый HEAD с exclusive-отказом после readlink и регрессионным тестом, закрытыми остальными тредами,
@@ -260,7 +260,7 @@ tickets:
     лимиты workspace_search и формулировка §12.14. READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready
     требует операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).'
   updated_by: buffy
-  updated_at: '2026-12-07T21:30:56.435503+00:00'
+  updated_at: '2026-12-07T21:34:48.036615+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
