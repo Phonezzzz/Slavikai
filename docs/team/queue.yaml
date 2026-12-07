@@ -251,7 +251,7 @@ tickets:
     (лишние права на запись) и P2 (лимиты обхода workspace_search). READY не выставлен: непринятый срез
     не удовлетворяет DEC-E04-T03-DEP-001/DEP-002.'
   updated_by: buffy
-  updated_at: '2026-12-07T19:07:29.988422+00:00'
+  updated_at: '2026-12-07T20:25:43.867538+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
