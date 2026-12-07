@@ -10,6 +10,7 @@ and is not part of the file scope.
 
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -710,6 +711,71 @@ def test_search_symlink_cycle_terminates(tmp_path: Path) -> None:
         result = gateway.call(ToolRequest("workspace_search", {"query": "zzz-no-such-needle"}))
     assert result.ok
     assert result.data.get("matches") == []
+
+
+# --- S5 FIFO fix (DOT FINDING P1, PR #234): the pinned open used a blocking
+# --- O_RDONLY before any type check, so a FIFO in the tree hung list/search/
+# --- read (including the synchronous HTTP tree). The open must not block on
+# --- special files: metadata is checked on the obtained descriptor and only
+# --- a regular file or a directory is accepted. A FIFO has no writer here,
+# --- so each test below would hang forever on the unfixed code. ---
+
+
+def test_list_skips_fifo_without_hanging(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    os.mkfifo(workspace.root / "pipe")
+    (workspace.root / "real.txt").write_text("real\n")
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    assert _tree_names(tree) == {"real.txt"}
+
+
+def test_list_skips_fifo_in_subdir_without_hanging(tmp_path: Path) -> None:
+    # One level down: recursion and has_children must not hang either.
+    workspace, access = _make_workspace(tmp_path)
+    sub = workspace.root / "sub"
+    sub.mkdir()
+    os.mkfifo(sub / "pipe")
+    (sub / "inner.txt").write_text("inner\n")
+    (workspace.root / "real.txt").write_text("real\n")
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    names = _tree_names(tree)
+    assert "pipe" not in names
+    assert {"sub", "inner.txt", "real.txt"} <= names
+
+
+def test_search_skips_fifo_without_hanging(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    os.mkfifo(workspace.root / "pipe")
+    (workspace.root / "real.txt").write_text("needle-here\n")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "needle-here"}))
+    assert result.ok
+    matches = result.data.get("matches") or []
+    assert [m.get("path") for m in matches] == ["real.txt"]
+
+
+def test_read_fifo_rejected_without_hanging(tmp_path: Path) -> None:
+    # Explicit read of a FIFO is refused, not hung: a FIFO is not a file.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    os.mkfifo(workspace.root / "pipe")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_read", {"path": "pipe"}))
+    assert not result.ok
+
+
+def test_list_skips_symlink_to_fifo_without_hanging(tmp_path: Path) -> None:
+    # The FIFO is reached through an in-root link: the pinned walk resolves
+    # the link and must reject the FIFO target without hanging.
+    workspace, access = _make_workspace(tmp_path)
+    os.mkfifo(workspace.root / "pipe")
+    (workspace.root / "alias").symlink_to(workspace.root / "pipe")
+    (workspace.root / "real.txt").write_text("real\n")
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    assert _tree_names(tree) == {"real.txt"}
 
 
 @pytest.mark.parametrize("bad_start", [".hidden", "node_modules"])

@@ -134,7 +134,10 @@ class _PinnedWorkspace:
     walk starts at the pinned root fd, and a target escaping the root is
     rejected before any open. The boundary check happens at open time, on
     the pinned object — ``resolve()`` alone is a verified path string, not
-    a pinned object, and is never the proof here.
+    a pinned object, and is never the proof here. The open is non-blocking
+    (``O_NONBLOCK``) and the obtained descriptor is fstat-checked: only a
+    regular file or a directory is accepted, so a FIFO, socket or device
+    can neither block the open nor be read as a workspace entry.
 
     Display (lexical) paths are tracked separately by the callers: the
     user sees the alias path, the pinned open returns the resolved target
@@ -185,7 +188,11 @@ class _PinnedWorkspace:
         if part == "..":
             raise ValueError("Путь вне рабочей директории запрещён.")
         try:
-            fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            # O_NONBLOCK: the entry type is not known yet, and a plain
+            # O_RDONLY open blocks on a FIFO until a writer appears (DOT
+            # FINDING P1, PR #234). A special file must never block the open:
+            # it is rejected by the fstat check below, on the descriptor.
+            fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
         except OSError as exc:
             # A symlink is refused by O_NOFOLLOW (ELOOP, or ENOTDIR when a
             # directory was requested). Confirm it is a link with readlink;
@@ -211,10 +218,18 @@ class _PinnedWorkspace:
                 )
             finally:
                 os.close(target_fd)
+        # Metadata check, separate from the open, on the actually obtained
+        # descriptor: only a regular file or a directory may be traversed or
+        # read. A FIFO, socket or device is not a workspace entry; it is
+        # rejected here, before any read, instead of hanging the open.
+        mode = os.fstat(fd).st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            os.close(fd)
+            raise ValueError(f"Запись не является файлом или директорией: {parent_rel / part}")
         if not rest:
             return fd, parent_rel / part
         try:
-            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            if not stat.S_ISDIR(mode):
                 raise NotADirectoryError(f"Не директория: {parent_rel / part}")
             return self._open_parts(rest, parent_fd=fd, parent_rel=parent_rel / part, depth=depth)
         finally:

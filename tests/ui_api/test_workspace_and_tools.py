@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 # ruff: noqa: F403,F405
 from .fakes import *
 
@@ -459,6 +461,49 @@ def test_ui_workspace_tree_hides_symlink_escape(tmp_path) -> None:
             flat = json.dumps(tree)
             assert "secret.txt" not in flat
             assert "escape" not in flat
+            assert any(isinstance(node, dict) and node.get("name") == "real.txt" for node in tree)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_ui_workspace_tree_skips_fifo_without_hanging(tmp_path) -> None:
+    # DOT FINDING P1 FIFO (PR #234): the HTTP tree calls ListFilesTool.handle
+    # directly, so a FIFO in the root must not hang /ui/api/workspace/tree.
+    workspace_root = tmp_path / "workspace-root"
+    workspace_root.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(workspace_root / "pipe")
+    (workspace_root / "real.txt").write_text("real\n", encoding="utf-8")
+
+    async def run() -> None:
+        app = create_app(
+            agent=None,
+            max_request_bytes=1_000_000,
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(api_token=TEST_API_TOKEN, browser_auth_mode="token"),
+        )
+        server = TestServer(app)
+        client = TestClient(server, headers=TEST_AUTH_HEADERS)
+        await client.start_server()
+        try:
+            status_resp = await client.get("/ui/api/status")
+            status_payload = await status_resp.json()
+            session_id = status_payload.get("session_id")
+            assert isinstance(session_id, str)
+            hub: UIHub = client.server.app["ui_hub"]
+            await hub.set_workspace_root(session_id, str(workspace_root))
+
+            tree_resp = await client.get(
+                "/ui/api/workspace/tree?recursive=1",
+                headers={"X-Slavik-Session": session_id},
+            )
+            assert tree_resp.status == 200
+            tree_payload = await tree_resp.json()
+            tree = tree_payload.get("tree")
+            assert isinstance(tree, list)
+            flat = json.dumps(tree)
+            assert "pipe" not in flat
             assert any(isinstance(node, dict) and node.get("name") == "real.txt" for node in tree)
         finally:
             await client.close()
