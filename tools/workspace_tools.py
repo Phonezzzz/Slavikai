@@ -119,6 +119,62 @@ def _ensure_in_workspace(raw_path: str) -> Path:
     return candidate
 
 
+def _classify_workspace_entry(item: Path, *, base_root: Path) -> str | None:
+    """Classify one traversal entry for list/search (S5, DOT P1 GAP-WALK fix).
+
+    The single shared mechanism for ListFilesTool and SearchFilesTool.
+    Returns "dir" / "file" when the entry is visible, None when it must be
+    skipped. On every step it checks boundary — the entry resolves under
+    base_root (escape rejected) — and visibility — hidden name, private
+    runtime path, ignored directory name. Symlinks resolve to their target:
+    a link staying inside the root is visible as its target kind, a link
+    escaping the root (or a loop / unresolvable link) is invisible.
+    """
+    if item.name.startswith("."):
+        return None
+    try:
+        resolved = item.resolve()
+    except (OSError, RuntimeError):
+        return None
+    try:
+        rel = resolved.relative_to(base_root)
+    except ValueError:
+        return None
+    if is_private_runtime_path(resolved):
+        return None
+    for part in rel.parts:
+        if part.startswith("."):
+            return None
+        if part in IGNORED_DIR_NAMES:
+            return None
+    if resolved.is_dir():
+        return "dir"
+    if resolved.is_file() and _is_allowed_workspace_file(resolved):
+        return "file"
+    return None
+
+
+def _check_start_path(target: Path, *, base_root: Path) -> None:
+    """Reject a list/search starting path whose components break visibility.
+
+    The target is already resolved and contained (via _ensure_in_workspace).
+    Every component below the root must be visible: no hidden names, no
+    ignored directory names, no private runtime path. Raises ValueError
+    otherwise.
+    """
+    if is_private_runtime_path(target):
+        raise ValueError("Путь относится к закрытому состоянию SlavikAI.")
+    try:
+        rel = target.relative_to(base_root)
+    except ValueError as exc:
+        raise ValueError("Путь вне рабочей директории запрещён.") from exc
+    for part in rel.parts:
+        if part.startswith("."):
+            raise ValueError("Скрытый путь недоступен для просмотра.")
+        if part in IGNORED_DIR_NAMES:
+            raise ValueError("Каталог недоступен для просмотра.")
+
+
 def _read_file(path: Path, *, max_bytes: int | None = None) -> tuple[str, int, bool]:
     if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"Файл не найден: {path}")
@@ -233,6 +289,10 @@ class ListFilesTool:
             return ToolResult.failure(str(exc))
         if not target.exists() or not target.is_dir():
             return ToolResult.failure(f"Директория не найдена: {target}")
+        try:
+            _check_start_path(target, base_root=root)
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult.failure(str(exc))
 
         tree, _ = self._walk(
             target,
@@ -251,14 +311,10 @@ class ListFilesTool:
             }
         )
 
-    def _dir_has_visible_children(self, path: Path) -> bool:
+    def _dir_has_visible_children(self, path: Path, *, base_root: Path) -> bool:
         try:
             for item in path.iterdir():
-                if item.name.startswith(".") or is_private_runtime_path(item):
-                    continue
-                if item.is_dir() and item.name not in IGNORED_DIR_NAMES:
-                    return True
-                if item.is_file() and _is_allowed_workspace_file(item):
+                if _classify_workspace_entry(item, base_root=base_root) is not None:
                     return True
         except Exception:  # noqa: BLE001
             return False
@@ -285,12 +341,10 @@ class ListFilesTool:
 
         visible_children = 0
         for item in iter_items:
-            if item.name.startswith(".") or is_private_runtime_path(item):
+            kind = _classify_workspace_entry(item, base_root=base_root)
+            if kind is None:
                 continue
-            is_dir = item.is_dir() and item.name not in IGNORED_DIR_NAMES
-            is_file = item.is_file() and _is_allowed_workspace_file(item)
-            if not is_dir and not is_file:
-                continue
+            is_dir = kind == "dir"
             if visible_children >= MAX_CHILDREN_PER_DIR:
                 state._mark("max_children_per_dir")
                 children_truncated = True
@@ -306,7 +360,7 @@ class ListFilesTool:
                     "name": item.name,
                     "type": "dir",
                     "path": rel_path,
-                    "has_children": self._dir_has_visible_children(item),
+                    "has_children": self._dir_has_visible_children(item, base_root=base_root),
                 }
                 if recursive and depth < max_depth:
                     children, node_children_truncated = self._walk(
@@ -666,10 +720,12 @@ class SearchFilesTool:
 
     Uses the same visibility rules as ListFilesTool (dotfiles, ignored
     directories and private runtime paths are skipped; only allowed text
-    extensions are read). Symlinks are never followed, so a linked path
-    cannot leak content from outside the workspace. Never writes; the
-    gateway applies the inspection guard, and without a binding the call
-    is refused before this handler.
+    extensions are read). Both tools share one path check
+    (_classify_workspace_entry): symlinks resolve to their target, a link
+    escaping the workspace root is invisible, a link staying inside is
+    visible as its target kind. Never writes; the gateway applies the
+    inspection guard, and without a binding the call is refused before
+    this handler.
     """
 
     def handle(self, request: ToolRequest) -> ToolResult:
@@ -688,6 +744,7 @@ class SearchFilesTool:
             base = root if not raw_path else _ensure_in_workspace(raw_path)
             if not base.exists() or not base.is_dir():
                 return ToolResult.failure(f"Директория не найдена: {base}")
+            _check_start_path(base, base_root=root)
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
         needle = query.casefold()
@@ -695,6 +752,15 @@ class SearchFilesTool:
         files_searched = 0
         truncated = False
         stack: list[Path] = [base]
+        # Each resolved directory is visited once: a link may point at a
+        # directory already reached via another path (e.g. two branches
+        # both linking back to the root). Without this, directory-only
+        # branches loop forever — neither files_searched nor matches ever
+        # grows there, and search has no depth cap (unlike list).
+        try:
+            visited_dirs: set[Path] = {base.resolve()}
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult.failure(str(exc))
         while stack and len(matches) < max_matches and files_searched < MAX_TREE_FILES:
             current = stack.pop()
             try:
@@ -705,18 +771,18 @@ class SearchFilesTool:
                 if len(matches) >= max_matches or files_searched >= MAX_TREE_FILES:
                     truncated = True
                     break
-                if item.name.startswith(".") or is_private_runtime_path(item):
+                kind = _classify_workspace_entry(item, base_root=root)
+                if kind is None:
                     continue
-                if item.is_symlink():
-                    # Never follow symlinks out of the tree (S5): a linked
-                    # file or directory could point outside the workspace.
-                    continue
-                if item.is_dir():
-                    if item.name in IGNORED_DIR_NAMES:
+                if kind == "dir":
+                    try:
+                        resolved_dir = item.resolve()
+                    except (OSError, RuntimeError):
                         continue
+                    if resolved_dir in visited_dirs:
+                        continue
+                    visited_dirs.add(resolved_dir)
                     stack.append(item)
-                    continue
-                if not item.is_file() or not _is_allowed_workspace_file(item):
                     continue
                 files_searched += 1
                 if needle in item.name.casefold():

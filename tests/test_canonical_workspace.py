@@ -448,6 +448,228 @@ def test_move_destination_escape_rejected(tmp_path: Path) -> None:
     assert not (tmp_path / "escaped.txt").exists()
 
 
+# --- S5 GAP-WALK fix (DOT P1, PR #234): list/search must not follow links out
+# --- of the root; one common path check for list/search, incl. start path ---
+
+
+def _tree_names(tree: list) -> set[str]:
+    names: set[str] = set()
+    for node in tree:
+        if isinstance(node, dict):
+            names.add(str(node.get("name")))
+            children = node.get("children")
+            if isinstance(children, list):
+                names |= _tree_names(children)
+    return names
+
+
+def _tree_paths(tree: list) -> set[str]:
+    paths: set[str] = set()
+    for node in tree:
+        if isinstance(node, dict):
+            paths.add(str(node.get("path")))
+            children = node.get("children")
+            if isinstance(children, list):
+                paths |= _tree_paths(children)
+    return paths
+
+
+def _list_tree(workspace, access, tmp_path: Path, **args) -> list:
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_list", args))
+    assert result.ok, result.error
+    tree = result.data.get("tree")
+    assert isinstance(tree, list)
+    return tree
+
+
+def test_list_skips_symlink_dir_escape(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("topsecret\n")
+    (workspace.root / "escape").symlink_to(outside, target_is_directory=True)
+    (workspace.root / "real.txt").write_text("real\n")
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    assert _tree_names(tree) == {"real.txt"}
+    assert not any("escape" in p for p in _tree_paths(tree))
+
+
+def test_list_has_children_ignores_symlink_escape(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("topsecret\n")
+    parent = workspace.root / "p"
+    parent.mkdir()
+    (parent / "escape").symlink_to(outside, target_is_directory=True)
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=False)
+    nodes = {n["name"]: n for n in tree if isinstance(n, dict)}
+    assert nodes["p"]["has_children"] is False
+
+
+def test_list_skips_symlink_file_escape(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("topsecret\n")
+    (workspace.root / "link.txt").symlink_to(outside)
+    (workspace.root / "real.txt").write_text("real\n")
+    tree = _list_tree(workspace, access, tmp_path, path="")
+    assert _tree_names(tree) == {"real.txt"}
+
+
+def test_list_follows_symlink_inside_root(tmp_path: Path) -> None:
+    # S5 is containment by resolution, not a blanket symlink ban: a link
+    # whose target stays inside the root is visible as its target kind.
+    workspace, access = _make_workspace(tmp_path)
+    real = workspace.root / "real"
+    real.mkdir()
+    (real / "inner.txt").write_text("inner\n")
+    (workspace.root / "alias").symlink_to(real, target_is_directory=True)
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    names = _tree_names(tree)
+    assert "alias" in names and "real" in names and "inner.txt" in names
+
+
+def test_list_symlink_loop_does_not_hang(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    (workspace.root / "loop").symlink_to(workspace.root / "loop", target_is_directory=True)
+    (workspace.root / "real.txt").write_text("real\n")
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    assert _tree_names(tree) == {"real.txt"}
+
+
+def test_list_symlink_parent_loop_terminates(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    sub = workspace.root / "a"
+    sub.mkdir()
+    (sub / "up").symlink_to(workspace.root, target_is_directory=True)
+    (workspace.root / "real.txt").write_text("real\n")
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    assert "real.txt" in _tree_names(tree)
+
+
+def test_search_skips_symlink_escape(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("topsecret-needle\n")
+    (workspace.root / "link.txt").symlink_to(outside)
+    (workspace.root / "real.txt").write_text("nothing\n")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "topsecret"}))
+    assert result.ok
+    assert result.data.get("matches") == []
+
+
+def test_search_follows_symlink_inside_root(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    real = workspace.root / "real"
+    real.mkdir()
+    (real / "inner.txt").write_text("inside-needle\n")
+    (workspace.root / "alias").symlink_to(real, target_is_directory=True)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "inside-needle"}))
+    assert result.ok
+    matches = result.data.get("matches") or []
+    assert any(m.get("path") == "alias/inner.txt" for m in matches)
+
+
+def test_search_symlink_cycle_terminates(tmp_path: Path) -> None:
+    # Two branches both link back to the root and there are no files at
+    # all: without a visited set the traversal never grows files_searched
+    # or matches and loops forever (review finding, PR #234 fix-pass).
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    for branch in ("a", "b"):
+        sub = workspace.root / branch
+        sub.mkdir()
+        (sub / "up").symlink_to(workspace.root, target_is_directory=True)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "zzz-no-such-needle"}))
+    assert result.ok
+    assert result.data.get("matches") == []
+
+
+@pytest.mark.parametrize("bad_start", [".hidden", "node_modules"])
+def test_list_start_path_hidden_or_ignored_rejected(tmp_path: Path, bad_start: str) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / ".hidden").mkdir(exist_ok=True)
+    (workspace.root / "node_modules").mkdir(exist_ok=True)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_list", {"path": bad_start}))
+    assert not result.ok
+
+
+@pytest.mark.parametrize("bad_start", [".hidden", "node_modules"])
+def test_search_start_path_hidden_or_ignored_rejected(tmp_path: Path, bad_start: str) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / ".hidden").mkdir(exist_ok=True)
+    (workspace.root / "node_modules").mkdir(exist_ok=True)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "x", "path": bad_start}))
+    assert not result.ok
+
+
+def test_search_start_path_symlink_escape_rejected(tmp_path: Path) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("topsecret\n")
+    (workspace.root / "escape").symlink_to(outside, target_is_directory=True)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(
+            ToolRequest("workspace_search", {"query": "topsecret", "path": "escape"})
+        )
+    assert not result.ok
+
+
+@pytest.mark.parametrize("hidden_dir", [".hidden", "node_modules"])
+def test_list_start_path_symlink_into_hidden_or_ignored_rejected(
+    tmp_path: Path, hidden_dir: str
+) -> None:
+    # The start path itself is a link into a hidden/ignored directory:
+    # _check_start_path inspects the resolved path, so it is rejected too.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    target = workspace.root / hidden_dir
+    target.mkdir(exist_ok=True)
+    (target / "real.txt").write_text("real\n")
+    (workspace.root / "link").symlink_to(target, target_is_directory=True)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_list", {"path": "link"}))
+    assert not result.ok
+
+
+@pytest.mark.parametrize("hidden_dir", [".hidden", "node_modules"])
+def test_search_start_path_symlink_into_hidden_or_ignored_rejected(
+    tmp_path: Path, hidden_dir: str
+) -> None:
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    target = workspace.root / hidden_dir
+    target.mkdir(exist_ok=True)
+    (target / "real.txt").write_text("real\n")
+    (workspace.root / "link").symlink_to(target, target_is_directory=True)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "real", "path": "link"}))
+    assert not result.ok
+
+
 # --- aliases: create/write, rename/move (§9.1, §12 Q3) -----------------------
 
 
