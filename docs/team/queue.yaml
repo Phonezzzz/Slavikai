@@ -1,5 +1,5 @@
 version: 2
-revision: 14
+revision: 15
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -158,12 +158,12 @@ tickets:
   title: 'Workspace Executor: T02 после архитектурного выбора rootless Podman'
   epic: E04
   stream: E
-  status: in_progress
+  status: in_review
   priority: 31
   depends_on: []
   worktree: Slavikai-workspace
   branch: pr-e04-t02-canonical-workspace
-  pr: null
+  pr: 234
   merged_sha: null
   refinement: docs/refinement/E04-T02.md
   evidence: null
@@ -183,7 +183,7 @@ tickets:
     декомпозицию. Зависимостей нет (E04-T01 DONE). Слот Slavikai-workspace существует и чист; свободность
     проверяется в момент claim.'
   updated_by: muse
-  updated_at: '2026-12-07T12:25:47.733888+00:00'
+  updated_at: '2026-12-07T14:01:31.153439+00:00'
 - id: E05-T04
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
