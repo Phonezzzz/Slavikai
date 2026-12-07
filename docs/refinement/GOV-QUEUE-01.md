@@ -92,22 +92,22 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 | `scripts/team/queue.py:339-354` | `ready` требует `refinement` и файл пакета, без `blocker`/`claim` |
 | `scripts/team/queue.py:355-366` | `done` требует `pr`, `merged_sha`, `evidence`, пустой `claim` |
 | `scripts/team/queue.py:367-377` | `in_progress`/`in_review` требуют `worktree`, `branch`, `claim`; `in_review` — ещё и `pr` |
-| `scripts/team/queue.py:403-465` | `validate_transitions` |
+| `scripts/team/queue.py:406-468` | `validate_transitions` |
 | `scripts/team/queue.py:444` | тикеты нельзя удалять |
 | `scripts/team/queue.py:457` | проверка перехода по `ALLOWED_TRANSITIONS` |
-| `scripts/team/queue.py:458-462` | вход в ACTIVE требует `claim` |
+| `scripts/team/queue.py:461-465` | вход в ACTIVE требует `claim` |
 | `scripts/team/queue.py:358-359` | `done` требует `merged_sha` |
-| `scripts/team/queue.py:555-562` | `state_document` — проекция `STATE.md` |
-| `scripts/team/queue.py:641-671` | `cas_write` — commit-tree поверх прочитанного commit + push без force |
-| `scripts/team/queue.py:673-700` | `dump_queue` — стабильная сериализация `queue.yaml` |
-| `scripts/team/queue.py:759-762` | `_require_active` — под паузой любая запись отклоняется |
+| `scripts/team/queue.py:558-565` | `state_document` — проекция `STATE.md` |
+| `scripts/team/queue.py:644-673` | `cas_write` — commit-tree поверх прочитанного commit + push без force |
+| `scripts/team/queue.py:676-688` | `dump_queue` — стабильная сериализация `queue.yaml` |
+| `scripts/team/queue.py:762-765` | `_require_active` — под паузой любая запись отклоняется |
 | `scripts/team/queue.py:768` | `claim_plan`; ограничение `:787` — только из `ready` |
 | `scripts/team/queue.py:857` | `release_plan`; `:866` — только `ready/paused/needs_refinement` |
 | `scripts/team/queue.py:905` | `review_plan`; `:918` — только из `in_progress` |
-| `scripts/team/queue.py:945-950` | `parse_scope` — маркер `queue-scope` в теле PR |
+| `scripts/team/queue.py:948-952` | `parse_scope` — маркер `queue-scope` в теле PR |
 | `scripts/team/queue.py:955` | `close_plan`; `:970` — только из `in_review` |
 | `scripts/team/queue.py:1172` | `choices=(...)` — `show, check, claim, review, release, close, mode, init` |
-| `scripts/team/queue.py:1226-1237` | обработка `check`, включая `--since-previous` |
+| `scripts/team/queue.py:1228-1240` | обработка `check`, включая `--since-previous` |
 | `scripts/team/queue.py:1270-1283` | dispatch `review` |
 | `scripts/team/queue.py:1285-1298` | dispatch `release` |
 | `scripts/team/queue.py:1300-1320` | dispatch `close` |
@@ -124,8 +124,8 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 | `tests/test_team_queue.py:148-163` | `done` требует merge SHA и evidence |
 | `tests/test_team_queue.py:172-181` | ревизия +1 только при изменении очереди |
 | `tests/test_team_queue.py:408-445` | пауза между чтением и записью отклоняет запись |
-| `tests/test_team_queue.py:479,500` | `check --since-previous` на стенде |
-| `tests/test_team_queue.py:505-597` | `close` по факту GitHub, полный и частичный срез |
+| `tests/test_team_queue.py:562,583` | `check --since-previous` на стенде |
+| `tests/test_team_queue.py:588-679` | `close` по факту GitHub, полный и частичный срез |
 | `tests/test_team_queue.py:731-…` | под паузой каждая запись отклоняется |
 | `docs/team/queue.yaml` (ветка `governance/queue`, `befccda`) | `revision: 6`; `:66-70` `MERGESTORM-212`; `:89-93` `E05-T03`; `:115` запись о ручном CAS |
 
@@ -166,8 +166,8 @@ Legacy/fallback-путей записи нет: прямой правки `queue
 3. **Ревизия +1 на каждое изменение очереди** (`:403-435`, `:450-451`): расширение таблицы не даёт
    права писать без `revision + 1` и без нового `updated_at`.
 4. **Инварианты `validate` остаются.** Новый план не ослабляет требования полей: `done`
-   по-прежнему требует `pr`, `merged_sha` и `evidence` (`:352-363`); `ready` — `refinement` и файл
-   пакета (`:336-351`); `blocked` — `blocker` (`:327-333`); ACTIVE — `claim` (`:364-378`,
+   по-прежнему требует `pr`, `merged_sha` и `evidence` (`:355-366`); `ready` — `refinement` и файл
+   пакета (`:339-354`); `blocked` — `blocker` (`:330-336`); ACTIVE — `claim` (`:367-377`,
    `:461-465`).
 5. **Дедупликация проверки.** `closed_plan`/`done` не должны обходить `parse_scope` (`:948`) и
    частичный срез (`docs/team/QUEUE.md:159-178`).
@@ -200,7 +200,7 @@ exit 1 на паре 5 → 6.
 - Освобождение слота устроено несимметрично: `release` обнуляет `claim`, `worktree`, `branch`, `pr`
   (`:881-893`), а `close` обнуляет только `claim` и `blocker` (`:1013`), оставляя `worktree` и
   `branch` заполненными. Слот считается свободным потому, что `validate` занимает его только для
-  `ACTIVE`-тикетов (`:364-378`). Это существующее поведение; расширение переходов его не меняет и не
+  `ACTIVE`-тикетов (`:367-377`). Это существующее поведение; расширение переходов его не меняет и не
   должно на него опираться.
 
 ## 6. Failure paths
@@ -337,7 +337,7 @@ id как `MERGESTORM-212`.
 
 **Q4 — минимальный контракт `add` (TD).** Обязательные поля `id`/`title`/`epic`/`stream`/`status`/
 `priority`; проверка уникальности `id`; может ли `add` создавать `ready` (тогда нужен существующий
-файл пакета, `:336-351`) или только `needs_refinement`; должен ли `add` писать `note` для
+файл пакета, `:339-354`) или только `needs_refinement`; должен ли `add` писать `note` для
 `needs_refinement` (`:337-338`).
 
 **Q5 — запись об обходе (TD).** Утверждение, что обход задокументирован в `docs/team/QUEUE.md` §12,
