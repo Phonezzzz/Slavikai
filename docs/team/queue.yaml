@@ -1,5 +1,5 @@
 version: 2
-revision: 11
+revision: 12
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -158,7 +158,7 @@ tickets:
   title: 'Workspace Executor: T02 после архитектурного выбора rootless Podman'
   epic: E04
   stream: E
-  status: needs_refinement
+  status: ready
   priority: 31
   depends_on: []
   worktree: null
@@ -168,18 +168,16 @@ tickets:
   refinement: docs/refinement/E04-T02.md
   evidence: null
   claim: null
-  blocker:
-    reason: Открытый вопрос Q1 о каноническом backend ждёт Technical Director.
-    gate: решение Technical Director
-    unblock: записанное решение TD по Q1 и полный пакет T02
-    owner: td
+  blocker: null
   audit:
     state: none
     report: null
-  note: 'Пакет опубликован частично (PR #222, main a3640d1): маршрут workspace_write, UI-чтения/записи,
-    открытые вопросы. READY невозможен до полного пакета (разделы 2-6) и решения TD по Q1.'
+  note: 'Пакет полон: PR #222 (main a3640d1), разделы 1-14 включая контрактный срез S1-S6 (§14). Q1 решён
+    DEC-E04-T02-Q1-001 (§8, источник — распоряжение Owner на аудит #225); §12 содержит уточнения, не блокирующие
+    декомпозицию. Зависимостей нет (E04-T01 DONE). Слот Slavikai-workspace существует и чист; свободность
+    проверяется в момент claim.'
   updated_by: buffy
-  updated_at: '2026-12-07T08:37:24.991584+00:00'
+  updated_at: '2026-12-07T12:07:18.083325+00:00'
 - id: E05-T04
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
