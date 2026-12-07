@@ -83,8 +83,8 @@
 7. Fast-forward push в `origin/main` из своего worktree. Non-FF, branch protection или
    блокер — STOP без обходов.
 8. Подтвердить точный remote SHA и `merged` на GitHub. Затем `queue.py close <TICKET> --pr
-   <N> --sha <merge-sha>`: команда сама сверит GitHub и закроет принятый объём CAS-записью.
-   Close PR не создаётся.
+   <N> --sha <merge-sha> --by muse`: команда сама сверит GitHub и закроет принятый объём
+   CAS-записью. `--by` — выполнивший merge (`muse` или `buffy`). Close PR не создаётся.
 9. Следующий `ready` — сразу, без паузы на отчёт. В том же worktree — только после
    закрытия предыдущего тикета.
 
