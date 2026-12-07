@@ -144,8 +144,13 @@ main() -> fetch_queue(origin, refs/heads/governance/queue) -> <plan>(...) -> cop
 ```
 
 Планы: `claim_plan` (`:768`), `review_plan` (`:905`), `release_plan` (`:857`), `close_plan` (`:955`),
-`set_mode_plan` и `init`. Каждый план сам вызывает `validate_transitions`, поэтому таблица проверяется
-дважды: внутри плана и в `commit_queue` через `cas_write` (`:644`).
+`set_mode_plan` и `init`. Проверку делает **сам план**: он собирает новую копию, вызывает `validate()` и
+`validate_transitions(previous, new)` и только потом отдаёт данные в `commit_queue`. `commit_queue`
+(`:1130-1138`) — тонкая обёртка над `cas_write` (`:644-673`), а `cas_write` только сериализует
+`queue.yaml`/`STATE.md`, пишет tree, делает `commit-tree -p <прочитанный commit>` и публикует push;
+`validate`/`validate_transitions` он не вызывает, `init` — тоже. Значит таблицу проверяет ровно один
+слой — план; новый план `reconcile` обязан сам вызвать `validate()` и свои правила до `cas_write` и не
+может рассчитывать на повторную проверку общим writer'ом.
 
 Второй путь чтения/записи — стенд `scripts/team/queue_stand.py`: он поднимает временный bare-origin и
 вызывает тот же CLI (`queue_stand.py:52-76`, `claim` на `:79-99`), то есть стенд проверяет ровно тот
@@ -223,11 +228,17 @@ exit 1 на паре 5 → 6.
 В scope: один штатный план `reconcile` для уже случившегося merge — проверка, что связанный PR
 действительно влит в `main`, его merge SHA — предок `main`, а scope доказан как `full` или `partial`;
 запись новой ревизии штатным CAS с `pr`/`merged_sha`/`evidence`. Для `full` тикет становится `done`; для
-`partial` пишется evidence T-D и освобождается слот, родитель остаётся в своём статусе.
+`partial` тикет переводится в `needs_refinement` с evidence среза, а claim освобождается — слот
+действительно свободен. Сохранить `in_review` нельзя: этот статус требует claim и занимает worktree
+(`scripts/team/queue.py:367-387`), поэтому «оставить статус и освободить слот» несовместимо. Переход
+`in_review -> needs_refinement` выполняет сам `reconcile` по собственным правилам (как ручной CAS для
+rev 5), а не новое ребро в `ALLOWED_TRANSITIONS`.
 
 Вне scope:
 
 - расширение `ALLOWED_TRANSITIONS` и любые новые рёбра для `blocked -> done`/`in_review -> needs_refinement`;
+  единственная запись `in_review -> needs_refinement` — partial-ветка самого `reconcile` (§7 выше), не
+  ребро таблицы;
 - ручная правка уже опубликованной ревизии 6 — она остаётся фактом; исправление делается вперёд,
   новой ревизией;
 - соединение Git-историй `main` и `governance/queue` (ветка остаётся orphan);
@@ -243,7 +254,7 @@ exit 1 на паре 5 → 6.
 - **Решение TD получено:** отдельный reconcile-merge утверждён; общая таблица переходов не расширяется.
 - **Открыто до реализации:** технический контракт плана — откуда берётся факт продукта (GitHub API или
   вход), где проверяется ancestry merge SHA и как доказывается `full`/`partial` scope (§12, Q7).
-- **Нужно решение DOT:** идентификатор и epic этого пакета (§12, Q1).
+- **Нужно решение Buffy:** идентификатор и epic этого пакета (§12, Q1); новый epic — TD/Owner.
 - Baseline `4b6dff0` фиксирован; при старте работы — сверить `origin/main` и перепроверить номера
   строк, если `queue.py` ушёл вперёд.
 
@@ -259,8 +270,9 @@ Positive:
 3. `reconcile` от rev 5 воспроизводит `#214` как `full`: PR влит в `main`, merge SHA `4ec765a` — предок
    `main`, scope доказан по факту; тикет получает `done` с `pr`, `merged_sha`, `evidence` штатным CAS, без
    ручной правки `queue.yaml`.
-4. `reconcile` от rev 5 воспроизводит `#217` как `partial`: evidence T-D записан, слот освобождён,
-   `E05-T03` остаётся `needs_refinement`; `done` родителя не выставляется.
+4. `reconcile` от rev 5 воспроизводит `#217` как `partial`: evidence T-D записан, claim освобождён, слот
+   свободен, `E05-T03` переведён в `needs_refinement` (из `in_review`) собственным правилом reconcile;
+   `done` родителя не выставляется. Результат проходит `queue.py check`: `in_review` с claim не остаётся.
 5. Любая запись без проверяемого факта продукта (PR не merged, SHA не предок `main`, scope не доказан)
    отклоняется с exit 1, и ветка не меняется.
 6. Остальные переходы, которые были запрещены, остаются запрещёнными: тест на каждую запрещённую пару
@@ -319,10 +331,13 @@ Negative:
 
 ## 12. Открытые вопросы
 
-**Q1 — идентификатор и epic пакета (DOT).** `GOV-QUEUE-01` — предложение, не присвоенный id. В
-`queue.yaml` такого тикета нет, в `ROADMAP` epic для queue-tooling не описан (`E00` — baseline/docs).
-Варианты: (A) новый epic `E09 — governance tooling`; (B) тикет внутри `E00`; (C) без эпика, свободный
-id как `MERGESTORM-212`.
+**Q1 — идентификатор и epic пакета (Buffy; новый epic — TD/Owner).** `GOV-QUEUE-01` — предложение, не
+присвоенный id. В `queue.yaml` такого тикета нет, в `ROADMAP` epic для queue-tooling не описан (`E00` —
+baseline/docs). Идентификатор и размещение внутри существующего эпика решает Buffy как владелец пакетов
+и очереди; создание нового эпика или изменение объёма ROADMAP — TD/Owner (`docs/team/TEAM.md` §3-4).
+Варианты: (A) новый epic `E09 — governance tooling` — требует решения TD/Owner; (B) тикет внутри `E00`
+— решает Buffy; (C) без эпика, свободный id как `MERGESTORM-212` — решает Buffy. DOT независимо
+проверяет результат и решение не принимает.
 
 **Q2 — расширение таблицы (TD).** Закрыт: общая таблица `ALLOWED_TRANSITIONS` не расширяется, обычные
 `close`/`release` не меняются (§7). Случаи rev 5 обслуживает отдельный `reconcile`, а не новые рёбра.
