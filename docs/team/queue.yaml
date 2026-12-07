@@ -246,9 +246,10 @@ tickets:
       по правилу равноправия (#230).'
     gate: новый HEAD с exclusive-отказом после readlink и регрессионным тестом, закрытыми остальными тредами,
       CI x2 и одним независимым review на этом HEAD
-    unblock: 'Muse: guard после readlink + тест (FileExistsError, цель не создана) и остальные треды;
-      после merge #234 прогнать S1-S6 на merge-SHA, затем снять blocker и ready операцией edit (GOV-QUEUE-01
-      §12 Q3)'
+    unblock: 'Muse: guard после readlink — при exclusive любой элемент по исходному пути (включая симлинк,
+      в том числе с отсутствующей целью) даёт FileExistsError; регрессионный тест (FileExistsError и цель
+      не создана) и остальные треды; после merge #234 прогнать S1-S6 на merge-SHA, затем снять blocker
+      и ready операцией edit (GOV-QUEUE-01 §12 Q3)'
     owner: muse
   audit:
     state: none
@@ -260,7 +261,7 @@ tickets:
     лимиты workspace_search и формулировка §12.14. READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready
     требует операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).'
   updated_by: buffy
-  updated_at: '2026-12-07T21:34:48.036615+00:00'
+  updated_at: '2026-12-07T21:38:55.111439+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
