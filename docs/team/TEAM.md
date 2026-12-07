@@ -80,14 +80,16 @@ Buffy не утверждает архитектуру: спор Buffy и Muse �
 ```
 Owner ──(цели, приоритеты, резервные решения)──▶ Technical Director ──(архитектура, стандарты)──▶ Muse
   ▲                                                    ▲                                        │
-  │                                                    │                                        │ код, PR, merge
+  │                                                    │                                        │ код, PR
   │                                    (развилки)──────┘                                        ▼
   │                                                                                          GitHub
   │                                                                                            │
-Buffy ──(queue.yaml: READY, порядок, пакет)──▶ Muse ──(claim, PR, merge)──▶ queue.yaml          │
+Buffy ──(queue.yaml: READY, порядок, пакет)──▶ Muse ──(claim, PR)──▶ queue.yaml               │
   ▲   ◀──(блокеры, факты готовности)───────────┘                                               │
   │                                                                                            │
   └──(резервный Freebuff Review)─────────── независимый reviewer ◀──(события PR/checks)──────────┘
+
+Buffy / Muse ──(fast-forward merge после gates: CI, review, git-check)──▶ main
 
 DOT ──(наблюдение, аудит, findings)──▶ queue.yaml (audit) + docs/audit/*.md ──▶ Buffy / TD
 ```
