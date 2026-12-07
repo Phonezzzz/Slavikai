@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -889,6 +890,118 @@ def test_kill_tree_kills_child_when_leader_dies_on_sigterm(
             pass
 
 
+class _NeverExitingProc:
+    """A proc whose exit is never observed (DOT P1 2026-12-07 21:21).
+
+    Models a leader wedged past SIGKILL: poll() always reports it
+    alive and wait() always times out. Only .pid is real (the pid of
+    the process the kill body signals).
+    """
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def poll(self) -> int | None:
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        raise subprocess.TimeoutExpired("sleep", timeout if timeout is not None else 0.0)
+
+
+def test_stop_returns_true_when_tree_confirmed_dead(config: DesktopConfig, tmp_path: Path) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21: stop() reports True only
+    # when the tree is confirmed dead — here the SIGTERM-ignoring
+    # child forces the SIGKILL escalation and both leader and child
+    # die. On unfixed code stop() returned None, so this fails there.
+    proc, child_pid = _spawn_leader_with_ignoring_child(tmp_path, leader_exits=False)
+    backend = CulMcpBackend(config)
+    backend._proc = proc  # type: ignore[assignment]
+    try:
+        assert backend.stop() is True
+        assert _wait_pid_dead(child_pid, timeout=5.0)
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def test_stop_returns_false_when_group_survives(config: DesktopConfig, tmp_path: Path) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21: the leader dies but a group
+    # member survives the kill (pinned here — e.g. a child wedged in
+    # D-state past SIGKILL). stop() must report False, not a normal
+    # return. The real group is still SIGKILLed by the kill body;
+    # only the confirmation is faked, so cleanup is trivial.
+    proc, child_pid = _spawn_leader_with_ignoring_child(tmp_path, leader_exits=False)
+    backend = CulMcpBackend(config)
+    backend._proc = proc  # type: ignore[assignment]
+    try:
+        with mock.patch.object(backend, "_group_alive", return_value=True):
+            assert backend.stop() is False
+        assert _wait_pid_dead(child_pid, timeout=5.0)
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def test_stop_returns_false_when_leader_never_exits(
+    config: DesktopConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21: the leader's wait times out
+    # — the exact branch the finding names (proc.wait TimeoutExpired
+    # swallowed, stop() returning normally). The proc stub never
+    # reports an exit, so the confirmation is False even though
+    # _kill_tree returns normally. The real process still gets
+    # SIGTERM from the kill body and dies; only its exit is
+    # unobserved. The short wait keeps this fast.
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        backend = CulMcpBackend(config)
+        backend._proc = _NeverExitingProc(proc.pid)  # type: ignore[assignment]
+        monkeypatch.setattr("host_bridge.cul_mcp.CUL_STOP_WAIT_S", 0.2)
+        assert backend.stop() is False
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5.0)
+
+
+def test_stop_returns_true_when_no_process(config: DesktopConfig) -> None:
+    # A backend that never spawned has no tree to kill: stop() is
+    # vacuously confirmed. On unfixed code it returned None.
+    backend = CulMcpBackend(config)
+    assert backend.stop() is True
+    assert backend.stopped
+
+
+def test_stop_reprobes_unconfirmed_kill(config: DesktopConfig, tmp_path: Path) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21 (safe cleanup): a repeat
+    # stop() re-probes the recorded group — here the group is faked
+    # alive for the first kill and really dead by the second (the
+    # first kill's SIGKILL took effect), so the outcome upgrades
+    # from False to True without re-signalling.
+    proc, child_pid = _spawn_leader_with_ignoring_child(tmp_path, leader_exits=False)
+    backend = CulMcpBackend(config)
+    backend._proc = proc  # type: ignore[assignment]
+    try:
+        with mock.patch.object(backend, "_group_alive", return_value=True):
+            assert backend.stop() is False
+        assert _wait_pid_dead(child_pid, timeout=5.0)
+        assert backend.stop() is True
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
 # --- Codex #213 wave 8, P2 4783631561: D-Bus calls must not take the
 # full remaining request deadline ----------------------------------------
 
@@ -1197,9 +1310,10 @@ def test_concurrent_stop_waits_for_in_flight_kill(config: DesktopConfig) -> None
         backend._proc = proc  # type: ignore[assignment]
 
         done = threading.Event()
+        first_result: list[bool] = []
 
         def first_stop() -> None:
-            backend.stop()
+            first_result.append(backend.stop())
             done.set()
 
         started = time.monotonic()
@@ -1210,17 +1324,21 @@ def test_concurrent_stop_waits_for_in_flight_kill(config: DesktopConfig) -> None
         assert backend._proc is None, "first stop did not claim _proc"
         # Second, concurrent stop — the shutdown()/STOP path. It must
         # wait for the in-flight kill: the child is dead when it
-        # returns, and the first stop has finished.
-        backend.stop()
+        # returns, and the first stop has finished. Both report the
+        # same confirmation (DOT P1 2026-12-07 21:21: the joiner
+        # returns the kill's outcome, not just "it finished").
+        second_result = backend.stop()
         elapsed = time.monotonic() - started
         assert elapsed > 2.0, "second stop() returned without waiting for the kill"
         assert proc.poll() is not None, "child still alive after second stop()"
         assert done.wait(timeout=10.0), "first stop never finished"
+        assert first_result == [True]
+        assert second_result is True
         worker.join(timeout=5.0)
         assert not worker.is_alive()
         assert backend.stopped
         # A third stop after the kill is idempotent and immediate.
-        backend.stop()
+        assert backend.stop() is True
         assert backend.stopped
     finally:
         if proc.poll() is None:

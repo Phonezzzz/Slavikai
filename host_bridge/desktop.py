@@ -1073,7 +1073,20 @@ class DesktopBackend(Protocol):
     def client_name(self) -> str: ...
 
     def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None: ...
-    def stop(self) -> None: ...
+    def stop(self) -> bool:
+        """Kill the CUL process tree; True only when its death is confirmed.
+
+        Returns True only when the process tree is confirmed dead (the
+        leader reaped and no group member alive) or there was no process
+        to kill. Returns False when the kill ran but completion is
+        unconfirmed — the bounded wait timed out, or the group is still
+        alive (DOT [FINDING] P1 2026-12-07 21:21: a normal return of
+        stop() is not proof the tree died). The backend is terminal
+        either way (it refuses further calls after stop()); a repeat
+        call re-probes the recorded group and may upgrade an
+        unconfirmed outcome. Never raises.
+        """
+
     @property
     def stopped(self) -> bool: ...
 
@@ -1545,10 +1558,14 @@ class _StoppingBackend:
     """One backend whose STOP is in flight (Greptile #213: STOP/shutdown race).
 
     ``backend`` is the backend being stopped; ``done`` is set when its
-    stop() returns (or raises); ``stopped`` is True only when stop()
-    returned normally, i.e. the kill ran to completion. A repeat STOP
-    joins ``done`` and reports stopped only then; shutdown() waits for
-    it the same way.
+    stop() returns (or raises); ``stopped`` is True only when the kill
+    is CONFIRMED — the backend reported the process tree dead (DOT
+    [FINDING] P1 2026-12-07 21:21: a normal return of stop() is not
+    proof, the bounded kill can time out with the tree alive). A
+    repeat STOP joins ``done`` and re-probes an unconfirmed kill; a
+    confirmed kill unregisters the entry, an unconfirmed one keeps it
+    (bounded by the stopped-mark TTL) so shutdown() can re-probe it
+    instead of orphaning a possibly-live process.
     """
 
     def __init__(self, backend: DesktopBackend) -> None:
@@ -2076,7 +2093,12 @@ class HostDesktopService:
 
     def stop_run(self, principal_id: str | None, run_id: str | None) -> dict[str, object] | None:
         """Kill the run's CUL process tree (STOP semantics: "nothing more
-        is sent"). Mirrors the process service's stop result shape."""
+        is sent"). Mirrors the process service's stop result shape:
+        ``stopped`` is True only when the tree's death is CONFIRMED
+        (like the process service's ``all_final``) — never merely
+        because the kill attempt returned. The stopped-run mark (the
+        admission point that blocks new commands) is set unconditionally
+        on every STOP, whether or not the kill is confirmed."""
         run_key = (principal_id, run_id)
         with self._lock:
             # Codex #213 wave 11, P2 4787993801: prune first — every
@@ -2100,7 +2122,10 @@ class HostDesktopService:
                 # already be in flight for this run — the first STOP
                 # popped the backend above and is stopping it outside
                 # the lock. Join it below instead of reporting
-                # success while CUL is still alive.
+                # success while CUL is still alive. A finished but
+                # UNCONFIRMED kill keeps its entry (DOT [FINDING] P1
+                # 2026-12-07 21:21): the repeat STOP re-probes it
+                # below instead of answering the vacuous stopped.
                 stopping = self._stopping_backends.get(run_key)
                 if stopping is None:
                     return None
@@ -2109,22 +2134,43 @@ class HostDesktopService:
                 self._stopping_backends[run_key] = stopping
         if backend is not None:
             try:
-                backend.stop()
-                stopping.stopped = True
+                # DOT [FINDING] P1 2026-12-07 21:21: a normal return
+                # of stop() is NOT proof the tree died — the backend
+                # returns False when the bounded kill ran but its
+                # completion is unconfirmed (leader wait timed out /
+                # group still alive). Only a confirmed kill is
+                # reported as stopped: True.
+                stopping.stopped = backend.stop()
             finally:
-                with self._lock:
-                    self._stopping_backends.pop(run_key, None)
+                # A confirmed kill unregisters; an unconfirmed one
+                # keeps its entry so a repeat STOP (or shutdown())
+                # can re-probe the recorded group instead of
+                # orphaning a possibly-live process.
+                if stopping.stopped:
+                    with self._lock:
+                        self._stopping_backends.pop(run_key, None)
                 stopping.done.set()
-            return {"run_id": run_id, "desktop": {"stopped": True}}
+            return {"run_id": run_id, "desktop": {"stopped": stopping.stopped}}
         # Join the in-flight stop (outside the lock: the first STOP
         # needs the lock in its finally to unregister). The kill is
         # bounded by the backend (CulMcpBackend.stop: SIGTERM wait +
         # SIGKILL + joins), so the wait cannot hang past it. Only
-        # report stopped when the kill really ran to completion.
+        # report stopped when the kill is confirmed; an unconfirmed
+        # kill is re-probed (the tree may have died since — a pending
+        # SIGKILL taking effect) and reported as stopped: False when
+        # it is still unconfirmed. The mark (set above) still blocks
+        # new commands either way.
         stopping.done.wait()
-        if stopping.stopped:
-            return {"run_id": run_id, "desktop": {"stopped": True}}
-        return None
+        if not stopping.stopped:
+            try:
+                confirmed = stopping.backend.stop()
+            except Exception:  # noqa: BLE001 - re-probe is best-effort
+                confirmed = False
+            if confirmed:
+                with self._lock:
+                    stopping.stopped = True
+                    self._stopping_backends.pop(run_key, None)
+        return {"run_id": run_id, "desktop": {"stopped": stopping.stopped}}
 
     def stop_run_if_backend_stuck(
         self,
@@ -2244,6 +2290,17 @@ class HostDesktopService:
                     "backend possibly alive",
                     _SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S,
                 )
+            elif not stopping.stopped:
+                # DOT [FINDING] P1 2026-12-07 21:21: the kill
+                # finished but its completion is unconfirmed — re-probe
+                # the recorded group before returning: the tree may
+                # have died since (a pending SIGKILL taking effect).
+                # Best-effort; a still-unconfirmed tree is left
+                # behind (no registry references it after shutdown).
+                try:
+                    stopping.backend.stop()
+                except Exception:  # noqa: BLE001 - shutdown must not raise
+                    pass
         # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown recovery),
         # hardened 17:22: stopping the collected set alone cannot
         # guarantee no process starts after this returns — a spawn
@@ -2361,6 +2418,14 @@ class HostDesktopService:
                 and now_mono > expiry
             ):
                 del self._stopped_runs[run_key]
+                # DOT [FINDING] P1 2026-12-07 21:21: an unconfirmed
+                # kill's entry is bounded by the same mark — the
+                # entry must NOT keep the mark alive (that would pin
+                # both forever, the wave-11 leak), so it is dropped
+                # with the mark. Past this point a repeat STOP answers
+                # the vacuous stopped (no backend, no entry) and a
+                # still-live tree is an orphan no registry references.
+                self._stopping_backends.pop(run_key, None)
 
     def _mark_run_stopped(self, principal_id: str | None, run_id: str | None) -> None:
         with self._lock:

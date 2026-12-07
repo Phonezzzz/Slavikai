@@ -164,6 +164,11 @@ from host_bridge.protocol import RequestTimeoutError
 _MCP_PROTOCOL_VERSION: Final[str] = "2025-03-26"
 # Spawn handshake budget (local, no portal dialog can block it).
 _SPAWN_TIMEOUT_S: Final[float] = 30.0
+# Bound for the group-settle wait in _kill_tree (DOT [FINDING] P1
+# 2026-12-07 21:21): a SIGKILLed child takes a moment to exit, and
+# the kill's confirmation must not report a just-killed group as
+# alive. A group still alive after this bound is unconfirmed.
+_KILL_GROUP_SETTLE_S: Final[float] = 1.0
 # Codex #213 wave 14, P2 4792460314 (class 3, finding B): how long the
 # main thread waits for a writer thread killed by _kill_tree to exit
 # after its pipe broke (EPIPE). Best-effort — the writer is a daemon
@@ -460,6 +465,15 @@ class CulMcpBackend(DesktopBackend):
         # lock, so the kill itself never holds _state_lock.
         self._kill_done = threading.Event()
         self._kill_done.set()
+        # Outcome of the last kill (DOT [FINDING] P1 2026-12-07 21:21):
+        # True only when the tree was confirmed dead, False when the
+        # bounded kill ran but completion is unconfirmed. True before
+        # any kill: there is no process to kill. Guarded by _state_lock;
+        # a concurrent stop() reads it after _kill_done is set.
+        self._kill_confirmed = True
+        # pgid of the last killed tree, for the re-probe in _kill_tree
+        # (None until the first kill). Guarded by _state_lock.
+        self._kill_pgid: int | None = None
         # Requests currently inside _call (see the _call wrapper):
         # RLock exposes no locked(), so the backstop reads this
         # counter instead. Guarded by _state_lock.
@@ -714,23 +728,40 @@ class CulMcpBackend(DesktopBackend):
                 self._kill_tree()
                 raise
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         """SIGTERM the process group, SIGKILL after ``CUL_STOP_WAIT_S``.
 
         Idempotent. After ``stop`` the backend is terminal: it refuses
         further calls, and ``spawn`` refuses a stopped backend (DOT
         [FINDING] 2026-12-03 17:22, P2) — start a fresh backend from
-        the factory instead.
+        the factory instead. Returns True only when the process tree
+        is confirmed dead (leader reaped and no group member alive)
+        or there was no process to kill; False when the kill ran but
+        completion is unconfirmed (DOT [FINDING] P1 2026-12-07 21:21).
+        A repeat call re-probes the recorded group (read-only — it
+        never re-signals) and may upgrade an unconfirmed outcome.
         """
-        self._kill_tree()
+        return self._kill_tree()
 
     # -- internals: process tree ----------------------------------------
 
-    def _kill_tree(self) -> None:
+    def _kill_tree(self) -> bool:
         """Kill the whole CUL process group; mark the backend stopped.
 
         Never raises: kill failures (already dead, no such group) just
-        mean there is nothing left to kill.
+        mean there is nothing left to kill. Returns True only when the
+        process tree is confirmed dead (the leader reaped AND no group
+        member alive) or there was no process to kill; False when the
+        kill ran but completion is unconfirmed — the bounded wait timed
+        out with the leader still alive, or a group member survived
+        (DOT [FINDING] P1 2026-12-07 21:21: the old code returned
+        normally in both cases and the service read that as
+        ``stopped: true``). The confirmation is a point-in-time check
+        at the end of the kill; a repeat stop() re-probes the recorded
+        group (read-only — a pgid cannot be recycled while its group
+        is alive, and the probe never re-signals, so a recycled pgid
+        is never killed) and may upgrade an unconfirmed outcome when
+        the tree has died since.
 
         The group is checked independently of the leader (Codex #213
         wave 3, P1 4765426210): a SIGTERM-ignoring child can outlive the
@@ -759,9 +790,17 @@ class CulMcpBackend(DesktopBackend):
                 if proc is not None:
                     # This call owns the kill.
                     self._kill_done.clear()
+                    self._kill_pgid = proc.pid
                     break
                 if self._kill_done.is_set():
-                    return
+                    # No process to kill (or a kill already finished):
+                    # report the last kill's outcome, re-probing a
+                    # still-unconfirmed one — the tree may have died
+                    # since (a pending SIGKILL taking effect).
+                    if not self._kill_confirmed and self._kill_pgid is not None:
+                        if not self._group_alive(self._kill_pgid):
+                            self._kill_confirmed = True
+                    return self._kill_confirmed
             # A kill is in flight (another thread claimed _proc): wait
             # for it outside the lock, then re-check. A new proc cannot
             # appear meanwhile — _stopped is True and spawn refuses a
@@ -787,6 +826,15 @@ class CulMcpBackend(DesktopBackend):
                     pass
             except (subprocess.TimeoutExpired, OSError):
                 pass
+            # DOT [FINDING] P1 2026-12-07 21:21: the leader's exit
+            # does not imply the group's — a SIGKILLed child takes a
+            # moment to exit, and the confirmation below must not
+            # report a just-killed group as alive. Wait (bounded) for
+            # the group to die; a group still alive after this bound
+            # is unconfirmed, not stopped.
+            group_deadline = time.monotonic() + _KILL_GROUP_SETTLE_S
+            while self._group_alive(pgid) and time.monotonic() < group_deadline:
+                time.sleep(0.02)
             # The reader thread itself may call _kill_tree (overlong /
             # over-budget line refusal): joining the calling thread raises
             # RuntimeError, so skip it - the caller exits on its own right
@@ -796,6 +844,14 @@ class CulMcpBackend(DesktopBackend):
             for thread in (reader, stderr_thread):
                 if thread is not None and thread is not current and thread.is_alive():
                     thread.join(timeout=2.0)
+            # Confirmation: the leader must be reaped AND no group
+            # member alive. The bounded waits above can expire with
+            # either still alive (leader in D-state past SIGKILL, or
+            # a child surviving it) — that is unconfirmed, not stopped.
+            confirmed = proc.poll() is not None and not self._group_alive(pgid)
+            with self._state_lock:
+                self._kill_confirmed = confirmed
+            return confirmed
         finally:
             self._kill_done.set()
 

@@ -202,6 +202,14 @@ class FakeBackend:
         self.spawn_count = 0
         self.spawn_tokens: list[CancelToken | None] = []
         self.stopped = False
+        # DOT [FINDING] P1 2026-12-07 21:21: whether the kill is
+        # CONFIRMED (the tree died) or ran unconfirmed (the bounded
+        # wait timed out with the tree alive). stop() returns it, like
+        # CulMcpBackend.stop(). Tests flip it between calls to model
+        # a tree that dies only after the first kill (a pending
+        # SIGKILL taking effect), so a repeat STOP re-probes it.
+        self.stop_confirmed: bool = True
+        self.stop_calls: int = 0
         # Codex #213 wave 15, P2 4799999757: the daemon-timeout
         # backstop stops a run only when its own backend is mid-call.
         # Tests pin this flag to model a stuck / idle run backend.
@@ -367,8 +375,10 @@ class FakeBackend:
                 "run the daemon as a service to offer desktop control",
             )
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self.stopped = True
+        self.stop_calls += 1
+        return self.stop_confirmed
 
     def is_call_in_flight(self, token: CancelToken | None = None) -> bool:
         # Codex #213 wave 15, P2 4799999757: the real backend reports
@@ -3509,11 +3519,11 @@ def _blocking_stop(
     """
     orig_stop = FakeBackend.stop
 
-    def blocking_stop(self: FakeBackend) -> None:
+    def blocking_stop(self: FakeBackend) -> bool:
         calls.append(None)
         started.set()
         assert release.wait(timeout=timeout)
-        orig_stop(self)
+        return orig_stop(self)
 
     monkeypatch.setattr(FakeBackend, "stop", blocking_stop)
 
@@ -3616,6 +3626,108 @@ def _blocking_spawn(
         orig_spawn(self, for_read=for_read, token=token)
 
     monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
+
+
+def test_stop_run_unconfirmed_kill_does_not_claim_stopped(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21: a normal return of stop()
+    # is not proof the tree died — the bounded kill can time out with
+    # the tree alive. stop_run must not report stopped: True for an
+    # unconfirmed kill, while the stopped-run mark (blocking new
+    # commands) still lands. On unfixed code this fails: stop_run
+    # returned {"stopped": True} for any normally-returning stop().
+    _call(service, "host.desktop.list_windows", {})
+    assert fake.spawn_count >= 1
+    fake.stop_confirmed = False
+    stopped = service.stop_run("owner", "run-1")
+    assert stopped == {"run_id": "run-1", "desktop": {"stopped": False}}
+    assert fake.stop_calls == 1
+    assert fake.stopped is True
+    # The mark still blocks new commands: a control call is refused.
+    observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "run_stopped"
+    )
+
+
+def test_repeat_stop_run_reprobes_unconfirmed_kill(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21: an unconfirmed kill keeps
+    # its entry so a repeat STOP can re-probe it — the tree may have
+    # died since (a pending SIGKILL taking effect). The repeat STOP
+    # reports stopped: True only when the re-probe confirms, and it
+    # calls stop() again (it does not just re-read a cached flag).
+    # On unfixed code the repeat STOP returned None (no backend, no
+    # entry) and the daemon answered the vacuous stopped: True.
+    _call(service, "host.desktop.list_windows", {})
+    fake.stop_confirmed = False
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": False},
+    }
+    assert fake.stop_calls == 1
+    # The tree dies between the two STOPs; the repeat re-probes.
+    fake.stop_confirmed = True
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": True},
+    }
+    assert fake.stop_calls == 2
+    # A further STOP finds no backend and no unconfirmed entry: the
+    # vacuous answer (the run is stopped, nothing left to kill).
+    assert service.stop_run("owner", "run-1") is None
+
+
+def test_shutdown_reprobes_unconfirmed_stop(service: HostDesktopService, fake: FakeBackend) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21 (safe cleanup): an
+    # unconfirmed kill must stay reachable for shutdown() — the
+    # backend is not dropped from every registry while its tree may
+    # still be alive. shutdown() re-probes it; here the tree has
+    # died by then, so the re-probe confirms. On unfixed code
+    # shutdown() never called stop() again (stop_calls stayed 1).
+    _call(service, "host.desktop.list_windows", {})
+    fake.stop_confirmed = False
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": False},
+    }
+    assert fake.stop_calls == 1
+    fake.stop_confirmed = True
+    service.shutdown()
+    assert fake.stop_calls == 2
+    assert fake.stopped is True
+
+
+def test_unconfirmed_stop_entry_pruned_with_expired_mark(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21 (bounded retention): an
+    # unconfirmed kill's entry lives only as long as its stopped-run
+    # mark — it must not pin the mark (and itself) forever. Once the
+    # mark expires with no live backend, the entry is pruned with it.
+    # On unfixed code the entry was always popped in the finally, so
+    # this test fails at the first assert.
+    _call(service, "host.desktop.list_windows", {})
+    fake.stop_confirmed = False
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": False},
+    }
+    run_key = ("owner", "run-1")
+    assert run_key in service._stopping_backends
+    # Age the mark past its expiry, then trigger a prune with a STOP
+    # for another run (stop_run prunes first, under the lock).
+    service._stopped_runs[run_key] = time.monotonic() - 1.0
+    assert service.stop_run("owner", "run-2") is None
+    assert run_key not in service._stopping_backends
+    assert run_key not in service._stopped_runs
 
 
 def test_backend_spawn_does_not_block_stop_run(
@@ -9586,9 +9698,10 @@ class _BlockingSpawnBackend(FakeBackend):
             time.sleep(0.02)
         super().spawn(for_read=for_read)
 
-    def stop(self) -> None:
-        super().stop()
+    def stop(self) -> bool:
+        confirmed = super().stop()
         self.spawn_release.set()
+        return confirmed
 
 
 def test_shutdown_stops_inflight_doctor_probe(config: DesktopConfig, wayland: None) -> None:
@@ -9995,11 +10108,11 @@ class _UncancellableSpawnBackend(FakeBackend):
         self.spawn_started.set()
         assert self.spawn_release.wait(timeout=30.0), "spawn was never released"
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         # Deliberately does NOT release the spawn: a stop racing the
         # spawn must not cancel the fork, only kill the process once
         # it exists (real CulMcpBackend semantics).
-        super().stop()
+        return super().stop()
 
 
 def _shutdown_in_thread(

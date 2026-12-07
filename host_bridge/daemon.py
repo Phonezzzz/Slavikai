@@ -791,8 +791,20 @@ class HostBridgeDaemon:
                 result = dict(projected_result)
                 result["effect"] = self._effect_emitter.finalize(projection)
                 return result
+            # DOT [FINDING] P1 2026-12-07 21:21: the desktop stop's
+            # ``stopped`` is True only when the kill is CONFIRMED
+            # (stop_run mirrors the process service's ``all_final``);
+            # an unconfirmed kill is reported as stopped: False and
+            # recorded so in the effect — the run can no longer
+            # dispatch input (the mark is set), but the CUL tree may
+            # still be alive. Finalize with the actual flag (the
+            # projection's True is only the pre-mutation prediction).
             result = dict(desktop_stop)
-            result["effect"] = self._effect_emitter.finalize(projection)
+            desktop = desktop_stop.get("desktop")
+            stopped = isinstance(desktop, dict) and desktop.get("stopped") is True
+            result["effect"] = self._effect_emitter.finalize(
+                projection, fields={"desktop_stopped": stopped}
+            )
             return result
         if not self._process_service.is_available():
             raise ProcessError(
@@ -814,7 +826,14 @@ class HostBridgeDaemon:
             except Exception:  # noqa: BLE001 - best-effort, never masks the answer
                 desktop_stop = None
             if desktop_stop is not None:
-                result["desktop"] = {"stopped": True}
+                # DOT [FINDING] P1 2026-12-07 21:21: read the flag,
+                # do not hardcode it — an unconfirmed desktop kill
+                # is stopped: False (the run is still blocked from
+                # dispatching input by the mark, but the CUL tree
+                # may be alive).
+                desktop = desktop_stop.get("desktop")
+                stopped = isinstance(desktop, dict) and desktop.get("stopped") is True
+                result["desktop"] = {"stopped": stopped}
                 effect = result.get("effect")
                 if isinstance(effect, dict):
                     # The finalized effect already reserved far
@@ -822,7 +841,7 @@ class HostBridgeDaemon:
                     # (the process.stop projection budgets 64
                     # placeholder process entries), so annotating
                     # it cannot overflow the response frame.
-                    effect["desktop_stopped"] = True
+                    effect["desktop_stopped"] = stopped
         return result
 
     def _dispatch(self, request: BridgeRequest, token: CancelToken) -> dict[str, object]:

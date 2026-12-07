@@ -733,8 +733,13 @@ class _FakeDesktop:
         # out work was executing on the run's own backend — the
         # backstop stops the run only then.
         run_backend_stuck: bool = True,
+        # DOT [FINDING] P1 2026-12-07 21:21: whether the desktop
+        # kill is CONFIRMED (stop_run reports stopped: True) or ran
+        # unconfirmed (stopped: False).
+        stop_stopped: bool = True,
     ) -> None:
         self._live = live
+        self._stop_stopped = stop_stopped
         self._observe = observe
         self._control = control
         self._split = split
@@ -790,7 +795,7 @@ class _FakeDesktop:
         self.calls.append("desktop:stop_run")
         if not self._live:
             return None
-        return {"run_id": run_id, "desktop": {"stopped": True}}
+        return {"run_id": run_id, "desktop": {"stopped": self._stop_stopped}}
 
     def stop_run_if_backend_stuck(
         self,
@@ -964,6 +969,40 @@ def test_process_stop_happy_path_stops_desktop_after_process_effect(
     assert effect["kind"] == "process.stop"
     assert effect["seq"] == 7
     assert effect.get("desktop_stopped") is True
+
+
+def test_process_stop_no_profiles_unconfirmed_desktop_stop(tmp_path: Path) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21: the desktop kill ran but
+    # its completion is unconfirmed — the daemon must not report the
+    # desktop as stopped, in the result or in the effect. The STOP
+    # itself is still real (the mark blocks new input), so the
+    # process.stop effect is still emitted, with desktop_stopped False.
+    process = _FakeProcess(profiles=False)
+    desktop = _FakeDesktop(live=True, stop_stopped=False)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
+    assert result["desktop"] == {"stopped": False}
+    effect = result.get("effect")
+    assert isinstance(effect, dict)
+    assert validate_effect_shape(effect) is None
+    assert effect["kind"] == "process.stop"
+    assert effect.get("desktop_stopped") is False
+
+
+def test_process_stop_profiles_unconfirmed_desktop_stop(tmp_path: Path) -> None:
+    # DOT [FINDING] P1 2026-12-07 21:21: same, on the profiles path
+    # (the desktop stop rides on the process-service answer and must
+    # not be hardcoded to stopped: True there either).
+    process = _FakeProcess(profiles=True, available=True)
+    desktop = _FakeDesktop(live=True, stop_stopped=False)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
+    assert result["desktop"] == {"stopped": False}
+    effect = result.get("effect")
+    assert isinstance(effect, dict)
+    assert validate_effect_shape(effect) is None
+    assert effect["kind"] == "process.stop"
+    assert effect.get("desktop_stopped") is False
 
 
 def test_process_stop_no_profiles_no_desktop_service_is_unknown(
@@ -1383,8 +1422,9 @@ class _RealRunBackend:
     def spawn(self, *args: object, **kwargs: object) -> None:
         pass
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self.stopped = True
+        return True
 
     def is_call_in_flight(self, token: CancelToken | None = None) -> bool:
         if not self.call_in_flight:
@@ -1406,8 +1446,9 @@ class _RealDoctorBackend:
     def spawn(self, *args: object, **kwargs: object) -> None:
         pass
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self.stopped = True
+        return True
 
     def doctor(self, *, token: CancelToken | None = None) -> dict[str, object]:
         self.doctor_calls += 1
