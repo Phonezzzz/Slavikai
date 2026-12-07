@@ -77,7 +77,7 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 `ALLOWED_TRANSITIONS:57-65`, `validate:272`, `validate_transitions:406`, проверка перехода `:457`,
 `claim_plan:768`, `release_plan:857`, `review_plan:905`, `parse_scope:948`, `close_plan:955`,
 `set_mode_plan:1098`, `DEFAULT_RESUME_REQUIRES:53`, `cas_write:644`, `make queue-check` `Makefile:223-228`.
-Строки в таблице ниже, указанные по `4b6dff0`, смещены на +3 ниже `:50`; ориентируйтесь на якоря.
+Все номера строк ниже даны по `fcae4b0`; при сверке с точкой среза `4b6dff0` они смещены (таблица переходов — на +3).
 
 | Файл и строки | Что там |
 |---|---|
@@ -86,12 +86,12 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 | `scripts/team/queue.py:57-65` | `ALLOWED_TRANSITIONS` — единственная таблица переходов |
 | `scripts/team/queue.py:61` | строка `in_review -> {done, in_progress, blocked}` |
 | `scripts/team/queue.py:62` | строка `blocked -> {ready, in_progress, needs_refinement, paused}` |
-| `scripts/team/queue.py:269-379` | `validate` — инварианты статусов и полей |
-| `scripts/team/queue.py:327-333` | `blocked` требует `blocker`, не держит `claim` |
-| `scripts/team/queue.py:334-335` | `needs_refinement` требует `note` или `blocker` |
-| `scripts/team/queue.py:336-351` | `ready` требует `refinement` и файл пакета, без `blocker`/`claim` |
-| `scripts/team/queue.py:352-363` | `done` требует `pr`, `merged_sha`, `evidence`, пустой `claim` |
-| `scripts/team/queue.py:364-378` | `in_progress`/`in_review` требуют `worktree`, `branch`, `claim`; `in_review` — ещё и `pr` |
+| `scripts/team/queue.py:272-392` | `validate` — инварианты статусов и полей |
+| `scripts/team/queue.py:330-336` | `blocked` требует `blocker`, не держит `claim` |
+| `scripts/team/queue.py:337-338` | `needs_refinement` требует `note` или `blocker` |
+| `scripts/team/queue.py:339-354` | `ready` требует `refinement` и файл пакета, без `blocker`/`claim` |
+| `scripts/team/queue.py:355-366` | `done` требует `pr`, `merged_sha`, `evidence`, пустой `claim` |
+| `scripts/team/queue.py:367-377` | `in_progress`/`in_review` требуют `worktree`, `branch`, `claim`; `in_review` — ещё и `pr` |
 | `scripts/team/queue.py:403-465` | `validate_transitions` |
 | `scripts/team/queue.py:444` | тикеты нельзя удалять |
 | `scripts/team/queue.py:457` | проверка перехода по `ALLOWED_TRANSITIONS` |
@@ -126,7 +126,7 @@ ERROR: revision: ожидалось 6 (предыдущая + 1), получен
 | `tests/test_team_queue.py:408-445` | пауза между чтением и записью отклоняет запись |
 | `tests/test_team_queue.py:479,500` | `check --since-previous` на стенде |
 | `tests/test_team_queue.py:505-597` | `close` по факту GitHub, полный и частичный срез |
-| `tests/test_team_queue.py:648-…` | под паузой каждая запись отклоняется |
+| `tests/test_team_queue.py:731-…` | под паузой каждая запись отклоняется |
 | `docs/team/queue.yaml` (ветка `governance/queue`, `befccda`) | `revision: 6`; `:66-70` `MERGESTORM-212`; `:89-93` `E05-T03`; `:115` запись о ручном CAS |
 
 Чем проверено: `git show origin/main:<path>`, `grep -n` по каждому файлу, `git diff f202967 befccda`,
@@ -145,10 +145,10 @@ main() -> fetch_queue(origin, refs/heads/governance/queue) -> <plan>(...) -> cop
 
 Планы: `claim_plan` (`:768`), `review_plan` (`:905`), `release_plan` (`:857`), `close_plan` (`:955`),
 `set_mode_plan` и `init`. Каждый план сам вызывает `validate_transitions`, поэтому таблица проверяется
-дважды: внутри плана и в `commit_queue` через `cas_write` (`:641-671`).
+дважды: внутри плана и в `commit_queue` через `cas_write` (`:644`).
 
 Второй путь чтения/записи — стенд `scripts/team/queue_stand.py`: он поднимает временный bare-origin и
-вызывает тот же CLI (`queue_stand.py:52-76`, `claim` на `:79-95`), то есть стенд проверяет ровно тот
+вызывает тот же CLI (`queue_stand.py:52-76`, `claim` на `:79-99`), то есть стенд проверяет ровно тот
 исполняемый механизм, а не его копию. Третий путь — `make queue-check` (`Makefile:224-228`), тоже CLI.
 
 Legacy/fallback-путей записи нет: прямой правки `queue.yaml` в `main` не существует, а `git push`
@@ -161,17 +161,17 @@ Legacy/fallback-путей записи нет: прямой правки `queue
 1. **Таблица не расширяется.** `ALLOWED_TRANSITIONS` (`:57-65`) остаётся как есть: reconcile-merge не
    добавляет рёбер и не даёт `validate_transitions` второй список допустимых переходов. Отдельный план
    проверяет свой факт продукта до записи, а таблица продолжает отклонять ручную смену статуса без него.
-2. **CAS не меняется.** `cas_write` (`:641-671`) остаётся commit-tree поверх прочитанного commit и push
+2. **CAS не меняется.** `cas_write` (`:644`) остаётся commit-tree поверх прочитанного commit и push
    без force; non-fast-forward — отказ, не перезапись; после push сверяется tip.
 3. **Ревизия +1 на каждое изменение очереди** (`:403-435`, `:450-451`): расширение таблицы не даёт
    права писать без `revision + 1` и без нового `updated_at`.
 4. **Инварианты `validate` остаются.** Новый план не ослабляет требования полей: `done`
    по-прежнему требует `pr`, `merged_sha` и `evidence` (`:352-363`); `ready` — `refinement` и файл
    пакета (`:336-351`); `blocked` — `blocker` (`:327-333`); ACTIVE — `claim` (`:364-378`,
-   `:458-462`).
-5. **Дедупликация проверки.** `closed_plan`/`done` не должны обходить `parse_scope` (`:945-950`) и
+   `:461-465`).
+5. **Дедупликация проверки.** `closed_plan`/`done` не должны обходить `parse_scope` (`:948`) и
    частичный срез (`docs/team/QUEUE.md:159-178`).
-6. **Пауза.** Под `mode: paused` каждая запись отклоняется `_require_active` (`:759-762`,
+6. **Пауза.** Под `mode: paused` каждая запись отклоняется `_require_active` (`:762-765`,
    `docs/team/QUEUE.md:138-158`); новое правило переходов не открывает обход паузы.
 7. **Опубликованная история не легализуется задним числом.** Ревизия 5 → 6 остаётся фактом с
    записанной причиной обхода, и расширение таблицы не может обосновываться тем, что «прошлое должно
@@ -186,7 +186,7 @@ exit 1 на паре 5 → 6.
 ## 5. State ownership и границы
 
 - Владелец состояния — `docs/team/queue.yaml` на `governance/queue`; `STATE.md` там же — проекция
-  (`queue.py:555-562`, `docs/team/QUEUE.md:3-32`). Новый план не создаёт второго источника истины и не
+  (`queue.py:558`, `docs/team/QUEUE.md:3-32`). Новый план не создаёт второго источника истины и не
   пишет очередь в `main`.
 - `ALLOWED_TRANSITIONS` — статическая модель жизненного цикла в коде `main`, не состояние. Её правка —
   обычный PR в `main`, а не запись очереди; ревизия очереди от неё не меняется.
@@ -198,7 +198,7 @@ exit 1 на паре 5 → 6.
 - Isolation: reconcile-merge не даёт одному исполнителю права закрывать чужой тикет: факт GitHub
   (`:955` и ниже) остаётся обязательным, `updated_by` — журнал, а не мандат.
 - Освобождение слота устроено несимметрично: `release` обнуляет `claim`, `worktree`, `branch`, `pr`
-  (`:881-893`), а `close` обнуляет только `claim` и `blocker` (`:1002-1012`), оставляя `worktree` и
+  (`:881-893`), а `close` обнуляет только `claim` и `blocker` (`:1013`), оставляя `worktree` и
   `branch` заполненными. Слот считается свободным потому, что `validate` занимает его только для
   `ACTIVE`-тикетов (`:364-378`). Это существующее поведение; расширение переходов его не меняет и не
   должно на него опираться.
@@ -206,15 +206,15 @@ exit 1 на паре 5 → 6.
 ## 6. Failure paths
 
 - **Неизвестная пара.** Переход, которого нет в таблице, — `QueueError`, exit 1, сообщение
-  `ticket <id>: переход <old> -> <new> недопустим` (`:455-457`). Именно это сейчас и происходит.
+  `ticket <id>: переход <old> -> <new> недопустим` (`:457-460`). Именно это сейчас и происходит.
 - **Non-fast-forward.** `cas_write` поднимает `QueueConflict`, exit 2 (`:657-664`, `_error_code`).
   Расширение таблицы не должно превращать конфликт в retry/перезапись.
 - **Tip не совпал после push.** `QueueConflict` «после push указывает не на …» (`:666-671`).
-- **Пауза.** `_require_active` — `QueueError`, exit 1, ветка не меняется (`:759-762`).
+- **Пауза.** `_require_active` — `QueueError`, exit 1, ветка не меняется (`:762-765`).
 - **Нет плана — нет перехода.** Разрешение ребра без отдельного плана позволило бы записать состояние
   мимо `claim`/`review`/`close`. Поэтому reconcile-merge существует только как план, который сам проверяет
   факт продукта и заполняет `pr`/`merged_sha`/`evidence`.
-- **Частичный успех.** `close` при неполном срезе поднимает `PartialScope`, exit 3 (`:987-990`).
+- **Частичный успех.** `close` при неполном срезе поднимает `PartialScope`, exit 3 (`:992`).
   Reconcile-merge не превращает частичный срез в закрытие родителя: `#217` → evidence T-D, `E05-T03`
   остаётся `needs_refinement`.
 
@@ -231,7 +231,7 @@ exit 1 на паре 5 → 6.
 - ручная правка уже опубликованной ревизии 6 — она остаётся фактом; исправление делается вперёд,
   новой ревизией;
 - соединение Git-историй `main` и `governance/queue` (ветка остаётся orphan);
-- пауза, resume, claim, close-семантика и CAS (`:641-671`);
+- пауза, resume, claim, close-семантика и CAS (`:644`);
 - правила срезов (`parse_scope`, §8 QUEUE.md);
 - права и роли (`WRITERS`, Owner-распоряжения);
 - новые подкоманды `add`/`edit` — они вынесены в §12 как отдельный контракт, а не в этот scope;
@@ -271,7 +271,7 @@ Negative:
 1. Нельзя получить разрешение перехода `done -> *` (`:62` — `done` остаётся терминальным).
 2. Нельзя закрыть тикет без `merged_sha`, `pr`, `evidence` (`:352-364`, `:358-359`).
 3. Нельзя записать переход, минуя CAS и `revision + 1` (`:403-435`).
-4. Нельзя записать ничего под паузой (`:759-762`).
+4. Нельзя записать ничего под паузой (`:762-765`).
 5. Нельзя расширить `ALLOWED_TRANSITIONS`, добавить reconcile-ребро в таблицу или соединить истории
    `main` и `governance/queue`.
 6. Нельзя превратить это в ослабление паузы, срезов или прав.
@@ -279,8 +279,8 @@ Negative:
 ## 10. Тесты
 
 Есть: `tests/test_team_queue.py` — `validate`/`validate_transitions` (`:115-215`), `claim`
-(`:329-407`), пауза (`:408-445`, `:648`), `check --since-previous` на стенде (`:479`, `:500`),
-`close` полный/частичный/неверный SHA (`:505-597`), откат (`:597-647`). Стенд
+(`:329-407`), пауза (`:408-445`, `:731`), `check --since-previous` на стенде (`:562`, `:583`),
+`close` полный/частичный/неверный SHA (`:588-679`), откат (отдельный тест отката). Стенд
 `scripts/team/queue_stand.py` поднимает настоящий bare-origin и вызывает настоящий CLI.
 
 Не хватает:
@@ -338,7 +338,7 @@ id как `MERGESTORM-212`.
 **Q4 — минимальный контракт `add` (TD).** Обязательные поля `id`/`title`/`epic`/`stream`/`status`/
 `priority`; проверка уникальности `id`; может ли `add` создавать `ready` (тогда нужен существующий
 файл пакета, `:336-351`) или только `needs_refinement`; должен ли `add` писать `note` для
-`needs_refinement` (`:334-335`).
+`needs_refinement` (`:337-338`).
 
 **Q5 — запись об обходе (TD).** Утверждение, что обход задокументирован в `docs/team/QUEUE.md` §12,
 не подтверждается: §12 там — «Откат» (`QUEUE.md:203-208`) и про ручной CAS перехода не говорит.
