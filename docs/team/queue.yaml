@@ -1,5 +1,5 @@
 version: 2
-revision: 25
+revision: 26
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -36,6 +36,13 @@ worktrees:
     stream: A
     approved: false
     note: Дерево не входит в закрытый список AGENTS.md; работа в нём заблокирована до решения Owner.
+  Slavikai-integration:
+    path: /home/ki/Project/Slavikai-integration
+    approved: true
+    purpose: integration
+    note: Integration-only (JIT rebase переданных веток и fast-forward в main); зарегистрировано по распоряжению
+      Owner https://api.github.com/repos/Phonezzzz/Slavikai/issues/comments/7490349195; claim под implementation
+      отклоняется.
 tickets:
 - id: E03-T10
   title: Hybrid DesktopBackend via pinned CUL v0.7.62
@@ -316,4 +323,9 @@ mode_order:
   marker: '[QUEUE-RESUME]'
   verified_at: '2026-12-07T02:42:01.983194+00:00'
   source: github
-worktrees_order: null
+worktrees_order:
+  url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/comments/7490349195
+  author: Phonezzzz
+  marker: '[QUEUE-WORKTREES]'
+  verified_at: '2026-12-07T22:47:56.528032+00:00'
+  source: github
