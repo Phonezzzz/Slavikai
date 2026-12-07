@@ -271,6 +271,28 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
             required=["path", "patch"],
         ),
     ),
+    "workspace_search": ToolMetadata(
+        description="Search workspace file names and text contents for a substring.",
+        parameters_schema=_schema(
+            {
+                "query": {
+                    "type": "string",
+                    "description": "Case-insensitive substring to search for.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Directory path relative to workspace root (default: root).",
+                },
+                "max_matches": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "description": "Maximum matches to return (default 50).",
+                },
+            },
+            required=["query"],
+        ),
+    ),
     "workspace_run": ToolMetadata(
         description="Run a Python script from the selected workspace.",
         parameters_schema=_schema(

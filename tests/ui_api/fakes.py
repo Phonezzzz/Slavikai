@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import tempfile
 import uuid
 import zipfile
 from pathlib import Path
@@ -32,6 +33,7 @@ from core.approval_policy import (
     ApprovalRequired,
 )
 from core.desktop_policy import DesktopPolicyStore
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.run_contract import build_run_spec
 from core.tool_gateway import ToolGateway
 from core.tracer import Tracer
@@ -50,6 +52,7 @@ from shared.memory_category_models import MemoryCategory
 from shared.models import JSONValue, ToolRequest, ToolResult
 from tools.tool_logger import ToolCallLogger
 from tools.tool_registry import ToolRegistry
+from tools.workspace_tools import workspace_root_context
 
 TEST_API_TOKEN = "test-ui-api-token"
 TEST_AUTH_HEADERS = {"Cookie": f"{UI_AUTH_COOKIE}={_ui_auth_cookie_value(TEST_API_TOKEN)}"}
@@ -95,6 +98,10 @@ class DummyAgent:
         self._plan_brain = _DummyPlanBrain()
         self.runtime_plan_guard_enabled = False
         self.runtime_workspace_root: str | None = None
+        self._managed_tmp = tempfile.TemporaryDirectory(prefix="dummy-agent-workspace-")
+        _managed_parent = Path(self._managed_tmp.name) / "managed"
+        _managed_parent.mkdir(mode=0o700)
+        self._managed_workspace = ManagedWorkspace.create(_managed_parent, principal_id="local")
 
     def set_runtime_state(
         self, *, mode, active_plan=None, active_task=None, auto_state=None, enforce_plan_guard=False
@@ -113,6 +120,11 @@ class DummyAgent:
             enforce_plan_guard=bool(getattr(self, "runtime_plan_guard_enabled", False)),
             budget=budget,
         )
+        access = (
+            WorkspaceAccess(self._managed_workspace, "local", self._session_id)
+            if self._session_id is not None
+            else None
+        )
         return ToolGateway(
             self.tool_registry,
             approval_context=ApprovalContext(
@@ -121,6 +133,7 @@ class DummyAgent:
                 approved_categories=set(self._approved_categories),
                 execution_target="sandbox",
             ),
+            workspace_access=access,
             run_policy=spec.policy,
         )
 
@@ -169,7 +182,8 @@ class DummyAgent:
         self.tools_enabled = dict(state)
 
     def apply_runtime_workspace_root(self, workspace_root: str | None) -> None:
-        self.runtime_workspace_root = workspace_root
+        del workspace_root
+        self.runtime_workspace_root = str(self._managed_workspace.root)
 
     def compile_plan_steps(
         self,

@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from core.approval_policy import ApprovalContext
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.tool_gateway import ToolGateway
 from server.http.common.workspace_runtime import _run_plan_readonly_audit
 from shared.models import ToolRequest, ToolResult
@@ -11,13 +13,24 @@ from tools.tool_registry import ToolRegistry
 from tools.workspace_tools import ListFilesTool, ReadFileTool, workspace_root_context
 
 
-def _audit(root: Path) -> tuple[list[dict], dict[str, int]]:
+def _managed_proj(tmp_path: Path) -> ManagedWorkspace:
+    parent = tmp_path / "managed-parent"
+    parent.mkdir(mode=0o700)
+    parent.chmod(0o700)
+    return ManagedWorkspace.create(parent, principal_id="owner")
+
+
+def _audit(managed: ManagedWorkspace) -> tuple[list[dict], dict[str, int]]:
     registry = ToolRegistry()
     registry.register("workspace_list", ListFilesTool(), capability="read")
     registry.register("workspace_read", ReadFileTool(), capability="read")
     registry.set_execution_policy(mode="plan")
-    gateway = ToolGateway(registry)
-    with workspace_root_context(root):
+    gateway = ToolGateway(
+        registry,
+        approval_context=ApprovalContext(False, "plan-audit", set()),
+        workspace_access=WorkspaceAccess(managed, "owner", "plan-audit"),
+    )
+    with workspace_root_context(managed.root):
         return _run_plan_readonly_audit(
             call_tool=gateway.call,
             plan_audit_timeout_seconds=5,
@@ -27,13 +40,13 @@ def _audit(root: Path) -> tuple[list[dict], dict[str, int]]:
 
 
 def test_plan_audit_reads_allowed_files(tmp_path) -> None:
-    root = tmp_path / "proj"
-    root.mkdir()
+    managed = _managed_proj(tmp_path)
+    root = managed.root
     (root / "a.py").write_text("print('x')", encoding="utf-8")
     (root / "doc.md").write_text("# doc", encoding="utf-8")
     (root / "blob.bin").write_bytes(b"\x00\x01\x02")
 
-    entries, usage = _audit(root)
+    entries, usage = _audit(managed)
     paths = [entry["path"] for entry in entries]
     assert "a.py" in paths
     assert "doc.md" in paths
@@ -42,8 +55,8 @@ def test_plan_audit_reads_allowed_files(tmp_path) -> None:
 
 
 def test_plan_audit_skips_symlink_escape(tmp_path, monkeypatch) -> None:
-    root = tmp_path / "proj"
-    root.mkdir()
+    managed = _managed_proj(tmp_path)
+    root = managed.root
     (root / "ok.py").write_text("print('ok')", encoding="utf-8")
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -55,7 +68,7 @@ def test_plan_audit_skips_symlink_escape(tmp_path, monkeypatch) -> None:
     except OSError:
         pytest.skip("Symlink недоступен в этом окружении.")
 
-    entries, _ = _audit(root)
+    entries, _ = _audit(managed)
     paths = [entry["path"] for entry in entries]
     assert not any(path.endswith("leak.md") for path in paths), paths
     assert any(path.endswith("ok.py") for path in paths)

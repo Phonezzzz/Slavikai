@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.parse import urlsplit
 
+from core.approval_policy import ApprovalContext
 from core.auto_preset import AUTO_V1_SYSTEM_PROMPT
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.tool_gateway import ToolGateway
 from core.tool_loop import AgentToolLoop
 from llm.brain_base import Brain
@@ -46,6 +48,18 @@ def run_case(brain: Brain, root: Path, *, complete: bool) -> tuple[str, ...]:
         (root / name).write_text(content, encoding="utf-8")
 
     root = root.resolve()
+
+    # E04-T02: adopt the eval root as a managed workspace so the
+    # gateway can bind to it; the harness scope guards below stay.
+    root.chmod(0o700)
+    _info = os.stat(root)
+    _parent_info = os.stat(root.parent)
+    managed = ManagedWorkspace(
+        root,
+        principal_id="goal-eval",
+        identity=(_info.st_dev, _info.st_ino),
+        parent_identity=(_parent_info.st_dev, _parent_info.st_ino),
+    )
 
     def workspace_path(raw_path: object) -> str | None:
         if not isinstance(raw_path, str) or not raw_path.strip():
@@ -90,7 +104,11 @@ def run_case(brain: Brain, root: Path, *, complete: bool) -> tuple[str, ...]:
             expires_at_monotonic=monotonic() + 90,
         ).run(
             brain=brain,
-            gateway=ToolGateway(registry),
+            gateway=ToolGateway(
+                registry,
+                approval_context=ApprovalContext(False, "eval", set()),
+                workspace_access=WorkspaceAccess(managed, "goal-eval", "eval"),
+            ),
             messages=[
                 LLMMessage(role="system", content=AUTO_V1_SYSTEM_PROMPT),
                 LLMMessage(role="user", content=GOAL),

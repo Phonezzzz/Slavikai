@@ -655,6 +655,109 @@ class ApplyPatchTool:
             return ToolResult.failure(str(exc))
 
 
+MAX_SEARCH_MATCHES = 50
+MAX_SEARCH_MATCHES_LIMIT = 200
+MAX_SEARCH_LINE_CHARS = 200
+
+
+class SearchFilesTool:
+    """Canonical workspace search (E04-T02): read-only substring search over
+    file names and text contents under the managed workspace root.
+
+    Uses the same visibility rules as ListFilesTool (dotfiles, ignored
+    directories and private runtime paths are skipped; only allowed text
+    extensions are read). Symlinks are never followed, so a linked path
+    cannot leak content from outside the workspace. Never writes; the
+    gateway applies the inspection guard, and without a binding the call
+    is refused before this handler.
+    """
+
+    def handle(self, request: ToolRequest) -> ToolResult:
+        query = str(request.args.get("query") or "").strip()
+        if not query:
+            return ToolResult.failure("Не указан поисковый запрос.")
+        max_matches_raw = request.args.get("max_matches")
+        max_matches = MAX_SEARCH_MATCHES
+        if max_matches_raw is not None:
+            if type(max_matches_raw) is not int:
+                return ToolResult.failure("max_matches должен быть целым числом.")
+            max_matches = max(1, min(MAX_SEARCH_MATCHES_LIMIT, max_matches_raw))
+        try:
+            root = get_workspace_root()
+            raw_path = str(request.args.get("path") or "").strip()
+            base = root if not raw_path else _ensure_in_workspace(raw_path)
+            if not base.exists() or not base.is_dir():
+                return ToolResult.failure(f"Директория не найдена: {base}")
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult.failure(str(exc))
+        needle = query.casefold()
+        matches: list[dict[str, JSONValue]] = []
+        files_searched = 0
+        truncated = False
+        stack: list[Path] = [base]
+        while stack and len(matches) < max_matches and files_searched < MAX_TREE_FILES:
+            current = stack.pop()
+            try:
+                entries = sorted(current.iterdir(), key=lambda item: item.name.lower())
+            except Exception:  # noqa: BLE001
+                continue
+            for item in entries:
+                if len(matches) >= max_matches or files_searched >= MAX_TREE_FILES:
+                    truncated = True
+                    break
+                if item.name.startswith(".") or is_private_runtime_path(item):
+                    continue
+                if item.is_symlink():
+                    # Never follow symlinks out of the tree (S5): a linked
+                    # file or directory could point outside the workspace.
+                    continue
+                if item.is_dir():
+                    if item.name in IGNORED_DIR_NAMES:
+                        continue
+                    stack.append(item)
+                    continue
+                if not item.is_file() or not _is_allowed_workspace_file(item):
+                    continue
+                files_searched += 1
+                if needle in item.name.casefold():
+                    matches.append(
+                        {
+                            "path": str(item.relative_to(root)),
+                            "line": None,
+                            "text": item.name,
+                        }
+                    )
+                    if len(matches) >= max_matches:
+                        truncated = True
+                        break
+                try:
+                    content, _, _ = _read_file(item)
+                except Exception:  # noqa: BLE001
+                    continue
+                for lineno, line in enumerate(content.splitlines(), start=1):
+                    if len(matches) >= max_matches:
+                        truncated = True
+                        break
+                    if needle in line.casefold():
+                        matches.append(
+                            {
+                                "path": str(item.relative_to(root)),
+                                "line": lineno,
+                                "text": line.strip()[:MAX_SEARCH_LINE_CHARS],
+                            }
+                        )
+        return ToolResult.success(
+            {
+                "output": "ok",
+                "query": query,
+                "path": str(base.relative_to(root)) if base != root else "",
+                "matches": matches,
+                "files_searched": files_searched,
+                "truncated": truncated or len(matches) >= max_matches,
+            }
+        )
+
+
 def _captured_process_view(raw: bytes, seen: int) -> tuple[str, bool]:
     encoded = raw[:MAX_VIEW_BYTES].decode("utf-8", errors="replace").encode("utf-8")
     view = encoded[:MAX_VIEW_BYTES].decode("utf-8", errors="ignore")

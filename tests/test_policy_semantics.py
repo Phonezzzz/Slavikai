@@ -15,6 +15,9 @@ Scope:
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
 import pytest
 
 from core.approval_policy import (
@@ -23,9 +26,11 @@ from core.approval_policy import (
     ApprovalRequired,
     detect_action_intents,
 )
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.tool_gateway import ToolGateway
 from shared.models import ToolRequest, ToolResult
 from tools.tool_registry import ToolRegistry
+from tools.workspace_tools import workspace_root_context
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -81,9 +86,26 @@ def _make_registry_with_workspace_tools() -> ToolRegistry:
     return registry
 
 
+_MANAGED_TMP = tempfile.TemporaryDirectory(prefix="policy-semantics-workspace-")
+_MANAGED_PARENT = Path(_MANAGED_TMP.name) / "managed"
+_MANAGED_PARENT.mkdir(mode=0o700)
+_MANAGED_WORKSPACE = ManagedWorkspace.create(_MANAGED_PARENT, principal_id="owner")
+
+
+def _managed_access(session_id: str = "sess-1") -> WorkspaceAccess:
+    return WorkspaceAccess(_MANAGED_WORKSPACE, "owner", session_id)
+
+
+@pytest.fixture(autouse=True)
+def _managed_workspace_root():
+    with workspace_root_context(_MANAGED_WORKSPACE.root):
+        yield
+
+
 def _permissive_ctx() -> ApprovalContext:
     """safe_mode=False → all intents are allowed without approval."""
-    return ApprovalContext(safe_mode=False, session_id=None, approved_categories=set())
+    # E04-T02: a real session id so the managed-workspace binding matches.
+    return ApprovalContext(safe_mode=False, session_id="sess-1", approved_categories=set())
 
 
 def _strict_ctx(approved: set[str] | None = None) -> ApprovalContext:
@@ -189,7 +211,11 @@ class TestSafeModeOffNoApproval:
     def setup_method(self) -> None:
         self.registry = _make_registry_with_workspace_tools()
         self.registry.set_execution_policy(mode="act")
-        self.gw = ToolGateway(registry=self.registry, approval_context=_permissive_ctx())
+        self.gw = ToolGateway(
+            registry=self.registry,
+            approval_context=_permissive_ctx(),
+            workspace_access=_managed_access(),
+        )
 
     def test_write_file_no_approval_required(self) -> None:
         result = self.gw.call(ToolRequest("workspace_write", {"path": "x.py", "content": "x"}))
@@ -223,7 +249,11 @@ class TestSafeModeOnApprovalGate:
         self.registry.set_execution_policy(mode="act")
 
     def _gateway(self, approved: set[str] | None = None) -> ToolGateway:
-        return ToolGateway(registry=self.registry, approval_context=_strict_ctx(approved))
+        return ToolGateway(
+            registry=self.registry,
+            approval_context=_strict_ctx(approved),
+            workspace_access=_managed_access(),
+        )
 
     def test_workspace_write_raises_approval_required(self) -> None:
         gw = self._gateway()
@@ -299,7 +329,11 @@ class TestAutoUseSameApprovalAsAct:
     def _gateway_for_mode(self, mode: str) -> ToolGateway:
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode=mode)
-        return ToolGateway(registry=registry, approval_context=_strict_ctx())
+        return ToolGateway(
+            registry=registry,
+            approval_context=_strict_ctx(),
+            workspace_access=_managed_access(),
+        )
 
     def test_auto_write_raises_approval_required(self) -> None:
         gw = self._gateway_for_mode("auto")
@@ -345,7 +379,13 @@ class TestAgentComputerRuntimePlanBlock:
 
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="plan")
-        gateway = ToolGateway(registry=registry, approval_context=None)
+        # E04-T02: a file gateway needs an approval context (session)
+        # for the binding; the PLAN block still comes from the registry.
+        gateway = ToolGateway(
+            registry=registry,
+            approval_context=_permissive_ctx(),
+            workspace_access=_managed_access(),
+        )
         backend = LocalComputerBackend(gateway=gateway)
         runtime = AgentComputerRuntime(backend=backend)
 
@@ -359,7 +399,13 @@ class TestAgentComputerRuntimePlanBlock:
 
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="plan")
-        gateway = ToolGateway(registry=registry, approval_context=None)
+        # E04-T02: a file gateway needs an approval context (session)
+        # for the binding; the PLAN block still comes from the registry.
+        gateway = ToolGateway(
+            registry=registry,
+            approval_context=_permissive_ctx(),
+            workspace_access=_managed_access(),
+        )
         backend = LocalComputerBackend(gateway=gateway)
         runtime = AgentComputerRuntime(backend=backend)
 
@@ -374,7 +420,13 @@ class TestAgentComputerRuntimePlanBlock:
 
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="plan")
-        gateway = ToolGateway(registry=registry, approval_context=None)
+        # E04-T02: a file gateway needs an approval context (session)
+        # for the binding; the PLAN block still comes from the registry.
+        gateway = ToolGateway(
+            registry=registry,
+            approval_context=_permissive_ctx(),
+            workspace_access=_managed_access(),
+        )
         backend = LocalComputerBackend(gateway=gateway)
         runtime = AgentComputerRuntime(backend=backend)
 
@@ -388,7 +440,13 @@ class TestAgentComputerRuntimePlanBlock:
 
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="plan")
-        gateway = ToolGateway(registry=registry, approval_context=None)
+        # E04-T02: a file gateway needs an approval context (session)
+        # for the binding; the PLAN block still comes from the registry.
+        gateway = ToolGateway(
+            registry=registry,
+            approval_context=_permissive_ctx(),
+            workspace_access=_managed_access(),
+        )
         backend = LocalComputerBackend(gateway=gateway)
         runtime = AgentComputerRuntime(backend=backend)
 
@@ -403,7 +461,13 @@ class TestAgentComputerRuntimePlanBlock:
 
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="plan")
-        gateway = ToolGateway(registry=registry, approval_context=None)
+        # E04-T02: a file gateway needs an approval context (session)
+        # for the binding; the PLAN block still comes from the registry.
+        gateway = ToolGateway(
+            registry=registry,
+            approval_context=_permissive_ctx(),
+            workspace_access=_managed_access(),
+        )
         backend = LocalComputerBackend(gateway=gateway)
         runtime = AgentComputerRuntime(backend=backend)
 
@@ -417,7 +481,13 @@ class TestAgentComputerRuntimePlanBlock:
 
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="plan")
-        gateway = ToolGateway(registry=registry, approval_context=None)
+        # E04-T02: a file gateway needs an approval context (session)
+        # for the binding; the PLAN block still comes from the registry.
+        gateway = ToolGateway(
+            registry=registry,
+            approval_context=_permissive_ctx(),
+            workspace_access=_managed_access(),
+        )
         backend = LocalComputerBackend(gateway=gateway)
         runtime = AgentComputerRuntime(backend=backend)
 
@@ -430,7 +500,13 @@ class TestAgentComputerRuntimePlanBlock:
 
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="plan")
-        gateway = ToolGateway(registry=registry, approval_context=None)
+        # E04-T02: a file gateway needs an approval context (session)
+        # for the binding; the PLAN block still comes from the registry.
+        gateway = ToolGateway(
+            registry=registry,
+            approval_context=_permissive_ctx(),
+            workspace_access=_managed_access(),
+        )
         backend = LocalComputerBackend(gateway=gateway)
         runtime = AgentComputerRuntime(backend=backend)
 
@@ -472,7 +548,11 @@ class TestPathTraversalDetection:
         """Absolute path → FS_OUTSIDE_WORKSPACE intent → approval required."""
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="act")
-        gw = ToolGateway(registry=registry, approval_context=_strict_ctx())
+        gw = ToolGateway(
+            registry=registry,
+            approval_context=_strict_ctx(),
+            workspace_access=_managed_access(),
+        )
         with pytest.raises(ApprovalRequired) as exc_info:
             gw.call(ToolRequest("workspace_write", {"path": "/etc/passwd", "content": ""}))
         req = exc_info.value.request
@@ -698,7 +778,11 @@ class TestAskModeRegistryBehavior:
         """safe_mode=False via ApprovalContext cannot bypass ASK_READ_ONLY_BLOCK."""
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="ask")
-        gw = ToolGateway(registry=registry, approval_context=_permissive_ctx())
+        gw = ToolGateway(
+            registry=registry,
+            approval_context=_permissive_ctx(),
+            workspace_access=_managed_access(),
+        )
         result = gw.call(ToolRequest("workspace_write", {"path": "x.py", "content": "x"}))
         assert not result.ok
         assert "ASK_READ_ONLY_BLOCK" in (result.error or "")
@@ -741,7 +825,11 @@ class TestAskModeRegistryBehavior:
     def test_ask_with_safe_mode_read_still_allowed(self) -> None:
         registry = _make_registry_with_workspace_tools()
         registry.set_execution_policy(mode="ask")
-        gw = ToolGateway(registry=registry, approval_context=_strict_ctx())
+        gw = ToolGateway(
+            registry=registry,
+            approval_context=_strict_ctx(),
+            workspace_access=_managed_access(),
+        )
         result = gw.call(ToolRequest("workspace_read", {"path": "x.py"}))
         assert result.ok
 
@@ -753,7 +841,11 @@ def test_no_lane_computer_in_approval_required_request() -> None:
     """ApprovalRequired does not carry lane='computer' — Computer is not a lane."""
     registry = _make_registry_with_workspace_tools()
     registry.set_execution_policy(mode="act")
-    gw = ToolGateway(registry=registry, approval_context=_strict_ctx())
+    gw = ToolGateway(
+        registry=registry,
+        approval_context=_strict_ctx(),
+        workspace_access=_managed_access(),
+    )
     with pytest.raises(ApprovalRequired) as exc_info:
         gw.call(ToolRequest("workspace_write", {"path": "x.py", "content": "x"}))
     req = exc_info.value.request

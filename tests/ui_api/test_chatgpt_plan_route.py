@@ -165,14 +165,26 @@ def test_owner_plan_is_explicit_and_uses_account_catalog(
         yield ""
 
     monkeypatch.setattr("llm.chatgpt_plan_brain.post_stream_lines", stream)
-    workspace = tmp_path / "work"
-    workspace.mkdir()
-    (workspace / "fixture.txt").write_text("data\n", encoding="utf-8")
-    asyncio.run(_assert_plan_routes(workspace))
+    state_root = (tmp_path / "state").resolve()
+    state_root.mkdir()
+    state_root.chmod(0o700)
+    monkeypatch.setenv("SLAVIK_COMPUTER_BACKEND", "container")
+    monkeypatch.setenv("SLAVIK_COMPUTER_CONTAINER_ENGINE", "podman")
+    monkeypatch.setenv("SLAVIK_COMPUTER_CONTAINER_IMAGE", "test-image")
+    monkeypatch.setenv("SLAVIK_COMPUTER_ROOTLESS_STATE", str(state_root))
+    monkeypatch.setenv("SLAVIK_COMPUTER_CAPTURE_FILE_BYTES", "1024")
+    monkeypatch.setenv("SLAVIK_COMPUTER_CAPTURE_TOTAL_BYTES", "65536")
+    monkeypatch.setenv("SLAVIK_COMPUTER_CAPTURE_ENTRIES", "100")
+    monkeypatch.setenv("SLAVIK_COMPUTER_CAPTURE_DEPTH", "8")
+    monkeypatch.setenv("SLAVIK_COMPUTER_CAPTURE_OUTPUT_BYTES", "65536")
+    monkeypatch.setenv("SLAVIK_COMPUTER_STAGING_SLOT_BYTES", "65536")
+    monkeypatch.setenv("SLAVIK_COMPUTER_STAGING_SLOT_INODES", "100")
+    monkeypatch.setenv("SLAVIK_COMPUTER_STAGING_SLOTS", "4")
+    asyncio.run(_assert_plan_routes())
     assert len(requests) == 2
 
 
-async def _assert_plan_routes(workspace: Path) -> None:
+async def _assert_plan_routes() -> None:
     app = create_app(
         ui_storage=InMemoryUISessionStorage(),
         auth_config=HttpAuthConfig(
@@ -184,6 +196,10 @@ async def _assert_plan_routes(workspace: Path) -> None:
         ),
         cloudflare_access_verifier=Verifier(),
     )
+    pool = app["managed_workspace_pool"]
+    assert pool is not None
+    workspace = pool.for_principal(OWNER).root
+    (workspace / "fixture.txt").write_text("data\n", encoding="utf-8")
     async with TestClient(TestServer(app)) as client:
         owner = {"Cf-Access-Jwt-Assertion": "owner"}
         member = {"Cf-Access-Jwt-Assertion": "member"}

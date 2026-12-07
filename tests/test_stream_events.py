@@ -7,6 +7,7 @@ import pytest
 
 from core.agent import Agent
 from core.agent_response import ResponseProduced
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.tool_loop import AgentToolLoopResult
 from llm.brain_base import Brain
 from llm.deepseek_brain import DeepSeekBrain
@@ -26,6 +27,7 @@ from llm.stream_model import (
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec
 from llm.xai_brain import XAiBrain
 from shared.models import LLMMessage, ToolResult
+from tools.workspace_tools import workspace_root_context
 
 
 class _StreamResponse:
@@ -162,12 +164,17 @@ def test_agent_stream_runs_web_and_file_tools_in_one_response(
     tmp_path: Path, monkeypatch, termination: str
 ) -> None:
     brain = _WebAndFileBrain()
+    managed_parent = tmp_path / "managed"
+    managed_parent.mkdir(mode=0o700)
+    workspace = ManagedWorkspace.create(managed_parent, principal_id="local")
+    access = WorkspaceAccess(workspace, "local", "s1")
     agent = Agent(
         brain=brain,
         enable_tools={"web": True, "safe_mode": False},
         memory_companion_db_path=str(tmp_path / "mc.db"),
         memory_inbox_db_path=str(tmp_path / "inbox.db"),
         canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+        workspace_access=access,
     )
     agent.runtime_mode = "ask"
     agent.memory.get_recent = lambda *args, **kwargs: []  # type: ignore[attr-defined]
@@ -210,11 +217,12 @@ def test_agent_stream_runs_web_and_file_tools_in_one_response(
             yield from provider_stream(*args, **kwargs)
 
         monkeypatch.setattr(brain, "generate_stream_events", _interrupted_provider)
-    events = list(
-        agent.respond_stream(
-            [LLMMessage(role="user", content="Сверь веб и README")], cancellation_token=token
+    with workspace_root_context(workspace.root):
+        events = list(
+            agent.respond_stream(
+                [LLMMessage(role="user", content="Сверь веб и README")], cancellation_token=token
+            )
         )
-    )
 
     completed = [event for event in events if isinstance(event, ToolCallCompleted)]
     expected_tools = ["web", "workspace_read"] if termination == "normal" else ["web"]

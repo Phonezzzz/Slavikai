@@ -42,7 +42,7 @@ _WORKSPACE_WRITERS = frozenset(
         "workspace_patch",
     }
 )
-_WORKSPACE_READERS = frozenset({"workspace_read", "workspace_list"})
+_WORKSPACE_READERS = frozenset({"workspace_read", "workspace_list", "workspace_search"})
 _WORKSPACE_OPERATIONS = _WORKSPACE_WRITERS | _WORKSPACE_READERS | {"workspace_run"}
 
 
@@ -216,6 +216,14 @@ class ToolGateway:
                 raise WorkspaceConflict("workspace approval binding changed")
         except (OSError, WorkspaceUnavailable) as exc:
             return _workspace_failure(exc)
+        if request.name in _WORKSPACE_WRITERS | _WORKSPACE_READERS and binding is None:
+            # DEC-E04-T02-Q1-001: fail-closed без binding. Файловая операция не
+            # исполняется, а возвращает typed отказ; guard, revision и бюджет
+            # существуют только при выданном binding. workspace_run сюда не
+            # входит: у него собственный fail-closed путь в RunCodeTool.
+            return _workspace_failure(
+                WorkspaceUnavailable("Файловая операция требует managed workspace.")
+            )
         # Python-only binding всегда выдаётся этим scoped Gateway, не tool arguments.
         request = replace(request, workspace_binding=binding, workspace_file_budget=None)
         bypass_safe_mode = False

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from core.approval_policy import ApprovalContext
 from core.desktop_security import DesktopPathSecurity
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.mwv.verifier_runtime import VerifierRuntime
 from core.plan_execute import (
     PlanExecutionBindingError,
@@ -105,11 +107,23 @@ class FakePlanAgent:
         self.runtime_active_task: dict[str, JSONValue] | None = None
         self.runtime_auto_state: dict[str, JSONValue] | None = None
         self.runtime_plan_guard_enabled = False
-        self.runtime_workspace_root: str | None = None
         # Как в UI runner при профиле sandbox: safe_mode включён.
         self.tools_enabled: dict[str, bool] = {"safe_mode": True}
         self._approved_categories: set[str] = set()
-        self._session_id: str | None = None
+        # E04-T02: workspace file tools are fail-closed without a binding,
+        # so the fake agent owns a real managed workspace. The default
+        # session is "s1" (every set_session_context call in this file
+        # uses it); the default access is built for the current session
+        # in _default_workspace_access. Tests that need an exact root
+        # assign agent._workspace_access / runtime_workspace_root
+        # explicitly instead.
+        self._session_id: str | None = "s1"
+        self._managed_tmp = tempfile.TemporaryDirectory(prefix="plan-workspace-")
+        _managed_parent = Path(self._managed_tmp.name) / "managed"
+        _managed_parent.mkdir(mode=0o700)
+        self._managed_workspace = ManagedWorkspace.create(_managed_parent, principal_id="owner")
+        self.runtime_workspace_root: str | None = str(self._managed_workspace.root)
+        self._default_access: WorkspaceAccess | None = None
         self.recorded_specs = []
         for name, handler, capability, risk_classes in tools or []:
             self.tool_registry.register(
@@ -140,6 +154,14 @@ class FakePlanAgent:
         self.runtime_auto_state = auto_state
         self.runtime_plan_guard_enabled = enforce_plan_guard
 
+    def _default_workspace_access(self) -> WorkspaceAccess:
+        # The binding session must match the approval session, so the
+        # default access is (re)built for the current session.
+        session = self._session_id or "s1"
+        if self._default_access is None or self._default_access.session_id != session:
+            self._default_access = WorkspaceAccess(self._managed_workspace, "owner", session)
+        return self._default_access
+
     def _build_tool_gateway(self, *, budget=None):
         spec = build_run_spec(
             mode=self.runtime_mode,
@@ -157,6 +179,8 @@ class FakePlanAgent:
                 approved_categories=set(self._approved_categories),
                 execution_target="sandbox",
             ),
+            workspace_access=getattr(self, "_workspace_access", None)
+            or self._default_workspace_access(),
             run_policy=spec.policy,
         )
 
@@ -1416,7 +1440,13 @@ def test_plan_loop_runs_inside_verified_workspace_context(tmp_path) -> None:
         brain=brain,
         tools=[("workspace_list", workspace_list, "read", [])],
     )
-    agent.runtime_workspace_root = str(tmp_path)
+    # E04-T02: the loop runs inside a real managed workspace; the fake
+    # handler records the session root, which must be that workspace.
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    workspace = ManagedWorkspace.create(parent, principal_id="owner")
+    agent._workspace_access = WorkspaceAccess(workspace, "owner", "s1")
+    agent.runtime_workspace_root = str(workspace.root)
     plan, task = _approved_plan([_step("step-1", "workspace_list", {"path": "."})])
 
     result = execute_approved_plan(
@@ -1429,7 +1459,7 @@ def test_plan_loop_runs_inside_verified_workspace_context(tmp_path) -> None:
     )
 
     assert result.outcome.is_full_done is True
-    assert seen_roots == [tmp_path.resolve()]
+    assert seen_roots == [workspace.root.resolve()]
 
 
 def test_cancelled_step_keeps_executed_calls() -> None:
@@ -1738,15 +1768,20 @@ def test_resume_rejects_workspace_root_switch(tmp_path) -> None:
     # handle_ui_workspace_root_select + apply_agent_runtime_state в
     # run_plan_runner); resume обязан отклонить продолжение до любого
     # эффекта, а не записать файл в B.
-    root_a = tmp_path / "a"
+    # E04-T02: the write goes through the real WriteFileTool, so root A
+    # must be a real managed workspace root for the gateway binding.
     root_b = tmp_path / "b"
-    root_a.mkdir()
     root_b.mkdir()
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    workspace = ManagedWorkspace.create(parent, principal_id="owner")
+    root_a = workspace.root
     brain = ScriptedBrain([("workspace_write", {"path": "approved.txt", "content": "x"})])
     agent = FakePlanAgent(
         brain=brain,
         tools=[("workspace_write", WriteFileTool(), "write", [])],
     )
+    agent._workspace_access = WorkspaceAccess(workspace, "owner", "s1")
     agent.runtime_workspace_root = str(root_a)
     plan, task = _approved_plan(
         [_step("step-1", "workspace_write", {"path": "approved.txt", "content": "x"})]
@@ -1806,14 +1841,20 @@ def test_full_done_read_step_preserves_tool_output(tmp_path) -> None:
     # прочитанный текст файла терялся из результата шага, evidence и
     # execution payload. Прежний _execute_mwv_plan_step сохранял данные
     # инструмента независимо от пересказа моделью.
+    # E04-T02: the read goes through the real ReadFileTool, so the file
+    # must live in a real managed workspace root for the gateway binding.
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    workspace = ManagedWorkspace.create(parent, principal_id="owner")
     content = "секретный текст для проверки"
-    (tmp_path / "notes.txt").write_text(content, encoding="utf-8")
+    (workspace.root / "notes.txt").write_text(content, encoding="utf-8")
     brain = ScriptedBrain([("workspace_read", {"path": "notes.txt"})])
     agent = FakePlanAgent(
         brain=brain,
         tools=[("workspace_read", ReadFileTool(), "read", [])],
     )
-    agent.runtime_workspace_root = str(tmp_path)
+    agent._workspace_access = WorkspaceAccess(workspace, "owner", "s1")
+    agent.runtime_workspace_root = str(workspace.root)
     agent.set_session_context("s1", set())
     plan, task = _approved_plan([_step("step-1", "workspace_read", {"path": "notes.txt"})])
 

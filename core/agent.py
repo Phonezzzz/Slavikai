@@ -109,6 +109,7 @@ from tools.workspace_tools import (
     ReadFileTool,
     RenameFileTool,
     RunCodeTool,
+    SearchFilesTool,
     WorkspaceTerminalRunTool,
     WriteFileTool,
 )
@@ -140,7 +141,7 @@ SAFE_MODE_TOOLS_OFF = {
 }
 SKILL_CANDIDATE_TOOL_ERROR_THRESHOLD = 3
 CHAT_EXPOSED_READ_TOOLS: Final[frozenset[str]] = frozenset(
-    {"web", "workspace_list", "workspace_read"}
+    {"web", "workspace_list", "workspace_read", "workspace_search"}
 )
 
 
@@ -568,6 +569,12 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             ApplyPatchTool(),
             enabled=True,
             capability="write",
+        )
+        register_tool(
+            "workspace_search",
+            SearchFilesTool(),
+            enabled=True,
+            capability="read",
         )
         register_tool(
             "workspace_run",

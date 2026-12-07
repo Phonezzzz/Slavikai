@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 # ruff: noqa: F403,F405
+import os
+from pathlib import Path
+
 import pytest
 
 from core.agent_response import AgentResponse
+from core.approval_policy import ApprovalContext
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.tool_gateway import ToolGateway
 from llm.brain_base import Brain
 from llm.types import LLMResult, ToolCall
@@ -14,7 +19,7 @@ from server.http.common.workflow_runtime import (
 from server.http_api import PLAN_AUDIT_MAX_READ_FILES
 from shared.models import ToolRequest
 from tools.tool_registry import ToolRegistry
-from tools.workspace_tools import ListFilesTool, ReadFileTool
+from tools.workspace_tools import ListFilesTool, ReadFileTool, workspace_root_context
 
 from .fakes import *
 
@@ -1099,9 +1104,48 @@ def test_ui_plan_draft_allows_audit_soft_cap(tmp_path) -> None:
             self.registry.register("workspace_read", ReadFileTool(), capability="read")
             self.registry.set_execution_policy(mode="plan")
 
+        def apply_runtime_workspace_root(self, workspace_root):
+            # The audit reads the session's real root, so keep it; the
+            # base double redirects to its own empty workspace.
+            self.runtime_workspace_root = workspace_root
+
+        def _audit_workspace(self):
+            # Adopt the session's real root as a managed workspace
+            # (E04-T02), cached per root: the audit reads real files
+            # through a real gateway, so the root needs a binding.
+            root_raw = self.runtime_workspace_root
+            if not isinstance(root_raw, str) or not root_raw.strip():
+                return None
+            root = Path(root_raw)
+            if not root.is_dir():
+                return None
+            cached = getattr(self, "_audit_managed", None)
+            if cached is not None and cached.root == root:
+                return cached
+            root.chmod(0o700)
+            info = os.stat(root)
+            parent_info = os.stat(root.parent)
+            managed = ManagedWorkspace(
+                root,
+                principal_id="local",
+                identity=(info.st_dev, info.st_ino),
+                parent_identity=(parent_info.st_dev, parent_info.st_ino),
+            )
+            self._audit_managed = managed
+            return managed
+
         def call_tool(self, name, args=None, raw_input=None):
             del raw_input
-            return ToolGateway(self.registry).call(ToolRequest(name, args or {}))
+            managed = self._audit_workspace()
+            if managed is None:
+                return ToolGateway(self.registry).call(ToolRequest(name, args or {}))
+            gateway = ToolGateway(
+                self.registry,
+                approval_context=ApprovalContext(False, "ui-plan-audit", set()),
+                workspace_access=WorkspaceAccess(managed, "local", "ui-plan-audit"),
+            )
+            with workspace_root_context(managed.root):
+                return gateway.call(ToolRequest(name, args or {}))
 
     async def run() -> None:
         client = await _create_client(PlanAuditAgent())

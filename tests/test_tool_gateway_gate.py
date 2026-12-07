@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from core.agent import Agent
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.run_contract import RunPolicy
 from core.tool_gateway import ToolGateway
 from core.tool_loop import AgentToolLoop
@@ -63,6 +64,7 @@ def _registry(tmp_path: Path) -> tuple[ToolRegistry, list[str]]:
     registry.register("workspace_write", handler, capability="write")
     registry.register("workspace_read", handler, capability="read")
     registry.register("synthetic_write", handler, capability="write")
+    registry.register("synthetic_read", handler, capability="read")
     return registry, dispatched
 
 
@@ -90,7 +92,11 @@ def test_loop_dispatch_goes_through_gateway(tmp_path: Path) -> None:
     """Acceptance: the one AgentToolLoop dispatches model calls via the gateway.
 
     Covers the chat/auto/desktop loop sites — they all use this same class
-    and the same _dispatch_model_tool_call helper.
+    and the same _dispatch_model_tool_call helper. Synthetic tool names:
+    workspace file tools are fail-closed without a binding since E04-T02,
+    so they would be refused before the registry; dispatch is what this
+    test proves, and the workspace names are covered by
+    tests/test_canonical_workspace.py.
     """
     registry, dispatched = _registry(tmp_path)
     observed: list[str] = []
@@ -100,13 +106,13 @@ def test_loop_dispatch_goes_through_gateway(tmp_path: Path) -> None:
         pre_call=lambda request: observed.append(request.name),
     )
     result = AgentToolLoop().run(
-        brain=BatchBrain([_calls("workspace_write", "workspace_read"), []]),
+        brain=BatchBrain([_calls("synthetic_write", "synthetic_read"), []]),
         gateway=gateway,
         messages=[LLMMessage(role="user", content="go")],
         tools=registry.list_tool_specs(policy=gateway.run_policy),
     )
-    assert observed == ["workspace_write", "workspace_read"]
-    assert dispatched == ["workspace_write", "workspace_read"]
+    assert observed == ["synthetic_write", "synthetic_read"]
+    assert dispatched == ["synthetic_write", "synthetic_read"]
     assert len(result.tool_calls) == 2
     assert all(call.result.ok for call in result.tool_calls)
 
@@ -127,14 +133,21 @@ def test_agent_call_tool_goes_through_gateway(
         return original_call(self, request)
 
     monkeypatch.setattr(ToolGateway, "call", recording)
-    set_workspace_root(str(tmp_path))
+    # E04-T02: file operations need a managed workspace binding; without
+    # one the gateway refuses before the registry. Give the agent a real
+    # managed workspace so the write/read assertions still hold.
+    managed = tmp_path / "managed"
+    managed.mkdir(mode=0o700)
+    workspace = ManagedWorkspace.create(managed, principal_id=agent.user_id)
+    agent._workspace_access = WorkspaceAccess(workspace, agent.user_id, "s")
+    set_workspace_root(str(workspace.root))
     try:
         # Safe mode is on by default; a workspace write needs its category.
         agent.set_session_context("s", {"FS_DELETE_OVERWRITE"})
         write = agent.call_tool("workspace_write", {"path": "gate.txt", "content": "hi\n"})
         assert write.ok, write.error
         assert observed == ["workspace_write"]
-        assert (tmp_path / "gate.txt").read_text(encoding="utf-8") == "hi\n"
+        assert (workspace.root / "gate.txt").read_text(encoding="utf-8") == "hi\n"
         read = agent.call_tool("workspace_read", {"path": "gate.txt"})
         assert read.ok, read.error
         assert observed == ["workspace_write", "workspace_read"]

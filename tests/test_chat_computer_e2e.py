@@ -15,20 +15,44 @@ No Docker daemon needed. No FakeContainerRunner. Default backend = LocalComputer
 from __future__ import annotations
 
 import json
+import tempfile
+from pathlib import Path
 
 import pytest
 
 from core.agent_computer import AgentComputerRuntime
+from core.approval_policy import ApprovalContext
 from core.computer_activity_log import ComputerActivityLog
 from core.computer_backend import LocalComputerBackend
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.tool_gateway import ToolGateway
 from core.tool_loop import AgentToolLoop
 from llm.brain_base import Brain
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from tools.tool_registry import ToolRegistry
+from tools.workspace_tools import workspace_root_context
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+_MANAGED_TMP = tempfile.TemporaryDirectory(prefix="chat-computer-e2e-workspace-")
+_MANAGED_PARENT = Path(_MANAGED_TMP.name) / "managed"
+_MANAGED_PARENT.mkdir(mode=0o700)
+_MANAGED_WORKSPACE = ManagedWorkspace.create(_MANAGED_PARENT, principal_id="owner")
+
+
+def _managed_access(session_id: str = "s1") -> WorkspaceAccess:
+    return WorkspaceAccess(_MANAGED_WORKSPACE, "owner", session_id)
+
+
+def _approval_context() -> ApprovalContext:
+    return ApprovalContext(False, "s1", set())
+
+
+@pytest.fixture(autouse=True)
+def _managed_workspace_root():
+    with workspace_root_context(_MANAGED_WORKSPACE.root):
+        yield
 
 
 def _make_registry(*handlers: tuple[str, ToolRequest]) -> ToolRegistry:
@@ -89,7 +113,8 @@ def gateway(registry: ToolRegistry, activity_log: ComputerActivityLog) -> ToolGa
         registry=registry,
         pre_call=activity_log.pre_call,
         post_call=activity_log.post_call,
-        approval_context=None,
+        approval_context=_approval_context(),
+        workspace_access=_managed_access(),
     )
 
 
@@ -328,7 +353,8 @@ def test_agent_computer_runtime_read_file_calls_workspace_read(
         registry=registry,
         pre_call=activity_log.pre_call,
         post_call=activity_log.post_call,
-        approval_context=None,
+        approval_context=_approval_context(),
+        workspace_access=_managed_access(),
     )
     backend = LocalComputerBackend(gateway=gateway)
     runtime = AgentComputerRuntime(backend=backend)
@@ -385,7 +411,8 @@ def test_tool_failure_propagates_through_loop() -> None:
         registry=registry,
         pre_call=log.pre_call,
         post_call=log.post_call,
-        approval_context=None,
+        approval_context=_approval_context(),
+        workspace_access=_managed_access(),
     )
 
     tc = ToolCall(id="tc-10", name="workspace_read", arguments={"path": "missing.py"})
@@ -427,7 +454,8 @@ def test_multiple_tool_calls_in_one_iteration() -> None:
         registry=registry,
         pre_call=log.pre_call,
         post_call=log.post_call,
-        approval_context=None,
+        approval_context=_approval_context(),
+        workspace_access=_managed_access(),
     )
 
     tc1 = ToolCall(id="tc-11a", name="workspace_read", arguments={"path": "a.py"})

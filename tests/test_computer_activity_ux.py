@@ -17,13 +17,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from core.agent_computer import build_computer_changes_review_decision, execute_local_commit
+from core.approval_policy import ApprovalContext
 from core.computer_activity_log import ComputerActivityLog, build_computer_activity_summary
 from core.computer_backend import LocalComputerBackend
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.tool_gateway import ToolGateway
 from core.tool_loop import AgentToolLoop
 from llm.brain_base import Brain
@@ -31,8 +35,28 @@ from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec
 from server.ui_hub import MAX_COMPUTER_EVENTS, UIHub
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from tools.tool_registry import ToolRegistry
+from tools.workspace_tools import workspace_root_context
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+_MANAGED_TMP = tempfile.TemporaryDirectory(prefix="computer-activity-ux-workspace-")
+_MANAGED_PARENT = Path(_MANAGED_TMP.name) / "managed"
+_MANAGED_PARENT.mkdir(mode=0o700)
+_MANAGED_WORKSPACE = ManagedWorkspace.create(_MANAGED_PARENT, principal_id="owner")
+
+
+def _managed_access(session_id: str = "s1") -> WorkspaceAccess:
+    return WorkspaceAccess(_MANAGED_WORKSPACE, "owner", session_id)
+
+
+def _approval_context() -> ApprovalContext:
+    return ApprovalContext(False, "s1", set())
+
+
+@pytest.fixture(autouse=True)
+def _managed_workspace_root():
+    with workspace_root_context(_MANAGED_WORKSPACE.root):
+        yield
 
 
 class _ScriptedBrain(Brain):
@@ -254,7 +278,8 @@ def test_drain_computer_events_returns_json_serializable_dicts() -> None:
         registry=registry,
         pre_call=log.pre_call,
         post_call=log.post_call,
-        approval_context=None,
+        approval_context=_approval_context(),
+        workspace_access=_managed_access(),
     )
     tc = ToolCall(id="tc-drain", name="workspace_read", arguments={"path": "a.py"})
     brain = _ScriptedBrain(
@@ -288,7 +313,8 @@ def test_drain_then_hub_append_computer_events_round_trip() -> None:
             registry=registry,
             pre_call=log.pre_call,
             post_call=log.post_call,
-            approval_context=None,
+            approval_context=_approval_context(),
+            workspace_access=_managed_access(),
         )
         tc = ToolCall(id="tc-rt", name="workspace_read", arguments={"path": "a.py"})
         brain = _ScriptedBrain(
@@ -349,7 +375,8 @@ def test_assistant_message_content_is_prose_not_raw_json() -> None:
             registry=registry,
             pre_call=log.pre_call,
             post_call=log.post_call,
-            approval_context=None,
+            approval_context=_approval_context(),
+            workspace_access=_managed_access(),
         )
         tc = ToolCall(id="tc-prose", name="workspace_read", arguments={"path": "a.py"})
         brain = _ScriptedBrain(
@@ -392,7 +419,8 @@ def test_tool_failure_assistant_prose_not_error_json() -> None:
             registry=registry,
             pre_call=log.pre_call,
             post_call=log.post_call,
-            approval_context=None,
+            approval_context=_approval_context(),
+            workspace_access=_managed_access(),
         )
         tc = ToolCall(id="tc-fail", name="workspace_read", arguments={"path": "missing.py"})
         brain = _ScriptedBrain(

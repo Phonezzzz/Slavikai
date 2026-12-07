@@ -13,6 +13,7 @@ global mutation changed the first run's effective policy.
 
 from __future__ import annotations
 
+import tempfile
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,8 @@ from typing import Any
 import pytest
 
 from core.agent import Agent
+from core.approval_policy import ApprovalContext
+from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.run_contract import (
     RunBudget,
     RunPolicy,
@@ -34,6 +37,34 @@ from llm.types import LLMResult, LLMUsage, ModelConfig, ToolCall
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from tools.tool_logger import ToolCallLogger
 from tools.tool_registry import ToolRegistry
+from tools.workspace_tools import workspace_root_context
+
+_MANAGED_TMP = tempfile.TemporaryDirectory(prefix="run-contract-workspace-")
+_MANAGED_PARENT = Path(_MANAGED_TMP.name) / "managed"
+_MANAGED_PARENT.mkdir(mode=0o700)
+_MANAGED_WORKSPACE = ManagedWorkspace.create(_MANAGED_PARENT, principal_id="owner")
+
+
+def _managed_access(session_id: str = "s1") -> WorkspaceAccess:
+    return WorkspaceAccess(_MANAGED_WORKSPACE, "owner", session_id)
+
+
+def _gateway(registry: ToolRegistry, *, run_policy: RunPolicy | None = None) -> ToolGateway:
+    # E04-T02: a file gateway needs a managed-workspace binding and an
+    # approval context whose session matches it; the policy assertions
+    # below are about the run snapshot, not the binding.
+    return ToolGateway(
+        registry,
+        approval_context=ApprovalContext(False, "s1", set()),
+        workspace_access=_managed_access(),
+        run_policy=run_policy,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _managed_workspace_root():
+    with workspace_root_context(_MANAGED_WORKSPACE.root):
+        yield
 
 
 class StaticBrain(Brain):
@@ -184,7 +215,7 @@ def test_snapshot_nested_mutation_cannot_change_gateway_policy(tmp_path: Path) -
         active_task=task,
         enforce_plan_guard=True,
     )
-    gateway = ToolGateway(registry, run_policy=policy)
+    gateway = _gateway(registry, run_policy=policy)
     blocked = gateway.call(ToolRequest(name="workspace_write"))
     assert not blocked.ok
     assert "BLOCKED_OUTSIDE_PLAN" in (blocked.error or "")
@@ -248,12 +279,8 @@ def test_loop_kwargs_expiry_from_started_monotonic() -> None:
 def test_two_gateways_with_different_policies_are_independent(tmp_path: Path) -> None:
     """Positive acceptance: two runs, different policy, one registry, no interference."""
     registry, dispatched = _registry(tmp_path)
-    ask_gateway = ToolGateway(
-        registry, run_policy=RunPolicy(mode="ask", execution_target="sandbox")
-    )
-    act_gateway = ToolGateway(
-        registry, run_policy=RunPolicy(mode="act", execution_target="sandbox")
-    )
+    ask_gateway = _gateway(registry, run_policy=RunPolicy(mode="ask", execution_target="sandbox"))
+    act_gateway = _gateway(registry, run_policy=RunPolicy(mode="act", execution_target="sandbox"))
     blocked = ask_gateway.call(ToolRequest(name="workspace_write"))
     assert not blocked.ok
     assert "ASK_READ_ONLY_BLOCK" in (blocked.error or "")
@@ -266,21 +293,19 @@ def test_two_gateways_with_different_policies_are_independent(tmp_path: Path) ->
 def test_global_mode_mutation_does_not_change_run_policy(tmp_path: Path) -> None:
     """Negative acceptance: mutating the global registry mode mid-run is inert."""
     registry, dispatched = _registry(tmp_path)
-    gateway = ToolGateway(registry, run_policy=RunPolicy(mode="act", execution_target="sandbox"))
+    gateway = _gateway(registry, run_policy=RunPolicy(mode="act", execution_target="sandbox"))
     assert gateway.call(ToolRequest(name="workspace_write")).ok
     registry.set_execution_policy(mode="ask")  # global mutation mid-run
     assert gateway.call(ToolRequest(name="workspace_write")).ok
     assert dispatched == ["workspace_write", "workspace_write"]
     # The other direction: an ask snapshot stays blocked after the global flips to act.
-    ask_gateway = ToolGateway(
-        registry, run_policy=RunPolicy(mode="ask", execution_target="sandbox")
-    )
+    ask_gateway = _gateway(registry, run_policy=RunPolicy(mode="ask", execution_target="sandbox"))
     registry.set_execution_policy(mode="act")
     blocked = ask_gateway.call(ToolRequest(name="workspace_write"))
     assert not blocked.ok
     assert "ASK_READ_ONLY_BLOCK" in (blocked.error or "")
     # A gateway without a snapshot (legacy path) still follows the global mode.
-    legacy = ToolGateway(registry)
+    legacy = _gateway(registry)
     registry.set_execution_policy(mode="ask")
     assert not legacy.call(ToolRequest(name="workspace_write")).ok
     registry.set_execution_policy(mode="act")
@@ -325,12 +350,8 @@ def test_list_tool_specs_uses_snapshot_target(tmp_path: Path) -> None:
 def test_loop_run_enforces_snapshot_policy(tmp_path: Path) -> None:
     """Loop-level positive acceptance: ask run blocks the write, act run executes it."""
     registry, dispatched = _registry(tmp_path)
-    ask_gateway = ToolGateway(
-        registry, run_policy=RunPolicy(mode="ask", execution_target="sandbox")
-    )
-    act_gateway = ToolGateway(
-        registry, run_policy=RunPolicy(mode="act", execution_target="sandbox")
-    )
+    ask_gateway = _gateway(registry, run_policy=RunPolicy(mode="ask", execution_target="sandbox"))
+    act_gateway = _gateway(registry, run_policy=RunPolicy(mode="act", execution_target="sandbox"))
     ask_result = _run_loop(registry, ask_gateway)
     assert dispatched == []
     assert len(ask_result.tool_calls) == 1
@@ -348,7 +369,7 @@ def test_loop_run_enforces_snapshot_policy(tmp_path: Path) -> None:
 def test_loop_run_ignores_global_mode_mutation(tmp_path: Path) -> None:
     """Loop-level negative acceptance: a global mode flip between runs changes nothing."""
     registry, dispatched = _registry(tmp_path)
-    gateway = ToolGateway(registry, run_policy=RunPolicy(mode="act", execution_target="sandbox"))
+    gateway = _gateway(registry, run_policy=RunPolicy(mode="act", execution_target="sandbox"))
     _run_loop(registry, gateway)
     assert dispatched == ["workspace_write"]
     registry.set_execution_policy(mode="ask")  # global mutation between runs
