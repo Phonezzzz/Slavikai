@@ -238,3 +238,83 @@ def test_a_run_without_a_durable_binding_records_nothing(tmp_path: Path) -> None
     # No binding, no store: the run keeps working and nothing is recorded.
     outcome = preset.run("write a note")
     assert outcome.canonical_outcome is not None
+
+
+class ArgumentPauseBrain(PauseBrain):
+    """A pause on the same tool with different arguments."""
+
+    def __init__(self, content: str) -> None:
+        self.content = content
+
+    def generate(self, messages, config=None, tools=None):
+        if messages[-1].role == "tool":
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+        return LLMResult(
+            usage=LLMUsage(0, 0, 0),
+            text="batch",
+            tool_calls=[
+                ToolCall(
+                    id="net-1",
+                    name="pending_network",
+                    arguments={"path": "note.txt", "content": self.content},
+                )
+            ],
+        )
+
+
+def _paused_subject(tmp_path: Path, content: str):
+    agent = _agent(tmp_path, ArgumentPauseBrain(content))
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("write a note", capture_binding=binding)
+    state = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
+    assert state.continuation is not None
+    return state.continuation.pending_subject
+
+
+def test_pause_digest_binds_the_tool_arguments(tmp_path: Path) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    third = tmp_path / "third"
+    for directory in (first, second, third):
+        directory.mkdir()
+
+    subject_a = _paused_subject(first, "alpha")
+    subject_b = _paused_subject(second, "beta")
+    subject_again = _paused_subject(third, "alpha")
+
+    # Same tool and path, different content: different pauses, different digests.
+    assert subject_a is not None and subject_b is not None and subject_again is not None
+    assert subject_a.digest != subject_b.digest
+    assert subject_a.digest == subject_again.digest
+
+
+def test_resume_keeps_the_policy_recorded_at_start(tmp_path: Path) -> None:
+    agent = _agent(tmp_path, PauseBrain())
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+
+    with pytest.raises(ApprovalRequired):
+        preset.run("touch the network", capture_binding=binding)
+    run_id = agent.last_auto_state["run_id"]
+
+    # The runtime moves on between the pause and the resume.
+    agent.set_runtime_state(
+        mode="auto",
+        active_plan={"id": "plan-1"},
+        active_task={"id": "task-1"},
+        enforce_plan_guard=False,
+    )
+    preset.resume(run_id)
+
+    restarted = TaskRunStore(store.path)
+    state = restarted.run_state(scope, binding.run.task_run_id)
+    assert state.policy is not None
+    # The recorded policy is the one the run started with, not the resumed one.
+    assert state.policy.projection["active_plan"] is None
+    with sqlite3.connect(store.path) as conn:
+        versions = conn.execute(
+            "SELECT COUNT(*) FROM run_state_records WHERE kind = 'policy'"
+        ).fetchone()[0]
+    assert versions == 1

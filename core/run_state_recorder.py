@@ -87,25 +87,33 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _pending_subject(pending: object) -> PendingSubject:
+def _pending_subject(pending: object, *, call: object | None = None) -> PendingSubject:
     """Bind a pause to its exact subject: the tool and the arguments asked about.
 
-    The digest covers what the user is being asked to approve, so recovery can
-    tell two pauses apart without trusting prose.
+    The digest covers what the user is being asked to approve. Approval
+    ``details`` are a summary (a path, a category) and two different calls of
+    the same tool can share them, so the trusted pending call's arguments are
+    hashed when the loop carried them; otherwise the request's own JSON is.
+    Only the hash is stored — arguments never enter the record.
     """
     from core.approval_policy import ApprovalRequest
     from core.user_auth import UserAuthRequest
 
     if isinstance(pending, ApprovalRequest):
-        digest = sha256_hex(
-            canonical_json(
-                {
-                    "tool": pending.tool,
-                    "details": pending.details,
-                    "categories": list(pending.required_categories),
-                }
-            )
-        )
+        payload: dict[str, object] = {
+            "tool": pending.tool,
+            "categories": list(pending.required_categories),
+        }
+        if call is not None:
+            payload["call"] = {
+                "name": getattr(call, "name", ""),
+                "arguments": getattr(call, "arguments", {}),
+            }
+        elif pending.request_json is not None:
+            payload["request"] = pending.request_json
+        else:
+            payload["details"] = pending.details
+        digest = sha256_hex(canonical_json(payload))
         return PendingSubject(kind="approval", subject_id=pending.tool, digest=digest)
     if isinstance(pending, UserAuthRequest):
         digest = sha256_hex(
@@ -153,17 +161,21 @@ class RunOperatingStateRecorder:
             binding.run.task_run_id,
         )
 
-    def record_policy(self, policy: RunPolicy | None) -> None:
-        """Fix the policy hash of the run that is starting (once per run)."""
+    def record_policy(self, policy: RunPolicy | None) -> bool:
+        """Fix the policy hash of the run that is starting (once per run).
+
+        Returns ``True`` only when the fact is recorded (or was already), so a
+        caller can pin the hash it actually stored and retry after a failure.
+        """
         if self._policy_recorded or policy is None:
-            return
-        # Marked before the write: a store that fails must not make every later
-        # gateway construction another attempt.
-        self._policy_recorded = True
-        self._write(
+            return self._policy_recorded
+        # An unrecorded policy stays unrecorded so a later frame can retry;
+        # only a write that landed pins the hash the caller keeps.
+        self._policy_recorded = self._write(
             "policy",
             lambda: self._store.record_policy(self._scope, self._run_id, run_policy_state(policy)),
         )
+        return self._policy_recorded
 
     def record_postconditions(self, postconditions: Sequence[Postcondition]) -> None:
         """Store the bound bar itself, not a name that recovery cannot resolve."""
@@ -180,10 +192,13 @@ class RunOperatingStateRecorder:
 
         Two independent writes: one failing does not drop the other fact.
         """
+        pending_call = continuation.pending_calls[0] if continuation.pending_calls else None
+        subject: PendingSubject | None = None
         try:
+            subject = _pending_subject(continuation.approval, call=pending_call)
             state = RunContinuationState(
                 schema_version=RUN_STATE_SCHEMA_VERSION,
-                pending_subject=_pending_subject(continuation.approval),
+                pending_subject=subject,
                 # Capture ids live in the capture store, keyed by this run; the
                 # continuation record binds the pause, it does not copy them.
                 operation_ids=(),
@@ -198,8 +213,10 @@ class RunOperatingStateRecorder:
                 lambda: self._store.record_continuation(self._scope, self._run_id, state),
             )
         try:
+            if subject is None:
+                subject = _pending_subject(request, call=pending_call)
             approval = RunApprovalState(
-                subject=_pending_subject(request),
+                subject=subject,
                 decision="pending",
                 recorded_at=_now(),
             )
@@ -210,6 +227,20 @@ class RunOperatingStateRecorder:
                 "approval",
                 lambda: self._store.record_approvals(self._scope, self._run_id, (approval,)),
             )
+
+    def note_policy_change(self, *, pinned: str, current: str) -> None:
+        """A resumed frame runs under a different policy than it started with.
+
+        The pinned hash stays the run's recorded policy: replacing it would
+        claim the run always ran this way, and enforcing the mismatch is the
+        recovery slice (E05-T05), not a silent rewrite here.
+        """
+        self._log.warning(
+            "run %s resumed under a changed policy (pinned=%s current=%s)",
+            self._run_id,
+            pinned,
+            current,
+        )
 
     def record_outcome(self, outcome: RunOutcome) -> None:
         """Store the terminal facts (once); the UI label is derived on read."""
@@ -223,8 +254,10 @@ class RunOperatingStateRecorder:
             ),
         )
 
-    def _write(self, what: str, action: Callable[[], object]) -> None:
+    def _write(self, what: str, action: Callable[[], object]) -> bool:
         try:
             action()
         except Exception as exc:  # noqa: BLE001 - recording never stops a run; the fact is logged
             self._log.warning("run state not recorded (%s): %s", what, exc)
+            return False
+        return True

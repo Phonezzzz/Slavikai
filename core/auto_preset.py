@@ -72,7 +72,7 @@ from core.postconditions import (
     collect_browser_state_facts,
 )
 from core.response_preferences import compose_response_preferences
-from core.run_contract import RunBudget
+from core.run_contract import RunBudget, run_policy_state
 from core.run_outcome import (
     RunOutcome,
     TerminalReason,
@@ -210,6 +210,10 @@ class _RunFrame:
     # at evaluation time, so only the expected bar travels here.
     bound_postconditions: tuple[Postcondition, ...] = ()
     postcondition_reader: PostconditionReader | None = None
+    # E05-T04: the policy hash recorded when the frame started. The frame is
+    # the carrier across resume, so a resumed frame never replaces the start
+    # policy with the policy it happens to run under now.
+    policy_sha256: str | None = None
 
 
 @dataclass
@@ -450,10 +454,21 @@ class AutoPresetRunner:
                 self.parent._build_tool_gateway(budget=run_budget),
                 auto_file_effects=frame.file_effects,
             )
-            if recorder is not None:
+            if recorder is not None and gateway.run_policy is not None:
                 # The policy that actually executes this run, hashed as its
                 # canonical projection — not a second guess from runtime state.
-                recorder.record_policy(gateway.run_policy)
+                # Only the frame that starts the run records it: a resume keeps
+                # the start hash, and a policy that changed meanwhile is
+                # reported, not silently written over the original fact.
+                current_policy = run_policy_state(gateway.run_policy)
+                if frame.policy_sha256 is None:
+                    if recorder.record_policy(gateway.run_policy):
+                        frame.policy_sha256 = current_policy.sha256
+                elif current_policy.sha256 != frame.policy_sha256:
+                    recorder.note_policy_change(
+                        pinned=frame.policy_sha256,
+                        current=current_policy.sha256,
+                    )
             tool_specs = self.parent.tool_registry.list_tool_specs(policy=gateway.run_policy)
             system_prompt = AUTO_V1_SYSTEM_PROMPT
             if skill_resolution is not None:
