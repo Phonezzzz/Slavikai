@@ -15,7 +15,7 @@ import pytest
 
 from core.agent import Agent
 from core.approval_policy import ApprovalRequired
-from core.auto_preset import AutoPresetRunner
+from core.auto_preset import AutoContinuationUnavailable, AutoPresetRunner
 from core.desktop_policy import DesktopPolicyStore
 from core.response_preferences import ResponsePreferences
 from core.run_outcome import run_outcome_from_state
@@ -290,7 +290,7 @@ def test_pause_digest_binds_the_tool_arguments(tmp_path: Path) -> None:
     assert subject_a.digest == subject_again.digest
 
 
-def test_resume_keeps_the_policy_recorded_at_start(tmp_path: Path) -> None:
+def test_resume_is_refused_when_the_policy_changed_since_the_start(tmp_path: Path) -> None:
     agent = _agent(tmp_path, PauseBrain())
     store, binding, scope = _durable_run(tmp_path)
     preset = AutoPresetRunner(agent, workspace_root=tmp_path)
@@ -306,12 +306,14 @@ def test_resume_keeps_the_policy_recorded_at_start(tmp_path: Path) -> None:
         active_task={"id": "task-1"},
         enforce_plan_guard=False,
     )
-    preset.resume(run_id)
+    with pytest.raises(AutoContinuationUnavailable, match="policy_mismatch"):
+        preset.resume(run_id)
 
+    # Refused before execution: the pause is still there and nothing ran.
+    assert run_id in preset._paused_runs
     restarted = TaskRunStore(store.path)
     state = restarted.run_state(scope, binding.run.task_run_id)
     assert state.policy is not None
-    # The recorded policy is the one the run started with, not the resumed one.
     assert state.policy.projection["active_plan"] is None
     with sqlite3.connect(store.path) as conn:
         versions = conn.execute(

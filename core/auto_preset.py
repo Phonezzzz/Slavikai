@@ -74,7 +74,9 @@ from core.postconditions import (
 from core.response_preferences import compose_response_preferences
 from core.run_contract import RunBudget, run_policy_state
 from core.run_outcome import (
+    Disposition,
     RunOutcome,
+    RunPhase,
     TerminalReason,
     Verification,
     combine_verification_results,
@@ -83,6 +85,7 @@ from core.run_outcome import (
     unverified_effects_verification,
 )
 from core.run_state_recorder import RunOperatingStateRecorder
+from core.run_state_recovery import DurablePauseRefused, read_durable_pause
 from core.skills.index import SkillResolution
 from core.skills.runtime import skill_run_metadata, skill_run_report
 from core.tool_gateway import AutoFileEffects
@@ -249,6 +252,27 @@ def _unavailable_verification() -> VerificationResult:
     )
 
 
+def _write_stop_outcome(
+    recorder: RunOperatingStateRecorder | None,
+    *,
+    terminal_reason: TerminalReason,
+    verification: Verification | None = None,
+    state_changing: bool = False,
+) -> None:
+    """Durable facts of a run that stopped short of the canonical derivation."""
+    if recorder is None:
+        return
+    recorder.record_outcome(
+        RunOutcome(
+            phase=RunPhase.TERMINAL,
+            terminal_reason=terminal_reason,
+            disposition=Disposition.NONE,
+            verification=verification or Verification.unknown(source="auto_preset"),
+            state_changing=state_changing,
+        )
+    )
+
+
 class AutoPresetRunner:
     """Runs mode ``"auto"`` as a canonical loop with the Auto preset.
 
@@ -410,6 +434,35 @@ class AutoPresetRunner:
         recorder = RunOperatingStateRecorder.from_binding(frame.capture_binding)
         if recorder is not None:
             recorder.record_postconditions(expected_postconditions)
+
+        # A resumed frame may already have executed tools before the pause; the
+        # whole run, not just this loop, decides whether state changed.
+        prior_effects = bool(continuation.executed) if continuation is not None else False
+
+        def _record_stop(
+            terminal_reason: TerminalReason,
+            *,
+            verification: Verification | None = None,
+            state_changing: bool = False,
+        ) -> None:
+            """Durable facts of a stop that never reached the canonical derivation.
+
+            Each branch passes only what it actually knows: an administrative
+            stop is ABORTED with disposition none, and a stop whose check did not
+            run stays verification=unknown. The label is a read-side projection,
+            so an unconfirmed terminal state reads UNVERIFIED, never DONE or
+            BLOCKED.
+            """
+            _write_stop_outcome(
+                recorder,
+                terminal_reason=terminal_reason,
+                verification=verification,
+                state_changing=state_changing,
+            )
+
+        def _loop_changed_state(loop: AgentToolLoopResult) -> bool:
+            return _loop_state_changing(loop, self.parent.tool_registry)
+
         bound_reader = frame.postcondition_reader
         try:
             brain = frame.brain
@@ -419,6 +472,7 @@ class AutoPresetRunner:
                 state["error"] = reason
                 state["error_code"] = "native_tools_required"
                 self._set_status(state, AutoRunStatus.FAILED_WORKER)
+                _record_stop(TerminalReason.ABORTED, state_changing=prior_effects)
                 return AutoRunOutcome(
                     text=self.parent._format_stop_response(
                         what="Auto-run остановлен: native tools недоступны",
@@ -443,6 +497,7 @@ class AutoPresetRunner:
                 state["error"] = budget_stop
                 state["error_code"] = "budget_runtime"
                 self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
+                _record_stop(TerminalReason.ABORTED, state_changing=prior_effects)
                 return _budget_stop_outcome(
                     self.parent,
                     budget_stop,
@@ -498,12 +553,14 @@ class AutoPresetRunner:
                 "files_touched": frame.file_effects.count,
             }
             _record_model_usage(state, loop_result.model_usage)
+            loop_changed_state = _loop_changed_state(loop_result) or prior_effects
             self._set_state(state)
             if loop_result.cancelled or (
                 cancellation_token is not None and cancellation_token.is_set()
             ):
                 state["error"] = "cancelled_by_user"
                 self._set_status(state, AutoRunStatus.CANCELLED)
+                _record_stop(TerminalReason.CANCELLED, state_changing=loop_changed_state)
                 return AutoRunOutcome(
                     text="Auto-run отменён; дальнейшие tools не выполняются.",
                     status=AutoRunStatus.CANCELLED,
@@ -516,6 +573,7 @@ class AutoPresetRunner:
                 state["error"] = reason
                 state["error_code"] = "budget_runtime"
                 self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
+                _record_stop(TerminalReason.ABORTED, state_changing=loop_changed_state)
                 return _budget_stop_outcome(self.parent, reason, skill=_skill_state(state))
             if getattr(loop_result, "error", None) == "tool_call_budget_exhausted":
                 reason = (
@@ -526,6 +584,7 @@ class AutoPresetRunner:
                 state["error"] = reason
                 state["error_code"] = "budget_tool_calls"
                 self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
+                _record_stop(TerminalReason.ABORTED, state_changing=loop_changed_state)
                 return _budget_stop_outcome(
                     self.parent,
                     reason,
@@ -542,6 +601,7 @@ class AutoPresetRunner:
                 state["error"] = reason
                 state["error_code"] = "budget_tokens_unknown" if unknown else "budget_tokens"
                 self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
+                _record_stop(TerminalReason.ABORTED, state_changing=loop_changed_state)
                 return _budget_stop_outcome(
                     self.parent,
                     reason,
@@ -550,6 +610,12 @@ class AutoPresetRunner:
                 )
             loop_error = getattr(loop_result, "error", None)
             if loop_error is not None:
+                if recorder is not None:
+                    # FAILED, or ABORTED for a policy stop — the loop error is
+                    # the fact, the label is derived on read.
+                    recorder.record_outcome(
+                        outcome_from_loop_result(loop_result, state_changing=loop_changed_state)
+                    )
                 state["error"] = loop_error
                 self._set_status(state, AutoRunStatus.FAILED_WORKER)
                 review_required = loop_error == "workspace_execution_review_required"
@@ -587,6 +653,7 @@ class AutoPresetRunner:
                 )
 
             if _has_failed_tool_call(loop_result.tool_calls):
+                _record_stop(TerminalReason.FAILED, state_changing=loop_changed_state)
                 reason = (
                     "Auto-run остановлен: tool call завершился ошибкой, а verifier "
                     "evidence выполнения исходного действия отсутствует."
@@ -621,6 +688,7 @@ class AutoPresetRunner:
             if cancellation_token is not None and cancellation_token.is_set():
                 state["error"] = "cancelled_by_user"
                 self._set_status(state, AutoRunStatus.CANCELLED)
+                _record_stop(TerminalReason.CANCELLED, state_changing=loop_changed_state)
                 return AutoRunOutcome(
                     text="Auto-run отменён; verifier не запускался.",
                     status=AutoRunStatus.CANCELLED,
@@ -633,6 +701,7 @@ class AutoPresetRunner:
                 state["error"] = budget_stop
                 state["error_code"] = "budget_runtime"
                 self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
+                _record_stop(TerminalReason.ABORTED, state_changing=loop_changed_state)
                 return _budget_stop_outcome(self.parent, budget_stop, skill=_skill_state(state))
             verification = self._verify_after_loop(
                 run_id=run_id_value,
@@ -663,6 +732,16 @@ class AutoPresetRunner:
                 )
             if verification is not None and verification.status != VerificationStatus.PASSED:
                 self._set_status(state, AutoRunStatus.FAILED_VERIFIER)
+                if recorder is not None:
+                    # The loop completed; the verifier disproved the claim. ADR-0002
+                    # keeps the cause and the read-side label is UNVERIFIED.
+                    recorder.record_outcome(
+                        outcome_from_loop_result(
+                            loop_result,
+                            state_changing=loop_changed_state,
+                            verification=Verification.from_verification_result(verification),
+                        )
+                    )
                 return AutoRunOutcome(
                     text=self.parent._format_stop_response(
                         what="Auto-run остановлен: verifier не прошёл",
@@ -855,6 +934,9 @@ class AutoPresetRunner:
             )
         except ApprovalRequired as exc:
             if exc.continuation is None:
+                # A pause without a continuation is a runtime defect, not a
+                # waiting run: it ends here and the fact is kept.
+                _record_stop(TerminalReason.FAILED, state_changing=True)
                 raise AutoContinuationUnavailable("auto_continuation_unavailable") from exc
             metrics = state.get("execution_metrics")
             if isinstance(metrics, dict):
@@ -864,6 +946,10 @@ class AutoPresetRunner:
             if cancellation_token is not None and cancellation_token.is_set():
                 state["error"] = "cancelled_by_user"
                 self._set_status(state, AutoRunStatus.CANCELLED)
+                _record_stop(
+                    TerminalReason.CANCELLED,
+                    state_changing=bool(exc.continuation.executed),
+                )
                 return AutoRunOutcome(
                     text="Auto-run отменён.",
                     status=AutoRunStatus.CANCELLED,
@@ -913,6 +999,9 @@ class AutoPresetRunner:
             if capture_fault:
                 state["error_code"] = "tool_capture_failed"
             self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
+            # The run stopped on an internal fault mid-effect: no check ran and
+            # the effects are unknown, so the fact is "may have changed state".
+            _record_stop(TerminalReason.FAILED, state_changing=True)
             return AutoRunOutcome(
                 text=self.parent._format_stop_response(
                     what="Auto-run остановлен: внутренняя ошибка",
@@ -953,6 +1042,19 @@ class AutoPresetRunner:
             or self.parent.main_config != paused.continuation.config
         ):
             raise AutoContinuationUnavailable("auto_continuation_unavailable")
+        # E05-T05 edge: the durable pause must prove itself before a resume runs
+        # tools. A foreign, corrupt or policy-mismatched record refuses here,
+        # before the frame is popped and before any effect.
+        binding = frame.capture_binding
+        if binding is not None:
+            try:
+                read_durable_pause(
+                    binding,
+                    run_id=binding.run.task_run_id,
+                    current_policy=self.parent._run_spec().policy,
+                )
+            except DurablePauseRefused as exc:
+                raise AutoContinuationUnavailable(exc.code) from exc
 
     def resume(
         self,
@@ -989,6 +1091,11 @@ class AutoPresetRunner:
         state["status"] = AutoRunStatus.CANCELLED.value
         state["error"] = reason
         state["approval"] = {"status": "rejected"}
+        _write_stop_outcome(
+            RunOperatingStateRecorder.from_binding(paused.frame.capture_binding),
+            terminal_reason=TerminalReason.CANCELLED,
+            state_changing=bool(paused.continuation.executed),
+        )
         return self._set_status(state, AutoRunStatus.CANCELLED)
 
     def _verify_after_loop(

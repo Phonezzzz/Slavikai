@@ -1,0 +1,215 @@
+"""E05-T05 edge: a pause is only resumed from a pause that proves itself.
+
+The durable record is read on the product resume entry before the frame is taken
+from memory: a foreign, corrupt or policy-mismatched record refuses with no
+effect, and a process that lost its in-memory pause refuses instead of guessing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from core.approval_policy import ApprovalRequired
+from core.auto_preset import AutoContinuationUnavailable, AutoPresetRunner
+from core.run_outcome import run_outcome_from_state
+from core.task_run_storage import TaskRunStore
+from llm.brain_base import Brain
+from llm.types import LLMResult, LLMUsage, ToolCall
+from shared.models import ToolResult
+from tests.test_run_state_product_path import _agent, _durable_run
+from tests.test_run_state_terminal_paths import PauseCounterBrain
+
+
+def _register_counter(agent) -> list[str]:
+    executed: list[str] = []
+    agent.tool_registry.register(
+        "pending_network",
+        lambda request: executed.append(request.name) or ToolResult.success({"output": "ok"}),
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={"type": "object"},
+    )
+    return executed
+
+
+def _pause(tmp_path: Path):
+    agent = _agent(tmp_path, PauseCounterBrain())
+    executed = _register_counter(agent)
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("touch the network", capture_binding=binding)
+    assert executed == []
+    return agent, store, binding, scope, preset, executed
+
+
+def test_resume_with_an_unchanged_policy_completes_and_records(tmp_path: Path) -> None:
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+
+    preset.resume(agent.last_auto_state["run_id"])
+
+    assert executed == ["pending_network"]
+    state = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
+    assert state.policy is not None
+    assert state.continuation is not None
+    assert state.approvals and state.approvals[-1].decision == "pending"
+    assert state.outcome is not None
+    assert run_outcome_from_state(state.outcome).ui_label in {"DONE", "UNVERIFIED"}
+
+
+def test_a_fresh_process_refuses_to_resume_and_runs_nothing(tmp_path: Path) -> None:
+    agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = agent.last_auto_state["run_id"]
+
+    # A new runner is a new process: no in-memory pause to continue from.
+    fresh = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(AutoContinuationUnavailable):
+        fresh.resume(run_id)
+
+    assert executed == []
+    state = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
+    assert state.continuation is not None and state.policy is not None
+
+
+def test_a_corrupt_pause_is_refused_before_execution(tmp_path: Path) -> None:
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    run_id = agent.last_auto_state["run_id"]
+
+    payload = (
+        '{"schema_version":99,"pending_subject":null,'
+        '"operation_ids":[],"observation_ids":[],"next_step":0}'
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "INSERT INTO run_state_records"
+            " (task_run_id, kind, version, schema_version, payload, payload_sha256, created_at)"
+            " SELECT task_run_id, 'continuation', version + 1, 1, ?, ?,"
+            " '2026-12-08T00:00:00Z' FROM run_state_records WHERE kind = 'continuation'"
+            " ORDER BY version DESC LIMIT 1",
+            (payload, digest),
+        )
+
+    with pytest.raises(AutoContinuationUnavailable, match="run_state_corrupt"):
+        preset.resume(run_id)
+
+    assert executed == []
+    assert run_id in preset._paused_runs
+
+
+def test_a_refused_resume_leaves_the_record_and_the_pause_untouched(tmp_path: Path) -> None:
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    run_id = agent.last_auto_state["run_id"]
+
+    def record_count() -> int:
+        with sqlite3.connect(store.path) as conn:
+            return conn.execute("SELECT COUNT(*) FROM run_state_records").fetchone()[0]
+
+    before = record_count()
+    agent.set_runtime_state(
+        mode="auto",
+        active_plan={"id": "plan-1"},
+        active_task=None,
+        enforce_plan_guard=False,
+    )
+    with pytest.raises(AutoContinuationUnavailable, match="policy_mismatch"):
+        preset.resume(run_id)
+
+    assert record_count() == before
+    assert executed == []
+    assert run_id in preset._paused_runs
+
+
+class _NoPolicyStore:
+    """A store whose policy write fails, as a full disk or a lock would."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def record_policy(self, *args, **kwargs):
+        raise OSError("policy record write failed")
+
+
+def test_a_pause_without_its_recorded_policy_refuses_to_resume(tmp_path: Path) -> None:
+    agent = _agent(tmp_path, PauseCounterBrain())
+    executed = _register_counter(agent)
+    store, binding, scope = _durable_run(tmp_path)
+    guarded = binding.__class__(_NoPolicyStore(store), binding.run)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+
+    with pytest.raises(ApprovalRequired):
+        preset.run("touch the network", capture_binding=guarded)
+    state = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
+    assert state.policy is None and state.continuation is not None
+
+    # Nothing proves which policy this pause belongs to: a resume under any
+    # other policy would silently run tools, so it is refused before execution.
+    with pytest.raises(AutoContinuationUnavailable, match="policy_unrecorded"):
+        preset.resume(agent.last_auto_state["run_id"])
+
+    assert executed == []
+
+
+class PrefixThenPauseBrain(Brain):
+    """One call that runs, then one that needs approval."""
+
+    supports_native_tools = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def generate(self, messages, config=None, tools=None):
+        self.calls += 1
+        if self.calls == 1:
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="batch",
+                tool_calls=[
+                    ToolCall(id="first", name="first_step", arguments={}),
+                    ToolCall(id="net-1", name="pending_network", arguments={}),
+                ],
+            )
+        return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+
+def test_a_resumed_run_stopped_by_budget_reports_its_earlier_effects(tmp_path: Path) -> None:
+    agent = _agent(tmp_path, PrefixThenPauseBrain())
+    ran: list[str] = []
+    for name, risks in (("first_step", []), ("pending_network", ["network"])):
+        agent.tool_registry.register(
+            name,
+            lambda request: ran.append(request.name) or ToolResult.success({"output": "ok"}),
+            enabled=True,
+            capability="read",
+            risk_classes=risks,
+            description="Diagnostic read",
+            parameters_schema={"type": "object"},
+        )
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+
+    with pytest.raises(ApprovalRequired):
+        preset.run("two steps", capture_binding=binding)
+    assert ran == ["first_step"]
+    run_id = agent.last_auto_state["run_id"]
+
+    frame = preset._paused_runs[run_id].frame
+    frame.started_monotonic -= frame.budgets.max_runtime_seconds + 1
+    outcome = preset.resume(run_id)
+
+    assert outcome.stop_reason_code.value == "BUDGET_EXHAUSTED"
+    assert ran == ["first_step"]
+    state = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
+    assert state.outcome is not None
+    # The executed prefix is a real effect, so the stopped outcome must say so.
+    assert state.outcome.state_changing is True
