@@ -1,5 +1,5 @@
 version: 2
-revision: 45
+revision: 46
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -270,9 +270,30 @@ tickets:
     state: none
     report: null
   note: 'S1-S6 verified on merge SHA c0368a09 (main): tests/test_canonical_workspace.py + test_managed_workspace.py
-    + test_workspace_tools.py -> 223 passed. E04-T02 closed as done (PR #234 FF).'
+    + test_workspace_tools.py -> 223 passed. E04-T02 closed as done (PR #234 FF).
+
+    Срезы E04-T03, влитые в main (PR # — merge SHA — что закрыто); pr: 255 — первый из набора, не единственный:
+
+    #255 f72c4c74772b81cb87defa87c0c133b1b803aab5 python-guard: изолированный Python-путь
+
+    #256 9c536c08617b6ff673cf625fb0cca9b73f43d722 docs-sync: refinement/queue docs
+
+    #257 f849c3f8ea8d7abce2826b1dc1abda05872712ae timeout 60 s: run_code default process timeout
+
+    #258 08628289d706b537427a862afa17cb4cdfdbf547 known stop cause: типизированная причина остановки
+
+    #259 659f65ebf195e2306c9469467f764558412f8818 unstarted stage release: освобождение stage без процесса
+
+    #260 233592a9e78955f945ef571234480f0c9e03bf2a pre-launch refusal rule: общее правило
+
+    #261 7995b702f047e20c9f99633e7bf3b219ad5d3927 retained visibility: видимость retained в tool-слое
+
+    #262 06639ede3b548a83ae078b9a9db7eef6e81a50bf stage settlement: release_unstarted, admission unconfirmed,
+    settlement на ToolCaptureFault
+
+    Тикет остаётся in_review: close не выполнялся, DONE не присвоен, S5 не принят.'
   updated_by: buffy
-  updated_at: '2026-12-08T06:50:26.103600+00:00'
+  updated_at: '2026-12-08T11:10:18.936070+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
