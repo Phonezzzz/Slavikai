@@ -972,6 +972,16 @@ def test_add_rejects_duplicate_unknown_epic_and_empty_note() -> None:
         )
 
 
+def test_mention_matching_does_not_accept_a_prefix_of_another_tree() -> None:
+    body = "integration-only tree /home/ki/Project/Slavikai-integration (purpose integration)"
+    assert queue._mentioned(body, "/home/ki/Project/Slavikai-integration")
+    # Префикс другого дерева не должен подтверждать это дерево.
+    assert not queue._mentioned(body, "/home/ki/Project/Slavikai")
+    assert not queue._mentioned(body, "Slavikai")
+    assert not queue._mentioned("[QUEUE-WORKTREES] work", "worktrees")
+    assert queue._mentioned("tree Slavikai-verification", "Slavikai-verification".lower())
+
+
 def test_worktrees_registers_existing_integration_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

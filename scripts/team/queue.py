@@ -1263,7 +1263,11 @@ def _mentioned(body: str, item: str) -> bool:
     ``integration`` внутри ``integration-only`` считало бы совпадением имени
     дерева. Границы — не-алфанумерические символы с обеих сторон.
     """
-    pattern = rf"(?<![0-9A-Za-z]){re.escape(item)}(?![0-9A-Za-z])"
+    # Границы — символы, из которых состоят пути и имена деревьев. Дефис,
+    # подчёркивание, точка и слэш тоже считаются частью слова: иначе
+    # "Slavikai-integration" подтверждало бы дерево "Slavikai", а "integration"
+    # внутри "integration-only" — имя дерева.
+    pattern = rf"(?<![0-9A-Za-z._/~-]){re.escape(item)}(?![0-9A-Za-z._/~-])"
     return re.search(pattern, body, re.IGNORECASE) is not None
 
 
@@ -1277,10 +1281,12 @@ def _tree_spellings(root: Path, path: Path) -> tuple[str, ...]:
     """
     resolved = path.resolve()
     spellings = [str(resolved).rstrip("/")]
-    home = Path.home()
     try:
-        relative = resolved.relative_to(home)
-    except ValueError:
+        home = Path.home()
+        relative: Path | None = resolved.relative_to(home)
+    except (RuntimeError, KeyError, ValueError):
+        # Домашняя директория не определяется (минимальный контейнер/CI) —
+        # ~-форма просто не предлагается, абсолютный путь остаётся.
         relative = None
     if relative is not None:
         spellings.append(f"~/{relative}".rstrip("/"))
