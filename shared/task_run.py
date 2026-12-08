@@ -554,9 +554,7 @@ class RunContinuationState:
             verifier_criterion_sha256=raw_criterion,
             repo_verification_required=flags["repo_verification_required"],
             verifier_criterion_rejected=flags["verifier_criterion_rejected"],
-            tool_calls_used=data["tool_calls_used"]
-            if type(data["tool_calls_used"]) is int
-            else -1,
+            tool_calls_used=data["tool_calls_used"] if type(data["tool_calls_used"]) is int else -1,
             paused_call=None if paused_call is None else PausedCallFacts.from_payload(paused_call),
         )
 
