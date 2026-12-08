@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, SupportsIndex, TypedDict
 
 from shared.models import JSONValue
+from shared.task_run import RunPolicyState, canonical_json, sha256_hex
 from tools.tool_registry import ExecutionMode, ExecutionTarget
 
 RunIntent = Literal["answer", "plan", "execute"]
@@ -254,3 +255,29 @@ def build_run_spec(
         ),
         budget=budget if budget is not None else RunBudget(),
     )
+
+
+def run_policy_projection(policy: RunPolicy) -> dict[str, JSONValue]:
+    """Canonical JSON projection of an immutable RunPolicy (E05-T04 Q4).
+
+    Exactly the fields that decide what a run may do: mode, execution target,
+    active plan/task and the plan guard. Secrets are not part of RunPolicy and
+    therefore never hashed.
+    """
+    return {
+        "mode": policy.mode,
+        "execution_target": policy.execution_target,
+        "active_plan": policy.active_plan,
+        "active_task": policy.active_task,
+        "enforce_plan_guard": policy.enforce_plan_guard,
+    }
+
+
+def run_policy_state(policy: RunPolicy) -> RunPolicyState:
+    """Saved policy hash plus the projection it was computed over (fail-closed)."""
+    projection = run_policy_projection(policy)
+    try:
+        digest = sha256_hex(canonical_json(projection))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("RunPolicy не сериализуется в canonical JSON") from exc
+    return RunPolicyState(projection=dict(projection), sha256=digest)

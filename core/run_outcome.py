@@ -54,6 +54,7 @@ from enum import StrEnum
 from core.mwv.models import VerificationResult, VerificationStatus, WorkStatus
 from core.postconditions import CheckOutcome, PostconditionEvaluation, check_name
 from core.tool_loop import AgentToolLoopResult
+from shared.task_run import RunOutcomeState
 
 
 class TerminalReason(StrEnum):
@@ -639,4 +640,26 @@ def outcome_from_loop_result(
         verification=verification,
         state_changing=state_changing,
         accepted_by=accepted_by if disposition is Disposition.ACCEPTED_PARTIAL else None,
+    )
+
+
+def run_outcome_from_state(state: RunOutcomeState) -> RunOutcome:
+    """Rebuild the canonical outcome from saved facts (E05-T04, D1).
+
+    The saved record holds facts only; ``ui_label`` is a projection computed
+    here, so ``UNVERIFIED`` is derived on read and can never be stored as a
+    terminal state or rewritten to ``BLOCKED``.
+    """
+    return RunOutcome(
+        phase=RunPhase(state.phase),
+        terminal_reason=(
+            None if state.terminal_reason is None else TerminalReason(state.terminal_reason)
+        ),
+        disposition=Disposition(state.disposition),
+        verification=Verification(
+            outcome=VerificationOutcome(state.verification_outcome),
+            source=state.verification_source,
+        ),
+        state_changing=state.state_changing,
+        accepted_by=state.accepted_by,
     )

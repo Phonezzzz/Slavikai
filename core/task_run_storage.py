@@ -6,8 +6,9 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -15,14 +16,28 @@ from uuid import uuid4
 
 from shared.models import JSONValue
 from shared.task_run import (
+    MAX_RUN_STATE_PAYLOAD_BYTES,
+    MAX_RUN_STATE_REFS,
+    RUN_STATE_KINDS,
+    RUN_STATE_SCHEMA_VERSION,
     ProducerKind,
     ProducerReport,
+    RunApprovalState,
+    RunContinuationState,
+    RunOperatingState,
+    RunOutcomeState,
+    RunPolicyState,
+    RunPostconditionRef,
+    RunProcessRef,
     RunScope,
     RunState,
+    RunStateCorruptError,
     RunSubmission,
     RunTransition,
     TaskRun,
     TransitionAuthority,
+    canonical_json,
+    sha256_hex,
 )
 from shared.tool_capture import (
     MAX_CAPTURE_BYTES,
@@ -83,6 +98,30 @@ _ADMISSION_SCHEMA = (
     BEGIN SELECT RAISE(ABORT, 'immutable revision'); END;""",
 )
 
+# E05-T04: durable operating state of a run. Append-only records: a new fact is a
+# new version of its kind, never an UPDATE, and every payload carries its digest
+# so a corrupted record fails the read closed instead of degrading to empty.
+_RUN_STATE_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS run_state_records (
+        task_run_id TEXT NOT NULL REFERENCES task_runs(task_run_id),
+        kind TEXT NOT NULL CHECK (
+            kind IN ('policy','continuation','postconditions','approvals','processes','outcome')
+        ),
+        version INTEGER NOT NULL CHECK (version >= 1),
+        schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+        payload TEXT NOT NULL,
+        payload_sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (task_run_id, kind, version)
+    );""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_state_update
+    BEFORE UPDATE ON run_state_records
+    BEGIN SELECT RAISE(ABORT, 'immutable run state'); END;""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_state_delete
+    BEFORE DELETE ON run_state_records
+    BEGIN SELECT RAISE(ABORT, 'immutable run state'); END;""",
+)
+
 
 class RunConflictError(ValueError):
     pass
@@ -106,12 +145,13 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6}:
+            if version in {3, 4, 5, 6, 7}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
                     publication=version >= 5,
                     snapshot_digest=version >= 6,
+                    run_state=version >= 7,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -119,6 +159,8 @@ class TaskRunStore:
                     self._upgrade_publication(conn)
                 if version < 6:
                     self._upgrade_snapshot_digest(conn)
+                if version < 7:
+                    self._upgrade_run_state(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -126,6 +168,7 @@ class TaskRunStore:
                 self._upgrade_capture(conn)
                 self._upgrade_publication(conn)
                 self._upgrade_snapshot_digest(conn)
+                self._upgrade_run_state(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -139,6 +182,7 @@ class TaskRunStore:
             self._upgrade_capture(conn)
             self._upgrade_publication(conn)
             self._upgrade_snapshot_digest(conn)
+            self._upgrade_run_state(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -177,6 +221,7 @@ class TaskRunStore:
         capture: bool = False,
         publication: bool = False,
         snapshot_digest: bool = False,
+        run_state: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -251,6 +296,16 @@ class TaskRunStore:
             columns["tool_observations"] += ("published_cleanup_warning",)
         if snapshot_digest:
             columns["tool_observations"] += ("published_snapshot_sha256",)
+        if run_state:
+            columns["run_state_records"] = (
+                "task_run_id",
+                "kind",
+                "version",
+                "schema_version",
+                "payload",
+                "payload_sha256",
+                "created_at",
+            )
         tables = {
             row[0]
             for row in conn.execute(
@@ -269,6 +324,11 @@ class TaskRunStore:
             "immutable_submission_delete",
             "submitted_result_binding",
         }
+        if run_state:
+            required |= {
+                "immutable_run_state_update",
+                "immutable_run_state_delete",
+            }
         if capture:
             required |= {
                 "immutable_operation_update",
@@ -400,6 +460,12 @@ class TaskRunStore:
             "AND published_snapshot_sha256 NOT GLOB '*[^0-9a-f]*'))"
         )
         conn.execute("PRAGMA user_version = 6")
+
+    @staticmethod
+    def _upgrade_run_state(conn: sqlite3.Connection) -> None:
+        for statement in _RUN_STATE_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 7")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -1148,6 +1214,156 @@ class TaskRunStore:
                 )
                 for row in rows
             )
+
+    # E05-T04: durable operating state. Every fact is appended as a new version of
+    # its kind (immutable triggers make history append-only), bounded in size and
+    # read back under the same RunScope with its digest verified.
+    def record_policy(self, scope: RunScope, task_run_id: str, policy: RunPolicyState) -> int:
+        return self._append_run_state(scope, task_run_id, "policy", policy.to_payload())
+
+    def record_continuation(
+        self, scope: RunScope, task_run_id: str, continuation: RunContinuationState
+    ) -> int:
+        return self._append_run_state(scope, task_run_id, "continuation", continuation.to_payload())
+
+    def record_postconditions(
+        self, scope: RunScope, task_run_id: str, refs: Sequence[RunPostconditionRef]
+    ) -> int:
+        payload = {"refs": self._bounded_list([ref.to_payload() for ref in refs], "postconditions")}
+        return self._append_run_state(scope, task_run_id, "postconditions", payload)
+
+    def record_approvals(
+        self, scope: RunScope, task_run_id: str, approvals: Sequence[RunApprovalState]
+    ) -> int:
+        payload = {"entries": self._bounded_list([a.to_payload() for a in approvals], "approvals")}
+        return self._append_run_state(scope, task_run_id, "approvals", payload)
+
+    def record_processes(
+        self, scope: RunScope, task_run_id: str, refs: Sequence[RunProcessRef]
+    ) -> int:
+        payload = {"refs": self._bounded_list([ref.to_payload() for ref in refs], "processes")}
+        return self._append_run_state(scope, task_run_id, "processes", payload)
+
+    def record_outcome(self, scope: RunScope, task_run_id: str, outcome: RunOutcomeState) -> int:
+        return self._append_run_state(scope, task_run_id, "outcome", outcome.to_payload())
+
+    def _append_run_state(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        kind: str,
+        payload: dict[str, object],
+    ) -> int:
+        text = canonical_json(payload)
+        if len(text.encode("utf-8")) > MAX_RUN_STATE_PAYLOAD_BYTES:
+            raise RunStateCorruptError(f"запись RunState больше {MAX_RUN_STATE_PAYLOAD_BYTES} байт")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._owned_row(conn, scope, task_run_id)
+            version = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM run_state_records "
+                "WHERE task_run_id = ? AND kind = ?",
+                (task_run_id, kind),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO run_state_records "
+                "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    task_run_id,
+                    kind,
+                    version,
+                    RUN_STATE_SCHEMA_VERSION,
+                    text,
+                    sha256_hex(text),
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+            return int(version)
+
+    @staticmethod
+    def _bounded_list(items: list[dict[str, object]], where: str) -> list[dict[str, object]]:
+        if len(items) > MAX_RUN_STATE_REFS:
+            raise RunStateCorruptError(f"{where}: больше {MAX_RUN_STATE_REFS} записей")
+        return items
+
+    @staticmethod
+    def _verified_payload(row: sqlite3.Row) -> object:
+        if row["kind"] not in RUN_STATE_KINDS:
+            raise RunStateCorruptError(f"run_state_records: неизвестный kind {row['kind']!r}")
+        if row["schema_version"] != RUN_STATE_SCHEMA_VERSION:
+            raise RunStateCorruptError(
+                f"run_state_records: неизвестная версия схемы {row['schema_version']!r}"
+            )
+        try:
+            payload = json.loads(row["payload"])
+        except json.JSONDecodeError as exc:
+            raise RunStateCorruptError("run_state_records: payload не разбирается") from exc
+        if sha256_hex(canonical_json(payload)) != row["payload_sha256"]:
+            raise RunStateCorruptError("run_state_records: digest не совпадает с содержимым записи")
+        return payload
+
+    @staticmethod
+    def _record_items(payload: object, key: str, where: str) -> list[object]:
+        if not isinstance(payload, dict) or set(payload) != {key}:
+            raise RunStateCorruptError(f"{where}: ожидался объект с ключом {key!r}")
+        items = payload[key]
+        if not isinstance(items, list) or len(items) > MAX_RUN_STATE_REFS:
+            raise RunStateCorruptError(f"{where}: ожидался список не длиннее {MAX_RUN_STATE_REFS}")
+        return items
+
+    def run_state(self, scope: RunScope, task_run_id: str) -> RunOperatingState:
+        """Read the saved operating state of one run after a restart.
+
+        Returns the latest record of every kind, verified against its digest.
+        Nothing here executes, replays or re-evaluates a run: an invalid record
+        raises RunStateCorruptError instead of yielding an empty state.
+        """
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._owned_row(conn, scope, task_run_id)
+            rows = conn.execute(
+                "SELECT kind, version, schema_version, payload, payload_sha256 "
+                "FROM run_state_records WHERE task_run_id = ? ORDER BY kind, version",
+                (task_run_id,),
+            ).fetchall()
+        latest: dict[str, sqlite3.Row] = {}
+        for row in rows:
+            latest[str(row["kind"])] = row
+        state = RunOperatingState()
+        for kind, row in latest.items():
+            payload = self._verified_payload(row)
+            if kind == "policy":
+                state = replace(state, policy=RunPolicyState.from_payload(payload))
+            elif kind == "continuation":
+                state = replace(state, continuation=RunContinuationState.from_payload(payload))
+            elif kind == "postconditions":
+                state = replace(
+                    state,
+                    postconditions=tuple(
+                        RunPostconditionRef.from_payload(item)
+                        for item in self._record_items(payload, "refs", "postconditions")
+                    ),
+                )
+            elif kind == "approvals":
+                state = replace(
+                    state,
+                    approvals=tuple(
+                        RunApprovalState.from_payload(item)
+                        for item in self._record_items(payload, "entries", "approvals")
+                    ),
+                )
+            elif kind == "processes":
+                state = replace(
+                    state,
+                    processes=tuple(
+                        RunProcessRef.from_payload(item)
+                        for item in self._record_items(payload, "refs", "processes")
+                    ),
+                )
+            else:
+                state = replace(state, outcome=RunOutcomeState.from_payload(payload))
+        return state
 
     @staticmethod
     def _owned_row(conn: sqlite3.Connection, scope: RunScope, run_id: str) -> sqlite3.Row:
