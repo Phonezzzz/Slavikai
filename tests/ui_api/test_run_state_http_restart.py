@@ -17,7 +17,7 @@ from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common.auth import _principal_id_from_token
 from server.http.common.ui_settings import _resolve_provider_api_key
 from server.http_api import create_app
-from server.ui_session_storage import InMemoryUISessionStorage
+from server.ui_session_storage import InMemoryUISessionStorage, SQLiteUISessionStorage
 from shared.models import LLMMessage, ToolResult
 from shared.task_run import RunScope
 
@@ -278,6 +278,25 @@ class _TwiceApprovalBrain(_RealAgentStreamingBrain):
         )
 
 
+class _TwoCategoryBrain(_RealAgentStreamingBrain):
+    """Two tool calls in different categories, each needing its own approval."""
+
+    supports_native_tools = True
+    supports_streaming_tools = True
+
+    def generate(self, messages, config=None, tools=None):  # noqa: ANN001
+        del config, tools
+        answered = sum(1 for message in messages if message.role == "tool")
+        if answered >= 2:
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="finished after two categories")
+        name = "pending_network" if answered == 0 else "pending_install"
+        return LLMResult(
+            usage=LLMUsage(0, 0, 0),
+            text=f"asking {name}",
+            tool_calls=[ToolCall(id=f"call-{answered + 1}", name=name, arguments={})],
+        )
+
+
 def _agent_with_counter(tmp_path, brain, executed: list[str]):  # noqa: ANN001, ANN202
     agent = _RealStreamingAgent(
         brain=brain,
@@ -296,6 +315,20 @@ def _agent_with_counter(tmp_path, brain, executed: list[str]):  # noqa: ANN001, 
         enabled=True,
         capability="read",
         risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={"type": "object"},
+    )
+
+    def _pending_install(request: object) -> ToolResult:
+        executed.append("pending_install")
+        return ToolResult.success({"output": "ok"})
+
+    agent.tool_registry.register(
+        "pending_install",
+        _pending_install,
+        enabled=True,
+        capability="read",
+        risk_classes=["install"],
         description="Diagnostic read",
         parameters_schema={"type": "object"},
     )
@@ -321,30 +354,38 @@ def test_the_http_restart_cycle_runs_on_a_new_server_context(tmp_path, monkeypat
 
     async def run() -> None:
         db = tmp_path / "runs.db"
-        storage = InMemoryUISessionStorage()
+        sessions = tmp_path / "ui_sessions.db"
         first = await _start_server(
-            _agent_with_counter(tmp_path, _ApprovalBrain(), executed), storage, TaskRunStore(db)
+            _agent_with_counter(tmp_path, _ApprovalBrain(), executed),
+            SQLiteUISessionStorage(sessions),
+            TaskRunStore(db),
         )
         second = None
         try:
-            session, decision = await _pause_once(first, first.app["ui_hub"], key="new-server")
+            first_hub = first.app["ui_hub"]
+            session, decision = await _pause_once(first, first_hub, key="new-server")
             run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
             assert executed == []
+            # The process stops: both stores are closed with it.
+            await first.close()
+            first = None  # type: ignore[assignment]
 
-            # The first process is gone: startup sweeps the run into recovery, and
-            # a new app with a new Agent and hub opens the same store and sessions.
             TaskRunStore(db)._mark_unfinished_for_recovery()
             reopened = TaskRunStore(db)
             scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
             recovered = reopened.get(scope, run_id)
             assert recovered.state.value == "recovery_required"
 
+            # A new process opens the production SQLite session storage again and
+            # reads the user's decision from disk; no in-memory state is shared.
             second = await _start_server(
-                _agent_with_counter(tmp_path, _ApprovalBrain(), executed), storage, reopened
+                _agent_with_counter(tmp_path, _ApprovalBrain(), executed),
+                SQLiteUISessionStorage(sessions),
+                reopened,
             )
             hub2 = second.app["ui_hub"]
-            assert hub2 is not first.app["ui_hub"]
-            # The session rows come back from storage: model and workflow survive.
+            assert hub2 is not first_hub
+            # The session rows come back from disk: model and workflow survive.
             carried = await hub2.get_session_decision(session)
             assert carried is not None and carried["id"] == decision["id"]
 
@@ -371,7 +412,8 @@ def test_the_http_restart_cycle_runs_on_a_new_server_context(tmp_path, monkeypat
         finally:
             if second is not None:
                 await second.close()
-            await first.close()
+            if first is not None:
+                await first.close()
 
     import asyncio
 
@@ -453,6 +495,64 @@ def test_a_restarted_run_pauses_again_and_a_live_approval_finishes_it(
             if second is not None:
                 await second.close()
             await first.close()
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_a_session_grant_renews_the_pause_categories(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """A live ``approve_session`` pause must bind the categories it applied."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+
+    async def run() -> None:
+        client = await _start_server(
+            _agent_with_counter(tmp_path, _TwoCategoryBrain(), executed),
+            InMemoryUISessionStorage(),
+            TaskRunStore(tmp_path / "runs.db"),
+        )
+        try:
+            session, decision = await _pause_once(client, client.app["ui_hub"], key="grant")
+            granted = await client.post(
+                "/ui/api/decision/respond",
+                headers={"X-Slavik-Session": session},
+                json={
+                    "session_id": session,
+                    "decision_id": decision["id"],
+                    "choice": "approve_session",
+                },
+            )
+            granted_payload = await granted.json()
+            assert granted.status == 200, granted_payload
+            second_decision = granted_payload["resume"]["data"]["decision"]
+            assert second_decision is not None
+            assert executed == ["pending_network"]
+            applied = await client.app["session_store"].get_categories(
+                AgentScope(_principal_id_from_token(TEST_API_TOKEN), session)
+            )
+            assert applied == {"NETWORK_RISK"}
+
+            # The grant changed the categories the second pause was created under:
+            # the next approval compares against that applied set, not the old one.
+            finished = await client.post(
+                "/ui/api/decision/respond",
+                headers={"X-Slavik-Session": session},
+                json={
+                    "session_id": session,
+                    "decision_id": second_decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            finished_payload = await finished.json()
+            assert finished.status == 200, finished_payload
+            assert finished_payload["resume"]["ok"] is True, finished_payload
+            assert finished_payload["resume"]["data"]["output"].startswith(
+                "finished after two categories"
+            )
+            assert executed == ["pending_network", "pending_install"]
+        finally:
+            await client.close()
 
     import asyncio
 

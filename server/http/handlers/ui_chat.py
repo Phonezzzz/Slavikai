@@ -2447,7 +2447,9 @@ async def handle_ui_approval_continue(
                             agent.bind_chat_approval_run(
                                 next_identity,
                                 bind_run,
-                                approved_categories=set(accepted_categories),
+                                # The pause is created after this resume applied
+                                # its categories, including a session grant.
+                                approved_categories=set(categories),
                                 security_fingerprint=fingerprint_json_payload(
                                     {
                                         "tools": resume_security[0],
