@@ -1234,6 +1234,28 @@ def test_order_fixture_is_refused_for_a_remote_alias(
         )
 
 
+def test_order_fixture_is_refused_when_origin_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+
+    def fake_git(root: Path, *args: str, **kwargs: object) -> str:
+        if args[:2] == ("remote", "get-url"):
+            return "https://github.com/o/r.git" if args[2] == "upstream" else ""
+        return ""
+
+    monkeypatch.setattr(queue, "_git_or_none", fake_git)
+    with pytest.raises(queue.OwnerOrderError, match="недопустим для живой очереди"):
+        queue.verify_owner_order(
+            tmp_path,
+            "https://github.com/o/r/issues/1#issuecomment-16",
+            "worktrees",
+            mentions=(),
+            ref="refs/heads/tmp-queue",
+            remote="upstream",
+        )
+
+
 def test_github_slug_parsing() -> None:
     assert queue._github_slug("https://github.com/o/r.git") == "o/r"
     assert queue._github_slug("git@github.com:o/r.git") == "o/r"

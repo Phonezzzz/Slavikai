@@ -1466,13 +1466,11 @@ def verify_owner_order(
     marker = OWNER_ORDER[action]
     fixture = os.environ.get("SLAVIK_QUEUE_ORDER_FIXTURE")
     if fixture:
-        # Живая очередь определяется не строкой CLI, а репозиторием, куда идёт
-        # запись: `--remote upstream` с тем же URL обходил сравнение имён.
-        live_slug = _github_slug(_remote_url(root, DEFAULT_REMOTE))
+        # Живая очередь определяется не строкой CLI и не наличием origin, а тем,
+        # куда идёт запись: любой GitHub-адресат — это не тест. `--remote
+        # upstream` с тем же URL и удалённый origin обходили сравнение имён.
         target_slug = _github_slug(_remote_url(root, remote))
-        if (ref == DEFAULT_REF and remote == DEFAULT_REMOTE) or (
-            live_slug is not None and target_slug == live_slug
-        ):
+        if (ref == DEFAULT_REF and remote == DEFAULT_REMOTE) or target_slug is not None:
             raise OwnerOrderError(
                 "распоряжение Owner читается только из GitHub: тестовый источник "
                 "(SLAVIK_QUEUE_ORDER_FIXTURE) недопустим для живой очереди"
