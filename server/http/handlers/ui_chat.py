@@ -2105,9 +2105,7 @@ async def handle_ui_send_resume(
     )
 
 
-def _durable_pause_categories(
-    store: object, scope: RunScope, run_id: str
-) -> set[ApprovalCategory]:
+def _durable_pause_categories(store: object, scope: RunScope, run_id: str) -> set[ApprovalCategory]:
     """The categories the run's own durable pause asked for.
 
     Used where the in-memory approval is gone: the decision to grant them for the
@@ -2353,11 +2351,7 @@ async def handle_ui_approval_continue(
                     session_categories = _durable_pause_categories(
                         run_store, run_scope, restart_run_id
                     )
-                if (
-                    mode in {"ask", "auto"}
-                    and choice == "approve_session"
-                    and session_categories
-                ):
+                if mode in {"ask", "auto"} and choice == "approve_session" and session_categories:
                     added_categories = session_categories - categories
                     await session_store.approve(scope, session_categories)
                     categories.update(session_categories)
