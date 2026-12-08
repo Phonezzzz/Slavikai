@@ -1,5 +1,5 @@
 version: 2
-revision: 32
+revision: 33
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -59,28 +59,20 @@ tickets:
   evidence: null
   claim: null
   blocker:
-    reason: 'HEAD 732c238: CI quality x2 SUCCESS на этом SHA, но независимого review на нём не было до
-      00:19Z. Gemini на 732c238 дал два новых high-finding в host_bridge/daemon.py: (1) :848 ветка has_profiles():
-      при stop_run() is None блок пропускается, поэтому в ответе нет поля desktop и не выставлен effect.desktop_stopped
-      — расходится с веткой без профилей, где «нечего останавливать» = stopped: True; (2) :980 host.desktop.health
-      попадает в elif not observe_available и отказывает desktop_unavailable, хотя health — диагностика
-      блокеров. Открыты с ae7f1d7 и не закрыты кодом: Greptile :793 (STOP может заявить unconfirmed kill
-      после истечения 600-секундной отметки) и :2428 (P2, истёкшие записи остаются в _stopping_backends).
-      Код-гейты распоряжения Owner 7490302299 (Gate 2 / Gate 3 / PD-002 / A14) в записи отсутствовали
-      — восстановлены.'
-    gate: 'новый HEAD, закрывающий :848 и :980 в коде с регрессионными тестами и два открытых Greptile-треда
-      (:793, :2428), затем CI x2 и один независимый review на точном опубликованном SHA, make git-check,
-      fast-forward. Дополнительно обязательны гейты распоряжения Owner 7490302299, которые зелёный CI
-      не заменяет: Gate 2 — upstream-first session-split + explicit close, post-grant revalidation цели
-      и геометрии до dispatch, обязательный indicator до первого эффекта, корректное закрытие сессии на
-      всех исходах, fail-closed если backend не даёт гарантию; Gate 3 — единая политика всех трёх поверхностей
-      публикации кадра, capture scope доказан на фактическом источнике, без evidence кадр не публикуется,
-      полный desktop-capture только в отдельно разрешённом scope; PD-002 — hybrid visual/semantic scope
-      в рамках принятого Owner риска, password/elevation hard-deny и запрет ввода текста в visual-only
-      сохраняются. A14 live — только после свежего согласия Owner непосредственно перед прогоном.'
-    unblock: Muse закрывает :848, :980 и два Greptile-треда в существующем fix-pass без нового общего
-      RCA, публикует зелёный HEAD и подтверждает гейты Gate 2/Gate 3/PD-002 evidence; Buffy проверяет
-      целостность, организует независимый review на точном SHA и интегрирует без нового разрешения Owner
+    reason: 'HEAD 732c238: CI x2 SUCCESS, независимый review на этом SHA есть (Gemini 00:19Z) с двумя
+      high-finding в host_bridge/daemon.py: :848 ветка has_profiles при stop_run() is None не пишет поле
+      desktop и effect.desktop_stopped (расходится с no-profiles веткой, где «нечего останавливать» =
+      stopped: True); :980 host.desktop.health отказывает desktop_unavailable при недоступном observe,
+      хотя health — диагностика блокеров. Greptile :793 и :2428 — часть выбора TTL (TD request 7500761541,
+      вариант B закрывает оба) и в текущий fix-pass не входят.'
+    gate: 'новый HEAD, закрывающий :848 и :980 кодом с регрессионными тестами, затем CI x2 и один независимый
+      review на точном опубликованном SHA, make git-check, fast-forward. Отдельно и до merge: решение
+      TD по TTL (7500761541) и закрытие :793/:2428 выбранным вариантом. Гейты распоряжения Owner 7490302299
+      остаются обязательными и зелёным CI не заменяются: Gate 2 (session-split, post-grant revalidation,
+      indicator до первого эффекта, закрытие сессии на всех исходах, fail-closed), Gate 3 (единая политика
+      публикации кадра, доказанный capture scope), PD-002, A14 — live только после свежего согласия Owner.'
+    unblock: Muse закрывает :848 и :980; TD выбирает вариант TTL, после чего Muse закрывает :793/:2428
+      тем же механизмом; затем review на зелёном HEAD и интеграция
     owner: muse
   audit:
     state: none
@@ -93,7 +85,7 @@ tickets:
     открыты. PD-002/A14 закрыты Owner; техническая работа live не ждёт. Промежуточные HEAD и CI ведутся
     в PR #213, не в очереди (TD correction rev20).'
   updated_by: buffy
-  updated_at: '2026-12-08T00:22:59.775878+00:00'
+  updated_at: '2026-12-08T01:04:06.486093+00:00'
 - id: MERGESTORM-212
   title: 'Fix 2 MergeStorm findings on #212 (mmap_wx truncation, compat platform gate)'
   epic: E03
