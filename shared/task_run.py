@@ -300,9 +300,7 @@ class RunContinuationState:
         if type(next_step) is not int:
             raise RunStateCorruptError("continuation.next_step: ожидалось целое")
         return cls(
-            schema_version=data["schema_version"]  # type: ignore[arg-type]
-            if type(data["schema_version"]) is int
-            else -1,
+            schema_version=data["schema_version"] if type(data["schema_version"]) is int else -1,
             pending_subject=None if pending is None else PendingSubject.from_payload(pending),
             operation_ids=_record_ids(data["operation_ids"], "continuation.operation_ids"),
             observation_ids=_record_ids(data["observation_ids"], "continuation.observation_ids"),

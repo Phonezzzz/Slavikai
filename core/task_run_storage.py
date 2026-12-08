@@ -1229,19 +1229,25 @@ class TaskRunStore:
     def record_postconditions(
         self, scope: RunScope, task_run_id: str, refs: Sequence[RunPostconditionRef]
     ) -> int:
-        payload = {"refs": self._bounded_list([ref.to_payload() for ref in refs], "postconditions")}
+        payload: dict[str, object] = {
+            "refs": self._bounded_list([ref.to_payload() for ref in refs], "postconditions")
+        }
         return self._append_run_state(scope, task_run_id, "postconditions", payload)
 
     def record_approvals(
         self, scope: RunScope, task_run_id: str, approvals: Sequence[RunApprovalState]
     ) -> int:
-        payload = {"entries": self._bounded_list([a.to_payload() for a in approvals], "approvals")}
+        payload: dict[str, object] = {
+            "entries": self._bounded_list([a.to_payload() for a in approvals], "approvals")
+        }
         return self._append_run_state(scope, task_run_id, "approvals", payload)
 
     def record_processes(
         self, scope: RunScope, task_run_id: str, refs: Sequence[RunProcessRef]
     ) -> int:
-        payload = {"refs": self._bounded_list([ref.to_payload() for ref in refs], "processes")}
+        payload: dict[str, object] = {
+            "refs": self._bounded_list([ref.to_payload() for ref in refs], "processes")
+        }
         return self._append_run_state(scope, task_run_id, "processes", payload)
 
     def record_outcome(self, scope: RunScope, task_run_id: str, outcome: RunOutcomeState) -> int:
