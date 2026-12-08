@@ -1,5 +1,5 @@
 version: 2
-revision: 50
+revision: 51
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -254,7 +254,7 @@ tickets:
   depends_on: []
   worktree: Slavikai-workspace
   branch: pr-e04-t03-real-workspace-executor
-  pr: 265
+  pr: 266
   merged_sha: null
   refinement: docs/refinement/E04-T03.md
   evidence: 'Срезы E04-T03, влитые в main (PR — merge SHA — что закрыто); тикет не закрыт.
@@ -283,7 +283,10 @@ tickets:
     (single helper)
 
     #265 ef514c11cc6c06e17238f81b2d98cd75504df683 typed post-run outcomes: unexpected publication/release
-    faults, settlement cannot mask the outcome'
+    faults, settlement cannot mask the outcome
+
+    #266 a06227aaaff756e7ce0784151276b714e67bf4e4 typed pre-launch faults: unexpected capture/prepare/admission
+    failures retain and record instead of raising'
   claim:
     base_main: c0368a09f37de335ff66e98b489ad329b5c7f494
     queue_revision: 43
@@ -299,7 +302,7 @@ tickets:
     + test_workspace_tools.py -> 223 passed. S5 pending, приёмка DOT. E04-T02 closed as done (PR #234
     FF).'
   updated_by: buffy
-  updated_at: '2026-12-08T12:37:12.490307+00:00'
+  updated_at: '2026-12-08T12:59:06.386424+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
