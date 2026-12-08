@@ -2438,16 +2438,22 @@ class RunCodeTool:
                         "execution_review_required": True,
                     },
                 )
+            if outcome.publication == "retained" and (
+                outcome.retained_operation is not None or outcome.container_id is not None
+            ):
+                # Доверенный служебный журнал: удержанный stage связан с возможным
+                # контейнером. Запись идёт до фильтрации по ``reason_code``: реальный
+                # ``WorkspaceAdmissionUnconfirmed`` несёт ``workspace_unavailable``
+                # (shared/workspace_binding.py), а не ``sandbox_execution_unavailable``,
+                # и без этого привязка терялась на пути, который блокирует principal.
+                # В meta/data эти поля не попадают (Codex finding P2 на #263).
+                logging.getLogger("SlavikAI.Workspace").warning(
+                    "Retained workspace stage is bound to container operation %s (id=%s)",
+                    outcome.retained_operation,
+                    outcome.container_id,
+                )
             if outcome.reason_code == "sandbox_execution_unavailable":
                 if outcome.publication == "retained":
-                    if outcome.retained_operation is not None or outcome.container_id is not None:
-                        # Доверенный служебный журнал: удержанный stage связан с
-                        # возможным контейнером. В meta/data эти поля не идут.
-                        logging.getLogger("SlavikAI.Workspace").warning(
-                            "Retained workspace stage is bound to container operation %s (id=%s)",
-                            outcome.retained_operation,
-                            outcome.container_id,
-                        )
                     # E04-T03 §6: a pre-launch refusal still holds a retained
                     # stage when the container removal or the stage release was
                     # not confirmed, and a retained stage refuses every later

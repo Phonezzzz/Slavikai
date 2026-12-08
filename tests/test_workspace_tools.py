@@ -900,14 +900,21 @@ def test_run_code_names_the_stop_cause_and_keeps_termination_unconfirmed_separat
     assert result.meta["execution_review_required"] is True
 
 
+@pytest.mark.parametrize(
+    "reason",
+    ["workspace_unavailable", "sandbox_execution_unavailable"],
+)
 def test_run_code_keeps_the_retained_container_binding_out_of_the_model_answer(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, reason: str
 ) -> None:
     """DOT P2 на #262: привязку удержанного stage к контейнеру получает
     служебный журнал, а не модель.
 
     Имя операции и подтверждённый ID нужны для сверки с engine; в ``data`` и
-    ``meta`` ответа инструмента их быть не должно.
+    ``meta`` ответа инструмента их быть не должно. Оба кода проверяются
+    отдельно: реальный ``WorkspaceAdmissionUnconfirmed`` несёт
+    ``workspace_unavailable``, и запись не должна зависеть от типа отказа
+    (Codex finding P2 на #263).
     """
     from core.workspace_python_execution import WorkspacePythonOutcome
 
@@ -929,7 +936,7 @@ def test_run_code_keeps_the_retained_container_binding_out_of_the_model_answer(
                 b"",
                 None,
                 False,
-                "sandbox_execution_unavailable",
+                reason,
                 "retained",
                 tmp_path / "retained-stage",
                 container_id="synthetic-cid",
