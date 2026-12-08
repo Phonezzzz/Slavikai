@@ -1434,6 +1434,8 @@ def test_collect_bounds_the_attached_run_and_names_the_timeout_outcome():
         "budget_cleanup",
         "release_cleanup",
         "no_publish_release",
+        "release_unexpected",
+        "publish_unexpected",
     ],
 )
 def test_every_retention_branch_records_the_stage(tmp_path, monkeypatch, caplog, cause):
@@ -1516,6 +1518,19 @@ def test_every_retention_branch_records_the_stage(tmp_path, monkeypatch, caplog,
         pool.release = refuse
     elif cause == "no_publish_release":
         pool.release_unpublished = refuse
+    elif cause == "release_unexpected":
+        # Публикация уже прошла; неожиданный сбой освобождения не должен
+        # превращаться в исключение из finally вместо типизированного исхода.
+        def explode(bounded):
+            raise ValueError("synthetic unexpected release fault")
+
+        pool.release = explode
+    elif cause == "publish_unexpected":
+
+        def explode_publish(*args, **kwargs):
+            raise ValueError("synthetic unexpected publication fault")
+
+        monkeypatch.setattr(ManagedWorkspace, "publish_bounded", explode_publish)
 
     with caplog.at_level("WARNING", logger="core.workspace_python_execution"):
         if cause == "no_publish_release":
@@ -1542,6 +1557,19 @@ def test_every_retention_branch_records_the_stage(tmp_path, monkeypatch, caplog,
         # Освобождение не удалось после исполнения: результат есть, но слот
         # удержан — это cleanup_warning, а не «опубликовано/удержано».
         assert outcome.cleanup_warning
+        assert outcome.retained_stage is not None
+    elif cause == "release_unexpected":
+        # Неожиданный сбой освобождения после состоявшейся публикации: результат
+        # сохраняется, слот удержан и записан, голое исключение не уходит.
+        assert outcome.state == "finished"
+        assert outcome.publication == "published"
+        assert outcome.cleanup_warning
+        assert outcome.retained_stage is not None
+    elif cause == "publish_unexpected":
+        # Неожиданный сбой публикации — типизированный исход, а не исключение.
+        assert outcome.state == "unavailable"
+        assert outcome.reason_code == "workspace_publication_unavailable"
+        assert outcome.publication == "retained"
         assert outcome.retained_stage is not None
     else:
         assert outcome.publication == "retained"

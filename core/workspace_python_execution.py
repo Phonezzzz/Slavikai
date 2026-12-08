@@ -452,7 +452,17 @@ class _IsolatedRunner:
                     None if removed else prepared.name,
                     None if removed else prepared.container_id,
                 )
-                stage.mark_unknown()
+                try:
+                    stage.mark_unknown()
+                except WorkspaceUnavailable:
+                    # Stage уже опубликован (сбой после публикации): помечать
+                    # нечего, удержание записано выше. Settlement в finally не
+                    # должен подменять классификацию сбоя — та же защита, что в
+                    # ветке fault.
+                    logger.warning(
+                        "Workspace stage %s could not be marked unknown after publication",
+                        stage.root,
+                    )
         if fault is not None:
             # E04-T03 §6: исключение capture не описывается outcome, поэтому
             # stage никто не урегулирует, кроме этого места. Незапустившийся
@@ -685,11 +695,42 @@ class _IsolatedRunner:
                 "retained",
                 stage.root,
             )
+        except Exception:
+            # Публикация — граница доверенного раздела: неожиданный сбой не
+            # должен уходить наружу без outcome и без записи удержания, иначе
+            # stage и слот остаются без владельца, а вызывающая сторона видит
+            # голое исключение вместо типизированного «результат неизвестен».
+            logger.exception("Unexpected isolated workspace publication fault")
+            self._record_retention(
+                stage,
+                None if removed else prepared.name,
+                None if removed else prepared.container_id,
+            )
+            return WorkspacePythonOutcome(
+                "unavailable",
+                attached.stdout,
+                attached.stderr,
+                child_exit,
+                True,
+                "workspace_publication_unavailable",
+                "retained",
+                stage.root,
+            )
+        release_fault = False
         try:
             if publication.retired_host is not None:
                 raise WorkspaceUnavailable("retired host workspace cleanup unavailable")
             pool.release(bounded)
         except (OSError, WorkspaceUnavailable):
+            release_fault = True
+        except Exception:
+            # Освобождение слота — последний шаг после состоявшейся публикации.
+            # Любой сбой здесь, включая неожиданный, оставляет результат в силе
+            # и удерживает слот с записью; голое исключение потеряло бы и
+            # опубликованный результат, и ссылку на stage.
+            logger.exception("Unexpected isolated workspace release fault")
+            release_fault = True
+        if release_fault:
             self._record_retention(
                 stage,
                 None if removed else prepared.name,
