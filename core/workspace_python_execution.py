@@ -237,6 +237,30 @@ class _IsolatedRunner:
             raise WorkspaceUnavailable("bounded staging environment unavailable")
         return pool.execution_revision
 
+    def _release_unstarted_stage(self, pool: RootlessStagePool, bounded: BoundedStage) -> bool:
+        """Освободить stage, в котором не запускалось ни одного процесса.
+
+        E04-T03 §6: такой stage — копия среды, где ничего не происходило; его
+        удержание занимает staging slot principal без механизма восстановления.
+        Возвращает False, если освобождение не удалось — тогда вызывающий
+        обязан сообщить retained, а не выдумывать «чисто».
+        """
+        try:
+            bounded.stage.mark_settled()
+            pool.check_stage(bounded)
+            pool.release_unpublished(bounded)
+        except (OSError, WorkspaceUnavailable):
+            logger.warning(
+                "Staging slot release after an unstarted refusal did not complete",
+                exc_info=True,
+            )
+            try:
+                bounded.stage.mark_unknown()
+            except WorkspaceUnavailable:
+                pass
+            return False
+        return True
+
     def _execute_isolated(
         self,
         binding: WorkspaceBinding,
@@ -347,48 +371,40 @@ class _IsolatedRunner:
                 removed = self.profile.remove_owned(prepared)
             except Exception:
                 logger.exception("Isolated workspace container settlement failed")
-                # E04-T03 §6 spawn-fail: exec never succeeded, so nothing ran in
-            # this staged snapshot. It is released below instead of being
-            # marked unknown — a retained allocation is exactly what the
-            # pre-prepare validation above exists to avoid. That only holds
-            # once the container removal is confirmed: otherwise the stage is
-            # the last handle to a container that may still exist.
-            # (Codex finding on 3bdf8663, P1: release only after a confirmed
-            # removal.)
-            release_unstarted = spawn_failed and removed
+            # E04-T03 §6: a refusal that never ran a process — a failed spawn or
+            # a pre-launch admission fault (verify/check_stage/check_current/
+            # capture.begin) — leaves a staged snapshot of an environment
+            # nothing ran in. It is released below instead of being marked
+            # unknown: a retained allocation is exactly what the pre-prepare
+            # validation above exists to avoid. That only holds once the
+            # container removal is confirmed, otherwise the stage is the last
+            # handle to a container that may still exist.
+            # (Codex finding on 3bdf8663, P1.)
+            release_unstarted = removed and (spawn_failed or not start_attempted)
             if not release_unstarted and (not removed or reason is not None or child_exit is None):
                 stage.mark_unknown()
-        if spawn_failed and removed:
-            # E04-T03 §6 spawn-fail: the container is gone and no process ever
-            # ran, so there is no environment for an operator to review.
-            # Retaining the stage here blocked every later run of the principal
+        if release_unstarted:
+            # E04-T03 §6: the container is gone and no process ever ran, so
+            # there is no environment for an operator to review. Retaining the
+            # stage here blocked every later run of the principal
             # ('principal has active or retained staging',
-            # core/rootless_staging.py:283) while this refusal named no way to
+            # core/rootless_staging.py:283) while the refusal named no way to
             # clear it.
-            try:
-                stage.mark_settled()
-                pool.check_stage(bounded)
-                pool.release_unpublished(bounded)
-            except (OSError, WorkspaceUnavailable):
-                logger.warning(
-                    "Staging slot release after a failed spawn did not complete",
-                    exc_info=True,
+            if self._release_unstarted_stage(pool, bounded):
+                reason_code = (
+                    "sandbox_execution_unavailable"
+                    if spawn_failed
+                    else (reason or "workspace_unavailable")
                 )
-                try:
-                    stage.mark_unknown()
-                except WorkspaceUnavailable:
-                    pass
-            else:
                 return WorkspacePythonOutcome(
-                    "unavailable",
+                    "conflict" if reason_code == "workspace_conflict" else "unavailable",
                     b"",
                     b"",
                     None,
                     False,
-                    "sandbox_execution_unavailable",
+                    reason_code,
                     "none",
                     None,
-                    container_id=None,
                 )
         if spawn_failed:
             # The spawn never produced a process, but the container removal was

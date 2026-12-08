@@ -850,6 +850,97 @@ def test_failed_spawn_keeps_the_stage_when_container_removal_is_unconfirmed(tmp_
     assert pool.allocations
 
 
+def test_prelaunch_admission_fault_releases_the_staged_snapshot(tmp_path, monkeypatch):
+    """E04-T03 §6: the spawn failure was not the only refusal that leaves a
+    planned-but-unstarted stage behind.
+
+    Any fault after ``pool.prepare`` but before a process exists (here a failed
+    container verification) also holds a snapshot of an environment nothing ran
+    in. Retaining it spends the principal's staging slot, and the next run then
+    dies in ``RootlessStagePool.prepare`` ('principal has active or retained
+    staging', core/rootless_staging.py:283) instead of reaching the engine at
+    all. The refusal must release it and say ``publication="none"``.
+    """
+    from dataclasses import replace
+    from pathlib import Path
+
+    from core.rootless_podman import PreparedPythonContainer
+    from core.rootless_staging import BoundedStage
+    from shared.workspace_binding import WorkspaceConflict, WorkspaceUnavailable
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    (owner.root / "script.py").write_text("print('original')")
+    binding = replace(
+        owner.bind(principal_id="alice", session_id="chat-a"),
+        environment_revision="synthetic-bounded-environment",
+    )
+    profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
+
+    class SlottedPool:
+        def __init__(self):
+            self.profile = profile
+            self.allocations: set[Path] = set()
+            self.released: list[Path] = []
+
+        @property
+        def execution_revision(self):
+            return "synthetic-bounded-environment"
+
+        def prepare(self, workspace, snapshot):
+            if self.allocations:
+                raise WorkspaceConflict("principal has active or retained staging")
+            stage = workspace.stage(snapshot)
+            info = stage.root.stat()
+            bounded = BoundedStage(stage, self, stage.root, stage.root, (info.st_dev, info.st_ino))
+            self.allocations.add(bounded.operation_root)
+            return bounded
+
+        def check_stage(self, bounded):
+            # Первый вызов — admission до процесса; последующие (release) — чисты.
+            if self.fail_next_check:
+                self.fail_next_check -= 1
+                raise WorkspaceUnavailable("bounded staging binding changed")
+            return None
+
+        def release_unpublished(self, bounded):
+            if bounded.operation_root not in self.allocations:
+                raise WorkspaceUnavailable("bounded staging ownership unavailable")
+            self.allocations.discard(bounded.operation_root)
+            self.released.append(bounded.operation_root)
+
+        fail_next_check = 1
+
+    pool = SlottedPool()
+    executor = RootlessPythonExecutor(
+        profile, owner, WorkspaceLimits(1024, 4096, 20, 8), max_output_bytes=1024, staging_pool=pool
+    )
+
+    def create(self, stage, script):
+        return PreparedPythonContainer("synthetic-cid", "synthetic-own", stage, script, "revision")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
+    monkeypatch.setattr(RootlessPodmanProfile, "verify_created", lambda *args: None)
+    monkeypatch.setattr(RootlessPodmanProfile, "remove_owned", lambda *args: True)
+    monkeypatch.setattr(
+        "subprocess.Popen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("engine must not be contacted")
+        ),
+    )
+
+    result = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert result.state == "unavailable"
+    assert result.reason_code == "workspace_unavailable"
+    assert result.execution_started is False
+    assert result.publication == "none"
+    assert result.retained_stage is None
+    assert pool.released and not pool.allocations
+
+
 def test_process_spawn_failure_is_a_typed_refusal_not_an_unknown_outcome(tmp_path, monkeypatch):
     """E04-T03 §6 spawn-fail: when exec itself fails (engine binary missing or
     unexecutable) nothing has started, so the Python path must answer the typed
