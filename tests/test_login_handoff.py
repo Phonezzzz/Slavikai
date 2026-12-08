@@ -477,6 +477,23 @@ def _handoff_call(call_id: str = "login-1") -> LLMResult:
     )
 
 
+def _snapshot_call(call_id: str = "snapshot-1") -> LLMResult:
+    # Re-check the page after a handoff resume: control return is not
+    # proof of login (DOT [FINDING] P1 follow-up, E05-T03), so the model
+    # must observe the page again before the run can be DONE. No page_id:
+    # the snapshot defaults to the active page, i.e. the handoff page.
+    return LLMResult(
+        text="recheck",
+        tool_calls=[
+            ToolCall(
+                id=call_id,
+                name="desktop_browser",
+                arguments={"operation": "snapshot"},
+            )
+        ],
+    )
+
+
 def _runtime_setup(
     tmp_path: Path, results: list[LLMResult], *, timeout: float = 300.0
 ) -> tuple[DesktopRuntime, _Parent, _ScriptedBrain, Path]:
@@ -513,7 +530,8 @@ def test_runtime_pauses_then_done_resumes_with_fresh_observation(
     tmp_path: Path, playwright: _Playwright
 ) -> None:
     runtime, parent, brain, log_path = _runtime_setup(
-        tmp_path, [_handoff_call(), LLMResult(text="Logged in, continuing.")]
+        tmp_path,
+        [_handoff_call(), _snapshot_call(), LLMResult(text="Logged in, continuing.")],
     )
     with pytest.raises(UserAuthRequired) as paused:
         runtime.run("buy the thing")
@@ -530,9 +548,10 @@ def test_runtime_pauses_then_done_resumes_with_fresh_observation(
     outcome = runtime.resume("buy the thing", continuation, user_auth="done")
 
     assert outcome.text == "Logged in, continuing."
-    # Модель получила свежий observation как результат того же tool call.
+    # Модель получила свежий observation как результат того же tool call,
+    # а затем перепроверила страницу snapshot'ом: без него run не DONE.
     tool_messages = [m for m in brain.messages_seen[-1] if m.role == "tool"]
-    assert len(tool_messages) == 1
+    assert len(tool_messages) == 2
     assert "Welcome back" in tool_messages[0].content
     assert '"login_verified": false' in tool_messages[0].content
     _assert_no_secret_leak(parent, brain, log_path)
@@ -569,7 +588,7 @@ def test_timeout_closes_window_keeps_needs_user_auth_and_allows_retry(
 ) -> None:
     runtime, parent, brain, log_path = _runtime_setup(
         tmp_path,
-        [_handoff_call(), LLMResult(text="Logged in after retry.")],
+        [_handoff_call(), _snapshot_call(), LLMResult(text="Logged in after retry.")],
         timeout=0.05,
     )
     with pytest.raises(UserAuthRequired) as paused:

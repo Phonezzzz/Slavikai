@@ -38,11 +38,28 @@ class LoginBrain(Brain):
 
     def __init__(self) -> None:
         self.seen: list[list[LLMMessage]] = []
+        self.rechecked = False
 
     def generate(self, messages, config=None, tools=None):  # type: ignore[override]
         del config, tools
         self.seen.append(list(messages))
         if messages[-1].role == "tool":
+            if not self.rechecked:
+                # The fresh handoff observation arrived: re-check the page
+                # before finishing — control return is not proof of login
+                # (DOT [FINDING] P1 follow-up, E05-T03). The snapshot
+                # defaults to the active page, i.e. the handoff page.
+                self.rechecked = True
+                return LLMResult(
+                    text="recheck login page",
+                    tool_calls=[
+                        ToolCall(
+                            id="snapshot-1",
+                            name="desktop_browser",
+                            arguments={"operation": "snapshot"},
+                        )
+                    ],
+                )
             return LLMResult(text="login-page-rechecked")
         return LLMResult(
             text="need login",
@@ -179,9 +196,10 @@ def test_login_handoff_waits_then_done_resumes_once(tmp_path, monkeypatch) -> No
             done_payload = await done.json()
             assert done_payload["resume"]["ok"] is True
             assert "login-page-rechecked" in done_payload["resume"]["data"]["output"]
-            # После «Готово» модель получила свежий observation, без секретов.
+            # После «Готово» модель получила свежий observation, без секретов,
+            # и перепроверила страницу snapshot'ом: без него run не DONE.
             tool_messages = [m for m in agent.brain.seen[-1] if m.role == "tool"]
-            assert len(tool_messages) == 1 and "Welcome back" in tool_messages[0].content
+            assert len(tool_messages) == 2 and "Welcome back" in tool_messages[0].content
             assert PASSWORD not in repr(agent.brain.seen) and OTP not in repr(agent.brain.seen)
 
             again = await _respond(client, session_id, decision["id"], "confirm")
@@ -331,9 +349,9 @@ def test_ask_rule_added_during_pause_approves_same_attempt(tmp_path, monkeypatch
             approved_payload = await approved.json()
             assert "login-page-rechecked" in approved_payload["resume"]["data"]["output"]
             # Подтверждение завершило ту же попытку: свежий observation дошёл
-            # до модели, второго окна не открывалось.
+            # до модели, второго окна не открывалось; страница перепроверена.
             tool_messages = [m for m in agent.brain.seen[-1] if m.role == "tool"]
-            assert len(tool_messages) == 1
+            assert len(tool_messages) == 2
             assert "Welcome back" in tool_messages[0].content
             assert '"login_verified": false' in tool_messages[0].content
             assert "already waiting" not in tool_messages[0].content

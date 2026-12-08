@@ -178,5 +178,20 @@ def test_registry_classify_call_three_way() -> None:
     # is the fallback, so the classification still holds.
     assert registry.classify_call("desktop_gui", {"operation": "observe"}) == "read_only"
     assert registry.classify_call("desktop_gui", {"operation": "click"}) == "state_changing"
+    # DOT [FINDING] P1 follow-up: browser setup/handoff operations change
+    # browser state (start launches it, switch_tab moves the visible page,
+    # login_handoff reopens the profile headed) — never read-only.
+    assert registry.classify_call("desktop_browser", {"operation": "start"}) == "state_changing"
+    assert (
+        registry.classify_call("desktop_browser", {"operation": "switch_tab"}) == "state_changing"
+    )
+    assert (
+        registry.classify_call("desktop_browser", {"operation": "login_handoff"})
+        == "state_changing"
+    )
+    # desktop_process(operation=launch) is the real launch path
+    # (DesktopLaunchTool lives inside DesktopProcessTool): state-changing.
+    # No separate desktop_launch tool or spec is registered (DOT finding).
+    assert registry.classify_call("desktop_process", {"operation": "launch"}) == "state_changing"
     # In neither the registry nor the specs: unknown.
     assert registry.classify_call("desktop_teleport", {"operation": "go"}) == "unknown"

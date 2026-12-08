@@ -129,6 +129,48 @@ def _desktop_registry(tmp_path: Path) -> ToolRegistry:
     return registry
 
 
+def _desktop_registry_with_browser(tmp_path: Path) -> ToolRegistry:
+    # The shared registry stays {desktop_file_write, desktop_verify}:
+    # test_execution_target_isolation_between_chat_agent_and_desktop
+    # asserts that exact set. The fake browser below mimics the real
+    # DesktopBrowserTool result shapes (no Playwright in tests): start
+    # carries no page_id, switch_tab/login_handoff carry the page they
+    # act on, snapshot observes it.
+    registry = _desktop_registry(tmp_path)
+
+    def browser(request: ToolRequest) -> ToolResult:
+        operation = request.args.get("operation")
+        if operation == "start":
+            return ToolResult.success({"operation": "start", "pages": []})
+        if operation == "switch_tab":
+            return ToolResult.success(
+                {"operation": "switch_tab", "page_id": "page-1", "url": "https://example.test/"}
+            )
+        if operation == "snapshot":
+            return ToolResult.success(
+                {"operation": "snapshot", "page_id": "page-1", "url": "https://example.test/"}
+            )
+        if operation == "login_handoff":
+            return ToolResult.success(
+                {
+                    "operation": "login_handoff",
+                    "page_id": "page-1",
+                    "url": "https://example.test/login",
+                    "login_verified": False,
+                    "user_returned_control": True,
+                }
+            )
+        return ToolResult.failure("operation must be start|switch_tab|snapshot|login_handoff")
+
+    registry.register(
+        "desktop_browser",
+        browser,
+        capability="exec",
+        execution_targets={"desktop"},
+    )
+    return registry
+
+
 def test_desktop_runtime_reuses_native_loop_and_requires_verification(tmp_path: Path) -> None:
     path = tmp_path / "result.txt"
     brain = ScriptedBrain(
@@ -253,6 +295,142 @@ def test_unconfirmed_state_change_desktop_run_is_not_done(tmp_path: Path) -> Non
     assert not outcome.canonical_outcome.is_full_done
     assert outcome.canonical_outcome.ui_label == "UNVERIFIED"
     assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.FAILED
+
+
+def test_browser_start_only_desktop_run_is_not_done(tmp_path: Path) -> None:
+    # DOT [FINDING] P1 follow-up, production path: a run whose only call
+    # starts the browser must not reach full DONE without verification —
+    # start launches the browser, it is not a read-only observation.
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="start",
+                tool_calls=[
+                    ToolCall(
+                        id="start-1",
+                        name="desktop_browser",
+                        arguments={"operation": "start"},
+                    )
+                ],
+            ),
+            LLMResult(text="done"),
+        ]
+    )
+    outcome = DesktopRuntime(
+        DesktopParent(brain, _desktop_registry_with_browser(tmp_path)), max_iterations=2
+    ).run("Start the browser")
+
+    assert outcome.verification is not None
+    assert outcome.verification.status is VerificationStatus.FAILED
+    assert outcome.canonical_outcome is not None
+    assert not outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.ui_label == "UNVERIFIED"
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.FAILED
+
+
+def test_browser_switch_tab_only_desktop_run_is_not_done(tmp_path: Path) -> None:
+    # DOT [FINDING] P1 follow-up, production path: switching the visible
+    # tab changes browser state, so an unconfirmed switch_tab fails
+    # closed instead of reaching full DONE as a read-only run.
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="switch",
+                tool_calls=[
+                    ToolCall(
+                        id="switch-1",
+                        name="desktop_browser",
+                        arguments={"operation": "switch_tab", "page_id": "page-1"},
+                    )
+                ],
+            ),
+            LLMResult(text="done"),
+        ]
+    )
+    outcome = DesktopRuntime(
+        DesktopParent(brain, _desktop_registry_with_browser(tmp_path)), max_iterations=2
+    ).run("Switch the browser tab")
+
+    assert outcome.verification is not None
+    assert outcome.verification.status is VerificationStatus.FAILED
+    assert outcome.canonical_outcome is not None
+    assert not outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.ui_label == "UNVERIFIED"
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.FAILED
+
+
+def test_browser_login_handoff_only_desktop_run_is_not_done(tmp_path: Path) -> None:
+    # DOT [FINDING] P1 follow-up, production path: the resumed handoff
+    # observation alone (control returned, login_verified False) proves
+    # no login — without a later observation the run is not DONE.
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="handoff",
+                tool_calls=[
+                    ToolCall(
+                        id="handoff-1",
+                        name="desktop_browser",
+                        arguments={
+                            "operation": "login_handoff",
+                            "url": "https://example.test/login",
+                        },
+                    )
+                ],
+            ),
+            LLMResult(text="done"),
+        ]
+    )
+    outcome = DesktopRuntime(
+        DesktopParent(brain, _desktop_registry_with_browser(tmp_path)), max_iterations=2
+    ).run("Hand the login over to the user")
+
+    assert outcome.verification is not None
+    assert outcome.verification.status is VerificationStatus.FAILED
+    assert outcome.canonical_outcome is not None
+    assert not outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.ui_label == "UNVERIFIED"
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.FAILED
+
+
+def test_browser_switch_tab_with_snapshot_desktop_run_is_done(tmp_path: Path) -> None:
+    # The reclassified operations are verifiable, not always-failing: a
+    # later snapshot of the same page confirms the tab switch, and the
+    # run reaches full DONE through the real desktop runtime.
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="switch",
+                tool_calls=[
+                    ToolCall(
+                        id="switch-1",
+                        name="desktop_browser",
+                        arguments={"operation": "switch_tab", "page_id": "page-1"},
+                    )
+                ],
+            ),
+            LLMResult(
+                text="snapshot",
+                tool_calls=[
+                    ToolCall(
+                        id="snapshot-1",
+                        name="desktop_browser",
+                        arguments={"operation": "snapshot", "page_id": "page-1"},
+                    )
+                ],
+            ),
+            LLMResult(text="done"),
+        ]
+    )
+    outcome = DesktopRuntime(DesktopParent(brain, _desktop_registry_with_browser(tmp_path))).run(
+        "Switch the tab and look at the page"
+    )
+
+    assert outcome.verification is not None
+    assert outcome.verification.status is VerificationStatus.PASSED
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.ui_label == "DONE"
 
 
 def test_shared_desktop_coordinator_returns_busy_without_running_model(tmp_path: Path) -> None:

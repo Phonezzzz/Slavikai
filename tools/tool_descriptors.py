@@ -568,9 +568,14 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
     ),
     "desktop_browser": ToolMetadata(
         capability="exec",
-        read_only_operations=frozenset(
-            {"start", "snapshot", "read", "find", "wait", "tabs", "switch_tab", "login_handoff"}
-        ),
+        # Read-only here means a pure observation of the browser: the
+        # call changes no browser state. ``start`` launches the browser,
+        # ``switch_tab`` moves the visible page (bring_to_front), and
+        # ``login_handoff`` closes the headless session, reopens the same
+        # profile headed and opens the login page — all state-changing
+        # (DOT [FINDING] P1 follow-up, E05-T03). A later observation on
+        # the same page can verify them; an unconfirmed one fails closed.
+        read_only_operations=frozenset({"snapshot", "read", "find", "wait", "tabs"}),
         description=(
             "Semantic Playwright browser automation using DOM/accessibility selectors. Use this "
             "before visual GUI for web pages. Supports tabs, navigation, accessible snapshots, "

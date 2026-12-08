@@ -299,6 +299,105 @@ def test_desktop_observations_unknown_call_fails_closed() -> None:
     assert unconfirmed_open.error == "desktop_result_verification_required:desktop_open"
 
 
+def test_unconfirmed_browser_setup_operations_fail_closed() -> None:
+    # DOT [FINDING] P1 follow-up: start/switch_tab/login_handoff are
+    # state-changing, so an unconfirmed one fails the desktop channel
+    # instead of returning None (no read-only run, no DONE).
+    verifier = VerifierRuntime()
+    login_resume = ToolResult.success(
+        {
+            "operation": "login_handoff",
+            "page_id": "page-1",
+            "url": "https://example.test/login",
+            "login_verified": False,
+            "user_returned_control": True,
+        }
+    )
+    cases: list[tuple[dict[str, JSONValue], ToolResult]] = [
+        ({"operation": "start"}, ToolResult.success({"operation": "start", "pages": []})),
+        (
+            {"operation": "switch_tab", "page_id": "page-1"},
+            ToolResult.success(
+                {"operation": "switch_tab", "page_id": "page-1", "url": "https://example.test/"}
+            ),
+        ),
+        (
+            {"operation": "login_handoff", "url": "https://example.test/login"},
+            login_resume,
+        ),
+    ]
+    for args, result in cases:
+        unconfirmed = verifier.verify_desktop_observations([("desktop_browser", args, result)])
+        assert unconfirmed is not None
+        assert unconfirmed.status is VerificationStatus.FAILED
+        assert unconfirmed.error == "desktop_result_verification_required:desktop_browser"
+
+
+def test_switch_tab_with_later_snapshot_verifies() -> None:
+    # The reclassified operations are verifiable, not always-failing: a
+    # later observation of the same page confirms the tab switch.
+    verifier = VerifierRuntime()
+    verified = verifier.verify_desktop_observations(
+        [
+            (
+                "desktop_browser",
+                {"operation": "switch_tab", "page_id": "page-1"},
+                ToolResult.success(
+                    {"operation": "switch_tab", "page_id": "page-1", "url": "https://example.test/"}
+                ),
+            ),
+            (
+                "desktop_browser",
+                {"operation": "snapshot", "page_id": "page-1"},
+                ToolResult.success(
+                    {"operation": "snapshot", "page_id": "page-1", "url": "https://example.test/"}
+                ),
+            ),
+        ]
+    )
+    assert verified is not None
+    assert verified.status is VerificationStatus.PASSED
+
+
+def test_login_handoff_with_later_snapshot_verifies_browser_effect_only() -> None:
+    # A later snapshot of the same page confirms the handoff's browser
+    # effect (the login page is open and observable) — it does NOT prove
+    # the user logged in: the tool result itself says login_verified is
+    # False, and judging the login stays with the model inspecting the
+    # snapshot.
+    verifier = VerifierRuntime()
+    verified = verifier.verify_desktop_observations(
+        [
+            (
+                "desktop_browser",
+                {"operation": "login_handoff", "url": "https://example.test/login"},
+                ToolResult.success(
+                    {
+                        "operation": "login_handoff",
+                        "page_id": "page-1",
+                        "url": "https://example.test/login",
+                        "login_verified": False,
+                        "user_returned_control": True,
+                    }
+                ),
+            ),
+            (
+                "desktop_browser",
+                {"operation": "snapshot", "page_id": "page-1"},
+                ToolResult.success(
+                    {
+                        "operation": "snapshot",
+                        "page_id": "page-1",
+                        "url": "https://example.test/login",
+                    }
+                ),
+            ),
+        ]
+    )
+    assert verified is not None
+    assert verified.status is VerificationStatus.PASSED
+
+
 @pytest.mark.parametrize(
     ("name", "args", "expected"),
     [
@@ -307,13 +406,23 @@ def test_desktop_observations_unknown_call_fails_closed() -> None:
         ("desktop_browser", {"operation": "snapshot"}, "read_only"),
         ("desktop_browser", {"operation": "find"}, "read_only"),
         ("desktop_browser", {"operation": "read"}, "read_only"),
-        ("desktop_browser", {"operation": "start"}, "read_only"),
+        ("desktop_browser", {"operation": "tabs"}, "read_only"),
+        ("desktop_browser", {"operation": "wait"}, "read_only"),
         ("desktop_file_read", {"path": "/tmp/x"}, "read_only"),
         ("desktop_file_search", {"root": "/tmp"}, "read_only"),
         ("desktop_system_info", {"operation": "summary"}, "read_only"),
         ("desktop_verify", {"check": "path_exists"}, "read_only"),
         ("desktop_gui", {"operation": "observe"}, "read_only"),
         ("desktop_gui", {"operation": "screenshot"}, "read_only"),
+        ("desktop_gui", {"operation": "capabilities"}, "read_only"),
+        ("desktop_gui", {"operation": "windows"}, "read_only"),
+        ("desktop_gui", {"operation": "active_window"}, "read_only"),
+        ("desktop_process", {"operation": "find"}, "read_only"),
+        ("desktop_process", {"operation": "inspect"}, "read_only"),
+        ("desktop_process", {"operation": "status"}, "read_only"),
+        ("desktop_process", {"operation": "wait"}, "read_only"),
+        ("desktop_systemd", {"operation": "logs"}, "read_only"),
+        ("desktop_package", {"operation": "query"}, "read_only"),
         ("desktop_session", {"operation": "capabilities"}, "read_only"),
         ("desktop_process", {"operation": "list"}, "read_only"),
         ("desktop_systemd", {"operation": "status"}, "read_only"),
@@ -329,6 +438,12 @@ def test_desktop_observations_unknown_call_fails_closed() -> None:
         ("desktop_open", {"target": "https://example.test/"}, "state_changing"),
         ("desktop_browser", {"operation": "click"}, "state_changing"),
         ("desktop_browser", {"operation": "navigate"}, "state_changing"),
+        # DOT [FINDING] P1 follow-up: browser setup/handoff operations
+        # change browser state (start launches it, switch_tab moves the
+        # visible page, login_handoff reopens the profile headed).
+        ("desktop_browser", {"operation": "start"}, "state_changing"),
+        ("desktop_browser", {"operation": "switch_tab"}, "state_changing"),
+        ("desktop_browser", {"operation": "login_handoff"}, "state_changing"),
         ("desktop_gui", {"operation": "click"}, "state_changing"),
         ("desktop_gui", {"operation": "type"}, "state_changing"),
         ("desktop_session", {"operation": "lock"}, "state_changing"),
