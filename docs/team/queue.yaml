@@ -1,5 +1,5 @@
 version: 2
-revision: 36
+revision: 37
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -59,20 +59,23 @@ tickets:
   evidence: null
   claim: null
   blocker:
-    reason: 'HEAD 732c238: CI x2 SUCCESS, независимый review на этом SHA есть (Gemini 00:19Z) с двумя
-      high-finding в host_bridge/daemon.py: :848 ветка has_profiles при stop_run() is None не пишет поле
-      desktop и effect.desktop_stopped (расходится с no-profiles веткой, где «нечего останавливать» =
-      stopped: True); :980 host.desktop.health отказывает desktop_unavailable при недоступном observe,
-      хотя health — диагностика блокеров. Greptile :793 и :2428 — часть выбора TTL (TD request 7500761541,
-      вариант B закрывает оба) и в текущий fix-pass не входят.'
-    gate: 'новый HEAD, закрывающий :848 и :980 кодом с регрессионными тестами, затем CI x2 и один независимый
-      review на точном опубликованном SHA, make git-check, fast-forward. Отдельно и до merge: решение
-      TD по TTL (7500761541) и закрытие :793/:2428 выбранным вариантом. Гейты распоряжения Owner 7490302299
-      остаются обязательными и зелёным CI не заменяются: Gate 2 (session-split, post-grant revalidation,
-      indicator до первого эффекта, закрытие сессии на всех исходах, fail-closed), Gate 3 (единая политика
-      публикации кадра, доказанный capture scope), PD-002, A14 — live только после свежего согласия Owner.'
-    unblock: Muse закрывает :848 и :980; TD выбирает вариант TTL, после чего Muse закрывает :793/:2428
-      тем же механизмом; затем review на зелёном HEAD и интеграция
+    reason: 'HEAD 732c238: CI x2 SUCCESS. Независимая проверка Buffy на этом SHA (не по тексту reviewer-а)
+      подтвердила два high-finding в host_bridge/daemon.py: :820-850 — при stop_run() is None ветка has_profiles
+      не пишет ни result.desktop, ни effect.desktop_stopped, тогда как ветка без profiles в той же ситуации
+      отдаёт desktop.stopped=true (поведение STOP зависит от наличия profiles); :980 — host.desktop.health
+      не входит в DESKTOP_CONTROL_CAPABILITIES и попадает в elif not observe_available, получая desktop_unavailable,
+      что противоречит собственному комментарию :960-966 (health — диагностика блокера и должен оставаться
+      usable). Greptile :793/:2428 = выбор TTL для неподтверждённого kill: STOPPED_RUN_MARK_TTL_S=600
+      (host_bridge/desktop.py:231) и BACKEND_IDLE_TTL_S=600 (:299); TD-запрос 7500761541 (варианты A/B/C),
+      в fix-pass не входит.'
+    gate: 'Новый HEAD Muse по :848-семантике и :980 с регрессионными тестами на механизм, затем CI x2
+      и один независимый review на точном опубликованном SHA, make git-check, fast-forward. До merge также
+      решение TD по TTL (7500761541) и закрытие :793/:2428 выбранным вариантом. Гейты распоряжения Owner
+      7490302299 остаются обязательными: Gate 2 (session-split, post-grant revalidation, indicator до
+      первого эффекта, закрытие сессии на всех исходах, fail-closed), Gate 3 (единая политика публикации
+      кадра, доказанный capture scope), PD-002, A14 — live только после свежего согласия Owner.'
+    unblock: Muse закрывает :848-семантику и :980; TD выбирает вариант TTL, после чего Muse закрывает
+      :793/:2428 тем же механизмом; затем review на зелёном HEAD и интеграция (интегратор — Muse или Buffy).
     owner: muse
   audit:
     state: none
@@ -85,7 +88,7 @@ tickets:
     открыты. PD-002/A14 закрыты Owner; техническая работа live не ждёт. Промежуточные HEAD и CI ведутся
     в PR #213, не в очереди (TD correction rev20).'
   updated_by: buffy
-  updated_at: '2026-12-08T01:04:06.486093+00:00'
+  updated_at: '2026-12-08T04:53:26.360243+00:00'
 - id: MERGESTORM-212
   title: 'Fix 2 MergeStorm findings on #212 (mmap_wx truncation, compat platform gate)'
   epic: E03
