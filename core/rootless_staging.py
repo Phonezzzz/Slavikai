@@ -317,10 +317,10 @@ class RootlessStagePool:
             raise WorkspaceUnavailable("bounded staging binding changed")
 
     def release(self, bounded: BoundedStage) -> None:
-        self._release(bounded, expected_state="published")
+        self._release(bounded, expected_states=("published",))
 
     def discard_budget_rejected(self, bounded: BoundedStage) -> None:
-        self._release(bounded, expected_state="settled")
+        self._release(bounded, expected_states=("settled",))
 
     def release_unpublished(self, bounded: BoundedStage) -> None:
         """Освободить settled stage без публикации в workspace.
@@ -328,11 +328,26 @@ class RootlessStagePool:
         Verifier только наблюдает: артефакты проверки (в т.ч. make-выход)
         никогда не пишутся обратно в workspace.
         """
-        self._release(bounded, expected_state="settled")
+        self._release(bounded, expected_states=("settled",))
 
-    def _release(self, bounded: BoundedStage, *, expected_state: str) -> None:
+    def release_unstarted(self, bounded: BoundedStage) -> None:
+        """Освободить stage, в котором не начинался ни один процесс.
+
+        E04-T03 §6: предзапусковой отказ может случиться до ``begin_process``
+        (admission, verify созданного контейнера). Stage остаётся ``fresh``, а
+        ``mark_settled`` требует ``running``, поэтому ни один прежний путь его
+        не освобождал: единственный slot principal оставался занят навсегда.
+        После ``begin_process`` без старта процесса stage в ``running`` — он
+        урегулируется здесь же. Состояния с неразрешённым исходом процесса
+        (``unknown``/``published``) не освобождаются.
+        """
+        if bounded.stage._state == "running":
+            bounded.stage.mark_settled()
+        self._release(bounded, expected_states=("fresh", "settled"))
+
+    def _release(self, bounded: BoundedStage, *, expected_states: tuple[str, ...]) -> None:
         self.check_stage(bounded)
-        if bounded.stage._state != expected_state:
+        if bounded.stage._state not in expected_states:
             raise WorkspaceUnavailable("staging state does not authorize cleanup")
         if not shutil.rmtree.avoids_symlink_attacks:
             raise WorkspaceUnavailable("safe bounded staging cleanup unavailable")

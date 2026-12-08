@@ -70,3 +70,114 @@ def test_plain_host_stage_is_not_a_bounded_execution_backing_store(tmp_path, mon
     monkeypatch.setattr("subprocess.run", forbidden)
     with pytest.raises(WorkspaceUnavailable, match="bounded"):
         profile.create_python_container(stage, "script.py")
+
+
+def _bounded_python_stage(tmp_path):
+    """Stage + pool double, проходящий проверки привязки admission."""
+    from dataclasses import replace
+
+    from core.rootless_staging import BoundedStage
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    (owner.root / "script.py").write_text("print('synthetic')")
+    binding = replace(
+        owner.bind(principal_id="alice", session_id="chat"), environment_revision="profile"
+    )
+    snapshot = owner.capture(binding, limits=WorkspaceLimits(1024, 4096, 20, 8))
+    stage = owner.stage(snapshot)
+    profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "profile", (), ())
+
+    class Pool:
+        def __init__(self):
+            self.profile = profile
+
+        @property
+        def execution_revision(self):
+            return "profile"
+
+        def check_stage(self, bounded):
+            return None
+
+    info = stage.root.stat()
+    bounded = BoundedStage(stage, Pool(), stage.root, stage.root, (info.st_dev, info.st_ino))
+    return profile, bounded
+
+
+def _control_double(calls, *, create_result=None, create_fault=None, remove_code=0):
+    import subprocess
+
+    def control(self, args, *, timeout=15):
+        calls.append(list(args))
+        if args[0] == "create":
+            if create_fault is not None:
+                raise create_fault
+            return subprocess.CompletedProcess(args, 0, create_result or b"", b"")
+        if args[0] == "rm":
+            return subprocess.CompletedProcess(args, remove_code, b"", b"")
+        raise AssertionError(f"unexpected engine call: {args[0]}")
+
+    return control
+
+
+def test_container_identity_fault_removes_the_created_container(tmp_path, monkeypatch):
+    """Create вернул 0, но идентичность непригодна: контейнер существует.
+
+    Прежний код просто отказывал, не удаляя его, — контейнер оставался без
+    владельца и без записи в stage.
+    """
+    profile, bounded = _bounded_python_stage(tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "control",
+        _control_double(calls, create_result=b"short-identity"),
+    )
+
+    with pytest.raises(WorkspaceUnavailable, match="identity"):
+        profile.create_python_container(bounded, "script.py")
+
+    removals = [args for args in calls if args[0] == "rm"]
+    assert len(removals) == 1
+    assert removals[0][-1].startswith("slavikai-workspace-")
+
+
+def test_unconfirmed_container_removal_after_admission_is_a_typed_fault(tmp_path, monkeypatch):
+    """Admission удаляет свой контейнер сам; если удаление не подтверждено,
+    вызывающая сторона обязана узнать это отдельным типом, а не освобождать
+    stage, который остаётся единственной связью с контейнером."""
+    from shared.workspace_binding import WorkspaceAdmissionUnconfirmed
+
+    profile, bounded = _bounded_python_stage(tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "control",
+        _control_double(calls, create_result=b"short-identity", remove_code=1),
+    )
+
+    with pytest.raises(WorkspaceAdmissionUnconfirmed, match="removal"):
+        profile.create_python_container(bounded, "script.py")
+
+
+def test_engine_creation_timeout_is_a_typed_unconfirmed_admission(tmp_path, monkeypatch):
+    """Таймаут engine create не даёт знания, создан ли контейнер."""
+    import subprocess
+
+    from shared.workspace_binding import WorkspaceAdmissionUnconfirmed
+
+    profile, bounded = _bounded_python_stage(tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "control",
+        _control_double(
+            calls, create_fault=subprocess.TimeoutExpired(cmd=["podman", "create"], timeout=15)
+        ),
+    )
+
+    with pytest.raises(WorkspaceAdmissionUnconfirmed, match="unknown"):
+        profile.create_python_container(bounded, "script.py")
+
+    assert [args[0] for args in calls] == ["create"]

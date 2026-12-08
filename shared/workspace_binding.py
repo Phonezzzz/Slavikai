@@ -26,6 +26,17 @@ class WorkspaceFileBudgetExceeded(WorkspaceUnavailable):
     reason_code: ClassVar[str] = "workspace_file_budget_exhausted"
 
 
+class WorkspaceAdmissionUnconfirmed(WorkspaceUnavailable):
+    """Admission мог создать контейнер и не подтвердил его удаление.
+
+    Отличает «engine ничего не создал» от «контейнер мог остаться»: только во
+    втором случае staged snapshot — единственная связь с таким контейнером, и
+    освобождать его нельзя.
+    """
+
+    reason_code: ClassVar[str] = "workspace_unavailable"
+
+
 @dataclass(frozen=True)
 class WorkspaceBinding:
     """Доверенная привязка операции; не часть model tool arguments."""

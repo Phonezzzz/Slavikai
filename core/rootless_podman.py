@@ -14,7 +14,10 @@ from pathlib import Path
 
 from core.managed_workspace import WorkspaceStage
 from core.rootless_staging import BoundedStage
-from shared.workspace_binding import WorkspaceUnavailable
+from shared.workspace_binding import (
+    WorkspaceAdmissionUnconfirmed,
+    WorkspaceUnavailable,
+)
 
 QUALIFIED_PYTHON_IMAGE = "37ccb536022bb36c4570856b55ebfa85bf07827e3c2fa3eba37f0dac62eebc05"
 QUALIFIED_PYTHON_DIGEST = "sha256:623674a14ef93d052bb9b0de4dbf5f28eb578a35263838941cc8aa43213c1487"
@@ -355,6 +358,33 @@ class RootlessPodmanProfile:
             check=False,
         )
 
+    def _admit(self, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+        """Выполнить engine create собственного контейнера.
+
+        Engine может создать контейнер и затем не ответить (timeout или сбой
+        транспорта): такой исход не подтверждает отсутствие контейнера, поэтому
+        вызывающая сторона обязана узнать об этом отдельным типом.
+        """
+        try:
+            return self.control(args)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise WorkspaceAdmissionUnconfirmed(
+                "isolated container creation outcome unknown"
+            ) from None
+
+    def _discard_admitted(self, reference: str) -> bool:
+        """Удалить контейнер, созданный этим же admission.
+
+        ``reference`` — только имя или идентификатор, выданные собственным
+        ``create``; ``--ignore`` терпит уже отсутствующий контейнер. True —
+        removal подтверждён (engine вернул 0 без диагностики), False — нет.
+        """
+        try:
+            result = self.control(["rm", "--force", "--time=1", "--ignore", reference])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0 and not result.stderr
+
     def json_control(self, args: list[str]) -> object:
         result = self.control(args)
         if result.returncode != 0:
@@ -388,7 +418,7 @@ class RootlessPodmanProfile:
             raise WorkspaceUnavailable("workspace stage identity changed")
         name = f"slavikai-workspace-{uuid.uuid4().hex}"
         command = ["python", "--", f"/workspace/{relative.as_posix()}"]
-        result = self.control(
+        result = self._admit(
             [
                 "create",
                 "--name",
@@ -421,10 +451,20 @@ class RootlessPodmanProfile:
         )
         if result.returncode != 0:
             raise WorkspaceUnavailable("isolated container creation failed; execution not started")
-        container_id = result.stdout.strip().decode("ascii")
+        try:
+            container_id = result.stdout.strip().decode("ascii")
+        except UnicodeError:
+            container_id = ""
         if len(container_id) != 64 or any(
             character not in "0123456789abcdef" for character in container_id
         ):
+            # Create вернул успех: контейнер существует, но его идентичность
+            # непригодна. Удаление — по собственному уникальному имени этого
+            # вызова; чужие jobs не затрагиваются.
+            if not self._discard_admitted(name):
+                raise WorkspaceAdmissionUnconfirmed(
+                    "isolated container removal after admission is unconfirmed"
+                ) from None
             raise WorkspaceUnavailable("container identity unavailable; execution not started")
         prepared = PreparedPythonContainer(container_id, name, bounded, command[-1], self.revision)
         try:
@@ -434,7 +474,10 @@ class RootlessPodmanProfile:
             return prepared
         except (OSError, ValueError, subprocess.SubprocessError):
             # Только ID, полученный от собственного успешного create; чужие jobs не затрагиваются.
-            self.control(["rm", "--force", "--time=1", "--ignore", container_id])
+            if not self._discard_admitted(container_id):
+                raise WorkspaceAdmissionUnconfirmed(
+                    "isolated container removal after admission is unconfirmed"
+                ) from None
             raise
 
     def create_command_container(
@@ -471,7 +514,7 @@ class RootlessPodmanProfile:
             raise WorkspaceUnavailable("workspace stage identity changed")
         name = f"slavikai-workspace-{uuid.uuid4().hex}"
         command = list(CANONICAL_CHECK_COMMAND)
-        result = self.control(
+        result = self._admit(
             [
                 "create",
                 "--name",
@@ -504,10 +547,20 @@ class RootlessPodmanProfile:
         )
         if result.returncode != 0:
             raise WorkspaceUnavailable("isolated container creation failed; execution not started")
-        container_id = result.stdout.strip().decode("ascii")
+        try:
+            container_id = result.stdout.strip().decode("ascii")
+        except UnicodeError:
+            container_id = ""
         if len(container_id) != 64 or any(
             character not in "0123456789abcdef" for character in container_id
         ):
+            # Create вернул успех: контейнер существует, но его идентичность
+            # непригодна. Удаление — по собственному уникальному имени этого
+            # вызова; чужие jobs не затрагиваются.
+            if not self._discard_admitted(name):
+                raise WorkspaceAdmissionUnconfirmed(
+                    "isolated container removal after admission is unconfirmed"
+                ) from None
             raise WorkspaceUnavailable("container identity unavailable; execution not started")
         prepared = PreparedCommandContainer(
             container_id, name, bounded, tuple(command), self.command_revision
@@ -519,7 +572,10 @@ class RootlessPodmanProfile:
             return prepared
         except (OSError, ValueError, subprocess.SubprocessError):
             # Только ID, полученный от собственного успешного create; чужие jobs не затрагиваются.
-            self.control(["rm", "--force", "--time=1", "--ignore", container_id])
+            if not self._discard_admitted(container_id):
+                raise WorkspaceAdmissionUnconfirmed(
+                    "isolated container removal after admission is unconfirmed"
+                ) from None
             raise
 
     def verify_created(self, prepared: PreparedPythonContainer) -> None:

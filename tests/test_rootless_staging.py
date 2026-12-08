@@ -85,3 +85,71 @@ def test_pool_close_retains_live_allocation_without_requesting_unmount(tmp_path)
     pool.close()
     process.stdin.write.assert_not_called()
     process.wait.assert_not_called()
+
+
+def _bounded_stage_at(directory, state):
+    """Stage без реального pool: пригоден только для проверки state-gate."""
+    from core.managed_workspace import WorkspaceStage
+    from core.rootless_staging import BoundedStage
+    from shared.workspace_binding import WorkspaceBinding
+
+    directory.mkdir(parents=True)
+    root = directory / "stage"
+    root.mkdir()
+    binding = WorkspaceBinding("workspace", "alice", "chat", "revision", "environment")
+    stage = WorkspaceStage(
+        root,
+        binding,
+        (0, 0),
+    )
+    if state == "running":
+        stage.begin_process()
+    elif state != "fresh":
+        object.__setattr__(stage, "_state", state)
+    info = root.stat()
+    return BoundedStage(stage, None, root, root, (info.st_dev, info.st_ino))
+
+
+def test_release_unstarted_settles_fresh_and_running_stages_only(tmp_path, monkeypatch):
+    """E04-T03 §6: предзапусковой отказ оставляет stage в ``fresh``.
+
+    ``mark_settled`` требует ``running``, поэтому прежний путь освобождения
+    отказывал на fresh stage, и единственный slot principal оставался занят.
+    ``release_unstarted`` урегулирует fresh и running-без-процесса, но не
+    состояния с неразрешённым исходом процесса.
+    """
+    from types import SimpleNamespace
+
+    from core.rootless_staging import RootlessStagePool, StagingLimits
+
+    pool = RootlessStagePool(SimpleNamespace(state_root=tmp_path), StagingLimits(4096, 32, 1))
+    seen = []
+    monkeypatch.setattr(RootlessStagePool, "check_stage", lambda self, bounded: None)
+    monkeypatch.setattr(
+        RootlessStagePool,
+        "_release",
+        lambda self, bounded, *, expected_states: seen.append(
+            (bounded.stage._state, expected_states)
+        ),
+    )
+
+    fresh = _bounded_stage_at(tmp_path / "fresh", "fresh")
+    pool.release_unstarted(fresh)
+    running = _bounded_stage_at(tmp_path / "running", "running")
+    pool.release_unstarted(running)
+
+    assert seen == [("fresh", ("fresh", "settled")), ("settled", ("fresh", "settled"))]
+    assert running.stage._state == "settled"
+
+
+def test_release_unstarted_refuses_a_stage_with_an_unresolved_outcome(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from core.rootless_staging import RootlessStagePool, StagingLimits
+    from shared.workspace_binding import WorkspaceUnavailable
+
+    pool = RootlessStagePool(SimpleNamespace(state_root=tmp_path), StagingLimits(4096, 32, 1))
+    monkeypatch.setattr(RootlessStagePool, "check_stage", lambda self, bounded: None)
+    unknown = _bounded_stage_at(tmp_path / "unknown", "unknown")
+    with pytest.raises(WorkspaceUnavailable, match="does not authorize"):
+        pool.release_unstarted(unknown)

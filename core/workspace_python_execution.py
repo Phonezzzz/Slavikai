@@ -12,7 +12,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
-from core.managed_workspace import ManagedWorkspace, WorkspaceLimits, WorkspaceSnapshot
+from core.managed_workspace import (
+    ManagedWorkspace,
+    WorkspaceLimits,
+    WorkspaceSnapshot,
+    WorkspaceStage,
+)
 from core.rootless_podman import (
     CANONICAL_CHECK_COMMAND,
     PreparedContainer,
@@ -29,6 +34,7 @@ from shared.tool_capture import (
     WorkspacePublicationEvidence,
 )
 from shared.workspace_binding import (
+    WorkspaceAdmissionUnconfirmed,
     WorkspaceBinding,
     WorkspaceConflict,
     WorkspaceCriterionChanged,
@@ -237,18 +243,22 @@ class _IsolatedRunner:
             raise WorkspaceUnavailable("bounded staging environment unavailable")
         return pool.execution_revision
 
-    def _release_unstarted_stage(self, pool: RootlessStagePool, bounded: BoundedStage) -> bool:
+    def _release_unstarted_stage(self, bounded: BoundedStage) -> bool:
         """Освободить stage, в котором не запускалось ни одного процесса.
 
         E04-T03 §6: такой stage — копия среды, где ничего не происходило; его
         удержание занимает staging slot principal без механизма восстановления.
-        Возвращает False, если освобождение не удалось — тогда вызывающий
-        обязан сообщить retained, а не выдумывать «чисто».
+        Отказ может случиться и до ``begin_process`` (admission, verify
+        контейнера), поэтому освобождение state-aware: ``fresh`` и ``running``
+        без процесса урегулирует сам pool. Возвращает False, если освобождение
+        не удалось — тогда вызывающий обязан сообщить retained, а не выдумывать
+        «чисто».
         """
         try:
-            bounded.stage.mark_settled()
-            pool.check_stage(bounded)
-            pool.release_unpublished(bounded)
+            pool = self.staging_pool
+            if pool is None or pool.profile is not self.profile:
+                return False
+            pool.release_unstarted(bounded)
         except (OSError, WorkspaceUnavailable):
             logger.warning(
                 "Staging slot release after an unstarted refusal did not complete",
@@ -275,7 +285,8 @@ class _IsolatedRunner:
     ) -> WorkspacePythonOutcome:
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("process timeout must be finite and positive")
-        stage = None
+        stage: WorkspaceStage | None = None
+        bounded: BoundedStage | None = None
         try:
             snapshot = self.workspace.capture(binding, limits=self.limits)
             pool = self.staging_pool
@@ -292,6 +303,20 @@ class _IsolatedRunner:
             stage = bounded.stage
             prepared = admit(snapshot, bounded)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            refusal_publication: Literal["none", "retained"] = "none"
+            retained_stage: Path | None = None
+            if stage is not None and bounded is not None:
+                if isinstance(exc, WorkspaceAdmissionUnconfirmed):
+                    # E04-T03 §6: admission мог создать контейнер и не смог
+                    # подтвердить его удаление — stage остаётся единственной
+                    # связью с ним, поэтому он удерживается для review.
+                    try:
+                        stage.mark_unknown()
+                    except WorkspaceUnavailable:
+                        pass
+                    refusal_publication, retained_stage = "retained", stage.root
+                elif not self._release_unstarted_stage(bounded):
+                    refusal_publication, retained_stage = "retained", stage.root
             return WorkspacePythonOutcome(
                 "conflict" if isinstance(exc, WorkspaceConflict) else "unavailable",
                 b"",
@@ -301,11 +326,12 @@ class _IsolatedRunner:
                 exc.reason_code
                 if isinstance(exc, WorkspaceUnavailable)
                 else "workspace_unavailable",
-                "none" if stage is None else "retained",
-                None if stage is None else stage.root,
+                refusal_publication,
+                retained_stage,
             )
 
         attached = _AttachedCapture(b"", b"", None, "workspace_transport_unknown")
+        fault: ToolCaptureFault | None = None
         child_exit: int | None = None
         reason: str | None = None
         start_attempted = False
@@ -355,8 +381,8 @@ class _IsolatedRunner:
                     capture.observed_child_exit = child_exit
             if child_exit is None and reason is None:
                 reason = "workspace_transport_unknown"
-        except ToolCaptureFault:
-            raise
+        except ToolCaptureFault as exc:
+            fault = exc
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             reason = (
                 exc.reason_code
@@ -381,8 +407,23 @@ class _IsolatedRunner:
             # handle to a container that may still exist.
             # (Codex finding on 3bdf8663, P1.)
             release_unstarted = removed and (spawn_failed or not start_attempted)
-            if not release_unstarted and (not removed or reason is not None or child_exit is None):
+            if (
+                fault is None
+                and not release_unstarted
+                and (not removed or reason is not None or child_exit is None)
+            ):
                 stage.mark_unknown()
+        if fault is not None:
+            # E04-T03 §6: исключение capture не описывается outcome, поэтому
+            # stage никто не урегулирует, кроме этого места. Незапустившийся
+            # stage освобождается (процесса не было, контейнер удалён), а
+            # запущенный удерживается как started-unknown.
+            if not (release_unstarted and self._release_unstarted_stage(bounded)):
+                try:
+                    stage.mark_unknown()
+                except WorkspaceUnavailable:
+                    pass
+            raise fault
         if release_unstarted:
             # E04-T03 §6: the container is gone and no process ever ran, so
             # there is no environment for an operator to review. Retaining the
@@ -390,7 +431,7 @@ class _IsolatedRunner:
             # ('principal has active or retained staging',
             # core/rootless_staging.py:283) while the refusal named no way to
             # clear it.
-            if self._release_unstarted_stage(pool, bounded):
+            if self._release_unstarted_stage(bounded):
                 reason_code = (
                     "sandbox_execution_unavailable"
                     if spawn_failed

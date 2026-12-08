@@ -731,7 +731,7 @@ def test_failed_spawn_releases_the_staged_snapshot_instead_of_blocking_the_princ
         def check_stage(self, bounded):
             return None
 
-        def release_unpublished(self, bounded):
+        def release_unstarted(self, bounded):
             if bounded.operation_root not in self.allocations:
                 raise WorkspaceUnavailable("bounded staging ownership unavailable")
             self.allocations.discard(bounded.operation_root)
@@ -817,7 +817,7 @@ def test_failed_spawn_keeps_the_stage_when_container_removal_is_unconfirmed(tmp_
         def check_stage(self, bounded):
             return None
 
-        def release_unpublished(self, bounded):
+        def release_unstarted(self, bounded):
             if bounded.operation_root not in self.allocations:
                 raise WorkspaceUnavailable("bounded staging ownership unavailable")
             self.allocations.discard(bounded.operation_root)
@@ -905,7 +905,7 @@ def test_prelaunch_admission_fault_releases_the_staged_snapshot(tmp_path, monkey
                 raise WorkspaceUnavailable("bounded staging binding changed")
             return None
 
-        def release_unpublished(self, bounded):
+        def release_unstarted(self, bounded):
             if bounded.operation_root not in self.allocations:
                 raise WorkspaceUnavailable("bounded staging ownership unavailable")
             self.allocations.discard(bounded.operation_root)
@@ -1005,3 +1005,233 @@ def test_process_spawn_failure_is_a_typed_refusal_not_an_unknown_outcome(tmp_pat
     assert result.stdout == result.stderr == b""
     assert removed == ["synthetic-cid"]
     assert (owner.root / "script.py").read_text() == "print('original')"
+
+
+def _single_slot_staging(profile):
+    """Staging-pool contract double: one live allocation per principal.
+
+    ``release_unstarted`` освобождает stage, в котором не начинался процесс, и
+    отказывается от состояния с неразрешённым исходом процесса.
+    """
+    from pathlib import Path
+
+    from core.rootless_staging import BoundedStage
+    from shared.workspace_binding import WorkspaceConflict, WorkspaceUnavailable
+
+    class SingleSlotStaging:
+        def __init__(self):
+            self.profile = profile
+            self.allocations: set[Path] = set()
+            self.released: list[Path] = []
+            self.bounded: BoundedStage | None = None
+
+        @property
+        def execution_revision(self):
+            return "synthetic-bounded-environment"
+
+        def prepare(self, workspace, snapshot):
+            if self.allocations:
+                raise WorkspaceConflict("principal has active or retained staging")
+            stage = workspace.stage(snapshot)
+            info = stage.root.stat()
+            bounded = BoundedStage(stage, self, stage.root, stage.root, (info.st_dev, info.st_ino))
+            self.allocations.add(bounded.operation_root)
+            self.bounded = bounded
+            return bounded
+
+        def check_stage(self, bounded):
+            return None
+
+        def release_unstarted(self, bounded):
+            if bounded.stage._state not in {"fresh", "running", "settled"}:
+                raise WorkspaceUnavailable("staging state does not authorize cleanup")
+            if bounded.operation_root not in self.allocations:
+                raise WorkspaceUnavailable("bounded staging ownership unavailable")
+            self.allocations.discard(bounded.operation_root)
+            self.released.append(bounded.operation_root)
+
+    return SingleSlotStaging()
+
+
+def _python_execution_case(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    (owner.root / "script.py").write_text("print('original')")
+    binding = replace(
+        owner.bind(principal_id="alice", session_id="chat-a"),
+        environment_revision="synthetic-bounded-environment",
+    )
+    profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
+    pool = _single_slot_staging(profile)
+    executor = RootlessPythonExecutor(
+        profile, owner, WorkspaceLimits(1024, 4096, 20, 8), max_output_bytes=1024, staging_pool=pool
+    )
+    return owner, binding, profile, pool, executor
+
+
+def test_admission_refusal_releases_the_fresh_stage_instead_of_blocking_the_principal(
+    tmp_path, monkeypatch
+):
+    """E04-T03 §6: admission может отказать уже после pool.prepare.
+
+    ``create_*_container`` до обращения к engine проверяет вход, а engine может
+    отказать в создании; контейнера после такого отказа нет. Stage при этом
+    остаётся ``fresh``: ``mark_settled`` требует ``running``, поэтому ни один
+    путь его не освобождал и предзапусковой отказ навсегда занимал
+    единственный slot principal ('principal has active or retained staging').
+    """
+    from shared.workspace_binding import WorkspaceUnavailable
+
+    owner, binding, profile, pool, executor = _python_execution_case(tmp_path, monkeypatch)
+    admissions: list[str] = []
+
+    def create(self, bounded, script):
+        admissions.append(script)
+        raise WorkspaceUnavailable("isolated container creation failed; execution not started")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
+    monkeypatch.setattr(
+        "subprocess.Popen", lambda *args, **kwargs: pytest.fail("nothing may start")
+    )
+
+    outcome = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert outcome.state == "unavailable"
+    assert outcome.reason_code == "workspace_unavailable"
+    assert outcome.execution_started is False
+    assert outcome.publication == "none"
+    assert outcome.retained_stage is None
+    assert pool.released and not pool.allocations
+
+    second = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert second.reason_code == "workspace_unavailable"
+    assert admissions == ["script.py", "script.py"]
+    assert (owner.root / "script.py").read_text() == "print('original')"
+
+
+def test_unconfirmed_container_removal_after_admission_keeps_the_stage_for_review(
+    tmp_path, monkeypatch
+):
+    """Наоборот: если admission создал контейнер и не смог его удалить, stage —
+    единственная связь с ним. Отказ обязан удержать его и сказать ``retained``,
+    а не выдавать освобождённый slot за подтверждённый.
+    """
+    from shared.workspace_binding import WorkspaceAdmissionUnconfirmed
+
+    owner, binding, profile, pool, executor = _python_execution_case(tmp_path, monkeypatch)
+
+    def create(self, bounded, script):
+        raise WorkspaceAdmissionUnconfirmed(
+            "isolated container removal after admission is unconfirmed"
+        )
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
+    monkeypatch.setattr(
+        "subprocess.Popen", lambda *args, **kwargs: pytest.fail("nothing may start")
+    )
+
+    outcome = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert outcome.state == "unavailable"
+    assert outcome.reason_code == "workspace_unavailable"
+    assert outcome.execution_started is False
+    assert outcome.publication == "retained"
+    assert outcome.retained_stage is not None
+    assert pool.released == []
+    assert pool.allocations
+    assert pool.bounded is not None and pool.bounded.stage._state == "unknown"
+
+
+def test_failed_container_verification_releases_the_fresh_stage(tmp_path, monkeypatch):
+    """Verify созданного контейнера выполняется до ``begin_process``.
+
+    Отказ на этой проверке оставляет stage ``fresh``; контейнер к этому моменту
+    удалён (admission удаляет его сам), поэтому удерживать копию среды, где
+    ничего не запускалось, нечем оправдать.
+    """
+    from core.rootless_podman import PreparedPythonContainer
+    from shared.workspace_binding import WorkspaceUnavailable
+
+    owner, binding, profile, pool, executor = _python_execution_case(tmp_path, monkeypatch)
+
+    def create(self, bounded, script):
+        return PreparedPythonContainer(
+            "synthetic-cid", "synthetic-own", bounded, script, "revision"
+        )
+
+    def verify(self, prepared):
+        raise WorkspaceUnavailable("effective container differs from qualified profile")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
+    monkeypatch.setattr(RootlessPodmanProfile, "verify_created", verify)
+    monkeypatch.setattr(RootlessPodmanProfile, "remove_owned", lambda *args: True)
+    monkeypatch.setattr(
+        "subprocess.Popen", lambda *args, **kwargs: pytest.fail("nothing may start")
+    )
+
+    outcome = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert outcome.state == "unavailable"
+    assert outcome.reason_code == "workspace_unavailable"
+    assert outcome.execution_started is False
+    assert outcome.publication == "none"
+    assert outcome.retained_stage is None
+    assert pool.released and not pool.allocations
+
+
+def test_capture_intent_fault_after_begin_process_settles_the_stage(tmp_path, monkeypatch):
+    """Исключение capture не описывается outcome, но stage всё равно обязан быть
+    урегулирован: иначе он остаётся в ``running`` с занятым slot, и следующий
+    запуск principal падает на 'principal has active or retained staging'.
+    """
+    from core.rootless_podman import PreparedPythonContainer
+    from core.task_run_storage import TaskRunStore
+    from shared.task_run import RunScope, RunState, TransitionAuthority
+    from shared.tool_capture import CaptureBinding, ToolCaptureContext, ToolCaptureFault
+
+    owner, binding, profile, pool, executor = _python_execution_case(tmp_path, monkeypatch)
+
+    def create(self, bounded, script):
+        return PreparedPythonContainer(
+            "synthetic-cid", "synthetic-own", bounded, script, "revision"
+        )
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
+    monkeypatch.setattr(RootlessPodmanProfile, "verify_created", lambda *args: None)
+    monkeypatch.setattr(RootlessPodmanProfile, "remove_owned", lambda *args: True)
+    monkeypatch.setattr(
+        "subprocess.Popen", lambda *args, **kwargs: pytest.fail("intent failure must prevent start")
+    )
+    store = TaskRunStore(tmp_path / "runs.db")
+    scope = RunScope("alice", "chat-a")
+    admitted = store.admit(
+        scope, request_key="key", goal="synthetic", mode="auto", request_fingerprint="e" * 64
+    )
+    run = store.transition(
+        scope,
+        admitted.task_run_id,
+        expected_version=0,
+        state=RunState.RUNNING,
+        authority=TransitionAuthority.RUNTIME,
+        reason_code="started",
+    )
+
+    def fail_intent(*args, **kwargs):
+        raise OSError("synthetic intent write fault")
+
+    monkeypatch.setattr(store, "begin_tool_operation", fail_intent)
+
+    with pytest.raises(ToolCaptureFault, match="intent"):
+        executor.execute_python(
+            binding,
+            "script.py",
+            timeout=3,
+            capture=ToolCaptureContext(CaptureBinding(store, run), "label"),
+        )
+
+    assert pool.released and not pool.allocations
