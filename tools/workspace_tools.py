@@ -72,6 +72,8 @@ MAX_CHILDREN_PER_DIR = 300  # max visible children returned per directory by lis
 MAX_DIR_ENTRIES = 1_000  # max entries enumerated from one directory per list/search scan
 MAX_SEARCH_BYTES = 10_000_000  # 10 MB of file content read per search
 
+_O_PATH = getattr(os, "O_PATH", None)  # Linux-only: absent on macOS.
+
 
 def get_workspace_root() -> Path:
     return _workspace_root_current.get() or WORKSPACE_ROOT
@@ -231,6 +233,26 @@ def _rename_noreplace(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name:
         != 0
     ):
         raise OSError(ctypes.get_errno(), "atomic no-overwrite rename failed")
+
+
+def _open_pinned_component(part: str, *, dir_fd: int) -> int:
+    """Open one path component as a pinned directory fd.
+
+    ``O_PATH`` + ``O_NOFOLLOW`` opens the component itself without
+    following it and without requiring read permission on it — the
+    pinned walk depends on that. ``O_PATH`` is Linux-only: on a
+    platform without it (macOS) the walk cannot be performed safely,
+    so the operation is refused with ``ENOSYS`` instead of crashing
+    with ``AttributeError`` or degrading to a weaker open (Gemini
+    medium, PR #234; same fail-closed discipline as the ``renameat2``
+    refusal, §12 п. 15).
+    """
+    if _O_PATH is None:
+        raise OSError(
+            errno.ENOSYS,
+            "O_PATH is not supported on this platform: pinned directory walk unavailable",
+        )
+    return os.open(part, _O_PATH | os.O_NOFOLLOW, dir_fd=dir_fd)
 
 
 class _PinnedWorkspace:
@@ -585,7 +607,7 @@ class _PinnedWorkspace:
             # is required (Greptile P2, PR #234). O_NOFOLLOW keeps a
             # symlink from being followed silently; a link is detected
             # by fstat below and resolved by _mkdir_follow_link.
-            fd = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent_fd)
+            fd = _open_pinned_component(part, dir_fd=parent_fd)
         except FileNotFoundError:
             # Missing component: create it relative to the pinned parent
             # fd, then open it. A concurrent creator wins the race:
@@ -603,7 +625,7 @@ class _PinnedWorkspace:
                 # FINDING 22:11).
                 created.append(parent_rel / part)
             try:
-                fd = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent_fd)
+                fd = _open_pinned_component(part, dir_fd=parent_fd)
             except OSError as exc:
                 return self._mkdir_follow_link(
                     part, parent_fd, parent_rel, rest, depth, exc, created=created
@@ -944,7 +966,7 @@ class _PinnedWorkspace:
             # no longer refuses an operation under it. O_PATH + O_NOFOLLOW
             # opens a symlink itself instead of refusing it, so a link is
             # detected by fstat below and resolved the same way.
-            fd = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent_fd)
+            fd = _open_pinned_component(part, dir_fd=parent_fd)
             mode = os.fstat(fd).st_mode
             if stat.S_ISLNK(mode):
                 os.close(fd)

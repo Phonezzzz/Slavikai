@@ -2700,6 +2700,56 @@ def test_rename_noreplace_cdll_failure_is_enosys(monkeypatch, tmp_path: Path) ->
     assert excinfo.value.errno == errno.ENOSYS
 
 
+def test_pinned_traverse_refuses_enosys_without_o_path(monkeypatch, tmp_path: Path) -> None:
+    # Gemini medium (PR #234): os.O_PATH is Linux-only; on macOS the
+    # pinned traverse open raised AttributeError instead of refusing.
+    # The traverse walk is open_parent (the read walk opens parents with
+    # O_RDONLY, not O_PATH); the write path reaches it for every parent.
+    from tools import workspace_tools as wt
+    from tools.workspace_tools import _PinnedWorkspace
+
+    workspace, _access = _make_workspace(tmp_path)
+    (workspace.root / "sub").mkdir()
+    monkeypatch.setattr(wt, "_O_PATH", None, raising=False)
+    with _PinnedWorkspace(workspace.root) as pinned:
+        with pytest.raises(OSError) as excinfo:
+            pinned.open_parent(Path("sub"))
+    assert excinfo.value.errno == errno.ENOSYS
+
+
+def test_pinned_mkdir_walk_refuses_enosys_without_o_path(monkeypatch, tmp_path: Path) -> None:
+    # Same class, mkdir walk: parent creation opens each component with
+    # O_PATH, so it must refuse the same way — and create nothing.
+    from tools import workspace_tools as wt
+    from tools.workspace_tools import _PinnedWorkspace
+
+    workspace, _access = _make_workspace(tmp_path)
+    monkeypatch.setattr(wt, "_O_PATH", None, raising=False)
+    with _PinnedWorkspace(workspace.root) as pinned:
+        with pytest.raises(OSError) as excinfo:
+            pinned.ensure_parent_dirs(Path("new/note.txt"))
+    assert excinfo.value.errno == errno.ENOSYS
+    assert not (workspace.root / "new").exists()
+
+
+def test_open_pinned_component_opens_directory(tmp_path: Path) -> None:
+    # Guard: on a platform with O_PATH the helper still opens a real
+    # directory fd (the happy path the two refusal tests disable).
+    import stat
+
+    from tools import workspace_tools as wt
+    from tools.workspace_tools import _PinnedWorkspace
+
+    workspace, _access = _make_workspace(tmp_path)
+    (workspace.root / "sub").mkdir()
+    with _PinnedWorkspace(workspace.root) as pinned:
+        fd = wt._open_pinned_component("sub", dir_fd=pinned.fd)
+        try:
+            assert stat.S_ISDIR(os.fstat(fd).st_mode)
+        finally:
+            os.close(fd)
+
+
 def test_search_dir_enumeration_cap_truncates(monkeypatch, tmp_path: Path) -> None:
     # DOT FINDING (PR #234 remainder, 12th fix-pass): search collected and
     # sorted every name in a directory before the traversal budgets
