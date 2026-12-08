@@ -2732,6 +2732,7 @@ def test_pinned_mkdir_walk_refuses_enosys_without_o_path(monkeypatch, tmp_path: 
     assert not (workspace.root / "new").exists()
 
 
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="O_PATH is Linux-only")
 def test_open_pinned_component_opens_directory(tmp_path: Path) -> None:
     # Guard: on a platform with O_PATH the helper still opens a real
     # directory fd (the happy path the two refusal tests disable).
