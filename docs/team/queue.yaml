@@ -1,5 +1,5 @@
 version: 2
-revision: 46
+revision: 47
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -291,9 +291,12 @@ tickets:
     #262 06639ede3b548a83ae078b9a9db7eef6e81a50bf stage settlement: release_unstarted, admission unconfirmed,
     settlement на ToolCaptureFault
 
-    Тикет остаётся in_review: close не выполнялся, DONE не присвоен, S5 не принят.'
+    Тикет остаётся in_review: close не выполнялся, DONE не присвоен, S5 не принят.
+
+    #263 520b3569c7420e1a98cea67e25df22df4fb03c22 retained binding + stop-cause wording (admission operation/container
+    id, class matrix, honest stop wording)'
   updated_by: buffy
-  updated_at: '2026-12-08T11:10:18.936070+00:00'
+  updated_at: '2026-12-08T11:44:24.415311+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
