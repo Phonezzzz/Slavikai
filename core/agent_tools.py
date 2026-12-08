@@ -244,6 +244,9 @@ class AgentToolsMixin:
     runtime_plan_guard_enabled: bool
     runtime_workspace_root: str | None
     last_auto_state: dict[str, JSONValue] | None
+    # The run version the successful restart claim wrote, so the caller can submit
+    # the result on the version it actually holds, not on the pre-claim snapshot.
+    last_resumed_run_version: int | None
     last_approval_source_endpoint: str | None
     last_approval_resume_payload: dict[str, JSONValue] | None
 
@@ -367,6 +370,7 @@ class AgentToolsMixin:
         self.last_plan_summary = None
         self.last_execution_summary = None
         self.last_auto_state = None
+        self.last_resumed_run_version = None
         self.runtime_mode = "ask"
         self.runtime_active_plan = None
         self.runtime_active_task = None
@@ -536,6 +540,7 @@ class AgentToolsMixin:
         own durable state; a foreign, corrupt or unproven pause is refused with
         no effect.
         """
+        self.last_resumed_run_version = None
         if self.runtime_mode != "auto" or self.session_id is None:
             raise ChatApprovalUnavailable("approval_continuation_unavailable")
         scope = RunScope(self.user_id, self.session_id)
@@ -568,6 +573,8 @@ class AgentToolsMixin:
         if not won:
             raise ChatApprovalUnavailable("resume_already_claimed")
         run = store.get(scope, run_id)
+        # The claim's own write: the caller submits the result on this version.
+        self.last_resumed_run_version = run.version
         binding = CaptureBinding(store, run)
         try:
             outcome = self.auto_preset.resume_claimed(

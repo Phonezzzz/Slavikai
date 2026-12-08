@@ -222,3 +222,89 @@ def test_the_http_continue_refuses_a_session_grant_on_a_restarted_run(
     import asyncio
 
     asyncio.run(run())
+
+
+def test_the_http_restart_cycle_runs_on_a_reopened_store(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """One real cycle: recovery, a reopened store, an accepted result."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+    agent = _RealStreamingAgent(
+        brain=_ApprovalBrain(),
+        memory_companion_db_path=str(tmp_path / "companion.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+
+    def _pending_network(request: object) -> ToolResult:
+        executed.append("pending_network")
+        return ToolResult.success({"output": "ok"})
+
+    agent.tool_registry.register(
+        "pending_network",
+        _pending_network,
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={"type": "object"},
+    )
+
+    async def run() -> None:
+        client = await _create_client(agent)  # type: ignore[arg-type]
+        provider: ScopedAgentProvider[object] = ScopedAgentProvider(
+            factory=lambda _scope, _config: agent
+        )
+        client.app["agent_provider"] = provider
+        client.app["task_run_store"] = TaskRunStore(tmp_path / "runs.db")
+        session = (await (await client.get("/ui/api/status")).json())["session_id"]
+        await _select_local_model(client, session)
+        hub = client.app["ui_hub"]
+        await hub.set_session_workflow(session, mode="auto")
+        headers = {"X-Slavik-Session": session, "Idempotency-Key": "restart-full-cycle"}
+        sent = await client.post("/ui/api/chat/send", headers=headers, json={"content": "hi"})
+        assert sent.status == 200
+        decision = await hub.get_session_decision(session)
+        assert decision["decision_type"] == "tool_approval"
+        run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
+        assert executed == []
+
+        # The process that paused the run is gone: no approval, no Agent, and a
+        # store reopened from the same file. Startup sweeps the run into recovery.
+        agent.last_approval_request = None
+        agent.last_approval_resume_payload = None
+        agent._pending_chat_approval = None
+        provider._agents.clear()
+        TaskRunStore(tmp_path / "runs.db")._mark_unfinished_for_recovery()
+        reopened = TaskRunStore(tmp_path / "runs.db")
+        client.app["task_run_store"] = reopened
+        scope = reopened.get(
+            __import__("shared.task_run", fromlist=["RunScope"]).RunScope(agent.user_id, session),
+            run_id,
+        ).scope
+        recovered = reopened.get(scope, run_id)
+        assert recovered.state.value == "recovery_required"
+
+        response = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "approve_once"},
+        )
+        payload = await response.json()
+        assert response.status == 200, payload
+        assert payload["resume"]["ok"] is True, payload
+        assert payload["resume"]["data"]["output"].startswith("finished after approval")
+        assert executed == ["pending_network"]
+
+        # The claim wrote RUNNING, and the result was submitted on that version,
+        # not on the pre-claim snapshot: the run left RUNNING for a real result.
+        claimed_version = agent.last_resumed_run_version
+        assert claimed_version == recovered.version + 1
+        final = reopened.get(scope, run_id)
+        assert final.version > claimed_version
+        assert final.state.value in {"result_submitted", "accepted", "completed"}
+        state = reopened.run_state(scope, run_id)
+        assert state.outcome is not None
+
+    import asyncio
+
+    asyncio.run(run())

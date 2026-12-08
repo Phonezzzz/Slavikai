@@ -2253,7 +2253,13 @@ async def handle_ui_approval_continue(
                     accepted_run = run_store.get(run_scope, restart_run_id)
                 except LookupError:
                     return not_started("approval_continuation_unavailable")
-                if accepted_run.state != RunState.RUNNING or accepted_run.scope != run_scope:
+                # A restarted run is in recovery until its pause is proven and
+                # claimed by the resume itself; refusing that state would refuse
+                # every real restart.
+                if (
+                    accepted_run.state not in {RunState.RUNNING, RunState.RECOVERY_REQUIRED}
+                    or accepted_run.scope != run_scope
+                ):
                     return not_started("approval_continuation_unavailable")
             elif mode in {"ask", "auto"}:
                 try:
@@ -2383,10 +2389,15 @@ async def handle_ui_approval_continue(
                         await hub.set_session_workflow(session_id, auto_state=auto_state)
                     await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
                 if accepted_run is not None and response.runtime_result is not None:
+                    # A restart claim moves the run to RUNNING in its own write, so
+                    # the pre-claim snapshot is stale: submit on the claimed version.
+                    claimed_version = getattr(agent, "last_resumed_run_version", None)
                     run_store.submit_result(
                         run_scope,
                         accepted_run.task_run_id,
-                        expected_version=accepted_run.version,
+                        expected_version=(
+                            claimed_version if claimed_version is not None else accepted_run.version
+                        ),
                         report=response.producer_report(),
                         reason_code="approval_result_submitted",
                     )
