@@ -69,6 +69,7 @@ MAX_TREE_ENTRIES = 2_500
 MAX_TREE_DIRS = 800
 MAX_TREE_FILES = 1_700
 MAX_CHILDREN_PER_DIR = 300
+MAX_SEARCH_BYTES = 10_000_000  # 10 MB of file content read per search
 
 
 def get_workspace_root() -> Path:
@@ -192,7 +193,17 @@ def _rename_noreplace(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name:
     Raises OSError with the syscall errno (EEXIST when the destination
     exists).
     """
-    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        # CDLL(None) raises TypeError on Windows (None is not a valid DLL
+        # name) and may raise OSError on other platforms (Gemini medium,
+        # PR #234): both are "renameat2 unavailable", not a crash — the
+        # caller gets the same fail-closed ENOSYS as for a missing symbol.
+        libc = ctypes.CDLL(None, use_errno=True)
+    except (TypeError, OSError) as exc:
+        raise OSError(
+            errno.ENOSYS,
+            "renameat2 unavailable: atomic no-overwrite rename is not supported",
+        ) from exc
     try:
         renameat2 = libc.renameat2
     except AttributeError as exc:
@@ -273,6 +284,22 @@ class _PinnedWorkspace:
         parts = [part for part in rel.parts if part not in ("", ".")]
         return self._open_parts(parts, parent_fd=self.fd, parent_rel=Path("."), depth=0)
 
+    def open_parent(self, rel: Path) -> tuple[int, Path]:
+        """Open a parent directory for traversal only (Greptile P2, PR #234).
+
+        Like :meth:`open` but the directory is opened with ``O_PATH``: no
+        read permission on the directory is required, so a 0300 parent
+        (write+execute, no read) still allows a write, rename or delete
+        under it. The returned fd serves only as a ``dir_fd`` for the
+        next open (and for fstat); it must not be used to list the
+        directory. Symlinks are resolved exactly as in :meth:`open`, so
+        the same boundary discipline applies.
+        """
+        parts = [part for part in rel.parts if part not in ("", ".")]
+        return self._open_parts(
+            parts, parent_fd=self.fd, parent_rel=Path("."), depth=0, traverse_only=True
+        )
+
     def open_for_write(
         self, rel: Path, *, create: bool = False, exclusive: bool = False
     ) -> tuple[int, Path]:
@@ -316,7 +343,9 @@ class _PinnedWorkspace:
             raise ValueError("Запись в корень рабочей директории запрещена.")
         parent_rel = Path(*parts[:-1]) if len(parts) > 1 else Path(".")
         name = parts[-1]
-        parent_fd, parent_resolved = self.open(parent_rel)
+        # The parent is opened for traversal only (Greptile P2, PR #234):
+        # a 0300 parent must not refuse a write into it.
+        parent_fd, parent_resolved = self.open_parent(parent_rel)
         try:
             return self._open_write_final(
                 parent_fd,
@@ -397,6 +426,15 @@ class _PinnedWorkspace:
         if not stat.S_ISREG(mode):
             os.close(fd)
             raise ValueError(f"Запись в специальный файл запрещена: {parent_rel / name}")
+        # O_NONBLOCK was only needed to keep the open from hanging on a
+        # special file (Gemini high, PR #234): the type is now proven to
+        # be a regular file, so clear it — a later write on NFS/FUSE
+        # must not fail with EAGAIN (BlockingIOError) after truncation.
+        try:
+            os.set_blocking(fd, True)
+        except OSError:
+            os.close(fd)
+            raise
         return fd, parent_rel / name
 
     def _open_write_rel(
@@ -408,7 +446,8 @@ class _PinnedWorkspace:
             raise ValueError("Запись в корень рабочей директории запрещена.")
         parent_rel = Path(*parts[:-1]) if len(parts) > 1 else Path(".")
         name = parts[-1]
-        parent_fd, parent_resolved = self.open(parent_rel)
+        # Traversal only (Greptile P2, PR #234) — see open_for_write.
+        parent_fd, parent_resolved = self.open_parent(parent_rel)
         try:
             return self._open_write_final(
                 parent_fd, parent_resolved, name, create=create, exclusive=exclusive, depth=depth
@@ -484,7 +523,9 @@ class _PinnedWorkspace:
                 continue
             parent_rel = Path(*parts[:-1]) if len(parts) > 1 else Path(".")
             try:
-                parent_fd, _parent_resolved = self.open(parent_rel)
+                # Traversal only (Greptile P2, PR #234): rmdir needs no
+                # read permission on the parent.
+                parent_fd, _parent_resolved = self.open_parent(parent_rel)
             except FileNotFoundError:
                 # The parent is gone, so the directory is gone with it:
                 # the rollback is achieved, nothing remains.
@@ -517,18 +558,20 @@ class _PinnedWorkspace:
         Like ``_open_parts`` but a missing component is created with
         ``os.mkdir`` relative to the pinned parent fd (mode 0o777, the
         process umask applies) and then opened, instead of raising
-        FileNotFoundError. Every component is opened with ``O_NOFOLLOW``
-        and fstat-checked (directory only) before descending, so a FIFO,
+        FileNotFoundError. Every component is opened with ``O_PATH`` and
+        fstat-checked (directory only) before descending, so a FIFO,
         socket, device or regular file can neither block the walk nor be
-        descended into. A symlink component is resolved by readlink plus
-        a walk from the pinned root fd (``_mkdir_follow_link``), so a
-        link swapped after the path check cannot redirect the creation
-        outside the pinned root. Every component actually created by
-        this walk is appended to ``created`` (root-relative resolved
-        paths); the caller owns the rollback (``_remove_created_dirs``)
-        when the operation that needed the parents is refused
-        afterwards. Returns ``(fd, resolved_rel)`` for the final
-        component; the caller owns the fd.
+        descended into — and no read permission on a parent directory is
+        required (Greptile P2, PR #234): creating parents under a 0300
+        directory works, as plain ``mkdir`` would. A symlink component
+        is resolved by readlink plus a walk from the pinned root fd
+        (``_mkdir_follow_link``), so a link swapped after the path check
+        cannot redirect the creation outside the pinned root. Every
+        component actually created by this walk is appended to
+        ``created`` (root-relative resolved paths); the caller owns the
+        rollback (``_remove_created_dirs``) when the operation that
+        needed the parents is refused afterwards. Returns ``(fd,
+        resolved_rel)`` for the final component; the caller owns the fd.
         """
         if not parts:
             return os.dup(parent_fd), parent_rel
@@ -536,18 +579,18 @@ class _PinnedWorkspace:
         if part == "..":
             raise ValueError("Путь вне рабочей директории запрещён.")
         try:
-            # O_NONBLOCK: the entry type is not known yet, and a plain
-            # O_RDONLY open blocks on a FIFO until a writer appears (DOT
-            # FINDING P1, PR #234). A special file must never block the
-            # walk: it is rejected by the fstat check below.
-            fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+            # O_PATH: the directory is opened only as a dir_fd for the
+            # mkdir below and for descending — no read permission on it
+            # is required (Greptile P2, PR #234). O_NOFOLLOW keeps a
+            # symlink from being followed silently; a link is detected
+            # by fstat below and resolved by _mkdir_follow_link.
+            fd = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent_fd)
         except FileNotFoundError:
             # Missing component: create it relative to the pinned parent
             # fd, then open it. A concurrent creator wins the race:
             # mkdir raises FileExistsError and the open below retries.
-            # A symlink swapped in meanwhile is refused by O_NOFOLLOW
-            # and resolved by the except OSError branch, like on the
-            # first open.
+            # A symlink swapped in meanwhile is detected by fstat below
+            # and resolved by _mkdir_follow_link, like on the first open.
             try:
                 os.mkdir(part, 0o777, dir_fd=parent_fd)
             except FileExistsError:
@@ -559,7 +602,7 @@ class _PinnedWorkspace:
                 # FINDING 22:11).
                 created.append(parent_rel / part)
             try:
-                fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+                fd = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent_fd)
             except OSError as exc:
                 return self._mkdir_follow_link(
                     part, parent_fd, parent_rel, rest, depth, exc, created=created
@@ -570,7 +613,14 @@ class _PinnedWorkspace:
             )
         # Metadata check, separate from the open, on the actually
         # obtained descriptor: only a directory may be descended into.
+        # O_PATH + O_NOFOLLOW opens a symlink itself instead of refusing
+        # it, so a link is detected here (not by the open failing).
         mode = os.fstat(fd).st_mode
+        if stat.S_ISLNK(mode):
+            os.close(fd)
+            return self._mkdir_follow_link(
+                part, parent_fd, parent_rel, rest, depth, None, created=created
+            )
         if not stat.S_ISDIR(mode):
             os.close(fd)
             raise ValueError(f"Не директория: {parent_rel / part}")
@@ -590,7 +640,7 @@ class _PinnedWorkspace:
         parent_rel: Path,
         rest: list[str],
         depth: int,
-        exc: OSError,
+        exc: OSError | None,
         created: list[Path],
     ) -> tuple[int, Path]:
         """Resolve a symlink component (refused by O_NOFOLLOW) via the pinned root.
@@ -602,14 +652,18 @@ class _PinnedWorkspace:
         components under the resolved target are created pinned as well.
         Components created under the resolved target are appended to
         ``created`` (see ``_mkdir_parts``). Raises the original ``exc``
-        when the component is not a symlink, ValueError when the target
-        escapes the root or loops. Returns ``(fd, resolved_rel)``; the
-        caller owns the fd.
+        when the component is not a symlink (``exc`` is None when the
+        link was detected by fstat after an O_PATH open — then a failed
+        readlink raises ValueError), ValueError when the target escapes
+        the root or loops. Returns ``(fd, resolved_rel)``; the caller
+        owns the fd.
         """
         try:
             target = os.readlink(part, dir_fd=parent_fd)
         except OSError:
-            raise exc from None
+            if exc is not None:
+                raise exc from None
+            raise ValueError(f"Не удалось прочитать ссылку: {parent_rel / part}") from None
         target_rel = self._resolve_link_target(parent_rel, target)
         if depth >= _MAX_SYMLINK_DEPTH:
             raise ValueError("Слишком много уровней символических ссылок.") from None
@@ -618,6 +672,7 @@ class _PinnedWorkspace:
             parent_fd=self.fd,
             parent_rel=Path("."),
             depth=depth + 1,
+            traverse_only=True,
         )
         if not rest:
             return target_fd, target_resolved
@@ -669,7 +724,9 @@ class _PinnedWorkspace:
         src_parent_rel = Path(*src_parts[:-1]) if len(src_parts) > 1 else Path(".")
         dst_parent_rel = Path(*dst_parts[:-1]) if len(dst_parts) > 1 else Path(".")
         src_name, dst_name = src_parts[-1], dst_parts[-1]
-        src_parent_fd, _src_resolved = self.open(src_parent_rel)
+        # Traversal only (Greptile P2, PR #234): stat/lstat/renameat2
+        # need no read permission on the parents.
+        src_parent_fd, _src_resolved = self.open_parent(src_parent_rel)
         try:
             # The source must exist; its type is fixed at effect time.
             # os.stat follows symlinks (like Path.is_dir) and never
@@ -686,7 +743,8 @@ class _PinnedWorkspace:
             # as it was.
             created: list[Path] = []
             try:
-                dst_parent_fd, _dst_resolved = self.open(dst_parent_rel)
+                # Traversal only (Greptile P2, PR #234) — see rename.
+                dst_parent_fd, _dst_resolved = self.open_parent(dst_parent_rel)
             except FileNotFoundError:
                 # Every refusal check has passed: create the parent
                 # (pinned) only now, so a refusal above leaves no
@@ -768,7 +826,9 @@ class _PinnedWorkspace:
             raise ValueError("Удаление корня рабочей директории запрещено.")
         parent_rel = Path(*parts[:-1]) if len(parts) > 1 else Path(".")
         name = parts[-1]
-        parent_fd, _parent_resolved = self.open(parent_rel)
+        # Traversal only (Greptile P2, PR #234): lstat/unlink/rmdir need
+        # no read permission on the parent.
+        parent_fd, _parent_resolved = self.open_parent(parent_rel)
         try:
             try:
                 mode = os.lstat(name, dir_fd=parent_fd).st_mode
@@ -839,12 +899,72 @@ class _PinnedWorkspace:
         parent_fd: int,
         parent_rel: Path,
         depth: int,
+        traverse_only: bool = False,
     ) -> tuple[int, Path]:
         if not parts:
             return os.dup(parent_fd), parent_rel
         part, *rest = parts
         if part == "..":
-            raise ValueError("Путь вне рабочей директории запрещён.")
+            # ".." resolves against the real parent directory (Greptile P1,
+            # PR #234): each component is resolved before a following ".."
+            # is applied, so "a/link/../note.txt" reads the file the
+            # filesystem lookup (and the write path) targets — not the
+            # lexically stripped "a/note.txt". The parent is re-walked
+            # from the pinned root fd, never via os.open("..", dir_fd):
+            # a directory renamed outside the root after it was opened
+            # cannot pull the walk out with it. ".." at the root is an
+            # escape attempt and is refused.
+            if str(parent_rel) == ".":
+                raise ValueError("Путь вне рабочей директории запрещён.")
+            parent_parts = [p for p in parent_rel.parent.parts if p not in ("", ".")]
+            fd, resolved = self._open_parts(
+                parent_parts,
+                parent_fd=self.fd,
+                parent_rel=Path("."),
+                depth=depth,
+                traverse_only=traverse_only,
+            )
+            if not rest:
+                return fd, resolved
+            try:
+                return self._open_parts(
+                    rest,
+                    parent_fd=fd,
+                    parent_rel=resolved,
+                    depth=depth,
+                    traverse_only=traverse_only,
+                )
+            finally:
+                os.close(fd)
+        if traverse_only:
+            # A parent directory is opened only as a dir_fd for the next
+            # open (Greptile P2, PR #234): O_PATH needs no read permission
+            # on the directory, so a 0300 parent (write+execute, no read)
+            # no longer refuses an operation under it. O_PATH + O_NOFOLLOW
+            # opens a symlink itself instead of refusing it, so a link is
+            # detected by fstat below and resolved the same way.
+            fd = os.open(part, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent_fd)
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISLNK(mode):
+                os.close(fd)
+                return self._follow_link(
+                    part, parent_fd, parent_rel, rest, depth, None, traverse_only=True
+                )
+            if not stat.S_ISDIR(mode):
+                os.close(fd)
+                raise NotADirectoryError(f"Не директория: {parent_rel / part}")
+            if not rest:
+                return fd, parent_rel / part
+            try:
+                return self._open_parts(
+                    rest,
+                    parent_fd=fd,
+                    parent_rel=parent_rel / part,
+                    depth=depth,
+                    traverse_only=True,
+                )
+            finally:
+                os.close(fd)
         try:
             # O_NONBLOCK: the entry type is not known yet, and a plain
             # O_RDONLY open blocks on a FIFO until a writer appears (DOT
@@ -855,27 +975,9 @@ class _PinnedWorkspace:
             # A symlink is refused by O_NOFOLLOW (ELOOP, or ENOTDIR when a
             # directory was requested). Confirm it is a link with readlink;
             # any other failure keeps the original error.
-            try:
-                target = os.readlink(part, dir_fd=parent_fd)
-            except OSError:
-                raise exc from None
-            target_rel = self._resolve_link_target(parent_rel, target)
-            if depth >= _MAX_SYMLINK_DEPTH:
-                raise ValueError("Слишком много уровней символических ссылок.") from None
-            target_fd, target_resolved = self._open_parts(
-                [p for p in target_rel.parts if p not in ("", ".")],
-                parent_fd=self.fd,
-                parent_rel=Path("."),
-                depth=depth + 1,
+            return self._follow_link(
+                part, parent_fd, parent_rel, rest, depth, exc, traverse_only=False
             )
-            if not rest:
-                return target_fd, target_resolved
-            try:
-                return self._open_parts(
-                    rest, parent_fd=target_fd, parent_rel=target_resolved, depth=depth + 1
-                )
-            finally:
-                os.close(target_fd)
         # Metadata check, separate from the open, on the actually obtained
         # descriptor: only a regular file or a directory may be traversed or
         # read. A FIFO, socket or device is not a workspace entry; it is
@@ -884,6 +986,15 @@ class _PinnedWorkspace:
         if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
             os.close(fd)
             raise ValueError(f"Запись не является файлом или директорией: {parent_rel / part}")
+        # O_NONBLOCK was only needed to keep the open from hanging on a
+        # special file (Gemini high, PR #234): the type is now proven, so
+        # clear it — a later read on NFS/FUSE must not fail with EAGAIN
+        # (BlockingIOError) on a regular file or directory.
+        try:
+            os.set_blocking(fd, True)
+        except OSError:
+            os.close(fd)
+            raise
         if not rest:
             return fd, parent_rel / part
         try:
@@ -892,6 +1003,54 @@ class _PinnedWorkspace:
             return self._open_parts(rest, parent_fd=fd, parent_rel=parent_rel / part, depth=depth)
         finally:
             os.close(fd)
+
+    def _follow_link(
+        self,
+        part: str,
+        parent_fd: int,
+        parent_rel: Path,
+        rest: list[str],
+        depth: int,
+        exc: OSError | None,
+        *,
+        traverse_only: bool,
+    ) -> tuple[int, Path]:
+        """Resolve a symlink component by readlink plus a walk from the pinned root.
+
+        Shared by the read walk (the link was refused by O_NOFOLLOW) and
+        the traverse walk (the link was opened with O_PATH and detected by
+        fstat). ``exc`` is the original open error (read walk) or None
+        (traverse walk): when the component is not a link after all, the
+        original error is re-raised.
+        """
+        try:
+            target = os.readlink(part, dir_fd=parent_fd)
+        except OSError:
+            if exc is not None:
+                raise exc from None
+            raise
+        target_rel = self._resolve_link_target(parent_rel, target)
+        if depth >= _MAX_SYMLINK_DEPTH:
+            raise ValueError("Слишком много уровней символических ссылок.") from None
+        target_fd, target_resolved = self._open_parts(
+            [p for p in target_rel.parts if p not in ("", ".")],
+            parent_fd=self.fd,
+            parent_rel=Path("."),
+            depth=depth + 1,
+            traverse_only=traverse_only,
+        )
+        if not rest:
+            return target_fd, target_resolved
+        try:
+            return self._open_parts(
+                rest,
+                parent_fd=target_fd,
+                parent_rel=target_resolved,
+                depth=depth + 1,
+                traverse_only=traverse_only,
+            )
+        finally:
+            os.close(target_fd)
 
     def _resolve_link_target(self, parent_rel: Path, target: str) -> Path:
         """Resolve a readlink target to a root-relative path (lexical only).
@@ -935,10 +1094,15 @@ def _normalize_rel_parts(parts: list[str]) -> Path:
 def _workspace_rel_from_raw(raw_path: str, *, base_root: Path) -> Path:
     """Turn a user-supplied workspace path into a lexical root-relative path.
 
-    Normalises "." and ".." lexically (no filesystem access) and rejects
-    absolute paths outside the root and ".." escaping the root. Symlinks
-    are NOT resolved here: the caller opens the result via the pinned root
-    descriptor, which resolves symlinks under the pinned root.
+    Drops "" and "." components (no filesystem access) and rejects
+    absolute paths outside the root. ".." components are PRESERVED:
+    they are resolved component-wise against the real filesystem by
+    the pinned walk (Greptile P1, PR #234) — stripping them lexically
+    first would make "a/link/../note.txt" read "a/note.txt" while the
+    write path (which resolves for real) targets "b/note.txt". Symlinks
+    are NOT resolved here: the caller opens the result via the pinned
+    root descriptor, which resolves symlinks under the pinned root;
+    ".." at the root is refused by that walk.
     """
     candidate = Path(raw_path)
     if candidate.is_absolute():
@@ -946,8 +1110,14 @@ def _workspace_rel_from_raw(raw_path: str, *, base_root: Path) -> Path:
             rel = candidate.relative_to(base_root)
         except ValueError as exc:
             raise ValueError("Путь вне рабочей директории запрещён.") from exc
-        return _normalize_rel_parts(list(rel.parts))
-    return _normalize_rel_parts(list(candidate.parts))
+        return _drop_empty_and_dot(list(rel.parts))
+    return _drop_empty_and_dot(list(candidate.parts))
+
+
+def _drop_empty_and_dot(parts: list[str]) -> Path:
+    """Drop "" and "." components, keep ".." for the pinned walk."""
+    kept = [p for p in parts if p not in ("", ".")]
+    return Path(*kept) if kept else Path(".")
 
 
 def _classify_pinned_entry(
@@ -981,6 +1151,31 @@ def _classify_pinned_entry(
     if stat.S_ISREG(mode) and _is_allowed_workspace_file(resolved):
         return "file"
     return None
+
+
+def _entry_may_be_visible(name: str, entry: os.DirEntry[str]) -> bool:
+    """Whether a directory entry can possibly be visible, by name alone.
+
+    Mirrors the name-based rules of :func:`_classify_pinned_entry`
+    without opening the entry (Greptile P2, PR #234): a hidden-entry-heavy
+    directory must not cost a pinned open per entry just to learn it is
+    invisible. A hidden name is invisible whatever it points at; a real
+    (non-symlink) directory with an ignored name, a real file with a
+    disallowed extension, and a non-file/non-directory entry (FIFO,
+    socket, device) can never classify as visible. Symlinks must still
+    be opened: their target — not their name — decides. Any entry this
+    returns False for would classify as None; anything it returns True
+    for is still opened and classified.
+    """
+    if name.startswith("."):
+        return False
+    if entry.is_symlink():
+        return True
+    if entry.is_dir(follow_symlinks=False):
+        return name not in IGNORED_DIR_NAMES
+    if entry.is_file(follow_symlinks=False):
+        return _is_allowed_workspace_file(Path(name))
+    return False
 
 
 def _check_start_path(target: Path, *, base_root: Path) -> None:
@@ -1259,14 +1454,18 @@ class ListFilesTool:
         ``dir_fd`` is a pinned descriptor to the directory and
         ``display_rel`` its lexical path relative to the root. Children are
         classified from their pinned open, so a swapped link cannot fake a
-        visible child outside the root.
+        visible child outside the root. Entries that cannot be visible by
+        name alone are skipped without opening them (Greptile P2, PR #234).
         """
         try:
             with os.scandir(dir_fd) as entries:
-                names = [entry.name for entry in entries]
+                dir_entries = list(entries)
         except Exception:  # noqa: BLE001
             return False
-        for name in names:
+        for entry in dir_entries:
+            name = entry.name
+            if not _entry_may_be_visible(name, entry):
+                continue
             display = display_rel / name
             try:
                 fd, resolved_rel = pinned.open(display)
@@ -1312,7 +1511,11 @@ class ListFilesTool:
         # its target's kind, so resolve symlinks once to learn it; the
         # descriptor is closed right away and the entry is re-opened
         # (pinned) when processed, so a swap in between cannot redirect it.
+        # Hidden names never reach the output, so they sort as files
+        # without an open (Greptile P2, PR #234).
         def sort_key(entry: os.DirEntry[str]) -> tuple[bool, str]:
+            if entry.name.startswith("."):
+                return (True, entry.name.lower())
             if entry.is_symlink():
                 try:
                     fd, _resolved = pinned.open(display_rel / entry.name)
@@ -1333,6 +1536,10 @@ class ListFilesTool:
         visible_children = 0
         for entry in dir_entries:
             name = entry.name
+            # Entries that cannot be visible by name alone are skipped
+            # without a pinned open (Greptile P2, PR #234).
+            if not _entry_may_be_visible(name, entry):
+                continue
             display = display_rel / name
             try:
                 fd, child_resolved = pinned.open(display)
@@ -1872,6 +2079,18 @@ class SearchFilesTool:
         matches: list[dict[str, JSONValue]] = []
         files_searched = 0
         truncated = False
+        # Traversal budgets (Greptile P2, PR #234): the walk used to stop
+        # only on matches (<=200) or files searched (<=1700), while
+        # directories were pushed uncounted and every allowed file was
+        # read in full (1700 x 2 MB ~= 3.4 GB per call). The caps mirror
+        # ListFilesTool: at most MAX_TREE_DIRS directories visited, at
+        # most MAX_SEARCH_BYTES of file content read; anything not
+        # examined because a cap fired is accounted for below and the
+        # result reports truncated with its reasons.
+        bytes_read = 0
+        files_skipped = 0
+        dirs_skipped = 0
+        truncated_reasons: set[str] = set()
         try:
             with _PinnedWorkspace(root) as pinned:
                 base_fd, base_resolved = pinned.open(rel)
@@ -1883,8 +2102,7 @@ class SearchFilesTool:
                     # point at a directory already reached via another path
                     # (e.g. two branches both linking back to the root).
                     # Without this, directory-only branches loop forever —
-                    # neither files_searched nor matches ever grows there,
-                    # and search has no depth cap (unlike list).
+                    # neither files_searched nor matches ever grows there.
                     visited_dirs: set[Path] = {base_resolved}
                     # Stack of display paths (lexical, relative to root) of
                     # directories still to search. Descriptors are NOT kept
@@ -1906,6 +2124,10 @@ class SearchFilesTool:
                             for name in names:
                                 if len(matches) >= max_matches or files_searched >= MAX_TREE_FILES:
                                     truncated = True
+                                    if len(matches) >= max_matches:
+                                        truncated_reasons.add("max_matches")
+                                    if files_searched >= MAX_TREE_FILES:
+                                        truncated_reasons.add("max_files")
                                     break
                                 display = current_display / name
                                 try:
@@ -1921,6 +2143,10 @@ class SearchFilesTool:
                                     if kind == "dir":
                                         if resolved_rel in visited_dirs:
                                             continue
+                                        if len(visited_dirs) >= MAX_TREE_DIRS:
+                                            dirs_skipped += 1
+                                            truncated_reasons.add("max_dirs")
+                                            continue
                                         visited_dirs.add(resolved_rel)
                                         stack.append(display)
                                         continue
@@ -1935,14 +2161,27 @@ class SearchFilesTool:
                                         )
                                         if len(matches) >= max_matches:
                                             truncated = True
+                                            truncated_reasons.add("max_matches")
                                             break
+                                    # Bytes budget: do not read a file whose
+                                    # content would exceed it. The name
+                                    # match above is kept (it costs no
+                                    # read); the content is not searched
+                                    # and the file is accounted as skipped.
+                                    size = os.fstat(fd).st_size
+                                    if bytes_read + min(size, MAX_FILE_BYTES) > MAX_SEARCH_BYTES:
+                                        files_skipped += 1
+                                        truncated_reasons.add("max_bytes")
+                                        continue
                                     try:
-                                        content, _, _ = _read_fd_content(fd)
+                                        content, nbytes, _ = _read_fd_content(fd)
                                     except Exception:  # noqa: BLE001
                                         continue
+                                    bytes_read += nbytes
                                     for lineno, line in enumerate(content.splitlines(), start=1):
                                         if len(matches) >= max_matches:
                                             truncated = True
+                                            truncated_reasons.add("max_matches")
                                             break
                                         if needle in line.casefold():
                                             matches.append(
@@ -1960,6 +2199,15 @@ class SearchFilesTool:
                     os.close(base_fd)
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(str(exc))
+        if files_searched >= MAX_TREE_FILES:
+            truncated_reasons.add("max_files")
+        if len(matches) >= max_matches:
+            truncated_reasons.add("max_matches")
+        # Directories still on the stack were never visited because a
+        # budget stopped the walk (not because enough matches were found):
+        # they count as skipped, so the caller sees what was not examined.
+        if truncated_reasons - {"max_matches"}:
+            dirs_skipped += len(stack)
         return ToolResult.success(
             {
                 "output": "ok",
@@ -1967,7 +2215,12 @@ class SearchFilesTool:
                 "path": str(base_resolved) if base_resolved != Path(".") else "",
                 "matches": matches,
                 "files_searched": files_searched,
-                "truncated": truncated or len(matches) >= max_matches,
+                "dirs_visited": len(visited_dirs),
+                "bytes_read": bytes_read,
+                "files_skipped": files_skipped,
+                "dirs_skipped": dirs_skipped,
+                "truncated": truncated or len(matches) >= max_matches or bool(truncated_reasons),
+                "truncated_reasons": sorted(truncated_reasons),
             }
         )
 

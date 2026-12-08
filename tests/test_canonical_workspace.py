@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import errno
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -2456,3 +2456,245 @@ def test_overwrite_create_through_dangling_symlink_works(monkeypatch, tmp_path: 
     assert result.ok, result.error
     assert swapped["done"], "the link swap must have been exercised"
     assert (workspace.root / "missing.txt").read_text() == "created\n"
+
+
+# --- 11th fix-pass (Greptile + Gemini findings, PR #234) ----------------------
+# 1. Read/write agree on ".." after a symlink (Greptile P1 :930).
+# 2. A write/rename/delete under a 0300 parent works (Greptile P2 :319).
+# 3. Search has a traversal budget (Greptile :1894/:1903/:1927/:1956).
+# 4. O_NONBLOCK is cleared after the fstat type check (Gemini :400/:888).
+# 5. CDLL(None) failure is ENOSYS, not a crash (Gemini :202).
+
+
+def test_read_dotdot_after_symlink_agrees_with_write(tmp_path: Path) -> None:
+    # Greptile P1 (PR #234): read, list and search stripped ".." lexically
+    # before resolving symlinks, so "a/link/../note.txt" read "a/note.txt"
+    # while the write path (real resolve) targeted "b/note.txt".
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    a = workspace.root / "a"
+    b = workspace.root / "b"
+    (b / "c").mkdir(parents=True)
+    a.mkdir()
+    (a / "link").symlink_to("../b/c", target_is_directory=True)
+    (a / "note.txt").write_text("from-a\n")
+    (b / "note.txt").write_text("from-b\n")
+    with workspace_root_context(workspace.root):
+        read = gateway.call(ToolRequest("workspace_read", {"path": "a/link/../note.txt"}))
+        assert read.ok, read.error
+        assert read.data.get("output") == "from-b\n"
+        # The same path through the write handler targets the same file.
+        written = gateway.call(
+            ToolRequest("workspace_write", {"path": "a/link/../note.txt", "content": "written\n"})
+        )
+        assert written.ok, written.error
+    assert (b / "note.txt").read_text() == "written\n"
+    assert (a / "note.txt").read_text() == "from-a\n"
+
+
+def test_read_dotdot_escape_still_refused(tmp_path: Path) -> None:
+    # ".." is resolved component-wise now, but ".." at the root is still an
+    # escape attempt — and a plain ".." inside the root still works.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("topsecret\n")
+    (workspace.root / "a").mkdir()
+    (workspace.root / "a" / "note.txt").write_text("inside\n")
+    with workspace_root_context(workspace.root):
+        for bad in ("../outside.txt", "a/../../outside.txt"):
+            result = gateway.call(ToolRequest("workspace_read", {"path": bad}))
+            assert not result.ok
+        ok = gateway.call(ToolRequest("workspace_read", {"path": "a/../a/note.txt"}))
+        assert ok.ok, ok.error
+        assert ok.data.get("output") == "inside\n"
+    assert outside.read_text() == "topsecret\n"
+
+
+@contextmanager
+def _unreadable_dir(path: Path):
+    """A directory with write+execute but no read (0300), restored after."""
+    path.mkdir()
+    os.chmod(path, 0o300)
+    try:
+        yield path
+    finally:
+        os.chmod(path, 0o700)
+
+
+def test_write_into_unreadable_parent_dir(tmp_path: Path) -> None:
+    # Greptile P2 (PR #234): open_for_write opened every parent with
+    # O_RDONLY, so a write into a 0300 directory was refused even though
+    # creating a file there needs only write+execute.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    with _unreadable_dir(workspace.root / "drop"):
+        with workspace_root_context(workspace.root):
+            result = gateway.call(
+                ToolRequest("workspace_write", {"path": "drop/note.txt", "content": "x\n"})
+            )
+        assert result.ok, result.error
+    assert (workspace.root / "drop" / "note.txt").read_text() == "x\n"
+
+
+def test_write_creates_parents_under_unreadable_dir(tmp_path: Path) -> None:
+    # Same class as above, for the mkdir walk: creating parents under a
+    # 0300 directory needs no read permission on it either.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    with _unreadable_dir(workspace.root / "drop"):
+        with workspace_root_context(workspace.root):
+            result = gateway.call(
+                ToolRequest("workspace_write", {"path": "drop/sub/note.txt", "content": "x\n"})
+            )
+        assert result.ok, result.error
+    assert (workspace.root / "drop" / "sub" / "note.txt").read_text() == "x\n"
+
+
+def test_rename_into_unreadable_parent_dir(tmp_path: Path) -> None:
+    # Same class: rename opens both parents only as dir_fd for renameat2.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    (workspace.root / "src.txt").write_text("data\n")
+    with _unreadable_dir(workspace.root / "drop"):
+        with workspace_root_context(workspace.root):
+            result = gateway.call(
+                ToolRequest(
+                    "workspace_rename", {"old_path": "src.txt", "new_path": "drop/moved.txt"}
+                )
+            )
+        assert result.ok, result.error
+    assert (workspace.root / "drop" / "moved.txt").read_text() == "data\n"
+    assert not (workspace.root / "src.txt").exists()
+
+
+def test_delete_file_in_unreadable_parent_dir(tmp_path: Path) -> None:
+    # Same class: unlink/rmdir need only a dir_fd for the parent.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    with _unreadable_dir(workspace.root / "drop") as drop:
+        (drop / "note.txt").write_text("x\n")
+        with workspace_root_context(workspace.root):
+            result = gateway.call(ToolRequest("workspace_delete", {"path": "drop/note.txt"}))
+        assert result.ok, result.error
+    assert not (workspace.root / "drop" / "note.txt").exists()
+
+
+def test_search_dir_budget_truncates(monkeypatch, tmp_path: Path) -> None:
+    # Greptile :1894/:1903/:1927/:1956: search had no directory cap — a
+    # tree of empty directories was walked in full. Mirrors ListFilesTool.
+    from tools import workspace_tools as wt
+
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    for idx in range(10):
+        (workspace.root / f"d{idx}").mkdir()
+    monkeypatch.setattr(wt, "MAX_TREE_DIRS", 3)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "zzz_no_hit"}))
+    assert result.ok, result.error
+    assert result.data.get("truncated") is True
+    assert "max_dirs" in (result.data.get("truncated_reasons") or [])
+    assert result.data.get("dirs_visited", 0) <= 3
+    assert result.data.get("dirs_skipped", 0) >= 1
+
+
+def test_search_bytes_budget_truncates(tmp_path: Path) -> None:
+    # Same root cause, read side: 6 files x 1.9 MB exceed MAX_SEARCH_BYTES
+    # (10 MB), so the last file's content is not read and the search
+    # reports truncated with the reason and the skipped count.
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    for idx in range(6):
+        (workspace.root / f"big{idx}.txt").write_text("x" * 1_900_000, encoding="utf-8")
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "zzz_no_hit"}))
+    assert result.ok, result.error
+    assert result.data.get("truncated") is True
+    assert "max_bytes" in (result.data.get("truncated_reasons") or [])
+    assert result.data.get("files_skipped", 0) >= 1
+    assert result.data.get("bytes_read", 0) <= 10_000_000
+
+
+def test_list_probe_skips_hidden_names_without_open(monkeypatch, tmp_path: Path) -> None:
+    # Greptile :1894, second point: _dir_has_visible_children and _walk
+    # opened every entry before classifying it. Hidden names are invisible
+    # whatever they point at, so they must not cost a pinned open each.
+    from tools import workspace_tools as wt
+
+    workspace, access = _make_workspace(tmp_path)
+    sub = workspace.root / "d"
+    sub.mkdir()
+    for idx in range(60):
+        (sub / f".hidden{idx}.txt").write_text("x\n")
+    (sub / "visible.txt").write_text("v\n")
+    opens = {"n": 0}
+    orig_open = wt._PinnedWorkspace.open
+
+    def counting_open(self, rel):
+        opens["n"] += 1
+        return orig_open(self, rel)
+
+    monkeypatch.setattr(wt._PinnedWorkspace, "open", counting_open)
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    assert _tree_names(tree) == {"d", "visible.txt"}
+    # Root + d + the one visible file + its has_children probe: the 60
+    # hidden entries must not cost a pinned open each (old code: ~120).
+    assert opens["n"] <= 10
+
+
+def test_pinned_open_clears_nonblock_after_type_check(tmp_path: Path) -> None:
+    # Gemini high (PR #234): the read fd kept O_NONBLOCK after the fstat
+    # type check, so a later read on NFS/FUSE could fail with EAGAIN.
+    import fcntl
+
+    from tools.workspace_tools import _PinnedWorkspace
+
+    workspace, _access = _make_workspace(tmp_path)
+    (workspace.root / "note.txt").write_text("hello\n")
+    with _PinnedWorkspace(workspace.root) as pinned:
+        fd, _resolved = pinned.open(Path("note.txt"))
+        try:
+            assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK == 0
+        finally:
+            os.close(fd)
+
+
+def test_pinned_write_open_clears_nonblock_after_type_check(tmp_path: Path) -> None:
+    # Gemini high (PR #234): same, for the write fd.
+    import fcntl
+
+    from tools.workspace_tools import _PinnedWorkspace
+
+    workspace, _access = _make_workspace(tmp_path)
+    (workspace.root / "note.txt").write_text("hello\n")
+    with _PinnedWorkspace(workspace.root) as pinned:
+        fd, _resolved = pinned.open_for_write(Path("note.txt"), create=False)
+        try:
+            assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK == 0
+        finally:
+            os.close(fd)
+
+
+def test_rename_noreplace_cdll_failure_is_enosys(monkeypatch, tmp_path: Path) -> None:
+    # Gemini medium (PR #234): CDLL(None) raises TypeError on Windows and
+    # may raise OSError elsewhere; both must become fail-closed ENOSYS.
+    import ctypes
+
+    from tools.workspace_tools import _rename_noreplace
+
+    def _boom(*args, **kwargs):
+        raise TypeError("DLL name must be a string")
+
+    monkeypatch.setattr(ctypes, "CDLL", _boom)
+    with pytest.raises(OSError) as excinfo:
+        _rename_noreplace(0, "a.txt", 0, "b.txt")
+    assert excinfo.value.errno == errno.ENOSYS
