@@ -1,11 +1,11 @@
 version: 2
-revision: 41
+revision: 42
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
 resume_requires: Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины.
 updated_at: '2026-12-08'
-updated_by: muse
+updated_by: buffy
 policy:
   stall_after_hours:
     ready: 24
@@ -198,22 +198,16 @@ tickets:
   title: 'Workspace Executor: T02 после архитектурного выбора rootless Podman'
   epic: E04
   stream: E
-  status: in_review
+  status: done
   priority: 31
   depends_on: []
   worktree: Slavikai-workspace
   branch: pr-e04-t02-canonical-workspace
   pr: 234
-  merged_sha: null
+  merged_sha: c0368a09f37de335ff66e98b489ad329b5c7f494
   refinement: docs/refinement/E04-T02.md
-  evidence: null
-  claim:
-    base_main: 2dcaef9649d7947339c7bc19960f9fdd57713fbb
-    queue_revision: 13
-    worktree: Slavikai-workspace
-    branch: pr-e04-t02-canonical-workspace
-    by: muse
-    at: '2026-12-07T12:25:47.733758+00:00'
+  evidence: 'PR #234 merged at c0368a09f37de335ff66e98b489ad329b5c7f494'
+  claim: null
   blocker: null
   audit:
     state: none
@@ -222,8 +216,8 @@ tickets:
     DEC-E04-T02-Q1-001 (§8, источник — распоряжение Owner на аудит #225); §12 содержит уточнения, не блокирующие
     декомпозицию. Зависимостей нет (E04-T01 DONE). Слот Slavikai-workspace существует и чист; свободность
     проверяется в момент claim.'
-  updated_by: muse
-  updated_at: '2026-12-07T14:01:31.153439+00:00'
+  updated_by: buffy
+  updated_at: '2026-12-08T06:21:11.086356+00:00'
 - id: E05-T04
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
