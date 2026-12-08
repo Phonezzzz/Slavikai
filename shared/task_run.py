@@ -104,6 +104,14 @@ class RunSubmission:
 RUN_STATE_SCHEMA_VERSION = 1
 MAX_RUN_STATE_PAYLOAD_BYTES = 64 * 1024
 MAX_RUN_STATE_REFS = 256
+# Continuation payload version. v1 kept references only, so a restarted process
+# could not rebuild the pending operation; v2 records the operation itself and
+# the approval it waits on. A v1 record is refused, not read as "nothing to do".
+CONTINUATION_SCHEMA_VERSION = 2
+# The exact approval subject ({"name","args"}) the gateway compares at
+# ``call_approved_once``. Bounded: a bigger subject cannot be replayed, so it is
+# withheld and recovery refuses instead of dispatching a guessed one.
+MAX_PENDING_SUBJECT_BYTES = 8192
 
 RUN_STATE_KINDS = (
     "policy",
@@ -246,20 +254,180 @@ class RunPolicyState:
 
 
 @dataclass(frozen=True)
+class PausedCallFacts:
+    """The pending operation and the approval it waits on, made durable.
+
+    ``request_json`` is the exact subject the gateway re-checks when the call is
+    dispatched after a restart. ``None`` means the subject was withheld — the
+    arguments looked sensitive, or they exceeded the bound — and recovery must
+    refuse rather than dispatch a different subject.
+    """
+
+    call_id: str
+    tool: str
+    request_json: str | None
+    request_sha256: str
+    required_categories: tuple[str, ...]
+    session_id: str | None
+    category: str | None
+    user_auth_attempt_id: str | None
+    prompt_what: str = ""
+    prompt_why: str = ""
+    prompt_risk: str = ""
+
+    def __post_init__(self) -> None:
+        _record_text(self.call_id, "paused_call.call_id")
+        _record_text(self.tool, "paused_call.tool")
+        _record_digest(self.request_sha256, "paused_call.request_sha256")
+        if not isinstance(self.required_categories, tuple):
+            raise RunStateCorruptError("paused_call.required_categories: ожидался tuple")
+        if len(self.required_categories) > MAX_RUN_STATE_REFS:
+            raise RunStateCorruptError("paused_call.required_categories: слишком много")
+        for category in self.required_categories:
+            _record_text(category, "paused_call.required_categories", limit=64)
+        for optional_text in (self.session_id, self.category, self.user_auth_attempt_id):
+            if optional_text is not None:
+                _record_text(optional_text, "paused_call", limit=256)
+        for prompt_text in (self.prompt_what, self.prompt_why, self.prompt_risk):
+            if not isinstance(prompt_text, str) or len(prompt_text) > 4096:
+                raise RunStateCorruptError("paused_call.prompt: ожидалась строка до 4096")
+        if self.request_json is not None:
+            if not isinstance(self.request_json, str) or not self.request_json:
+                raise RunStateCorruptError("paused_call.request_json: ожидалась строка")
+            if len(self.request_json.encode("utf-8")) > MAX_PENDING_SUBJECT_BYTES:
+                raise RunStateCorruptError("paused_call.request_json: subject больше предела")
+            if sha256_hex(self.request_json) != self.request_sha256:
+                raise RunStateCorruptError(
+                    "paused_call.request_sha256 не совпадает с сохранённым subject"
+                )
+        _record_bounded(self.to_payload())
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "call_id": self.call_id,
+            "tool": self.tool,
+            "request_json": self.request_json,
+            "request_sha256": self.request_sha256,
+            "required_categories": list(self.required_categories),
+            "session_id": self.session_id,
+            "category": self.category,
+            "user_auth_attempt_id": self.user_auth_attempt_id,
+            "prompt_what": self.prompt_what,
+            "prompt_why": self.prompt_why,
+            "prompt_risk": self.prompt_risk,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: object) -> PausedCallFacts:
+        data = _record_mapping(
+            payload,
+            "paused_call",
+            {
+                "call_id",
+                "tool",
+                "request_json",
+                "request_sha256",
+                "required_categories",
+                "session_id",
+                "category",
+                "user_auth_attempt_id",
+                "prompt_what",
+                "prompt_why",
+                "prompt_risk",
+            },
+        )
+        request_json = data["request_json"]
+        if request_json is not None and not isinstance(request_json, str):
+            raise RunStateCorruptError("paused_call.request_json: ожидалась строка или null")
+        categories = data["required_categories"]
+        if not isinstance(categories, list):
+            raise RunStateCorruptError("paused_call.required_categories: ожидался список")
+        prompt: dict[str, str] = {}
+        for prompt_key in ("prompt_what", "prompt_why", "prompt_risk"):
+            prompt_value = data[prompt_key]
+            if not isinstance(prompt_value, str):
+                raise RunStateCorruptError(f"paused_call.{prompt_key}: ожидалась строка")
+            prompt[prompt_key] = prompt_value
+        optional: dict[str, str | None] = {}
+        for key in ("session_id", "category", "user_auth_attempt_id"):
+            value: object = data[key]
+            if value is not None and not isinstance(value, str):
+                raise RunStateCorruptError(f"paused_call.{key}: ожидалась строка или null")
+            optional[key] = value
+        return cls(
+            call_id=_record_text(data["call_id"], "paused_call.call_id"),
+            tool=_record_text(data["tool"], "paused_call.tool"),
+            request_json=request_json,
+            request_sha256=_record_digest(data["request_sha256"], "paused_call.request_sha256"),
+            required_categories=tuple(
+                _record_text(item, "paused_call.required_categories", limit=64)
+                for item in categories
+            ),
+            session_id=optional["session_id"],
+            category=optional["category"],
+            user_auth_attempt_id=optional["user_auth_attempt_id"],
+            prompt_what=prompt["prompt_what"],
+            prompt_why=prompt["prompt_why"],
+            prompt_risk=prompt["prompt_risk"],
+        )
+
+
+@dataclass(frozen=True)
 class RunContinuationState:
-    """Versioned continuation record: references only, no objects or secrets."""
+    """Versioned continuation record: the pending operation and its approval.
+
+    v2 carries what a restarted process needs in order to continue a paused run
+    without the process that paused it: the goal, the pending call with its exact
+    approval subject, the loop position, and the frame facts the run started
+    with. Model message history and executed-call payloads stay out of the
+    record: the resumed loop rebuilds its history from the goal and the pending
+    call, and reports only what it can prove.
+    """
 
     schema_version: int
     pending_subject: PendingSubject | None
     operation_ids: tuple[str, ...]
     observation_ids: tuple[str, ...]
     next_step: int
+    goal: str | None = None
+    run_id: str | None = None
+    runtime_root: str | None = None
+    started_at: str | None = None
+    iteration: int = 1
+    max_iterations: int = 8
+    max_tool_calls: int | None = None
+    max_model_tokens: int | None = None
+    model_usage: tuple[int, int, int, int, int, int] | None = None
+    prior_effects: bool = False
+    verifier_criterion_sha256: str | None = None
+    repo_verification_required: bool = False
+    verifier_criterion_rejected: bool = False
+    paused_call: PausedCallFacts | None = None
 
     def __post_init__(self) -> None:
-        if self.schema_version != RUN_STATE_SCHEMA_VERSION:
+        if self.schema_version != CONTINUATION_SCHEMA_VERSION:
             raise RunStateCorruptError("continuation.schema_version: неизвестная версия")
         if type(self.next_step) is not int or self.next_step < 0:
             raise RunStateCorruptError("continuation.next_step: ожидалось целое >= 0")
+        if type(self.iteration) is not int or self.iteration < 1:
+            raise RunStateCorruptError("continuation.iteration: ожидалось целое >= 1")
+        if type(self.max_iterations) is not int or self.max_iterations < 1:
+            raise RunStateCorruptError("continuation.max_iterations: ожидалось целое >= 1")
+        for budget in (self.max_tool_calls, self.max_model_tokens):
+            if budget is not None and (type(budget) is not int or budget < 1):
+                raise RunStateCorruptError("continuation: предел бюджета должен быть целым >= 1")
+        if self.model_usage is not None:
+            if len(self.model_usage) != 6 or any(
+                type(item) is not int or item < 0 for item in self.model_usage
+            ):
+                raise RunStateCorruptError("continuation.model_usage: ожидались 6 неотрицательных")
+        if type(self.prior_effects) is not bool:
+            raise RunStateCorruptError("continuation.prior_effects: ожидалось bool")
+        for text in (self.goal, self.run_id, self.runtime_root, self.started_at):
+            if text is not None:
+                _record_text(text, "continuation", limit=16384)
+        if self.verifier_criterion_sha256 is not None:
+            _record_digest(self.verifier_criterion_sha256, "continuation.verifier_criterion_sha256")
         if len(self.operation_ids) > MAX_RUN_STATE_REFS:
             raise RunStateCorruptError("continuation.operation_ids: слишком много ссылок")
         if len(self.observation_ids) > MAX_RUN_STATE_REFS:
@@ -275,10 +443,32 @@ class RunContinuationState:
             "operation_ids": list(self.operation_ids),
             "observation_ids": list(self.observation_ids),
             "next_step": self.next_step,
+            "goal": self.goal,
+            "run_id": self.run_id,
+            "runtime_root": self.runtime_root,
+            "started_at": self.started_at,
+            "iteration": self.iteration,
+            "max_iterations": self.max_iterations,
+            "max_tool_calls": self.max_tool_calls,
+            "max_model_tokens": self.max_model_tokens,
+            "model_usage": list(self.model_usage) if self.model_usage is not None else None,
+            "prior_effects": self.prior_effects,
+            "verifier_criterion_sha256": self.verifier_criterion_sha256,
+            "repo_verification_required": self.repo_verification_required,
+            "verifier_criterion_rejected": self.verifier_criterion_rejected,
+            "paused_call": self.paused_call.to_payload() if self.paused_call is not None else None,
         }
 
     @classmethod
     def from_payload(cls, payload: object) -> RunContinuationState:
+        if not isinstance(payload, dict) or payload.get("schema_version") != (
+            CONTINUATION_SCHEMA_VERSION
+        ):
+            # A v1 record kept references only and cannot be replayed: refused,
+            # never read as a continuation that has nothing to do.
+            raise RunStateCorruptError(
+                "continuation: запись не версии 2 — восстановление невозможно (fail-closed)"
+            )
         data = _record_mapping(
             payload,
             "continuation",
@@ -288,18 +478,76 @@ class RunContinuationState:
                 "operation_ids",
                 "observation_ids",
                 "next_step",
+                "goal",
+                "run_id",
+                "runtime_root",
+                "started_at",
+                "iteration",
+                "max_iterations",
+                "max_tool_calls",
+                "max_model_tokens",
+                "model_usage",
+                "prior_effects",
+                "verifier_criterion_sha256",
+                "repo_verification_required",
+                "verifier_criterion_rejected",
+                "paused_call",
             },
         )
         pending = data["pending_subject"]
-        next_step = data["next_step"]
-        if type(next_step) is not int:
-            raise RunStateCorruptError("continuation.next_step: ожидалось целое")
+        paused_call = data["paused_call"]
+        raw_usage = data["model_usage"]
+        usage: tuple[int, int, int, int, int, int] | None = None
+        if raw_usage is not None:
+            if not isinstance(raw_usage, list) or not all(type(item) is int for item in raw_usage):
+                raise RunStateCorruptError("continuation.model_usage: ожидался список целых")
+            items = tuple(int(item) for item in raw_usage)
+            if len(items) != 6:
+                raise RunStateCorruptError("continuation.model_usage: ожидалось 6 значений")
+            usage = (items[0], items[1], items[2], items[3], items[4], items[5])
+        texts: dict[str, str | None] = {}
+        for key in ("goal", "run_id", "runtime_root", "started_at"):
+            text_value = data[key]
+            if text_value is not None and not isinstance(text_value, str):
+                raise RunStateCorruptError(f"continuation.{key}: ожидалась строка или null")
+            texts[key] = text_value
+        raw_criterion = data["verifier_criterion_sha256"]
+        if raw_criterion is not None and not isinstance(raw_criterion, str):
+            raise RunStateCorruptError("continuation.verifier_criterion_sha256: ожидалась строка")
+        flags: dict[str, bool] = {}
+        for key in ("prior_effects", "repo_verification_required", "verifier_criterion_rejected"):
+            if type(data[key]) is not bool:
+                raise RunStateCorruptError(f"continuation.{key}: ожидалось bool")
+            flags[key] = bool(data[key])
+        budgets: dict[str, int | None] = {}
+        for key in ("max_tool_calls", "max_model_tokens"):
+            limit_value = data[key]
+            if limit_value is None:
+                budgets[key] = None
+            elif type(limit_value) is int:
+                budgets[key] = int(limit_value)
+            else:
+                raise RunStateCorruptError(f"continuation.{key}: ожидалось целое или null")
         return cls(
-            schema_version=data["schema_version"] if type(data["schema_version"]) is int else -1,
+            schema_version=CONTINUATION_SCHEMA_VERSION,
             pending_subject=None if pending is None else PendingSubject.from_payload(pending),
             operation_ids=_record_ids(data["operation_ids"], "continuation.operation_ids"),
             observation_ids=_record_ids(data["observation_ids"], "continuation.observation_ids"),
-            next_step=next_step,
+            next_step=data["next_step"] if type(data["next_step"]) is int else -1,
+            goal=texts["goal"],
+            run_id=texts["run_id"],
+            runtime_root=texts["runtime_root"],
+            started_at=texts["started_at"],
+            iteration=data["iteration"] if type(data["iteration"]) is int else 0,
+            max_iterations=data["max_iterations"] if type(data["max_iterations"]) is int else 0,
+            max_tool_calls=budgets["max_tool_calls"],
+            max_model_tokens=budgets["max_model_tokens"],
+            model_usage=usage,
+            prior_effects=flags["prior_effects"],
+            verifier_criterion_sha256=raw_criterion,
+            repo_verification_required=flags["repo_verification_required"],
+            verifier_criterion_rejected=flags["verifier_criterion_rejected"],
+            paused_call=None if paused_call is None else PausedCallFacts.from_payload(paused_call),
         )
 
 

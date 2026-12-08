@@ -7,6 +7,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict, replace
+from functools import partial
 from typing import Literal, cast
 
 from aiohttp import web
@@ -2174,6 +2175,18 @@ async def handle_ui_approval_continue(
                 or (request_cancellation is not None and request_cancellation.is_set())
             ):
                 return not_started("approval_continuation_unavailable")
+            # E05-T05: the process that paused the run may be gone. When it is,
+            # the pause is named by its durable run id and everything else comes
+            # from the run's own record — no in-memory continuation is consulted.
+            run_store: TaskRunStore = request.app["task_run_store"]
+            run_scope = RunScope(scope.principal_id, session_id)
+            restart_run_id: str | None = None
+            restart_expected = mode == "auto" and agent.last_approval_request is None
+            if restart_expected:
+                candidate = resume_payload.get("durable_run_id")
+                restart_run_id = candidate if isinstance(candidate, str) else None
+                if restart_run_id is None:
+                    return not_started("approval_continuation_unavailable")
             resolver = cast(RuntimeModelResolverProtocol, request.app["runtime_model_resolver"])
             selected_config = await resolver.resolve_main(session_id)
             if selected_config is None:
@@ -2190,9 +2203,12 @@ async def handle_ui_approval_continue(
             try:
                 _require_scoped_provider_access(request, selected_config.provider, selected_config)
                 await _validate_chatgpt_plan_grant(request, selected_config.provider)
-                agent.validate_chat_approval_model(
-                    identity, expected_config, _resolve_provider_api_key(selected_config.provider)
-                )
+                if restart_run_id is None:
+                    agent.validate_chat_approval_model(
+                        identity,
+                        expected_config,
+                        _resolve_provider_api_key(selected_config.provider),
+                    )
             except (ChatApprovalUnavailable, ChatGPTPlanError, ValueError, PermissionError):
                 return not_started("approval_continuation_unavailable")
             resume_security = None
@@ -2202,27 +2218,33 @@ async def handle_ui_approval_continue(
                     hub=hub, session_id=session_id
                 )
                 try:
-                    agent.validate_chat_approval_security(
-                        identity,
-                        fingerprint_json_payload(
-                            {"tools": resume_security[0], "policy": resume_security[1]}
-                        ),
-                        accepted_categories,
-                    )
+                    if restart_run_id is None:
+                        agent.validate_chat_approval_security(
+                            identity,
+                            fingerprint_json_payload(
+                                {"tools": resume_security[0], "policy": resume_security[1]}
+                            ),
+                            accepted_categories,
+                        )
                 except ChatApprovalUnavailable as exc:
                     return not_started(str(exc))
             await _apply_agent_runtime_state(
                 agent=agent, hub=hub, session_id=session_id, security_snapshot=resume_security
             )
-            try:
-                agent.validate_chat_approval(identity)
-            except ChatApprovalUnavailable as exc:
-                return not_started(str(exc))
             accepted_run: TaskRun | None = None
-            run_store: TaskRunStore = request.app["task_run_store"]
-            run_scope = RunScope(scope.principal_id, session_id)
-            if mode in {"ask", "auto"}:
+            if restart_run_id is not None:
+                # The run is named by its durable record; the store enforces
+                # ownership, so a run of another principal or session is
+                # unreadable and the resume never starts.
                 try:
+                    accepted_run = run_store.get(run_scope, restart_run_id)
+                except LookupError:
+                    return not_started("approval_continuation_unavailable")
+                if accepted_run.state != RunState.RUNNING or accepted_run.scope != run_scope:
+                    return not_started("approval_continuation_unavailable")
+            elif mode in {"ask", "auto"}:
+                try:
+                    agent.validate_chat_approval(identity)
                     accepted_run = agent.chat_approval_run(identity)
                     if (
                         accepted_run is None
@@ -2233,11 +2255,18 @@ async def handle_ui_approval_continue(
                         return not_started("approval_continuation_unavailable")
                 except (ChatApprovalUnavailable, LookupError):
                     return not_started("approval_continuation_unavailable")
-            pause_reader = getattr(agent, "chat_user_auth_request", None)
-            try:
-                user_auth_pause = pause_reader(identity) if callable(pause_reader) else None
-            except ChatApprovalUnavailable as exc:
-                return not_started(str(exc))
+            else:
+                try:
+                    agent.validate_chat_approval(identity)
+                except ChatApprovalUnavailable as exc:
+                    return not_started(str(exc))
+            user_auth_pause = None
+            if restart_run_id is None:
+                pause_reader = getattr(agent, "chat_user_auth_request", None)
+                try:
+                    user_auth_pause = pause_reader(identity) if callable(pause_reader) else None
+                except ChatApprovalUnavailable as exc:
+                    return not_started(str(exc))
             if (user_auth_pause is not None) != (user_auth_choice is not None):
                 # Пауза на вход продолжается только «Готово»/retry, approval — только approval.
                 return not_started("approval_continuation_unavailable")
@@ -2291,21 +2320,28 @@ async def handle_ui_approval_continue(
                     )
                     categories.update(agent.last_approval_request.required_categories)
                 agent.set_session_context(session_id, categories)
-                with workspace_root_context(session_root):
-                    worker = asyncio.create_task(
-                        asyncio.to_thread(
-                            agent.resume_chat_user_auth,
-                            identity,
-                            user_auth_choice,
-                            cancellation_token=generation.token,
-                        )
-                        if user_auth_choice is not None
-                        else asyncio.to_thread(
-                            agent.resume_chat_approval,
-                            identity,
-                            cancellation_token=generation.token,
-                        )
+                if restart_run_id is not None:
+                    resume_call = partial(
+                        agent.resume_restarted_auto_run,
+                        restart_run_id,
+                        store=run_store,
+                        cancellation_token=generation.token,
                     )
+                elif user_auth_choice is not None:
+                    resume_call = partial(
+                        agent.resume_chat_user_auth,
+                        identity,
+                        user_auth_choice,
+                        cancellation_token=generation.token,
+                    )
+                else:
+                    resume_call = partial(
+                        agent.resume_chat_approval,
+                        identity,
+                        cancellation_token=generation.token,
+                    )
+                with workspace_root_context(session_root):
+                    worker = asyncio.create_task(asyncio.to_thread(resume_call))
                 try:
                     response = await asyncio.shield(worker)
                 except asyncio.CancelledError:

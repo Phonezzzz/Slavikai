@@ -46,7 +46,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from core.approval_policy import ApprovalRequired
 from core.criterion import read_criterion
@@ -71,7 +71,7 @@ from core.postconditions import (
     PostconditionReader,
     collect_browser_state_facts,
 )
-from core.response_preferences import compose_response_preferences
+from core.response_preferences import ResponsePreferences, compose_response_preferences
 from core.run_contract import RunBudget, run_policy_state
 from core.run_outcome import (
     Disposition,
@@ -85,7 +85,12 @@ from core.run_outcome import (
     unverified_effects_verification,
 )
 from core.run_state_recorder import RunOperatingStateRecorder
-from core.run_state_recovery import DurablePauseRefused, read_durable_pause
+from core.run_state_recovery import (
+    DurablePauseRefused,
+    RestoredPause,
+    read_durable_pause,
+    restore_pause,
+)
 from core.skills.index import SkillResolution
 from core.skills.runtime import skill_run_metadata, skill_run_report
 from core.tool_gateway import AutoFileEffects
@@ -102,12 +107,14 @@ from core.workspace_python_execution import (
     RootlessPythonExecutor,
 )
 from llm.brain_base import Brain
+from llm.types import LLMUsage, ModelConfig, ToolCall, ToolSpec
 from shared.auto_models import (
     AutoRunStatus,
     normalize_auto_state,
     utc_now_iso,
 )
 from shared.models import JSONValue, LLMMessage
+from shared.task_run import RunOperatingState
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -217,6 +224,10 @@ class _RunFrame:
     # the carrier across resume, so a resumed frame never replaces the start
     # policy with the policy it happens to run under now.
     policy_sha256: str | None = None
+    # E05-T05: the pause rebuilt from durable facts by a restarted process. The
+    # frame carries it into the same ``_execute_frame`` the live path uses, so a
+    # restart continues through one runtime, not a second one.
+    restored: RestoredPause | None = None
 
 
 @dataclass
@@ -249,6 +260,116 @@ def _unavailable_verification() -> VerificationResult:
         fail_type="execution_unavailable",
         excerpt=reason,
         verifier_profile="unavailable",
+    )
+
+
+def _restored_state(
+    restored: RestoredPause, run_root: Path, budgets: AutoBudgets
+) -> dict[str, JSONValue]:
+    """The UI state of a run that a restart continues, honest about the gap."""
+    started_at = restored.started_at or utc_now_iso()
+    return {
+        "run_id": restored.run_id,
+        "status": AutoRunStatus.RUNNING.value,
+        "goal": restored.goal,
+        "root_path": str(run_root),
+        "started_at": started_at,
+        "updated_at": started_at,
+        "planner": {},
+        "plan": None,
+        "coders": [],
+        "merge": {},
+        "execution_metrics": {"files_touched": None},
+        "budgets": budgets.to_dict(),
+        "verifier": None,
+        "verifier_criterion_sha256": restored.verifier_criterion_sha256,
+        "approval": None,
+        "error": None,
+        "error_code": None,
+        "missing_paths": [],
+        "skill": skill_run_report(None, status="skipped", reason="no_match"),
+    }
+
+
+def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, ...]:
+    """The bar the run declared, read back from the criterion it stored."""
+    from core.postconditions import Postcondition
+
+    restored: list[Postcondition] = []
+    for record in state.postconditions or ():
+        try:
+            restored.append(
+                Postcondition.from_json(
+                    {"kind": record.check["kind"], "params": record.check["params"]}
+                )
+            )
+        except (KeyError, ValueError, TypeError):
+            # A record this version cannot rebuild means the run's bar cannot be
+            # re-evaluated: refuse rather than verify against a smaller one.
+            raise DurablePauseRefused("run_state_corrupt") from None
+    return tuple(check.with_revision() for check in restored)
+
+
+def _restored_continuation(
+    restored: RestoredPause,
+    *,
+    system_prompt: str,
+    preferences: ResponsePreferences,
+    tools: list[ToolSpec],
+    config: ModelConfig | None,
+    capture_binding: CaptureBinding | None,
+) -> ToolLoopContinuation:
+    """The continuation a restarted process rebuilds from durable facts.
+
+    The loop resumes by dispatching the pending call the record holds and then
+    asking the model to continue; the history it needs is the run's system
+    prompt and goal, not the previous process's model transcript. Executed-call
+    payloads are not durable, so ``executed`` starts empty and the run's earlier
+    effects travel as a fact (``prior_effects``), never as invented calls.
+    """
+    history = compose_response_preferences(
+        [
+            LLMMessage(role="system", content=system_prompt),
+            LLMMessage(role="user", content=restored.goal),
+        ],
+        preferences,
+    )
+    usage = restored.model_usage
+    model_usage = (
+        ModelUsageSummary(
+            started_calls=usage[0],
+            reported_calls=usage[1],
+            unknown_calls=usage[2],
+            reported_sum=LLMUsage(
+                prompt_tokens=usage[3],
+                completion_tokens=usage[4],
+                total_tokens=usage[5],
+            ),
+        )
+        if usage is not None
+        else None
+    )
+    return ToolLoopContinuation(
+        history=history,
+        executed=[],
+        pending_calls=[
+            ToolCall(
+                id=restored.call_id,
+                name=restored.tool,
+                arguments=cast("dict[str, JSONValue]", restored.arguments),
+            )
+        ],
+        approval=restored.approval,
+        text="",
+        iteration=restored.iteration,
+        max_iterations=restored.max_iterations,
+        tools=tools,
+        config=config,
+        max_tool_calls=restored.max_tool_calls,
+        expires_at_monotonic=None,
+        model_usage=model_usage,
+        max_model_tokens=restored.max_model_tokens,
+        capture_binding=capture_binding,
     )
 
 
@@ -528,6 +649,18 @@ class AutoPresetRunner:
             system_prompt = AUTO_V1_SYSTEM_PROMPT
             if skill_resolution is not None:
                 system_prompt = f"{system_prompt}\n\n{skill_resolution.system_instruction()}"
+            if continuation is None and frame.restored is not None:
+                # A restarted process rebuilds the pause from its own record and
+                # continues through this same frame and loop.
+                continuation = _restored_continuation(
+                    frame.restored,
+                    system_prompt=system_prompt,
+                    preferences=self.parent.response_preferences,
+                    tools=tool_specs,
+                    config=self.parent.main_config,
+                    capture_binding=frame.capture_binding,
+                )
+                prior_effects = prior_effects or frame.restored.prior_effects
             loop_result = AgentToolLoop(
                 **run_budget.loop_kwargs(started_monotonic=started_monotonic)
             ).run(
@@ -958,7 +1091,18 @@ class AutoPresetRunner:
                     next_steps=[],
                 )
             if recorder is not None:
-                recorder.record_pause(exc.continuation, exc.request)
+                recorder.record_pause(
+                    exc.continuation,
+                    exc.request,
+                    goal=goal,
+                    run_id=frame.run_id,
+                    runtime_root=str(frame.workspace_root),
+                    started_at=frame.started_at,
+                    prior_effects=prior_effects,
+                    verifier_criterion_sha256=frame.verifier_criterion_sha256,
+                    repo_verification_required=frame.repo_verification_required,
+                    verifier_criterion_rejected=frame.verifier_criterion_rejected,
+                )
             self._paused_runs[run_id_value] = _PausedRun(frame, exc.continuation)
             state["approval"] = {
                 "status": "required",
@@ -1024,6 +1168,85 @@ class AutoPresetRunner:
             if paused.continuation is continuation:
                 return run_id
         raise AutoContinuationUnavailable("auto_continuation_unavailable")
+
+    def resume_durable(
+        self,
+        binding: CaptureBinding,
+        *,
+        cancellation_token: asyncio.Event | None = None,
+    ) -> AutoRunOutcome:
+        """Continue a run that another process paused, from durable facts only.
+
+        This is the restart entry. It reads the pause the run itself recorded,
+        refuses anything it cannot prove (foreign or corrupt record, changed
+        policy, a withheld subject, a run_root that is no longer the workspace it
+        ran in) and otherwise re-enters ``_execute_frame`` — the same runtime the
+        live path uses — with a frame rebuilt from those facts.
+        """
+        if (
+            binding.run.scope.principal_id != self.parent.user_id
+            or binding.run.scope.session_id != self.parent.session_id
+        ):
+            raise AutoContinuationUnavailable("auto_continuation_unavailable")
+        try:
+            state = read_durable_pause(
+                binding,
+                run_id=binding.run.task_run_id,
+                current_policy=self.parent._run_spec().policy,
+            )
+            if state is None:
+                raise DurablePauseRefused("auto_continuation_unavailable")
+            restored = restore_pause(state)
+            run_root = self._restored_run_root(restored)
+        except DurablePauseRefused as exc:
+            raise AutoContinuationUnavailable(exc.code) from exc
+        budgets = _resolve_auto_budgets()
+        state_dict = _restored_state(restored, run_root, budgets)
+        frame = _RunFrame(
+            run_id=restored.run_id,
+            goal=restored.goal,
+            started_at=restored.started_at or utc_now_iso(),
+            started_monotonic=time.monotonic(),
+            workspace_root=run_root,
+            budgets=budgets,
+            state=state_dict,
+            skill_resolution=None,
+            brain=self.parent._get_main_brain(),
+            principal_id=self.parent.user_id,
+            session_id=self.parent.session_id,
+            runtime_root=self.parent.runtime_workspace_root,
+            file_effects=AutoFileEffects(budgets.max_files_touched),
+            capture_binding=binding,
+            verifier_criterion_sha256=restored.verifier_criterion_sha256,
+            repo_verification_required=restored.repo_verification_required,
+            verifier_criterion_rejected=restored.verifier_criterion_rejected,
+            bound_postconditions=_restored_postconditions(state),
+            postcondition_reader=make_user_postcondition_reader(self.parent),
+            policy_sha256=state.policy.sha256 if state.policy is not None else None,
+            restored=restored,
+        )
+        self._set_state(state_dict)
+        return self._execute_frame(frame, cancellation_token=cancellation_token)
+
+    def _restored_run_root(self, restored: RestoredPause) -> Path:
+        """The root the run actually ran in, or a refusal if it moved.
+
+        The verifier runs trusted commands under this root, so a record that
+        points somewhere else than this workspace is refused rather than obeyed.
+        """
+        allowed = {
+            str(self.workspace_root.resolve()),
+            str(get_workspace_root().resolve()),
+        }
+        runtime_root = self.parent.runtime_workspace_root
+        if runtime_root:
+            allowed.add(str(Path(runtime_root).resolve()))
+        if restored.runtime_root is None:
+            return self.workspace_root
+        recorded = Path(restored.runtime_root)
+        if str(recorded.resolve()) not in allowed:
+            raise DurablePauseRefused("resume_runtime_root_changed")
+        return recorded.resolve()
 
     def validate_resume(
         self, run_id: str, continuation: ToolLoopContinuation | None = None

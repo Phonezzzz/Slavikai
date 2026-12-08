@@ -24,6 +24,7 @@ from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, Tas
 from shared.task_run import (
     MAX_RUN_STATE_REFS,
     PendingSubject,
+    CONTINUATION_SCHEMA_VERSION,
     RunApprovalState,
     RunContinuationState,
     RunOutcomeState,
@@ -70,7 +71,7 @@ def _filled(path: Path) -> tuple[str, RunPolicy]:
         SCOPE,
         run.task_run_id,
         RunContinuationState(
-            schema_version=1,
+            schema_version=CONTINUATION_SCHEMA_VERSION,
             pending_subject=PendingSubject(kind="tool_operation", subject_id="7", digest="b" * 64),
             operation_ids=("3f2a-capture-op",),
             observation_ids=("b1e4-capture-obs-1", "b1e4-capture-obs-2"),
@@ -209,7 +210,7 @@ def test_partial_transition_is_stored_but_not_executed(tmp_path: Path) -> None:
         SCOPE,
         run.task_run_id,
         RunContinuationState(
-            schema_version=1,
+            schema_version=CONTINUATION_SCHEMA_VERSION,
             pending_subject=PendingSubject(kind="tool_operation", subject_id="9", digest="9" * 64),
             operation_ids=("late-capture-op",),
             observation_ids=(),
@@ -456,7 +457,7 @@ def test_oversized_and_invalid_records_are_refused(tmp_path: Path) -> None:
         )
     with pytest.raises(RunStateCorruptError):
         RunContinuationState(
-            schema_version=2,
+            schema_version=CONTINUATION_SCHEMA_VERSION + 1,
             pending_subject=None,
             operation_ids=(),
             observation_ids=(),

@@ -86,7 +86,7 @@ from shared.models import (
 from shared.policy_models import PolicyAction, PolicyRule, PolicyScope
 from shared.sandbox import normalize_sandbox_path
 from shared.sandbox_execution import sandbox_execution_failure
-from shared.task_run import TaskRun
+from shared.task_run import RunScope, RunState, TaskRun
 from shared.tool_capture import CaptureBinding
 from tools.tool_registry import ExecutionMode
 from tools.workspace_tools import MAX_FILE_BYTES, WORKSPACE_ROOT
@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     from core.desktop_security import DesktopPathSecurity
     from core.rule_engine import RuleEngine
     from core.skills.candidates import SkillCandidateWriter
+    from core.task_run_storage import TaskRunStore
     from core.tracer import Tracer
     from memory.memory_companion_store import MemoryCompanionStore
     from memory.memory_inbox_writer import MemoryInboxWriter
@@ -450,6 +451,11 @@ class AgentToolsMixin:
             "continuation_id": identity,
             "execution_mode": self.runtime_mode,
         }
+        durable_run = exc.continuation.capture_binding
+        if self.runtime_mode == "auto" and durable_run is not None:
+            # The name a restarted process uses to find this pause in its own
+            # durable state; the in-memory continuation id does not survive.
+            self.last_approval_resume_payload["durable_run_id"] = durable_run.run.task_run_id
 
     def bind_chat_approval_run(
         self,
@@ -514,6 +520,39 @@ class AgentToolsMixin:
         pending = self._pending_chat_approval
         assert pending is not None
         return pending.task_run
+
+    def resume_restarted_auto_run(
+        self,
+        run_id: str,
+        *,
+        store: TaskRunStore,
+        cancellation_token: asyncio.Event | None = None,
+    ) -> AgentResponse:
+        """Continue an auto run that a previous process paused (E05-T05).
+
+        The process that paused the run is gone, so there is no in-memory
+        continuation to resume. Everything needed is read back from the run's
+        own durable state; a foreign, corrupt or unproven pause is refused with
+        no effect.
+        """
+        if self.runtime_mode != "auto" or self.session_id is None:
+            raise ChatApprovalUnavailable("approval_continuation_unavailable")
+        scope = RunScope(self.user_id, self.session_id)
+        try:
+            run = store.get(scope, run_id)
+        except LookupError as exc:
+            raise ChatApprovalUnavailable("approval_continuation_unavailable") from exc
+        if run.state != RunState.RUNNING:
+            raise ChatApprovalUnavailable("approval_continuation_unavailable")
+        binding = CaptureBinding(store, run)
+        try:
+            outcome = self.auto_preset.resume_durable(
+                binding, cancellation_token=cancellation_token
+            )
+        except AutoContinuationUnavailable as exc:
+            raise ChatApprovalUnavailable(str(exc)) from exc
+        self._log_chat_interaction(raw_input=run_id, response_text=outcome.text)
+        return AgentResponse(outcome.text, runtime_result=outcome)
 
     def validate_chat_approval(self, identity: str) -> None:
         pending = self._pending_chat_approval

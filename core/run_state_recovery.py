@@ -9,14 +9,17 @@ resume is the one place where a wrong record would execute tools.
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from core.approval_policy import ApprovalCategory, ApprovalPrompt, ApprovalRequest
 from core.run_contract import run_policy_state
 from shared.task_run import RunOperatingState, RunStateCorruptError
 
 if TYPE_CHECKING:
     from core.run_contract import RunPolicy
-    from shared.task_run import RunScope
+    from shared.task_run import RunContinuationState, RunScope
     from shared.tool_capture import CaptureBinding
 
 
@@ -69,3 +72,106 @@ def read_durable_pause(
         if current.sha256 != state.policy.sha256:
             raise DurablePauseRefused("policy_mismatch")
     return state
+
+
+@dataclass(frozen=True)
+class RestoredPause:
+    """A paused run rebuilt from durable facts, ready to continue.
+
+    Only what the run itself recorded: the goal and frame facts it started with,
+    and the pending operation with its approval. Nothing here is guessed, and a
+    fact the record does not hold is a refusal, not a default.
+    """
+
+    goal: str
+    run_id: str
+    runtime_root: str | None
+    started_at: str | None
+    call_id: str
+    tool: str
+    arguments: dict[str, object]
+    approval: ApprovalRequest
+    iteration: int
+    max_iterations: int
+    max_tool_calls: int | None
+    max_model_tokens: int | None
+    model_usage: tuple[int, int, int, int, int, int] | None
+    prior_effects: bool
+    verifier_criterion_sha256: str | None
+    repo_verification_required: bool
+    verifier_criterion_rejected: bool
+
+
+def restore_pause(state: RunOperatingState) -> RestoredPause:
+    """Rebuild the pending operation and its approval, or refuse.
+
+    The loop continues a pause by dispatching ``pending_calls[0]`` through
+    ``gateway.call_approved_once``, which re-checks the exact approval subject.
+    That subject is durable only when the pause could be recorded faithfully
+    (see ``RunOperatingStateRecorder.record_pause``); everything else is refused
+    here, before a single tool runs.
+    """
+    continuation: RunContinuationState | None = state.continuation
+    if continuation is None:
+        raise DurablePauseRefused("auto_continuation_unavailable")
+    if continuation.goal is None or continuation.run_id is None:
+        raise DurablePauseRefused("auto_continuation_unavailable")
+    call = continuation.paused_call
+    if call is None:
+        raise DurablePauseRefused("resume_subject_unavailable")
+    if call.request_json is None:
+        # Withheld on purpose (credential-shaped arguments, a live workspace
+        # binding, or an oversized subject): dispatching anything else would be
+        # a different operation than the one the human was asked to approve.
+        raise DurablePauseRefused("resume_subject_unavailable")
+    if state.approvals and state.approvals[-1].decision != "pending":
+        raise DurablePauseRefused("resume_approval_not_pending")
+    try:
+        subject = json.loads(call.request_json)
+    except json.JSONDecodeError as exc:
+        raise DurablePauseRefused("run_state_corrupt") from exc
+    if not isinstance(subject, dict) or set(subject) != {"name", "args"}:
+        raise DurablePauseRefused("run_state_corrupt")
+    if subject["name"] != call.tool or not isinstance(subject["args"], dict):
+        raise DurablePauseRefused("run_state_corrupt")
+    if call.category is None:
+        raise DurablePauseRefused("resume_subject_unavailable")
+    try:
+        approval = ApprovalRequest(
+            category=cast("ApprovalCategory", call.category),
+            required_categories=[
+                cast("ApprovalCategory", item) for item in call.required_categories
+            ],
+            prompt=ApprovalPrompt(
+                what=call.prompt_what,
+                why=call.prompt_why,
+                risk=call.prompt_risk,
+                changes=[],
+            ),
+            tool=call.tool,
+            details={},
+            session_id=call.session_id,
+            request_json=call.request_json,
+            user_auth_attempt_id=call.user_auth_attempt_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - a malformed category is a refusal
+        raise DurablePauseRefused("run_state_corrupt") from exc
+    return RestoredPause(
+        goal=continuation.goal,
+        run_id=continuation.run_id,
+        runtime_root=continuation.runtime_root,
+        started_at=continuation.started_at,
+        call_id=call.call_id,
+        tool=call.tool,
+        arguments=dict(cast("dict[str, object]", subject["args"])),
+        approval=approval,
+        iteration=continuation.iteration,
+        max_iterations=continuation.max_iterations,
+        max_tool_calls=continuation.max_tool_calls,
+        max_model_tokens=continuation.max_model_tokens,
+        model_usage=continuation.model_usage,
+        prior_effects=continuation.prior_effects,
+        verifier_criterion_sha256=continuation.verifier_criterion_sha256,
+        repo_verification_required=continuation.repo_verification_required,
+        verifier_criterion_rejected=continuation.verifier_criterion_rejected,
+    )

@@ -24,7 +24,9 @@ from typing import TYPE_CHECKING, Protocol, cast
 from core.run_contract import run_policy_state
 from core.run_outcome import RunOutcome, run_outcome_state
 from shared.task_run import (
-    RUN_STATE_SCHEMA_VERSION,
+    CONTINUATION_SCHEMA_VERSION,
+    MAX_PENDING_SUBJECT_BYTES,
+    PausedCallFacts,
     PendingSubject,
     RunApprovalState,
     RunContinuationState,
@@ -129,6 +131,90 @@ def _pending_subject(pending: object, *, call: object | None = None) -> PendingS
     raise ValueError(f"unsupported pause subject: {type(pending).__name__}")
 
 
+_SENSITIVE_ARGUMENT_KEYS = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "authorization",
+        "cookie",
+        "credentials",
+        "password",
+        "passwd",
+        "private_key",
+        "secret",
+        "token",
+    }
+)
+
+
+def _looks_sensitive(arguments: object) -> bool:
+    """Whether the call's arguments must not be written to the record.
+
+    Key-based and deliberately narrow: the record is readable by anything that
+    can read the store, so an argument that names a credential is withheld and
+    the paused run then refuses replay instead of leaking it.
+    """
+    stack: list[object] = [arguments]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, value in item.items():
+                if isinstance(key, str) and key.strip().lower() in _SENSITIVE_ARGUMENT_KEYS:
+                    return True
+                stack.append(value)
+        elif isinstance(item, list | tuple):
+            stack.extend(item)
+        elif isinstance(item, str) and item.startswith("Bearer "):
+            return True
+    return False
+
+
+def _paused_call_facts(request: ApprovalRequest, call: object | None) -> PausedCallFacts | None:
+    """The pending operation as durable facts, or the facts of its refusal.
+
+    ``request_json`` is stored only when the call can be re-dispatched after a
+    restart: the exact subject, small enough to keep, free of credential-shaped
+    arguments and not bound to a live workspace binding. Otherwise the digest
+    and the categories stay durable and recovery refuses — the pause is still
+    recorded, it is just not replayable.
+    """
+    subject = request.request_json
+    if subject is None:
+        from core.approval_policy import ApprovalRequest as _ApprovalRequest
+
+        if not isinstance(request, _ApprovalRequest):  # pragma: no cover - typed above
+            return None
+        details = request.details
+        subject = canonical_json({"name": request.tool, "args": details.get("arguments", details)})
+    if call is None:
+        call_id = str(request.request_json or "")
+        tool = request.tool
+        arguments: object = None
+    else:
+        call_id = str(getattr(call, "id", "") or "")
+        tool = str(getattr(call, "name", request.tool) or request.tool)
+        arguments = getattr(call, "arguments", None)
+    replayable = (
+        bool(call_id)
+        and request.workspace_binding is None
+        and len(subject.encode("utf-8")) <= MAX_PENDING_SUBJECT_BYTES
+        and not _looks_sensitive(arguments)
+    )
+    return PausedCallFacts(
+        call_id=call_id or tool,
+        tool=tool,
+        request_json=subject if replayable else None,
+        request_sha256=sha256_hex(subject),
+        required_categories=tuple(str(item) for item in request.required_categories),
+        session_id=request.session_id,
+        category=str(request.category) if request.category is not None else None,
+        user_auth_attempt_id=request.user_auth_attempt_id,
+        prompt_what=request.prompt.what,
+        prompt_why=request.prompt.why,
+        prompt_risk=request.prompt.risk,
+    )
+
+
 class RunOperatingStateRecorder:
     """Writes one run's operating state; never raises into the run."""
 
@@ -187,23 +273,74 @@ class RunOperatingStateRecorder:
             lambda: self._store.record_postconditions(self._scope, self._run_id, records),
         )
 
-    def record_pause(self, continuation: ToolLoopContinuation, request: ApprovalRequest) -> None:
+    def record_pause(
+        self,
+        continuation: ToolLoopContinuation,
+        request: ApprovalRequest,
+        *,
+        goal: str | None = None,
+        run_id: str | None = None,
+        runtime_root: str | None = None,
+        started_at: str | None = None,
+        prior_effects: bool = False,
+        verifier_criterion_sha256: str | None = None,
+        repo_verification_required: bool = False,
+        verifier_criterion_rejected: bool = False,
+    ) -> None:
         """Record a pause: the continuation facts and the pending approval.
 
-        Two independent writes: one failing does not drop the other fact.
+        v2 carries the pending operation itself (its exact approval subject when
+        it is safe to keep) plus the frame facts the run started with, so a
+        restarted process can rebuild the pause without the process that made
+        it. Two independent writes: one failing does not drop the other fact.
         """
+        from core.approval_policy import ApprovalRequest as _ApprovalRequest
+
         pending_call = continuation.pending_calls[0] if continuation.pending_calls else None
         subject: PendingSubject | None = None
         try:
             subject = _pending_subject(continuation.approval, call=pending_call)
+            # Only an approval pause is replayable: a manual user-auth pause
+            # continues through its own attempt, not through a tool dispatch.
+            paused_call = (
+                _paused_call_facts(request, pending_call)
+                if isinstance(request, _ApprovalRequest)
+                else None
+            )
+            usage = continuation.model_usage
             state = RunContinuationState(
-                schema_version=RUN_STATE_SCHEMA_VERSION,
+                schema_version=CONTINUATION_SCHEMA_VERSION,
                 pending_subject=subject,
                 # Capture ids live in the capture store, keyed by this run; the
                 # continuation record binds the pause, it does not copy them.
                 operation_ids=(),
                 observation_ids=(),
                 next_step=continuation.iteration,
+                goal=goal,
+                run_id=run_id,
+                runtime_root=runtime_root,
+                started_at=started_at,
+                iteration=max(continuation.iteration, 1),
+                max_iterations=max(continuation.max_iterations, 1),
+                max_tool_calls=continuation.max_tool_calls,
+                max_model_tokens=continuation.max_model_tokens,
+                model_usage=(
+                    (
+                        usage.started_calls,
+                        usage.reported_calls,
+                        usage.unknown_calls,
+                        usage.reported_sum.prompt_tokens,
+                        usage.reported_sum.completion_tokens,
+                        usage.reported_sum.total_tokens,
+                    )
+                    if usage is not None
+                    else None
+                ),
+                prior_effects=prior_effects or bool(continuation.executed),
+                verifier_criterion_sha256=verifier_criterion_sha256,
+                repo_verification_required=repo_verification_required,
+                verifier_criterion_rejected=verifier_criterion_rejected,
+                paused_call=paused_call,
             )
         except Exception as exc:  # noqa: BLE001 - recording never stops a run
             self._log.warning("run state not recorded (continuation): %s", exc)

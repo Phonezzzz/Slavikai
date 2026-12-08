@@ -20,6 +20,7 @@ from core.task_run_storage import TaskRunStore
 from llm.brain_base import Brain
 from llm.types import LLMResult, LLMUsage, ToolCall
 from shared.models import ToolResult
+from shared.tool_capture import CaptureBinding
 from tests.test_run_state_product_path import _agent, _durable_run
 from tests.test_run_state_terminal_paths import PauseCounterBrain
 
@@ -213,3 +214,19 @@ def test_a_resumed_run_stopped_by_budget_reports_its_earlier_effects(tmp_path: P
     assert state.outcome is not None
     # The executed prefix is a real effect, so the stopped outcome must say so.
     assert state.outcome.state_changing is True
+
+
+def test_a_restarted_runner_resumes_the_paused_run(tmp_path: Path) -> None:
+    agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = agent.last_auto_state["run_id"]
+
+    # A new runner in the same workspace, with nothing paused in memory.
+    fresh = AutoPresetRunner(agent, workspace_root=tmp_path)
+    assert run_id not in fresh._paused_runs
+
+    fresh.resume_durable(CaptureBinding(TaskRunStore(store.path), binding.run))
+
+    assert executed == ["pending_network"]
+    state = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
+    assert state.outcome is not None
+    assert run_outcome_from_state(state.outcome).ui_label in {"DONE", "UNVERIFIED"}

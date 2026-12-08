@@ -11,6 +11,7 @@ from core.agent_response import AgentResponse
 from core.approval_policy import ApprovalCategory, ApprovalRequest
 from core.desktop_policy import DesktopApprovalRule
 from core.response_preferences import ResponsePreferences
+from core.task_run_storage import TaskRunStore
 from core.user_auth import UserAuthChoice, UserAuthRequest
 from llm.capabilities import NativeToolQualification
 from llm.stream_model import StreamEvent
@@ -188,6 +189,13 @@ class AgentProtocol(Protocol):
         identity: str,
         choice: UserAuthChoice,
         *,
+        cancellation_token: asyncio.Event | None = None,
+    ) -> AgentResponse: ...
+    def resume_restarted_auto_run(
+        self,
+        run_id: str,
+        *,
+        store: TaskRunStore,
         cancellation_token: asyncio.Event | None = None,
     ) -> AgentResponse: ...
 

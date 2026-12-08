@@ -1,0 +1,113 @@
+"""E05-T05: the HTTP continue entry resumes a pause it has no memory of.
+
+The UI that asked for the approval is gone with the process that paused the run.
+This test removes the in-memory approval before the continue request, so the
+handler has only the run's durable record and the decision payload to work from.
+"""
+
+from __future__ import annotations
+
+from core.run_outcome import run_outcome_from_state
+from core.task_run_storage import TaskRunStore
+from llm.types import LLMResult, LLMUsage, ToolCall
+from shared.models import LLMMessage, ToolResult
+
+from .fakes import _create_client, _select_local_model
+from .test_stream_and_events import _RealAgentStreamingBrain, _RealStreamingAgent
+
+
+class _ApprovalBrain(_RealAgentStreamingBrain):
+    """One tool call that needs approval, then a final answer."""
+
+    supports_native_tools = True
+    supports_streaming_tools = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def generate(
+        self,
+        messages: list[LLMMessage],
+        config=None,  # noqa: ANN001
+        tools=None,  # noqa: ANN001
+    ) -> LLMResult:
+        del config, tools
+        self.calls += 1
+        if messages[-1].role == "tool":
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="finished after approval")
+        return LLMResult(
+            usage=LLMUsage(0, 0, 0),
+            text="asking",
+            tool_calls=[ToolCall(id="net-1", name="pending_network", arguments={})],
+        )
+
+
+def test_the_http_continue_resumes_from_the_durable_record(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+    brain = _ApprovalBrain()
+    agent = _RealStreamingAgent(
+        brain=brain,
+        memory_companion_db_path=str(tmp_path / "companion.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+    agent.tool_registry.register(
+        "pending_network",
+        lambda request: executed.append(request.name) or ToolResult.success({"output": "ok"}),
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={"type": "object"},
+    )
+
+    async def run() -> None:
+        client = await _create_client(agent)  # type: ignore[arg-type]
+        store = TaskRunStore(tmp_path / "runs.db")
+        client.app["task_run_store"] = store
+        session = (await (await client.get("/ui/api/status")).json())["session_id"]
+        await _select_local_model(client, session)
+        hub = client.app["ui_hub"]
+        await hub.set_session_workflow(session, mode="auto")
+        headers = {"X-Slavik-Session": session, "Idempotency-Key": "restart-resume"}
+        sent = await client.post("/ui/api/chat/send", headers=headers, json={"content": "hi"})
+        assert sent.status == 200
+        decision = await hub.get_session_decision(session)
+        assert decision["decision_type"] == "tool_approval"
+        resume_payload = decision["context"]["resume_payload"]
+        assert isinstance(resume_payload["durable_run_id"], str)
+        assert executed == []
+
+        # The process that paused the run is gone: no in-memory approval left.
+        agent.last_approval_request = None
+        agent.last_approval_resume_payload = None
+        agent._pending_chat_approval = None
+
+        response = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "approve_once"},
+        )
+        payload = await response.json()
+        assert response.status == 200, payload
+        assert payload["resume"]["ok"] is True, payload
+        assert payload["resume"]["data"]["output"] == "finished after approval", payload
+        assert executed == ["pending_network"]
+
+        state = TaskRunStore(tmp_path / "runs.db").run_state(
+            store.get(
+                __import__("shared.task_run", fromlist=["RunScope"]).RunScope(
+                    agent.user_id, session
+                ),
+                resume_payload["durable_run_id"],
+            ).scope,
+            resume_payload["durable_run_id"],
+        )
+        assert state.outcome is not None
+        assert run_outcome_from_state(state.outcome).ui_label in {"DONE", "UNVERIFIED"}
+
+    import asyncio
+
+    asyncio.run(run())
