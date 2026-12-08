@@ -1079,6 +1079,14 @@ def edit_plan(
             parsed[name] = _edit_value(name, raw)
         except QueueError as exc:
             errors.append(str(exc))
+    if "scope" in parsed and ticket.scope:
+        removed = sorted(set(ticket.scope) - set(parsed["scope"]))
+        if removed:
+            errors.append(
+                f"ticket {ticket_id}: edit не может стирать ранее принятый scope "
+                f"({', '.join(removed)}); scope только дополняется "
+                "(DEC-GOV-QUEUE-01-001 Q3)"
+            )
     if errors:
         raise QueueError("; ".join(errors))
 
@@ -1325,6 +1333,17 @@ def _write_slug(root: Path, remote: str) -> str:
     return repo_slug(root)
 
 
+def _live_target(root: Path, ref: str, remote: str) -> bool:
+    """Запись идёт в живую очередь: default-адрес или любой GitHub-репозиторий.
+
+    Один признак живости для всех мест, где читается тестовый источник: иначе
+    правило расходится между распоряжением Owner и фактами PR (DOT P1 по #247).
+    """
+    if ref == DEFAULT_REF and remote == DEFAULT_REMOTE:
+        return True
+    return any(_github_slug(item) for item in _remote_urls(root, remote))
+
+
 def _tree_spellings(root: Path, path: Path) -> tuple[str, ...]:
     """Написания дерева, которыми Owner вправе его назвать в распоряжении.
 
@@ -1450,9 +1469,16 @@ def _gh_api(root: Path, endpoint: str) -> dict[str, Any]:
     return _mapping(raw, endpoint)
 
 
-def github_pr(root: Path, pr: int) -> PRInfo:
+def github_pr(
+    root: Path, pr: int, *, ref: str = DEFAULT_REF, remote: str = DEFAULT_REMOTE
+) -> PRInfo:
     """Читает факты PR из GitHub; fixture используется только в тестах."""
     fixture = os.environ.get("SLAVIK_QUEUE_PR_FIXTURE")
+    if fixture and _live_target(root, ref, remote):
+        raise QueueError(
+            "факты PR читаются только из GitHub: тестовый источник "
+            "(SLAVIK_QUEUE_PR_FIXTURE) недопустим для живой очереди"
+        )
     if fixture:
         raw = json.loads(Path(fixture).read_text(encoding="utf-8"))
         payload = _mapping(raw, fixture)
@@ -1478,6 +1504,17 @@ def _nested(payload: Mapping[str, Any], key: str, sub: str) -> str:
     if isinstance(value, dict):
         return str(value.get(sub, ""))
     return ""
+
+
+def _directive_lines(body: str, marker: str) -> str:
+    """Строки распоряжения, несущие маркер: только они задают его предмет.
+
+    Связывание по всему тексту принимало упоминание в прозе за предмет
+    распоряжения: строка «не регистрируй W9» связывала W9. Предмет обязан быть
+    назван в строке маркера — там, где Owner формулирует само распоряжение.
+    """
+    lines = [line for line in body.splitlines() if marker in line]
+    return "\n".join(lines) if lines else body
 
 
 def verify_owner_order(
@@ -1509,10 +1546,7 @@ def verify_owner_order(
         # Живая очередь определяется не строкой CLI и не наличием origin, а тем,
         # куда идёт запись: любой GitHub-адресат — это не тест. `--remote
         # upstream` с тем же URL и удалённый origin обходили сравнение имён.
-        target_slugs = {
-            slug for slug in (_github_slug(item) for item in _remote_urls(root, remote)) if slug
-        }
-        if (ref == DEFAULT_REF and remote == DEFAULT_REMOTE) or target_slugs:
+        if _live_target(root, ref, remote):
             raise OwnerOrderError(
                 "распоряжение Owner читается только из GitHub: тестовый источник "
                 "(SLAVIK_QUEUE_ORDER_FIXTURE) недопустим для живой очереди"
@@ -1541,13 +1575,15 @@ def verify_owner_order(
     if marker not in body:
         raise OwnerOrderError(f"в распоряжении {action} нет маркера {marker}")
     alternatives = [item for item in any_mention if item]
-    missing = [item for item in mentions if item and not _mentioned(body, item)]
+    directive = _directive_lines(body, marker)
+    missing = [item for item in mentions if item and not _mentioned(directive, item)]
     if missing:
         raise OwnerOrderError(
             f"распоряжение {action} не называет {', '.join(repr(item) for item in missing)}; "
-            "распоряжение должно указывать конкретный предмет, а не общее разрешение"
+            "распоряжение должно указывать конкретный предмет в строке маркера, "
+            "а не общее разрешение"
         )
-    if alternatives and not any(_mentioned(body, item) for item in alternatives):
+    if alternatives and not any(_mentioned(directive, item) for item in alternatives):
         named = ", ".join(repr(item) for item in alternatives)
         raise OwnerOrderError(
             f"распоряжение {action} не называет ни одного из {named}; "
@@ -1796,7 +1832,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "close":
             if not args.ticket or args.pr is None or not args.sha:
                 raise QueueError("close: нужны TICKET, --pr и --sha")
-            info = github_pr(root, args.pr)
+            info = github_pr(root, args.pr, ref=args.ref, remote=args.remote)
             new_data, next_ready = close_plan(data, args.ticket, info, args.sha, args.by)
             new_commit = commit_queue(
                 root,
