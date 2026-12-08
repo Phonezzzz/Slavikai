@@ -2698,3 +2698,116 @@ def test_rename_noreplace_cdll_failure_is_enosys(monkeypatch, tmp_path: Path) ->
     with pytest.raises(OSError) as excinfo:
         _rename_noreplace(0, "a.txt", 0, "b.txt")
     assert excinfo.value.errno == errno.ENOSYS
+
+
+def test_search_dir_enumeration_cap_truncates(monkeypatch, tmp_path: Path) -> None:
+    # DOT FINDING (PR #234 remainder, 12th fix-pass): search collected and
+    # sorted every name in a directory before the traversal budgets
+    # applied. Every seen entry — including skipped ones — must count
+    # toward a per-directory enumeration cap, and the search must report
+    # truncated when it fires.
+    from tools import workspace_tools as wt
+
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    for idx in range(60):
+        (workspace.root / f".hidden{idx}.txt").write_text("x\n")
+    (workspace.root / "visible.txt").write_text("needle\n")
+    # raising=False: the constant is new, so on unfixed code this only
+    # creates it and the assertions below must fail on behaviour.
+    monkeypatch.setattr(wt, "MAX_DIR_ENTRIES", 3, raising=False)
+    opens = {"n": 0}
+    orig_open = wt._PinnedWorkspace.open
+
+    def counting_open(self, rel):
+        opens["n"] += 1
+        return orig_open(self, rel)
+
+    monkeypatch.setattr(wt._PinnedWorkspace, "open", counting_open)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "needle"}))
+    assert result.ok, result.error
+    assert result.data.get("truncated") is True
+    assert "max_dir_entries" in (result.data.get("truncated_reasons") or [])
+    # Base + root dir + at most 3 enumerated entries: the 60 hidden files
+    # must not cost a pinned open each (old code: ~60+ opens).
+    assert opens["n"] <= 10
+
+
+def test_search_dir_enumeration_keeps_sorted_order(monkeypatch, tmp_path: Path) -> None:
+    # Guard: bounding the enumeration must not drop the sorted order of
+    # the entries that are examined.
+    from tools import workspace_tools as wt
+
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    for name in ("c.txt", "a.txt", "b.txt"):
+        (workspace.root / name).write_text("needle\n")
+    monkeypatch.setattr(wt, "MAX_DIR_ENTRIES", 10, raising=False)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_search", {"query": "needle"}))
+    assert result.ok, result.error
+    paths = [m["path"] for m in (result.data.get("matches") or [])]
+    assert paths == sorted(paths)
+    assert result.data.get("truncated") is False
+
+
+def test_list_dir_enumeration_cap_truncates(monkeypatch, tmp_path: Path) -> None:
+    # Same class in _walk: the listing collected and sorted every entry
+    # before the per-directory children cap applied. Enumeration stops at
+    # the cap; the node reports children_truncated with the reason.
+    from tools import workspace_tools as wt
+
+    workspace, access = _make_workspace(tmp_path)
+    registry = _registry(tmp_path)
+    gateway = _gateway(registry, access=access)
+    sub = workspace.root / "many"
+    sub.mkdir()
+    for idx in range(60):
+        (sub / f".hidden{idx}.txt").write_text("x\n")
+    for idx in range(5):
+        (sub / f"f{idx}.txt").write_text("x\n")
+    monkeypatch.setattr(wt, "MAX_DIR_ENTRIES", 3, raising=False)
+    with workspace_root_context(workspace.root):
+        result = gateway.call(ToolRequest("workspace_list", {"path": "", "recursive": True}))
+    assert result.ok, result.error
+    tree = result.data.get("tree")
+    assert isinstance(tree, list)
+    many_node = next(
+        (item for item in tree if isinstance(item, dict) and item.get("name") == "many"),
+        None,
+    )
+    assert isinstance(many_node, dict)
+    assert many_node.get("children_truncated") is True
+    children = many_node.get("children")
+    assert isinstance(children, list)
+    assert len(children) <= 3
+    tree_meta = result.data.get("tree_meta")
+    assert isinstance(tree_meta, dict)
+    assert tree_meta.get("truncated") is True
+    assert "max_dir_entries" in (tree_meta.get("truncated_reasons") or [])
+
+
+def test_dir_has_visible_children_conservative_on_cap(monkeypatch, tmp_path: Path) -> None:
+    # _dir_has_visible_children has no truncated channel: when the
+    # enumeration cap fires before a visible child is found, the directory
+    # is reported as possibly having children rather than as a leaf.
+    from tools import workspace_tools as wt
+
+    workspace, access = _make_workspace(tmp_path)
+    sub = workspace.root / "hid"
+    sub.mkdir()
+    for idx in range(60):
+        (sub / f".hidden{idx}.txt").write_text("x\n")
+    monkeypatch.setattr(wt, "MAX_DIR_ENTRIES", 3, raising=False)
+    tree = _list_tree(workspace, access, tmp_path, path="", recursive=True)
+    hid_node = next(
+        (item for item in tree if isinstance(item, dict) and item.get("name") == "hid"),
+        None,
+    )
+    assert isinstance(hid_node, dict)
+    assert hid_node.get("has_children") is True
+    assert hid_node.get("children") == []
+    assert hid_node.get("children_truncated") is True

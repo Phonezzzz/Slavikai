@@ -68,7 +68,8 @@ MAX_FILE_BYTES = 2_000_000  # 2 MB
 MAX_TREE_ENTRIES = 2_500
 MAX_TREE_DIRS = 800
 MAX_TREE_FILES = 1_700
-MAX_CHILDREN_PER_DIR = 300
+MAX_CHILDREN_PER_DIR = 300  # max visible children returned per directory by list
+MAX_DIR_ENTRIES = 1_000  # max entries enumerated from one directory per list/search scan
 MAX_SEARCH_BYTES = 10_000_000  # 10 MB of file content read per search
 
 
@@ -1153,6 +1154,33 @@ def _classify_pinned_entry(
     return None
 
 
+def _bounded_dir_entries(fd: int, *, limit: int) -> tuple[list[os.DirEntry[str]], bool]:
+    """Enumerate at most ``limit`` entries of a pinned directory fd.
+
+    Returns ``(entries, exhausted)``: ``entries`` are the first ``limit``
+    entries in scandir order, ``exhausted`` is True when the directory
+    holds more entries than ``limit``. Every seen entry counts toward the
+    limit, including ones the caller will skip by name — otherwise a
+    directory full of hidden entries would still cost an unbounded
+    enumeration before any cap fires (DOT FINDING, PR #234 remainder:
+    the search collected and sorted every name in a directory before the
+    traversal budgets applied). Callers sort the bounded set themselves;
+    the enumeration never accumulates more than ``limit`` entries, so one
+    directory's work and memory stay bounded. ``DirEntry`` objects stay
+    usable after the scandir context closes (the existing ``_walk`` code
+    already sorts them after ``list(it)``).
+    """
+    entries: list[os.DirEntry[str]] = []
+    exhausted = False
+    with os.scandir(fd) as it:
+        for entry in it:
+            if len(entries) >= limit:
+                exhausted = True
+                break
+            entries.append(entry)
+    return entries, exhausted
+
+
 def _entry_may_be_visible(name: str, entry: os.DirEntry[str]) -> bool:
     """Whether a directory entry can possibly be visible, by name alone.
 
@@ -1456,10 +1484,17 @@ class ListFilesTool:
         classified from their pinned open, so a swapped link cannot fake a
         visible child outside the root. Entries that cannot be visible by
         name alone are skipped without opening them (Greptile P2, PR #234).
+        The scan is bounded to ``MAX_DIR_ENTRIES`` entries; if the cap
+        fires before a visible child is found, the directory is reported
+        as possibly having children — entries beyond the cap were never
+        examined, so claiming "no children" would hide them.
         """
         try:
-            with os.scandir(dir_fd) as entries:
-                dir_entries = list(entries)
+            # Bounded enumeration (DOT FINDING, PR #234 remainder): scan
+            # at most MAX_DIR_ENTRIES entries; a directory full of hidden
+            # entries must not cost an unbounded scan to prove it has no
+            # visible child.
+            dir_entries, dir_exhausted = _bounded_dir_entries(dir_fd, limit=MAX_DIR_ENTRIES)
         except Exception:  # noqa: BLE001
             return False
         for entry in dir_entries:
@@ -1476,6 +1511,12 @@ class ListFilesTool:
                     return True
             finally:
                 os.close(fd)
+        # The enumeration stopped at the cap without finding a visible
+        # child: entries beyond the cap were never examined, so the
+        # directory may still have children. Report that it may, rather
+        # than hiding them behind a leaf.
+        if dir_exhausted:
+            return True
         return False
 
     def _walk(
@@ -1502,10 +1543,16 @@ class ListFilesTool:
         entries: list[dict[str, JSONValue]] = []
         children_truncated = False
         try:
-            with os.scandir(dir_fd) as it:
-                dir_entries = list(it)
+            # Bounded enumeration (DOT FINDING, PR #234 remainder): the
+            # listing collected and sorted every entry before the
+            # per-directory children cap applied. Count every seen entry
+            # before sorting, including skipped ones.
+            dir_entries, dir_exhausted = _bounded_dir_entries(dir_fd, limit=MAX_DIR_ENTRIES)
         except Exception:  # noqa: BLE001
             return entries, children_truncated
+        if dir_exhausted:
+            state._mark("max_dir_entries")
+            children_truncated = True
 
         # Sort dirs first, then files, each by name. A symlink's kind is
         # its target's kind, so resolve symlinks once to learn it; the
@@ -2055,7 +2102,10 @@ class SearchFilesTool:
     descriptor, a link escaping the workspace root is invisible, a link
     staying inside is visible as its target kind, and file contents are
     read from the pinned descriptor — never from a path re-resolved after
-    the check. Never writes; the gateway applies the inspection guard,
+    the check. One directory contributes at most ``MAX_DIR_ENTRIES``
+    enumerated entries per call (including skipped ones); when the cap
+    fires the result reports ``truncated`` with reason ``max_dir_entries``.
+    Never writes; the gateway applies the inspection guard,
     and without a binding the call is refused before this handler.
     """
 
@@ -2084,9 +2134,12 @@ class SearchFilesTool:
         # directories were pushed uncounted and every allowed file was
         # read in full (1700 x 2 MB ~= 3.4 GB per call). The caps mirror
         # ListFilesTool: at most MAX_TREE_DIRS directories visited, at
-        # most MAX_SEARCH_BYTES of file content read; anything not
-        # examined because a cap fired is accounted for below and the
-        # result reports truncated with its reasons.
+        # most MAX_SEARCH_BYTES of file content read, and at most
+        # MAX_DIR_ENTRIES entries enumerated from any one directory (the
+        # enumeration itself is bounded before sorting — DOT FINDING,
+        # PR #234 remainder); anything not examined because a cap fired
+        # is accounted for below and the result reports truncated with
+        # its reasons.
         bytes_read = 0
         files_skipped = 0
         dirs_skipped = 0
@@ -2117,10 +2170,20 @@ class SearchFilesTool:
                             continue
                         try:
                             try:
-                                with os.scandir(current_fd) as it:
-                                    names = sorted((entry.name for entry in it), key=str.lower)
+                                # Bounded enumeration (DOT FINDING, PR #234
+                                # remainder): count every seen entry before
+                                # sorting, including skipped ones — a huge
+                                # directory must not cost an unbounded
+                                # collect-and-sort before the budgets apply.
+                                dir_entries, dir_exhausted = _bounded_dir_entries(
+                                    current_fd, limit=MAX_DIR_ENTRIES
+                                )
+                                names = sorted((entry.name for entry in dir_entries), key=str.lower)
                             except Exception:  # noqa: BLE001
                                 continue
+                            if dir_exhausted:
+                                truncated = True
+                                truncated_reasons.add("max_dir_entries")
                             for name in names:
                                 if len(matches) >= max_matches or files_searched >= MAX_TREE_FILES:
                                     truncated = True
@@ -2219,6 +2282,7 @@ class SearchFilesTool:
                 "bytes_read": bytes_read,
                 "files_skipped": files_skipped,
                 "dirs_skipped": dirs_skipped,
+                "max_dir_entries": MAX_DIR_ENTRIES,
                 "truncated": truncated or len(matches) >= max_matches or bool(truncated_reasons),
                 "truncated_reasons": sorted(truncated_reasons),
             }
