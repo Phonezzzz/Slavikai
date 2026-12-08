@@ -1,5 +1,5 @@
 version: 2
-revision: 48
+revision: 49
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -277,7 +277,10 @@ tickets:
     settlement на ToolCaptureFault
 
     #263 520b3569c7420e1a98cea67e25df22df4fb03c22 retained binding + stop-cause wording (admission operation/container
-    id, class matrix)'
+    id, class matrix)
+
+    #264 77d3e3d9c28357a7b968607276e14be5e9698c99 retention record for every branch that keeps a slot
+    (single helper)'
   claim:
     base_main: c0368a09f37de335ff66e98b489ad329b5c7f494
     queue_revision: 43
@@ -293,7 +296,7 @@ tickets:
     + test_workspace_tools.py -> 223 passed. S5 pending, приёмка DOT. E04-T02 closed as done (PR #234
     FF).'
   updated_by: buffy
-  updated_at: '2026-12-08T11:49:45.491728+00:00'
+  updated_at: '2026-12-08T12:05:29.865385+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
