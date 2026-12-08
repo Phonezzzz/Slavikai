@@ -3,14 +3,14 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 44
+**Режим:** ACTIVE · ревизия 45
 **Очередь сверена:** 2026-12-08 · buffy
 
 ### Активная работа (2)
 | Тикет | Статус | PR | Claim | Worktree | Что мешает |
 |---|---|---|---|---|---|
 | E05-T03 | in_progress | — | зарезервирован | Slavikai-verification | — |
-| E04-T03 | in_progress | — | зарезервирован | Slavikai-workspace | — |
+| E04-T03 | in_review | #255 | зарезервирован | Slavikai-workspace | — |
 
 ### Следующие (1)
 1. **E05-T04** — Verification/recovery: T04–T06 после принятия T02/T03
@@ -33,4 +33,4 @@
 - **E04-T04** — Полный пакет опубликован (PR #223, main 23f2eae): состояния health, is_available, открытые вопросы, acceptance и тесты восстановлены. depends_on E04-T03 остаётся needs_refinement. Перевод в ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
 - **E04-T05** — Полный пакет опубликован (PR #223, main 23f2eae): контракт poll/log/kill, стабильный ID, персистенция, правило «исчезнувший процесс не живой», acceptance и тесты; решения TD Q2-Q7 зафиксированы в §12.1. depends_on E04-T03/E04-T04 остаются needs_refinement. Перевод в ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
 
-Всего тикетов: 11 · ready: 1 · in_progress: 2 · blocked: 1 · needs_refinement: 4 · paused: 1 · done: 2
+Всего тикетов: 11 · ready: 1 · in_progress: 1 · in_review: 1 · blocked: 1 · needs_refinement: 4 · paused: 1 · done: 2
