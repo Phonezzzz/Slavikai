@@ -2317,8 +2317,23 @@ def _captured_process_view(raw: bytes, seen: int) -> tuple[str, bool]:
     return view, seen > len(raw[:MAX_VIEW_BYTES]) or len(encoded) > MAX_VIEW_BYTES
 
 
+# E04-T03 §6: ``workspace_run`` executes a user script on the isolated
+# executor lane, whose budgets are sized for a bounded process, not for a
+# three-second probe: ``RootlessPodmanProfile`` allows 15 s per engine CLI
+# call and ``SubprocessContainerRunner.timeout`` is 60 s. A 3 s default
+# expired on any ordinary script, and the expiry is not a benign error: the
+# run reports ``unknown`` and retains the staging slot, which blocks further
+# runs for the principal until the environment is reviewed by hand.
+RUN_CODE_DEFAULT_TIMEOUT_SECONDS = 60
+
+
 class RunCodeTool:
-    def __init__(self, timeout: int = 3, *, backend: ComputerBackend | None = None) -> None:
+    def __init__(
+        self,
+        timeout: int = RUN_CODE_DEFAULT_TIMEOUT_SECONDS,
+        *,
+        backend: ComputerBackend | None = None,
+    ) -> None:
         self.timeout = timeout
         self.backend = backend
 

@@ -227,6 +227,49 @@ def test_run_code_reports_unknown_outcome_when_the_executor_phase_is_unestablish
     assert result.meta["execution_review_required"] is True
 
 
+def test_run_code_default_timeout_fits_the_isolated_executor_lane(tmp_path: Path) -> None:
+    """E04-T03 §6: the model-facing ``workspace_run`` must not expire on an
+    ordinary script.
+
+    With a 3 s default any run longer than three seconds produced a timeout
+    outcome: ``unknown`` plus a retained staging slot, blocking the principal
+    until a manual environment review. The executor lane's own budgets are
+    larger (15 s per engine CLI call, 60 s for the container runner), so the
+    default uses that budget and is forwarded to the backend unchanged.
+    """
+    from core.workspace_python_execution import WorkspacePythonOutcome
+
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "slow.py").write_text("print('slow')\n", encoding="utf-8")
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+    seen: list[object] = []
+
+    class RecordingBackend:
+        def execute_python(self, bound: object, script: object, **kwargs: object) -> object:
+            seen.append(kwargs.get("timeout"))
+            return WorkspacePythonOutcome("unavailable", b"", b"", None, False, "no_engine", "none")
+
+    tool = RunCodeTool(backend=RecordingBackend())
+    with workspace_root_context(workspace):
+        result = tool.handle(
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/slow.py"},
+                workspace_binding=binding,
+            )
+        )
+
+    assert tool.timeout == 60
+    assert seen == [60]
+    assert not result.ok
+
+
 def test_run_code_rejects_symlink_escape(tmp_path: Path) -> None:
     # E04-T03 fix-pass #1: isolated tmp workspace — the shared
     # WORKSPACE_ROOT must never be written to (or deleted) by a test.
