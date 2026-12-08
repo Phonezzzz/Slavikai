@@ -1256,6 +1256,45 @@ def register_worktree_plan(
     return new_data
 
 
+def _mentioned(body: str, item: str) -> bool:
+    """Упоминание целым токеном, без учёта регистра.
+
+    Подстрочное сравнение принимало бы ``work`` внутри слова ``WORKTREES`` и
+    ``integration`` внутри ``integration-only`` считало бы совпадением имени
+    дерева. Границы — не-алфанумерические символы с обеих сторон.
+    """
+    pattern = rf"(?<![0-9A-Za-z]){re.escape(item)}(?![0-9A-Za-z])"
+    return re.search(pattern, body, re.IGNORECASE) is not None
+
+
+def _tree_spellings(root: Path, path: Path) -> tuple[str, ...]:
+    """Написания дерева, которыми Owner вправе его назвать в распоряжении.
+
+    Абсолютный путь уникален всегда; ``~``-форма удобна в тексте распоряжения; имя
+    каталога допускается только при единственном дереве с таким именем, иначе
+    распоряжение обязано назвать полный путь (в этом репозитории уже есть два
+    дерева с именем ``Slavikai``).
+    """
+    resolved = path.resolve()
+    spellings = [str(resolved).rstrip("/")]
+    home = Path.home()
+    try:
+        relative = resolved.relative_to(home)
+    except ValueError:
+        relative = None
+    if relative is not None:
+        spellings.append(f"~/{relative}".rstrip("/"))
+    listed = [
+        Path(line.removeprefix("worktree "))
+        for line in (_git_or_none(root, "worktree", "list", "--porcelain") or "").splitlines()
+        if line.startswith("worktree ")
+    ]
+    same_name = [item for item in listed if item.name == resolved.name]
+    if len(same_name) == 1:
+        spellings.append(resolved.name)
+    return tuple(spellings)
+
+
 def parse_scope(body: str) -> frozenset[str]:
     match = SCOPE_MARKER.search(body)
     if not match:
@@ -1387,6 +1426,7 @@ def verify_owner_order(
     action: str,
     *,
     mentions: tuple[str, ...] = (),
+    any_mention: tuple[str, ...] = (),
     ref: str = DEFAULT_REF,
     remote: str = DEFAULT_REMOTE,
 ) -> dict[str, str]:
@@ -1394,7 +1434,10 @@ def verify_owner_order(
 
     ``mentions`` привязывает распоряжение к конкретному предмету (дереву и его
     назначению): текст распоряжения обязан называть их явно, иначе одно общее
-    распоряжение открывало бы любую последующую регистрацию.
+    распоряжение открывало бы любую последующую регистрацию. ``any_mention`` —
+    альтернативные написания одного предмета: Owner может указать абсолютный путь,
+    ``~``-форму или уникальное имя каталога, но хотя бы одно написание обязано
+    присутствовать.
 
     ``SLAVIK_QUEUE_ORDER_FIXTURE`` существует только для тестов: запись в живую
     очередь с тестового источника отклоняется, а поле ``source`` честно
@@ -1421,14 +1464,18 @@ def verify_owner_order(
         raise OwnerOrderError(f"распоряжение {action} должен подтвердить Owner, а не {author!r}")
     if marker not in body:
         raise OwnerOrderError(f"в распоряжении {action} нет маркера {marker}")
-    # Сравнение без учёта регистра: Owner может написать "Integration" в тексте
-    # распоряжения, а purpose приходит в нижнем регистре.
-    haystack = body.casefold()
-    missing = [item for item in mentions if item and item.casefold() not in haystack]
+    alternatives = [item for item in any_mention if item]
+    missing = [item for item in mentions if item and not _mentioned(body, item)]
     if missing:
         raise OwnerOrderError(
             f"распоряжение {action} не называет {', '.join(repr(item) for item in missing)}; "
             "распоряжение должно указывать конкретный предмет, а не общее разрешение"
+        )
+    if alternatives and not any(_mentioned(body, item) for item in alternatives):
+        named = ", ".join(repr(item) for item in alternatives)
+        raise OwnerOrderError(
+            f"распоряжение {action} не называет ни одного из {named}; "
+            "распоряжение должно указывать конкретное дерево"
         )
     return {
         "url": url,
@@ -1768,9 +1815,11 @@ def main(argv: list[str] | None = None) -> int:
                 root,
                 args.order,
                 "worktrees",
-                # Только полный путь: имя каталога не уникально (в этом
-                # репозитории уже есть два дерева с basename "Slavikai").
-                mentions=(str(args.path).rstrip("/"), args.purpose),
+                mentions=(args.purpose,),
+                # Owner может назвать дерево абсолютным путём, ~-формой или
+                # именем каталога — но имя принимается только когда оно
+                # однозначно идентифицирует одно физическое дерево.
+                any_mention=_tree_spellings(root, args.path),
                 ref=args.ref,
                 remote=args.remote,
             )

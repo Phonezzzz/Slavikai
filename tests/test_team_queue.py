@@ -1124,7 +1124,11 @@ def test_owner_order_must_name_the_registered_tree(
 ) -> None:
     data = _queue_data([_ticket("T1", epic="E05", stream="D")])
     stand = _stand(tmp_path, data)
-    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration-only tree")
+    _order_fixture(
+        tmp_path,
+        monkeypatch,
+        body="[QUEUE-WORKTREES] integration-only tree (purpose integration)",
+    )
     result = _cli(
         stand,
         "worktrees",
@@ -1166,6 +1170,34 @@ def test_owner_order_matching_ignores_case(tmp_path: Path, monkeypatch: pytest.M
     assert result.returncode == 0, result.stderr
     fresh, _commit = _remote_queue(stand)
     assert "W7" in fresh["worktrees"]
+
+
+def test_owner_order_may_name_a_unique_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _queue_data([_ticket("T1", epic="E05", stream="D")])
+    stand = _stand(tmp_path, data)
+    tree_name = stand.work.name
+    _order_fixture(
+        tmp_path,
+        monkeypatch,
+        body=f"[QUEUE-WORKTREES] integration-only tree {tree_name} (purpose integration)",
+    )
+    result = _cli(
+        stand,
+        "worktrees",
+        "--name",
+        "W8",
+        "--path",
+        str(stand.work),
+        "--by",
+        "buffy",
+        "--order",
+        "https://github.com/o/r/issues/1#issuecomment-14",
+    )
+    assert result.returncode == 0, result.stderr
+    fresh, _commit = _remote_queue(stand)
+    assert "W8" in fresh["worktrees"]
 
 
 def test_order_fixture_cannot_write_the_live_queue(
