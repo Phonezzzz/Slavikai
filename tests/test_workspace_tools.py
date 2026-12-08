@@ -905,17 +905,19 @@ def test_run_code_names_the_stop_cause_and_keeps_termination_unconfirmed_separat
     ["workspace_unavailable", "sandbox_execution_unavailable"],
 )
 def test_run_code_keeps_the_retained_container_binding_out_of_the_model_answer(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, reason: str
+    tmp_path: Path, reason: str
 ) -> None:
-    """DOT P2 на #262: привязку удержанного stage к контейнеру получает
-    служебный журнал, а не модель.
+    """DOT P2 на #262: привязка удержанного stage к контейнеру — служебные
+    данные исполнения, а не ответ модели.
 
     Имя операции и подтверждённый ID нужны для сверки с engine; в ``data`` и
     ``meta`` ответа инструмента их быть не должно. Оба кода проверяются
     отдельно: реальный ``WorkspaceAdmissionUnconfirmed`` несёт
-    ``workspace_unavailable``, и запись не должна зависеть от типа отказа
-    (Codex finding P2 на #263).
+    ``workspace_unavailable`` (Codex finding P2 на #263), а типизированный
+    pre-launch отказ — ``sandbox_execution_unavailable``.
     """
+    # Доверенная запись создаётся самим исполнением, а не слоем инструмента;
+    # её проверяет tests/test_workspace_python_execution.py (обе lane).
     from core.workspace_python_execution import WorkspacePythonOutcome
 
     workspace = tmp_path / "project"
@@ -943,20 +945,17 @@ def test_run_code_keeps_the_retained_container_binding_out_of_the_model_answer(
                 retained_operation="slavikai-workspace-operation",
             )
 
-    with caplog.at_level("WARNING", logger="SlavikAI.Workspace"):
-        with workspace_root_context(workspace):
-            result = RunCodeTool(backend=RetainingBackend()).handle(
-                ToolRequest(
-                    name="workspace_run",
-                    args={"path": "scripts/refused.py"},
-                    workspace_binding=binding,
-                )
+    with workspace_root_context(workspace):
+        result = RunCodeTool(backend=RetainingBackend()).handle(
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/refused.py"},
+                workspace_binding=binding,
             )
+        )
 
     assert not result.ok
     assert result.meta["publication"] == "retained"
     answer = f"{result.error or ''}{result.data}{result.meta}"
     assert "synthetic-cid" not in answer
     assert "slavikai-workspace-operation" not in answer
-    assert "slavikai-workspace-operation" in caplog.text
-    assert "synthetic-cid" in caplog.text

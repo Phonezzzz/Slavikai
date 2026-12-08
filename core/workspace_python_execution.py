@@ -325,6 +325,13 @@ class _IsolatedRunner:
                     refusal_publication, retained_stage = "retained", stage.root
                     retained_operation = exc.operation
                     retained_container = exc.container_id
+                    if retained_operation is not None or retained_container is not None:
+                        logger.warning(
+                            "Retained workspace stage %s is bound to container %s (id=%s)",
+                            stage.root,
+                            retained_operation,
+                            retained_container,
+                        )
                 elif not self._release_unstarted_stage(bounded):
                     refusal_publication, retained_stage = "retained", stage.root
             return WorkspacePythonOutcome(
@@ -409,6 +416,17 @@ class _IsolatedRunner:
                 removed = self.profile.remove_owned(prepared)
             except Exception:
                 logger.exception("Isolated workspace container settlement failed")
+            if not removed:
+                # Единственная точка доверенной записи привязки удержанного
+                # stage к контейнеру (DOT P2 на #262, Codex P2 на #263). Она не
+                # зависит от кода отказа и от того, какой lane (Python или
+                # command) вызвал runner: ни один потребитель не должен
+                # восстанавливать привязку из outcome-фильтров.
+                logger.warning(
+                    "Retained workspace stage is bound to container %s (id=%s)",
+                    prepared.name,
+                    prepared.container_id,
+                )
             # E04-T03 §6: a refusal that never ran a process — a failed spawn or
             # a pre-launch admission fault (verify/check_stage/check_current/
             # capture.begin) — leaves a staged snapshot of an environment
@@ -435,15 +453,6 @@ class _IsolatedRunner:
                     stage.mark_unknown()
                 except WorkspaceUnavailable:
                     pass
-                if not removed:
-                    # Outcome здесь не возвращается, поэтому привязка удержанного
-                    # stage к контейнеру остаётся только в служебном журнале.
-                    logger.warning(
-                        "Retained workspace stage %s is bound to container %s (id=%s)",
-                        stage.root,
-                        prepared.name,
-                        prepared.container_id,
-                    )
             raise fault
         if release_unstarted:
             # E04-T03 §6: the container is gone and no process ever ran, so

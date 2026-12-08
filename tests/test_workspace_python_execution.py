@@ -1344,14 +1344,16 @@ def test_unstarted_refusal_matrix_reports_start_slot_and_caller_separately(
         assert pool.allocations
         assert pool.bounded is not None and pool.bounded.stage._state == "unknown"
 
+    if not removal_confirmed:
+        # Доверенная запись привязки удержанного stage к контейнеру создаётся
+        # самим исполнением, независимо от кода отказа и фазы.
+        assert "synthetic-own" in caplog.text
+        assert "synthetic-cid" in caplog.text
+
     # 3. Что получила вызывающая сторона.
     if phase == "capture_begin_fault":
         assert outcome is None
         assert raised is not None and raised.code == "workspace_capture_intent_failed"
-        if not removal_confirmed:
-            # Привязка удержанного stage остаётся в служебном журнале.
-            assert "synthetic-own" in caplog.text
-            assert "synthetic-cid" in caplog.text
         return
 
     assert outcome is not None
