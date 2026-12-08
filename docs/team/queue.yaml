@@ -1,5 +1,5 @@
 version: 2
-revision: 38
+revision: 39
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -80,15 +80,13 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Контрактные гейты распоряжения Owner (comment 7490302299) восстановлены в записи: Gate 2 (session-split,
-    post-grant revalidation, indicator до первого эффекта), Gate 3 (единая политика публикации кадра,
-    доказанный capture scope), PD-002 (hybrid scope и остаточный риск Owner) и A14 (live только после
-    свежего согласия). Состояние на 2026-12-08 00:20Z: HEAD 732c238, CI x2 SUCCESS, MERGEABLE; независимый
-    review на этом SHA — Gemini 00:19:41Z с двумя high-finding (daemon.py:848, :980), Greptile-треды :793/:2428
-    открыты. PD-002/A14 закрыты Owner; техническая работа live не ждёт. Промежуточные HEAD и CI ведутся
-    в PR #213, не в очереди (TD correction rev20).'
+  note: 'Состояние на 2026-12-08 04:50Z: HEAD 732c238, CI x2 SUCCESS, MERGEABLE. Независимый review на
+    732c238 запрошен штатно (комментарий 7506236385) — действующего review на этом SHA нет: последний
+    был на b0be1f8. Buffy независимо подтвердил по коду оба пункта (:820-850 и :980) и выложил ожидаемое
+    поведение (комментарий 7506390144). TTL-постоянные и варианты — в blocker. PD-002/A14 закрыты Owner.
+    Промежуточные HEAD и CI ведутся в PR #213, не в очереди.'
   updated_by: buffy
-  updated_at: '2026-12-08T04:53:26.360243+00:00'
+  updated_at: '2026-12-08T04:54:28.076619+00:00'
 - id: MERGESTORM-212
   title: 'Fix 2 MergeStorm findings on #212 (mmap_wx truncation, compat platform gate)'
   epic: E03
