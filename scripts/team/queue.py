@@ -48,7 +48,8 @@ STATUSES = (
 ACTIVE = ("in_progress", "in_review")
 WORKTREE_PURPOSES = ("implementation", "integration")
 WRITERS = ("buffy", "muse", "dot", "td", "owner")
-# DEC-GOV-QUEUE-01-001 Q3: очередь ведёт PM/BA; Owner действует распоряжением, не edit.
+# DEC-GOV-QUEUE-01-001 Q3: очередь ведёт PM/BA; Owner сохраняет edit как владелец
+# репозитория, muse/dot/td меняют записи только через claim/review/close.
 QUEUE_AUTHORS = ("buffy", "owner")
 SHA1 = re.compile(r"^[0-9a-f]{40}$")
 SCOPE_MARKER = re.compile(r"<!--\s*queue-scope:\s*([^>]*?)\s*-->")
@@ -1480,7 +1481,10 @@ def verify_owner_order(
         owner = str(payload.get("repo_owner", ""))
         source = "fixture"
     else:
-        owner = str(_gh_api(root, f"repos/{repo_slug(root)}").get("owner", {}).get("login", ""))
+        # Распоряжение проверяется в том репозитории, куда идёт запись, а не в
+        # origin: при `--remote upstream` владелец из origin был бы другим.
+        slug = _github_slug(_remote_url(root, remote)) or repo_slug(root)
+        owner = str(_gh_api(root, f"repos/{slug}").get("owner", {}).get("login", ""))
         payload = _gh_api(root, url)
         source = "github"
     author = str(payload.get("author") or _nested(payload, "user", "login"))

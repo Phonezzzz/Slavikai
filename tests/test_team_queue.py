@@ -1256,6 +1256,38 @@ def test_order_fixture_is_refused_when_origin_is_missing(
         )
 
 
+def test_owner_order_checks_the_repository_being_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def fake_api(root: Path, endpoint: str) -> dict[str, object]:
+        calls.append(endpoint)
+        if endpoint.startswith("repos/"):
+            return {"owner": {"login": "o"}}
+        return {
+            "user": {"login": "o"},
+            "body": "[QUEUE-WORKTREES] W9 tree /tmp/w9 (purpose integration)",
+        }
+
+    def fake_git(root: Path, *args: str, **kwargs: object) -> str:
+        if args[:2] == ("remote", "get-url"):
+            return f"https://github.com/{args[2]}/repo.git"
+        return ""
+
+    monkeypatch.setattr(queue, "_gh_api", fake_api)
+    monkeypatch.setattr(queue, "_git_or_none", fake_git)
+    queue.verify_owner_order(
+        tmp_path,
+        "https://github.com/upstream/repo/issues/1#issuecomment-17",
+        "worktrees",
+        mentions=("W9",),
+        remote="upstream",
+    )
+    assert "repos/upstream/repo" in calls
+    assert "repos/origin/repo" not in calls
+
+
 def test_github_slug_parsing() -> None:
     assert queue._github_slug("https://github.com/o/r.git") == "o/r"
     assert queue._github_slug("git@github.com:o/r.git") == "o/r"
