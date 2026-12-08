@@ -6,11 +6,18 @@ or re-evaluates a run (safe replay — E05-T05, approval recovery — E05-T06).
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from pathlib import Path
 
 import pytest
 
+from core.postconditions import (
+    FileExistsParams,
+    Postcondition,
+    PostconditionKind,
+    postcondition_record,
+)
 from core.run_contract import RunPolicy, run_policy_state
 from core.run_outcome import run_outcome_from_state
 from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, TaskRunStore
@@ -20,11 +27,13 @@ from shared.task_run import (
     RunApprovalState,
     RunContinuationState,
     RunOutcomeState,
-    RunPostconditionRef,
+    RunPostconditionRecord,
     RunProcessRef,
     RunScope,
     RunState,
     RunStateCorruptError,
+    canonical_json,
+    sha256_hex,
 )
 
 SCOPE = RunScope("owner@example.com", "session-1")
@@ -33,6 +42,13 @@ FINGERPRINT = "a" * 64
 
 def _store(path: Path) -> TaskRunStore:
     return TaskRunStore(path)
+
+
+def _record(kind: str, params: dict[str, object]) -> RunPostconditionRecord:
+    return RunPostconditionRecord(
+        check={"kind": kind, "params": params},
+        revision=sha256_hex(canonical_json({"kind": kind, "params": params})),
+    )
 
 
 def _admitted(store: TaskRunStore, scope: RunScope = SCOPE):
@@ -56,8 +72,8 @@ def _filled(path: Path) -> tuple[str, RunPolicy]:
         RunContinuationState(
             schema_version=1,
             pending_subject=PendingSubject(kind="tool_operation", subject_id="7", digest="b" * 64),
-            operation_ids=(7,),
-            observation_ids=(11, 12),
+            operation_ids=("3f2a-capture-op",),
+            observation_ids=("b1e4-capture-obs-1", "b1e4-capture-obs-2"),
             next_step=3,
         ),
     )
@@ -65,8 +81,8 @@ def _filled(path: Path) -> tuple[str, RunPolicy]:
         SCOPE,
         run.task_run_id,
         (
-            RunPostconditionRef(name="tests_pass", revision="sha256:" + "c" * 64),
-            RunPostconditionRef(name="lint_clean", revision="sha256:" + "d" * 64),
+            _record("terminal_checks_pass", {"command": "make test"}),
+            _record("no_pending_lint", {"profile": "strict"}),
         ),
     )
     store.record_approvals(
@@ -123,8 +139,15 @@ def test_operating_state_reads_back_after_restart(tmp_path: Path) -> None:
     assert state.continuation.pending_subject == PendingSubject(
         kind="tool_operation", subject_id="7", digest="b" * 64
     )
-    assert state.continuation.observation_ids == (11, 12)
-    assert [ref.name for ref in state.postconditions] == ["tests_pass", "lint_clean"]
+    assert state.continuation.observation_ids == (
+        "b1e4-capture-obs-1",
+        "b1e4-capture-obs-2",
+    )
+    assert [record.check["kind"] for record in state.postconditions] == [
+        "terminal_checks_pass",
+        "no_pending_lint",
+    ]
+    assert state.postconditions[0].check["params"] == {"command": "make test"}
     assert state.approvals[0].decision == "pending"
     assert state.processes[0].process_id == "process-42"
     assert state.outcome is not None
@@ -188,7 +211,7 @@ def test_partial_transition_is_stored_but_not_executed(tmp_path: Path) -> None:
         RunContinuationState(
             schema_version=1,
             pending_subject=PendingSubject(kind="tool_operation", subject_id="9", digest="9" * 64),
-            operation_ids=(9,),
+            operation_ids=("late-capture-op",),
             observation_ids=(),
             next_step=1,
         ),
@@ -349,6 +372,48 @@ def test_invalid_outcome_combination_is_refused(tmp_path: Path) -> None:
     assert _store(path).run_state(SCOPE, run.task_run_id).outcome is None
 
 
+def test_declared_postcondition_keeps_its_criterion(tmp_path: Path) -> None:
+    path = tmp_path / "task_runs.db"
+    store = _store(path)
+    run = _admitted(store)
+    check = Postcondition(
+        kind=PostconditionKind.FILE_EXISTS, params=FileExistsParams(path="README.md")
+    )
+    store.record_postconditions(SCOPE, run.task_run_id, (postcondition_record(check),))
+
+    stored = _store(path).run_state(SCOPE, run.task_run_id).postconditions[0]
+    assert stored.check == {"kind": "file_exists", "params": check.params.to_json()}
+    assert stored.revision == check.revision()
+
+
+def test_postcondition_revision_must_bind_the_stored_criterion(tmp_path: Path) -> None:
+    path = tmp_path / "task_runs.db"
+    store = _store(path)
+    run = _admitted(store)
+    with pytest.raises(RunStateCorruptError, match="revision"):
+        RunPostconditionRecord(
+            check={"kind": "file_exists", "params": {"path": "README.md"}},
+            revision="0" * 64,
+        )
+    store.record_postconditions(
+        SCOPE, run.task_run_id, (_record("file_exists", {"path": "README.md"}),)
+    )
+    payload = {
+        "refs": [{"check": {"kind": "file_exists", "params": {"path": "x"}}, "revision": "0" * 64}]
+    }
+    text = canonical_json(payload)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "INSERT INTO run_state_records"
+            " (task_run_id, kind, version, schema_version, payload, payload_sha256, created_at)"
+            " SELECT task_run_id, 'postconditions', 2, 1, ?, ?, '2026-12-08T00:00:00Z'"
+            " FROM run_state_records WHERE kind = 'postconditions' LIMIT 1",
+            (text, hashlib.sha256(text.encode("utf-8")).hexdigest()),
+        )
+    with pytest.raises(RunStateCorruptError, match="revision"):
+        _store(path).run_state(SCOPE, run.task_run_id)
+
+
 def test_waiting_phase_record_is_not_a_terminal_claim(tmp_path: Path) -> None:
     path = tmp_path / "task_runs.db"
     store = _store(path)
@@ -398,7 +463,7 @@ def test_oversized_and_invalid_records_are_refused(tmp_path: Path) -> None:
             next_step=0,
         )
     with pytest.raises(RunStateCorruptError):
-        RunPostconditionRef(name="tests_pass", revision="")
+        RunPostconditionRecord(check={"kind": "tests_pass", "params": {}}, revision="")
 
 
 def test_incompatible_schema_is_refused_not_downgraded(tmp_path: Path) -> None:

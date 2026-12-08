@@ -170,17 +170,12 @@ def _record_digest(value: object, where: str) -> str:
     return text
 
 
-def _record_ids(value: object, where: str) -> tuple[int, ...]:
+def _record_ids(value: object, where: str) -> tuple[str, ...]:
     if not isinstance(value, list):
         raise RunStateCorruptError(f"{where}: ожидался список идентификаторов")
     if len(value) > MAX_RUN_STATE_REFS:
         raise RunStateCorruptError(f"{where}: больше {MAX_RUN_STATE_REFS} ссылок")
-    ids: list[int] = []
-    for item in value:
-        if type(item) is not int or item < 0:
-            raise RunStateCorruptError(f"{where}: идентификаторы — неотрицательные целые")
-        ids.append(item)
-    return tuple(ids)
+    return tuple(_record_text(item, where, limit=128) for item in value)
 
 
 def _record_mapping(value: object, where: str, keys: set[str]) -> dict[str, object]:
@@ -256,8 +251,8 @@ class RunContinuationState:
 
     schema_version: int
     pending_subject: PendingSubject | None
-    operation_ids: tuple[int, ...]
-    observation_ids: tuple[int, ...]
+    operation_ids: tuple[str, ...]
+    observation_ids: tuple[str, ...]
     next_step: int
 
     def __post_init__(self) -> None:
@@ -309,23 +304,45 @@ class RunContinuationState:
 
 
 @dataclass(frozen=True)
-class RunPostconditionRef:
-    name: str
+class RunPostconditionRecord:
+    """One declared postcondition, stored so it can be read and resolved later.
+
+    The whole criterion (kind + params) is kept, not just its name: a reference
+    that cannot be resolved back to what was checked would force the recovery
+    slice to invent the criterion again. ``revision`` is the hash of the stored
+    criterion, so the record verifies itself.
+    """
+
+    check: dict[str, object]
     revision: str
 
     def __post_init__(self) -> None:
-        _record_text(self.name, "postcondition.name")
-        _record_text(self.revision, "postcondition.revision")
+        if not isinstance(self.check, dict) or not {"kind", "params"} <= set(self.check):
+            raise RunStateCorruptError("postcondition.check: ожидались kind и params")
+        _record_text(self.check["kind"], "postcondition.check.kind", limit=64)
+        if not isinstance(self.check["params"], dict):
+            raise RunStateCorruptError("postcondition.check.params: ожидался объект")
+        _record_digest(self.revision, "postcondition.revision")
+        if (
+            sha256_hex(canonical_json({"kind": self.check["kind"], "params": self.check["params"]}))
+            != self.revision
+        ):
+            raise RunStateCorruptError(
+                "postcondition.revision не совпадает с сохранённым критерием"
+            )
 
     def to_payload(self) -> dict[str, object]:
-        return {"name": self.name, "revision": self.revision}
+        return {"check": self.check, "revision": self.revision}
 
     @classmethod
-    def from_payload(cls, payload: object) -> RunPostconditionRef:
-        data = _record_mapping(payload, "postcondition", {"name", "revision"})
+    def from_payload(cls, payload: object) -> RunPostconditionRecord:
+        data = _record_mapping(payload, "postcondition", {"check", "revision"})
+        check = data["check"]
+        if not isinstance(check, dict):
+            raise RunStateCorruptError("postcondition.check: ожидался объект")
         return cls(
-            name=_record_text(data["name"], "postcondition.name"),
-            revision=_record_text(data["revision"], "postcondition.revision"),
+            check=dict(check),
+            revision=_record_digest(data["revision"], "postcondition.revision"),
         )
 
 
@@ -488,7 +505,7 @@ class RunOperatingState:
 
     policy: RunPolicyState | None = None
     continuation: RunContinuationState | None = None
-    postconditions: tuple[RunPostconditionRef, ...] = ()
+    postconditions: tuple[RunPostconditionRecord, ...] = ()
     approvals: tuple[RunApprovalState, ...] = ()
     processes: tuple[RunProcessRef, ...] = ()
     outcome: RunOutcomeState | None = None

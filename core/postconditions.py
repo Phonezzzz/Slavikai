@@ -50,6 +50,7 @@ from typing import Final, Literal, Protocol
 
 from core.mwv.models import VerificationResult, VerificationStatus
 from shared.models import JSONValue, ToolResult
+from shared.task_run import RunPostconditionRecord
 
 MAX_DETAIL_CHARS: Final[int] = 500
 """Human-readable evaluation details are truncated to this length."""
@@ -763,6 +764,21 @@ class PostconditionEvaluation:
     checker: str
     checked_at: float
     evidence: dict[str, JSONValue] = field(default_factory=dict)
+
+
+def postcondition_record(postcondition: Postcondition) -> RunPostconditionRecord:
+    """The stored form of a declared postcondition (criterion + its revision).
+
+    Recovery reads the criterion back instead of re-deriving it from a name, and
+    ``revision`` is the hash of exactly the stored kind+params.
+    """
+    return RunPostconditionRecord(
+        check={
+            "kind": postcondition.kind.value,
+            "params": postcondition.params.to_json(),
+        },
+        revision=postcondition.revision(),
+    )
 
 
 def check_identity(postcondition: Postcondition) -> str:

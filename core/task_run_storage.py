@@ -27,7 +27,7 @@ from shared.task_run import (
     RunOperatingState,
     RunOutcomeState,
     RunPolicyState,
-    RunPostconditionRef,
+    RunPostconditionRecord,
     RunProcessRef,
     RunScope,
     RunState,
@@ -1227,10 +1227,12 @@ class TaskRunStore:
         return self._append_run_state(scope, task_run_id, "continuation", continuation.to_payload())
 
     def record_postconditions(
-        self, scope: RunScope, task_run_id: str, refs: Sequence[RunPostconditionRef]
+        self, scope: RunScope, task_run_id: str, records: Sequence[RunPostconditionRecord]
     ) -> int:
         payload: dict[str, object] = {
-            "refs": self._bounded_list([ref.to_payload() for ref in refs], "postconditions")
+            "refs": self._bounded_list(
+                [record.to_payload() for record in records], "postconditions"
+            )
         }
         return self._append_run_state(scope, task_run_id, "postconditions", payload)
 
@@ -1353,7 +1355,7 @@ class TaskRunStore:
                 state = replace(
                     state,
                     postconditions=tuple(
-                        RunPostconditionRef.from_payload(item)
+                        RunPostconditionRecord.from_payload(item)
                         for item in self._record_items(payload, "refs", "postconditions")
                     ),
                 )
