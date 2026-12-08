@@ -1272,7 +1272,8 @@ def test_owner_order_checks_the_repository_being_written(
 
     def fake_git(root: Path, *args: str, **kwargs: object) -> str:
         if args[:2] == ("remote", "get-url"):
-            return f"https://github.com/{args[2]}/repo.git"
+            # Последний аргумент — имя remote и в fetch-, и в push-форме.
+            return f"https://github.com/{args[-1]}/repo.git"
         return ""
 
     monkeypatch.setattr(queue, "_gh_api", fake_api)
@@ -1286,6 +1287,94 @@ def test_owner_order_checks_the_repository_being_written(
     )
     assert "repos/upstream/repo" in calls
     assert "repos/origin/repo" not in calls
+
+
+def test_order_fixture_is_refused_for_a_github_push_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Запись идёт по push-URL: локальный fetch-URL не делает очередь тестовой."""
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+
+    def fake_git(root: Path, *args: str, **kwargs: object) -> str:
+        if args[:2] == ("remote", "get-url") and "--push" in args:
+            return "https://github.com/o/r.git"
+        if args[:2] == ("remote", "get-url"):
+            return "/tmp/bare/queue.git"
+        return ""
+
+    monkeypatch.setattr(queue, "_git_or_none", fake_git)
+    with pytest.raises(queue.OwnerOrderError, match="недопустим для живой очереди"):
+        queue.verify_owner_order(
+            tmp_path,
+            "https://api.github.com/repos/o/r/issues/comments/18",
+            "worktrees",
+            mentions=(),
+            ref="refs/heads/tmp-queue",
+            remote="upstream",
+        )
+
+
+def test_owner_order_must_come_from_the_repository_being_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Распоряжение из другого репозитория того же Owner не подтверждает запись."""
+
+    def fake_api(root: Path, endpoint: str) -> dict[str, object]:
+        return {
+            "user": {"login": "o"},
+            "body": "[QUEUE-WORKTREES] W9 tree /tmp/w9 (purpose integration)",
+        }
+
+    def fake_git(root: Path, *args: str, **kwargs: object) -> str:
+        if args[:2] == ("remote", "get-url"):
+            return "https://github.com/o/repo.git"
+        return ""
+
+    monkeypatch.setattr(queue, "_gh_api", fake_api)
+    monkeypatch.setattr(queue, "_git_or_none", fake_git)
+    with pytest.raises(queue.OwnerOrderError, match="репозитории записи"):
+        queue.verify_owner_order(
+            tmp_path,
+            "https://api.github.com/repos/o/other/issues/comments/19",
+            "worktrees",
+            mentions=("W9",),
+            remote="upstream",
+        )
+
+
+def test_owner_order_accepts_an_api_comment_from_the_write_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def fake_api(root: Path, endpoint: str) -> dict[str, object]:
+        calls.append(endpoint)
+        if endpoint.startswith("repos/"):
+            return {"owner": {"login": "o"}}
+        return {
+            "user": {"login": "o"},
+            "body": "[QUEUE-WORKTREES] W9 tree /tmp/w9 (purpose integration)",
+        }
+
+    def fake_git(root: Path, *args: str, **kwargs: object) -> str:
+        if args[:2] == ("remote", "get-url"):
+            return "https://github.com/o/repo.git"
+        return ""
+
+    monkeypatch.setattr(queue, "_gh_api", fake_api)
+    monkeypatch.setattr(queue, "_git_or_none", fake_git)
+    order = queue.verify_owner_order(
+        tmp_path,
+        "https://api.github.com/repos/o/repo/issues/comments/20",
+        "worktrees",
+        mentions=("W9",),
+        remote="upstream",
+    )
+    assert order["author"] == "o"
+    assert "repos/o/repo" in calls
+    assert queue._order_slug("https://api.github.com/repos/o/repo/issues/comments/20") == "o/repo"
+    assert queue._order_slug("https://github.com/o/repo/issues/1#issuecomment-21") == "o/repo"
+    assert queue._order_slug("/tmp/bare/queue.git") is None
 
 
 def test_mention_accepts_a_trailing_slash(tmp_path: Path) -> None:

@@ -1281,10 +1281,48 @@ def _github_slug(url: str) -> str | None:
     return f"{match.group(1)}/{match.group(2)}"
 
 
-def _remote_url(root: Path, remote: str) -> str:
-    """URL удалённого репозитория: имя remote, путь или прямой URL."""
-    configured = _git_or_none(root, "remote", "get-url", remote)
-    return configured or remote
+def _order_slug(url: str) -> str | None:
+    """owner/repo репозитория, в котором лежит распоряжение Owner.
+
+    Распоряжение обязано быть в том репозитории, куда идёт запись: владелец
+    проверяется по логину, поэтому распоряжение из другого репозитория того же
+    Owner иначе подтверждало бы чужую запись. Поддерживаются API-URL
+    (``/repos/<owner>/<repo>/...``) и HTML-ссылка на комментарий.
+    """
+    match = re.search(r"/repos/([^/\s?#]+)/([^/\s?#]+)", url)
+    if match:
+        return f"{match.group(1)}/{match.group(2)}"
+    match = re.search(r"github\.com[/:]([^/\s?#]+)/([^/\s?#]+?)(?:\.git)?(?:[/#?]|$)", url)
+    if not match:
+        return None
+    return f"{match.group(1)}/{match.group(2)}"
+
+
+def _remote_urls(root: Path, remote: str) -> tuple[str, ...]:
+    """Адресаты записи remote: push-URL первым, затем fetch-URL.
+
+    Запись идёт по push-URL, а fetch-URL может указывать на локальный путь
+    (``git remote set-url --add --push``). Сравнение только по fetch-URL
+    пропускало бы живой адресат записи, поэтому учитываются оба.
+    """
+    urls: list[str] = []
+    for args in (
+        ("remote", "get-url", "--push", remote),
+        ("remote", "get-url", remote),
+    ):
+        configured = _git_or_none(root, *args)
+        if configured and configured not in urls:
+            urls.append(configured)
+    return tuple(urls) or (remote,)
+
+
+def _write_slug(root: Path, remote: str) -> str:
+    """owner/repo адресата записи: push-URL в приоритете, иначе fetch-URL, иначе origin."""
+    for candidate in _remote_urls(root, remote):
+        slug = _github_slug(candidate)
+        if slug:
+            return slug
+    return repo_slug(root)
 
 
 def _tree_spellings(root: Path, path: Path) -> tuple[str, ...]:
@@ -1471,8 +1509,10 @@ def verify_owner_order(
         # Живая очередь определяется не строкой CLI и не наличием origin, а тем,
         # куда идёт запись: любой GitHub-адресат — это не тест. `--remote
         # upstream` с тем же URL и удалённый origin обходили сравнение имён.
-        target_slug = _github_slug(_remote_url(root, remote))
-        if (ref == DEFAULT_REF and remote == DEFAULT_REMOTE) or target_slug is not None:
+        target_slugs = {
+            slug for slug in (_github_slug(item) for item in _remote_urls(root, remote)) if slug
+        }
+        if (ref == DEFAULT_REF and remote == DEFAULT_REMOTE) or target_slugs:
             raise OwnerOrderError(
                 "распоряжение Owner читается только из GitHub: тестовый источник "
                 "(SLAVIK_QUEUE_ORDER_FIXTURE) недопустим для живой очереди"
@@ -1484,7 +1524,13 @@ def verify_owner_order(
     else:
         # Распоряжение проверяется в том репозитории, куда идёт запись, а не в
         # origin: при `--remote upstream` владелец из origin был бы другим.
-        slug = _github_slug(_remote_url(root, remote)) or repo_slug(root)
+        slug = _write_slug(root, remote)
+        order_slug = _order_slug(url)
+        if order_slug is None or order_slug.lower() != slug.lower():
+            raise OwnerOrderError(
+                f"распоряжение {action} должно быть в репозитории записи {slug}, "
+                f"а не в {order_slug or url!r}"
+            )
         owner = str(_gh_api(root, f"repos/{slug}").get("owner", {}).get("login", ""))
         payload = _gh_api(root, url)
         source = "github"
