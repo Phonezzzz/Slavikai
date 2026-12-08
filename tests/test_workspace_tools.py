@@ -162,34 +162,45 @@ def test_apply_patch_rejects_multifile_contract() -> None:
 
 
 def test_workspace_scripts_are_unavailable_without_isolation(tmp_path: Path) -> None:
-    scripts_dir = WORKSPACE_ROOT / "scripts"
-    scripts_dir.mkdir(parents=True, exist_ok=True)
+    # E04-T03 fix-pass #1: the script lives in an isolated tmp workspace —
+    # never in the shared WORKSPACE_ROOT, which other tests rely on.
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
     good_script = scripts_dir / "hello.py"
     good_script.write_text("print('hi')\n", encoding="utf-8")
 
-    result_ok = RunCodeTool(timeout=2).handle(
-        _make_request("workspace_run", {"path": str(good_script.relative_to(WORKSPACE_ROOT))})
-    )
-    assert not result_ok.ok
-    assert result_ok.meta["reason_code"] == "sandbox_execution_unavailable"
+    with workspace_root_context(workspace):
+        result_ok = RunCodeTool(timeout=2).handle(
+            _make_request("workspace_run", {"path": "scripts/hello.py"})
+        )
+        assert not result_ok.ok
+        assert result_ok.meta["reason_code"] == "sandbox_execution_unavailable"
 
-    slow_script = scripts_dir / "sleepy.py"
-    slow_script.write_text("import time\n\ntime.sleep(5)\n", encoding="utf-8")
-    result_timeout = RunCodeTool(timeout=1).handle(
-        _make_request("workspace_run", {"path": str(slow_script.relative_to(WORKSPACE_ROOT))})
-    )
-    assert not result_timeout.ok
-    assert result_timeout.meta["reason_code"] == "sandbox_execution_unavailable"
-
-    shutil.rmtree(scripts_dir, ignore_errors=True)
+        slow_script = scripts_dir / "sleepy.py"
+        slow_script.write_text("import time\n\ntime.sleep(5)\n", encoding="utf-8")
+        result_timeout = RunCodeTool(timeout=1).handle(
+            _make_request("workspace_run", {"path": "scripts/sleepy.py"})
+        )
+        assert not result_timeout.ok
+        assert result_timeout.meta["reason_code"] == "sandbox_execution_unavailable"
 
 
-def test_run_code_reports_a_typed_refusal_when_the_executor_refuses(tmp_path: Path) -> None:
-    """E04-T03 §6/§9: a definite ``WorkspaceUnavailable`` raised before any
-    process exists is a typed unavailability, not an unknown outcome that
-    asks for an environment review (``workspace_transport_unknown``)."""
-    scripts_dir = WORKSPACE_ROOT / "scripts"
-    scripts_dir.mkdir(parents=True, exist_ok=True)
+def test_run_code_reports_unknown_outcome_when_the_executor_phase_is_unestablished(
+    tmp_path: Path,
+) -> None:
+    """E04-T03 fix-pass #1 (DOT FINDING 09:01): a ``WorkspaceUnavailable``
+    escaping ``execute_python`` carries no phase — the same type also
+    leaves ``stage.mark_settled()`` after the process started. The tool
+    must not infer "never started" from the exception type: the outcome
+    stays unknown and asks for an environment review. A genuine
+    pre-launch refusal arrives as an outcome with reason
+    ``sandbox_execution_unavailable`` (see the §9 negative test), never
+    as a bare exception. The script lives in an isolated tmp workspace,
+    never in the shared WORKSPACE_ROOT."""
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
     script = scripts_dir / "refused.py"
     script.write_text("print('hi')\n", encoding="utf-8")
 
@@ -202,7 +213,7 @@ def test_run_code_reports_a_typed_refusal_when_the_executor_refuses(tmp_path: Pa
         def execute_python(self, *args: object, **kwargs: object) -> object:
             raise WorkspaceUnavailable("bounded staging environment unavailable")
 
-    try:
+    with workspace_root_context(workspace):
         result = RunCodeTool(timeout=2, backend=RefusingBackend()).handle(
             ToolRequest(
                 name="workspace_run",
@@ -210,33 +221,31 @@ def test_run_code_reports_a_typed_refusal_when_the_executor_refuses(tmp_path: Pa
                 workspace_binding=binding,
             )
         )
-        assert not result.ok
-        assert result.meta["reason_code"] == "sandbox_execution_unavailable"
-        assert result.meta["execution_started"] is False
-        assert "execution_review_required" not in result.meta
-    finally:
-        shutil.rmtree(scripts_dir, ignore_errors=True)
+    assert not result.ok
+    assert result.meta["reason_code"] == "workspace_transport_unknown"
+    assert result.meta["execution_started"] is None
+    assert result.meta["execution_review_required"] is True
 
 
 def test_run_code_rejects_symlink_escape(tmp_path: Path) -> None:
-    scripts_dir = WORKSPACE_ROOT / "scripts"
-    scripts_dir.mkdir(parents=True, exist_ok=True)
+    # E04-T03 fix-pass #1: isolated tmp workspace — the shared
+    # WORKSPACE_ROOT must never be written to (or deleted) by a test.
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
     outside = tmp_path / "outside.py"
     outside.write_text("print('LEAK')\n", encoding="utf-8")
     link = scripts_dir / "escape_link.py"
     try:
         link.symlink_to(outside)
     except OSError:
-        shutil.rmtree(scripts_dir, ignore_errors=True)
         return
-    try:
+    with workspace_root_context(workspace):
         result = RunCodeTool(timeout=2).handle(
             _make_request("workspace_run", {"path": "scripts/escape_link.py"})
         )
-        assert not result.ok
-        assert "вне рабочей директории" in (result.error or "")
-    finally:
-        shutil.rmtree(scripts_dir, ignore_errors=True)
+    assert not result.ok
+    assert "вне рабочей директории" in (result.error or "")
 
 
 def test_workspace_create_rename_move_delete_file() -> None:

@@ -381,6 +381,87 @@ def test_capture_preserves_observed_child_exit_when_settlement_is_unknown(
     assert store.get(scope, run.task_run_id) == run
 
 
+def test_settlement_failure_after_start_is_unknown_not_never_started(tmp_path, monkeypatch):
+    """E04-T03 fix-pass #1 (DOT FINDING 09:01): ``WorkspaceUnavailable``
+    from ``stage.mark_settled()`` leaves the runner after the process
+    started — the outcome must stay unknown, never a typed "never
+    started". The process output is preserved; nothing is published."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.managed_workspace import WorkspaceStage
+    from core.rootless_podman import PreparedPythonContainer
+    from core.rootless_staging import BoundedStage, RootlessStagePool, StagingLimits
+    from shared.workspace_binding import WorkspaceUnavailable
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    (owner.root / "script.py").write_text("# synthetic; never executed on host")
+    binding = replace(
+        owner.bind(principal_id="alice", session_id="chat"), environment_revision="environment"
+    )
+    profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
+    pool = RootlessStagePool(profile, StagingLimits(4096, 32, 1))
+    monkeypatch.setattr(
+        RootlessStagePool, "execution_revision", property(lambda self: "environment")
+    )
+
+    def prepare(self, workspace, snapshot):
+        stage = workspace.stage(snapshot)
+        info = stage.root.stat()
+        return BoundedStage(stage, self, stage.root, stage.root, (info.st_dev, info.st_ino))
+
+    monkeypatch.setattr(RootlessStagePool, "prepare", prepare)
+    monkeypatch.setattr(RootlessStagePool, "check_stage", lambda *args: None)
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
+    monkeypatch.setattr(RootlessPodmanProfile, "verify_created", lambda *args: None)
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "create_python_container",
+        lambda self, stage, script: PreparedPythonContainer(
+            "own", "own", stage, script, "revision"
+        ),
+    )
+    monkeypatch.setattr(RootlessPodmanProfile, "finished_exit", lambda *args, **kwargs: 23)
+    monkeypatch.setattr(RootlessPodmanProfile, "remove_owned", lambda *args: True)
+
+    def settle_fault(self):
+        raise WorkspaceUnavailable("workspace process outcome is not settled")
+
+    monkeypatch.setattr(WorkspaceStage, "mark_settled", settle_fault)
+
+    def start(*args, **kwargs):
+        streams = []
+        for raw in (b"raw\xff\r\n", b"err\x00"):
+            read_fd, write_fd = os.pipe()
+            os.write(write_fd, raw)
+            os.close(write_fd)
+            streams.append(os.fdopen(read_fd, "rb"))
+        return SimpleNamespace(
+            stdout=streams[0],
+            stderr=streams[1],
+            returncode=23,
+            poll=lambda: 23,
+            wait=lambda **kwargs: 23,
+        )
+
+    monkeypatch.setattr("subprocess.Popen", start)
+    executor = RootlessPythonExecutor(
+        profile, owner, WorkspaceLimits(1024, 4096, 20, 8), 1024, pool
+    )
+    outcome = executor.execute_python(binding, "script.py", timeout=3)
+    assert outcome.state == "unknown"
+    assert outcome.execution_started is None
+    assert outcome.exit_code is None
+    assert outcome.reason_code == "workspace_settlement_unknown"
+    assert outcome.publication == "retained"
+    assert outcome.stdout == b"raw\xff\r\n"
+    assert outcome.stderr == b"err\x00"
+    assert (owner.root / "script.py").read_text() == "# synthetic; never executed on host"
+
+
 def test_executor_forwards_trusted_publication_file_budget(tmp_path, monkeypatch):
     from core.workspace_python_execution import WorkspacePythonOutcome
 
@@ -594,3 +675,69 @@ def test_directory_named_like_script_is_refused_before_stage_allocation(tmp_path
     assert outcome.retained_stage is None
     assert prepared == []
     assert not pool._allocations
+
+
+def test_process_spawn_failure_is_a_typed_refusal_not_an_unknown_outcome(tmp_path, monkeypatch):
+    """E04-T03 §6 spawn-fail: when exec itself fails (engine binary missing or
+    unexecutable) nothing has started, so the Python path must answer the typed
+    ``sandbox_execution_unavailable`` refusal with ``execution_started=False``
+    instead of ``unknown``/``workspace_transport_unknown``, which asks the
+    operator to review an environment for a process that never existed."""
+    from dataclasses import replace
+
+    from core.rootless_podman import PreparedPythonContainer
+    from core.rootless_staging import BoundedStage, RootlessStagePool, StagingLimits
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    (owner.root / "script.py").write_text("print('original')")
+    binding = replace(
+        owner.bind(principal_id="alice", session_id="chat-a"),
+        environment_revision="synthetic-bounded-environment",
+    )
+    profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
+    pool = RootlessStagePool(profile, StagingLimits(4096, 32, 2))
+    monkeypatch.setattr(
+        RootlessStagePool,
+        "execution_revision",
+        property(lambda self: "synthetic-bounded-environment"),
+    )
+
+    def prepare(self, workspace, snapshot):
+        stage = workspace.stage(snapshot)
+        info = stage.root.stat()
+        return BoundedStage(stage, self, stage.root, stage.root, (info.st_dev, info.st_ino))
+
+    monkeypatch.setattr(RootlessStagePool, "prepare", prepare)
+    monkeypatch.setattr(RootlessStagePool, "check_stage", lambda *args: None)
+    executor = RootlessPythonExecutor(
+        profile, owner, WorkspaceLimits(1024, 4096, 20, 8), max_output_bytes=1024, staging_pool=pool
+    )
+    removed = []
+
+    def create(self, stage, script):
+        return PreparedPythonContainer("synthetic-cid", "synthetic-own", stage, script, "revision")
+
+    def remove(self, prepared):
+        removed.append(prepared.container_id)
+        return True
+
+    def spawn(*args, **kwargs):
+        raise FileNotFoundError("engine binary unavailable")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
+    monkeypatch.setattr(RootlessPodmanProfile, "verify_created", lambda *args: None)
+    monkeypatch.setattr(RootlessPodmanProfile, "remove_owned", remove)
+    monkeypatch.setattr("subprocess.Popen", spawn)
+
+    result = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert result.state == "unavailable"
+    assert result.reason_code == "sandbox_execution_unavailable"
+    assert result.execution_started is False
+    assert result.exit_code is None
+    assert result.stdout == result.stderr == b""
+    assert removed == ["synthetic-cid"]
+    assert (owner.root / "script.py").read_text() == "print('original')"

@@ -2357,15 +2357,16 @@ class RunCodeTool:
                 )
             except ToolCaptureFault:
                 raise
-            except WorkspaceUnavailable:
-                # E04-T03 §6/§9: the isolated runner refuses before any
-                # process exists (missing staging pool, invalid script,
-                # stale binding). That is a definite unavailability, not an
-                # unknown outcome — reporting it as
-                # ``workspace_transport_unknown`` would demand an
-                # environment review for work that never started.
-                return sandbox_execution_failure()
             except Exception:  # noqa: BLE001
+                # E04-T03 fix-pass #1 (DOT FINDING 09:01): a
+                # ``WorkspaceUnavailable`` escaping ``execute_python``
+                # carries no phase — the same type also leaves
+                # ``stage.mark_settled()`` after the process started.
+                # Only the executor knows the phase: it reports a
+                # genuine pre-launch refusal as an outcome (reason
+                # ``sandbox_execution_unavailable``), never as a bare
+                # exception. An escaping refusal is therefore an unknown
+                # outcome, never a typed "never started".
                 logging.getLogger("SlavikAI.Workspace").exception(
                     "isolated Python outcome unavailable"
                 )

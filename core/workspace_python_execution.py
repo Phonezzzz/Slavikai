@@ -285,6 +285,7 @@ class _IsolatedRunner:
         child_exit: int | None = None
         reason: str | None = None
         start_attempted = False
+        spawn_failed = False
         removed = False
         try:
             if self.workspace.capture(binding, limits=self.limits) != snapshot:
@@ -299,14 +300,22 @@ class _IsolatedRunner:
             if capture is not None:
                 capture.begin()
             start_attempted = True
-            process = subprocess.Popen(
-                self.profile.argv() + ["start", "--attach", prepared.container_id],
-                env=self.profile.environment(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                close_fds=True,
-            )
+            try:
+                process = subprocess.Popen(
+                    self.profile.argv() + ["start", "--attach", prepared.container_id],
+                    env=self.profile.environment(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                # E04-T03 §6 spawn-fail: exec itself failed (engine binary
+                # missing or unexecutable), so no process ever existed. That
+                # is a definite refusal — reporting ``unknown`` here would
+                # demand a review of an environment nothing ran in.
+                spawn_failed = True
+                raise WorkspaceUnavailable("isolated process spawn unavailable") from exc
             attached = _collect(
                 process,
                 timeout=timeout,
@@ -340,6 +349,18 @@ class _IsolatedRunner:
                 logger.exception("Isolated workspace container settlement failed")
             if not removed or reason is not None or child_exit is None:
                 stage.mark_unknown()
+        if spawn_failed:
+            return WorkspacePythonOutcome(
+                "unavailable",
+                b"",
+                b"",
+                None,
+                False,
+                "sandbox_execution_unavailable",
+                "retained",
+                stage.root,
+                container_id=None if removed else prepared.container_id,
+            )
         if not removed or reason is not None or child_exit is None:
             if not start_attempted:
                 return WorkspacePythonOutcome(
@@ -365,7 +386,25 @@ class _IsolatedRunner:
                 container_id=None if removed else prepared.container_id,
             )
 
-        stage.mark_settled()
+        try:
+            stage.mark_settled()
+        except WorkspaceUnavailable:
+            # E04-T03 fix-pass #1 (DOT FINDING 09:01): settlement runs
+            # after the process started, so a failure here must not
+            # escape as a bare refusal — the phase is "started, outcome
+            # unknown", never "never started". The tool layer must not
+            # infer the phase from the exception type.
+            return WorkspacePythonOutcome(
+                "unknown",
+                attached.stdout,
+                attached.stderr,
+                None,
+                None,
+                "workspace_settlement_unknown",
+                "retained",
+                stage.root,
+                container_id=None if removed else prepared.container_id,
+            )
         if not publish:
             # Verifier только наблюдает: staged snapshot освобождается без
             # записи чего-либо обратно в workspace.
