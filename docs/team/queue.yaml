@@ -1,5 +1,5 @@
 version: 2
-revision: 31
+revision: 32
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -229,7 +229,7 @@ tickets:
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
   stream: D
-  status: needs_refinement
+  status: ready
   priority: 32
   depends_on: []
   worktree: null
@@ -239,29 +239,19 @@ tickets:
   refinement: docs/refinement/E05-T04.md
   evidence: null
   claim: null
-  blocker:
-    reason: 'Пакет §9.2/§9.3/§10 требует работающего resume как приёмку T04, а DEC-E05-T04-ARCH-001 §12
-      относит replay/resume к T05 (T04 — только сохранение и чтение валидной записи после рестарта без
-      выполнения эффектов), approval recovery — к T06. Подтверждено DOT и Muse (Slack 2026-12-07 21:47–22:16);
-      Muse claim не берёт. Дополнительно note/§8 повторяют ошибку: ребро E05-T03 снято в rev 19 (PR #238,
-      c81f503), а не в rev 20 (f1bfd38).'
-    gate: 'правка пакета: §§9–10 приведены к §12 решения ARCH-001 (хранение/чтение ≠ resume), §8 и note
-      исправлены на rev 19 c81f503, подтверждены RunOutcome/D1 для выбранного среза; docs-PR влит в main'
-    unblock: Buffy публикует docs-PR с исправлением §§9–10 и §8, подтверждает RunOutcome/D1; после merge
-      — штатный edit status=ready (blocker=none), затем claim Muse
-    owner: buffy
+  blocker: null
   audit:
     state: none
     report: null
-  note: 'Ранее READY выставлен штатным edit (rev 26/28) при несогласованных критериях — откат обоснован:
-    DOT и Muse подтвердили расхождение §§9–10 с DEC-E05-T04-ARCH-001 §12 (resume/replay — T05, approvals
-    — T06). Пакет docs/refinement/E05-T04.md на main e5085252: §9.2/§9.3/§10 integration требуют работающего
-    resume; §8 и note ошибочно относят снятие ребра E05-T03 к rev 20 f1bfd38 — фактически rev 19 c81f503
-    (PR #238). Действия: Buffy правит §§9–10 и §8, подтверждает RunOutcome/D1 для среза хранения/чтения;
-    READY восстанавливается штатным edit только после merge правки. Заголовок записи не меняется (title
-    вне whitelist Q3).'
+  note: 'Пакет приведён к DEC-E05-T04-ARCH-001 Q2/§12 и влит: PR #249 MERGED, main 60cead73 (2026-12-08
+    00:43Z). Принятый срез T04 — сохранение и чтение валидной записи после рестарта без выполнения эффектов;
+    safe replay/reconstruction — E05-T05, approval recovery — E05-T06. §8 исправлен: ребро E05-T03 снято
+    в rev 19 (c81f503, PR #238), rev 20 f1bfd38 его не трогал. RunOutcome/D1 подтверждён для среза: персистятся
+    структурированные факты outcome, ui_label (включая UNVERIFIED) — производная функция чтения (:409-431),
+    BLOCKED не подставляется. READY восстановлен штатным edit после merge правки; worktree Slavikai-verification
+    свободен, claim — за Muse. Заголовок записи не меняется (title вне whitelist Q3).'
   updated_by: buffy
-  updated_at: '2026-12-08T00:22:30.506039+00:00'
+  updated_at: '2026-12-08T00:44:16.403981+00:00'
 - id: E04-T03
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
