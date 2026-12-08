@@ -1251,6 +1251,12 @@ class TaskRunStore:
         return self._append_run_state(scope, task_run_id, "processes", payload)
 
     def record_outcome(self, scope: RunScope, task_run_id: str, outcome: RunOutcomeState) -> int:
+        # ADR-0002 combinations are validated by the canonical structure, not by a
+        # second copy of the rules: a record that RunOutcome cannot represent is
+        # refused instead of being stored and read back as a false claim.
+        from core.run_outcome import run_outcome_from_state
+
+        run_outcome_from_state(outcome)
         return self._append_run_state(scope, task_run_id, "outcome", outcome.to_payload())
 
     def _append_run_state(

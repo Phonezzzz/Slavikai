@@ -328,6 +328,27 @@ def test_outcome_label_is_derived_and_never_blocked(tmp_path: Path) -> None:
     assert "UNVERIFIED" not in payload
 
 
+def test_invalid_outcome_combination_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "task_runs.db"
+    store = _store(path)
+    run = _admitted(store)
+    with pytest.raises(ValueError, match="completed \\+ none"):
+        store.record_outcome(
+            SCOPE,
+            run.task_run_id,
+            RunOutcomeState(
+                phase="terminal",
+                terminal_reason="completed",
+                disposition="none",
+                verification_outcome="passed",
+                verification_source="verifier",
+                state_changing=True,
+                accepted_by=None,
+            ),
+        )
+    assert _store(path).run_state(SCOPE, run.task_run_id).outcome is None
+
+
 def test_waiting_phase_record_is_not_a_terminal_claim(tmp_path: Path) -> None:
     path = tmp_path / "task_runs.db"
     store = _store(path)
