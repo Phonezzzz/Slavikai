@@ -127,10 +127,10 @@ def test_the_http_continue_resumes_from_the_durable_record(tmp_path, monkeypatch
     asyncio.run(run())
 
 
-def test_the_http_continue_grants_a_session_approval_for_a_restarted_run(
+def test_the_http_continue_refuses_a_session_grant_on_a_restarted_run(
     tmp_path, monkeypatch
-) -> None:  # noqa: ANN001, E501
-    """``approve_session`` keeps its meaning when the approval is only durable."""
+) -> None:  # noqa: ANN001
+    """A restarted run grants nothing until the decision is bound to its pause."""
     monkeypatch.chdir(tmp_path)
     executed: list[str] = []
     agent = _RealStreamingAgent(
@@ -166,7 +166,7 @@ def test_the_http_continue_grants_a_session_approval_for_a_restarted_run(
         await _select_local_model(client, session)
         hub = client.app["ui_hub"]
         await hub.set_session_workflow(session, mode="auto")
-        headers = {"X-Slavik-Session": session, "Idempotency-Key": "restart-session-grant"}
+        headers = {"X-Slavik-Session": session, "Idempotency-Key": "restart-no-grant"}
         sent = await client.post("/ui/api/chat/send", headers=headers, json={"content": "hi"})
         assert sent.status == 200
         decision = await hub.get_session_decision(session)
@@ -179,6 +179,16 @@ def test_the_http_continue_grants_a_session_approval_for_a_restarted_run(
         agent._pending_chat_approval = None
         provider._agents.clear()
 
+        run_scope = store.get(
+            __import__("shared.task_run", fromlist=["RunScope"]).RunScope(agent.user_id, session),
+            resume_payload["durable_run_id"],
+        ).scope
+        session_store = client.app["session_store"]
+        before = await session_store.get_categories(
+            AgentScope(run_scope.principal_id, run_scope.session_id)
+        )
+        assert before == set()
+
         response = await client.post(
             "/ui/api/decision/respond",
             headers={"X-Slavik-Session": session},
@@ -189,22 +199,25 @@ def test_the_http_continue_grants_a_session_approval_for_a_restarted_run(
             },
         )
         payload = await response.json()
-        assert response.status == 200, payload
-        assert payload["resume"]["ok"] is True, payload
-        assert executed == ["pending_network"]
+        assert payload["resume"]["ok"] is False, payload
+        assert payload["resume"]["error"] == "approval_session_grant_unavailable", payload
+        # The refusal wrote nothing: no category, no execution.
+        assert executed == []
+        after = await session_store.get_categories(
+            AgentScope(run_scope.principal_id, run_scope.session_id)
+        )
+        assert after == before
+        assert store.run_state(run_scope, resume_payload["durable_run_id"]).outcome is None
 
-        # The user granted the category for the session: it is remembered even
-        # though the approval itself lived only in the previous process.
-        run = store.get(
-            __import__("shared.task_run", fromlist=["RunScope"]).RunScope(agent.user_id, session),
-            resume_payload["durable_run_id"],
+        # The pause was not consumed by the refusal: it is unclaimed, and the
+        # restart entry still continues it exactly once.
+        state = store.run_state(run_scope, resume_payload["durable_run_id"])
+        assert state.continuation is not None and state.continuation.claimed is False
+        resumed = agent.resume_restarted_auto_run(
+            str(resume_payload["durable_run_id"]), store=store
         )
-        # The session grant is keyed the way the handler keys every approval: by
-        # the agent scope of the session, not by the run's own scope object.
-        categories = await client.app["session_store"].get_categories(
-            AgentScope(run.scope.principal_id, run.scope.session_id)
-        )
-        assert "NETWORK_RISK" in categories
+        assert resumed.text.startswith("finished after approval")
+        assert executed == ["pending_network"]
 
     import asyncio
 

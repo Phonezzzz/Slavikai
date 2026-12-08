@@ -16,6 +16,7 @@ recorded still runs; what may be missing is the record, not the effect.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Callable, Sequence
@@ -258,19 +259,28 @@ def _paused_call_facts(
         tool = str(getattr(call, "name", request.tool) or request.tool)
         arguments = getattr(call, "arguments", None)
     projected = _project_arguments(arguments, schema if schema is not None else None)
+    # What is stored is exactly the projection that was checked, serialized the
+    # way the gateway compares approvals. A stored string that differs from the
+    # approved snapshot is not replayable: the record keeps only its digest.
+    stored_subject = (
+        json.dumps({"name": tool, "args": projected}, sort_keys=True, allow_nan=False)
+        if projected is not None
+        else None
+    )
     replayable = (
         bool(call_id)
         and request.workspace_binding is None
         and projected is not None
         and projected == (arguments or {})
-        and len(subject.encode("utf-8")) <= MAX_PENDING_SUBJECT_BYTES
+        and stored_subject == subject
+        and len(stored_subject.encode("utf-8")) <= MAX_PENDING_SUBJECT_BYTES
         and not _looks_sensitive(projected)
     )
     return PausedCallFacts(
         call_id=call_id or tool,
         tool=tool,
-        request_json=subject if replayable else None,
-        request_sha256=sha256_hex(subject if replayable else "null"),
+        request_json=stored_subject if replayable else None,
+        request_sha256=sha256_hex(stored_subject if replayable and stored_subject else "null"),
         required_categories=tuple(str(item) for item in request.required_categories),
         session_id=request.session_id,
         category=str(request.category) if request.category is not None else None,

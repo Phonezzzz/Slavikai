@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, cast
 
 from core.approval_policy import ApprovalCategory, ApprovalPrompt, ApprovalRequest
@@ -135,6 +136,15 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
         # The run bound conditions it could not store: verifying against the
         # records that happen to be there would silently shrink its bar.
         raise DurablePauseRefused("resume_postconditions_unavailable")
+    if continuation.started_at is None or continuation.deadline_seconds is None:
+        # Without both facts the run's original runtime budget cannot be rebuilt,
+        # and a fresh one would grant it time it never had. This is a preflight
+        # refusal: it happens before the run is transitioned out of recovery.
+        raise DurablePauseRefused("resume_deadline_unprovable")
+    try:
+        datetime.fromisoformat(continuation.started_at)
+    except ValueError as exc:
+        raise DurablePauseRefused("resume_deadline_unprovable") from exc
     if continuation.claimed:
         # A previous resume claimed this pause before dispatching. The operation it
         # would replay may already have run, so it is never dispatched twice.

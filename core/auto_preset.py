@@ -707,7 +707,9 @@ class AutoPresetRunner:
                 state["error"] = reason
                 state["error_code"] = "native_tools_required"
                 self._set_status(state, AutoRunStatus.FAILED_WORKER)
-                _record_stop(TerminalReason.ABORTED, state_changing=prior_effects)
+                # The prefix is known: read-only calls before the stop are not an
+                # unverified state change, and a real effect still is one.
+                _record_stop(TerminalReason.ABORTED, state_changing=prior_changed)
                 return AutoRunOutcome(
                     text=self.parent._format_stop_response(
                         what="Auto-run остановлен: native tools недоступны",
@@ -732,7 +734,7 @@ class AutoPresetRunner:
                 state["error"] = budget_stop
                 state["error_code"] = "budget_runtime"
                 self._set_status(state, AutoRunStatus.FAILED_INTERNAL)
-                _record_stop(TerminalReason.ABORTED, state_changing=prior_effects)
+                _record_stop(TerminalReason.ABORTED, state_changing=prior_changed)
                 return _budget_stop_outcome(
                     self.parent,
                     budget_stop,

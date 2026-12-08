@@ -184,7 +184,9 @@ class PrefixThenPauseBrain(Brain):
         return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
 
 
-def test_a_resumed_run_stopped_by_budget_reports_its_earlier_effects(tmp_path: Path) -> None:
+def test_a_resumed_run_stopped_by_budget_reports_a_read_only_prefix_as_clean(
+    tmp_path: Path,
+) -> None:
     agent = _agent(tmp_path, PrefixThenPauseBrain())
     ran: list[str] = []
     for name, risks in (("first_step", []), ("pending_network", ["network"])):
@@ -213,8 +215,9 @@ def test_a_resumed_run_stopped_by_budget_reports_its_earlier_effects(tmp_path: P
     assert ran == ["first_step"]
     state = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
     assert state.outcome is not None
-    # The executed prefix is a real effect, so the stopped outcome must say so.
-    assert state.outcome.state_changing is True
+    # The executed prefix was read-only, so the stopped outcome must not claim a
+    # state change it cannot prove happened.
+    assert state.outcome.state_changing is False
 
 
 def test_a_restarted_runner_resumes_the_paused_run(tmp_path: Path) -> None:

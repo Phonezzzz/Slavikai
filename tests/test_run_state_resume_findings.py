@@ -16,7 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from core.approval_policy import ApprovalRequired
+from core.agent_tools import ChatApprovalUnavailable
+from core.approval_policy import ApprovalRequest, ApprovalRequired
 from core.auto_preset import (
     AutoContinuationUnavailable,
     AutoPresetRunner,
@@ -470,3 +471,122 @@ def test_a_failed_claim_keeps_the_checkpoint(
     assert executed == ["pending_network"]
     state = store.run_state(scope, binding.run.task_run_id)
     assert state.outcome is not None
+
+
+# DOT P1: the stored subject is the verified projection, never the raw snapshot.
+
+
+def test_a_snapshot_that_differs_from_the_checked_projection_is_withheld() -> None:
+    from hashlib import sha256
+
+    from core.approval_policy import ApprovalPrompt
+    from core.run_state_recorder import _paused_call_facts
+
+    call = ToolCall(id="net-1", name="pending_network", arguments={"path": "a.txt"})
+    request = ApprovalRequest(
+        session_id="auto-session",
+        tool="pending_network",
+        category="NETWORK_RISK",
+        required_categories=["NETWORK_RISK"],
+        prompt=ApprovalPrompt(what="", why="", risk="", changes=[]),
+        details={"arguments": {"path": "a.txt"}},
+        # What the user was shown names a different call than the one dispatched.
+        request_json=json.dumps(
+            {"name": "pending_network", "args": {"path": "b.txt"}}, sort_keys=True
+        ),
+    )
+
+    facts = _paused_call_facts(
+        request, call, schema={"type": "object", "properties": {"path": {"type": "string"}}}
+    )
+
+    assert facts is not None
+    assert facts.request_json is None
+    assert facts.request_sha256 == sha256(b"null").hexdigest()
+
+
+# DOT P1: an unprovable start or limit refuses before the transition.
+
+
+def test_a_pause_without_its_start_refuses_before_the_transition(tmp_path: Path) -> None:
+    agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    store.record_continuation(scope, run_id, replace(state.continuation, started_at=None))
+    store._mark_unfinished_for_recovery()
+    before = (
+        store.get(scope, run_id).state,
+        _continuation_version(store, scope, run_id),
+        _records(store),
+    )
+
+    with pytest.raises(ChatApprovalUnavailable, match="resume_deadline_unprovable"):
+        agent.resume_restarted_auto_run(run_id, store=store)
+
+    assert store.get(scope, run_id).state is RunState.RECOVERY_REQUIRED
+    assert (
+        store.get(scope, run_id).state,
+        _continuation_version(store, scope, run_id),
+        _records(store),
+    ) == before
+    assert executed == []
+
+
+# DOT P1: an early stop reports what the executed prefix actually changed.
+
+
+def test_an_expired_budget_stop_reports_a_read_only_prefix_as_clean(tmp_path: Path) -> None:
+    agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    # A page of read-only calls happened before the pause, and the run's own
+    # runtime budget is already spent: the stop must not claim a state change.
+    store.record_continuation(
+        scope,
+        run_id,
+        replace(
+            state.continuation,
+            started_at="2020-01-01T00:00:00+00:00",
+            deadline_seconds=1,
+            prior_effects=True,
+            prior_state_changing=False,
+        ),
+    )
+
+    AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
+        CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id))
+    )
+
+    assert executed == []
+    stopped = store.run_state(scope, run_id)
+    assert stopped.outcome is not None
+    assert stopped.outcome.state_changing is False
+
+
+def test_an_expired_budget_stop_keeps_a_recorded_effect(tmp_path: Path) -> None:
+    agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    store.record_continuation(
+        scope,
+        run_id,
+        replace(
+            state.continuation,
+            started_at="2020-01-01T00:00:00+00:00",
+            deadline_seconds=1,
+            prior_effects=True,
+            prior_state_changing=True,
+        ),
+    )
+
+    AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
+        CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id))
+    )
+
+    assert executed == []
+    stopped = store.run_state(scope, run_id)
+    assert stopped.outcome is not None
+    assert stopped.outcome.state_changing is True
