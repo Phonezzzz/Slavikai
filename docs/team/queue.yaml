@@ -1,5 +1,5 @@
 version: 2
-revision: 35
+revision: 36
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -113,7 +113,7 @@ tickets:
   title: 'Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты'
   epic: E05
   stream: D
-  status: needs_refinement
+  status: ready
   priority: 12
   depends_on: []
   worktree: null
@@ -131,7 +131,7 @@ tickets:
     docs/refinement/E05-T03.md актуален, blocker null, depends_on пуст; READY восстановлен штатной validated
     операцией после исправления противоречий.'
   updated_by: buffy
-  updated_at: '2026-12-08T04:49:42.302455+00:00'
+  updated_at: '2026-12-08T04:50:02.191748+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
