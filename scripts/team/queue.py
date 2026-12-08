@@ -1271,6 +1271,20 @@ def _mentioned(body: str, item: str) -> bool:
     return re.search(pattern, body, re.IGNORECASE) is not None
 
 
+def _github_slug(url: str) -> str | None:
+    """owner/repo из GitHub-URL; None для локального пути или иного хоста."""
+    match = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url.strip())
+    if not match:
+        return None
+    return f"{match.group(1)}/{match.group(2)}"
+
+
+def _remote_url(root: Path, remote: str) -> str:
+    """URL удалённого репозитория: имя remote, путь или прямой URL."""
+    configured = _git_or_none(root, "remote", "get-url", remote)
+    return configured or remote
+
+
 def _tree_spellings(root: Path, path: Path) -> tuple[str, ...]:
     """Написания дерева, которыми Owner вправе его назвать в распоряжении.
 
@@ -1451,11 +1465,18 @@ def verify_owner_order(
     """
     marker = OWNER_ORDER[action]
     fixture = os.environ.get("SLAVIK_QUEUE_ORDER_FIXTURE")
-    if fixture and ref == DEFAULT_REF and remote == DEFAULT_REMOTE:
-        raise OwnerOrderError(
-            "распоряжение Owner читается только из GitHub: тестовый источник "
-            "(SLAVIK_QUEUE_ORDER_FIXTURE) недопустим для живой очереди"
-        )
+    if fixture:
+        # Живая очередь определяется не строкой CLI, а репозиторием, куда идёт
+        # запись: `--remote upstream` с тем же URL обходил сравнение имён.
+        live_slug = _github_slug(_remote_url(root, DEFAULT_REMOTE))
+        target_slug = _github_slug(_remote_url(root, remote))
+        if (ref == DEFAULT_REF and remote == DEFAULT_REMOTE) or (
+            live_slug is not None and target_slug == live_slug
+        ):
+            raise OwnerOrderError(
+                "распоряжение Owner читается только из GitHub: тестовый источник "
+                "(SLAVIK_QUEUE_ORDER_FIXTURE) недопустим для живой очереди"
+            )
     if fixture:
         payload = _mapping(json.loads(Path(fixture).read_text(encoding="utf-8")), fixture)
         owner = str(payload.get("repo_owner", ""))
@@ -1821,7 +1842,7 @@ def main(argv: list[str] | None = None) -> int:
                 root,
                 args.order,
                 "worktrees",
-                mentions=(args.purpose,),
+                mentions=(args.name, args.purpose),
                 # Owner может назвать дерево абсолютным путём, ~-формой или
                 # именем каталога — но имя принимается только когда оно
                 # однозначно идентифицирует одно физическое дерево.

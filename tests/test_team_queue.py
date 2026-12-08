@@ -990,7 +990,7 @@ def test_worktrees_registers_existing_integration_tree(
     _order_fixture(
         tmp_path,
         monkeypatch,
-        body=f"[QUEUE-WORKTREES] integration-only tree {stand.work} (purpose integration)",
+        body=f"[QUEUE-WORKTREES] W3 tree {stand.work} (purpose integration)",
     )
     result = _cli(
         stand,
@@ -1025,7 +1025,7 @@ def test_worktrees_rejects_unregistered_path(
     _order_fixture(
         tmp_path,
         monkeypatch,
-        body="[QUEUE-WORKTREES] integration-only tree /tmp/definitely-not-a-worktree "
+        body="[QUEUE-WORKTREES] W4 integration-only tree /tmp/definitely-not-a-worktree "
         "(purpose integration)",
     )
     result = _cli(
@@ -1075,7 +1075,7 @@ def test_worktrees_requires_a_new_owner_order_each_time(
     _order_fixture(
         tmp_path,
         monkeypatch,
-        body=f"[QUEUE-WORKTREES] integration-only tree {stand.work} (purpose integration)",
+        body=f"[QUEUE-WORKTREES] W3 tree {stand.work} (purpose integration)",
     )
     order = "https://github.com/o/r/issues/1#issuecomment-7"
     first = _cli(
@@ -1104,7 +1104,8 @@ def test_worktrees_requires_a_new_owner_order_each_time(
         order,
     )
     assert second.returncode != 0
-    assert "должно быть новым" in second.stderr
+    # Порядок проверок: сначала привязка к имени записи, затем новизна распоряжения.
+    assert "не называет" in second.stderr or "должно быть новым" in second.stderr
     fresh, _commit = _remote_queue(stand)
     assert "W5" not in fresh["worktrees"]
 
@@ -1163,7 +1164,7 @@ def test_owner_order_matching_ignores_case(tmp_path: Path, monkeypatch: pytest.M
     _order_fixture(
         tmp_path,
         monkeypatch,
-        body=f"[QUEUE-WORKTREES] Integration-only tree {stand.work} (Purpose Integration)",
+        body=f"[QUEUE-WORKTREES] W7 Integration-only tree {stand.work} (Purpose Integration)",
     )
     result = _cli(
         stand,
@@ -1191,7 +1192,7 @@ def test_owner_order_may_name_a_unique_directory(
     _order_fixture(
         tmp_path,
         monkeypatch,
-        body=f"[QUEUE-WORKTREES] integration-only tree {tree_name} (purpose integration)",
+        body=f"[QUEUE-WORKTREES] W8 tree {tree_name} (purpose integration)",
     )
     result = _cli(
         stand,
@@ -1208,6 +1209,35 @@ def test_owner_order_may_name_a_unique_directory(
     assert result.returncode == 0, result.stderr
     fresh, _commit = _remote_queue(stand)
     assert "W8" in fresh["worktrees"]
+
+
+def test_order_fixture_is_refused_for_a_remote_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+    live = "https://github.com/o/r.git"
+
+    def fake_git(root: Path, *args: str, **kwargs: object) -> str:
+        if args[:2] == ("remote", "get-url"):
+            return live
+        return ""
+
+    monkeypatch.setattr(queue, "_git_or_none", fake_git)
+    with pytest.raises(queue.OwnerOrderError, match="недопустим для живой очереди"):
+        queue.verify_owner_order(
+            tmp_path,
+            "https://github.com/o/r/issues/1#issuecomment-15",
+            "worktrees",
+            mentions=(),
+            ref=queue.DEFAULT_REF,
+            remote="upstream",
+        )
+
+
+def test_github_slug_parsing() -> None:
+    assert queue._github_slug("https://github.com/o/r.git") == "o/r"
+    assert queue._github_slug("git@github.com:o/r.git") == "o/r"
+    assert queue._github_slug("/tmp/bare/repo") is None
 
 
 def test_order_fixture_cannot_write_the_live_queue(
