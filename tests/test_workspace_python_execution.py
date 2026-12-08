@@ -1574,3 +1574,45 @@ def test_every_retention_branch_records_the_stage(tmp_path, monkeypatch, caplog,
     else:
         assert outcome.publication == "retained"
         assert outcome.retained_stage is not None
+
+
+@pytest.mark.parametrize("stage_allocated", [False, True])
+def test_unexpected_prelaunch_fault_stays_typed(tmp_path, monkeypatch, caplog, stage_allocated):
+    """Предзапусковой контур: неожиданный сбой — типизированный отказ, не исключение.
+
+    ``stage_allocated=False`` — сбой до выделения stage (``capture``/``prepare``):
+    удерживать нечего, слот не занят. ``stage_allocated=True`` — сбой внутри
+    admission уже после выделения stage: неизвестно, создан ли контейнер, поэтому
+    слот удерживается с записью о stage, а не выдаётся за чистый отказ.
+    """
+    owner, binding, profile, pool, executor = _python_execution_case(tmp_path, monkeypatch)
+
+    def unexpected(*args, **kwargs):
+        raise RuntimeError("synthetic unexpected pre-launch fault")
+
+    if stage_allocated:
+        monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", unexpected)
+    else:
+        pool.prepare = unexpected
+
+    with caplog.at_level("WARNING", logger="core.workspace_python_execution"):
+        outcome = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert outcome.state == "unavailable"
+    assert outcome.reason_code == "workspace_transport_unknown"
+    assert outcome.execution_started is False
+    records = [
+        record.getMessage()
+        for record in caplog.records
+        if "Retained workspace stage" in record.getMessage()
+    ]
+    if stage_allocated:
+        assert outcome.publication == "retained"
+        assert outcome.retained_stage is not None
+        assert pool.allocations
+        assert any(str(outcome.retained_stage) in message for message in records), records
+    else:
+        assert outcome.publication == "none"
+        assert outcome.retained_stage is None
+        assert not pool.allocations
+        assert not records

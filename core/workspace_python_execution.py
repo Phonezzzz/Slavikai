@@ -365,6 +365,34 @@ class _IsolatedRunner:
                 retained_operation=retained_operation,
             )
 
+        except Exception:
+            # Предзапусковой контур — такая же внешняя граница, как публикация
+            # после запуска: неожиданный сбой не должен уходить голым
+            # исключением, оставляя занятый staging slot без записи. Если stage
+            # уже выделен, освобождать его нельзя — неизвестно, успел ли
+            # admission создать контейнер, — поэтому слот удерживается с
+            # записью, а не выдаётся за «чистый» отказ.
+            logger.exception("Unexpected isolated workspace pre-launch fault")
+            unexpected_publication: Literal["none", "retained"] = "none"
+            unexpected_stage: Path | None = None
+            if stage is not None:
+                unexpected_publication, unexpected_stage = "retained", stage.root
+                try:
+                    stage.mark_unknown()
+                except WorkspaceUnavailable:
+                    pass
+                self._record_retention(stage, None, None)
+            return WorkspacePythonOutcome(
+                "unavailable",
+                b"",
+                b"",
+                None,
+                False,
+                "workspace_transport_unknown",
+                unexpected_publication,
+                unexpected_stage,
+            )
+
         attached = _AttachedCapture(b"", b"", None, "workspace_transport_unknown")
         fault: ToolCaptureFault | None = None
         child_exit: int | None = None
