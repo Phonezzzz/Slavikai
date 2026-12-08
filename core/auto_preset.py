@@ -376,22 +376,26 @@ def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
 
 
 def _durable_pause_of(binding: CaptureBinding | None) -> RunOperatingState | None:
-    """The durable pause of a live run, or ``None`` when it has no store.
+    """The durable pause a live resume must consume, or ``None`` without a store.
 
-    A run that runs without a durable store keeps today's in-memory behaviour: it
-    has nothing to claim and nothing another process could replay.
+    A run that runs without a durable store keeps the in-memory behaviour: it has
+    nothing to claim and nothing another process could replay. A run with a store
+    is different: an unreadable or already claimed pause is a refusal, because
+    continuing would dispatch an operation the record cannot vouch for.
     """
     if binding is None:
         return None
     reader = getattr(binding.store, "run_state", None)
     if reader is None:  # pragma: no cover - the durable store always reads
-        return None
+        raise DurablePauseRefused("resume_pause_not_claimed")
     try:
         state: RunOperatingState | None = reader(binding.run.scope, binding.run.task_run_id)
-    except Exception:
-        return None
-    if state is None or state.continuation is None or state.continuation.claimed:
-        return None
+    except Exception as exc:
+        raise DurablePauseRefused("resume_pause_not_claimed") from exc
+    if state is None or state.continuation is None:
+        raise DurablePauseRefused("resume_pause_not_claimed")
+    if state.continuation.claimed:
+        raise DurablePauseRefused("resume_already_claimed")
     return state
 
 
@@ -1322,6 +1326,25 @@ class AutoPresetRunner:
         """
         restored, state, run_root = self.prove_durable_pause(binding.store, binding.run)
         _claim_pause(binding, state)
+        return self.resume_claimed(
+            binding, restored, state, run_root, cancellation_token=cancellation_token
+        )
+
+    def resume_claimed(
+        self,
+        binding: CaptureBinding,
+        restored: RestoredPause,
+        state: RunOperatingState,
+        run_root: Path,
+        *,
+        cancellation_token: asyncio.Event | None = None,
+    ) -> AutoRunOutcome:
+        """Run a pause that is already proven and consumed.
+
+        The claim and the ``RECOVERY_REQUIRED -> RUNNING`` transition are one
+        write in the store; this method only rebuilds the frame from the facts the
+        prover read and re-enters the loop.
+        """
         budgets = _resolve_auto_budgets()
         if restored.deadline_seconds is not None:
             # The run's runtime budget is the one it started with; a restart does
@@ -1458,14 +1481,14 @@ class AutoPresetRunner:
         if cancellation_token is not None and cancellation_token.is_set():
             raise AutoContinuationUnavailable("auto_continuation_not_started")
         paused = self._paused_runs[run_id]
-        pause_state = _durable_pause_of(paused.frame.capture_binding)
-        if pause_state is not None:
-            try:
+        try:
+            pause_state = _durable_pause_of(paused.frame.capture_binding)
+            if pause_state is not None:
                 _claim_pause(paused.frame.capture_binding, pause_state)  # type: ignore[arg-type]
-            except DurablePauseRefused as exc:
-                # The checkpoint stays: a refused claim did not dispatch anything,
-                # so the same confirmation may still be resumed later.
-                raise AutoContinuationUnavailable(exc.code) from exc
+        except DurablePauseRefused as exc:
+            # The checkpoint stays: a refused claim did not dispatch anything, so
+            # the same confirmation may still be resumed later.
+            raise AutoContinuationUnavailable(exc.code) from exc
         self._paused_runs.pop(run_id)
         paused.frame.state["approval"] = None
         # The resumed frame still carries waiting_approval: publish

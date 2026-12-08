@@ -972,7 +972,7 @@ class TaskRunStore:
             ),
             # A restart marks every unfinished run for recovery, including the one
             # that was only waiting for a human. Its own recorded pause is the
-            # reconciliation: ``resume_paused_run`` proves it before this edge.
+            # reconciliation: ``resume_and_claim`` proves it in this same write.
             (RunState.RECOVERY_REQUIRED, RunState.RUNNING, TransitionAuthority.RECOVERY),
         }
         if submission_id is not None:
@@ -1017,36 +1017,69 @@ class TaskRunStore:
         )
         return self._record(scope, self._owned_row(conn, scope, task_run_id))
 
-    def resume_paused_run(self, scope: RunScope, task_run_id: str) -> TaskRun:
-        """Return a run left for recovery by a restart to RUNNING, or refuse.
+    def resume_and_claim(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        expected_version: int,
+        expected_continuation_version: int,
+        continuation: RunContinuationState,
+    ) -> bool:
+        """Leave recovery and consume the pause in one transaction, or write nothing.
 
-        Startup marks every unfinished run RECOVERY_REQUIRED, so a paused run is
-        in recovery once the process that paused it is gone. A run continues only
-        when its own record proves the pause: a pending operation with its exact
-        subject. Anything else stays in recovery instead of being re-run.
+        The prover read the run and its pause; both versions must still match when
+        the write happens. Either the run moves ``RECOVERY_REQUIRED -> RUNNING``
+        and the pause is claimed together, or neither happens: a restart can
+        never see a resumed run whose pause is still replayable, and a second
+        resumer loses without an effect.
         """
-        run = self.get(scope, task_run_id)
-        if run.state == RunState.RUNNING:
-            return run
-        if run.state != RunState.RECOVERY_REQUIRED:
-            raise LookupError("Run is not waiting to be resumed")
-        state = self.run_state(scope, task_run_id)
-        continuation = state.continuation
-        paused_call = continuation.paused_call if continuation is not None else None
-        if paused_call is None or paused_call.request_json is None:
-            raise LookupError("Run does not hold a resumable pause")
+        text = canonical_json(continuation.to_payload())
+        if len(text.encode("utf-8")) > MAX_RUN_STATE_PAYLOAD_BYTES:
+            raise RunStateCorruptError(f"запись RunState больше {MAX_RUN_STATE_PAYLOAD_BYTES} байт")
+        now = datetime.now(UTC).isoformat()
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            return self._transition(
-                conn,
-                scope,
-                task_run_id,
-                expected_version=run.version,
-                state=RunState.RUNNING,
-                authority=TransitionAuthority.RECOVERY,
-                reason_code="paused_run_resumed_after_restart",
-                now=datetime.now(UTC).isoformat(),
+            current = self._record(scope, self._owned_row(conn, scope, task_run_id))
+            if current.version != expected_version or current.state not in {
+                RunState.RECOVERY_REQUIRED,
+                RunState.RUNNING,
+            }:
+                return False
+            latest = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM run_state_records "
+                "WHERE task_run_id = ? AND kind = 'continuation'",
+                (task_run_id,),
+            ).fetchone()[0]
+            if int(latest) != expected_continuation_version:
+                return False
+            conn.execute(
+                "INSERT INTO run_state_records "
+                "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+                "VALUES (?, 'continuation', ?, ?, ?, ?, ?)",
+                (
+                    task_run_id,
+                    int(latest) + 1,
+                    RUN_STATE_SCHEMA_VERSION,
+                    text,
+                    sha256_hex(text),
+                    now,
+                ),
             )
+            if current.state == RunState.RECOVERY_REQUIRED:
+                self._transition(
+                    conn,
+                    scope,
+                    task_run_id,
+                    expected_version=expected_version,
+                    state=RunState.RUNNING,
+                    authority=TransitionAuthority.RECOVERY,
+                    reason_code="paused_run_resumed_after_restart",
+                    now=now,
+                )
+            # A run still marked RUNNING was never swept into recovery: the claim
+            # alone is the reconciliation, and it is written in this transaction.
+            return True
 
     def find_by_request(self, scope: RunScope, request_key: str) -> TaskRun | None:
         """Read a principal/session-owned admission; absence never authorizes rerun."""

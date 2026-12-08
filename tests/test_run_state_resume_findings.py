@@ -590,3 +590,109 @@ def test_an_expired_budget_stop_keeps_a_recorded_effect(tmp_path: Path) -> None:
     stopped = store.run_state(scope, run_id)
     assert stopped.outcome is not None
     assert stopped.outcome.state_changing is True
+
+
+# DOT: leaving recovery and consuming the pause are one write on exact revisions.
+
+
+def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
+    _agent_obj, store, binding, scope, _preset, _executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    store._mark_unfinished_for_recovery()
+    run = store.get(scope, run_id)
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    claimed = replace(state.continuation, claimed=True, paused_call=None)
+    before = (_continuation_version(store, scope, run_id), _records(store), run.version)
+
+    stale = store.resume_and_claim(
+        scope,
+        run_id,
+        expected_version=run.version - 1,
+        expected_continuation_version=state.continuation_version,
+        continuation=claimed,
+    )
+
+    assert stale is False
+    assert (_continuation_version(store, scope, run_id), _records(store)) == before[:2]
+    assert store.get(scope, run_id).state is RunState.RECOVERY_REQUIRED
+
+    won = store.resume_and_claim(
+        scope,
+        run_id,
+        expected_version=run.version,
+        expected_continuation_version=state.continuation_version,
+        continuation=claimed,
+    )
+
+    assert won is True
+    resumed = store.run_state(scope, run_id)
+    assert store.get(scope, run_id).state is RunState.RUNNING
+    assert resumed.continuation is not None and resumed.continuation.claimed is True
+    # The same revisions cannot be consumed a second time.
+    again = store.resume_and_claim(
+        scope,
+        run_id,
+        expected_version=run.version,
+        expected_continuation_version=state.continuation_version,
+        continuation=claimed,
+    )
+    assert again is False
+
+
+def test_a_live_resume_refuses_an_unreadable_durable_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, store, _binding, _scope, preset, executed = _pause(tmp_path)
+    paused_run_id = agent.last_auto_state["run_id"]
+
+    def unreadable(*args, **kwargs):
+        raise OSError("database is locked")
+
+    # The binding may hold its own store object: fail the read for every store.
+    monkeypatch.setattr(TaskRunStore, "run_state", unreadable)
+
+    with pytest.raises(AutoContinuationUnavailable, match="resume_pause_not_claimed"):
+        preset.resume(paused_run_id)
+    assert executed == []
+    assert paused_run_id in preset._paused_runs
+
+
+def test_a_live_resume_refuses_an_already_claimed_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    paused_run_id = agent.last_auto_state["run_id"]
+    state = store.run_state(scope, binding.run.task_run_id)
+    assert state.continuation is not None
+    store.claim_pause(
+        scope,
+        binding.run.task_run_id,
+        expected_version=state.continuation_version,
+        continuation=replace(state.continuation, claimed=True, paused_call=None),
+    )
+
+    with pytest.raises(AutoContinuationUnavailable, match="resume_already_claimed"):
+        preset.resume(paused_run_id)
+    assert executed == []
+
+
+# DOT: storage is a policy, not a filter over whatever a tool schema declares.
+
+
+def test_a_declared_string_outside_the_storage_policy_is_withheld(tmp_path: Path) -> None:
+    _agent_obj, store, binding, scope, executed = _pause_with_call(
+        tmp_path,
+        arguments={"label": "release-notes"},
+        properties={"label": {"type": "string"}},
+    )
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.continuation.paused_call is not None
+    assert state.continuation.paused_call.request_json is None
+
+    with pytest.raises(AutoContinuationUnavailable, match="resume_subject_unavailable"):
+        AutoPresetRunner(_agent_obj, workspace_root=tmp_path).resume_durable(
+            CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id))
+        )
+    assert executed == []

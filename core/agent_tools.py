@@ -87,7 +87,7 @@ from shared.models import (
 from shared.policy_models import PolicyAction, PolicyRule, PolicyScope
 from shared.sandbox import normalize_sandbox_path
 from shared.sandbox_execution import sandbox_execution_failure
-from shared.task_run import RunScope, RunState, TaskRun
+from shared.task_run import RunScope, RunState, RunStateCorruptError, TaskRun
 from shared.tool_capture import CaptureBinding
 from tools.tool_registry import ExecutionMode
 from tools.workspace_tools import MAX_FILE_BYTES, WORKSPACE_ROOT
@@ -546,19 +546,36 @@ class AgentToolsMixin:
         # Prove the pause before anything is written: a refusal must leave the
         # run's state, version and history exactly as they were.
         try:
-            self.auto_preset.prove_durable_pause(store, run)
+            restored, state, run_root = self.auto_preset.prove_durable_pause(store, run)
         except AutoContinuationUnavailable as exc:
             raise ChatApprovalUnavailable(str(exc)) from exc
+        continuation = state.continuation
+        if continuation is None:  # pragma: no cover - the prover requires one
+            raise ChatApprovalUnavailable("auto_continuation_unavailable")
+        # One write leaves recovery and consumes the pause on the exact revisions
+        # the prover read: a loser writes nothing and never dispatches.
+        claimed = replace(continuation, claimed=True, paused_call=None)
         try:
-            # A restart marks unfinished runs for recovery; the proven pause is
-            # what lets this one leave recovery, and a run without one stays there.
-            run = store.resume_paused_run(scope, run_id)
-        except (LookupError, RunConflictError) as exc:
+            won = store.resume_and_claim(
+                scope,
+                run_id,
+                expected_version=run.version,
+                expected_continuation_version=state.continuation_version,
+                continuation=claimed,
+            )
+        except (LookupError, RunConflictError, RunStateCorruptError) as exc:
             raise ChatApprovalUnavailable("approval_continuation_unavailable") from exc
+        if not won:
+            raise ChatApprovalUnavailable("resume_already_claimed")
+        run = store.get(scope, run_id)
         binding = CaptureBinding(store, run)
         try:
-            outcome = self.auto_preset.resume_durable(
-                binding, cancellation_token=cancellation_token
+            outcome = self.auto_preset.resume_claimed(
+                binding,
+                restored,
+                state,
+                run_root,
+                cancellation_token=cancellation_token,
             )
         except AutoContinuationUnavailable as exc:
             raise ChatApprovalUnavailable(str(exc)) from exc

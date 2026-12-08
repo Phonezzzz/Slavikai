@@ -65,6 +65,10 @@ def read_durable_pause(
         raise DurablePauseRefused("auto_continuation_unavailable") from exc
     except RunStateCorruptError as exc:
         raise DurablePauseRefused("run_state_corrupt") from exc
+    except Exception as exc:  # noqa: BLE001 - an unreadable store proves nothing
+        # A store that cannot be read at this moment cannot prove the pause, and
+        # a resume without the proof would dispatch an unchecked operation.
+        raise DurablePauseRefused("resume_pause_not_claimed") from exc
     if state.continuation is None:
         raise DurablePauseRefused("auto_continuation_unavailable")
     if state.policy is None:
