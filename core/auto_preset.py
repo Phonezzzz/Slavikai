@@ -82,6 +82,7 @@ from core.run_outcome import (
     outcome_from_loop_result,
     unverified_effects_verification,
 )
+from core.run_state_recorder import RunOperatingStateRecorder
 from core.skills.index import SkillResolution
 from core.skills.runtime import skill_run_metadata, skill_run_report
 from core.tool_gateway import AutoFileEffects
@@ -398,6 +399,13 @@ class AutoPresetRunner:
         if postcondition_reader is not None:
             frame.postcondition_reader = postcondition_reader
         expected_postconditions = frame.bound_postconditions
+        # E05-T04: the operating state is written by the run itself, from the
+        # trusted binding — not by whoever happens to hold the store later.
+        # ``None`` for a run without a durable store: recording degrades, the
+        # run does not.
+        recorder = RunOperatingStateRecorder.from_binding(frame.capture_binding)
+        if recorder is not None:
+            recorder.record_postconditions(expected_postconditions)
         bound_reader = frame.postcondition_reader
         try:
             brain = frame.brain
@@ -442,6 +450,10 @@ class AutoPresetRunner:
                 self.parent._build_tool_gateway(budget=run_budget),
                 auto_file_effects=frame.file_effects,
             )
+            if recorder is not None:
+                # The policy that actually executes this run, hashed as its
+                # canonical projection — not a second guess from runtime state.
+                recorder.record_policy(gateway.run_policy)
             tool_specs = self.parent.tool_registry.list_tool_specs(policy=gateway.run_policy)
             system_prompt = AUTO_V1_SYSTEM_PROMPT
             if skill_resolution is not None:
@@ -747,6 +759,8 @@ class AutoPresetRunner:
                     verification, browser_verification, typed=typed_verification
                 ),
             )
+            if recorder is not None:
+                recorder.record_outcome(canonical)
             if canonical.terminal_reason is not TerminalReason.COMPLETED:
                 state["error"] = "canonical_outcome_not_completed"
                 state["error_code"] = "outcome_not_completed"
@@ -842,6 +856,8 @@ class AutoPresetRunner:
                     verifier=None,
                     next_steps=[],
                 )
+            if recorder is not None:
+                recorder.record_pause(exc.continuation, exc.request)
             self._paused_runs[run_id_value] = _PausedRun(frame, exc.continuation)
             state["approval"] = {
                 "status": "required",

@@ -663,3 +663,24 @@ def run_outcome_from_state(state: RunOutcomeState) -> RunOutcome:
         state_changing=state.state_changing,
         accepted_by=state.accepted_by,
     )
+
+
+def run_outcome_state(outcome: RunOutcome) -> RunOutcomeState:
+    """The facts of a canonical outcome, as the store keeps them (E05-T04).
+
+    The inverse of :func:`run_outcome_from_state`: a mechanical copy of the
+    facts, never the label. ADR-0002's invariants stay where they are (the
+    ``RunOutcome`` constructor), so the run path writes an outcome it already
+    built rather than a second set of rules about outcomes.
+    """
+    return RunOutcomeState(
+        phase=outcome.phase.value,
+        terminal_reason=(
+            None if outcome.terminal_reason is None else outcome.terminal_reason.value
+        ),
+        disposition=outcome.disposition.value,
+        verification_outcome=outcome.verification.outcome.value,
+        verification_source=outcome.verification.source,
+        state_changing=outcome.state_changing,
+        accepted_by=outcome.accepted_by,
+    )
