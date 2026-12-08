@@ -22,9 +22,9 @@ from core.run_contract import RunPolicy, run_policy_state
 from core.run_outcome import run_outcome_from_state
 from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, TaskRunStore
 from shared.task_run import (
+    CONTINUATION_SCHEMA_VERSION,
     MAX_RUN_STATE_REFS,
     PendingSubject,
-    CONTINUATION_SCHEMA_VERSION,
     RunApprovalState,
     RunContinuationState,
     RunOutcomeState,
