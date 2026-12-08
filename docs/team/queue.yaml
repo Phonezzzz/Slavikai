@@ -1,11 +1,11 @@
 version: 2
-revision: 40
+revision: 41
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
 resume_requires: Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины.
 updated_at: '2026-12-08'
-updated_by: buffy
+updated_by: muse
 policy:
   stall_after_hours:
     ready: 24
@@ -114,16 +114,22 @@ tickets:
   title: 'Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты'
   epic: E05
   stream: D
-  status: ready
+  status: in_progress
   priority: 12
   depends_on: []
-  worktree: null
-  branch: null
+  worktree: Slavikai-verification
+  branch: pr-e05-t03-desktop-channel-not-applicable
   pr: null
   merged_sha: null
   refinement: docs/refinement/E05-T03.md
-  evidence: 'T-D slice merged: PR #217 at 4b6dff054bf3e8135fc1f74d14185545ac9f7b14'
-  claim: null
+  evidence: null
+  claim:
+    base_main: b2cd7b3c4c818f65975e8ba1f5b81ca15de9577d
+    queue_revision: 40
+    worktree: Slavikai-verification
+    branch: pr-e05-t03-desktop-channel-not-applicable
+    by: muse
+    at: '2026-12-08T04:57:11.979640+00:00'
   blocker: null
   audit:
     state: none
@@ -131,8 +137,8 @@ tickets:
   note: 'Пакет синхронизирован с DEC-E05-T03-Q1-Q2-001 и влит: PR #235 MERGED, main bc70069. Refinement
     docs/refinement/E05-T03.md актуален, blocker null, depends_on пуст; READY восстановлен штатной validated
     операцией после исправления противоречий.'
-  updated_by: buffy
-  updated_at: '2026-12-08T04:50:02.191748+00:00'
+  updated_by: muse
+  updated_at: '2026-12-08T04:57:11.979805+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
