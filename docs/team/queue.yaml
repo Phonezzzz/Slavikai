@@ -1,5 +1,5 @@
 version: 2
-revision: 42
+revision: 43
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -249,7 +249,7 @@ tickets:
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
   stream: E
-  status: needs_refinement
+  status: ready
   priority: 25
   depends_on: []
   worktree: null
@@ -259,35 +259,14 @@ tickets:
   refinement: docs/refinement/E04-T03.md
   evidence: null
   claim: null
-  blocker:
-    reason: 'HEAD d052057: CI x2 success, независимый review на этом SHA есть (Gemini 21:42); exclusive-обход
-      закрыт и проверен запуском (FileExistsError, цель не создана), тред :368 снят. Остаются открытыми
-      по коду: P1 _normalize_rel_parts снимает ''..'' до разрешения ссылок (read и write расходятся на
-      a/link/../note.txt); поиск без лимита по каталогам — MAX_TREE_DIRS=800 объявлен, но SearchFilesTool
-      его не использует, files_searched считает только разрешённые файлы (:1798/:1807/:1831/:1860, security-тег,
-      chat-exposed read без approval); запись требует чтения родителя (:301); описание §12.14 не учитывает
-      resolve() в DeleteFileTool.'
-    gate: новый HEAD, закрывающий пункты 1-4 в коде (+регрессионные тесты), CI x2 и один независимый review
-      на нём; затем make git-check и fast-forward merge
-    unblock: Muse закрывает четыре пункта; после merge прогнать S1-S6 на merge-SHA, затем снять blocker
-      и ready операцией edit (GOV-QUEUE-01 §12 Q3)
-    owner: muse
+  blocker: null
   audit:
     state: none
     report: null
-  note: 'Пакет полон (PR #222, main a3640d1; PR #236 MERGED 2b7d538). Срез S1-S6 в PR #234: HEAD 171dbb6f,
-    CI x2 SUCCESS. Закрыто ранее: security escape rename/delete (a541b454, pinned fds), обход overwrite=false
-    через симлинк (d052057, guard после readlink), search budget/dotdot/O_PATH parents/O_NOFOLLOW (346f1fd5),
-    ограничение перебора каталога до сортировки (171dbb6f, DOT finding workspace_tools.py:2118-2122).
-    Открыто на 2026-12-08 04:52Z: gate-review Gemini 6234469016 на 171dbb6f дал один medium — os.O_PATH
-    используется напрямую (tools/workspace_tools.py:588/606/947) без fallback уровня модуля; на macOS
-    атрибута нет -> AttributeError при заявленной поддержке Linux/macOS (README.md:23, docs/for-humans/DEPLOYMENT.md:7),
-    тогда как принятый в пакете принцип (§15) — вне Linux отказ, а не деградация, и тот же класс уже закрыт
-    для CDLL(None) (:199-211, ENOSYS). Buffy выложил требование (комментарий 7506356962); merge не начат.
-    READY не выставлен: DEC-E04-T03-DEP-001/DEP-002; после merge #234 — прогон S1-S6 на merge-SHA, затем
-    снятие blocker штатным edit.'
+  note: 'S1-S6 verified on merge SHA c0368a09 (main): tests/test_canonical_workspace.py + test_managed_workspace.py
+    + test_workspace_tools.py -> 223 passed. E04-T02 closed as done (PR #234 FF).'
   updated_by: buffy
-  updated_at: '2026-12-08T04:54:31.479895+00:00'
+  updated_at: '2026-12-08T06:22:04.974335+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
