@@ -405,6 +405,24 @@ class RunContinuationState:
     # Tool calls the run already executed before it paused: the resumed loop
     # continues the same budget instead of starting a fresh one.
     tool_calls_used: int = 0
+    # A resume claims the pause before it dispatches: the claiming process writes
+    # a record with no pending call, so a crash after dispatch cannot make the
+    # same operation run a second time.
+    claimed: bool = False
+    # Calls the model had already emitted after the paused one. They cannot be
+    # replayed faithfully, so recovery refuses a pause that has any.
+    pending_calls_remaining: int = 0
+    # File budget as it stood at the pause: the limit, the paths already touched
+    # and whether that set is complete.
+    max_files_touched: int | None = None
+    touched_paths: tuple[str, ...] = ()
+    file_effects_complete: bool = True
+    # The run's wall-clock runtime budget, so a restart keeps the original
+    # deadline instead of granting a fresh one.
+    deadline_seconds: int | None = None
+    # How many postconditions the run had bound: fewer records than this means
+    # the bar was not written, and the pause cannot be re-verified honestly.
+    postconditions_declared: int = 0
     paused_call: PausedCallFacts | None = None
 
     def __post_init__(self) -> None:
@@ -428,6 +446,25 @@ class RunContinuationState:
             raise RunStateCorruptError("continuation.prior_effects: ожидалось bool")
         if type(self.tool_calls_used) is not int or self.tool_calls_used < 0:
             raise RunStateCorruptError("continuation.tool_calls_used: ожидалось целое >= 0")
+        if type(self.claimed) is not bool:
+            raise RunStateCorruptError("continuation.claimed: ожидалось bool")
+        for count in (
+            self.pending_calls_remaining,
+            self.postconditions_declared,
+            self.max_files_touched if self.max_files_touched is not None else 0,
+        ):
+            if type(count) is not int or count < 0:
+                raise RunStateCorruptError("continuation: счётчик должен быть целым >= 0")
+        if type(self.file_effects_complete) is not bool:
+            raise RunStateCorruptError("continuation.file_effects_complete: ожидалось bool")
+        if self.deadline_seconds is not None and (
+            type(self.deadline_seconds) is not int or self.deadline_seconds < 1
+        ):
+            raise RunStateCorruptError("continuation.deadline_seconds: ожидалось целое >= 1")
+        if len(self.touched_paths) > MAX_RUN_STATE_REFS:
+            raise RunStateCorruptError("continuation.touched_paths: слишком много путей")
+        for touched in self.touched_paths:
+            _record_text(touched, "continuation.touched_paths", limit=4096)
         for text in (self.goal, self.run_id, self.runtime_root, self.started_at):
             if text is not None:
                 _record_text(text, "continuation", limit=16384)
@@ -462,6 +499,13 @@ class RunContinuationState:
             "repo_verification_required": self.repo_verification_required,
             "verifier_criterion_rejected": self.verifier_criterion_rejected,
             "tool_calls_used": self.tool_calls_used,
+            "claimed": self.claimed,
+            "pending_calls_remaining": self.pending_calls_remaining,
+            "max_files_touched": self.max_files_touched,
+            "touched_paths": list(self.touched_paths),
+            "file_effects_complete": self.file_effects_complete,
+            "deadline_seconds": self.deadline_seconds,
+            "postconditions_declared": self.postconditions_declared,
             "paused_call": self.paused_call.to_payload() if self.paused_call is not None else None,
         }
 
@@ -498,6 +542,13 @@ class RunContinuationState:
                 "repo_verification_required",
                 "verifier_criterion_rejected",
                 "tool_calls_used",
+                "claimed",
+                "pending_calls_remaining",
+                "max_files_touched",
+                "touched_paths",
+                "file_effects_complete",
+                "deadline_seconds",
+                "postconditions_declared",
                 "paused_call",
             },
         )
@@ -555,6 +606,23 @@ class RunContinuationState:
             repo_verification_required=flags["repo_verification_required"],
             verifier_criterion_rejected=flags["verifier_criterion_rejected"],
             tool_calls_used=data["tool_calls_used"] if type(data["tool_calls_used"]) is int else -1,
+            claimed=data["claimed"] if type(data["claimed"]) is bool else None,
+            pending_calls_remaining=data["pending_calls_remaining"]
+            if type(data["pending_calls_remaining"]) is int
+            else -1,
+            max_files_touched=data["max_files_touched"]
+            if type(data["max_files_touched"]) is int
+            else None,
+            touched_paths=_record_ids(data["touched_paths"], "continuation.touched_paths"),
+            file_effects_complete=data["file_effects_complete"]
+            if type(data["file_effects_complete"]) is bool
+            else None,
+            deadline_seconds=data["deadline_seconds"]
+            if type(data["deadline_seconds"]) is int
+            else None,
+            postconditions_declared=data["postconditions_declared"]
+            if type(data["postconditions_declared"]) is int
+            else -1,
             paused_call=None if paused_call is None else PausedCallFacts.from_payload(paused_call),
         )
 

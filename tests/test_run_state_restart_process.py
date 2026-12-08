@@ -338,3 +338,52 @@ def test_file_content_is_never_written_to_the_record(
     assert state.continuation.paused_call is not None
     assert state.continuation.paused_call.request_json is None
     assert "private-value" not in json.dumps(state.continuation.to_payload())
+
+
+def test_a_claimed_pause_is_not_dispatched_a_second_time(tmp_path: Path) -> None:
+    """A resumed run that crashed afterwards must not replay its operation."""
+    _agent_obj, store, binding, scope, _executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    first, marker = _run_worker(tmp_path, store.path, run_id)
+    assert first.returncode == 0, first.stderr[-4000:]
+    assert json.loads(first.stdout.strip().splitlines()[-1])["ok"] is True
+    assert marker.read_text(encoding="utf-8").splitlines() == ["executed"]
+
+    again, _marker = _run_worker(tmp_path, store.path, run_id)
+    assert again.returncode == 0, again.stderr[-4000:]
+    payload = json.loads(again.stdout.strip().splitlines()[-1])
+    assert payload["ok"] is False
+    assert "resume_already_claimed" in payload["error"]
+    assert marker.read_text(encoding="utf-8").splitlines() == ["executed"]
+
+
+def test_a_pause_that_dropped_part_of_its_batch_is_refused(tmp_path: Path) -> None:
+    """Two calls in one answer: the second was not kept, so nothing is replayed."""
+
+    class _BatchBrain(Brain):
+        supports_native_tools = True
+
+        def generate(self, messages, config=None, tools=None):
+            if messages[-1].role == "tool":
+                return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="batch",
+                tool_calls=[
+                    ToolCall(id="net-1", name="pending_network", arguments={}),
+                    ToolCall(id="net-2", name="pending_network", arguments={}),
+                ],
+            )
+
+    agent = _agent(tmp_path, _BatchBrain())
+    executed = _register_counter(agent)
+    store, binding, _scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("touch the network", capture_binding=binding)
+    assert executed == []
+    state = TaskRunStore(store.path).run_state(binding.run.scope, binding.run.task_run_id)
+    assert state.continuation is not None
+    assert state.continuation.pending_calls_remaining == 1
+
+    _assert_refused(tmp_path, store, binding, "ok", "resume_batch_unavailable")

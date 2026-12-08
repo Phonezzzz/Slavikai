@@ -101,6 +101,10 @@ class RestoredPause:
     repo_verification_required: bool
     verifier_criterion_rejected: bool
     tool_calls_used: int
+    touched_paths: tuple[str, ...]
+    file_effects_complete: bool
+    max_files_touched: int | None
+    deadline_seconds: int | None
 
 
 def restore_pause(state: RunOperatingState) -> RestoredPause:
@@ -117,6 +121,18 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
         raise DurablePauseRefused("auto_continuation_unavailable")
     if continuation.goal is None or continuation.run_id is None:
         raise DurablePauseRefused("auto_continuation_unavailable")
+    if len(state.postconditions) < continuation.postconditions_declared:
+        # The run bound conditions it could not store: verifying against the
+        # records that happen to be there would silently shrink its bar.
+        raise DurablePauseRefused("resume_postconditions_unavailable")
+    if continuation.claimed:
+        # A previous resume claimed this pause before dispatching. The operation it
+        # would replay may already have run, so it is never dispatched twice.
+        raise DurablePauseRefused("resume_already_claimed")
+    if continuation.pending_calls_remaining > 0:
+        # The model emitted more calls after the paused one; they were not kept,
+        # so continuing would silently drop part of the batch.
+        raise DurablePauseRefused("resume_batch_unavailable")
     call = continuation.paused_call
     if call is None:
         raise DurablePauseRefused("resume_subject_unavailable")
@@ -176,4 +192,8 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
         repo_verification_required=continuation.repo_verification_required,
         verifier_criterion_rejected=continuation.verifier_criterion_rejected,
         tool_calls_used=continuation.tool_calls_used,
+        touched_paths=continuation.touched_paths,
+        file_effects_complete=continuation.file_effects_complete,
+        max_files_touched=continuation.max_files_touched,
+        deadline_seconds=continuation.deadline_seconds,
     )

@@ -304,6 +304,12 @@ class RunOperatingStateRecorder:
         repo_verification_required: bool = False,
         verifier_criterion_rejected: bool = False,
         tool_calls_used: int = 0,
+        pending_calls_remaining: int = 0,
+        max_files_touched: int | None = None,
+        touched_paths: tuple[str, ...] = (),
+        file_effects_complete: bool = True,
+        deadline_seconds: int | None = None,
+        postconditions_declared: int = 0,
     ) -> None:
         """Record a pause: the continuation facts and the pending approval.
 
@@ -359,6 +365,12 @@ class RunOperatingStateRecorder:
                 repo_verification_required=repo_verification_required,
                 verifier_criterion_rejected=verifier_criterion_rejected,
                 tool_calls_used=tool_calls_used,
+                pending_calls_remaining=pending_calls_remaining,
+                max_files_touched=max_files_touched,
+                touched_paths=touched_paths,
+                file_effects_complete=file_effects_complete,
+                deadline_seconds=deadline_seconds,
+                postconditions_declared=postconditions_declared,
                 paused_call=paused_call,
             )
         except Exception as exc:  # noqa: BLE001 - recording never stops a run

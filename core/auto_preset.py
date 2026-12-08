@@ -46,6 +46,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -115,7 +116,7 @@ from shared.auto_models import (
     utc_now_iso,
 )
 from shared.models import JSONValue, LLMMessage
-from shared.task_run import RunOperatingState
+from shared.task_run import RunContinuationState, RunOperatingState
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -312,6 +313,46 @@ def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, .
             # re-evaluated: refuse rather than verify against a smaller one.
             raise DurablePauseRefused("run_state_corrupt") from None
     return tuple(check.with_revision() for check in restored)
+
+
+def _original_start_monotonic(started_at: str | None) -> float:
+    """A monotonic start that leaves the run only its original runtime budget.
+
+    The deadline is ``started_at + max_runtime_seconds`` in wall-clock terms; a
+    restarted process re-expresses it against its own monotonic clock so the loop
+    expires when the run would have, not later.
+    """
+    if started_at is None:
+        return time.monotonic()
+    try:
+        started = datetime.fromisoformat(started_at)
+    except ValueError:
+        return time.monotonic()
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    elapsed = (datetime.now(UTC) - started).total_seconds()
+    return time.monotonic() - max(elapsed, 0.0)
+
+
+def _claim_pause(
+    binding: CaptureBinding,
+    continuation: RunContinuationState | None,
+    restored: RestoredPause,
+) -> None:
+    """Mark the pause as consumed before its operation is dispatched.
+
+    A crash between the dispatch and the next record must not leave a pause that
+    another process replays: the operation may already have run, and its effects
+    are not idempotent. The claim is written first; a store that cannot take it
+    refuses the resume instead of risking a second execution.
+    """
+    if continuation is None:  # pragma: no cover - restore_pause guarantees one
+        raise DurablePauseRefused("auto_continuation_unavailable")
+    claimed = replace(continuation, claimed=True, paused_call=None)
+    try:
+        binding.store.record_continuation(binding.run.scope, binding.run.task_run_id, claimed)
+    except Exception as exc:
+        raise DurablePauseRefused("resume_pause_not_claimed") from exc
 
 
 def _restored_continuation(
@@ -1001,7 +1042,8 @@ class AutoPresetRunner:
                 )
             canonical = outcome_from_loop_result(
                 loop_result,
-                state_changing=_loop_state_changing(loop_result, self.parent.tool_registry),
+                state_changing=_loop_state_changing(loop_result, self.parent.tool_registry)
+                or prior_effects,
                 verification=_canonical_verification(
                     verification, browser_verification, typed=typed_verification
                 ),
@@ -1123,6 +1165,12 @@ class AutoPresetRunner:
                     repo_verification_required=frame.repo_verification_required,
                     verifier_criterion_rejected=frame.verifier_criterion_rejected,
                     tool_calls_used=frame.tool_calls_used + len(exc.continuation.executed),
+                    pending_calls_remaining=max(len(exc.continuation.pending_calls) - 1, 0),
+                    max_files_touched=frame.file_effects.limit,
+                    touched_paths=tuple(sorted(frame.file_effects.touched_paths)),
+                    file_effects_complete=frame.file_effects.complete,
+                    deadline_seconds=frame.budgets.max_runtime_seconds,
+                    postconditions_declared=len(frame.bound_postconditions),
                 )
             self._paused_runs[run_id_value] = _PausedRun(frame, exc.continuation)
             state["approval"] = {
@@ -1219,6 +1267,7 @@ class AutoPresetRunner:
                 raise DurablePauseRefused("auto_continuation_unavailable")
             restored = restore_pause(state)
             run_root = self._restored_run_root(restored)
+            _claim_pause(binding, state.continuation, restored)
         except DurablePauseRefused as exc:
             raise AutoContinuationUnavailable(exc.code) from exc
         budgets = _resolve_auto_budgets()
@@ -1227,7 +1276,9 @@ class AutoPresetRunner:
             run_id=restored.run_id,
             goal=restored.goal,
             started_at=restored.started_at or utc_now_iso(),
-            started_monotonic=time.monotonic(),
+            # The run keeps the deadline it started with: a restart does not hand
+            # it a fresh runtime budget.
+            started_monotonic=_original_start_monotonic(restored.started_at),
             workspace_root=run_root,
             budgets=budgets,
             state=state_dict,
@@ -1236,13 +1287,24 @@ class AutoPresetRunner:
             principal_id=self.parent.user_id,
             session_id=self.parent.session_id,
             runtime_root=self.parent.runtime_workspace_root,
-            file_effects=AutoFileEffects(budgets.max_files_touched),
+            file_effects=AutoFileEffects(
+                restored.max_files_touched or budgets.max_files_touched,
+                touched_paths=set(restored.touched_paths),
+                complete=restored.file_effects_complete,
+            ),
             capture_binding=binding,
             verifier_criterion_sha256=restored.verifier_criterion_sha256,
             repo_verification_required=restored.repo_verification_required,
             verifier_criterion_rejected=restored.verifier_criterion_rejected,
             bound_postconditions=_restored_postconditions(state),
-            postcondition_reader=make_user_postcondition_reader(self.parent),
+            # The bar was fixed at start: a reader rebuilt now must not capture a
+            # criterion that appeared while the run was paused.
+            postcondition_reader=make_user_postcondition_reader(
+                self.parent,
+                criterion_sha256=restored.verifier_criterion_sha256,
+                criterion_rejected=restored.verifier_criterion_rejected,
+                capture_criterion=False,
+            ),
             policy_sha256=state.policy.sha256 if state.policy is not None else None,
             restored=restored,
             tool_calls_used=restored.tool_calls_used,

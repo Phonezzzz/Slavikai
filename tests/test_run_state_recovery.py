@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from pathlib import Path
+from time import monotonic
 
 import pytest
 
@@ -268,6 +269,10 @@ def test_the_restored_continuation_carries_the_call_its_budget_and_the_answer(
         repo_verification_required=False,
         verifier_criterion_rejected=False,
         tool_calls_used=3,
+        touched_paths=("app.py",),
+        file_effects_complete=False,
+        max_files_touched=120,
+        deadline_seconds=900,
     )
     continuation = _restored_continuation(
         restored,
@@ -284,3 +289,38 @@ def test_the_restored_continuation_carries_the_call_its_budget_and_the_answer(
     assert assistant.tool_calls is not None
     assert assistant.tool_calls[0]["id"] == "call-7"
     assert assistant.tool_calls[0]["function"]["name"] == "pending_network"
+
+
+def test_a_pause_whose_bar_was_not_stored_is_refused(tmp_path: Path) -> None:
+    """A declared postcondition with no record means its bar would silently shrink."""
+    from core.run_state_recovery import DurablePauseRefused, restore_pause
+    from shared.task_run import (
+        CONTINUATION_SCHEMA_VERSION,
+        RunContinuationState,
+        RunOperatingState,
+    )
+
+    continuation = RunContinuationState(
+        schema_version=CONTINUATION_SCHEMA_VERSION,
+        pending_subject=None,
+        operation_ids=(),
+        observation_ids=(),
+        next_step=1,
+        goal="touch the network",
+        run_id="auto-1",
+        postconditions_declared=2,
+    )
+    with pytest.raises(DurablePauseRefused) as refused:
+        restore_pause(RunOperatingState(continuation=continuation))
+    assert refused.value.code == "resume_postconditions_unavailable"
+
+
+def test_the_restarted_run_keeps_the_deadline_it_started_with() -> None:
+    """The runtime budget is wall-clock: a restart does not extend it."""
+    from datetime import UTC, datetime, timedelta
+
+    from core.auto_preset import _original_start_monotonic
+
+    started = (datetime.now(UTC) - timedelta(seconds=100)).isoformat()
+    elapsed = monotonic() - _original_start_monotonic(started)
+    assert 95 <= elapsed <= 115
