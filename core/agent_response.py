@@ -8,7 +8,7 @@ from core.desktop_runtime import DesktopRunOutcome
 from core.tool_loop import AgentToolLoopResult
 from llm.stream_model import StreamEvent
 from llm.types import LLMResult
-from shared.task_run import ProducerKind, ProducerReport
+from shared.task_run import ProducerKind, ProducerReport, TaskRun
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +40,9 @@ class AgentResponse:
     runtime_result: RuntimeResult | None = None
     failure: ResponseFailure | None = None
     ordinary_ask: bool = False
+    # The run row the restart claim wrote; only a resumed run has one, and the
+    # caller submits the result on this version instead of a stale snapshot.
+    task_run: TaskRun | None = None
 
     def producer_report(self) -> ProducerReport:
         """Explicit allowlist; never persist the runtime object, messages or private metadata."""

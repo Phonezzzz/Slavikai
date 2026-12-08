@@ -1025,8 +1025,11 @@ class TaskRunStore:
         expected_version: int,
         expected_continuation_version: int,
         continuation: RunContinuationState,
-    ) -> bool:
+    ) -> TaskRun | None:
         """Leave recovery and consume the pause in one transaction, or write nothing.
+
+        Returns the run row this write produced, so the caller submits its result
+        on that exact version instead of a snapshot read before the write.
 
         The prover read the run and its pause; both versions must still match when
         the write happens. Either the run moves ``RECOVERY_REQUIRED -> RUNNING``
@@ -1045,14 +1048,14 @@ class TaskRunStore:
                 RunState.RECOVERY_REQUIRED,
                 RunState.RUNNING,
             }:
-                return False
+                return None
             latest = conn.execute(
                 "SELECT COALESCE(MAX(version), 0) FROM run_state_records "
                 "WHERE task_run_id = ? AND kind = 'continuation'",
                 (task_run_id,),
             ).fetchone()[0]
             if int(latest) != expected_continuation_version:
-                return False
+                return None
             conn.execute(
                 "INSERT INTO run_state_records "
                 "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
@@ -1079,7 +1082,7 @@ class TaskRunStore:
                 )
             # A run still marked RUNNING was never swept into recovery: the claim
             # alone is the reconciliation, and it is written in this transaction.
-            return True
+            return self._record(scope, self._owned_row(conn, scope, task_run_id))
 
     def find_by_request(self, scope: RunScope, request_key: str) -> TaskRun | None:
         """Read a principal/session-owned admission; absence never authorizes rerun."""

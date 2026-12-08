@@ -7,13 +7,26 @@ handler has only the run's durable record and the decision payload to work from.
 
 from __future__ import annotations
 
+from aiohttp.test_utils import TestClient, TestServer
+
+from config.http_server_config import HttpAuthConfig
 from core.run_outcome import run_outcome_from_state
 from core.task_run_storage import TaskRunStore
 from llm.types import LLMResult, LLMUsage, ToolCall
 from server.agent_provider import AgentScope, ScopedAgentProvider
+from server.http.common.auth import _principal_id_from_token
+from server.http.common.ui_settings import _resolve_provider_api_key
+from server.http_api import create_app
+from server.ui_session_storage import InMemoryUISessionStorage
 from shared.models import LLMMessage, ToolResult
+from shared.task_run import RunScope
 
-from .fakes import _create_client, _select_local_model
+from .fakes import (
+    TEST_API_TOKEN,
+    TEST_AUTH_HEADERS,
+    _create_client,
+    _select_local_model,
+)
 from .test_stream_and_events import _RealAgentStreamingBrain, _RealStreamingAgent
 
 
@@ -42,6 +55,29 @@ class _ApprovalBrain(_RealAgentStreamingBrain):
             text="asking",
             tool_calls=[ToolCall(id="net-1", name="pending_network", arguments={})],
         )
+
+
+async def _start_server(
+    agent: object,
+    storage: InMemoryUISessionStorage,
+    store: TaskRunStore,
+) -> TestClient:
+    """A separate server context: its own app, hub and Agent, shared storage."""
+    agent.user_id = _principal_id_from_token(TEST_API_TOKEN)  # type: ignore[attr-defined]
+    app = create_app(
+        agent=agent,
+        max_request_bytes=1_000_000,
+        ui_storage=storage,
+        task_run_store=store,
+        auth_config=HttpAuthConfig(
+            api_token=TEST_API_TOKEN,
+            allow_unauth_local=False,
+            browser_auth_mode="token",
+        ),
+    )
+    client = TestClient(TestServer(app), headers=TEST_AUTH_HEADERS)
+    await client.start_server()
+    return client
 
 
 def test_the_http_continue_resumes_from_the_durable_record(tmp_path, monkeypatch) -> None:  # noqa: ANN001
@@ -224,12 +260,27 @@ def test_the_http_continue_refuses_a_session_grant_on_a_restarted_run(
     asyncio.run(run())
 
 
-def test_the_http_restart_cycle_runs_on_a_reopened_store(tmp_path, monkeypatch) -> None:  # noqa: ANN001
-    """One real cycle: recovery, a reopened store, an accepted result."""
-    monkeypatch.chdir(tmp_path)
-    executed: list[str] = []
+class _TwiceApprovalBrain(_RealAgentStreamingBrain):
+    """Two tool calls that each need approval, then a final answer."""
+
+    supports_native_tools = True
+    supports_streaming_tools = True
+
+    def generate(self, messages, config=None, tools=None):  # noqa: ANN001
+        del config, tools
+        answered = sum(1 for message in messages if message.role == "tool")
+        if answered >= 2:
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="finished after two approvals")
+        return LLMResult(
+            usage=LLMUsage(0, 0, 0),
+            text=f"asking {answered + 1}",
+            tool_calls=[ToolCall(id=f"net-{answered + 1}", name="pending_network", arguments={})],
+        )
+
+
+def _agent_with_counter(tmp_path, brain, executed: list[str]):  # noqa: ANN001, ANN202
     agent = _RealStreamingAgent(
-        brain=_ApprovalBrain(),
+        brain=brain,
         memory_companion_db_path=str(tmp_path / "companion.db"),
         memory_inbox_db_path=str(tmp_path / "inbox.db"),
         canonical_atoms_db_path=str(tmp_path / "atoms.db"),
@@ -248,62 +299,160 @@ def test_the_http_restart_cycle_runs_on_a_reopened_store(tmp_path, monkeypatch) 
         description="Diagnostic read",
         parameters_schema={"type": "object"},
     )
+    return agent
+
+
+async def _pause_once(client, hub, *, key: str) -> tuple[str, dict]:  # noqa: ANN001
+    session = (await (await client.get("/ui/api/status")).json())["session_id"]
+    await _select_local_model(client, session)
+    await hub.set_session_workflow(session, mode="auto")
+    headers = {"X-Slavik-Session": session, "Idempotency-Key": key}
+    sent = await client.post("/ui/api/chat/send", headers=headers, json={"content": "hi"})
+    assert sent.status == 200
+    decision = await hub.get_session_decision(session)
+    assert decision is not None
+    return session, decision
+
+
+def test_the_http_restart_cycle_runs_on_a_new_server_context(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """A real cycle: recovery, a new server (Agent + hub), an accepted result."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
 
     async def run() -> None:
-        client = await _create_client(agent)  # type: ignore[arg-type]
-        provider: ScopedAgentProvider[object] = ScopedAgentProvider(
-            factory=lambda _scope, _config: agent
+        db = tmp_path / "runs.db"
+        storage = InMemoryUISessionStorage()
+        first = await _start_server(
+            _agent_with_counter(tmp_path, _ApprovalBrain(), executed), storage, TaskRunStore(db)
         )
-        client.app["agent_provider"] = provider
-        client.app["task_run_store"] = TaskRunStore(tmp_path / "runs.db")
-        session = (await (await client.get("/ui/api/status")).json())["session_id"]
-        await _select_local_model(client, session)
-        hub = client.app["ui_hub"]
-        await hub.set_session_workflow(session, mode="auto")
-        headers = {"X-Slavik-Session": session, "Idempotency-Key": "restart-full-cycle"}
-        sent = await client.post("/ui/api/chat/send", headers=headers, json={"content": "hi"})
-        assert sent.status == 200
-        decision = await hub.get_session_decision(session)
-        assert decision["decision_type"] == "tool_approval"
-        run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
-        assert executed == []
+        second = None
+        try:
+            session, decision = await _pause_once(first, first.app["ui_hub"], key="new-server")
+            run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
+            assert executed == []
 
-        # The process that paused the run is gone: no approval, no Agent, and a
-        # store reopened from the same file. Startup sweeps the run into recovery.
-        agent.last_approval_request = None
-        agent.last_approval_resume_payload = None
-        agent._pending_chat_approval = None
-        provider._agents.clear()
-        TaskRunStore(tmp_path / "runs.db")._mark_unfinished_for_recovery()
-        reopened = TaskRunStore(tmp_path / "runs.db")
-        client.app["task_run_store"] = reopened
-        scope = reopened.get(
-            __import__("shared.task_run", fromlist=["RunScope"]).RunScope(agent.user_id, session),
-            run_id,
-        ).scope
-        recovered = reopened.get(scope, run_id)
-        assert recovered.state.value == "recovery_required"
+            # The first process is gone: startup sweeps the run into recovery, and
+            # a new app with a new Agent and hub opens the same store and sessions.
+            TaskRunStore(db)._mark_unfinished_for_recovery()
+            reopened = TaskRunStore(db)
+            scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+            recovered = reopened.get(scope, run_id)
+            assert recovered.state.value == "recovery_required"
 
-        response = await client.post(
-            "/ui/api/decision/respond",
-            headers={"X-Slavik-Session": session},
-            json={"session_id": session, "decision_id": decision["id"], "choice": "approve_once"},
+            second = await _start_server(
+                _agent_with_counter(tmp_path, _ApprovalBrain(), executed), storage, reopened
+            )
+            hub2 = second.app["ui_hub"]
+            assert hub2 is not first.app["ui_hub"]
+            # The session rows come back from storage: model and workflow survive.
+            carried = await hub2.get_session_decision(session)
+            assert carried is not None and carried["id"] == decision["id"]
+
+            response = await second.post(
+                "/ui/api/decision/respond",
+                headers={"X-Slavik-Session": session},
+                json={
+                    "session_id": session,
+                    "decision_id": decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            payload = await response.json()
+            assert response.status == 200, payload
+            assert payload["resume"]["ok"] is True, payload
+            assert payload["resume"]["data"]["output"].startswith("finished after approval")
+            assert executed == ["pending_network"]
+
+            final = reopened.get(scope, run_id)
+            # The claim wrote RUNNING (+1) and the result went to that exact row.
+            assert final.version > recovered.version + 1
+            assert final.state.value in {"result_submitted", "accepted", "completed"}
+            assert reopened.run_state(scope, run_id).outcome is not None
+        finally:
+            if second is not None:
+                await second.close()
+            await first.close()
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_a_restarted_run_pauses_again_and_a_live_approval_finishes_it(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    """The run resumed after a restart may ask again: that pause is live."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+
+    async def run() -> None:
+        db = tmp_path / "runs.db"
+        storage = InMemoryUISessionStorage()
+        first = await _start_server(
+            _agent_with_counter(tmp_path, _TwiceApprovalBrain(), executed),
+            storage,
+            TaskRunStore(db),
         )
-        payload = await response.json()
-        assert response.status == 200, payload
-        assert payload["resume"]["ok"] is True, payload
-        assert payload["resume"]["data"]["output"].startswith("finished after approval")
-        assert executed == ["pending_network"]
+        second = None
+        try:
+            session, decision = await _pause_once(first, first.app["ui_hub"], key="then-live")
+            run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
 
-        # The claim wrote RUNNING, and the result was submitted on that version,
-        # not on the pre-claim snapshot: the run left RUNNING for a real result.
-        claimed_version = agent.last_resumed_run_version
-        assert claimed_version == recovered.version + 1
-        final = reopened.get(scope, run_id)
-        assert final.version > claimed_version
-        assert final.state.value in {"result_submitted", "accepted", "completed"}
-        state = reopened.run_state(scope, run_id)
-        assert state.outcome is not None
+            TaskRunStore(db)._mark_unfinished_for_recovery()
+            reopened = TaskRunStore(db)
+            agent2 = _agent_with_counter(tmp_path, _TwiceApprovalBrain(), executed)
+            second = await _start_server(agent2, storage, reopened)
+            # A restarted server builds the session Agent on the session's own
+            # model; do the same so the live follow-up validates like production.
+            restart_config = await second.app["runtime_model_resolver"].resolve_main(session)
+            assert restart_config is not None
+            agent2.reconfigure_models(
+                restart_config,
+                main_api_key=_resolve_provider_api_key(restart_config.provider),
+                persist=False,
+            )
+            resumed = await second.post(
+                "/ui/api/decision/respond",
+                headers={"X-Slavik-Session": session},
+                json={
+                    "session_id": session,
+                    "decision_id": decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            resumed_payload = await resumed.json()
+            assert resumed.status == 200, resumed_payload
+            assert resumed_payload["resume"]["ok"] is True, resumed_payload
+            second_decision = resumed_payload["resume"]["data"]["decision"]
+            assert second_decision is not None
+            assert executed == ["pending_network"]
+
+            # The second pause belongs to this process: a live approval finishes it.
+            finished = await second.post(
+                "/ui/api/decision/respond",
+                headers={"X-Slavik-Session": session},
+                json={
+                    "session_id": session,
+                    "decision_id": second_decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            finished_payload = await finished.json()
+            assert finished.status == 200, finished_payload
+            assert finished_payload["resume"]["ok"] is True, finished_payload
+            assert finished_payload["resume"]["data"]["output"].startswith(
+                "finished after two approvals"
+            )
+            assert executed == ["pending_network", "pending_network"]
+
+            scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+            final = reopened.get(scope, run_id)
+            assert final.state.value in {"result_submitted", "accepted", "completed"}
+            assert reopened.run_state(scope, run_id).outcome is not None
+        finally:
+            if second is not None:
+                await second.close()
+            await first.close()
 
     import asyncio
 

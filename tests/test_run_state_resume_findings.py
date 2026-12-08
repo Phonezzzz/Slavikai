@@ -613,7 +613,7 @@ def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
         continuation=claimed,
     )
 
-    assert stale is False
+    assert stale is None
     assert (_continuation_version(store, scope, run_id), _records(store)) == before[:2]
     assert store.get(scope, run_id).state is RunState.RECOVERY_REQUIRED
 
@@ -625,7 +625,10 @@ def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
         continuation=claimed,
     )
 
-    assert won is True
+    # The claim returns the row it wrote, not just success: the caller submits
+    # the result on this exact version instead of a pre-claim snapshot.
+    assert won is not None
+    assert won.version == run.version + 1 and won.state is RunState.RUNNING
     resumed = store.run_state(scope, run_id)
     assert store.get(scope, run_id).state is RunState.RUNNING
     assert resumed.continuation is not None and resumed.continuation.claimed is True
@@ -637,7 +640,7 @@ def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
         expected_continuation_version=state.continuation_version,
         continuation=claimed,
     )
-    assert again is False
+    assert again is None
 
 
 def test_a_live_resume_refuses_an_unreadable_durable_pause(

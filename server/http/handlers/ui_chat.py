@@ -2388,16 +2388,19 @@ async def handle_ui_approval_continue(
                     if auto_state is not None:
                         await hub.set_session_workflow(session_id, auto_state=auto_state)
                     await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
-                if accepted_run is not None and response.runtime_result is not None:
-                    # A restart claim moves the run to RUNNING in its own write, so
-                    # the pre-claim snapshot is stale: submit on the claimed version.
-                    claimed_version = getattr(agent, "last_resumed_run_version", None)
+                submit_run = (
+                    response.task_run
+                    if restart_run_id is not None and response.task_run is not None
+                    else accepted_run
+                )
+                if submit_run is not None and response.runtime_result is not None:
+                    # A restart claim already moved the run to RUNNING in its own
+                    # write, so the result goes to the run row that claim returned;
+                    # the pre-claim snapshot would be a stale version.
                     run_store.submit_result(
                         run_scope,
-                        accepted_run.task_run_id,
-                        expected_version=(
-                            claimed_version if claimed_version is not None else accepted_run.version
-                        ),
+                        submit_run.task_run_id,
+                        expected_version=submit_run.version,
                         report=response.producer_report(),
                         reason_code="approval_result_submitted",
                     )
@@ -2420,6 +2423,42 @@ async def handle_ui_approval_continue(
                             mode=str(mode), active_plan=None, active_task=None
                         ),
                     )
+                if (
+                    next_decision is not None
+                    and mode in {"ask", "auto"}
+                    and resume_security is not None
+                    and getattr(agent, "last_approval_source_endpoint", None)
+                    == "chat.tool_continue"
+                ):
+                    # A pause created by this resume must carry the same security
+                    # binding a fresh chat pause gets, or the next live approval
+                    # of the same run would be refused as unbound.
+                    bind_run = response.task_run if response.task_run is not None else accepted_run
+                    pending_payload = agent.last_approval_resume_payload
+                    next_identity = (
+                        pending_payload.get("continuation_id")
+                        if isinstance(pending_payload, dict)
+                        else None
+                    )
+                    if bind_run is not None and isinstance(next_identity, str):
+                        # The pause wrote its own row: bind that current version.
+                        bind_run = run_store.get(run_scope, bind_run.task_run_id)
+                        try:
+                            agent.bind_chat_approval_run(
+                                next_identity,
+                                bind_run,
+                                approved_categories=set(accepted_categories),
+                                security_fingerprint=fingerprint_json_payload(
+                                    {
+                                        "tools": resume_security[0],
+                                        "policy": resume_security[1],
+                                    }
+                                ),
+                            )
+                        except ChatApprovalUnavailable as exc:
+                            # The pause stays usable for this answer; a later
+                            # approval of it will be refused, as before.
+                            logger.warning("chat approval pause left unbound: %s", exc)
                 user_auth = _serialize_user_auth_request(
                     getattr(agent, "last_user_auth_request", None)
                 )
