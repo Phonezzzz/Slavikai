@@ -3,7 +3,7 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 34
+**Режим:** ACTIVE · ревизия 35
 **Очередь сверена:** 2026-12-08 · buffy
 
 ### Активная работа (1)
@@ -24,10 +24,6 @@
   - Снять: TD публикует план reconcile (условия, evidence-формат, проверка validator/check); затем отдельный implementation-PR добавляет операцию со своим тестом, не расширяя обычную таблицу переходов
   - Решает: td
 - **E05-T03** — Пакет синхронизирован с DEC-E05-T03-Q1-Q2-001 и влит: PR #235 MERGED, main bc70069. Refinement docs/refinement/E05-T03.md актуален, blocker null, depends_on пуст; READY восстановлен штатной validated операцией после исправления противоречий.
-  - Блокер: Muse подтвердила по коду на main: §9 Negative 1 пакета всё ещё требует, чтобы `NOT_APPLICABLE` не подменялся PASSED в `report_verification_result`, тогда как решение TD (PR #233 comment 7490082840) и correction rev20 п.2 прямо допускают legacy PASSED для полного DONE при NOT_APPLICABLE, если интерфейс не заявляет о проверенном эффекте. Расхождение не снято, claim не берётся
-  - Гейт: однострочная правка §9 Negative 1 в docs/refinement/E05-T03.md под решение TD, CI, независимый review, fast-forward merge
-  - Снять: Buffy публикует docs-fix, после merge — штатный edit status=ready (blocker=none); Muse берёт claim в Slavikai-verification
-  - Решает: buffy
 - **E05-T02** — Принят как срез; остальной scope требует пакета и проверки зависимостей.
 - **E04-T03** — Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6 в PR #234 (HEAD d052057, CI x2 success): security escape rename/delete закрыт в a541b454 (pinned fds, 14 тестов, negative control на 34bf4f7), обход overwrite=false через симлинк закрыт в d052057 (guard после readlink, 2 теста, проверено запуском). Открыты 8 тредов, из них содержательны четыре пункта blocker. READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready требует операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
   - Блокер: HEAD d052057: CI x2 success, независимый review на этом SHA есть (Gemini 21:42); exclusive-обход закрыт и проверен запуском (FileExistsError, цель не создана), тред :368 снят. Остаются открытыми по коду: P1 _normalize_rel_parts снимает '..' до разрешения ссылок (read и write расходятся на a/link/../note.txt); поиск без лимита по каталогам — MAX_TREE_DIRS=800 объявлен, но SearchFilesTool его не использует, files_searched считает только разрешённые файлы (:1798/:1807/:1831/:1860, security-тег, chat-exposed read без approval); запись требует чтения родителя (:301); описание §12.14 не учитывает resolve() в DeleteFileTool
