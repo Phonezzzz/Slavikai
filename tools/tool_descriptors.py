@@ -1,14 +1,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from shared.models import JSONValue
+
+if TYPE_CHECKING:
+    from tools.tool_registry import ToolCapability
 
 
 @dataclass(frozen=True)
 class ToolMetadata:
     description: str
     parameters_schema: dict[str, JSONValue]
+    # Tool-level effect class, the same value the registry stores on the
+    # descriptor at registration ("read" / "write" / "exec"). None means
+    # the spec does not declare it: the registry keeps the
+    # registration-time capability, and the specs-based classifier treats
+    # the tool as unknown (fail-closed). Declared for the desktop tools,
+    # whose effect classification is the single authority for the E05-T03
+    # desktop verification channel (see ToolRegistry.classify_call).
+    capability: ToolCapability | None = None
+    # Operations proven read-only for an operation-dispatched tool. None
+    # means the tool is not operation-dispatched: the tool-level
+    # capability decides. An operation outside this set is state-changing
+    # only when it is a declared operation of the tool (its schema enum);
+    # anything else is unknown and fails closed.
+    read_only_operations: frozenset[str] | None = None
 
 
 def _schema(
@@ -320,6 +338,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_file_search": ToolMetadata(
+        capability="read",
         description="Search real host files by approximate name and modification time.",
         parameters_schema=_schema(
             {
@@ -334,6 +353,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_file_read": ToolMetadata(
+        capability="read",
         description="Read a UTF-8 text file from the real host after local policy checks.",
         parameters_schema=_schema(
             {"path": {"type": "string", "description": "Absolute or home-relative host path."}},
@@ -341,6 +361,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_file_write": ToolMetadata(
+        capability="write",
         description="Atomically create or overwrite a text file on the real host.",
         parameters_schema=_schema(
             {
@@ -352,6 +373,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_file_transfer": ToolMetadata(
+        capability="write",
         description="Copy, move, or rename a real host file or directory.",
         parameters_schema=_schema(
             {
@@ -364,6 +386,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_file_delete": ToolMetadata(
+        capability="write",
         description="Move a real host file or directory to the user's trash (recoverable delete).",
         parameters_schema=_schema(
             {"path": {"type": "string", "description": "Host path to move to trash."}},
@@ -371,6 +394,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_archive_extract": ToolMetadata(
+        capability="write",
         description=(
             "Safely extract zip or tar archives on the host with traversal and size limits."
         ),
@@ -383,6 +407,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_shell": ToolMetadata(
+        capability="exec",
         description=(
             "Run one real-host command as an argv array without a shell. Shell indirection, "
             "privilege escalation, disk formatting, and bootloader commands are denied."
@@ -401,6 +426,8 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_clipboard": ToolMetadata(
+        capability="exec",
+        read_only_operations=frozenset({"read"}),
         description=(
             "Read, write, or clear the real desktop clipboard through the detected Wayland/X11 "
             "backend. Clipboard data may be sensitive and is policy-gated."
@@ -414,6 +441,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_system_info": ToolMetadata(
+        capability="read",
         description=(
             "Return bounded structured host OS, CPU, memory, disks, mounts, network, process, "
             "or safe session information. Prefer this over uname/free/df/ps shell commands."
@@ -442,6 +470,8 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_process": ToolMetadata(
+        capability="exec",
+        read_only_operations=frozenset({"list", "find", "inspect", "status", "wait"}),
         description=(
             "Typed process management: list/find/inspect, launch without a shell, status/wait, "
             "or stop a PID using its create_time identity. Prefer this over ps/kill and GUI tools."
@@ -474,6 +504,8 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_systemd": ToolMetadata(
+        capability="exec",
+        read_only_operations=frozenset({"status", "logs"}),
         description=(
             "Typed systemd status/logs/start/stop/restart/enable/disable with structured state "
             "and post-action verification. Never construct systemctl shell commands."
@@ -492,6 +524,8 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_package": ToolMetadata(
+        capability="exec",
+        read_only_operations=frozenset({"search", "query"}),
         description=(
             "Typed Ubuntu package search/query/install/remove/metadata update. Install/remove "
             "are policy-gated and verified; system upgrade is intentionally unsupported."
@@ -509,6 +543,8 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_session": ToolMetadata(
+        capability="exec",
+        read_only_operations=frozenset({"capabilities"}),
         description=(
             "Typed desktop/session integration for capability discovery, freedesktop DBus "
             "notifications, and verified session locking. No arbitrary DBus calls."
@@ -523,6 +559,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_open": ToolMetadata(
+        capability="exec",
         description="Open an http/https URL or existing host file through Gio/desktop opener.",
         parameters_schema=_schema(
             {"target": {"type": "string", "description": "URL or host file path."}},
@@ -530,6 +567,10 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_browser": ToolMetadata(
+        capability="exec",
+        read_only_operations=frozenset(
+            {"start", "snapshot", "read", "find", "wait", "tabs", "switch_tab", "login_handoff"}
+        ),
         description=(
             "Semantic Playwright browser automation using DOM/accessibility selectors. Use this "
             "before visual GUI for web pages. Supports tabs, navigation, accessible snapshots, "
@@ -627,6 +668,10 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_gui": ToolMetadata(
+        capability="exec",
+        read_only_operations=frozenset(
+            {"capabilities", "windows", "active_window", "observe", "screenshot"}
+        ),
         description=(
             "Last-resort desktop GUI capability. Prefer AT-SPI semantic observe/focus/invoke/"
             "set_text, then screenshot+OCR and coordinate input only when native, typed, shell, "
@@ -668,6 +713,7 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
         ),
     ),
     "desktop_verify": ToolMetadata(
+        capability="read",
         description="Deterministically verify a host result after state-changing Desktop actions.",
         parameters_schema=_schema(
             {

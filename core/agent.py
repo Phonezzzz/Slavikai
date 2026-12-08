@@ -448,16 +448,22 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             handler: Tool | ToolHandler,
             *,
             enabled: bool,
-            capability: ToolCapability,
+            capability: ToolCapability | None = None,
             risk_classes: list[str] | None = None,
             execution_targets: set[str] | None = None,
         ) -> None:
             metadata = get_tool_metadata(name)
+            # No explicit capability: the tool spec is the authority
+            # (E05-T03). A tool with no declared capability anywhere
+            # fails fast at startup instead of registering unclassified.
+            resolved_capability = capability if capability is not None else metadata.capability
+            if resolved_capability is None:
+                raise ValueError(f"tool {name} has no declared capability")
             self.tool_registry.register(
                 name,
                 handler,
                 enabled=enabled,
-                capability=capability,
+                capability=resolved_capability,
                 risk_classes=risk_classes,
                 description=metadata.description,
                 parameters_schema=metadata.parameters_schema,
@@ -607,26 +613,23 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             launcher=desktop_launcher,
             cancelled=self.desktop_execution_control.cancelled,
         )
-        desktop_tools: list[tuple[str, Tool, ToolCapability, list[str]]] = [
-            ("desktop_file_search", DesktopFileSearchTool(self.desktop_security), "read", ["read"]),
-            ("desktop_file_read", DesktopFileReadTool(self.desktop_security), "read", ["read"]),
-            ("desktop_file_write", DesktopFileWriteTool(self.desktop_security), "write", ["write"]),
+        desktop_tools: list[tuple[str, Tool, list[str]]] = [
+            ("desktop_file_search", DesktopFileSearchTool(self.desktop_security), ["read"]),
+            ("desktop_file_read", DesktopFileReadTool(self.desktop_security), ["read"]),
+            ("desktop_file_write", DesktopFileWriteTool(self.desktop_security), ["write"]),
             (
                 "desktop_file_transfer",
                 DesktopFileTransferTool(self.desktop_security),
-                "write",
                 ["write"],
             ),
             (
                 "desktop_file_delete",
                 DesktopFileDeleteTool(self.desktop_security),
-                "write",
                 ["write", "destructive"],
             ),
             (
                 "desktop_archive_extract",
                 DesktopArchiveExtractTool(self.desktop_security),
-                "write",
                 ["write"],
             ),
             (
@@ -635,41 +638,36 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                     self.desktop_security,
                     cancelled=self.desktop_execution_control.cancelled,
                 ),
-                "exec",
                 ["execute"],
             ),
-            ("desktop_clipboard", DesktopClipboardTool(), "exec", ["external_side_effect"]),
-            ("desktop_system_info", DesktopSystemInfoTool(), "read", ["read"]),
+            ("desktop_clipboard", DesktopClipboardTool(), ["external_side_effect"]),
+            ("desktop_system_info", DesktopSystemInfoTool(), ["read"]),
             (
                 "desktop_process",
                 desktop_process,
-                "exec",
                 ["execute"],
             ),
-            ("desktop_systemd", DesktopSystemdTool(), "exec", ["execute", "privileged"]),
-            ("desktop_package", DesktopPackageTool(), "exec", ["install", "privileged"]),
-            ("desktop_session", DesktopSessionTool(), "exec", ["external_side_effect"]),
-            ("desktop_open", desktop_open, "exec", ["execute", "external_side_effect"]),
+            ("desktop_systemd", DesktopSystemdTool(), ["execute", "privileged"]),
+            ("desktop_package", DesktopPackageTool(), ["install", "privileged"]),
+            ("desktop_session", DesktopSessionTool(), ["external_side_effect"]),
+            ("desktop_open", desktop_open, ["execute", "external_side_effect"]),
             (
                 "desktop_browser",
                 self.desktop_browser_tool,
-                "exec",
                 ["network", "external_side_effect"],
             ),
             (
                 "desktop_gui",
                 self.desktop_gui_tool,
-                "exec",
                 ["execute", "external_side_effect"],
             ),
-            ("desktop_verify", DesktopVerifyTool(self.desktop_security), "read", ["read"]),
+            ("desktop_verify", DesktopVerifyTool(self.desktop_security), ["read"]),
         ]
-        for name, handler, capability, risk_classes in desktop_tools:
+        for name, handler, risk_classes in desktop_tools:
             register_tool(
                 name,
                 handler,
                 enabled=True,
-                capability=capability,
                 risk_classes=risk_classes,
                 execution_targets={"desktop"},
             )

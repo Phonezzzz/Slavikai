@@ -12,6 +12,7 @@ from shared.models import JSONValue, ToolCallRecord, ToolRequest, ToolResult
 from shared.tool_capture import ToolCaptureFault
 from shared.workspace_binding import WorkspaceConflict, WorkspaceUnavailable
 from tools.protocols import Tool
+from tools.tool_descriptors import TOOL_METADATA
 from tools.tool_logger import ToolCallLogger
 
 if TYPE_CHECKING:
@@ -46,6 +47,79 @@ class ToolDescriptor:
     model_exposed: bool = True
     confirmed_decision_only: bool = False
     execution_targets: frozenset[ExecutionTarget] = frozenset({"sandbox"})
+    # Operations proven read-only for an operation-dispatched tool
+    # (materialized from the tool spec at registration). None means the
+    # tool is not operation-dispatched: the tool-level capability decides.
+    read_only_operations: frozenset[str] | None = None
+
+
+CallEffect = Literal["read_only", "state_changing", "unknown"]
+
+
+def _operation_enum(parameters_schema: dict[str, JSONValue]) -> frozenset[str]:
+    """Declared operations of a tool, from its parameters schema.
+
+    The schema enum is the tool's declared contract: an operation outside
+    it is not a proven operation of the tool.
+    """
+    properties = parameters_schema.get("properties")
+    if not isinstance(properties, dict):
+        return frozenset()
+    operation = properties.get("operation")
+    if not isinstance(operation, dict):
+        return frozenset()
+    enum = operation.get("enum")
+    if not isinstance(enum, list):
+        return frozenset()
+    return frozenset(value for value in enum if isinstance(value, str))
+
+
+def _classify_effect(
+    *,
+    capability: ToolCapability | None,
+    read_only_operations: frozenset[str] | None,
+    operation_enum: frozenset[str],
+    operation: JSONValue,
+) -> CallEffect:
+    """Three-way effect classification of one tool call (E05-T03).
+
+    Only a call proven read-only by the tool's authoritative contract
+    classifies as read-only. An unknown tool (no capability), an unknown
+    operation, or a non-string operation is unknown and must fail closed
+    at the call site — it is never treated as read-only.
+    """
+    if capability is None:
+        return "unknown"
+    if capability == "read":
+        return "read_only"
+    if read_only_operations is None:
+        return "state_changing"
+    if not isinstance(operation, str):
+        return "unknown"
+    if operation in read_only_operations:
+        return "read_only"
+    if operation in operation_enum:
+        return "state_changing"
+    return "unknown"
+
+
+def classify_call_from_specs(name: str, args: dict[str, JSONValue]) -> CallEffect:
+    """Classify a call from the tool specs alone (TOOL_METADATA).
+
+    The specs are the single source of the classification data: the
+    registry materializes the same data on its descriptors at
+    registration, so both paths always agree. Used when no registry
+    instance is available (unit tests, the auto-loop browser channel).
+    """
+    metadata = TOOL_METADATA.get(name)
+    if metadata is None or metadata.capability is None:
+        return "unknown"
+    return _classify_effect(
+        capability=metadata.capability,
+        read_only_operations=metadata.read_only_operations,
+        operation_enum=_operation_enum(metadata.parameters_schema),
+        operation=args.get("operation"),
+    )
 
 
 class ToolRegistry:
@@ -79,6 +153,7 @@ class ToolRegistry:
         model_exposed: bool = True,
         confirmed_decision_only: bool = False,
         execution_targets: set[str] | None = None,
+        read_only_operations: set[str] | frozenset[str] | None = None,
     ) -> None:
         if confirmed_decision_only and model_exposed:
             raise ValueError("confirmed_decision_only tool не может быть model_exposed")
@@ -87,6 +162,22 @@ class ToolRegistry:
             resolved = handler.handle
         else:
             resolved = handler
+        metadata = TOOL_METADATA.get(name)
+        if read_only_operations is None:
+            # No explicit set: take the canonical one from the tool spec,
+            # so every registration (production or test) carries the same
+            # classification data. Tools without a spec keep None: the
+            # tool-level capability decides.
+            resolved_operations = metadata.read_only_operations if metadata is not None else None
+        else:
+            resolved_operations = frozenset(read_only_operations)
+        if parameters_schema is None:
+            # No explicit schema: the spec is the default, so the declared
+            # operation enum is available for classification even when a
+            # registration only carries a handler (test registries).
+            resolved_schema = dict(metadata.parameters_schema) if metadata is not None else {}
+        else:
+            resolved_schema = parameters_schema
         self._tools[name] = ToolDescriptor(
             name=name,
             handler=resolved,
@@ -97,11 +188,12 @@ class ToolRegistry:
                 capability=self._normalize_capability(capability),
             ),
             description=description,
-            parameters_schema=parameters_schema or {},
+            parameters_schema=resolved_schema,
             chat_exposed=chat_exposed,
             model_exposed=model_exposed,
             confirmed_decision_only=confirmed_decision_only,
             execution_targets=self._normalize_execution_targets(execution_targets),
+            read_only_operations=resolved_operations,
         )
         self._logger.info(
             "tool_registered",
@@ -136,6 +228,30 @@ class ToolRegistry:
 
     def get_descriptor(self, name: str) -> ToolDescriptor | None:
         return self._tools.get(name)
+
+    def classify_call(self, name: str, args: dict[str, JSONValue]) -> CallEffect:
+        """Three-way effect classification of one tool call (E05-T03).
+
+        The tool spec is the authority for the classification data: a
+        tool with a declared capability in TOOL_METADATA is classified
+        from the spec, so a registration carrying a partial schema (test
+        doubles) can never make a known operation look unknown. A tool
+        without a declared spec capability is classified from its
+        descriptor (the registration-time capability); a tool in neither
+        is unknown and must fail closed at the call site.
+        """
+        metadata = TOOL_METADATA.get(name)
+        if metadata is not None and metadata.capability is not None:
+            return classify_call_from_specs(name, args)
+        descriptor = self._tools.get(name)
+        if descriptor is None:
+            return "unknown"
+        return _classify_effect(
+            capability=descriptor.capability,
+            read_only_operations=descriptor.read_only_operations,
+            operation_enum=_operation_enum(descriptor.parameters_schema),
+            operation=args.get("operation"),
+        )
 
     def list_tool_specs(self, *, policy: RunPolicy | None = None) -> list[ToolSpec]:
         """Tools the model may see in this run.

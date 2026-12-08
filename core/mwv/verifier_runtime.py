@@ -29,10 +29,12 @@ from core.run_outcome import Verification, verification_from_evaluations
 from shared.models import JSONValue, ToolResult
 from shared.sandbox_execution import SANDBOX_EXECUTION_MESSAGE, SandboxExecutionReason
 from shared.workspace_binding import WorkspaceUnavailable
+from tools.tool_registry import CallEffect, classify_call_from_specs
 
 if TYPE_CHECKING:
     from core.workspace_python_execution import WorkspacePythonOutcome
     from shared.workspace_binding import WorkspaceBinding
+    from tools.tool_registry import ToolRegistry
 
 
 class CommandExecutorProtocol(Protocol):
@@ -233,49 +235,46 @@ def _desktop_change_is_verified(
     return bool(verifications)
 
 
-def _desktop_call_changes_state(name: str, args: dict[str, JSONValue]) -> bool:
-    if name in {
-        "desktop_file_write",
-        "desktop_file_transfer",
-        "desktop_file_delete",
-        "desktop_archive_extract",
-        "desktop_shell",
-        "desktop_launch",
-    }:
-        return True
-    operation = args.get("operation")
-    if not isinstance(operation, str):
-        return False
-    if name == "desktop_clipboard":
-        return operation in {"write", "clear"}
-    if name == "desktop_process":
-        return operation in {"launch", "terminate", "kill"}
-    if name == "desktop_systemd":
-        return operation in {"start", "stop", "restart", "enable", "disable"}
-    if name == "desktop_package":
-        return operation in {"install", "remove", "update_metadata"}
-    if name == "desktop_session":
-        return operation in {"notify", "lock"}
-    if name == "desktop_browser":
-        return operation in {
-            "open",
-            "new_tab",
-            "navigate",
-            "click",
-            "input",
-            "select",
-            "submit",
-            "close_tab",
-            "download",
-            "close",
-        }
-    if name == "desktop_gui":
-        return operation in {"focus", "invoke", "set_text", "click", "type", "shortcut"}
-    return False
+def classify_desktop_call(
+    name: str,
+    args: dict[str, JSONValue],
+    *,
+    registry: ToolRegistry | None = None,
+) -> CallEffect:
+    """Three-way effect classification of one tool call (E05-T03).
+
+    The tool registry is the authority: a registered tool is classified
+    from its descriptor, a tool absent from this registry instance from
+    its spec (TOOL_METADATA carries the same data). Only a call proven
+    read-only classifies as read-only; an unknown tool, an unknown
+    operation, or a non-string operation is unknown and must fail closed
+    at the call site — it is never treated as read-only.
+    """
+    if registry is not None:
+        return registry.classify_call(name, args)
+    return classify_call_from_specs(name, args)
+
+
+def _desktop_call_may_change_state(
+    name: str,
+    args: dict[str, JSONValue],
+    *,
+    registry: ToolRegistry | None = None,
+) -> bool:
+    """True unless the call is proven read-only (fail-closed).
+
+    Unknown classifications count as possibly state-changing: the
+    callers of this predicate (canonical derivation, last-change
+    bookkeeping) must never let an unclassified call reach a read-only
+    outcome.
+    """
+    return classify_desktop_call(name, args, registry=registry) != "read_only"
 
 
 def desktop_last_state_change_succeeded(
     calls: Sequence[tuple[str, dict[str, JSONValue], ToolResult]],
+    *,
+    registry: ToolRegistry | None = None,
 ) -> bool:
     """Последнее state-changing действие завершилось успешно.
 
@@ -285,10 +284,14 @@ def desktop_last_state_change_succeeded(
     действие вернуло ошибку и не исправлено последующим успешным
     действием, выполнение завершилось отказом — исходная ошибка и
     FAILED сохраняются. Ошибка, исправленная последующими успешными
-    действиями, run не проваливает.
+    действиями, run не проваливает. Неизвестный вызов считается
+    возможным изменением состояния (fail-closed), а не отсутствием
+    эффекта.
     """
     change_attempts = [
-        result for name, args, result in calls if _desktop_call_changes_state(name, args)
+        result
+        for name, args, result in calls
+        if _desktop_call_may_change_state(name, args, registry=registry)
     ]
     return bool(change_attempts) and change_attempts[-1].ok
 
@@ -320,6 +323,14 @@ class VerifierRuntime:
     # Хэш доверенного критерия (Makefile), зафиксированный до loop.
     # None — критерий не задан; executor его не сверяет.
     criterion_sha256: str | None = None
+    # Реестр инструментов для трёхсторонней классификации вызовов
+    # (E05-T03). None — классифицировать по tool specs (TOOL_METADATA):
+    # те же данные, что реестр материализует при регистрации.
+    registry: ToolRegistry | None = None
+
+    def classify_call(self, name: str, args: dict[str, JSONValue]) -> CallEffect:
+        """Classify one tool call against this runtime's registry (E05-T03)."""
+        return classify_desktop_call(name, args, registry=self.registry)
 
     def verify_desktop_observations(
         self,
@@ -340,10 +351,26 @@ class VerifierRuntime:
                 reason="desktop_no_observable_tool_action",
                 duration_seconds=time.monotonic() - start,
             )
+        unknown = [
+            (name, args) for name, args, _ in calls if self.classify_call(name, args) == "unknown"
+        ]
+        if unknown:
+            # An unclassified call is not proven read-only: the channel
+            # cannot return None for it (DOT [FINDING] P1, E05-T03).
+            # Fail closed instead of letting an unknown effect reach
+            # full DONE without verification.
+            name, args = unknown[0]
+            operation = args.get("operation")
+            detail = f":{operation}" if isinstance(operation, str) else ""
+            return _desktop_observation_result(
+                status=VerificationStatus.FAILED,
+                reason=f"desktop_unknown_tool_effect:{name}{detail}",
+                duration_seconds=time.monotonic() - start,
+            )
         change_attempts = [
             (index, name, args, result)
             for index, (name, args, result) in enumerate(calls)
-            if _desktop_call_changes_state(name, args)
+            if self.classify_call(name, args) == "state_changing"
         ]
         successful_changes = [
             (index, name, args, result)
@@ -428,10 +455,27 @@ class VerifierRuntime:
           postcondition неприменим и не блокирует DONE.
         """
         start = time.monotonic()
+        unknown = [
+            (name, args)
+            for name, args, _ in calls
+            if name == "desktop_browser" and self.classify_call(name, args) == "unknown"
+        ]
+        if unknown:
+            # Same fail-closed rule as the desktop channel: an
+            # unclassified browser call is not proven read-only, so the
+            # channel must not return None for it.
+            name, args = unknown[0]
+            operation = args.get("operation")
+            detail = f":{operation}" if isinstance(operation, str) else ""
+            return _desktop_observation_result(
+                status=VerificationStatus.FAILED,
+                reason=f"desktop_unknown_tool_effect:{name}{detail}",
+                duration_seconds=time.monotonic() - start,
+            )
         change_attempts = [
             (index, args, result)
             for index, (name, args, result) in enumerate(calls)
-            if name == "desktop_browser" and _desktop_call_changes_state(name, args)
+            if name == "desktop_browser" and self.classify_call(name, args) == "state_changing"
         ]
         if not change_attempts:
             return None

@@ -14,7 +14,6 @@ from core.approval_policy import ApprovalRequired
 from core.mwv.models import VerificationResult, VerificationStatus
 from core.mwv.verifier_runtime import (
     VerifierRuntime,
-    _desktop_call_changes_state,
     desktop_last_state_change_succeeded,
 )
 from core.postcondition_binding import bind_run_postconditions_detailed
@@ -173,6 +172,9 @@ class DesktopRuntime:
     ) -> None:
         self.parent = parent
         self.max_iterations = max(2, max_iterations)
+        # No registry here: Agent builds this runtime before it
+        # creates the tool registry, so there is nothing to bind yet.
+        # _run_with_lease binds the live registry on every run.
         self.verifier = VerifierRuntime()
         self.run_coordinator = run_coordinator or DesktopRunCoordinator()
         self.approval_timeout_seconds = max(0.01, approval_timeout_seconds)
@@ -532,6 +534,13 @@ class DesktopRuntime:
         run_budget = RunBudget(max_iterations=self.max_iterations)
         gateway = self.parent._build_tool_gateway(budget=run_budget)
         registry = self.parent.tool_registry
+        # Bind the live registry to the default verifier (see __init__):
+        # the verifier classifies against it (E05-T03). Only the plain
+        # default is rebound — an instrumented verifier injected by a
+        # caller (e.g. a test double subclassing VerifierRuntime) keeps
+        # its own behavior.
+        if type(self.verifier) is VerifierRuntime and self.verifier.registry is None:
+            self.verifier = VerifierRuntime(registry=registry)
         list_specs = getattr(registry, "list_tool_specs", None)
         if not callable(list_specs):
             verification = _failed_verification("desktop_tool_registry_unavailable")
@@ -781,17 +790,21 @@ class DesktopRuntime:
             loop_result.error is not None
             and gate_errors
             and loop_result.error == gate_errors[-1]
-            and desktop_last_state_change_succeeded(calls)
+            and desktop_last_state_change_succeeded(calls, registry=self.parent.tool_registry)
         ):
             effective = replace(loop_result, error=None)
         return outcome_from_loop_result(
             effective,
             # Whether the run changed state is decided by the same
-            # predicate the desktop channel uses: a read-only run has
-            # no state-changing call, so its canonical verification may
-            # be NOT_APPLICABLE (E05-T03 Q1). Counting every tool call
-            # as state-changing would keep read-only runs UNVERIFIED.
-            state_changing=any(_desktop_call_changes_state(name, args) for name, args, _ in calls),
+            # three-way classification the desktop channel uses: only a
+            # run with no state-changing and no unknown call is proven
+            # read-only, so its canonical verification may be
+            # NOT_APPLICABLE (E05-T03 Q1). An unknown call counts as
+            # possibly state-changing (fail-closed) and keeps the run
+            # UNVERIFIED instead of DONE.
+            state_changing=any(
+                self.verifier.classify_call(name, args) != "read_only" for name, args, _ in calls
+            ),
             verification=combined_verification,
         )
 

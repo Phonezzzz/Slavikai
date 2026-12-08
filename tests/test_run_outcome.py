@@ -30,6 +30,7 @@ import pytest
 
 from core.agent import Agent
 from core.mwv.models import VerificationResult, VerificationStatus, WorkStatus
+from core.mwv.verifier_runtime import classify_desktop_call
 from core.run_outcome import (
     Disposition,
     PostconditionCheck,
@@ -294,6 +295,54 @@ def test_non_state_changing_task_may_complete_without_postcondition() -> None:
     outcome = outcome_from_loop_result(loop_result, state_changing=False)
     assert outcome.is_full_done is True
     assert outcome.ui_label == "DONE"
+
+
+def test_unknown_tool_call_is_not_full_done_without_verification() -> None:
+    # DOT [FINDING] P1 (E05-T03): an unknown tool/operation is not proven
+    # read-only, so the canonical outcome must not become NOT_APPLICABLE
+    # / full DONE on it — the run stays UNVERIFIED instead.
+    call = ToolCall(id="teleport-0", name="desktop_teleport", arguments={"operation": "go"})
+    loop_result = AgentToolLoopResult(
+        text="done",
+        messages=[],
+        tool_calls=[ExecutedToolCall(call=call, result=ToolResult.success({}))],
+        iterations=1,
+    )
+    state_changing = any(
+        classify_desktop_call(item.call.name, dict(item.call.arguments)) != "read_only"
+        for item in loop_result.tool_calls
+    )
+    assert state_changing is True
+    outcome = outcome_from_loop_result(loop_result, state_changing=state_changing)
+    assert outcome.terminal_reason is TerminalReason.COMPLETED
+    assert outcome.is_full_done is False
+    assert outcome.ui_label == "UNVERIFIED"
+    assert outcome.verification.outcome is VerificationOutcome.UNKNOWN
+    # Contrast: the same shape with a proven read-only call reaches
+    # NOT_APPLICABLE / full DONE.
+    read_only_call = ToolCall(
+        id="snap-0",
+        name="desktop_browser",
+        arguments={"operation": "snapshot", "page_id": "page-1"},
+    )
+    read_only_result = AgentToolLoopResult(
+        text="done",
+        messages=[],
+        tool_calls=[
+            ExecutedToolCall(call=read_only_call, result=ToolResult.success({"page_id": "page-1"}))
+        ],
+        iterations=1,
+    )
+    read_only_changing = any(
+        classify_desktop_call(item.call.name, dict(item.call.arguments)) != "read_only"
+        for item in read_only_result.tool_calls
+    )
+    assert read_only_changing is False
+    read_only_outcome = outcome_from_loop_result(
+        read_only_result, state_changing=read_only_changing
+    )
+    assert read_only_outcome.is_full_done is True
+    assert read_only_outcome.verification.outcome is VerificationOutcome.NOT_APPLICABLE
 
 
 # --- Negative: unknown verification never rewrites the terminal reason. ---

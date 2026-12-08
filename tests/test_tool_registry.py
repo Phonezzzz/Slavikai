@@ -149,3 +149,34 @@ def test_tool_registry_plan_guard_blocks_tool_outside_step(tmp_path) -> None:
     result = registry.call(ToolRequest(name="workspace_write"))
     assert not result.ok
     assert "BLOCKED_OUTSIDE_PLAN" in (result.error or "")
+
+
+def test_registry_classify_call_three_way() -> None:
+    # E05-T03: the registry is the runtime authority for the effect
+    # classification. Registration materializes the spec data, so a tool
+    # registered with only a handler and a capability classifies exactly
+    # as the spec says; a tool in neither the registry nor the specs is
+    # unknown and fails closed.
+    registry = ToolRegistry()
+
+    def handler(_: ToolRequest) -> ToolResult:
+        return ToolResult.success({})
+
+    registry.register("desktop_browser", handler, capability="exec")
+    registry.register("desktop_verify", handler, capability="read")
+    registry.register("custom_read", handler, capability="read")
+    registry.register("custom_exec", handler, capability="exec")
+
+    assert registry.classify_call("desktop_browser", {"operation": "snapshot"}) == "read_only"
+    assert registry.classify_call("desktop_browser", {"operation": "click"}) == "state_changing"
+    assert registry.classify_call("desktop_browser", {"operation": "teleport"}) == "unknown"
+    assert registry.classify_call("desktop_browser", {"operation": 7}) == "unknown"
+    assert registry.classify_call("desktop_verify", {"check": "path_exists"}) == "read_only"
+    assert registry.classify_call("custom_read", {}) == "read_only"
+    assert registry.classify_call("custom_exec", {}) == "state_changing"
+    # Not registered in this instance, but known from the spec: the spec
+    # is the fallback, so the classification still holds.
+    assert registry.classify_call("desktop_gui", {"operation": "observe"}) == "read_only"
+    assert registry.classify_call("desktop_gui", {"operation": "click"}) == "state_changing"
+    # In neither the registry nor the specs: unknown.
+    assert registry.classify_call("desktop_teleport", {"operation": "go"}) == "unknown"

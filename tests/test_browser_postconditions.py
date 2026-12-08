@@ -43,7 +43,11 @@ from core.desktop_runtime import DesktopExecutionControl, DesktopRuntime
 from core.desktop_security import DesktopPathSecurity
 from core.managed_workspace import ManagedWorkspace, WorkspaceAccess
 from core.mwv.models import MWV_REPORT_PREFIX, VerificationResult, VerificationStatus
-from core.mwv.verifier_runtime import VerifierRuntime, desktop_last_state_change_succeeded
+from core.mwv.verifier_runtime import (
+    VerifierRuntime,
+    classify_desktop_call,
+    desktop_last_state_change_succeeded,
+)
 from core.postconditions import browser_expectation_digest
 from core.response_preferences import ResponsePreferences
 from core.run_contract import RunPolicy
@@ -230,6 +234,125 @@ def test_desktop_observations_not_applicable_without_changes() -> None:
     assert failed_read is not None
     assert failed_read.status is VerificationStatus.FAILED
     assert failed_read.error == "snapshot failed"
+
+
+def test_desktop_observations_unknown_call_fails_closed() -> None:
+    # DOT [FINDING] P1 (E05-T03): the TD decision requires *proven*
+    # read-only. An unclassified call is not proven read-only, so the
+    # channel must not return None for it — it fails closed instead of
+    # letting an unknown effect reach full DONE without verification.
+    verifier = VerifierRuntime()
+
+    unknown_tool = verifier.verify_desktop_observations(
+        [
+            (
+                "desktop_teleport",
+                {"operation": "go"},
+                ToolResult.success({}),
+            )
+        ]
+    )
+    assert unknown_tool is not None
+    assert unknown_tool.status is VerificationStatus.FAILED
+    assert unknown_tool.error == "desktop_unknown_tool_effect:desktop_teleport:go"
+
+    unknown_operation = verifier.verify_desktop_observations([_call("teleport", {"page_id": PAGE})])
+    assert unknown_operation is not None
+    assert unknown_operation.status is VerificationStatus.FAILED
+    assert unknown_operation.error == "desktop_unknown_tool_effect:desktop_browser:teleport"
+
+    non_string_operation = verifier.verify_desktop_observations(
+        [
+            (
+                "desktop_browser",
+                {"operation": 7, "page_id": PAGE},
+                ToolResult.success({"page_id": PAGE}),
+            )
+        ]
+    )
+    assert non_string_operation is not None
+    assert non_string_operation.status is VerificationStatus.FAILED
+    assert non_string_operation.error == "desktop_unknown_tool_effect:desktop_browser"
+
+    # desktop_launch has no tool spec and no registration on this path:
+    # it is unknown here, not silently read-only.
+    phantom = verifier.verify_desktop_observations(
+        [("desktop_launch", {"argv": ["app"]}, ToolResult.success({"pid": 1}))]
+    )
+    assert phantom is not None
+    assert phantom.status is VerificationStatus.FAILED
+    assert phantom.error == "desktop_unknown_tool_effect:desktop_launch"
+
+    # desktop_open is a known tool that changes state: without a later
+    # verification it fails as an unconfirmed change, never as None.
+    unconfirmed_open = verifier.verify_desktop_observations(
+        [
+            (
+                "desktop_open",
+                {"target": "https://example.test/"},
+                ToolResult.success({}),
+            )
+        ]
+    )
+    assert unconfirmed_open is not None
+    assert unconfirmed_open.status is VerificationStatus.FAILED
+    assert unconfirmed_open.error == "desktop_result_verification_required:desktop_open"
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "expected"),
+    [
+        # Proven read-only: the tool spec declares the tool or the
+        # operation read-only.
+        ("desktop_browser", {"operation": "snapshot"}, "read_only"),
+        ("desktop_browser", {"operation": "find"}, "read_only"),
+        ("desktop_browser", {"operation": "read"}, "read_only"),
+        ("desktop_browser", {"operation": "start"}, "read_only"),
+        ("desktop_file_read", {"path": "/tmp/x"}, "read_only"),
+        ("desktop_file_search", {"root": "/tmp"}, "read_only"),
+        ("desktop_system_info", {"operation": "summary"}, "read_only"),
+        ("desktop_verify", {"check": "path_exists"}, "read_only"),
+        ("desktop_gui", {"operation": "observe"}, "read_only"),
+        ("desktop_gui", {"operation": "screenshot"}, "read_only"),
+        ("desktop_session", {"operation": "capabilities"}, "read_only"),
+        ("desktop_process", {"operation": "list"}, "read_only"),
+        ("desktop_systemd", {"operation": "status"}, "read_only"),
+        ("desktop_package", {"operation": "search"}, "read_only"),
+        ("desktop_clipboard", {"operation": "read"}, "read_only"),
+        # Changes state: a declared write tool, or a declared
+        # state-changing operation of an operation-dispatched tool.
+        ("desktop_file_write", {"path": "/tmp/x", "content": "y"}, "state_changing"),
+        ("desktop_file_transfer", {"operation": "copy"}, "state_changing"),
+        ("desktop_file_delete", {"path": "/tmp/x"}, "state_changing"),
+        ("desktop_archive_extract", {"archive": "/tmp/a.zip"}, "state_changing"),
+        ("desktop_shell", {"argv": ["ls"]}, "state_changing"),
+        ("desktop_open", {"target": "https://example.test/"}, "state_changing"),
+        ("desktop_browser", {"operation": "click"}, "state_changing"),
+        ("desktop_browser", {"operation": "navigate"}, "state_changing"),
+        ("desktop_gui", {"operation": "click"}, "state_changing"),
+        ("desktop_gui", {"operation": "type"}, "state_changing"),
+        ("desktop_session", {"operation": "lock"}, "state_changing"),
+        ("desktop_process", {"operation": "launch"}, "state_changing"),
+        ("desktop_systemd", {"operation": "start"}, "state_changing"),
+        ("desktop_package", {"operation": "install"}, "state_changing"),
+        ("desktop_clipboard", {"operation": "write"}, "state_changing"),
+        # Unknown: no spec and no registration, an undeclared operation,
+        # or a non-string operation — never read-only.
+        ("desktop_teleport", {"operation": "go"}, "unknown"),
+        ("desktop_browser", {"operation": "teleport"}, "unknown"),
+        ("desktop_browser", {"operation": 7}, "unknown"),
+        ("desktop_browser", {}, "unknown"),
+        ("desktop_launch", {"argv": ["app"]}, "unknown"),
+    ],
+)
+def test_desktop_call_classification_three_way(
+    name: str, args: dict[str, JSONValue], expected: str
+) -> None:
+    # The classification consults the tool registry's contract (tool
+    # specs), not a hardcoded list in the verifier: the same cases must
+    # classify identically with and without a registry instance.
+    assert classify_desktop_call(name, args) == expected
+    assert VerifierRuntime().classify_call(name, args) == expected
 
 
 def test_click_without_observation_is_unconfirmed() -> None:
