@@ -132,6 +132,7 @@ def _pending_subject(pending: object, *, call: object | None = None) -> PendingS
     raise ValueError(f"unsupported pause subject: {type(pending).__name__}")
 
 
+_MAX_ARGUMENT_CHARS = 256
 _CONTENT_ARGUMENT_KEYS = frozenset(
     {"content", "patch", "text", "data", "body", "new_text", "old_text"}
 )
@@ -186,7 +187,40 @@ def _looks_sensitive(arguments: object) -> bool:
     return False
 
 
-def _paused_call_facts(request: ApprovalRequest, call: object | None) -> PausedCallFacts | None:
+def _project_arguments(arguments: object, schema: object) -> dict[str, object] | None:
+    """The call's arguments if they can be stored verbatim, else ``None``.
+
+    A projection that drops anything cannot be dispatched faithfully, so the only
+    durable subject is the exact one: every argument must be declared by the
+    tool's own schema and be a bounded scalar, and no argument may name or carry
+    a credential, file content or a command line. Anything else is withheld and
+    the pause refuses replay instead of storing it.
+    """
+    if arguments is None or arguments == {}:
+        return {}
+    if not isinstance(arguments, dict):
+        return None
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(properties, dict):
+        return None
+    projected: dict[str, object] = {}
+    for key, value in arguments.items():
+        if not isinstance(key, str) or key not in properties:
+            return None
+        if key.strip().lower() in _SENSITIVE_ARGUMENT_KEYS | _CONTENT_ARGUMENT_KEYS:
+            return None
+        if isinstance(value, str):
+            if len(value) > _MAX_ARGUMENT_CHARS or any(character in value for character in "\n\r="):
+                return None
+        elif type(value) not in (int, float, bool):
+            return None
+        projected[key] = value
+    return projected
+
+
+def _paused_call_facts(
+    request: ApprovalRequest, call: object | None, *, schema: object = None
+) -> PausedCallFacts | None:
     """The pending operation as durable facts, or the facts of its refusal.
 
     ``request_json`` is stored only when the call can be re-dispatched after a
@@ -211,24 +245,29 @@ def _paused_call_facts(request: ApprovalRequest, call: object | None) -> PausedC
         call_id = str(getattr(call, "id", "") or "")
         tool = str(getattr(call, "name", request.tool) or request.tool)
         arguments = getattr(call, "arguments", None)
+    projected = _project_arguments(arguments, schema if schema is not None else None)
     replayable = (
         bool(call_id)
         and request.workspace_binding is None
+        and projected is not None
+        and projected == (arguments or {})
         and len(subject.encode("utf-8")) <= MAX_PENDING_SUBJECT_BYTES
-        and not _looks_sensitive(arguments)
+        and not _looks_sensitive(projected)
     )
     return PausedCallFacts(
         call_id=call_id or tool,
         tool=tool,
         request_json=subject if replayable else None,
-        request_sha256=sha256_hex(subject),
+        request_sha256=sha256_hex(subject if replayable else "null"),
         required_categories=tuple(str(item) for item in request.required_categories),
         session_id=request.session_id,
         category=str(request.category) if request.category is not None else None,
         user_auth_attempt_id=request.user_auth_attempt_id,
-        prompt_what=request.prompt.what,
-        prompt_why=request.prompt.why,
-        prompt_risk=request.prompt.risk,
+        # The prompt is free text built from the call and may quote its
+        # arguments; the record keeps only the typed facts it is rebuilt from.
+        prompt_what="",
+        prompt_why="",
+        prompt_risk="",
     )
 
 
@@ -312,6 +351,7 @@ class RunOperatingStateRecorder:
         postconditions_declared: int = 0,
         prior_state_changing: bool = False,
         prior_tool_failure: bool = False,
+        arguments_schema: object = None,
     ) -> None:
         """Record a pause: the continuation facts and the pending approval.
 
@@ -329,7 +369,7 @@ class RunOperatingStateRecorder:
             # Only an approval pause is replayable: a manual user-auth pause
             # continues through its own attempt, not through a tool dispatch.
             paused_call = (
-                _paused_call_facts(request, pending_call)
+                _paused_call_facts(request, pending_call, schema=arguments_schema)
                 if isinstance(request, _ApprovalRequest)
                 else None
             )

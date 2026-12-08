@@ -540,7 +540,17 @@ class AgentToolsMixin:
             raise ChatApprovalUnavailable("approval_continuation_unavailable")
         scope = RunScope(self.user_id, self.session_id)
         try:
-            # A restart marks unfinished runs for recovery; the recorded pause is
+            run = store.get(scope, run_id)
+        except LookupError as exc:
+            raise ChatApprovalUnavailable("approval_continuation_unavailable") from exc
+        # Prove the pause before anything is written: a refusal must leave the
+        # run's state, version and history exactly as they were.
+        try:
+            self.auto_preset.prove_durable_pause(store, run)
+        except AutoContinuationUnavailable as exc:
+            raise ChatApprovalUnavailable(str(exc)) from exc
+        try:
+            # A restart marks unfinished runs for recovery; the proven pause is
             # what lets this one leave recovery, and a run without one stays there.
             run = store.resume_paused_run(scope, run_id)
         except (LookupError, RunConflictError) as exc:

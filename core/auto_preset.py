@@ -116,7 +116,7 @@ from shared.auto_models import (
     utc_now_iso,
 )
 from shared.models import JSONValue, LLMMessage
-from shared.task_run import RunContinuationState, RunOperatingState
+from shared.task_run import RunOperatingState, TaskRun
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -334,9 +334,21 @@ def _original_start_monotonic(started_at: str | None) -> float:
     return time.monotonic() - max(elapsed, 0.0)
 
 
+@dataclass(frozen=True)
+class _PauseSource:
+    """A run and the store it lives in, without claiming it is running.
+
+    A pause is proven before the run is transitioned back to RUNNING, so the
+    proof cannot borrow ``CaptureBinding``'s admission check.
+    """
+
+    store: object
+    run: TaskRun
+
+
 def _claim_pause(
     binding: CaptureBinding,
-    continuation: RunContinuationState | None,
+    state: RunOperatingState,
     restored: RestoredPause,
 ) -> None:
     """Mark the pause as consumed before its operation is dispatched.
@@ -346,16 +358,25 @@ def _claim_pause(
     are not idempotent. The claim is written first; a store that cannot take it
     refuses the resume instead of risking a second execution.
     """
+    continuation = state.continuation
     if continuation is None:  # pragma: no cover - restore_pause guarantees one
         raise DurablePauseRefused("auto_continuation_unavailable")
     claimed = replace(continuation, claimed=True, paused_call=None)
-    writer = getattr(binding.store, "record_continuation", None)
-    if writer is None:  # pragma: no cover - the durable store always writes one
+    claimer = getattr(binding.store, "claim_pause", None)
+    if claimer is None:  # pragma: no cover - the durable store always claims
         raise DurablePauseRefused("resume_pause_not_claimed")
     try:
-        writer(binding.run.scope, binding.run.task_run_id, claimed)
+        won = claimer(
+            binding.run.scope,
+            binding.run.task_run_id,
+            expected_version=state.continuation_version,
+            continuation=claimed,
+        )
     except Exception as exc:
         raise DurablePauseRefused("resume_pause_not_claimed") from exc
+    if not won:
+        # Another process claimed this pause between the read and the claim.
+        raise DurablePauseRefused("resume_already_claimed")
 
 
 def _restored_continuation(
@@ -623,6 +644,10 @@ class AutoPresetRunner:
         # A resumed frame may already have executed tools before the pause; the
         # whole run, not just this loop, decides whether state changed.
         prior_effects = bool(continuation.executed) if continuation is not None else False
+        if frame.restored is not None:
+            # Facts of the run before the restart: an early stop must still carry
+            # the earlier effect, and a clean read-only prefix stays clean.
+            prior_effects = prior_effects or frame.restored.prior_effects
         # What those earlier calls actually did, when the record can say: a
         # read-only prefix must not turn a clean run into an unverified one.
         prior_changed = (
@@ -630,6 +655,8 @@ class AutoPresetRunner:
             if continuation is not None
             else False
         )
+        if frame.restored is not None:
+            prior_changed = prior_changed or frame.restored.prior_state_changing
 
         def _record_stop(
             terminal_reason: TerminalReason,
@@ -731,8 +758,7 @@ class AutoPresetRunner:
                     config=self.parent.main_config,
                     capture_binding=frame.capture_binding,
                 )
-                prior_effects = prior_effects or frame.restored.prior_effects
-                prior_changed = frame.restored.prior_state_changing
+                # already known before the loop: see above
             loop_result = AgentToolLoop(
                 **run_budget.loop_kwargs(started_monotonic=started_monotonic)
             ).run(
@@ -1188,10 +1214,13 @@ class AutoPresetRunner:
                     file_effects_complete=frame.file_effects.complete,
                     deadline_seconds=frame.budgets.max_runtime_seconds,
                     postconditions_declared=len(frame.bound_postconditions),
-                    prior_state_changing=_executed_state_changing(
+                    prior_state_changing=prior_changed
+                    or _executed_state_changing(
                         exc.continuation.executed, self.parent.tool_registry
                     ),
-                    prior_tool_failure=_has_failed_tool_call(exc.continuation.executed),
+                    prior_tool_failure=_has_failed_tool_call(exc.continuation.executed)
+                    or bool(frame.restored and frame.restored.prior_tool_failure),
+                    arguments_schema=_declared_schema(self.parent.tool_registry, exc.request.tool),
                 )
             self._paused_runs[run_id_value] = _PausedRun(frame, exc.continuation)
             state["approval"] = {
@@ -1273,25 +1302,13 @@ class AutoPresetRunner:
         ran in) and otherwise re-enters ``_execute_frame`` — the same runtime the
         live path uses — with a frame rebuilt from those facts.
         """
-        if (
-            binding.run.scope.principal_id != self.parent.user_id
-            or binding.run.scope.session_id != self.parent.session_id
-        ):
-            raise AutoContinuationUnavailable("auto_continuation_unavailable")
-        try:
-            state = read_durable_pause(
-                binding,
-                run_id=binding.run.task_run_id,
-                current_policy=self.parent._run_spec().policy,
-            )
-            if state is None:
-                raise DurablePauseRefused("auto_continuation_unavailable")
-            restored = restore_pause(state)
-            run_root = self._restored_run_root(restored)
-            _claim_pause(binding, state.continuation, restored)
-        except DurablePauseRefused as exc:
-            raise AutoContinuationUnavailable(exc.code) from exc
+        restored, state, run_root = self.prove_durable_pause(binding.store, binding.run)
+        _claim_pause(binding, state, restored)
         budgets = _resolve_auto_budgets()
+        if restored.deadline_seconds is not None:
+            # The run's runtime budget is the one it started with; a restart does
+            # not hand it a fresh allowance from today's configuration.
+            budgets = replace(budgets, max_runtime_seconds=restored.deadline_seconds)
         state_dict = _restored_state(restored, run_root, budgets)
         frame = _RunFrame(
             run_id=restored.run_id,
@@ -1332,6 +1349,35 @@ class AutoPresetRunner:
         )
         self._set_state(state_dict)
         return self._execute_frame(frame, cancellation_token=cancellation_token)
+
+    def prove_durable_pause(
+        self, store: object, run: TaskRun
+    ) -> tuple[RestoredPause, RunOperatingState, Path]:
+        """Prove a pause from durable facts, writing nothing.
+
+        The caller proves first and transitions the run afterwards, so a refusal
+        (policy mismatch, a moved workspace, a withheld subject) leaves the run's
+        state, version and history untouched.
+        """
+        if (
+            run.scope.principal_id != self.parent.user_id
+            or run.scope.session_id != self.parent.session_id
+        ):
+            raise AutoContinuationUnavailable("auto_continuation_unavailable")
+        source = _PauseSource(store=store, run=run)
+        try:
+            state = read_durable_pause(
+                source,  # type: ignore[arg-type]
+                run_id=run.task_run_id,
+                current_policy=self.parent._run_spec().policy,
+            )
+            if state is None:
+                raise DurablePauseRefused("auto_continuation_unavailable")
+            restored = restore_pause(state)
+            run_root = self._restored_run_root(restored)
+        except DurablePauseRefused as exc:
+            raise AutoContinuationUnavailable(exc.code) from exc
+        return restored, state, run_root
 
     def _restored_run_root(self, restored: RestoredPause) -> Path:
         """The root the run actually ran in, or a refusal if it moved.
@@ -1689,6 +1735,12 @@ def _browser_postcondition_result(
         (item.call.name, dict(item.call.arguments), item.result) for item in loop_result.tool_calls
     ]
     return VerifierRuntime().verify_browser_postconditions(calls)
+
+
+def _declared_schema(registry: ToolRegistry, tool: str) -> dict[str, JSONValue] | None:
+    """The argument schema the tool itself declares, or ``None`` when unknown."""
+    descriptor = registry.get_descriptor(tool)
+    return descriptor.parameters_schema if descriptor is not None else None
 
 
 def _executed_state_changing(executed: list[ExecutedToolCall], registry: ToolRegistry) -> bool:

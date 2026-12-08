@@ -260,7 +260,7 @@ def test_a_corrupt_pause_is_refused_in_the_restarted_process(tmp_path: Path) -> 
     assert completed.returncode == 0, completed.stderr[-4000:]
     payload = json.loads(completed.stdout.strip().splitlines()[-1])
     assert payload["ok"] is False
-    assert "run_state_corrupt" in payload["error"]
+    assert "resume_version_unsupported" in payload["error"]
     assert not marker.exists()
 
 
@@ -315,7 +315,7 @@ def test_a_recovered_run_without_a_pausable_record_is_not_replayed(tmp_path: Pat
     assert completed.returncode == 0, completed.stderr[-4000:]
     payload = json.loads(completed.stdout.strip().splitlines()[-1])
     assert payload["ok"] is False
-    assert "approval_continuation_unavailable" in payload["error"]
+    assert "resume_subject_unavailable" in payload["error"]
     assert not marker.exists()
     restarted = TaskRunStore(store.path)
     assert restarted.get(scope, run_id).state is RunState.RECOVERY_REQUIRED

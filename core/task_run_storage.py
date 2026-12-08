@@ -1261,6 +1261,49 @@ class TaskRunStore:
     ) -> int:
         return self._append_run_state(scope, task_run_id, "continuation", continuation.to_payload())
 
+    def claim_pause(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        expected_version: int,
+        continuation: RunContinuationState,
+    ) -> bool:
+        """Append the claimed pause only if it is still the record just read.
+
+        A resume must never start twice: two processes that read the same pause
+        both try to claim it, and exactly one wins. The claim is a compare-and-
+        swap on the record's own revision inside one transaction, so a loser
+        writes nothing and refuses before dispatching.
+        """
+        text = canonical_json(continuation.to_payload())
+        if len(text.encode("utf-8")) > MAX_RUN_STATE_PAYLOAD_BYTES:
+            raise RunStateCorruptError(f"запись RunState больше {MAX_RUN_STATE_PAYLOAD_BYTES} байт")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._owned_row(conn, scope, task_run_id)
+            current = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM run_state_records "
+                "WHERE task_run_id = ? AND kind = 'continuation'",
+                (task_run_id,),
+            ).fetchone()[0]
+            if int(current) != expected_version:
+                return False
+            conn.execute(
+                "INSERT INTO run_state_records "
+                "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+                "VALUES (?, 'continuation', ?, ?, ?, ?, ?)",
+                (
+                    task_run_id,
+                    int(current) + 1,
+                    RUN_STATE_SCHEMA_VERSION,
+                    text,
+                    sha256_hex(text),
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+            return True
+
     def record_postconditions(
         self, scope: RunScope, task_run_id: str, records: Sequence[RunPostconditionRecord]
     ) -> int:
@@ -1385,7 +1428,11 @@ class TaskRunStore:
             if kind == "policy":
                 state = replace(state, policy=RunPolicyState.from_payload(payload))
             elif kind == "continuation":
-                state = replace(state, continuation=RunContinuationState.from_payload(payload))
+                state = replace(
+                    state,
+                    continuation=RunContinuationState.from_payload(payload),
+                    continuation_version=int(row["version"]),
+                )
             elif kind == "postconditions":
                 state = replace(
                     state,

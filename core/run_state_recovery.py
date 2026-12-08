@@ -15,7 +15,11 @@ from typing import TYPE_CHECKING, cast
 
 from core.approval_policy import ApprovalCategory, ApprovalPrompt, ApprovalRequest
 from core.run_contract import run_policy_state
-from shared.task_run import RunOperatingState, RunStateCorruptError
+from shared.task_run import (
+    CONTINUATION_SCHEMA_VERSION,
+    RunOperatingState,
+    RunStateCorruptError,
+)
 
 if TYPE_CHECKING:
     from core.run_contract import RunPolicy
@@ -121,6 +125,10 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
     continuation: RunContinuationState | None = state.continuation
     if continuation is None:
         raise DurablePauseRefused("auto_continuation_unavailable")
+    if continuation.schema_version != CONTINUATION_SCHEMA_VERSION or continuation.history_only:
+        # A record from the version that kept references only is history: it can
+        # describe the run but cannot name an operation to dispatch.
+        raise DurablePauseRefused("resume_version_unsupported")
     if continuation.goal is None or continuation.run_id is None:
         raise DurablePauseRefused("auto_continuation_unavailable")
     if len(state.postconditions) < continuation.postconditions_declared:

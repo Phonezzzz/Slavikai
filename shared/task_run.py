@@ -429,9 +429,15 @@ class RunContinuationState:
     prior_state_changing: bool = False
     prior_tool_failure: bool = False
     paused_call: PausedCallFacts | None = None
+    # A record from the version that kept references only. It is read as history
+    # (policy, outcome, the run's own past) and never replayed as a pause.
+    history_only: bool = False
 
     def __post_init__(self) -> None:
-        if self.schema_version != CONTINUATION_SCHEMA_VERSION:
+        if self.schema_version == 1:
+            if not self.history_only:  # pragma: no cover - defensive
+                raise RunStateCorruptError("continuation: v1 читается только как история")
+        elif self.schema_version != CONTINUATION_SCHEMA_VERSION:
             raise RunStateCorruptError("continuation.schema_version: неизвестная версия")
         if type(self.next_step) is not int or self.next_step < 0:
             raise RunStateCorruptError("continuation.next_step: ожидалось целое >= 0")
@@ -521,13 +527,34 @@ class RunContinuationState:
 
     @classmethod
     def from_payload(cls, payload: object) -> RunContinuationState:
+        if isinstance(payload, dict) and payload.get("schema_version") == 1:
+            # v1 kept references only. It stays readable as history — the policy
+            # and outcome of a terminal run must not become unreadable — but it
+            # holds no pending operation, so it is never replayed as a pause.
+            v1 = _record_mapping(
+                payload,
+                "continuation",
+                {
+                    "schema_version",
+                    "pending_subject",
+                    "operation_ids",
+                    "observation_ids",
+                    "next_step",
+                },
+            )
+            return cls(
+                schema_version=1,
+                pending_subject=None,
+                operation_ids=_record_ids(v1["operation_ids"], "continuation.operation_ids"),
+                observation_ids=_record_ids(v1["observation_ids"], "continuation.observation_ids"),
+                next_step=v1["next_step"] if type(v1["next_step"]) is int else -1,
+                history_only=True,
+            )
         if not isinstance(payload, dict) or payload.get("schema_version") != (
             CONTINUATION_SCHEMA_VERSION
         ):
-            # A v1 record kept references only and cannot be replayed: refused,
-            # never read as a continuation that has nothing to do.
             raise RunStateCorruptError(
-                "continuation: запись не версии 2 — восстановление невозможно (fail-closed)"
+                "continuation: неизвестная версия записи — читать её нельзя (fail-closed)"
             )
         data = _record_mapping(
             payload,
@@ -585,10 +612,21 @@ class RunContinuationState:
         if raw_criterion is not None and not isinstance(raw_criterion, str):
             raise RunStateCorruptError("continuation.verifier_criterion_sha256: ожидалась строка")
         flags: dict[str, bool] = {}
-        for key in ("prior_effects", "repo_verification_required", "verifier_criterion_rejected"):
-            if type(data[key]) is not bool:
+        for key in (
+            "prior_effects",
+            "repo_verification_required",
+            "verifier_criterion_rejected",
+            # These three decide whether a pause may continue: a damaged value is
+            # a refusal, never a quiet default in either direction.
+            "claimed",
+            "file_effects_complete",
+            "prior_state_changing",
+            "prior_tool_failure",
+        ):
+            flag = data[key]
+            if type(flag) is not bool:
                 raise RunStateCorruptError(f"continuation.{key}: ожидалось bool")
-            flags[key] = bool(data[key])
+            flags[key] = flag
         budgets: dict[str, int | None] = {}
         for key in ("max_tool_calls", "max_model_tokens"):
             limit_value = data[key]
@@ -618,7 +656,7 @@ class RunContinuationState:
             repo_verification_required=flags["repo_verification_required"],
             verifier_criterion_rejected=flags["verifier_criterion_rejected"],
             tool_calls_used=data["tool_calls_used"] if type(data["tool_calls_used"]) is int else -1,
-            claimed=data["claimed"] if type(data["claimed"]) is bool else False,
+            claimed=flags["claimed"],
             pending_calls_remaining=data["pending_calls_remaining"]
             if type(data["pending_calls_remaining"]) is int
             else -1,
@@ -626,21 +664,15 @@ class RunContinuationState:
             if type(data["max_files_touched"]) is int
             else None,
             touched_paths=_record_ids(data["touched_paths"], "continuation.touched_paths"),
-            file_effects_complete=data["file_effects_complete"]
-            if type(data["file_effects_complete"]) is bool
-            else True,
+            file_effects_complete=flags["file_effects_complete"],
             deadline_seconds=data["deadline_seconds"]
             if type(data["deadline_seconds"]) is int
             else None,
             postconditions_declared=data["postconditions_declared"]
             if type(data["postconditions_declared"]) is int
             else -1,
-            prior_state_changing=data["prior_state_changing"]
-            if type(data["prior_state_changing"]) is bool
-            else False,
-            prior_tool_failure=data["prior_tool_failure"]
-            if type(data["prior_tool_failure"]) is bool
-            else False,
+            prior_state_changing=flags["prior_state_changing"],
+            prior_tool_failure=flags["prior_tool_failure"],
             paused_call=None if paused_call is None else PausedCallFacts.from_payload(paused_call),
         )
 
@@ -847,6 +879,9 @@ class RunOperatingState:
 
     policy: RunPolicyState | None = None
     continuation: RunContinuationState | None = None
+    # Version of the continuation record that was read: a claim is a compare-and-
+    # swap on exactly this revision, so two processes cannot both claim a pause.
+    continuation_version: int = 0
     postconditions: tuple[RunPostconditionRecord, ...] = ()
     approvals: tuple[RunApprovalState, ...] = ()
     processes: tuple[RunProcessRef, ...] = ()

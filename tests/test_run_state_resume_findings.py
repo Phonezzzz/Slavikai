@@ -1,0 +1,368 @@
+"""E05-T05 review findings: the resume path is atomic, prove-first and durable.
+
+Each test here pins one reviewed finding: a claim is a compare-and-swap, a
+refusal writes nothing, a second pause keeps the facts the first restart proved,
+a record stores only a trusted argument projection, a valid v1 record stays
+readable history, an invalid boolean is corruption, and an unknown tool is never
+treated as read-only.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from core.approval_policy import ApprovalRequired
+from core.auto_preset import (
+    AutoContinuationUnavailable,
+    AutoPresetRunner,
+    _executed_state_changing,
+)
+from core.task_run_storage import TaskRunStore
+from core.tool_loop import ExecutedToolCall
+from llm.brain_base import Brain
+from llm.types import LLMResult, LLMUsage, ToolCall
+from shared.models import ToolResult
+from shared.task_run import (
+    CONTINUATION_SCHEMA_VERSION,
+    RunContinuationState,
+    RunState,
+    RunStateCorruptError,
+    canonical_json,
+)
+from shared.tool_capture import CaptureBinding
+from tests.test_run_state_product_path import PauseBrain, _agent, _durable_run
+from tests.test_run_state_recovery import _pause, _register_counter
+from tests.test_run_state_restart_process import _run_worker
+
+
+def _continuation_version(store: TaskRunStore, scope: object, run_id: str) -> int:
+    return store.run_state(scope, run_id).continuation_version
+
+
+def _records(store: TaskRunStore) -> int:
+    with sqlite3.connect(store.path) as conn:
+        return conn.execute("SELECT COUNT(*) FROM run_state_records").fetchone()[0]
+
+
+# Finding 1: a claim is one atomic transition on the revision that was read.
+
+
+def test_only_one_claim_of_the_same_pause_wins(tmp_path: Path) -> None:
+    agent_obj, store, binding, scope, _preset, _executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    claimed = replace(state.continuation, claimed=True, paused_call=None)
+
+    first = store.claim_pause(
+        scope,
+        run_id,
+        expected_version=state.continuation_version,
+        continuation=claimed,
+    )
+    second = store.claim_pause(
+        scope,
+        run_id,
+        expected_version=state.continuation_version,
+        continuation=claimed,
+    )
+
+    assert (first, second) == (True, False)
+    # Exactly one claim was appended: the loser wrote nothing.
+    after = store.run_state(scope, run_id)
+    assert after.continuation is not None and after.continuation.claimed is True
+    assert after.continuation_version == state.continuation_version + 1
+
+
+def test_a_claim_on_a_stale_revision_writes_nothing(tmp_path: Path) -> None:
+    agent_obj, store, binding, scope, _preset, _executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    before = (_continuation_version(store, scope, run_id), _records(store))
+
+    won = store.claim_pause(
+        scope,
+        run_id,
+        expected_version=state.continuation_version - 1,
+        continuation=replace(state.continuation, claimed=True),
+    )
+
+    assert won is False
+    assert (_continuation_version(store, scope, run_id), _records(store)) == before
+
+
+def test_a_concurrent_resume_dispatches_the_pending_call_once(tmp_path: Path) -> None:
+    """Two processes that both read the pause must not both run it."""
+    agent_obj, store, binding, scope, _preset, _executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    claimed = replace(state.continuation, claimed=True, paused_call=None)
+
+    outcomes = [
+        store.claim_pause(
+            scope, run_id, expected_version=state.continuation_version, continuation=claimed
+        )
+        for _ in range(2)
+    ]
+
+    assert outcomes.count(True) == 1
+    with pytest.raises(AutoContinuationUnavailable, match="resume_already_claimed"):
+        AutoPresetRunner(agent_obj, workspace_root=tmp_path).resume_durable(
+            type(binding)(TaskRunStore(store.path), binding.run)
+        )
+
+
+# Finding 2: a refused resume leaves state, version and history exactly as read.
+
+
+def test_a_policy_mismatch_writes_no_transition_and_no_history(tmp_path: Path) -> None:
+    agent_obj, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    before = (
+        store.get(scope, run_id).state,
+        _continuation_version(store, scope, run_id),
+        _records(store),
+    )
+    assert executed == []
+
+    # The restarted process sees a moved run: the recorded policy no longer matches.
+    completed, marker = _run_worker(tmp_path, store.path, run_id, "policy")
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert payload["ok"] is False and "policy_mismatch" in payload["error"]
+    assert not marker.exists()
+
+    after = (
+        store.get(scope, run_id).state,
+        _continuation_version(store, scope, run_id),
+        _records(store),
+    )
+    assert after == before
+    assert store.get(scope, run_id).state is RunState.RECOVERY_REQUIRED or after[0] == before[0]
+
+
+# Finding 3: a second pause does not forget what the first restart proved.
+
+
+def test_a_second_pause_keeps_the_first_failed_call(tmp_path: Path) -> None:
+    class _FailThenAskAgain(Brain):
+        supports_native_tools = True
+
+        def generate(self, messages, config=None, tools=None):
+            del config, tools
+            tool_messages = [m for m in messages if m.role == "tool"]
+            if not tool_messages:
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="read",
+                    tool_calls=[ToolCall(id="bad-1", name="pending_failing", arguments={})],
+                )
+            if len(tool_messages) == 1:
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="ask",
+                    tool_calls=[ToolCall(id="net-1", name="pending_network", arguments={})],
+                )
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="ask again",
+                tool_calls=[ToolCall(id="net-2", name="pending_network", arguments={})],
+            )
+
+    agent = _agent(tmp_path, _FailThenAskAgain())
+    executed = _register_counter(agent)
+    agent.tool_registry.register(
+        "pending_failing",
+        lambda request: ToolResult.failure("boom"),
+        enabled=True,
+        capability="read",
+        risk_classes=[],
+        description="Always fails",
+        parameters_schema={"type": "object"},
+    )
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("touch the network", capture_binding=binding)
+    run_id = binding.run.task_run_id
+    first = store.run_state(scope, run_id)
+    assert first.continuation is not None
+    assert first.continuation.prior_tool_failure is True
+
+    fresh = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        fresh.resume_durable(type(binding)(store, store.get(scope, run_id)))
+
+    second = store.run_state(scope, run_id)
+    assert second.continuation is not None
+    assert second.continuation.prior_tool_failure is True
+    assert second.continuation.claimed is False
+    assert executed == ["pending_network"]
+
+
+# Finding 4: only a trusted projection of the call is stored, never the prompt.
+
+
+def _pause_with_call(
+    tmp_path: Path, *, arguments: dict[str, object], properties: dict[str, object] | None = None
+):
+    """A real pause whose pending call carries these arguments."""
+
+    class _ArgBrain(Brain):
+        supports_native_tools = True
+
+        def generate(self, messages, config=None, tools=None):
+            del config, tools
+            if messages[-1].role == "tool":
+                return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="batch",
+                tool_calls=[ToolCall(id="net-1", name="pending_network", arguments=arguments)],
+            )
+
+    agent = _agent(tmp_path, _ArgBrain())
+    executed: list[str] = []
+    agent.tool_registry.register(
+        "pending_network",
+        lambda request: executed.append(request.name) or ToolResult.success({"output": "ok"}),
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={
+            "type": "object",
+            **({"properties": properties} if properties is not None else {}),
+        },
+    )
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("touch the network", capture_binding=binding)
+    assert executed == []
+    return agent, store, binding, scope, executed
+
+
+def test_only_schema_declared_scalars_are_stored_and_replayed(tmp_path: Path) -> None:
+    agent, store, binding, scope, executed = _pause_with_call(
+        tmp_path,
+        arguments={"path": "notes/today.txt"},
+        properties={"path": {"type": "string"}},
+    )
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.continuation.paused_call is not None
+    call = state.continuation.paused_call
+    assert call.request_json == json.dumps(
+        {"name": "pending_network", "args": {"path": "notes/today.txt"}}, sort_keys=True
+    )
+    # The free-text prompt is rebuilt from typed facts, not stored.
+    assert (call.prompt_what, call.prompt_why, call.prompt_risk) == ("", "", "")
+    assert call.required_categories == ("NETWORK_RISK",)
+    assert "notes/today.txt" not in call.prompt_what
+
+    fresh = AutoPresetRunner(agent, workspace_root=tmp_path)
+    fresh.resume_durable(CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id)))
+
+    assert executed == ["pending_network"]
+
+
+def test_an_undeclared_argument_withholds_the_subject(tmp_path: Path) -> None:
+    agent, store, binding, scope, executed = _pause_with_call(
+        tmp_path,
+        arguments={"content": "secret file body"},
+        properties={"path": {"type": "string"}},
+    )
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.continuation.paused_call is not None
+    assert state.continuation.paused_call.request_json is None
+    assert "secret file body" not in canonical_json(state.continuation.to_payload())
+
+    with pytest.raises(AutoContinuationUnavailable, match="resume_subject_unavailable"):
+        AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
+            CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id))
+        )
+    assert executed == []
+
+
+# Finding 5: a valid v1 record is history, readable but never replayed.
+
+
+def test_a_valid_v1_record_is_read_as_history(tmp_path: Path) -> None:
+    agent_obj, store, binding, scope, _preset, _executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    payload = canonical_json(
+        {
+            "schema_version": CONTINUATION_SCHEMA_VERSION - 1,
+            "pending_subject": None,
+            "operation_ids": [],
+            "observation_ids": [],
+            "next_step": 0,
+        }
+    )
+    with sqlite3.connect(store.path) as conn, conn:
+        from hashlib import sha256
+
+        conn.execute(
+            "INSERT INTO run_state_records"
+            " (task_run_id, kind, version, schema_version, payload, payload_sha256, created_at)"
+            " VALUES (?, 'continuation',"
+            " (SELECT COALESCE(MAX(version), 0) + 1 FROM run_state_records"
+            "  WHERE task_run_id = ? AND kind = 'continuation'), 1, ?, ?,"
+            " '2026-12-08T00:00:00Z')",
+            (run_id, run_id, payload, sha256(payload.encode("utf-8")).hexdigest()),
+        )
+
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    assert state.continuation.history_only is True
+    assert state.policy is not None
+
+    from core.run_state_recovery import restore_pause
+
+    with pytest.raises(Exception, match="resume_version_unsupported"):
+        restore_pause(state)
+
+
+# Finding 6: an invalid boolean is corruption, never a substituted default.
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("claimed", "false"), ("file_effects_complete", 1), ("prior_state_changing", "yes")],
+)
+def test_an_invalid_boolean_in_a_pause_is_corrupt(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    agent_obj, store, binding, scope, _preset, _executed = _pause(tmp_path)
+    state = store.run_state(scope, binding.run.task_run_id)
+    assert state.continuation is not None
+    payload = state.continuation.to_payload()
+    # A damaged record: the field says something that is not a boolean at all.
+    payload[field] = value
+
+    with pytest.raises(RunStateCorruptError):
+        RunContinuationState.from_payload(payload)
+
+
+# Finding 8: an unknown tool is never read-only; §9.2 facts come from a real run.
+
+
+def test_an_unknown_tool_is_treated_as_state_changing(tmp_path: Path) -> None:
+    agent = _agent(tmp_path, PauseBrain())
+    executed = [
+        ExecutedToolCall(
+            call=ToolCall(id="x-1", name="not_registered_anywhere", arguments={}),
+            result=ToolResult.success({"output": "ok"}),
+        )
+    ]
+
+    assert _executed_state_changing(executed, agent.tool_registry) is True
