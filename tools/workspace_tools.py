@@ -2357,6 +2357,14 @@ class RunCodeTool:
                 )
             except ToolCaptureFault:
                 raise
+            except WorkspaceUnavailable:
+                # E04-T03 §6/§9: the isolated runner refuses before any
+                # process exists (missing staging pool, invalid script,
+                # stale binding). That is a definite unavailability, not an
+                # unknown outcome — reporting it as
+                # ``workspace_transport_unknown`` would demand an
+                # environment review for work that never started.
+                return sandbox_execution_failure()
             except Exception:  # noqa: BLE001
                 logging.getLogger("SlavikAI.Workspace").exception(
                     "isolated Python outcome unavailable"

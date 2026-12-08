@@ -6,7 +6,9 @@ from pathlib import Path
 import tools.terminal_tool as terminal_tool_module
 import tools.workspace_tools as workspace_tools_module
 from config.shell_config import ShellConfig
+from core.managed_workspace import ManagedWorkspace
 from shared.models import ToolRequest
+from shared.workspace_binding import WorkspaceUnavailable
 from tools.workspace_tools import (
     MAX_TREE_ENTRIES,
     WORKSPACE_ROOT,
@@ -180,6 +182,40 @@ def test_workspace_scripts_are_unavailable_without_isolation(tmp_path: Path) -> 
     assert result_timeout.meta["reason_code"] == "sandbox_execution_unavailable"
 
     shutil.rmtree(scripts_dir, ignore_errors=True)
+
+
+def test_run_code_reports_a_typed_refusal_when_the_executor_refuses(tmp_path: Path) -> None:
+    """E04-T03 §6/§9: a definite ``WorkspaceUnavailable`` raised before any
+    process exists is a typed unavailability, not an unknown outcome that
+    asks for an environment review (``workspace_transport_unknown``)."""
+    scripts_dir = WORKSPACE_ROOT / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    script = scripts_dir / "refused.py"
+    script.write_text("print('hi')\n", encoding="utf-8")
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+
+    class RefusingBackend:
+        def execute_python(self, *args: object, **kwargs: object) -> object:
+            raise WorkspaceUnavailable("bounded staging environment unavailable")
+
+    try:
+        result = RunCodeTool(timeout=2, backend=RefusingBackend()).handle(
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/refused.py"},
+                workspace_binding=binding,
+            )
+        )
+        assert not result.ok
+        assert result.meta["reason_code"] == "sandbox_execution_unavailable"
+        assert result.meta["execution_started"] is False
+        assert "execution_review_required" not in result.meta
+    finally:
+        shutil.rmtree(scripts_dir, ignore_errors=True)
 
 
 def test_run_code_rejects_symlink_escape(tmp_path: Path) -> None:
