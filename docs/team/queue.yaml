@@ -1,5 +1,5 @@
 version: 2
-revision: 29
+revision: 30
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -213,7 +213,7 @@ tickets:
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
   stream: D
-  status: ready
+  status: needs_refinement
   priority: 32
   depends_on: []
   worktree: null
@@ -223,21 +223,29 @@ tickets:
   refinement: docs/refinement/E05-T04.md
   evidence: null
   claim: null
-  blocker: null
+  blocker:
+    reason: 'Пакет §9.2/§9.3/§10 требует работающего resume как приёмку T04, а DEC-E05-T04-ARCH-001 §12
+      относит replay/resume к T05 (T04 — только сохранение и чтение валидной записи после рестарта без
+      выполнения эффектов), approval recovery — к T06. Подтверждено DOT и Muse (Slack 2026-12-07 21:47–22:16);
+      Muse claim не берёт. Дополнительно note/§8 повторяют ошибку: ребро E05-T03 снято в rev 19 (PR #238,
+      c81f503), а не в rev 20 (f1bfd38).'
+    gate: 'правка пакета: §§9–10 приведены к §12 решения ARCH-001 (хранение/чтение ≠ resume), §8 и note
+      исправлены на rev 19 c81f503, подтверждены RunOutcome/D1 для выбранного среза; docs-PR влит в main'
+    unblock: Buffy публикует docs-PR с исправлением §§9–10 и §8, подтверждает RunOutcome/D1; после merge
+      — штатный edit status=ready (blocker=none), затем claim Muse
+    owner: buffy
   audit:
     state: none
     report: null
-  note: 'Пакет полон и синхронизирован с DEC-E05-T04-DEP-001 (ребро E05-T03 снято, rev 20 f1bfd38) и DEC-E05-T04-ARCH-001
-    Q1-Q4 (PR #242 MERGED 38378dd): один durable authority в TaskRunStore, версионированный bounded continuation
-    record без pickle/секретов, retention по storage contract без нового GC, policy hash по canonical
-    JSON RunPolicy с fail-closed mismatch. Зависимости сверены по пакету §8: depends_on пуст, E05-T01
-    DONE, потребители — E05-T05/T06/T07; порядок ROADMAP шага 4 (T09; E05-T04; E04-T03; E07-T02) не ставит
-    T04 после T03. READY выставлен штатной операцией edit (DEC-GOV-QUEUE-01-001 Q3, PR #247, main 5d6c3ac0);
-    конкретный scope сверяется при старте по пакету. Заголовок записи «T04–T06 после принятия T02/T03»
-    — устаревшая формулировка ROADMAP, решению DEP-001 не соответствует и остаётся как есть: title не
-    входит в whitelist edit Q3, его правка требует отдельного решения TD.'
+  note: 'Ранее READY выставлен штатным edit (rev 26/28) при несогласованных критериях — откат обоснован:
+    DOT и Muse подтвердили расхождение §§9–10 с DEC-E05-T04-ARCH-001 §12 (resume/replay — T05, approvals
+    — T06). Пакет docs/refinement/E05-T04.md на main e5085252: §9.2/§9.3/§10 integration требуют работающего
+    resume; §8 и note ошибочно относят снятие ребра E05-T03 к rev 20 f1bfd38 — фактически rev 19 c81f503
+    (PR #238). Действия: Buffy правит §§9–10 и §8, подтверждает RunOutcome/D1 для среза хранения/чтения;
+    READY восстанавливается штатным edit только после merge правки. Заголовок записи не меняется (title
+    вне whitelist Q3).'
   updated_by: buffy
-  updated_at: '2026-12-07T22:47:46.553670+00:00'
+  updated_at: '2026-12-08T00:22:30.506039+00:00'
 - id: E04-T03
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
