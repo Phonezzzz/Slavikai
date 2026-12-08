@@ -1288,9 +1288,15 @@ def test_owner_order_checks_the_repository_being_written(
     assert "repos/origin/repo" not in calls
 
 
+def test_mention_accepts_a_trailing_slash(tmp_path: Path) -> None:
+    assert queue._mentioned(f"{tmp_path}/", str(tmp_path))
+    assert not queue._mentioned(f"{tmp_path}-other", str(tmp_path))
+
+
 def test_github_slug_parsing() -> None:
     assert queue._github_slug("https://github.com/o/r.git") == "o/r"
     assert queue._github_slug("git@github.com:o/r.git") == "o/r"
+    assert queue._github_slug("ssh://git@github.com:22/o/r.git") == "o/r"
     assert queue._github_slug("/tmp/bare/repo") is None
 
 

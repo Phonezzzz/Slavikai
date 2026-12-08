@@ -1268,13 +1268,14 @@ def _mentioned(body: str, item: str) -> bool:
     # подчёркивание, точка и слэш тоже считаются частью слова: иначе
     # "Slavikai-integration" подтверждало бы дерево "Slavikai", а "integration"
     # внутри "integration-only" — имя дерева.
-    pattern = rf"(?<![0-9A-Za-z._/~-]){re.escape(item)}(?![0-9A-Za-z._/~-])"
+    # Закрывающий слэш — обычная запись каталога, а не другой предмет.
+    pattern = rf"(?<![0-9A-Za-z._/~-]){re.escape(item)}/?(?![0-9A-Za-z._/~-])"
     return re.search(pattern, body, re.IGNORECASE) is not None
 
 
 def _github_slug(url: str) -> str | None:
     """owner/repo из GitHub-URL; None для локального пути или иного хоста."""
-    match = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url.strip())
+    match = re.search(r"github\.com(?::\d+)?[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url.strip())
     if not match:
         return None
     return f"{match.group(1)}/{match.group(2)}"
@@ -1310,7 +1311,7 @@ def _tree_spellings(root: Path, path: Path) -> tuple[str, ...]:
         for line in (_git_or_none(root, "worktree", "list", "--porcelain") or "").splitlines()
         if line.startswith("worktree ")
     ]
-    same_name = [item for item in listed if item.name == resolved.name]
+    same_name = [item for item in listed if item.resolve().name == resolved.name]
     if len(same_name) == 1:
         spellings.append(resolved.name)
     return tuple(spellings)
