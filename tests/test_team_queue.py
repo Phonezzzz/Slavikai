@@ -977,7 +977,11 @@ def test_worktrees_registers_existing_integration_tree(
 ) -> None:
     data = _queue_data([_ticket("T1", epic="E05", stream="D")])
     stand = _stand(tmp_path, data)
-    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+    _order_fixture(
+        tmp_path,
+        monkeypatch,
+        body=f"[QUEUE-WORKTREES] integration-only tree {stand.work} (purpose integration)",
+    )
     result = _cli(
         stand,
         "worktrees",
@@ -997,6 +1001,7 @@ def test_worktrees_registers_existing_integration_tree(
     assert entry["purpose"] == "integration"
     assert entry["approved"] is True
     assert fresh["worktrees_order"]["marker"] == "[QUEUE-WORKTREES]"
+    assert fresh["worktrees_order"]["source"] == "fixture"
     assert fresh["revision"] == data["revision"] + 1
     with pytest.raises(queue.QueueError, match="integration-only"):
         queue.claim_plan(fresh, "T1", "W3", "pr-x", SHA_A, "muse", stand.work)
@@ -1007,7 +1012,12 @@ def test_worktrees_rejects_unregistered_path(
 ) -> None:
     data = _queue_data([_ticket("T1", epic="E05", stream="D")])
     stand = _stand(tmp_path, data)
-    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+    _order_fixture(
+        tmp_path,
+        monkeypatch,
+        body="[QUEUE-WORKTREES] integration-only tree /tmp/definitely-not-a-worktree "
+        "(purpose integration)",
+    )
     result = _cli(
         stand,
         "worktrees",
@@ -1052,7 +1062,11 @@ def test_worktrees_requires_a_new_owner_order_each_time(
 ) -> None:
     data = _queue_data([_ticket("T1", epic="E05", stream="D")])
     stand = _stand(tmp_path, data)
-    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+    _order_fixture(
+        tmp_path,
+        monkeypatch,
+        body=f"[QUEUE-WORKTREES] integration-only tree {stand.work} (purpose integration)",
+    )
     order = "https://github.com/o/r/issues/1#issuecomment-7"
     first = _cli(
         stand,
@@ -1092,3 +1106,53 @@ def test_edit_cli_strips_whitespace_around_values(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     fresh, _commit = _remote_queue(stand)
     assert queue._ticket(fresh, "T1").status == "ready"
+
+
+def test_edit_rejects_roles_that_do_not_own_the_queue() -> None:
+    data = _queue_data([_ticket("T1", status="needs_refinement", note="n")])
+    for author in ("muse", "dot", "td"):
+        with pytest.raises(queue.QueueError, match="очередь ведёт PM/BA"):
+            queue.edit_plan(data, "T1", {"note": "x"}, author)
+    for author in ("buffy", "owner"):
+        assert (
+            queue.edit_plan(data, "T1", {"note": "x"}, author)["revision"] == data["revision"] + 1
+        )
+
+
+def test_owner_order_must_name_the_registered_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _queue_data([_ticket("T1", epic="E05", stream="D")])
+    stand = _stand(tmp_path, data)
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration-only tree")
+    result = _cli(
+        stand,
+        "worktrees",
+        "--name",
+        "W3",
+        "--path",
+        str(stand.work),
+        "--by",
+        "buffy",
+        "--order",
+        "https://github.com/o/r/issues/1#issuecomment-11",
+    )
+    assert result.returncode != 0
+    assert "не называет" in result.stderr
+    fresh, _commit = _remote_queue(stand)
+    assert "W3" not in fresh["worktrees"]
+
+
+def test_order_fixture_cannot_write_the_live_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _order_fixture(tmp_path, monkeypatch, body="[QUEUE-WORKTREES] integration tree")
+    with pytest.raises(queue.OwnerOrderError, match="недопустим для живой очереди"):
+        queue.verify_owner_order(
+            tmp_path,
+            "https://github.com/o/r/issues/1#issuecomment-12",
+            "worktrees",
+            mentions=(),
+            ref=queue.DEFAULT_REF,
+            remote=queue.DEFAULT_REMOTE,
+        )

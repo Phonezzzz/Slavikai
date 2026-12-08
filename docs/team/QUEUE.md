@@ -203,11 +203,17 @@ python scripts/team/queue.py worktrees --name Slavikai-integration \
   `worktree`, `branch`, `pr`, `merged_sha`; занятые (`in_progress`/`in_review`) и `done` записи
   не редактируются, старт/review/done остаются за `claim`/`review`/`close`. `blocker` задаётся
   JSON-объектом (`reason`/`gate`/`unblock`/`owner`), снимается значением `none`.
+  `edit` выполняет владелец очереди — PM/BA (`buffy`) или Owner (`owner`); `muse`, `dot` и `td`
+  меняют записи только через `claim`/`review`/`close`, а не `edit` (`TEAM.md`, Q3).
 - `add` требует уникальный `id`, `title`, существующие `epic`/`stream`, `priority` и `note`;
   создаёт `needs_refinement` без claim, READY, PR и worktree. Новый epic — решение Owner.
 - `worktrees` регистрирует только дерево с `purpose: integration`, путь обязан присутствовать в
   `git worktree list`, физические деревья не создаются. Изменение `worktrees` требует
   проверенного `worktrees_order` (маркер `[QUEUE-WORKTREES]`, автор — Owner, через GitHub).
+  Распоряжение обязано **называть конкретный путь и purpose** регистрируемого дерева: общее
+  разрешение не открывает последующие регистрации. Тестовый источник
+  `SLAVIK_QUEUE_ORDER_FIXTURE` недопустим при записи в живую очередь (живой `origin` +
+  `governance/queue`), а поле `source` честно фиксирует происхождение распоряжения.
   Implementation-claim в integration-дереве отклоняется.
 
 ## 9. Проверки: где и когда

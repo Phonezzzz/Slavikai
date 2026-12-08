@@ -48,6 +48,8 @@ STATUSES = (
 ACTIVE = ("in_progress", "in_review")
 WORKTREE_PURPOSES = ("implementation", "integration")
 WRITERS = ("buffy", "muse", "dot", "td", "owner")
+# DEC-GOV-QUEUE-01-001 Q3: очередь ведёт PM/BA; Owner действует распоряжением, не edit.
+QUEUE_AUTHORS = ("buffy", "owner")
 SHA1 = re.compile(r"^[0-9a-f]{40}$")
 SCOPE_MARKER = re.compile(r"<!--\s*queue-scope:\s*([^>]*?)\s*-->")
 OWNER_ORDER = {
@@ -1049,8 +1051,11 @@ def edit_plan(
     """Штатная правка незанятой non-DONE записи (DEC-GOV-QUEUE-01-001 Q3)."""
     _require_active(data, "edit")
     errors: list[str] = []
-    if author not in WRITERS:
-        errors.append(f"edit: by вне списка {', '.join(WRITERS)}")
+    if author not in QUEUE_AUTHORS:
+        errors.append(
+            f"edit: очередь ведёт PM/BA ({', '.join(QUEUE_AUTHORS)}); роли muse/dot/td "
+            "меняют записи через claim/review/close, а не edit (TEAM.md, DEC-GOV-QUEUE-01-001 Q3)"
+        )
     ticket = _ticket(data, ticket_id)
     unknown = sorted(set(changes) - set(EDITABLE_FIELDS))
     if unknown:
@@ -1376,28 +1381,58 @@ def _nested(payload: Mapping[str, Any], key: str, sub: str) -> str:
     return ""
 
 
-def verify_owner_order(root: Path, url: str, action: str) -> dict[str, str]:
-    """Проверяет распоряжение Owner по GitHub-источнику, а не по updated_by."""
+def verify_owner_order(
+    root: Path,
+    url: str,
+    action: str,
+    *,
+    mentions: tuple[str, ...] = (),
+    ref: str = DEFAULT_REF,
+    remote: str = DEFAULT_REMOTE,
+) -> dict[str, str]:
+    """Проверяет распоряжение Owner по GitHub-источнику, а не по updated_by.
+
+    ``mentions`` привязывает распоряжение к конкретному предмету (дереву и его
+    назначению): текст распоряжения обязан называть их явно, иначе одно общее
+    распоряжение открывало бы любую последующую регистрацию.
+
+    ``SLAVIK_QUEUE_ORDER_FIXTURE`` существует только для тестов: запись в живую
+    очередь с тестового источника отклоняется, а поле ``source`` честно
+    фиксирует, откуда прочитано распоряжение.
+    """
     marker = OWNER_ORDER[action]
     fixture = os.environ.get("SLAVIK_QUEUE_ORDER_FIXTURE")
+    if fixture and ref == DEFAULT_REF and remote == DEFAULT_REMOTE:
+        raise OwnerOrderError(
+            "распоряжение Owner читается только из GitHub: тестовый источник "
+            "(SLAVIK_QUEUE_ORDER_FIXTURE) недопустим для живой очереди"
+        )
     if fixture:
         payload = _mapping(json.loads(Path(fixture).read_text(encoding="utf-8")), fixture)
         owner = str(payload.get("repo_owner", ""))
+        source = "fixture"
     else:
         owner = str(_gh_api(root, f"repos/{repo_slug(root)}").get("owner", {}).get("login", ""))
         payload = _gh_api(root, url)
+        source = "github"
     author = str(payload.get("author") or _nested(payload, "user", "login"))
     body = str(payload.get("body") or "")
     if not owner or author != owner:
         raise OwnerOrderError(f"распоряжение {action} должен подтвердить Owner, а не {author!r}")
     if marker not in body:
         raise OwnerOrderError(f"в распоряжении {action} нет маркера {marker}")
+    missing = [item for item in mentions if item and item not in body]
+    if missing:
+        raise OwnerOrderError(
+            f"распоряжение {action} не называет {', '.join(repr(item) for item in missing)}; "
+            "распоряжение должно указывать конкретный предмет, а не общее разрешение"
+        )
     return {
         "url": url,
         "author": author,
         "marker": marker,
         "verified_at": _now(),
-        "source": "github",
+        "source": source,
     }
 
 
@@ -1726,7 +1761,14 @@ def main(argv: list[str] | None = None) -> int:
                     "worktrees: нужен --order со ссылкой на распоряжение Owner "
                     "с маркером [QUEUE-WORKTREES]"
                 )
-            order = verify_owner_order(root, args.order, "worktrees")
+            order = verify_owner_order(
+                root,
+                args.order,
+                "worktrees",
+                mentions=(str(args.path), args.purpose),
+                ref=args.ref,
+                remote=args.remote,
+            )
             new_data = register_worktree_plan(
                 data,
                 args.name,
@@ -1757,7 +1799,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.order:
                 raise QueueError("mode: нужен --order со ссылкой на распоряжение Owner")
             action = "pause" if args.pause else "resume"
-            order = verify_owner_order(root, args.order, action)
+            order = verify_owner_order(root, args.order, action, ref=args.ref, remote=args.remote)
             mode = "paused" if args.pause else "active"
             new_data = set_mode_plan(data, mode, order, args.reason)
             new_commit = commit_queue(
