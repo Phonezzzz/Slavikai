@@ -1424,3 +1424,125 @@ def test_collect_bounds_the_attached_run_and_names_the_timeout_outcome():
     assert result.returncode is not None
     assert process.poll() is not None
     assert elapsed < 30
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "settlement_failure",
+        "publish_failure",
+        "budget_cleanup",
+        "release_cleanup",
+        "no_publish_release",
+    ],
+)
+def test_every_retention_branch_records_the_stage(tmp_path, monkeypatch, caplog, cause):
+    """Класс удержания: ни одна ветка не остаётся без служебной записи.
+
+    Матрица отказов покрывает удержание до процесса; здесь — удержание после
+    исполнения, где контейнер уже удалён, а слот всё равно занят: сбой
+    ``mark_settled``, сбой публикации, отказ освободить бюджетный stage, сбой
+    ``release``/``release_unpublished``. Каждая ветка обязана оставить запись
+    со ссылкой на stage, иначе слот невозможно найти.
+    """
+    import os
+
+    from core.managed_workspace import ManagedWorkspace, WorkspaceStage
+    from core.rootless_podman import PreparedPythonContainer
+    from shared.workspace_binding import WorkspaceFileBudgetExceeded, WorkspaceUnavailable
+
+    owner, binding, profile, pool, executor = _python_execution_case(tmp_path, monkeypatch)
+
+    def create(self, bounded, script):
+        return PreparedPythonContainer(
+            "synthetic-cid", "synthetic-own", bounded, script, "revision"
+        )
+
+    class FinishedProcess:
+        """Attached CLI, который сразу завершился с кодом 0."""
+
+        def __init__(self):
+            out_r, out_w = os.pipe()
+            err_r, err_w = os.pipe()
+            os.close(out_w)
+            os.close(err_w)
+            self.stdout = os.fdopen(out_r, "rb", buffering=0)
+            self.stderr = os.fdopen(err_r, "rb", buffering=0)
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            return None
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
+    monkeypatch.setattr(RootlessPodmanProfile, "verify_created", lambda *args: None)
+    monkeypatch.setattr(RootlessPodmanProfile, "remove_owned", lambda *args: True)
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "finished_exit",
+        lambda self, prepared, cli_returncode: 0,
+    )
+    monkeypatch.setattr("subprocess.Popen", lambda *args, **kwargs: FinishedProcess())
+
+    def refuse(*args, **kwargs):
+        raise WorkspaceUnavailable("synthetic retention fault")
+
+    if cause == "settlement_failure":
+        monkeypatch.setattr(WorkspaceStage, "mark_settled", refuse)
+    elif cause == "publish_failure":
+        monkeypatch.setattr(ManagedWorkspace, "publish_bounded", refuse)
+    elif cause == "budget_cleanup":
+        monkeypatch.setattr(
+            ManagedWorkspace,
+            "publish_bounded",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                WorkspaceFileBudgetExceeded("synthetic budget denial")
+            ),
+        )
+        pool.discard_budget_rejected = refuse
+        monkeypatch.setattr(
+            ManagedWorkspace,
+            "publish_bounded",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                WorkspaceFileBudgetExceeded("synthetic budget denial")
+            ),
+        )
+    elif cause == "release_cleanup":
+        pool.release = refuse
+    elif cause == "no_publish_release":
+        pool.release_unpublished = refuse
+
+    with caplog.at_level("WARNING", logger="core.workspace_python_execution"):
+        if cause == "no_publish_release":
+            outcome = executor._runner()._execute_isolated(  # noqa: SLF001
+                binding,
+                timeout=3,
+                capture=None,
+                admit=lambda snapshot, bounded: create(profile, bounded, "script.py"),
+                publish=False,
+            )
+        else:
+            outcome = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert pool.bounded is not None
+    stage_root = str(pool.bounded.stage.root)
+    records = [
+        record.getMessage()
+        for record in caplog.records
+        if "Retained workspace stage" in record.getMessage()
+    ]
+    assert any(stage_root in message for message in records), records
+    assert pool.allocations, "a retained stage must keep its slot"
+    if cause in {"release_cleanup", "no_publish_release"}:
+        # Освобождение не удалось после исполнения: результат есть, но слот
+        # удержан — это cleanup_warning, а не «опубликовано/удержано».
+        assert outcome.cleanup_warning
+        assert outcome.retained_stage is not None
+    else:
+        assert outcome.publication == "retained"
+        assert outcome.retained_stage is not None

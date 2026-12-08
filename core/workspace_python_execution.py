@@ -276,6 +276,26 @@ class _IsolatedRunner:
             return False
         return True
 
+    def _record_retention(
+        self,
+        stage: WorkspaceStage,
+        operation: str | None,
+        container_id: str | None,
+    ) -> None:
+        """Единственная служебная запись удержания stage.
+
+        Формат один для всех веток: stage, имя операции, известный ID контейнера
+        (DOT FINDING на #263). ``None`` в identity означает, что контейнер уже
+        удалён; слот при этом всё равно удержан, и без ссылки на stage его нельзя
+        найти. Запись идёт только в служебный журнал, не в ответ модели.
+        """
+        logger.warning(
+            "Retained workspace stage %s is bound to container %s (id=%s)",
+            stage.root,
+            operation,
+            container_id,
+        )
+
     def _execute_isolated(
         self,
         binding: WorkspaceBinding,
@@ -327,12 +347,7 @@ class _IsolatedRunner:
                     retained_operation = exc.operation
                     retained_container = exc.container_id
                     if retained_operation is not None or retained_container is not None:
-                        logger.warning(
-                            "Retained workspace stage %s is bound to container %s (id=%s)",
-                            stage.root,
-                            retained_operation,
-                            retained_container,
-                        )
+                        self._record_retention(stage, retained_operation, retained_container)
                 elif not self._release_unstarted_stage(bounded):
                     refusal_publication, retained_stage = "retained", stage.root
             return WorkspacePythonOutcome(
@@ -417,21 +432,6 @@ class _IsolatedRunner:
                 removed = self.profile.remove_owned(prepared)
             except Exception:
                 logger.exception("Isolated workspace container settlement failed")
-            if not removed:
-                # Единственная точка доверенной записи привязки удержанного
-                # stage к контейнеру (DOT P2 на #262, Codex P2 на #263). Она не
-                # зависит от кода отказа и от того, какой lane (Python или
-                # command) вызвал runner: ни один потребитель не должен
-                # восстанавливать привязку из outcome-фильтров. Формат записи
-                # один на все ветки удержания — stage, имя операции, известный ID
-                # (DOT FINDING на #263): без ссылки на stage запись не связывает
-                # слот с контейнером.
-                logger.warning(
-                    "Retained workspace stage %s is bound to container %s (id=%s)",
-                    prepared.stage.root,
-                    prepared.name,
-                    prepared.container_id,
-                )
             # E04-T03 §6: a refusal that never ran a process — a failed spawn or
             # a pre-launch admission fault (verify/check_stage/check_current/
             # capture.begin) — leaves a staged snapshot of an environment
@@ -447,6 +447,11 @@ class _IsolatedRunner:
                 and not release_unstarted
                 and (not removed or reason is not None or child_exit is None)
             ):
+                self._record_retention(
+                    stage,
+                    None if removed else prepared.name,
+                    None if removed else prepared.container_id,
+                )
                 stage.mark_unknown()
         if fault is not None:
             # E04-T03 §6: исключение capture не описывается outcome, поэтому
@@ -458,6 +463,11 @@ class _IsolatedRunner:
                     stage.mark_unknown()
                 except WorkspaceUnavailable:
                     pass
+                self._record_retention(
+                    stage,
+                    None if removed else prepared.name,
+                    None if removed else prepared.container_id,
+                )
             raise fault
         if release_unstarted:
             # E04-T03 §6: the container is gone and no process ever ran, so
@@ -533,6 +543,11 @@ class _IsolatedRunner:
             # escape as a bare refusal — the phase is "started, outcome
             # unknown", never "never started". The tool layer must not
             # infer the phase from the exception type.
+            self._record_retention(
+                stage,
+                None if removed else prepared.name,
+                None if removed else prepared.container_id,
+            )
             return WorkspacePythonOutcome(
                 "unknown",
                 attached.stdout,
@@ -552,6 +567,11 @@ class _IsolatedRunner:
                 pool.check_stage(bounded)
                 pool.release_unpublished(bounded)
             except (OSError, WorkspaceUnavailable):
+                self._record_retention(
+                    stage,
+                    None if removed else prepared.name,
+                    None if removed else prepared.container_id,
+                )
                 return WorkspacePythonOutcome(
                     "finished",
                     attached.stdout,
@@ -622,6 +642,11 @@ class _IsolatedRunner:
             try:
                 pool.discard_budget_rejected(bounded)
             except (OSError, WorkspaceUnavailable):
+                self._record_retention(
+                    stage,
+                    None if removed else prepared.name,
+                    None if removed else prepared.container_id,
+                )
                 return WorkspacePythonOutcome(
                     "unavailable",
                     attached.stdout,
@@ -643,6 +668,11 @@ class _IsolatedRunner:
                 "none",
             )
         except (OSError, WorkspaceUnavailable) as exc:
+            self._record_retention(
+                stage,
+                None if removed else prepared.name,
+                None if removed else prepared.container_id,
+            )
             return WorkspacePythonOutcome(
                 "conflict" if isinstance(exc, WorkspaceConflict) else "unavailable",
                 attached.stdout,
@@ -660,6 +690,11 @@ class _IsolatedRunner:
                 raise WorkspaceUnavailable("retired host workspace cleanup unavailable")
             pool.release(bounded)
         except (OSError, WorkspaceUnavailable):
+            self._record_retention(
+                stage,
+                None if removed else prepared.name,
+                None if removed else prepared.container_id,
+            )
             return WorkspacePythonOutcome(
                 "finished",
                 attached.stdout,
