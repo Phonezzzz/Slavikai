@@ -444,3 +444,29 @@ def test_a_command_line_is_never_stored(tmp_path: Path) -> None:
             CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id))
         )
     assert executed == []
+
+
+def test_a_failed_claim_keeps_the_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    paused_run_id = agent.last_auto_state["run_id"]
+    original = store.claim_pause
+
+    def refuse(*args, **kwargs):
+        raise OSError("database is locked")
+
+    monkeypatch.setattr(store, "claim_pause", refuse)
+
+    with pytest.raises(AutoContinuationUnavailable, match="resume_pause_not_claimed"):
+        preset.resume(paused_run_id)
+    # Nothing ran, so the checkpoint must still be there for the next attempt.
+    assert paused_run_id in preset._paused_runs
+    assert executed == []
+
+    monkeypatch.setattr(store, "claim_pause", original)
+    preset.resume(paused_run_id)
+
+    assert executed == ["pending_network"]
+    state = store.run_state(scope, binding.run.task_run_id)
+    assert state.outcome is not None

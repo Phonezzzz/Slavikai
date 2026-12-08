@@ -1455,13 +1455,16 @@ class AutoPresetRunner:
         self.validate_resume(run_id)
         if cancellation_token is not None and cancellation_token.is_set():
             raise AutoContinuationUnavailable("auto_continuation_not_started")
-        paused = self._paused_runs.pop(run_id)
+        paused = self._paused_runs[run_id]
         pause_state = _durable_pause_of(paused.frame.capture_binding)
         if pause_state is not None:
             try:
                 _claim_pause(paused.frame.capture_binding, pause_state)  # type: ignore[arg-type]
             except DurablePauseRefused as exc:
+                # The checkpoint stays: a refused claim did not dispatch anything,
+                # so the same confirmation may still be resumed later.
                 raise AutoContinuationUnavailable(exc.code) from exc
+        self._paused_runs.pop(run_id)
         paused.frame.state["approval"] = None
         # The resumed frame still carries waiting_approval: publish
         # RUNNING before the loop starts so last_auto_state and the UI
