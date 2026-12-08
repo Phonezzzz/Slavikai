@@ -1143,6 +1143,31 @@ def test_owner_order_must_name_the_registered_tree(
     assert "W3" not in fresh["worktrees"]
 
 
+def test_owner_order_matching_ignores_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _queue_data([_ticket("T1", epic="E05", stream="D")])
+    stand = _stand(tmp_path, data)
+    _order_fixture(
+        tmp_path,
+        monkeypatch,
+        body=f"[QUEUE-WORKTREES] Integration-only tree {stand.work} (Purpose Integration)",
+    )
+    result = _cli(
+        stand,
+        "worktrees",
+        "--name",
+        "W7",
+        "--path",
+        str(stand.work),
+        "--by",
+        "buffy",
+        "--order",
+        "https://github.com/o/r/issues/1#issuecomment-13",
+    )
+    assert result.returncode == 0, result.stderr
+    fresh, _commit = _remote_queue(stand)
+    assert "W7" in fresh["worktrees"]
+
+
 def test_order_fixture_cannot_write_the_live_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

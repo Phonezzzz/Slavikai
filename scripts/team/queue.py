@@ -1421,7 +1421,10 @@ def verify_owner_order(
         raise OwnerOrderError(f"распоряжение {action} должен подтвердить Owner, а не {author!r}")
     if marker not in body:
         raise OwnerOrderError(f"в распоряжении {action} нет маркера {marker}")
-    missing = [item for item in mentions if item and item not in body]
+    # Сравнение без учёта регистра: Owner может написать "Integration" в тексте
+    # распоряжения, а purpose приходит в нижнем регистре.
+    haystack = body.casefold()
+    missing = [item for item in mentions if item and item.casefold() not in haystack]
     if missing:
         raise OwnerOrderError(
             f"распоряжение {action} не называет {', '.join(repr(item) for item in missing)}; "
@@ -1765,7 +1768,9 @@ def main(argv: list[str] | None = None) -> int:
                 root,
                 args.order,
                 "worktrees",
-                mentions=(str(args.path), args.purpose),
+                # Только полный путь: имя каталога не уникально (в этом
+                # репозитории уже есть два дерева с basename "Slavikai").
+                mentions=(str(args.path).rstrip("/"), args.purpose),
                 ref=args.ref,
                 remote=args.remote,
             )
