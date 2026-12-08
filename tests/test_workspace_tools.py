@@ -229,6 +229,90 @@ def test_run_code_reports_unknown_outcome_when_the_executor_phase_is_unestablish
     assert result.meta["execution_review_required"] is True
 
 
+def test_run_code_reports_a_retained_stage_on_a_prelaunch_refusal(tmp_path: Path) -> None:
+    """E04-T03 §6: a pre-launch refusal can still retain its staged snapshot.
+
+    That happens when the container removal or the stage release was not
+    confirmed, and a retained stage refuses every later run of the principal
+    ('principal has active or retained staging', core/rootless_staging.py:283).
+    The tool answered the bare ``sandbox_execution_failure()`` for this
+    outcome, so the model saw a clean refusal with no review flag while the
+    lane was in fact blocked.
+    """
+    from core.workspace_python_execution import WorkspacePythonOutcome
+
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "refused.py").write_text("print('hi')\n", encoding="utf-8")
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+
+    class RetainingBackend:
+        def execute_python(self, *args: object, **kwargs: object) -> object:
+            return WorkspacePythonOutcome(
+                "unavailable", b"", b"", None, False, "sandbox_execution_unavailable", "retained"
+            )
+
+    with workspace_root_context(workspace):
+        result = RunCodeTool(backend=RetainingBackend()).handle(
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/refused.py"},
+                workspace_binding=binding,
+            )
+        )
+
+    assert not result.ok
+    assert result.meta["execution_review_required"] is True
+    assert result.meta["publication"] == "retained"
+    assert result.meta["execution_started"] is False
+    assert "удержан" in (result.error or "")
+
+
+def test_run_code_flags_a_retained_stage_without_a_started_process(tmp_path: Path) -> None:
+    """E04-T03 §6: retention always spends the principal's staging slot.
+
+    ``execution_review_required`` used to require ``execution_started is not
+    False``, so an unstarted refusal that kept a retained stage told the model
+    that no review was needed while the next run could not be admitted.
+    """
+    from core.workspace_python_execution import WorkspacePythonOutcome
+
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "refused.py").write_text("print('hi')\n", encoding="utf-8")
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+
+    class RetainingBackend:
+        def execute_python(self, *args: object, **kwargs: object) -> object:
+            return WorkspacePythonOutcome(
+                "unavailable", b"", b"", None, False, "workspace_unavailable", "retained"
+            )
+
+    with workspace_root_context(workspace):
+        result = RunCodeTool(backend=RetainingBackend()).handle(
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/refused.py"},
+                workspace_binding=binding,
+            )
+        )
+
+    assert not result.ok
+    assert result.meta["execution_review_required"] is True
+    assert result.meta["publication"] == "retained"
+    assert result.meta["reason_code"] == "workspace_unavailable"
+
+
 def test_run_code_default_timeout_fits_the_isolated_executor_lane(tmp_path: Path) -> None:
     """E04-T03 §6: the model-facing ``workspace_run`` must not expire on an
     ordinary script.

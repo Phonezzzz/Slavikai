@@ -2417,6 +2417,23 @@ class RunCodeTool:
                     },
                 )
             if outcome.reason_code == "sandbox_execution_unavailable":
+                if outcome.publication == "retained":
+                    # E04-T03 §6: a pre-launch refusal still holds a retained
+                    # stage when the container removal or the stage release was
+                    # not confirmed, and a retained stage refuses every later
+                    # run of the principal ('principal has active or retained
+                    # staging', core/rootless_staging.py:283). Reporting the
+                    # bare "unavailable" here hid the blocked lane.
+                    return ToolResult.failure(
+                        "Запуск изолированного исполнения недоступен: staged snapshot "
+                        "удержан, требуется проверка среды перед новым запуском.",
+                        meta={
+                            "reason_code": outcome.reason_code,
+                            "execution_started": False,
+                            "execution_review_required": True,
+                            "publication": "retained",
+                        },
+                    )
                 return sandbox_execution_failure()
             # Только view; для admitted Auto raw observation уже committed в Store.
             receipt = outcome.capture_receipt
@@ -2466,15 +2483,20 @@ class RunCodeTool:
             if outcome.publication == "published" and outcome.changed_paths is not None:
                 # Only backend-verified publication evidence, never model/stdio text.
                 data["changed_paths"] = sorted(outcome.changed_paths)
+            # E04-T03 §6: a retained stage occupies the principal's only
+            # staging slot whether or not the process ever started, so the
+            # review flag must not depend on the phase. Only a clean release
+            # (publication "none") or a completed run needs no such review.
             review_required = (
                 outcome.state == "conflict"
                 or outcome.cleanup_warning
-                or (outcome.execution_started is not False and outcome.publication == "retained")
+                or outcome.publication == "retained"
             )
             meta: dict[str, JSONValue] = {
                 "execution_started": outcome.execution_started,
                 "execution_review_required": review_required,
                 "cleanup_warning": outcome.cleanup_warning,
+                "publication": outcome.publication,
             }
             if outcome.reason_code is not None:
                 meta["reason_code"] = outcome.reason_code
