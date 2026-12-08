@@ -3,14 +3,14 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 47
+**Режим:** ACTIVE · ревизия 48
 **Очередь сверена:** 2026-12-08 · buffy
 
 ### Активная работа (2)
 | Тикет | Статус | PR | Claim | Worktree | Что мешает |
 |---|---|---|---|---|---|
-| E05-T03 | in_progress | — | зарезервирован | Slavikai-verification | — |
-| E04-T03 | in_review | #255 | зарезервирован | Slavikai-workspace | — |
+| E05-T03 | in_progress | #253 | зарезервирован | Slavikai-verification | — |
+| E04-T03 | in_review | #263 | зарезервирован | Slavikai-workspace | — |
 
 ### Следующие (1)
 1. **E05-T04** — Verification/recovery: T04–T06 после принятия T02/T03

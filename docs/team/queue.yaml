@@ -1,5 +1,5 @@
 version: 2
-revision: 47
+revision: 48
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -119,7 +119,7 @@ tickets:
   depends_on: []
   worktree: Slavikai-verification
   branch: pr-e05-t03-desktop-channel-not-applicable
-  pr: null
+  pr: 253
   merged_sha: null
   refinement: docs/refinement/E05-T03.md
   evidence: null
@@ -137,8 +137,8 @@ tickets:
   note: 'Пакет синхронизирован с DEC-E05-T03-Q1-Q2-001 и влит: PR #235 MERGED, main bc70069. Refinement
     docs/refinement/E05-T03.md актуален, blocker null, depends_on пуст; READY восстановлен штатной validated
     операцией после исправления противоречий.'
-  updated_by: muse
-  updated_at: '2026-12-08T04:57:11.979805+00:00'
+  updated_by: buffy
+  updated_at: '2026-12-08T11:49:45.491728+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
@@ -254,25 +254,10 @@ tickets:
   depends_on: []
   worktree: Slavikai-workspace
   branch: pr-e04-t03-real-workspace-executor
-  pr: 255
+  pr: 263
   merged_sha: null
   refinement: docs/refinement/E04-T03.md
-  evidence: null
-  claim:
-    base_main: c0368a09f37de335ff66e98b489ad329b5c7f494
-    queue_revision: 43
-    worktree: Slavikai-workspace
-    branch: pr-e04-t03-real-workspace-executor
-    by: buffy
-    at: '2026-12-08T06:22:16.718389+00:00'
-  blocker: null
-  audit:
-    state: none
-    report: null
-  note: 'S1-S6 verified on merge SHA c0368a09 (main): tests/test_canonical_workspace.py + test_managed_workspace.py
-    + test_workspace_tools.py -> 223 passed. E04-T02 closed as done (PR #234 FF).
-
-    Срезы E04-T03, влитые в main (PR # — merge SHA — что закрыто); pr: 255 — первый из набора, не единственный:
+  evidence: 'Срезы E04-T03, влитые в main (PR — merge SHA — что закрыто); тикет не закрыт.
 
     #255 f72c4c74772b81cb87defa87c0c133b1b803aab5 python-guard: изолированный Python-путь
 
@@ -291,12 +276,24 @@ tickets:
     #262 06639ede3b548a83ae078b9a9db7eef6e81a50bf stage settlement: release_unstarted, admission unconfirmed,
     settlement на ToolCaptureFault
 
-    Тикет остаётся in_review: close не выполнялся, DONE не присвоен, S5 не принят.
-
     #263 520b3569c7420e1a98cea67e25df22df4fb03c22 retained binding + stop-cause wording (admission operation/container
-    id, class matrix, honest stop wording)'
+    id, class matrix)'
+  claim:
+    base_main: c0368a09f37de335ff66e98b489ad329b5c7f494
+    queue_revision: 43
+    worktree: Slavikai-workspace
+    branch: pr-e04-t03-real-workspace-executor
+    by: buffy
+    at: '2026-12-08T06:22:16.718389+00:00'
+  blocker: null
+  audit:
+    state: none
+    report: null
+  note: 'S1-S4, S6 verified on merge SHA c0368a09 (main): tests/test_canonical_workspace.py + test_managed_workspace.py
+    + test_workspace_tools.py -> 223 passed. S5 pending, приёмка DOT. E04-T02 closed as done (PR #234
+    FF).'
   updated_by: buffy
-  updated_at: '2026-12-08T11:44:24.415311+00:00'
+  updated_at: '2026-12-08T11:49:45.491728+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
