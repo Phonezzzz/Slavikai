@@ -18,6 +18,7 @@ def test_stale_workspace_refuses_before_any_engine_command(tmp_path, monkeypatch
     with owner.mutation(binding):
         (owner.root / "script.py").write_text("print('replacement')")
     profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "not-a-proof", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
     executor = RootlessPythonExecutor(
         profile, owner, WorkspaceLimits(1024, 4096, 20, 8), max_output_bytes=1024
     )
@@ -34,6 +35,39 @@ def test_stale_workspace_refuses_before_any_engine_command(tmp_path, monkeypatch
     assert result.execution_started is False
     assert result.exit_code is None
     assert result.stdout == result.stderr == b""
+    assert calls == []
+
+
+def test_unqualified_python_backend_refuses_before_capture_staging_or_engine(tmp_path, monkeypatch):
+    """E04-T03 §9 negative: without a qualified backend the Python path must
+    answer with the typed ``sandbox_execution_unavailable`` before capture
+    admission, staging or the engine — exactly like ``execute_command``."""
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    (owner.root / "script.py").write_text("print('original')")
+    binding = owner.bind(principal_id="alice", session_id="chat-a")
+    profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "not-a-proof", (), ())
+    executor = RootlessPythonExecutor(
+        profile, owner, WorkspaceLimits(1024, 4096, 20, 8), max_output_bytes=1024
+    )
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("an unqualified backend must not contact the engine")
+
+    monkeypatch.setattr("subprocess.run", forbidden)
+    monkeypatch.setattr("subprocess.Popen", forbidden)
+    monkeypatch.setattr(RootlessPythonExecutor, "_execute_python", forbidden)
+    result = executor.execute_python(binding, "script.py", timeout=3)
+    assert executor.is_available() is False
+    assert result.state == "unavailable"
+    assert result.reason_code == "sandbox_execution_unavailable"
+    assert result.execution_started is False
+    assert result.exit_code is None
+    assert result.stdout == result.stderr == b""
+    assert result.publication == "none"
     assert calls == []
 
 
@@ -54,6 +88,7 @@ def test_unexpected_engine_inspection_fault_cleans_own_container_without_publica
         environment_revision="synthetic-bounded-environment",
     )
     profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
     pool = RootlessStagePool(profile, StagingLimits(4096, 32, 2))
     # Только fault propagation/cleanup: OS staging и engine здесь заменены boundary stubs.
     monkeypatch.setattr(
@@ -130,6 +165,7 @@ def test_capture_intent_failure_prevents_start_and_cleans_prepared_container(
         owner.bind(principal_id="alice", session_id="chat"), environment_revision="environment"
     )
     profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
     pool = RootlessStagePool(profile, StagingLimits(4096, 32, 1))
     monkeypatch.setattr(
         RootlessStagePool, "execution_revision", property(lambda self: "environment")
@@ -223,6 +259,7 @@ def test_foreign_capture_binding_refuses_before_any_engine_command(
         reason_code="started",
     )
     profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "unqualified", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
     executor = RootlessPythonExecutor(profile, owner, WorkspaceLimits(1024, 4096, 20, 8), 1024)
 
     def forbidden(*args, **kwargs):
@@ -260,6 +297,7 @@ def test_capture_preserves_observed_child_exit_when_settlement_is_unknown(
         owner.bind(principal_id="alice", session_id="chat"), environment_revision="environment"
     )
     profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
     pool = RootlessStagePool(profile, StagingLimits(4096, 32, 1))
     monkeypatch.setattr(
         RootlessStagePool, "execution_revision", property(lambda self: "environment")
@@ -351,6 +389,7 @@ def test_executor_forwards_trusted_publication_file_budget(tmp_path, monkeypatch
     owner = ManagedWorkspace.create(parent, principal_id="alice")
     binding = owner.bind(principal_id="alice", session_id="chat")
     profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "not-a-proof", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
     executor = RootlessPythonExecutor(
         profile, owner, WorkspaceLimits(1024, 4096, 20, 8), max_output_bytes=1024
     )
@@ -397,6 +436,7 @@ def test_executor_file_budget_fences_staged_publication(
         owner.bind(principal_id="alice", session_id="chat"), environment_revision="env"
     )
     profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
     pool = RootlessStagePool(profile, StagingLimits(4096, 32, 1))
     monkeypatch.setattr(RootlessStagePool, "execution_revision", property(lambda self: "env"))
 
@@ -526,6 +566,7 @@ def test_directory_named_like_script_is_refused_before_stage_allocation(tmp_path
         environment_revision="env",
     )
     profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
     pool = RootlessStagePool(profile, StagingLimits(4096, 32, 1))
     monkeypatch.setattr(RootlessStagePool, "execution_revision", property(lambda self: "env"))
     prepared = []

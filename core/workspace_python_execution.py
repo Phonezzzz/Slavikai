@@ -528,6 +528,19 @@ class RootlessPythonExecutor:
             raise WorkspaceUnavailable("bounded staging environment unavailable")
         return pool.execution_revision
 
+    def is_available(self) -> bool:
+        """Квалификация backend без запуска процессов (E04-T03 §9).
+
+        Проверяется только профиль (rootless identity и digests
+        бинарей/конфига). Отсутствие staging pool — отдельный typed
+        отказ раннера, не признак нездорового backend.
+        """
+        try:
+            self.profile.check_current()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+        return True
+
     def execute_python(
         self,
         binding: WorkspaceBinding,
@@ -544,6 +557,19 @@ class RootlessPythonExecutor:
             or capture.binding.run.scope.session_id != binding.session_id
         ):
             raise ToolCaptureFault("workspace_capture_scope_mismatch")
+        if not self.is_available():
+            # E04-T03 §9 negative: unqualified backend answers before capture
+            # admission, staging and the engine — the same typed answer the
+            # command path gives (execute_command), not a post-spawn failure.
+            return WorkspacePythonOutcome(
+                "unavailable",
+                b"",
+                b"",
+                None,
+                False,
+                "sandbox_execution_unavailable",
+                "none",
+            )
         attempt = _CaptureAttempt(capture, script) if capture is not None else None
         outcome = self._execute_python(
             binding,
