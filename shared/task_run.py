@@ -606,7 +606,7 @@ class RunContinuationState:
             repo_verification_required=flags["repo_verification_required"],
             verifier_criterion_rejected=flags["verifier_criterion_rejected"],
             tool_calls_used=data["tool_calls_used"] if type(data["tool_calls_used"]) is int else -1,
-            claimed=data["claimed"] if type(data["claimed"]) is bool else None,
+            claimed=data["claimed"] if type(data["claimed"]) is bool else False,
             pending_calls_remaining=data["pending_calls_remaining"]
             if type(data["pending_calls_remaining"]) is int
             else -1,
@@ -616,7 +616,7 @@ class RunContinuationState:
             touched_paths=_record_ids(data["touched_paths"], "continuation.touched_paths"),
             file_effects_complete=data["file_effects_complete"]
             if type(data["file_effects_complete"]) is bool
-            else None,
+            else True,
             deadline_seconds=data["deadline_seconds"]
             if type(data["deadline_seconds"]) is int
             else None,

@@ -349,8 +349,11 @@ def _claim_pause(
     if continuation is None:  # pragma: no cover - restore_pause guarantees one
         raise DurablePauseRefused("auto_continuation_unavailable")
     claimed = replace(continuation, claimed=True, paused_call=None)
+    writer = getattr(binding.store, "record_continuation", None)
+    if writer is None:  # pragma: no cover - the durable store always writes one
+        raise DurablePauseRefused("resume_pause_not_claimed")
     try:
-        binding.store.record_continuation(binding.run.scope, binding.run.task_run_id, claimed)
+        writer(binding.run.scope, binding.run.task_run_id, claimed)
     except Exception as exc:
         raise DurablePauseRefused("resume_pause_not_claimed") from exc
 
