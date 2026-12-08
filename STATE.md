@@ -3,7 +3,7 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 37
+**Режим:** ACTIVE · ревизия 38
 **Очередь сверена:** 2026-12-08 · buffy
 
 ### Активная работа (1)
@@ -25,7 +25,7 @@
   - Снять: TD публикует план reconcile (условия, evidence-формат, проверка validator/check); затем отдельный implementation-PR добавляет операцию со своим тестом, не расширяя обычную таблицу переходов
   - Решает: td
 - **E05-T02** — Принят как срез; остальной scope требует пакета и проверки зависимостей.
-- **E04-T03** — Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6 в PR #234 (HEAD d052057, CI x2 success): security escape rename/delete закрыт в a541b454 (pinned fds, 14 тестов, negative control на 34bf4f7), обход overwrite=false через симлинк закрыт в d052057 (guard после readlink, 2 теста, проверено запуском). Открыты 8 тредов, из них содержательны четыре пункта blocker. READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready требует операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
+- **E04-T03** — Пакет полон (PR #222, main a3640d1; PR #236 MERGED 2b7d538). Срез S1-S6 в PR #234: HEAD 171dbb6f, CI x2 SUCCESS. Закрыто ранее: security escape rename/delete (a541b454, pinned fds), обход overwrite=false через симлинк (d052057, guard после readlink), search budget/dotdot/O_PATH parents/O_NOFOLLOW (346f1fd5), ограничение перебора каталога до сортировки (171dbb6f, DOT finding workspace_tools.py:2118-2122). Открыто на 2026-12-08 07:25Z: gate-review Gemini 6234469016 на 171dbb6f дал один medium — os.O_PATH используется напрямую (tools/workspace_tools.py:588/606/947) без fallback уровня модуля; на macOS атрибута нет -> AttributeError при заявленной поддержке Linux/macOS (README.md:23, docs/for-humans/DEPLOYMENT.md:7), тогда как принятый в пакете принцип (§15) — вне Linux отказ, а не деградация, и тот же класс уже закрыт для CDLL(None) (:199-211, ENOSYS). Buffy выложил требование (комментарий 7506356962); merge не начат. READY не выставлен: DEC-E04-T03-DEP-001/DEP-002; после merge #234 — прогон S1-S6 на merge-SHA, затем снятие blocker штатным edit.
   - Блокер: HEAD d052057: CI x2 success, независимый review на этом SHA есть (Gemini 21:42); exclusive-обход закрыт и проверен запуском (FileExistsError, цель не создана), тред :368 снят. Остаются открытыми по коду: P1 _normalize_rel_parts снимает '..' до разрешения ссылок (read и write расходятся на a/link/../note.txt); поиск без лимита по каталогам — MAX_TREE_DIRS=800 объявлен, но SearchFilesTool его не использует, files_searched считает только разрешённые файлы (:1798/:1807/:1831/:1860, security-тег, chat-exposed read без approval); запись требует чтения родителя (:301); описание §12.14 не учитывает resolve() в DeleteFileTool
   - Гейт: новый HEAD, закрывающий пункты 1-4 в коде (+регрессионные тесты), CI x2 и один независимый review на нём; затем make git-check и fast-forward merge
   - Снять: Muse закрывает четыре пункта; после merge прогнать S1-S6 на merge-SHA, затем снять blocker и ready операцией edit (GOV-QUEUE-01 §12 Q3)
