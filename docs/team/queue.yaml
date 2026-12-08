@@ -1,5 +1,5 @@
 version: 2
-revision: 52
+revision: 53
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -219,16 +219,22 @@ tickets:
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
   stream: D
-  status: ready
+  status: in_progress
   priority: 32
   depends_on: []
-  worktree: null
-  branch: null
+  worktree: Slavikai-verification
+  branch: pr-e05-t04-persisted-run-state
   pr: null
   merged_sha: null
   refinement: docs/refinement/E05-T04.md
   evidence: null
-  claim: null
+  claim:
+    base_main: a06227aaaff756e7ce0784151276b714e67bf4e4
+    queue_revision: 52
+    worktree: Slavikai-verification
+    branch: pr-e05-t04-persisted-run-state
+    by: buffy
+    at: '2026-12-08T13:02:03.226951+00:00'
   blocker: null
   audit:
     state: none
@@ -241,7 +247,7 @@ tickets:
     BLOCKED не подставляется. READY восстановлен штатным edit после merge правки; worktree Slavikai-verification
     свободен, claim — за Muse. Заголовок записи не меняется (title вне whitelist Q3).'
   updated_by: buffy
-  updated_at: '2026-12-08T00:44:16.403981+00:00'
+  updated_at: '2026-12-08T13:02:03.227134+00:00'
 - id: E04-T03
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
