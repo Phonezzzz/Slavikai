@@ -3,7 +3,7 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 33
+**Режим:** ACTIVE · ревизия 34
 **Очередь сверена:** 2026-12-08 · buffy
 
 ### Активная работа (1)
@@ -11,19 +11,23 @@
 |---|---|---|---|---|---|
 | E04-T02 | in_review | #234 | зарезервирован | Slavikai-workspace | — |
 
-### Следующие (2)
-1. **E05-T03** — Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты
-2. **E05-T04** — Verification/recovery: T04–T06 после принятия T02/T03
+### Следующие (1)
+1. **E05-T04** — Verification/recovery: T04–T06 после принятия T02/T03
 
 ### Блокеры (1)
 - **E03-T10** — HEAD 732c238: CI x2 SUCCESS, независимый review на этом SHA есть (Gemini 00:19Z) с двумя high-finding в host_bridge/daemon.py: :848 ветка has_profiles при stop_run() is None не пишет поле desktop и effect.desktop_stopped (расходится с no-profiles веткой, где «нечего останавливать» = stopped: True); :980 host.desktop.health отказывает desktop_unavailable при недоступном observe, хотя health — диагностика блокеров. Greptile :793 и :2428 — часть выбора TTL (TD request 7500761541, вариант B закрывает оба) и в текущий fix-pass не входят. Гейт: новый HEAD, закрывающий :848 и :980 кодом с регрессионными тестами, затем CI x2 и один независимый review на точном опубликованном SHA, make git-check, fast-forward. Отдельно и до merge: решение TD по TTL (7500761541) и закрытие :793/:2428 выбранным вариантом. Гейты распоряжения Owner 7490302299 остаются обязательными и зелёным CI не заменяются: Gate 2 (session-split, post-grant revalidation, indicator до первого эффекта, закрытие сессии на всех исходах, fail-closed), Gate 3 (единая политика публикации кадра, доказанный capture scope), PD-002, A14 — live только после свежего согласия Owner. Снять: Muse закрывает :848 и :980; TD выбирает вариант TTL, после чего Muse закрывает :793/:2428 тем же механизмом; затем review на зелёном HEAD и интеграция. Решает: muse.
 
-### Ожидают пакета или решения (6)
+### Ожидают пакета или решения (7)
 - **GOV-QUEUE-01** — Узкая governance maintenance задача по DEC-GOV-QUEUE-01-001 Q1. Доведено и влито: Q3/Q4/worktrees — PR #247 MERGED (main 5d6c3ac0): validated edit/add/worktrees со штатным CAS, whitelist Q3, add в needs_refinement Q4, owner-order worktrees с маркером [QUEUE-WORKTREES]; Q5 — PR #248 MERGED (main e5085252): исторический обход rev5→6 зафиксирован в docs/team/QUEUE.md §13 как факт (оба перехода blocked→done и in_review→needs_refinement недопустимы таблицей и сейчас), без легализации. Q7 reconcile-merge контракт относит к отдельному плану и требует минимальных нужных операций, поэтому в этом тикете не реализуется — см. blocker. Pause/claim/close guards и ALLOWED_TRANSITIONS не расширялись.
   - Блокер: Q7 reconcile-merge по DEC-GOV-QUEUE-01-001 выполняется отдельным планом: нужен trusted GitHub MERGED/base main, точный merge SHA, ancestor текущего main, объявленный scope против доставленного с проверяемым durable evidence. Сейчас нет ни застрявшего тикета, которому нужен reconcile, ни утверждённого плана на него; контракт требует сначала минимальные реально нужные операции
   - Гейт: утверждённый TD план reconcile-merge с проверкой ancestor и durable evidence
   - Снять: TD публикует план reconcile (условия, evidence-формат, проверка validator/check); затем отдельный implementation-PR добавляет операцию со своим тестом, не расширяя обычную таблицу переходов
   - Решает: td
+- **E05-T03** — Пакет синхронизирован с DEC-E05-T03-Q1-Q2-001 и влит: PR #235 MERGED, main bc70069. Refinement docs/refinement/E05-T03.md актуален, blocker null, depends_on пуст; READY восстановлен штатной validated операцией после исправления противоречий.
+  - Блокер: Muse подтвердила по коду на main: §9 Negative 1 пакета всё ещё требует, чтобы `NOT_APPLICABLE` не подменялся PASSED в `report_verification_result`, тогда как решение TD (PR #233 comment 7490082840) и correction rev20 п.2 прямо допускают legacy PASSED для полного DONE при NOT_APPLICABLE, если интерфейс не заявляет о проверенном эффекте. Расхождение не снято, claim не берётся
+  - Гейт: однострочная правка §9 Negative 1 в docs/refinement/E05-T03.md под решение TD, CI, независимый review, fast-forward merge
+  - Снять: Buffy публикует docs-fix, после merge — штатный edit status=ready (blocker=none); Muse берёт claim в Slavikai-verification
+  - Решает: buffy
 - **E05-T02** — Принят как срез; остальной scope требует пакета и проверки зависимостей.
 - **E04-T03** — Пакет полон (PR #222, main a3640d1; решения TD применены, PR #236 MERGED 2b7d538). Срез S1-S6 в PR #234 (HEAD d052057, CI x2 success): security escape rename/delete закрыт в a541b454 (pinned fds, 14 тестов, negative control на 34bf4f7), обход overwrite=false через симлинк закрыт в d052057 (guard после readlink, 2 теста, проверено запуском). Открыты 8 тредов, из них содержательны четыре пункта blocker. READY не выставлен (DEC-E04-T03-DEP-001/DEP-002); ready требует операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
   - Блокер: HEAD d052057: CI x2 success, независимый review на этом SHA есть (Gemini 21:42); exclusive-обход закрыт и проверен запуском (FileExistsError, цель не создана), тред :368 снят. Остаются открытыми по коду: P1 _normalize_rel_parts снимает '..' до разрешения ссылок (read и write расходятся на a/link/../note.txt); поиск без лимита по каталогам — MAX_TREE_DIRS=800 объявлен, но SearchFilesTool его не использует, files_searched считает только разрешённые файлы (:1798/:1807/:1831/:1860, security-тег, chat-exposed read без approval); запись требует чтения родителя (:301); описание §12.14 не учитывает resolve() в DeleteFileTool
@@ -38,4 +42,4 @@
 - **E04-T04** — Полный пакет опубликован (PR #223, main 23f2eae): состояния health, is_available, открытые вопросы, acceptance и тесты восстановлены. depends_on E04-T03 остаётся needs_refinement. Перевод в ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
 - **E04-T05** — Полный пакет опубликован (PR #223, main 23f2eae): контракт poll/log/kill, стабильный ID, персистенция, правило «исчезнувший процесс не живой», acceptance и тесты; решения TD Q2-Q7 зафиксированы в §12.1. depends_on E04-T03/E04-T04 остаются needs_refinement. Перевод в ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
 
-Всего тикетов: 11 · ready: 2 · in_review: 1 · blocked: 1 · needs_refinement: 5 · paused: 1 · done: 1
+Всего тикетов: 11 · ready: 1 · in_review: 1 · blocked: 1 · needs_refinement: 6 · paused: 1 · done: 1

@@ -1,5 +1,5 @@
 version: 2
-revision: 33
+revision: 34
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -113,7 +113,7 @@ tickets:
   title: 'Verification/recovery slices: T-A (#215) и T-D (#217) merged, D1 и остальные срезы не закрыты'
   epic: E05
   stream: D
-  status: ready
+  status: needs_refinement
   priority: 12
   depends_on: []
   worktree: null
@@ -123,7 +123,16 @@ tickets:
   refinement: docs/refinement/E05-T03.md
   evidence: 'T-D slice merged: PR #217 at 4b6dff054bf3e8135fc1f74d14185545ac9f7b14'
   claim: null
-  blocker: null
+  blocker:
+    reason: 'Muse подтвердила по коду на main: §9 Negative 1 пакета всё ещё требует, чтобы `NOT_APPLICABLE`
+      не подменялся PASSED в `report_verification_result`, тогда как решение TD (PR #233 comment 7490082840)
+      и correction rev20 п.2 прямо допускают legacy PASSED для полного DONE при NOT_APPLICABLE, если интерфейс
+      не заявляет о проверенном эффекте. Расхождение не снято, claim не берётся.'
+    gate: однострочная правка §9 Negative 1 в docs/refinement/E05-T03.md под решение TD, CI, независимый
+      review, fast-forward merge
+    unblock: Buffy публикует docs-fix, после merge — штатный edit status=ready (blocker=none); Muse берёт
+      claim в Slavikai-verification
+    owner: buffy
   audit:
     state: none
     report: null
@@ -131,7 +140,7 @@ tickets:
     docs/refinement/E05-T03.md актуален, blocker null, depends_on пуст; READY восстановлен штатной validated
     операцией после исправления противоречий.'
   updated_by: buffy
-  updated_at: '2026-12-07T18:23:48.536084+00:00'
+  updated_at: '2026-12-08T01:04:16.835446+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
