@@ -56,7 +56,11 @@ class WorkspacePythonOutcome:
     publication: Literal["none", "published", "retained"]
     retained_stage: Path | None = None
     cleanup_warning: bool = False
+    # Доверенная служебная привязка удержанного stage к контейнеру (DOT P2 на
+    # #262): имя операции admission и подтверждённый engine идентификатор. Не
+    # входит в model-facing ответ; нужна для сверки перед освобождением слота.
     container_id: str | None = None
+    retained_operation: str | None = None
     capture_receipt: ToolCaptureReceipt | None = None
     changed_paths: frozenset[str] | None = None
     snapshot_sha256: str | None = None
@@ -305,16 +309,22 @@ class _IsolatedRunner:
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             refusal_publication: Literal["none", "retained"] = "none"
             retained_stage: Path | None = None
+            retained_operation: str | None = None
+            retained_container: str | None = None
             if stage is not None and bounded is not None:
                 if isinstance(exc, WorkspaceAdmissionUnconfirmed):
                     # E04-T03 §6: admission мог создать контейнер и не смог
                     # подтвердить его удаление — stage остаётся единственной
-                    # связью с ним, поэтому он удерживается для review.
+                    # связью с ним, поэтому он удерживается для review. Имя
+                    # операции и подтверждённый ID сохраняются в записи: без
+                    # них удержанный слот нечем сверить с engine.
                     try:
                         stage.mark_unknown()
                     except WorkspaceUnavailable:
                         pass
                     refusal_publication, retained_stage = "retained", stage.root
+                    retained_operation = exc.operation
+                    retained_container = exc.container_id
                 elif not self._release_unstarted_stage(bounded):
                     refusal_publication, retained_stage = "retained", stage.root
             return WorkspacePythonOutcome(
@@ -328,6 +338,8 @@ class _IsolatedRunner:
                 else "workspace_unavailable",
                 refusal_publication,
                 retained_stage,
+                container_id=retained_container,
+                retained_operation=retained_operation,
             )
 
         attached = _AttachedCapture(b"", b"", None, "workspace_transport_unknown")
@@ -423,6 +435,15 @@ class _IsolatedRunner:
                     stage.mark_unknown()
                 except WorkspaceUnavailable:
                     pass
+                if not removed:
+                    # Outcome здесь не возвращается, поэтому привязка удержанного
+                    # stage к контейнеру остаётся только в служебном журнале.
+                    logger.warning(
+                        "Retained workspace stage %s is bound to container %s (id=%s)",
+                        stage.root,
+                        prepared.name,
+                        prepared.container_id,
+                    )
             raise fault
         if release_unstarted:
             # E04-T03 §6: the container is gone and no process ever ran, so
@@ -461,6 +482,7 @@ class _IsolatedRunner:
                 "retained",
                 stage.root,
                 container_id=None if removed else prepared.container_id,
+                retained_operation=None if removed else prepared.name,
             )
         if not removed or reason is not None or child_exit is None:
             if not start_attempted:
@@ -474,6 +496,7 @@ class _IsolatedRunner:
                     "retained",
                     stage.root,
                     container_id=None if removed else prepared.container_id,
+                    retained_operation=None if removed else prepared.name,
                 )
             return WorkspacePythonOutcome(
                 "unknown",
@@ -485,6 +508,7 @@ class _IsolatedRunner:
                 "retained",
                 stage.root,
                 container_id=None if removed else prepared.container_id,
+                retained_operation=None if removed else prepared.name,
             )
 
         try:
@@ -505,6 +529,7 @@ class _IsolatedRunner:
                 "retained",
                 stage.root,
                 container_id=None if removed else prepared.container_id,
+                retained_operation=None if removed else prepared.name,
             )
         if not publish:
             # Verifier только наблюдает: staged snapshot освобождается без

@@ -845,3 +845,111 @@ def test_workspace_rename_move_report_destination_facts() -> None:
     assert moved_dir.data["destination_is_dir"] is True
     assert (WORKSPACE_ROOT / "r12_facts" / "moved_dir" / "inner.txt").exists()
     shutil.rmtree(WORKSPACE_ROOT / "r12_facts", ignore_errors=True)
+
+
+@pytest.mark.parametrize(
+    ("reason", "cause"),
+    [
+        ("workspace_output_limit", "лимиту вывода"),
+        ("workspace_process_timeout", "таймаут"),
+    ],
+)
+def test_run_code_names_the_stop_cause_and_keeps_termination_unconfirmed_separate(
+    tmp_path: Path, reason: str, cause: str
+) -> None:
+    """DOT P2 на #258: «скрипт прерван» — утверждение о процессе, которого у
+    сборщика вывода нет.
+
+    Таймаут ``_collect`` снимает attached-клиент, а не контейнер; лимит вывода
+    прекращает запись. Поэтому ответ обязан назвать причину остановки и
+    отдельно — что завершение скрипта не подтверждено.
+    """
+    from core.workspace_python_execution import WorkspacePythonOutcome
+
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "noisy.py").write_text("print('x' * 10)\n", encoding="utf-8")
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+
+    class StoppedBackend:
+        def execute_python(self, bound: object, script: object, **kwargs: object) -> object:
+            return WorkspacePythonOutcome(
+                "unknown", b"partial", b"", None, None, reason, "retained"
+            )
+
+    with workspace_root_context(workspace):
+        result = RunCodeTool(backend=StoppedBackend()).handle(
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/noisy.py"},
+                workspace_binding=binding,
+            )
+        )
+
+    error = result.error or ""
+    assert not result.ok
+    assert cause in error
+    assert "не подтверждено" in error
+    assert "прерван" not in error
+    assert result.meta["reason_code"] == reason
+    assert result.meta["execution_review_required"] is True
+
+
+def test_run_code_keeps_the_retained_container_binding_out_of_the_model_answer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """DOT P2 на #262: привязку удержанного stage к контейнеру получает
+    служебный журнал, а не модель.
+
+    Имя операции и подтверждённый ID нужны для сверки с engine; в ``data`` и
+    ``meta`` ответа инструмента их быть не должно.
+    """
+    from core.workspace_python_execution import WorkspacePythonOutcome
+
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "refused.py").write_text("print('hi')\n", encoding="utf-8")
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+
+    class RetainingBackend:
+        def execute_python(self, bound: object, script: object, **kwargs: object) -> object:
+            return WorkspacePythonOutcome(
+                "unavailable",
+                b"",
+                b"",
+                None,
+                False,
+                "sandbox_execution_unavailable",
+                "retained",
+                tmp_path / "retained-stage",
+                container_id="synthetic-cid",
+                retained_operation="slavikai-workspace-operation",
+            )
+
+    with caplog.at_level("WARNING", logger="SlavikAI.Workspace"):
+        with workspace_root_context(workspace):
+            result = RunCodeTool(backend=RetainingBackend()).handle(
+                ToolRequest(
+                    name="workspace_run",
+                    args={"path": "scripts/refused.py"},
+                    workspace_binding=binding,
+                )
+            )
+
+    assert not result.ok
+    assert result.meta["publication"] == "retained"
+    answer = f"{result.error or ''}{result.data}{result.meta}"
+    assert "synthetic-cid" not in answer
+    assert "slavikai-workspace-operation" not in answer
+    assert "slavikai-workspace-operation" in caplog.text
+    assert "synthetic-cid" in caplog.text

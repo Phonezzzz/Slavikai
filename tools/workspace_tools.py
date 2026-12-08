@@ -2324,29 +2324,51 @@ def _captured_process_view(raw: bytes, seen: int) -> tuple[str, bool]:
 # expired on any ordinary script, and the expiry is not a benign error: the
 # run reports ``unknown`` and retains the staging slot, which blocks further
 # runs for the principal until the environment is reviewed by hand.
+#
+# This is also the deadline ``_collect`` enforces on the attached ``podman
+# start --attach`` run (``core/workspace_python_execution.py:154``): one
+# wall-clock budget covering admission-to-exit handshake and the script
+# itself. It must dominate the 15 s per-call engine control budgets, so a
+# healthy start is never misreported as an unattributed engine fault; it must
+# stay finite and positive because the executors reject anything else. Expiry
+# is a typed ``workspace_process_timeout`` with the stage retained, never a
+# "never started" refusal.
 RUN_CODE_DEFAULT_TIMEOUT_SECONDS = 60
 
-# E04-T03 §6: a run stopped by the executor's own budget is still an
-# ``unknown`` outcome for the environment (the stage is retained for review),
-# but the cause is known and must not be reported as an unattributed unknown.
-UNKNOWN_CAUSE_MESSAGES = {
-    "workspace_output_limit": (
-        "Скрипт прерван: вывод превысил лимит исполнителя. "
-        "Изменения среды не опубликованы; требуется проверка перед новым запуском."
-    ),
-    "workspace_process_timeout": (
-        "Скрипт прерван по таймауту исполнителя. "
-        "Изменения среды не опубликованы; требуется проверка перед новым запуском."
-    ),
-}
+# E04-T03 §6: a run stopped by one of these budgets is still an ``unknown``
+# outcome for the environment (the stage is retained for review), but the cause
+# is known and must be reported: an unattributed "результат неизвестен" hides a
+# bounded stop. A bounded stop is not a completed script — ``_collect`` stops
+# collecting and kills the attached client, so the process itself may still be
+# running; the answer says both facts separately.
+TERMINATION_UNCONFIRMED = "Завершение скрипта не подтверждено."
 UNKNOWN_OUTCOME_MESSAGE = (
     "Результат исполнения неизвестен. Изменения среды не опубликованы; требуется проверка."
 )
 
 
-def unknown_outcome_message(reason_code: str | None) -> str:
-    """Причина остановки, когда она известна, вместо общего «неизвестно»."""
-    return UNKNOWN_CAUSE_MESSAGES.get(reason_code or "", UNKNOWN_OUTCOME_MESSAGE)
+def unknown_outcome_message(reason_code: str | None, *, timeout: float | None = None) -> str:
+    """Причина остановки, когда она известна, вместо общего «неизвестно».
+
+    Причина остановки и её следствие — разные факты: таймаут или лимит вывода
+    прекращают сбор результата, но не доказывают, что сам скрипт завершился.
+    Поэтому сообщение называет причину и отдельно — неподтверждённое завершение.
+    """
+    if reason_code == "workspace_process_timeout":
+        cause = "Остановка по таймауту исполнителя"
+        if timeout is not None:
+            cause += f" ({timeout:g} с)"
+        return (
+            f"{cause}. {TERMINATION_UNCONFIRMED} Изменения среды не опубликованы; "
+            "требуется проверка перед новым запуском."
+        )
+    if reason_code == "workspace_output_limit":
+        return (
+            "Остановка по лимиту вывода исполнителя: вывод сверх лимита не записан. "
+            f"{TERMINATION_UNCONFIRMED} Изменения среды не опубликованы; "
+            "требуется проверка перед новым запуском."
+        )
+    return UNKNOWN_OUTCOME_MESSAGE
 
 
 class RunCodeTool:
@@ -2418,6 +2440,14 @@ class RunCodeTool:
                 )
             if outcome.reason_code == "sandbox_execution_unavailable":
                 if outcome.publication == "retained":
+                    if outcome.retained_operation is not None or outcome.container_id is not None:
+                        # Доверенный служебный журнал: удержанный stage связан с
+                        # возможным контейнером. В meta/data эти поля не идут.
+                        logging.getLogger("SlavikAI.Workspace").warning(
+                            "Retained workspace stage is bound to container operation %s (id=%s)",
+                            outcome.retained_operation,
+                            outcome.container_id,
+                        )
                     # E04-T03 §6: a pre-launch refusal still holds a retained
                     # stage when the container removal or the stage release was
                     # not confirmed, and a retained stage refuses every later
@@ -2507,7 +2537,7 @@ class RunCodeTool:
             ):
                 return ToolResult.success(data, meta=meta)
             if outcome.state == "unknown":
-                error = unknown_outcome_message(outcome.reason_code)
+                error = unknown_outcome_message(outcome.reason_code, timeout=self.timeout)
             elif review_required:
                 error = "Изменения среды не опубликованы; сохранённый результат требует проверки."
             elif outcome.exit_code is not None:

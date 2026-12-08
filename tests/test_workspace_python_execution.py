@@ -1120,6 +1120,9 @@ def test_unconfirmed_container_removal_after_admission_keeps_the_stage_for_revie
     """Наоборот: если admission создал контейнер и не смог его удалить, stage —
     единственная связь с ним. Отказ обязан удержать его и сказать ``retained``,
     а не выдавать освобождённый slot за подтверждённый.
+
+    DOT P2 на #262: запись обязана содержать точную привязку — имя операции и
+    подтверждённый ID контейнера. Без них удержанный slot нечем сверить.
     """
     from shared.workspace_binding import WorkspaceAdmissionUnconfirmed
 
@@ -1127,7 +1130,9 @@ def test_unconfirmed_container_removal_after_admission_keeps_the_stage_for_revie
 
     def create(self, bounded, script):
         raise WorkspaceAdmissionUnconfirmed(
-            "isolated container removal after admission is unconfirmed"
+            "isolated container removal after admission is unconfirmed",
+            operation="slavikai-workspace-synthetic",
+            container_id="synthetic-cid",
         )
 
     monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
@@ -1142,6 +1147,8 @@ def test_unconfirmed_container_removal_after_admission_keeps_the_stage_for_revie
     assert outcome.execution_started is False
     assert outcome.publication == "retained"
     assert outcome.retained_stage is not None
+    assert outcome.retained_operation == "slavikai-workspace-synthetic"
+    assert outcome.container_id == "synthetic-cid"
     assert pool.released == []
     assert pool.allocations
     assert pool.bounded is not None and pool.bounded.stage._state == "unknown"
@@ -1235,3 +1242,158 @@ def test_capture_intent_fault_after_begin_process_settles_the_stage(tmp_path, mo
         )
 
     assert pool.released and not pool.allocations
+
+
+@pytest.mark.parametrize(
+    "phase", ["before_begin_process", "after_begin_process", "capture_begin_fault"]
+)
+@pytest.mark.parametrize("removal_confirmed", [True, False])
+def test_unstarted_refusal_matrix_reports_start_slot_and_caller_separately(
+    tmp_path, monkeypatch, caplog, phase, removal_confirmed
+):
+    """Один набор по классу (DOT ts 1796723829): отказ до ``begin_process``,
+    отказ после него и ``ToolCaptureFault`` из ``capture.begin()`` — каждый с
+    подтверждённым и неподтверждённым удалением контейнера.
+
+    Три факта проверяются по отдельности, а не сливаются в «тест прошёл»:
+    стартовал ли процесс, освобождён ли staging slot и что получила
+    вызывающая сторона. Ни один случай не проходит за счёт имитации запуска:
+    ``subprocess.Popen`` падает при любом вызове, а capture-ошибка в третьей
+    фазе обязана выйти наружу, а не превратиться в outcome.
+    """
+    from core.rootless_podman import PreparedPythonContainer
+    from core.task_run_storage import TaskRunStore
+    from shared.task_run import RunScope, RunState, TransitionAuthority
+    from shared.tool_capture import CaptureBinding, ToolCaptureContext, ToolCaptureFault
+    from shared.workspace_binding import WorkspaceUnavailable
+
+    owner, binding, profile, pool, executor = _python_execution_case(tmp_path, monkeypatch)
+    started: list[str] = []
+
+    def spawn(*args, **kwargs):
+        started.append("start")
+        raise AssertionError("no process may start in this scenario")
+
+    def create(self, bounded, script):
+        return PreparedPythonContainer(
+            "synthetic-cid", "synthetic-own", bounded, script, "revision"
+        )
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
+    monkeypatch.setattr(RootlessPodmanProfile, "remove_owned", lambda *args: removal_confirmed)
+    monkeypatch.setattr("subprocess.Popen", spawn)
+
+    if phase == "before_begin_process":
+
+        def refuse_verify(self, prepared):
+            raise WorkspaceUnavailable("effective container differs from qualified profile")
+
+        monkeypatch.setattr(RootlessPodmanProfile, "verify_created", refuse_verify)
+    else:
+        monkeypatch.setattr(RootlessPodmanProfile, "verify_created", lambda *args: None)
+
+    if phase == "after_begin_process":
+        # prepare() уже отработал; этот вызов идёт сразу после begin_process().
+        def refuse_after_begin(bounded):
+            raise WorkspaceUnavailable("bounded staging binding changed")
+
+        pool.check_stage = refuse_after_begin
+
+    capture = None
+    if phase == "capture_begin_fault":
+        store = TaskRunStore(tmp_path / "runs.db")
+        scope = RunScope("alice", "chat-a")
+        admitted = store.admit(
+            scope,
+            request_key="key",
+            goal="synthetic",
+            mode="auto",
+            request_fingerprint="c" * 64,
+        )
+        run = store.transition(
+            scope,
+            admitted.task_run_id,
+            expected_version=0,
+            state=RunState.RUNNING,
+            authority=TransitionAuthority.RUNTIME,
+            reason_code="started",
+        )
+
+        def fail_intent(*args, **kwargs):
+            raise OSError("synthetic intent write fault")
+
+        monkeypatch.setattr(store, "begin_tool_operation", fail_intent)
+        capture = ToolCaptureContext(CaptureBinding(store, run), "label")
+
+    outcome = None
+    raised: ToolCaptureFault | None = None
+    with caplog.at_level("WARNING", logger="core.workspace_python_execution"):
+        try:
+            outcome = executor.execute_python(binding, "script.py", timeout=3, capture=capture)
+        except ToolCaptureFault as exc:
+            raised = exc
+
+    # 1. Процесс не стартовал ни в одном случае.
+    assert started == []
+
+    # 2. Staging slot: освобождён только при подтверждённом удалении.
+    if removal_confirmed:
+        assert pool.released and not pool.allocations
+    else:
+        assert pool.released == []
+        assert pool.allocations
+        assert pool.bounded is not None and pool.bounded.stage._state == "unknown"
+
+    # 3. Что получила вызывающая сторона.
+    if phase == "capture_begin_fault":
+        assert outcome is None
+        assert raised is not None and raised.code == "workspace_capture_intent_failed"
+        if not removal_confirmed:
+            # Привязка удержанного stage остаётся в служебном журнале.
+            assert "synthetic-own" in caplog.text
+            assert "synthetic-cid" in caplog.text
+        return
+
+    assert outcome is not None
+    assert outcome.execution_started is False
+    assert outcome.exit_code is None
+    assert outcome.state == "unavailable"
+    assert outcome.reason_code == "workspace_unavailable"
+    if removal_confirmed:
+        assert outcome.publication == "none"
+        assert outcome.retained_stage is None
+        assert outcome.container_id is None
+        assert outcome.retained_operation is None
+    else:
+        assert outcome.publication == "retained"
+        assert outcome.retained_stage is not None
+        assert outcome.retained_operation == "synthetic-own"
+        assert outcome.container_id == "synthetic-cid"
+
+
+def test_collect_bounds_the_attached_run_and_names_the_timeout_outcome():
+    """#257 follow-up: ``_collect`` deadline — единственный wall-clock бюджет
+    attached-run. По его истечении исход обязан быть типизирован как
+    ``workspace_process_timeout``, клиент — снят, а завершение скрипта остаётся
+    неподтверждённым (контейнер этим kill не затрагивается).
+    """
+    import subprocess
+    import sys
+    import time
+
+    from core.workspace_python_execution import _collect
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    started = time.monotonic()
+    result = _collect(process, timeout=0.5, limit=1024)
+    elapsed = time.monotonic() - started
+
+    assert result.reason == "workspace_process_timeout"
+    assert result.returncode is not None
+    assert process.poll() is not None
+    assert elapsed < 30

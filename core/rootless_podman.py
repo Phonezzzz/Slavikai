@@ -358,18 +358,20 @@ class RootlessPodmanProfile:
             check=False,
         )
 
-    def _admit(self, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+    def _admit(self, args: list[str], *, operation: str) -> subprocess.CompletedProcess[bytes]:
         """Выполнить engine create собственного контейнера.
 
         Engine может создать контейнер и затем не ответить (timeout или сбой
         транспорта): такой исход не подтверждает отсутствие контейнера, поэтому
-        вызывающая сторона обязана узнать об этом отдельным типом.
+        вызывающая сторона обязана узнать об этом отдельным типом. Имя операции
+        известно ещё до вызова engine и передаётся вместе с отказом: без него
+        удержанный stage нельзя связать с возможным контейнером.
         """
         try:
             return self.control(args)
         except (OSError, ValueError, subprocess.SubprocessError):
             raise WorkspaceAdmissionUnconfirmed(
-                "isolated container creation outcome unknown"
+                "isolated container creation outcome unknown", operation=operation
             ) from None
 
     def _discard_admitted(self, reference: str) -> bool:
@@ -447,7 +449,8 @@ class RootlessPodmanProfile:
                 f"type=bind,src={bounded.engine_root},dst=/workspace,rw,nosuid,nodev",
                 QUALIFIED_PYTHON_IMAGE,
                 *command,
-            ]
+            ],
+            operation=name,
         )
         if result.returncode != 0:
             raise WorkspaceUnavailable("isolated container creation failed; execution not started")
@@ -463,7 +466,8 @@ class RootlessPodmanProfile:
             # вызова; чужие jobs не затрагиваются.
             if not self._discard_admitted(name):
                 raise WorkspaceAdmissionUnconfirmed(
-                    "isolated container removal after admission is unconfirmed"
+                    "isolated container removal after admission is unconfirmed",
+                    operation=name,
                 ) from None
             raise WorkspaceUnavailable("container identity unavailable; execution not started")
         prepared = PreparedPythonContainer(container_id, name, bounded, command[-1], self.revision)
@@ -476,7 +480,9 @@ class RootlessPodmanProfile:
             # Только ID, полученный от собственного успешного create; чужие jobs не затрагиваются.
             if not self._discard_admitted(container_id):
                 raise WorkspaceAdmissionUnconfirmed(
-                    "isolated container removal after admission is unconfirmed"
+                    "isolated container removal after admission is unconfirmed",
+                    operation=name,
+                    container_id=container_id,
                 ) from None
             raise
 
@@ -543,7 +549,8 @@ class RootlessPodmanProfile:
                 f"type=bind,src={bounded.engine_root},dst=/workspace,rw,nosuid,nodev",
                 QUALIFIED_COMMAND_IMAGE,
                 *command,
-            ]
+            ],
+            operation=name,
         )
         if result.returncode != 0:
             raise WorkspaceUnavailable("isolated container creation failed; execution not started")
@@ -559,7 +566,8 @@ class RootlessPodmanProfile:
             # вызова; чужие jobs не затрагиваются.
             if not self._discard_admitted(name):
                 raise WorkspaceAdmissionUnconfirmed(
-                    "isolated container removal after admission is unconfirmed"
+                    "isolated container removal after admission is unconfirmed",
+                    operation=name,
                 ) from None
             raise WorkspaceUnavailable("container identity unavailable; execution not started")
         prepared = PreparedCommandContainer(
@@ -574,7 +582,9 @@ class RootlessPodmanProfile:
             # Только ID, полученный от собственного успешного create; чужие jobs не затрагиваются.
             if not self._discard_admitted(container_id):
                 raise WorkspaceAdmissionUnconfirmed(
-                    "isolated container removal after admission is unconfirmed"
+                    "isolated container removal after admission is unconfirmed",
+                    operation=name,
+                    container_id=container_id,
                 ) from None
             raise
 

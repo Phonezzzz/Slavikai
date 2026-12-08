@@ -32,9 +32,25 @@ class WorkspaceAdmissionUnconfirmed(WorkspaceUnavailable):
     Отличает «engine ничего не создал» от «контейнер мог остаться»: только во
     втором случае staged snapshot — единственная связь с таким контейнером, и
     освобождать его нельзя.
+
+    ``operation`` и ``container_id`` — доверенная служебная привязка для
+    последующей сверки с engine (DOT P2 на #262): имя операции известно всегда,
+    идентификатор — только когда ``create`` вернул его. Ни имя, ни ID не входят
+    в model-facing аргументы или ответ инструмента.
     """
 
     reason_code: ClassVar[str] = "workspace_unavailable"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation: str | None = None,
+        container_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.operation = operation
+        self.container_id = container_id
 
 
 @dataclass(frozen=True)

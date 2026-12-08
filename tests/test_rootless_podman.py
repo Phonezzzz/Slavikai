@@ -177,7 +177,128 @@ def test_engine_creation_timeout_is_a_typed_unconfirmed_admission(tmp_path, monk
         ),
     )
 
-    with pytest.raises(WorkspaceAdmissionUnconfirmed, match="unknown"):
+    with pytest.raises(WorkspaceAdmissionUnconfirmed, match="unknown") as raised:
         profile.create_python_container(bounded, "script.py")
 
     assert [args[0] for args in calls] == ["create"]
+    # Имя операции известно до вызова engine: без него таймаут не оставляет
+    # привязки к контейнеру, который engine мог успеть создать.
+    assert raised.value.operation is not None
+    assert raised.value.operation.startswith("slavikai-workspace-")
+    assert calls[0][calls[0].index("--name") + 1] == raised.value.operation
+    assert raised.value.container_id is None
+
+
+def test_unconfirmed_removal_after_admission_records_operation_and_container_id(
+    tmp_path, monkeypatch
+):
+    """DOT P2 на #262: удержанный stage бесполезен без точной привязки.
+
+    Admission создал контейнер, его идентификатор подтверждён engine, но
+    удаление не подтверждено. Отказ обязан вернуть имя операции и ID: иначе
+    staged snapshot — единственная связь с контейнером, который нельзя найти
+    повторно, не освобождая слот наугад.
+    """
+    from shared.workspace_binding import WorkspaceAdmissionUnconfirmed
+
+    profile, bounded = _bounded_python_stage(tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "control",
+        _control_double(calls, create_result=b"a" * 64, remove_code=1),
+    )
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "verify_created",
+        lambda self, prepared: (_ for _ in ()).throw(
+            WorkspaceUnavailable("effective container differs from qualified profile")
+        ),
+    )
+
+    with pytest.raises(WorkspaceAdmissionUnconfirmed) as raised:
+        profile.create_python_container(bounded, "script.py")
+
+    operation = raised.value.operation
+    assert operation is not None and operation.startswith("slavikai-workspace-")
+    assert raised.value.container_id == "a" * 64
+    assert calls[0][calls[0].index("--name") + 1] == operation
+    removals = [args for args in calls if args[0] == "rm"]
+    assert removals and removals[0][-1] == "a" * 64
+
+
+def test_unconfirmed_removal_after_invalid_identity_still_names_the_operation(
+    tmp_path, monkeypatch
+):
+    """Create вернул 0, но ID непригоден: контейнер есть, ID записать нечем.
+
+    Отказ обязан сохранить хотя бы имя операции, по которому его можно найти.
+    """
+    from shared.workspace_binding import WorkspaceAdmissionUnconfirmed
+
+    profile, bounded = _bounded_python_stage(tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "control",
+        _control_double(calls, create_result=b"short-identity", remove_code=1),
+    )
+
+    with pytest.raises(WorkspaceAdmissionUnconfirmed) as raised:
+        profile.create_python_container(bounded, "script.py")
+
+    assert raised.value.operation is not None
+    assert raised.value.operation.startswith("slavikai-workspace-")
+    assert raised.value.container_id is None
+    assert calls[0][calls[0].index("--name") + 1] == raised.value.operation
+
+
+def test_unconfirmed_command_admission_carries_the_same_binding(tmp_path, monkeypatch):
+    """Command admission — тот же класс: verifier-контейнер тоже нельзя терять."""
+    from dataclasses import replace
+
+    from core.rootless_podman import CANONICAL_CHECK_COMMAND
+    from core.rootless_staging import BoundedStage
+    from shared.workspace_binding import WorkspaceAdmissionUnconfirmed
+
+    profile, bounded = _bounded_python_stage(tmp_path)
+    profile = replace(profile, command_revision="command-profile")
+
+    class CommandPool:
+        def __init__(self) -> None:
+            self.profile = profile
+
+        @property
+        def execution_revision(self) -> str:
+            return "profile"
+
+        def check_stage(self, bounded: object) -> None:
+            return None
+
+    info = bounded.stage.root.stat()
+    bounded = BoundedStage(
+        bounded.stage,
+        CommandPool(),
+        bounded.engine_root,
+        bounded.operation_root,
+        (info.st_dev, info.st_ino),
+    )
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "control",
+        _control_double(calls, create_result=b"b" * 64, remove_code=1),
+    )
+    monkeypatch.setattr(
+        RootlessPodmanProfile,
+        "verify_created_command",
+        lambda self, prepared: (_ for _ in ()).throw(
+            WorkspaceUnavailable("effective container differs from qualified profile")
+        ),
+    )
+
+    with pytest.raises(WorkspaceAdmissionUnconfirmed) as raised:
+        profile.create_command_container(bounded, list(CANONICAL_CHECK_COMMAND))
+
+    assert raised.value.operation is not None
+    assert raised.value.container_id == "b" * 64
