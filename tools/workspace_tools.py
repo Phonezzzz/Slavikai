@@ -2326,6 +2326,28 @@ def _captured_process_view(raw: bytes, seen: int) -> tuple[str, bool]:
 # runs for the principal until the environment is reviewed by hand.
 RUN_CODE_DEFAULT_TIMEOUT_SECONDS = 60
 
+# E04-T03 §6: a run stopped by the executor's own budget is still an
+# ``unknown`` outcome for the environment (the stage is retained for review),
+# but the cause is known and must not be reported as an unattributed unknown.
+UNKNOWN_CAUSE_MESSAGES = {
+    "workspace_output_limit": (
+        "Скрипт прерван: вывод превысил лимит исполнителя. "
+        "Изменения среды не опубликованы; требуется проверка перед новым запуском."
+    ),
+    "workspace_process_timeout": (
+        "Скрипт прерван по таймауту исполнителя. "
+        "Изменения среды не опубликованы; требуется проверка перед новым запуском."
+    ),
+}
+UNKNOWN_OUTCOME_MESSAGE = (
+    "Результат исполнения неизвестен. Изменения среды не опубликованы; требуется проверка."
+)
+
+
+def unknown_outcome_message(reason_code: str | None) -> str:
+    """Причина остановки, когда она известна, вместо общего «неизвестно»."""
+    return UNKNOWN_CAUSE_MESSAGES.get(reason_code or "", UNKNOWN_OUTCOME_MESSAGE)
+
 
 class RunCodeTool:
     def __init__(
@@ -2463,10 +2485,7 @@ class RunCodeTool:
             ):
                 return ToolResult.success(data, meta=meta)
             if outcome.state == "unknown":
-                error = (
-                    "Результат исполнения неизвестен. "
-                    "Изменения среды не опубликованы; требуется проверка."
-                )
+                error = unknown_outcome_message(outcome.reason_code)
             elif review_required:
                 error = "Изменения среды не опубликованы; сохранённый результат требует проверки."
             elif outcome.exit_code is not None:

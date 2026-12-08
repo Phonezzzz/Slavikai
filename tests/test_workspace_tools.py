@@ -3,6 +3,8 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+import pytest
+
 import tools.terminal_tool as terminal_tool_module
 import tools.workspace_tools as workspace_tools_module
 from config.shell_config import ShellConfig
@@ -268,6 +270,93 @@ def test_run_code_default_timeout_fits_the_isolated_executor_lane(tmp_path: Path
     assert tool.timeout == 60
     assert seen == [60]
     assert not result.ok
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("workspace_output_limit", "лимит"),
+        ("workspace_process_timeout", "таймаут"),
+    ],
+)
+def test_run_code_names_a_known_stop_cause_instead_of_a_bare_unknown(
+    tmp_path: Path, reason: str, expected: str
+) -> None:
+    """E04-T03 §6: ``unknown`` + retained stage stays the outcome, but the
+    executor's own stop cause is known and must reach the model.
+
+    Before this, an output-limit or timeout answer read as an unattributed
+    "результат неизвестен", so the caller could not tell a bounded stop from
+    a lost transport. Environment review and the retained stage are unchanged.
+    """
+    from core.workspace_python_execution import WorkspacePythonOutcome
+
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "noisy.py").write_text("print('x' * 10)\n", encoding="utf-8")
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+
+    class StoppedBackend:
+        def execute_python(self, bound: object, script: object, **kwargs: object) -> object:
+            return WorkspacePythonOutcome(
+                "unknown", b"partial", b"", None, None, reason, "retained"
+            )
+
+    with workspace_root_context(workspace):
+        result = RunCodeTool(backend=StoppedBackend()).handle(
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/noisy.py"},
+                workspace_binding=binding,
+            )
+        )
+
+    assert not result.ok
+    assert expected in (result.error or "")
+    assert "Результат исполнения неизвестен" not in (result.error or "")
+    assert result.meta["reason_code"] == reason
+    assert result.meta["execution_review_required"] is True
+    assert result.meta["execution_started"] is None
+
+
+def test_run_code_keeps_the_generic_unknown_when_the_cause_is_unknown(
+    tmp_path: Path,
+) -> None:
+    from core.workspace_python_execution import WorkspacePythonOutcome
+
+    workspace = tmp_path / "project"
+    scripts_dir = workspace / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "lost.py").write_text("print('hi')\n", encoding="utf-8")
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+
+    class LostBackend:
+        def execute_python(self, bound: object, script: object, **kwargs: object) -> object:
+            return WorkspacePythonOutcome(
+                "unknown", b"", b"", None, None, "workspace_settlement_unknown", "retained"
+            )
+
+    with workspace_root_context(workspace):
+        result = RunCodeTool(backend=LostBackend()).handle(
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/lost.py"},
+                workspace_binding=binding,
+            )
+        )
+
+    assert not result.ok
+    assert "Результат исполнения неизвестен" in (result.error or "")
+    assert result.meta["reason_code"] == "workspace_settlement_unknown"
 
 
 def test_run_code_rejects_symlink_escape(tmp_path: Path) -> None:
