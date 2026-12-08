@@ -737,9 +737,14 @@ class _FakeDesktop:
         # kill is CONFIRMED (stop_run reports stopped: True) or ran
         # unconfirmed (stopped: False).
         stop_stopped: bool = True,
+        # Gemini #213 (daemon.py:848): an exception for stop_run to
+        # raise after recording the call — models a stop whose kill
+        # is unconfirmed because the call itself failed.
+        stop_error: Exception | None = None,
     ) -> None:
         self._live = live
         self._stop_stopped = stop_stopped
+        self._stop_error = stop_error
         self._observe = observe
         self._control = control
         self._split = split
@@ -793,6 +798,8 @@ class _FakeDesktop:
     def stop_run(self, principal_id: str | None, run_id: str | None) -> dict[str, object] | None:
         self.stop_calls.append((principal_id, run_id))
         self.calls.append("desktop:stop_run")
+        if self._stop_error is not None:
+            raise self._stop_error
         if not self._live:
             return None
         return {"run_id": run_id, "desktop": {"stopped": self._stop_stopped}}
@@ -1005,6 +1012,49 @@ def test_process_stop_profiles_unconfirmed_desktop_stop(tmp_path: Path) -> None:
     assert effect.get("desktop_stopped") is False
 
 
+def test_process_stop_profiles_desktop_stop_without_live_backend_carries_effect(
+    tmp_path: Path,
+) -> None:
+    # Gemini #213 (daemon.py:848): stop_run sets the stopped mark and
+    # returns None when there is no live backend — on the profiles path
+    # the daemon used to return the process answer with NO desktop
+    # annotation at all, while the no-profiles branch answers the same
+    # situation with stopped: True. One semantics: the STOP annotation
+    # is present and equal in both branches.
+    process = _FakeProcess(profiles=True, available=True)
+    desktop = _FakeDesktop(live=False)
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
+    assert result["desktop"] == {"stopped": True}
+    assert desktop.stop_calls == [("owner", "run-1")]
+    effect = result.get("effect")
+    assert isinstance(effect, dict)
+    assert validate_effect_shape(effect) is None
+    assert effect["kind"] == "process.stop"
+    assert effect["run_id"] == "run-1"
+    assert effect.get("desktop_stopped") is True
+
+
+def test_process_stop_profiles_desktop_stop_raising_reports_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    # Same finding, the raise arm: stop_run raised after the mark was
+    # set, so the kill is unconfirmed — the annotation must still be
+    # present, as stopped: False (the confirmed-death rule), never
+    # missing.
+    process = _FakeProcess(profiles=True, available=True)
+    desktop = _FakeDesktop(live=True, stop_error=RuntimeError("cul doctor died"))
+    daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
+    result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
+    assert result["desktop"] == {"stopped": False}
+    assert desktop.stop_calls == [("owner", "run-1")]
+    effect = result.get("effect")
+    assert isinstance(effect, dict)
+    assert validate_effect_shape(effect) is None
+    assert effect["kind"] == "process.stop"
+    assert effect.get("desktop_stopped") is False
+
+
 def test_process_stop_no_profiles_no_desktop_service_is_unknown(
     tmp_path: Path,
 ) -> None:
@@ -1198,6 +1248,35 @@ def test_health_answers_when_only_control_unavailable(tmp_path: Path) -> None:
     daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
     result = _dispatch(daemon, _request("host.desktop.health"))
     assert result["available"] is False
+
+
+def test_health_answers_when_observe_unavailable(tmp_path: Path) -> None:
+    # Gemini #213 (daemon.py:980): health is the diagnostic that
+    # reports the observe blocker, so it must answer exactly when
+    # observe is down — with the blocker named — instead of being
+    # refused with desktop_unavailable by the observe gate.
+    desktop = _FakeDesktop(
+        observe=False,
+        control=True,
+        handle_result={"available": False, "blockers": ["no input"]},
+    )
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("host.desktop.health"))
+    assert result["available"] is False
+    assert result["blockers"] == ["no input"]
+    assert desktop.calls == ["desktop:host.desktop.health"]
+
+
+def test_observe_call_refused_when_observe_unavailable(tmp_path: Path) -> None:
+    # Guard for the health exemption above: ordinary observe calls
+    # are still refused while observe is down — only health, the
+    # diagnostic, bypasses the gate.
+    desktop = _FakeDesktop(observe=False, control=True, handle_result={"windows": []})
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    with pytest.raises(DesktopError) as excinfo:
+        _dispatch(daemon, _request("host.desktop.list_windows"))
+    assert excinfo.value.code == "desktop_unavailable"
+    assert desktop.calls == []
 
 
 def test_control_call_refused_when_only_control_unavailable(tmp_path: Path) -> None:

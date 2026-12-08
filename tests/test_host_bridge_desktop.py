@@ -4852,7 +4852,13 @@ def test_daemon_desktop_unavailable_when_doctor_fails(
     try:
         caps = _daemon_call(socket_path, "bridge.capabilities")
         assert not any(str(c).startswith("host.desktop.") for c in caps["capabilities"])  # type: ignore[union-attr]
-        assert _daemon_error(socket_path, "host.desktop.health") == "desktop_unavailable"
+        # Gemini #213 (daemon.py:980): health is the diagnostic that
+        # reports the doctor blocker, so it answers even when the
+        # doctor fails — with the blocker named — instead of being
+        # refused with desktop_unavailable.
+        health = _daemon_call(socket_path, "host.desktop.health")
+        assert health["available"] is False
+        assert health["blockers"] == ["no CUL binary"]
     finally:
         daemon.shutdown()
         thread.join(timeout=2.0)

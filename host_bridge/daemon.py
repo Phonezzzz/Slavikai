@@ -821,10 +821,12 @@ class HostBridgeDaemon:
             run_id=target_run_id,
         )
         if self._desktop_service is not None:
+            stop_failed = False
             try:
                 desktop_stop = self._desktop_service.stop_run(request.principal_id, target_run_id)
             except Exception:  # noqa: BLE001 - best-effort, never masks the answer
                 desktop_stop = None
+                stop_failed = True
             if desktop_stop is not None:
                 # DOT [FINDING] P1 2026-12-07 21:21: read the flag,
                 # do not hardcode it — an unconfirmed desktop kill
@@ -841,6 +843,21 @@ class HostBridgeDaemon:
                     # (the process.stop projection budgets 64
                     # placeholder process entries), so annotating
                     # it cannot overflow the response frame.
+                    effect["desktop_stopped"] = stopped
+            else:
+                # Gemini #213 (daemon.py:848): a missing desktop
+                # annotation here is not "nothing to report" — the
+                # no-profiles branch answers the same situation with
+                # stopped: True, so this branch must annotate too.
+                # A clean None means stop_run found no live backend
+                # (the mark is set, the tree is dead); a raised
+                # stop_run leaves the kill unconfirmed, so stopped
+                # is False — the confirmed-death rule (DOT [FINDING]
+                # P1 2026-12-07 21:21) holds in both branches alike.
+                stopped = not stop_failed
+                result["desktop"] = {"stopped": stopped}
+                effect = result.get("effect")
+                if isinstance(effect, dict):
                     effect["desktop_stopped"] = stopped
         return result
 
@@ -972,7 +989,12 @@ class HostBridgeDaemon:
                         "desktop control is unavailable: the CUL doctor check failed",
                         request_id=request.request_id,
                     )
-            elif not observe_available:
+            elif request.capability != CAPABILITY_DESKTOP_HEALTH and not observe_available:
+                # Gemini #213 (daemon.py:980): health is the
+                # diagnostic that reports the observe blocker, so it
+                # is exempt from the observe gate — the service's
+                # health() re-probes the doctor and names the
+                # blockers instead of being refused by them.
                 raise DesktopError(
                     "desktop_unavailable",
                     "desktop observe is unavailable: the CUL doctor check failed",
