@@ -1377,6 +1377,64 @@ def test_owner_order_accepts_an_api_comment_from_the_write_repository(
     assert queue._order_slug("/tmp/bare/queue.git") is None
 
 
+def test_owner_order_binding_must_be_on_the_marker_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Упоминание в прозе не связывает запись: предмет называет строка маркера."""
+
+    def fake_api(root: Path, endpoint: str) -> dict[str, object]:
+        if endpoint.startswith("repos/"):
+            return {"owner": {"login": "o"}}
+        return {
+            "user": {"login": "o"},
+            "body": (
+                "[QUEUE-WORKTREES] общее разрешение на интеграцию\n"
+                "\n"
+                "Не регистрируй W9 (purpose integration) и /tmp/w9\n"
+            ),
+        }
+
+    def fake_git(root: Path, *args: str, **kwargs: object) -> str:
+        if args[:2] == ("remote", "get-url"):
+            return "https://github.com/o/repo.git"
+        return ""
+
+    monkeypatch.setattr(queue, "_gh_api", fake_api)
+    monkeypatch.setattr(queue, "_git_or_none", fake_git)
+    with pytest.raises(queue.OwnerOrderError, match="не называет"):
+        queue.verify_owner_order(
+            tmp_path,
+            "https://api.github.com/repos/o/repo/issues/comments/22",
+            "worktrees",
+            mentions=("W9", "integration"),
+            any_mention=("/tmp/w9",),
+            remote="upstream",
+        )
+
+
+def test_pr_fixture_is_refused_for_a_live_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Тестовый источник фактов PR не управляет живым close (DOT P1 по #247)."""
+    path = tmp_path / "pr.json"
+    path.write_text(
+        json.dumps({"merged": True, "head_sha": SHA_A, "base": {"ref": "main"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SLAVIK_QUEUE_PR_FIXTURE", str(path))
+    with pytest.raises(queue.QueueError, match="недопустим для живой очереди"):
+        queue.github_pr(tmp_path, 1)
+
+
+def test_edit_cannot_erase_an_accepted_scope() -> None:
+    """Частичный срез не закрывается сужением scope через edit (Q3)."""
+    data = _queue_data([_ticket("T1", status="needs_refinement", note="n", scope=["S1", "S2"])])
+    with pytest.raises(queue.QueueError, match="не может стирать"):
+        queue.edit_plan(data, "T1", {"scope": "S1"})
+    extended = queue.edit_plan(data, "T1", {"scope": "S1,S2,S3"})
+    assert queue._ticket(extended, "T1").scope == ("S1", "S2", "S3")
+
+
 def test_mention_accepts_a_trailing_slash(tmp_path: Path) -> None:
     assert queue._mentioned(f"{tmp_path}/", str(tmp_path))
     assert not queue._mentioned(f"{tmp_path}-other", str(tmp_path))
