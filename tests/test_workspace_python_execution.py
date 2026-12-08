@@ -768,6 +768,88 @@ def test_failed_spawn_releases_the_staged_snapshot_instead_of_blocking_the_princ
     assert second.publication == "none"
 
 
+def test_failed_spawn_keeps_the_stage_when_container_removal_is_unconfirmed(tmp_path, monkeypatch):
+    """Review finding on 3bdf8663 (P1): releasing the stage is only safe once
+    the container is confirmed gone.
+
+    When ``remove_owned`` reports an unconfirmed removal, the stage is the last
+    handle to a container that may still exist, so the refusal must keep it:
+    publication ``retained``, the container identity preserved, and the
+    allocation untouched.
+    """
+    from dataclasses import replace
+    from pathlib import Path
+
+    from core.rootless_podman import PreparedPythonContainer
+    from core.rootless_staging import BoundedStage
+    from shared.workspace_binding import WorkspaceConflict, WorkspaceUnavailable
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    (owner.root / "script.py").write_text("print('original')")
+    binding = replace(
+        owner.bind(principal_id="alice", session_id="chat-a"),
+        environment_revision="synthetic-bounded-environment",
+    )
+    profile = RootlessPodmanProfile(tmp_path, os.geteuid(), os.getegid(), "revision", (), ())
+    monkeypatch.setattr(RootlessPodmanProfile, "check_current", lambda *args: None)
+
+    class SlottedPool:
+        def __init__(self):
+            self.profile = profile
+            self.allocations: set[Path] = set()
+            self.released: list[Path] = []
+
+        @property
+        def execution_revision(self):
+            return "synthetic-bounded-environment"
+
+        def prepare(self, workspace, snapshot):
+            if self.allocations:
+                raise WorkspaceConflict("principal has active or retained staging")
+            stage = workspace.stage(snapshot)
+            info = stage.root.stat()
+            bounded = BoundedStage(stage, self, stage.root, stage.root, (info.st_dev, info.st_ino))
+            self.allocations.add(bounded.operation_root)
+            return bounded
+
+        def check_stage(self, bounded):
+            return None
+
+        def release_unpublished(self, bounded):
+            if bounded.operation_root not in self.allocations:
+                raise WorkspaceUnavailable("bounded staging ownership unavailable")
+            self.allocations.discard(bounded.operation_root)
+            self.released.append(bounded.operation_root)
+
+    pool = SlottedPool()
+    executor = RootlessPythonExecutor(
+        profile, owner, WorkspaceLimits(1024, 4096, 20, 8), max_output_bytes=1024, staging_pool=pool
+    )
+
+    def create(self, stage, script):
+        return PreparedPythonContainer("synthetic-cid", "synthetic-own", stage, script, "revision")
+
+    def spawn(*args, **kwargs):
+        raise FileNotFoundError("engine binary unavailable")
+
+    monkeypatch.setattr(RootlessPodmanProfile, "create_python_container", create)
+    monkeypatch.setattr(RootlessPodmanProfile, "verify_created", lambda *args: None)
+    monkeypatch.setattr(RootlessPodmanProfile, "remove_owned", lambda *args: False)
+    monkeypatch.setattr("subprocess.Popen", spawn)
+
+    result = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert result.state == "unavailable"
+    assert result.reason_code == "sandbox_execution_unavailable"
+    assert result.publication == "retained"
+    assert result.retained_stage is not None
+    assert result.container_id == "synthetic-cid"
+    assert pool.released == []
+    assert pool.allocations
+
+
 def test_process_spawn_failure_is_a_typed_refusal_not_an_unknown_outcome(tmp_path, monkeypatch):
     """E04-T03 §6 spawn-fail: when exec itself fails (engine binary missing or
     unexecutable) nothing has started, so the Python path must answer the typed

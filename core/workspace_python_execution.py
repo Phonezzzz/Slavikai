@@ -347,13 +347,18 @@ class _IsolatedRunner:
                 removed = self.profile.remove_owned(prepared)
             except Exception:
                 logger.exception("Isolated workspace container settlement failed")
-            # E04-T03 §6 spawn-fail: exec never succeeded, so nothing ran in
+                # E04-T03 §6 spawn-fail: exec never succeeded, so nothing ran in
             # this staged snapshot. It is released below instead of being
             # marked unknown — a retained allocation is exactly what the
-            # pre-prepare validation above exists to avoid.
-            if not spawn_failed and (not removed or reason is not None or child_exit is None):
+            # pre-prepare validation above exists to avoid. That only holds
+            # once the container removal is confirmed: otherwise the stage is
+            # the last handle to a container that may still exist.
+            # (Codex finding on 3bdf8663, P1: release only after a confirmed
+            # removal.)
+            release_unstarted = spawn_failed and removed
+            if not release_unstarted and (not removed or reason is not None or child_exit is None):
                 stage.mark_unknown()
-        if spawn_failed:
+        if spawn_failed and removed:
             # E04-T03 §6 spawn-fail: the container is gone and no process ever
             # ran, so there is no environment for an operator to review.
             # Retaining the stage here blocked every later run of the principal
@@ -385,6 +390,10 @@ class _IsolatedRunner:
                     None,
                     container_id=None,
                 )
+        if spawn_failed:
+            # The spawn never produced a process, but the container removal was
+            # not confirmed (or the release above did not complete), so the
+            # stage stays retained together with the container identity.
             return WorkspacePythonOutcome(
                 "unavailable",
                 b"",
