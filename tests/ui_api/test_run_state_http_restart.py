@@ -10,7 +10,7 @@ from __future__ import annotations
 from core.run_outcome import run_outcome_from_state
 from core.task_run_storage import TaskRunStore
 from llm.types import LLMResult, LLMUsage, ToolCall
-from server.agent_provider import ScopedAgentProvider
+from server.agent_provider import AgentScope, ScopedAgentProvider
 from shared.models import LLMMessage, ToolResult
 
 from .fakes import _create_client, _select_local_model
@@ -121,6 +121,90 @@ def test_the_http_continue_resumes_from_the_durable_record(tmp_path, monkeypatch
         )
         assert state.outcome is not None
         assert run_outcome_from_state(state.outcome).ui_label in {"DONE", "UNVERIFIED"}
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_the_http_continue_grants_a_session_approval_for_a_restarted_run(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001, E501
+    """``approve_session`` keeps its meaning when the approval is only durable."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+    agent = _RealStreamingAgent(
+        brain=_ApprovalBrain(),
+        memory_companion_db_path=str(tmp_path / "companion.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+
+    def _pending_network(request: object) -> ToolResult:
+        executed.append("pending_network")
+        return ToolResult.success({"output": "ok"})
+
+    agent.tool_registry.register(
+        "pending_network",
+        _pending_network,
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={"type": "object"},
+    )
+
+    async def run() -> None:
+        client = await _create_client(agent)  # type: ignore[arg-type]
+        provider: ScopedAgentProvider[object] = ScopedAgentProvider(
+            factory=lambda _scope, _config: agent
+        )
+        client.app["agent_provider"] = provider
+        store = TaskRunStore(tmp_path / "runs.db")
+        client.app["task_run_store"] = store
+        session = (await (await client.get("/ui/api/status")).json())["session_id"]
+        await _select_local_model(client, session)
+        hub = client.app["ui_hub"]
+        await hub.set_session_workflow(session, mode="auto")
+        headers = {"X-Slavik-Session": session, "Idempotency-Key": "restart-session-grant"}
+        sent = await client.post("/ui/api/chat/send", headers=headers, json={"content": "hi"})
+        assert sent.status == 200
+        decision = await hub.get_session_decision(session)
+        assert decision["decision_type"] == "tool_approval"
+        resume_payload = decision["context"]["resume_payload"]
+        assert executed == []
+
+        agent.last_approval_request = None
+        agent.last_approval_resume_payload = None
+        agent._pending_chat_approval = None
+        provider._agents.clear()
+
+        response = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={
+                "session_id": session,
+                "decision_id": decision["id"],
+                "choice": "approve_session",
+            },
+        )
+        payload = await response.json()
+        assert response.status == 200, payload
+        assert payload["resume"]["ok"] is True, payload
+        assert executed == ["pending_network"]
+
+        # The user granted the category for the session: it is remembered even
+        # though the approval itself lived only in the previous process.
+        run = store.get(
+            __import__("shared.task_run", fromlist=["RunScope"]).RunScope(agent.user_id, session),
+            resume_payload["durable_run_id"],
+        )
+        # The session grant is keyed the way the handler keys every approval: by
+        # the agent scope of the session, not by the run's own scope object.
+        categories = await client.app["session_store"].get_categories(
+            AgentScope(run.scope.principal_id, run.scope.session_id)
+        )
+        assert "NETWORK_RISK" in categories
 
     import asyncio
 

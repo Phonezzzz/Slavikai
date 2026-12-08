@@ -8,7 +8,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict, replace
 from functools import partial
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
 from aiohttp import web
 
@@ -2105,6 +2105,30 @@ async def handle_ui_send_resume(
     )
 
 
+def _durable_pause_categories(
+    store: object, scope: RunScope, run_id: str
+) -> set[ApprovalCategory]:
+    """The categories the run's own durable pause asked for.
+
+    Used where the in-memory approval is gone: the decision to grant them for the
+    session comes from the user, the categories come from the record they were
+    shown.
+    """
+    reader = getattr(store, "run_state", None)
+    if reader is None:  # pragma: no cover - the server store always reads
+        return set()
+    try:
+        state = reader(scope, run_id)
+    except Exception:
+        return set()
+    continuation = getattr(state, "continuation", None)
+    call = getattr(continuation, "paused_call", None)
+    if call is None:
+        return set()
+    known = set(get_args(ApprovalCategory))
+    return {category for category in call.required_categories if category in known}
+
+
 async def handle_ui_approval_continue(
     request: web.Request,
     *,
@@ -2320,18 +2344,23 @@ async def handle_ui_approval_continue(
                 current_categories = await session_store.get_categories(scope)
                 if current_categories != accepted_categories:
                     return not_started("approval_continuation_unavailable")
+                # A live approval names its own categories; a restarted run has no
+                # in-memory approval, so the proven pause names them instead.
+                session_categories: set[ApprovalCategory] = set()
+                if agent.last_approval_request is not None:
+                    session_categories = set(agent.last_approval_request.required_categories)
+                elif restart_run_id is not None:
+                    session_categories = _durable_pause_categories(
+                        run_store, run_scope, restart_run_id
+                    )
                 if (
                     mode in {"ask", "auto"}
                     and choice == "approve_session"
-                    and agent.last_approval_request is not None
+                    and session_categories
                 ):
-                    added_categories = (
-                        set(agent.last_approval_request.required_categories) - categories
-                    )
-                    await session_store.approve(
-                        scope, set(agent.last_approval_request.required_categories)
-                    )
-                    categories.update(agent.last_approval_request.required_categories)
+                    added_categories = session_categories - categories
+                    await session_store.approve(scope, session_categories)
+                    categories.update(session_categories)
                 agent.set_session_context(session_id, categories)
                 if restart_run_id is not None:
                     resume_call = partial(
