@@ -1,5 +1,5 @@
 version: 2
-revision: 43
+revision: 44
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -249,16 +249,22 @@ tickets:
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
   stream: E
-  status: ready
+  status: in_progress
   priority: 25
   depends_on: []
-  worktree: null
-  branch: null
+  worktree: Slavikai-workspace
+  branch: pr-e04-t03-real-workspace-executor
   pr: null
   merged_sha: null
   refinement: docs/refinement/E04-T03.md
   evidence: null
-  claim: null
+  claim:
+    base_main: c0368a09f37de335ff66e98b489ad329b5c7f494
+    queue_revision: 43
+    worktree: Slavikai-workspace
+    branch: pr-e04-t03-real-workspace-executor
+    by: buffy
+    at: '2026-12-08T06:22:16.718389+00:00'
   blocker: null
   audit:
     state: none
@@ -266,7 +272,7 @@ tickets:
   note: 'S1-S6 verified on merge SHA c0368a09 (main): tests/test_canonical_workspace.py + test_managed_workspace.py
     + test_workspace_tools.py -> 223 passed. E04-T02 closed as done (PR #234 FF).'
   updated_by: buffy
-  updated_at: '2026-12-08T06:22:04.974335+00:00'
+  updated_at: '2026-12-08T06:22:16.718571+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04

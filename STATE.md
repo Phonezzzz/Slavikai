@@ -3,17 +3,17 @@
 Авторитетное состояние: ветка `governance/queue` (`docs/team/queue.yaml`).
 Факты о PR, checks и merge берутся из GitHub, а не из этого файла.
 
-**Режим:** ACTIVE · ревизия 43
+**Режим:** ACTIVE · ревизия 44
 **Очередь сверена:** 2026-12-08 · buffy
 
-### Активная работа (1)
+### Активная работа (2)
 | Тикет | Статус | PR | Claim | Worktree | Что мешает |
 |---|---|---|---|---|---|
 | E05-T03 | in_progress | — | зарезервирован | Slavikai-verification | — |
+| E04-T03 | in_progress | — | зарезервирован | Slavikai-workspace | — |
 
-### Следующие (2)
-1. **E04-T03** — Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)
-2. **E05-T04** — Verification/recovery: T04–T06 после принятия T02/T03
+### Следующие (1)
+1. **E05-T04** — Verification/recovery: T04–T06 после принятия T02/T03
 
 ### Блокеры (1)
 - **E03-T10** — HEAD 732c238: CI x2 SUCCESS. Независимая проверка Buffy на этом SHA (не по тексту reviewer-а) подтвердила два high-finding в host_bridge/daemon.py: :820-850 — при stop_run() is None ветка has_profiles не пишет ни result.desktop, ни effect.desktop_stopped, тогда как ветка без profiles в той же ситуации отдаёт desktop.stopped=true (поведение STOP зависит от наличия profiles); :980 — host.desktop.health не входит в DESKTOP_CONTROL_CAPABILITIES и попадает в elif not observe_available, получая desktop_unavailable, что противоречит собственному комментарию :960-966 (health — диагностика блокера и должен оставаться usable). Greptile :793/:2428 = выбор TTL для неподтверждённого kill: STOPPED_RUN_MARK_TTL_S=600 (host_bridge/desktop.py:231) и BACKEND_IDLE_TTL_S=600 (:299); TD-запрос 7500761541 (варианты A/B/C), в fix-pass не входит. Гейт: Новый HEAD Muse по :848-семантике и :980 с регрессионными тестами на механизм, затем CI x2 и один независимый review на точном опубликованном SHA, make git-check, fast-forward. До merge также решение TD по TTL (7500761541) и закрытие :793/:2428 выбранным вариантом. Гейты распоряжения Owner 7490302299 остаются обязательными: Gate 2 (session-split, post-grant revalidation, indicator до первого эффекта, закрытие сессии на всех исходах, fail-closed), Gate 3 (единая политика публикации кадра, доказанный capture scope), PD-002, A14 — live только после свежего согласия Owner. Снять: Muse закрывает :848-семантику и :980; TD выбирает вариант TTL, после чего Muse закрывает :793/:2428 тем же механизмом; затем review на зелёном HEAD и интеграция (интегратор — Muse или Buffy). Решает: muse.
@@ -33,4 +33,4 @@
 - **E04-T04** — Полный пакет опубликован (PR #223, main 23f2eae): состояния health, is_available, открытые вопросы, acceptance и тесты восстановлены. depends_on E04-T03 остаётся needs_refinement. Перевод в ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
 - **E04-T05** — Полный пакет опубликован (PR #223, main 23f2eae): контракт poll/log/kill, стабильный ID, персистенция, правило «исчезнувший процесс не живой», acceptance и тесты; решения TD Q2-Q7 зафиксированы в §12.1. depends_on E04-T03/E04-T04 остаются needs_refinement. Перевод в ready требует штатной операции edit (GOV-QUEUE-01 §12 Q3, владелец Muse).
 
-Всего тикетов: 11 · ready: 2 · in_progress: 1 · blocked: 1 · needs_refinement: 4 · paused: 1 · done: 2
+Всего тикетов: 11 · ready: 1 · in_progress: 2 · blocked: 1 · needs_refinement: 4 · paused: 1 · done: 2
