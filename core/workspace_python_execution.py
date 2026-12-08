@@ -347,9 +347,44 @@ class _IsolatedRunner:
                 removed = self.profile.remove_owned(prepared)
             except Exception:
                 logger.exception("Isolated workspace container settlement failed")
-            if not removed or reason is not None or child_exit is None:
+            # E04-T03 §6 spawn-fail: exec never succeeded, so nothing ran in
+            # this staged snapshot. It is released below instead of being
+            # marked unknown — a retained allocation is exactly what the
+            # pre-prepare validation above exists to avoid.
+            if not spawn_failed and (not removed or reason is not None or child_exit is None):
                 stage.mark_unknown()
         if spawn_failed:
+            # E04-T03 §6 spawn-fail: the container is gone and no process ever
+            # ran, so there is no environment for an operator to review.
+            # Retaining the stage here blocked every later run of the principal
+            # ('principal has active or retained staging',
+            # core/rootless_staging.py:283) while this refusal named no way to
+            # clear it.
+            try:
+                stage.mark_settled()
+                pool.check_stage(bounded)
+                pool.release_unpublished(bounded)
+            except (OSError, WorkspaceUnavailable):
+                logger.warning(
+                    "Staging slot release after a failed spawn did not complete",
+                    exc_info=True,
+                )
+                try:
+                    stage.mark_unknown()
+                except WorkspaceUnavailable:
+                    pass
+            else:
+                return WorkspacePythonOutcome(
+                    "unavailable",
+                    b"",
+                    b"",
+                    None,
+                    False,
+                    "sandbox_execution_unavailable",
+                    "none",
+                    None,
+                    container_id=None,
+                )
             return WorkspacePythonOutcome(
                 "unavailable",
                 b"",
