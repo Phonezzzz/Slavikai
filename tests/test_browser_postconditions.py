@@ -201,6 +201,37 @@ def test_browser_postconditions_not_applicable_without_changes() -> None:
     assert verifier.verify_browser_postconditions([_snapshot()]) is None
 
 
+def test_desktop_observations_not_applicable_without_changes() -> None:
+    # E05-T03 Q1 variant A: no state-changing desktop call — the channel
+    # does not apply instead of reporting PASSED for an effect nobody
+    # checked.
+    verifier = VerifierRuntime()
+
+    assert verifier.verify_desktop_observations([_snapshot()]) is None
+    assert verifier.verify_desktop_observations([_snapshot(), _find(2)]) is None
+    # An empty run still fails: nothing ran at all is not "nothing to
+    # verify", it is a run with no successful observation.
+    failed_empty = verifier.verify_desktop_observations([])
+    assert failed_empty is not None
+    assert failed_empty.status is VerificationStatus.FAILED
+    assert failed_empty.error == "desktop_no_observable_tool_action"
+    # A failed read-only call on its own is still a failure to observe.
+    failed_read = verifier.verify_desktop_observations(
+        [
+            _call(
+                "snapshot",
+                {"page_id": PAGE},
+                ok=False,
+                error="snapshot failed",
+                args={"page_id": PAGE},
+            )
+        ]
+    )
+    assert failed_read is not None
+    assert failed_read.status is VerificationStatus.FAILED
+    assert failed_read.error == "snapshot failed"
+
+
 def test_click_without_observation_is_unconfirmed() -> None:
     result = VerifierRuntime().verify_browser_postconditions([_click()])
 

@@ -610,6 +610,14 @@ def test_combine_outcomes_empty_is_unknown_not_passed() -> None:
             [VerificationOutcome.NOT_APPLICABLE, VerificationOutcome.PASSED],
             VerificationOutcome.PASSED,
         ),
+        (
+            [VerificationOutcome.NOT_APPLICABLE, VerificationOutcome.FAILED],
+            VerificationOutcome.FAILED,
+        ),
+        (
+            [VerificationOutcome.NOT_APPLICABLE, VerificationOutcome.UNKNOWN],
+            VerificationOutcome.UNKNOWN,
+        ),
     ],
 )
 def test_combine_outcomes_non_empty_semantics_unchanged(
@@ -618,6 +626,34 @@ def test_combine_outcomes_non_empty_semantics_unchanged(
     # T-D forbids changing combine for non-empty lists: FAILED wins,
     # then UNKNOWN; all-NOT_APPLICABLE stays NOT_APPLICABLE.
     assert _combine_outcomes(outcomes) is expected
+
+
+@pytest.mark.parametrize(
+    ("verification", "state_changing", "expected"),
+    [
+        (VerificationOutcome.PASSED, True, VerificationStatus.PASSED),
+        (VerificationOutcome.FAILED, True, VerificationStatus.FAILED),
+        (VerificationOutcome.UNKNOWN, True, VerificationStatus.ERROR),
+        (VerificationOutcome.NOT_APPLICABLE, False, VerificationStatus.PASSED),
+        (VerificationOutcome.NOT_APPLICABLE, True, VerificationStatus.ERROR),
+    ],
+)
+def test_report_verification_result_projection(
+    verification: VerificationOutcome,
+    state_changing: bool,
+    expected: VerificationStatus,
+) -> None:
+    # E05-T03 §10: the projection is a pure function of the canonical
+    # outcome — a full DONE reports PASSED (including the legacy
+    # NOT_APPLICABLE read-only case), anything not full DONE reports
+    # FAILED or ERROR. The projection itself is not changed by E05-T03.
+    outcome = _outcome(
+        TerminalReason.COMPLETED,
+        Disposition.FULL,
+        verification,
+        state_changing=state_changing,
+    )
+    assert outcome.report_verification_result().status is expected
 
 
 def test_combine_verifications_empty_is_none() -> None:

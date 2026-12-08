@@ -324,7 +324,15 @@ class VerifierRuntime:
     def verify_desktop_observations(
         self,
         calls: Sequence[tuple[str, dict[str, JSONValue], ToolResult]],
-    ) -> VerificationResult:
+    ) -> VerificationResult | None:
+        """Verify desktop observations against later re-observation.
+
+        ``None`` means the channel does not apply: no state-changing
+        call ran, so there is nothing to verify (E05-T03 Q1 variant A —
+        the same semantics as ``verify_browser_postconditions`` when no
+        browser call changes state). A read-only run must not receive
+        PASSED from a channel that checked nothing.
+        """
         start = time.monotonic()
         if not calls:
             return _desktop_observation_result(
@@ -361,7 +369,12 @@ class VerifierRuntime:
                     reason=f"desktop_result_verification_required:{name}",
                     duration_seconds=time.monotonic() - start,
                 )
-        elif change_attempts or not any(result.ok for _, _, result in calls):
+            return _desktop_observation_result(
+                status=VerificationStatus.PASSED,
+                reason=f"Verified {len(calls)} Desktop tool observation(s).",
+                duration_seconds=time.monotonic() - start,
+            )
+        if change_attempts or not any(result.ok for _, _, result in calls):
             last_error = next(
                 (result.error for _, _, result in reversed(calls) if result.error),
                 "desktop_no_successful_observation",
@@ -371,11 +384,10 @@ class VerifierRuntime:
                 reason=last_error,
                 duration_seconds=time.monotonic() - start,
             )
-        return _desktop_observation_result(
-            status=VerificationStatus.PASSED,
-            reason=f"Verified {len(calls)} Desktop tool observation(s).",
-            duration_seconds=time.monotonic() - start,
-        )
+        # No state-changing call ran, so there is nothing to verify:
+        # the channel does not apply instead of reporting PASSED for
+        # an effect nobody checked (E05-T03).
+        return None
 
     def verify_browser_postconditions(
         self,
@@ -386,7 +398,7 @@ class VerifierRuntime:
         Отвечает на вопрос канонического outcome — «подтверждено ли
         целевое состояние», а не на вопрос desktop gate «была ли
         re-observation перед финишем» (это ``verify_desktop_observations``;
-        семантика desktop-пути не меняется).
+        семантика desktop-пути для изменяющих вызовов не меняется).
 
         Правила (решение владельца 2026-11-22):
         - self-verified операции (``verified=True`` в результате tool:

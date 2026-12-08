@@ -12,7 +12,11 @@ from typing import Protocol, TypeVar
 
 from core.approval_policy import ApprovalRequired
 from core.mwv.models import VerificationResult, VerificationStatus
-from core.mwv.verifier_runtime import VerifierRuntime, desktop_last_state_change_succeeded
+from core.mwv.verifier_runtime import (
+    VerifierRuntime,
+    _desktop_call_changes_state,
+    desktop_last_state_change_succeeded,
+)
 from core.postcondition_binding import bind_run_postconditions_detailed
 from core.postconditions import (
     Postcondition,
@@ -140,7 +144,7 @@ class DesktopRunCoordinator:
 @dataclass(frozen=True, slots=True)
 class DesktopRunOutcome:
     text: str
-    verification: VerificationResult
+    verification: VerificationResult | None
     loop_result: AgentToolLoopResult
     # Канонический outcome (ADR-0002), выведенный из loop result и
     # комбинированной верификации (desktop observations + browser
@@ -513,7 +517,7 @@ class DesktopRuntime:
         brain = self.parent._get_main_brain()
         capability = brain.native_tool_capability()
         if not capability.allowed:
-            verification = _failed_verification("native_tools_required")
+            verification: VerificationResult | None = _failed_verification("native_tools_required")
             empty = AgentToolLoopResult(
                 text="",
                 messages=[],
@@ -549,6 +553,12 @@ class DesktopRuntime:
 
         def _final_gate(calls: Sequence[ExecutedToolCall]) -> str | None:
             verification = self._verify(list(calls))
+            if verification is None:
+                # The desktop channel does not apply: no state-changing
+                # call ran yet, so there is nothing to object to. A
+                # state-changing call without confirmation still fails
+                # the gate — the channel returns FAILED then, not None.
+                return None
             if verification.status == VerificationStatus.PASSED:
                 return None
             error = verification.error or verification.excerpt or "desktop_verification_failed"
@@ -704,9 +714,15 @@ class DesktopRuntime:
                 canonical_outcome=canonical_outcome,
                 cleanup_failure=_cleanup_failure_reason(cleanup),
             )
-        if loop_result.error is not None or verification.status != VerificationStatus.PASSED:
+        if loop_result.error is not None or (
+            verification is not None and verification.status != VerificationStatus.PASSED
+        ):
             cleanup = self._cleanup_unverified_launches(gateway)
-            reason = loop_result.error or verification.error or "desktop_verification_failed"
+            reason = (
+                loop_result.error
+                or (verification.error if verification is not None else None)
+                or "desktop_verification_failed"
+            )
             return DesktopRunOutcome(
                 text=f"Desktop task stopped: {reason}{_cleanup_failure_suffix(cleanup)}",
                 verification=verification,
@@ -714,7 +730,14 @@ class DesktopRuntime:
                 canonical_outcome=canonical_outcome,
                 cleanup_failure=_cleanup_failure_reason(cleanup),
             )
-        text = loop_result.text.strip() or "Desktop task completed and verified."
+        if loop_result.text.strip():
+            text = loop_result.text.strip()
+        elif verification is None:
+            # No channel applied: the run completed without a verified
+            # effect, so the fallback must not claim one (E05-T03).
+            text = "Desktop task completed."
+        else:
+            text = "Desktop task completed and verified."
         self.parent.desktop_execution_control.drain_launches()
         return DesktopRunOutcome(
             text=text,
@@ -723,7 +746,7 @@ class DesktopRuntime:
             canonical_outcome=canonical_outcome,
         )
 
-    def _verify(self, calls: list[ExecutedToolCall]) -> VerificationResult:
+    def _verify(self, calls: list[ExecutedToolCall]) -> VerificationResult | None:
         observations = [(item.call.name, dict(item.call.arguments), item.result) for item in calls]
         return self.verifier.verify_desktop_observations(observations)
 
@@ -749,22 +772,26 @@ class DesktopRuntime:
         сохраняется и канонический outcome — FAILED с исходной ошибкой,
         а не UNVERIFIED.
         """
+        calls = [
+            (item.call.name, dict(item.call.arguments), item.result)
+            for item in loop_result.tool_calls
+        ]
         effective = loop_result
         if (
             loop_result.error is not None
             and gate_errors
             and loop_result.error == gate_errors[-1]
-            and desktop_last_state_change_succeeded(
-                [
-                    (item.call.name, dict(item.call.arguments), item.result)
-                    for item in loop_result.tool_calls
-                ]
-            )
+            and desktop_last_state_change_succeeded(calls)
         ):
             effective = replace(loop_result, error=None)
         return outcome_from_loop_result(
             effective,
-            state_changing=bool(loop_result.tool_calls),
+            # Whether the run changed state is decided by the same
+            # predicate the desktop channel uses: a read-only run has
+            # no state-changing call, so its canonical verification may
+            # be NOT_APPLICABLE (E05-T03 Q1). Counting every tool call
+            # as state-changing would keep read-only runs UNVERIFIED.
+            state_changing=any(_desktop_call_changes_state(name, args) for name, args, _ in calls),
             verification=combined_verification,
         )
 

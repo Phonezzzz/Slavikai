@@ -18,7 +18,7 @@ from core.approval_policy import ApprovalRequired
 from core.decision.handler import DecisionContext
 from core.decision.memory_save import build_memory_save_packet
 from core.mwv.models import StopReasonCode
-from core.run_outcome import TerminalReason
+from core.run_outcome import TerminalReason, VerificationOutcome
 from core.skills.index import SkillMatchDecision
 from core.tool_loop import AgentToolLoop, AgentToolLoopResult, ToolLoopExecutionError
 from core.user_auth import UserAuthRequest, UserAuthRequired
@@ -786,10 +786,18 @@ class AgentRoutingMixin:
         # DesktopRuntime и здесь не переписывается.
         text = outcome.text
         report_verifier = outcome.verification
-        verification_label = outcome.verification.status.value
+        verification_label = (
+            outcome.verification.status.value
+            if outcome.verification is not None
+            else VerificationOutcome.NOT_APPLICABLE.value
+        )
         if canonical is not None:
             report_verifier = canonical.report_verification_result(
-                duration_seconds=outcome.verification.duration_seconds
+                duration_seconds=(
+                    outcome.verification.duration_seconds
+                    if outcome.verification is not None
+                    else 0.0
+                )
             )
             verification_label = canonical.verification.outcome.value
             if canonical.ui_label == "UNVERIFIED":
@@ -814,7 +822,11 @@ class AgentRoutingMixin:
         stop_reason_code = (
             None
             if (canonical is not None and canonical.terminal_reason is TerminalReason.COMPLETED)
-            or (outcome.verification.ok and outcome.loop_result.error is None)
+            or (
+                outcome.verification is not None
+                and outcome.verification.ok
+                and outcome.loop_result.error is None
+            )
             else StopReasonCode.VERIFIER_FAILED
         )
         response = self._append_report_block(

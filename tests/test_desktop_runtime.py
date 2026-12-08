@@ -179,6 +179,82 @@ def test_desktop_runtime_reuses_native_loop_and_requires_verification(tmp_path: 
     ]
 
 
+def test_read_only_desktop_run_is_done_without_verified_effect(tmp_path: Path) -> None:
+    # E05-T03 Q1 variant A: a run with no state-changing call gets no
+    # PASSED from the desktop channel; the canonical outcome is
+    # NOT_APPLICABLE with DONE/final_success, and no interface claims
+    # a verified effect.
+    path = tmp_path / "result.txt"
+    path.write_text("done", encoding="utf-8")
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="verify",
+                tool_calls=[
+                    ToolCall(
+                        id="verify-1",
+                        name="desktop_verify",
+                        arguments={
+                            "check": "file_contains",
+                            "path": str(path),
+                            "expected": "done",
+                        },
+                    )
+                ],
+            ),
+            LLMResult(text=""),
+        ]
+    )
+    outcome = DesktopRuntime(DesktopParent(brain, _desktop_registry(tmp_path))).run(
+        "Check the file"
+    )
+
+    assert outcome.verification is None
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.NOT_APPLICABLE
+    assert outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.ui_label == "DONE"
+    assert outcome.canonical_outcome.communication_class == "final_success"
+    assert (
+        outcome.canonical_outcome.report_verification_result().status is VerificationStatus.PASSED
+    )
+    # The empty final text falls back to a completion claim without a
+    # verification claim: the interface must not say "verified".
+    assert outcome.text == "Desktop task completed."
+
+
+def test_unconfirmed_state_change_desktop_run_is_not_done(tmp_path: Path) -> None:
+    # E05-T03 Q2 variant A: a state-changing call without later
+    # confirmation stays fail-closed — the run is not DONE and the
+    # outcome is UNVERIFIED.
+    path = tmp_path / "result.txt"
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="write",
+                tool_calls=[
+                    ToolCall(
+                        id="write-1",
+                        name="desktop_file_write",
+                        arguments={"path": str(path), "content": "done"},
+                    )
+                ],
+            ),
+            LLMResult(text="done"),
+        ]
+    )
+    outcome = DesktopRuntime(
+        DesktopParent(brain, _desktop_registry(tmp_path)), max_iterations=2
+    ).run("Write the file")
+
+    assert outcome.verification is not None
+    assert outcome.verification.status is VerificationStatus.FAILED
+    assert outcome.canonical_outcome is not None
+    assert not outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.ui_label == "UNVERIFIED"
+    assert outcome.canonical_outcome.verification.outcome is VerificationOutcome.FAILED
+
+
 def test_shared_desktop_coordinator_returns_busy_without_running_model(tmp_path: Path) -> None:
     coordinator = DesktopRunCoordinator()
     assert coordinator.try_acquire()
