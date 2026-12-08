@@ -396,6 +396,11 @@ class PlaywrightBrowserBackend:
             # Закрытие тоже не запускает браузер: на холодной сессии
             # закрывать нечего, а запуск Chromium ради немедленного
             # закрытия — тот же класс побочного эффекта.
+            # На тёплой сессии отмена проверяется до эффекта: close
+            # после отмены не должен закрывать браузер (DOT [FINDING]
+            # 2026-12-08 — регрессия fix-pass #3).
+            if self._is_started() and self._cancelled():
+                return ToolResult.failure("Browser operation cancelled.")
             self.close()
             return ToolResult.success(
                 {

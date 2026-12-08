@@ -621,6 +621,29 @@ def test_browser_close_on_cold_session_does_not_start_browser(
     assert backend._context is None
 
 
+def test_browser_close_on_warm_session_after_cancellation_does_not_close(
+    tmp_path: Path,
+) -> None:
+    # DOT [FINDING] 2026-12-08: fix-pass #3 перенёс ветку close выше
+    # проверки отмены — тёплый close после отмены закрывал браузер.
+    # Отмена проверяется до эффекта: браузер остаётся запущенным.
+    context = InteractiveContext()
+    browser = ClosableBrowser()
+    playwright = StoppablePlaywright()
+    backend = PlaywrightBrowserBackend(_security(tmp_path), cancelled=lambda: True)
+    backend._context = context  # type: ignore[assignment]
+    backend._browser = browser  # type: ignore[assignment]
+    backend._playwright = playwright  # type: ignore[assignment]
+
+    result = backend.handle(ToolRequest("desktop_browser", {"operation": "close"}))
+
+    assert not result.ok
+    assert result.error == "Browser operation cancelled."
+    assert not context.closed and not browser.closed and not playwright.stopped
+    assert backend._browser is browser  # type: ignore[comparison-overlap]
+    assert backend._context is context  # type: ignore[comparison-overlap]
+
+
 def test_browser_state_changing_open_on_cold_session_still_starts_browser(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
