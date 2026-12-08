@@ -1,5 +1,5 @@
 version: 2
-revision: 39
+revision: 40
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -279,7 +279,7 @@ tickets:
     CI x2 SUCCESS. Закрыто ранее: security escape rename/delete (a541b454, pinned fds), обход overwrite=false
     через симлинк (d052057, guard после readlink), search budget/dotdot/O_PATH parents/O_NOFOLLOW (346f1fd5),
     ограничение перебора каталога до сортировки (171dbb6f, DOT finding workspace_tools.py:2118-2122).
-    Открыто на 2026-12-08 07:25Z: gate-review Gemini 6234469016 на 171dbb6f дал один medium — os.O_PATH
+    Открыто на 2026-12-08 04:52Z: gate-review Gemini 6234469016 на 171dbb6f дал один medium — os.O_PATH
     используется напрямую (tools/workspace_tools.py:588/606/947) без fallback уровня модуля; на macOS
     атрибута нет -> AttributeError при заявленной поддержке Linux/macOS (README.md:23, docs/for-humans/DEPLOYMENT.md:7),
     тогда как принятый в пакете принцип (§15) — вне Linux отказ, а не деградация, и тот же класс уже закрыт
@@ -287,7 +287,7 @@ tickets:
     READY не выставлен: DEC-E04-T03-DEP-001/DEP-002; после merge #234 — прогон S1-S6 на merge-SHA, затем
     снятие blocker штатным edit.'
   updated_by: buffy
-  updated_at: '2026-12-08T04:53:43.575824+00:00'
+  updated_at: '2026-12-08T04:54:31.479895+00:00'
 - id: E04-T04
   title: 'Workspace Executor: tool qualification (health -> model tool list)'
   epic: E04
