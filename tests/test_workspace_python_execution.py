@@ -1115,7 +1115,7 @@ def test_admission_refusal_releases_the_fresh_stage_instead_of_blocking_the_prin
 
 
 def test_unconfirmed_container_removal_after_admission_keeps_the_stage_for_review(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     """Наоборот: если admission создал контейнер и не смог его удалить, stage —
     единственная связь с ним. Отказ обязан удержать его и сказать ``retained``,
@@ -1140,7 +1140,8 @@ def test_unconfirmed_container_removal_after_admission_keeps_the_stage_for_revie
         "subprocess.Popen", lambda *args, **kwargs: pytest.fail("nothing may start")
     )
 
-    outcome = executor.execute_python(binding, "script.py", timeout=3)
+    with caplog.at_level("WARNING", logger="core.workspace_python_execution"):
+        outcome = executor.execute_python(binding, "script.py", timeout=3)
 
     assert outcome.state == "unavailable"
     assert outcome.reason_code == "workspace_unavailable"
@@ -1149,6 +1150,18 @@ def test_unconfirmed_container_removal_after_admission_keeps_the_stage_for_revie
     assert outcome.retained_stage is not None
     assert outcome.retained_operation == "slavikai-workspace-synthetic"
     assert outcome.container_id == "synthetic-cid"
+    assert pool.bounded is not None
+    records = [
+        record.getMessage()
+        for record in caplog.records
+        if "Retained workspace stage" in record.getMessage()
+    ]
+    assert any(
+        str(pool.bounded.stage.root) in message
+        and "slavikai-workspace-synthetic" in message
+        and "synthetic-cid" in message
+        for message in records
+    ), records
     assert pool.released == []
     assert pool.allocations
     assert pool.bounded is not None and pool.bounded.stage._state == "unknown"
@@ -1346,9 +1359,21 @@ def test_unstarted_refusal_matrix_reports_start_slot_and_caller_separately(
 
     if not removal_confirmed:
         # Доверенная запись привязки удержанного stage к контейнеру создаётся
-        # самим исполнением, независимо от кода отказа и фазы.
-        assert "synthetic-own" in caplog.text
-        assert "synthetic-cid" in caplog.text
+        # самим исполнением, независимо от кода отказа и фазы; одна и та же
+        # запись обязана содержать stage, имя операции и подтверждённый ID.
+        assert pool.bounded is not None
+        records = [
+            record.getMessage()
+            for record in caplog.records
+            if "Retained workspace stage" in record.getMessage()
+        ]
+        assert records, "retention must be recorded"
+        assert any(
+            str(pool.bounded.stage.root) in message
+            and "synthetic-own" in message
+            and "synthetic-cid" in message
+            for message in records
+        ), records
 
     # 3. Что получила вызывающая сторона.
     if phase == "capture_begin_fault":

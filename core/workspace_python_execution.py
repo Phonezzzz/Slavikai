@@ -265,7 +265,8 @@ class _IsolatedRunner:
             pool.release_unstarted(bounded)
         except (OSError, WorkspaceUnavailable):
             logger.warning(
-                "Staging slot release after an unstarted refusal did not complete",
+                "Staging slot release after an unstarted refusal did not complete for stage %s",
+                bounded.stage.root,
                 exc_info=True,
             )
             try:
@@ -421,9 +422,13 @@ class _IsolatedRunner:
                 # stage к контейнеру (DOT P2 на #262, Codex P2 на #263). Она не
                 # зависит от кода отказа и от того, какой lane (Python или
                 # command) вызвал runner: ни один потребитель не должен
-                # восстанавливать привязку из outcome-фильтров.
+                # восстанавливать привязку из outcome-фильтров. Формат записи
+                # один на все ветки удержания — stage, имя операции, известный ID
+                # (DOT FINDING на #263): без ссылки на stage запись не связывает
+                # слот с контейнером.
                 logger.warning(
-                    "Retained workspace stage is bound to container %s (id=%s)",
+                    "Retained workspace stage %s is bound to container %s (id=%s)",
+                    prepared.stage.root,
                     prepared.name,
                     prepared.container_id,
                 )
