@@ -346,11 +346,7 @@ class _PauseSource:
     run: TaskRun
 
 
-def _claim_pause(
-    binding: CaptureBinding,
-    state: RunOperatingState,
-    restored: RestoredPause,
-) -> None:
+def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
     """Mark the pause as consumed before its operation is dispatched.
 
     A crash between the dispatch and the next record must not leave a pause that
@@ -377,6 +373,26 @@ def _claim_pause(
     if not won:
         # Another process claimed this pause between the read and the claim.
         raise DurablePauseRefused("resume_already_claimed")
+
+
+def _durable_pause_of(binding: CaptureBinding | None) -> RunOperatingState | None:
+    """The durable pause of a live run, or ``None`` when it has no store.
+
+    A run that runs without a durable store keeps today's in-memory behaviour: it
+    has nothing to claim and nothing another process could replay.
+    """
+    if binding is None:
+        return None
+    reader = getattr(binding.store, "run_state", None)
+    if reader is None:  # pragma: no cover - the durable store always reads
+        return None
+    try:
+        state: RunOperatingState | None = reader(binding.run.scope, binding.run.task_run_id)
+    except Exception:
+        return None
+    if state is None or state.continuation is None or state.continuation.claimed:
+        return None
+    return state
 
 
 def _restored_continuation(
@@ -1303,7 +1319,7 @@ class AutoPresetRunner:
         live path uses — with a frame rebuilt from those facts.
         """
         restored, state, run_root = self.prove_durable_pause(binding.store, binding.run)
-        _claim_pause(binding, state, restored)
+        _claim_pause(binding, state)
         budgets = _resolve_auto_budgets()
         if restored.deadline_seconds is not None:
             # The run's runtime budget is the one it started with; a restart does
@@ -1440,6 +1456,12 @@ class AutoPresetRunner:
         if cancellation_token is not None and cancellation_token.is_set():
             raise AutoContinuationUnavailable("auto_continuation_not_started")
         paused = self._paused_runs.pop(run_id)
+        pause_state = _durable_pause_of(paused.frame.capture_binding)
+        if pause_state is not None:
+            try:
+                _claim_pause(paused.frame.capture_binding, pause_state)  # type: ignore[arg-type]
+            except DurablePauseRefused as exc:
+                raise AutoContinuationUnavailable(exc.code) from exc
         paused.frame.state["approval"] = None
         # The resumed frame still carries waiting_approval: publish
         # RUNNING before the loop starts so last_auto_state and the UI

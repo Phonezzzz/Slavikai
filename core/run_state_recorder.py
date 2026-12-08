@@ -133,6 +133,13 @@ def _pending_subject(pending: object, *, call: object | None = None) -> PendingS
 
 
 _MAX_ARGUMENT_CHARS = 256
+# A stored argument must be one token: paths, ids, names and bare URLs pass, while
+# a command line with its switches, quoting and redirections does not. The keys
+# below are refused whatever their value.
+_COMMAND_ARGUMENT_KEYS = frozenset(
+    {"command", "commands", "cmd", "argv", "script", "shell", "code", "source", "snippet"}
+)
+_ARGUMENT_TOKEN = re.compile(r"[\w./:@+~-]{1,256}")
 _CONTENT_ARGUMENT_KEYS = frozenset(
     {"content", "patch", "text", "data", "body", "new_text", "old_text"}
 )
@@ -207,10 +214,15 @@ def _project_arguments(arguments: object, schema: object) -> dict[str, object] |
     for key, value in arguments.items():
         if not isinstance(key, str) or key not in properties:
             return None
-        if key.strip().lower() in _SENSITIVE_ARGUMENT_KEYS | _CONTENT_ARGUMENT_KEYS:
+        if (
+            key.strip().lower()
+            in _SENSITIVE_ARGUMENT_KEYS | _CONTENT_ARGUMENT_KEYS | _COMMAND_ARGUMENT_KEYS
+        ):
             return None
         if isinstance(value, str):
-            if len(value) > _MAX_ARGUMENT_CHARS or any(character in value for character in "\n\r="):
+            # A command line is an argv, not a fact to keep: only a single
+            # bounded token is storable, so shells, quotes and switches are out.
+            if _ARGUMENT_TOKEN.fullmatch(value) is None or "=" in value:
                 return None
         elif type(value) not in (int, float, bool):
             return None

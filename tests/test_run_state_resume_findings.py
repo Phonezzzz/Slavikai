@@ -366,3 +366,81 @@ def test_an_unknown_tool_is_treated_as_state_changing(tmp_path: Path) -> None:
     ]
 
     assert _executed_state_changing(executed, agent.tool_registry) is True
+
+
+# Follow-up P1: the live resume claims the pause too, so a crash cannot replay it.
+
+
+def test_a_live_resume_claims_the_pause_before_it_dispatches(tmp_path: Path) -> None:
+    class _AskOnce(Brain):
+        supports_native_tools = True
+
+        def generate(self, messages, config=None, tools=None):
+            del config, tools
+            if messages[-1].role == "tool":
+                return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="ask",
+                tool_calls=[ToolCall(id="net-1", name="pending_network", arguments={})],
+            )
+
+    agent = _agent(tmp_path, _AskOnce())
+    executed: list[str] = []
+
+    def dies_after_the_effect(request):
+        executed.append(request.name)
+        # The process dies while the confirmed operation is in flight: its effect
+        # exists, and no later process may run it again.
+        raise SystemExit(1)
+
+    agent.tool_registry.register(
+        "pending_network",
+        dies_after_the_effect,
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={"type": "object"},
+    )
+    store, binding, scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("touch the network", capture_binding=binding)
+    run_id = binding.run.task_run_id
+
+    with pytest.raises(SystemExit):
+        preset.resume(agent.last_auto_state["run_id"])
+
+    assert executed == ["pending_network"]
+    claimed = store.run_state(scope, run_id)
+    assert claimed.continuation is not None and claimed.continuation.claimed is True
+
+    with pytest.raises(AutoContinuationUnavailable, match="resume_already_claimed"):
+        AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
+            CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id))
+        )
+    assert executed == ["pending_network"]
+
+
+# Follow-up P1: a command line is an argv, never a durable fact.
+
+
+def test_a_command_line_is_never_stored(tmp_path: Path) -> None:
+    agent, store, binding, scope, executed = _pause_with_call(
+        tmp_path,
+        arguments={"command": 'curl -H "X-Auth: private-value" https://example.org'},
+        properties={"command": {"type": "string"}},
+    )
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.continuation.paused_call is not None
+    assert state.continuation.paused_call.request_json is None
+    payload = canonical_json(state.continuation.to_payload())
+    assert "X-Auth" not in payload and "example.org" not in payload
+
+    with pytest.raises(AutoContinuationUnavailable, match="resume_subject_unavailable"):
+        AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
+            CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id))
+        )
+    assert executed == []
