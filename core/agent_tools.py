@@ -40,6 +40,7 @@ from core.run_contract import RunBudget, RunSpec, build_run_spec
 from core.skills.candidates import CandidateDraft, sanitize_text, suggest_patterns
 from core.skills.index import SkillMatch, SkillMatchDecision, SkillResolution
 from core.skills.models import SkillRisk
+from core.task_run_storage import RunConflictError
 from core.tool_gateway import ToolGateway
 from core.tool_loop import (
     AgentToolLoop,
@@ -539,11 +540,11 @@ class AgentToolsMixin:
             raise ChatApprovalUnavailable("approval_continuation_unavailable")
         scope = RunScope(self.user_id, self.session_id)
         try:
-            run = store.get(scope, run_id)
-        except LookupError as exc:
+            # A restart marks unfinished runs for recovery; the recorded pause is
+            # what lets this one leave recovery, and a run without one stays there.
+            run = store.resume_paused_run(scope, run_id)
+        except (LookupError, RunConflictError) as exc:
             raise ChatApprovalUnavailable("approval_continuation_unavailable") from exc
-        if run.state != RunState.RUNNING:
-            raise ChatApprovalUnavailable("approval_continuation_unavailable")
         binding = CaptureBinding(store, run)
         try:
             outcome = self.auto_preset.resume_durable(
@@ -551,6 +552,21 @@ class AgentToolsMixin:
             )
         except AutoContinuationUnavailable as exc:
             raise ChatApprovalUnavailable(str(exc)) from exc
+        except ApprovalRequired as exc:
+            # The resumed run asked for another action: that is a new pause of the
+            # same run, and it goes through the same capture the live path uses.
+            self._capture_chat_approval(exc, run_id)
+            return AgentResponse(
+                self._handle_approval_required(
+                    exc.request,
+                    raw_input=run_id,
+                    source_endpoint=self.last_approval_source_endpoint,
+                    resume_payload=self.last_approval_resume_payload,
+                )
+            )
+        except UserAuthRequired as exc:
+            self._capture_chat_approval(exc, run_id)
+            return AgentResponse(self._handle_user_auth_required(exc.request, raw_input=run_id))
         self._log_chat_interaction(raw_input=run_id, response_text=outcome.text)
         return AgentResponse(outcome.text, runtime_result=outcome)
 

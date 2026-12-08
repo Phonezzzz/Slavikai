@@ -26,7 +26,7 @@ from core.run_outcome import run_outcome_from_state
 from core.task_run_storage import TaskRunStore
 from llm.brain_base import Brain
 from llm.types import LLMResult, LLMUsage, ToolCall
-from shared.task_run import canonical_json
+from shared.task_run import RunState, canonical_json
 from tests.test_run_state_product_path import PauseBrain, _agent, _durable_run
 from tests.test_run_state_recovery import _register_counter
 
@@ -119,15 +119,12 @@ try:
     response = agent.resume_restarted_auto_run(run_id, store=store)
 except ChatApprovalUnavailable as exc:
     print(json.dumps({"ok": False, "error": str(exc)}))
-except Exception as exc:  # noqa: BLE001 - a second pause leaves the run waiting
-    from core.approval_policy import ApprovalRequired
-
-    if isinstance(exc, ApprovalRequired):
+else:
+    if agent.last_approval_request is not None:
+        # The resumed run asked for the next action: a new pause of the same run.
         print(json.dumps({"ok": False, "paused": True}))
     else:
-        raise
-else:
-    print(json.dumps({"ok": True, "output": response.text}))
+        print(json.dumps({"ok": True, "output": response.text}))
 """
 
 
@@ -273,6 +270,11 @@ def test_a_run_paused_twice_is_resumed_across_two_restarts(tmp_path: Path) -> No
     assert first.returncode == 0, first.stderr[-4000:]
     assert json.loads(first.stdout.strip().splitlines()[-1]) == {"ok": False, "paused": True}
     assert marker.read_text(encoding="utf-8").splitlines() == ["executed"]
+    # The second pause records the call the first resume spent: a restart never
+    # refills the run's budget.
+    paused_again = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
+    assert paused_again.continuation is not None
+    assert paused_again.continuation.tool_calls_used == 1
 
     second, _marker = _run_worker(tmp_path, store.path, binding.run.task_run_id)
     assert second.returncode == 0, second.stderr[-4000:]
@@ -281,3 +283,58 @@ def test_a_run_paused_twice_is_resumed_across_two_restarts(tmp_path: Path) -> No
     assert marker.read_text(encoding="utf-8").splitlines() == ["executed", "executed"]
     state = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
     assert state.outcome is not None
+
+
+def test_a_pause_survives_the_server_startup_recovery_sweep(tmp_path: Path) -> None:
+    """A real restart marks unfinished runs for recovery before anything runs."""
+    _agent_obj, store, binding, scope, _executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    # What ``open_task_run_server`` does on startup, before any request arrives.
+    TaskRunStore(store.path)._mark_unfinished_for_recovery()
+    assert TaskRunStore(store.path).get(scope, run_id).state is RunState.RECOVERY_REQUIRED
+
+    completed, marker = _run_worker(tmp_path, store.path, run_id)
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert payload["ok"] is True, payload
+    assert marker.read_text(encoding="utf-8").splitlines() == ["executed"]
+    state = TaskRunStore(store.path).run_state(scope, run_id)
+    assert state.outcome is not None
+    assert run_outcome_from_state(state.outcome).ui_label in {"DONE", "UNVERIFIED"}
+
+
+def test_a_recovered_run_without_a_pausable_record_is_not_replayed(tmp_path: Path) -> None:
+    """Recovery is left to reconciliation when the record proves no pause."""
+    _agent_obj, store, binding, scope, _executed = _pause(
+        tmp_path, arguments={"api_key": "sk-live-secret"}
+    )
+    run_id = binding.run.task_run_id
+    TaskRunStore(store.path)._mark_unfinished_for_recovery()
+    completed, marker = _run_worker(tmp_path, store.path, run_id)
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert payload["ok"] is False
+    assert "approval_continuation_unavailable" in payload["error"]
+    assert not marker.exists()
+    restarted = TaskRunStore(store.path)
+    assert restarted.get(scope, run_id).state is RunState.RECOVERY_REQUIRED
+    assert restarted.run_state(scope, run_id).outcome is None
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"op": "write", "path": "config.env", "content": "SERVICE_PASSWORD=private-value"},
+        {"op": "write", "path": "notes.md", "content": "ordinary text"},
+    ],
+)
+def test_file_content_is_never_written_to_the_record(
+    tmp_path: Path, arguments: dict[str, object]
+) -> None:
+    """A write's body is not a credential by name and may hold one anyway."""
+    _agent_obj, store, binding, _scope, _executed = _pause(tmp_path, arguments=arguments)
+    state = TaskRunStore(store.path).run_state(binding.run.scope, binding.run.task_run_id)
+    assert state.continuation is not None
+    assert state.continuation.paused_call is not None
+    assert state.continuation.paused_call.request_json is None
+    assert "private-value" not in json.dumps(state.continuation.to_payload())

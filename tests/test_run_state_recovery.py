@@ -230,3 +230,57 @@ def test_a_restarted_runner_resumes_the_paused_run(tmp_path: Path) -> None:
     state = TaskRunStore(store.path).run_state(scope, binding.run.task_run_id)
     assert state.outcome is not None
     assert run_outcome_from_state(state.outcome).ui_label in {"DONE", "UNVERIFIED"}
+
+
+def test_the_restored_continuation_carries_the_call_its_budget_and_the_answer(
+    tmp_path: Path,
+) -> None:
+    """The loop answers pending_calls[0]; the restored transcript must hold that call."""
+    from core.approval_policy import ApprovalPrompt, ApprovalRequest
+    from core.auto_preset import _restored_continuation
+    from core.response_preferences import ResponsePreferences
+    from core.run_state_recovery import RestoredPause
+
+    approval = ApprovalRequest(
+        category="NETWORK_RISK",
+        required_categories=["NETWORK_RISK"],
+        prompt=ApprovalPrompt(what="read", why="risk", risk="network", changes=[]),
+        tool="pending_network",
+        details={"arguments": {"url": "https://example.test"}},
+        session_id="auto-session",
+    )
+    restored = RestoredPause(
+        goal="touch the network",
+        run_id="run-1",
+        runtime_root=None,
+        started_at="2026-12-08T10:00:00+00:00",
+        call_id="call-7",
+        tool="pending_network",
+        arguments={"url": "https://example.test"},
+        approval=approval,
+        iteration=2,
+        max_iterations=5,
+        max_tool_calls=6,
+        max_model_tokens=None,
+        model_usage=None,
+        prior_effects=False,
+        verifier_criterion_sha256=None,
+        repo_verification_required=False,
+        verifier_criterion_rejected=False,
+        tool_calls_used=3,
+    )
+    continuation = _restored_continuation(
+        restored,
+        system_prompt="system",
+        preferences=ResponsePreferences("technical", "ORIGINAL_PRIVATE"),
+        tools=[],
+        config=None,
+        capture_binding=None,
+    )
+    assert continuation.calls_used == 3
+    assert continuation.pending_calls[0].id == "call-7"
+    assistant = continuation.history[-1]
+    assert assistant.role == "assistant"
+    assert assistant.tool_calls is not None
+    assert assistant.tool_calls[0]["id"] == "call-7"
+    assert assistant.tool_calls[0]["function"]["name"] == "pending_network"

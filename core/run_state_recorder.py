@@ -17,6 +17,7 @@ recorded still runs; what may be missing is the record, not the effect.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, cast
@@ -131,6 +132,14 @@ def _pending_subject(pending: object, *, call: object | None = None) -> PendingS
     raise ValueError(f"unsupported pause subject: {type(pending).__name__}")
 
 
+_CONTENT_ARGUMENT_KEYS = frozenset(
+    {"content", "patch", "text", "data", "body", "new_text", "old_text"}
+)
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?i)\b[a-z0-9_]*"
+    r"(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)"
+    r"[a-z0-9_]*\s*[:=]\s*\S"
+)
 _SENSITIVE_ARGUMENT_KEYS = frozenset(
     {
         "api_key",
@@ -159,12 +168,20 @@ def _looks_sensitive(arguments: object) -> bool:
         item = stack.pop()
         if isinstance(item, dict):
             for key, value in item.items():
-                if isinstance(key, str) and key.strip().lower() in _SENSITIVE_ARGUMENT_KEYS:
-                    return True
+                if isinstance(key, str):
+                    normalised = key.strip().lower()
+                    if normalised in _SENSITIVE_ARGUMENT_KEYS:
+                        return True
+                    if normalised in _CONTENT_ARGUMENT_KEYS and value not in (None, "", (), [], {}):
+                        # Free-form file content is not a credential by name and
+                        # can hold one anyway: the record keeps metadata only.
+                        return True
                 stack.append(value)
         elif isinstance(item, list | tuple):
             stack.extend(item)
-        elif isinstance(item, str) and item.startswith("Bearer "):
+        elif isinstance(item, str) and (
+            item.startswith("Bearer ") or _CREDENTIAL_ASSIGNMENT.search(item)
+        ):
             return True
     return False
 
@@ -286,6 +303,7 @@ class RunOperatingStateRecorder:
         verifier_criterion_sha256: str | None = None,
         repo_verification_required: bool = False,
         verifier_criterion_rejected: bool = False,
+        tool_calls_used: int = 0,
     ) -> None:
         """Record a pause: the continuation facts and the pending approval.
 
@@ -340,6 +358,7 @@ class RunOperatingStateRecorder:
                 verifier_criterion_sha256=verifier_criterion_sha256,
                 repo_verification_required=repo_verification_required,
                 verifier_criterion_rejected=verifier_criterion_rejected,
+                tool_calls_used=tool_calls_used,
                 paused_call=paused_call,
             )
         except Exception as exc:  # noqa: BLE001 - recording never stops a run

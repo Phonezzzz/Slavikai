@@ -100,6 +100,7 @@ class RestoredPause:
     verifier_criterion_sha256: str | None
     repo_verification_required: bool
     verifier_criterion_rejected: bool
+    tool_calls_used: int
 
 
 def restore_pause(state: RunOperatingState) -> RestoredPause:
@@ -174,4 +175,5 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
         verifier_criterion_sha256=continuation.verifier_criterion_sha256,
         repo_verification_required=continuation.repo_verification_required,
         verifier_criterion_rejected=continuation.verifier_criterion_rejected,
+        tool_calls_used=continuation.tool_calls_used,
     )

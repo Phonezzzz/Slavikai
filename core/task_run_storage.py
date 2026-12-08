@@ -970,6 +970,10 @@ class TaskRunStore:
                 RunState.RECOVERY_REQUIRED,
                 TransitionAuthority.RECOVERY,
             ),
+            # A restart marks every unfinished run for recovery, including the one
+            # that was only waiting for a human. Its own recorded pause is the
+            # reconciliation: ``resume_paused_run`` proves it before this edge.
+            (RunState.RECOVERY_REQUIRED, RunState.RUNNING, TransitionAuthority.RECOVERY),
         }
         if submission_id is not None:
             allowed.add((RunState.RUNNING, RunState.RESULT_SUBMITTED, TransitionAuthority.RUNTIME))
@@ -1012,6 +1016,37 @@ class TaskRunStore:
             ),
         )
         return self._record(scope, self._owned_row(conn, scope, task_run_id))
+
+    def resume_paused_run(self, scope: RunScope, task_run_id: str) -> TaskRun:
+        """Return a run left for recovery by a restart to RUNNING, or refuse.
+
+        Startup marks every unfinished run RECOVERY_REQUIRED, so a paused run is
+        in recovery once the process that paused it is gone. A run continues only
+        when its own record proves the pause: a pending operation with its exact
+        subject. Anything else stays in recovery instead of being re-run.
+        """
+        run = self.get(scope, task_run_id)
+        if run.state == RunState.RUNNING:
+            return run
+        if run.state != RunState.RECOVERY_REQUIRED:
+            raise LookupError("Run is not waiting to be resumed")
+        state = self.run_state(scope, task_run_id)
+        continuation = state.continuation
+        paused_call = continuation.paused_call if continuation is not None else None
+        if paused_call is None or paused_call.request_json is None:
+            raise LookupError("Run does not hold a resumable pause")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._transition(
+                conn,
+                scope,
+                task_run_id,
+                expected_version=run.version,
+                state=RunState.RUNNING,
+                authority=TransitionAuthority.RECOVERY,
+                reason_code="paused_run_resumed_after_restart",
+                now=datetime.now(UTC).isoformat(),
+            )
 
     def find_by_request(self, scope: RunScope, request_key: str) -> TaskRun | None:
         """Read a principal/session-owned admission; absence never authorizes rerun."""

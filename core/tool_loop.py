@@ -102,6 +102,9 @@ class ToolLoopContinuation:
     tools: list[ToolSpec]
     config: ModelConfig | None
     max_tool_calls: int | None = None
+    # Calls the run had already executed when it paused; ``executed`` holds only
+    # the calls this loop made, so the budget is spent against both.
+    calls_used: int = 0
     expires_at_monotonic: float | None = None
     model_usage: ModelUsageSummary | None = None
     max_model_tokens: int | None = None
@@ -184,6 +187,7 @@ class AgentToolLoop:
             continuation.max_model_tokens if continuation is not None else self.max_model_tokens
         )
         call_cap = continuation.max_tool_calls if continuation is not None else self.max_tool_calls
+        prior_calls = continuation.calls_used if continuation is not None else 0
         expires_at = (
             continuation.expires_at_monotonic
             if continuation is not None
@@ -322,7 +326,7 @@ class AgentToolLoop:
                 )
                 if expired is not None:
                     return expired
-                if call_cap is not None and len(executed) >= call_cap:
+                if call_cap is not None and prior_calls + len(executed) >= call_cap:
                     return AgentToolLoopResult(
                         model_usage=model_usage,
                         text=final_text,
@@ -383,6 +387,7 @@ class AgentToolLoop:
                             tools,
                             config,
                             call_cap,
+                            prior_calls,
                             expires_at,
                             model_usage,
                             token_cap,
@@ -747,6 +752,7 @@ class AgentToolLoop:
                             tools,
                             config,
                             self.max_tool_calls,
+                            0,
                             self.expires_at_monotonic,
                             dispatch_guard=dispatch_guard,
                         )

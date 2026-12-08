@@ -53,9 +53,14 @@ def test_the_http_continue_resumes_from_the_durable_record(tmp_path, monkeypatch
         memory_inbox_db_path=str(tmp_path / "inbox.db"),
         canonical_atoms_db_path=str(tmp_path / "atoms.db"),
     )
+
+    def _pending_network(request: object) -> ToolResult:
+        executed.append("pending_network")
+        return ToolResult.success({"output": "ok"})
+
     agent.tool_registry.register(
         "pending_network",
-        lambda request: executed.append(request.name) or ToolResult.success({"output": "ok"}),
+        _pending_network,
         enabled=True,
         capability="read",
         risk_classes=["network"],

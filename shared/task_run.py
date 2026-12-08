@@ -402,6 +402,9 @@ class RunContinuationState:
     verifier_criterion_sha256: str | None = None
     repo_verification_required: bool = False
     verifier_criterion_rejected: bool = False
+    # Tool calls the run already executed before it paused: the resumed loop
+    # continues the same budget instead of starting a fresh one.
+    tool_calls_used: int = 0
     paused_call: PausedCallFacts | None = None
 
     def __post_init__(self) -> None:
@@ -423,6 +426,8 @@ class RunContinuationState:
                 raise RunStateCorruptError("continuation.model_usage: ожидались 6 неотрицательных")
         if type(self.prior_effects) is not bool:
             raise RunStateCorruptError("continuation.prior_effects: ожидалось bool")
+        if type(self.tool_calls_used) is not int or self.tool_calls_used < 0:
+            raise RunStateCorruptError("continuation.tool_calls_used: ожидалось целое >= 0")
         for text in (self.goal, self.run_id, self.runtime_root, self.started_at):
             if text is not None:
                 _record_text(text, "continuation", limit=16384)
@@ -456,6 +461,7 @@ class RunContinuationState:
             "verifier_criterion_sha256": self.verifier_criterion_sha256,
             "repo_verification_required": self.repo_verification_required,
             "verifier_criterion_rejected": self.verifier_criterion_rejected,
+            "tool_calls_used": self.tool_calls_used,
             "paused_call": self.paused_call.to_payload() if self.paused_call is not None else None,
         }
 
@@ -491,6 +497,7 @@ class RunContinuationState:
                 "verifier_criterion_sha256",
                 "repo_verification_required",
                 "verifier_criterion_rejected",
+                "tool_calls_used",
                 "paused_call",
             },
         )
@@ -547,6 +554,9 @@ class RunContinuationState:
             verifier_criterion_sha256=raw_criterion,
             repo_verification_required=flags["repo_verification_required"],
             verifier_criterion_rejected=flags["verifier_criterion_rejected"],
+            tool_calls_used=data["tool_calls_used"]
+            if type(data["tool_calls_used"]) is int
+            else -1,
             paused_call=None if paused_call is None else PausedCallFacts.from_payload(paused_call),
         )
 

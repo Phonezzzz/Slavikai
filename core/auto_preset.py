@@ -40,6 +40,7 @@ What changed relative to the old ``AutoOrchestrator``:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 import uuid
@@ -228,6 +229,9 @@ class _RunFrame:
     # frame carries it into the same ``_execute_frame`` the live path uses, so a
     # restart continues through one runtime, not a second one.
     restored: RestoredPause | None = None
+    # Calls the run spent before this frame: zero for a fresh run, the recorded
+    # count for one rebuilt from a pause, so the budget is never refilled.
+    tool_calls_used: int = 0
 
 
 @dataclass
@@ -327,10 +331,31 @@ def _restored_continuation(
     payloads are not durable, so ``executed`` starts empty and the run's earlier
     effects travel as a fact (``prior_effects``), never as invented calls.
     """
+    pending = ToolCall(
+        id=restored.call_id,
+        name=restored.tool,
+        arguments=cast("dict[str, JSONValue]", restored.arguments),
+    )
+    # The loop resumes by answering ``pending_calls[0]`` with a tool message:
+    # the restored transcript carries the assistant call that message answers.
     history = compose_response_preferences(
         [
             LLMMessage(role="system", content=system_prompt),
             LLMMessage(role="user", content=restored.goal),
+            LLMMessage(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    {
+                        "id": pending.id,
+                        "type": "function",
+                        "function": {
+                            "name": pending.name,
+                            "arguments": json.dumps(pending.arguments, ensure_ascii=False),
+                        },
+                    }
+                ],
+            ),
         ],
         preferences,
     )
@@ -352,13 +377,7 @@ def _restored_continuation(
     return ToolLoopContinuation(
         history=history,
         executed=[],
-        pending_calls=[
-            ToolCall(
-                id=restored.call_id,
-                name=restored.tool,
-                arguments=cast("dict[str, JSONValue]", restored.arguments),
-            )
-        ],
+        pending_calls=[pending],
         approval=restored.approval,
         text="",
         iteration=restored.iteration,
@@ -366,6 +385,7 @@ def _restored_continuation(
         tools=tools,
         config=config,
         max_tool_calls=restored.max_tool_calls,
+        calls_used=restored.tool_calls_used,
         expires_at_monotonic=None,
         model_usage=model_usage,
         max_model_tokens=restored.max_model_tokens,
@@ -1102,6 +1122,7 @@ class AutoPresetRunner:
                     verifier_criterion_sha256=frame.verifier_criterion_sha256,
                     repo_verification_required=frame.repo_verification_required,
                     verifier_criterion_rejected=frame.verifier_criterion_rejected,
+                    tool_calls_used=frame.tool_calls_used + len(exc.continuation.executed),
                 )
             self._paused_runs[run_id_value] = _PausedRun(frame, exc.continuation)
             state["approval"] = {
@@ -1224,6 +1245,7 @@ class AutoPresetRunner:
             postcondition_reader=make_user_postcondition_reader(self.parent),
             policy_sha256=state.policy.sha256 if state.policy is not None else None,
             restored=restored,
+            tool_calls_used=restored.tool_calls_used,
         )
         self._set_state(state_dict)
         return self._execute_frame(frame, cancellation_token=cancellation_token)
