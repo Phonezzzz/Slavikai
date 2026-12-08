@@ -5,13 +5,15 @@ from pathlib import Path
 import pytest
 
 from core.desktop_security import DesktopPathSecurity
-from shared.models import ToolRequest, ToolResult
+from shared.models import JSONValue, ToolRequest, ToolResult
 from tools.desktop_browser_tool import (
+    _READ_ONLY_OPERATIONS,
     DesktopBrowserTool,
     PlaywrightBrowserBackend,
     _locator,
     _validated_url,
 )
+from tools.tool_descriptors import TOOL_METADATA
 
 
 class FakeBackend:
@@ -496,3 +498,157 @@ def test_browser_opens_blank_and_url_tabs_then_closes_runtime(tmp_path: Path) ->
     assert opened.ok and opened.data["url"] == "https://example.test/opened"
     assert closed.ok and closed.data["verified"] is True
     assert context.closed and browser.closed and playwright.stopped
+
+
+class _NeverStartedPlaywright:
+    """sync_playwright stub: любой запуск браузера роняет тест."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.start_calls = 0
+
+    def __call__(self) -> _NeverStartedPlaywright:
+        self.calls += 1
+        return self
+
+    def start(self) -> _NeverStartedPlaywright:
+        self.start_calls += 1
+        raise AssertionError(
+            "sync_playwright().start() must not run for a cold read-only observation"
+        )
+
+
+class _StartedContext(InteractiveContext):
+    def __init__(self) -> None:
+        super().__init__()
+        self.default_timeout: float | None = None
+        self.init_scripts: list[str] = []
+
+    def set_default_timeout(self, timeout: float) -> None:
+        self.default_timeout = timeout
+
+    def add_init_script(self, *, script: str) -> None:
+        self.init_scripts.append(script)
+
+
+class _FakeBrowser:
+    def __init__(self, context: _StartedContext) -> None:
+        self.context = context
+        self.closed = False
+
+    def new_context(self, *, accept_downloads: bool) -> _StartedContext:
+        assert accept_downloads
+        return self.context
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeChromium:
+    def __init__(self, browser: _FakeBrowser) -> None:
+        self.browser = browser
+        self.launch_calls: list[bool] = []
+
+    def launch(self, *, headless: bool) -> _FakeBrowser:
+        self.launch_calls.append(headless)
+        return self.browser
+
+
+class _FakePlaywright:
+    def __init__(self, chromium: _FakeChromium) -> None:
+        self.chromium = chromium
+        self.start_calls = 0
+        self.stopped = False
+
+    def start(self) -> _FakePlaywright:
+        self.start_calls += 1
+        return self
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+_COLD_READ_ONLY_REQUESTS: list[dict[str, JSONValue]] = [
+    {"operation": "snapshot", "page_id": "page-1"},
+    {"operation": "read", "selector_type": "css", "selector": "main"},
+    {"operation": "find", "selector_type": "text", "selector": "result"},
+    {"operation": "wait", "selector_type": "text", "selector": "Done", "state": "visible"},
+    {"operation": "tabs"},
+]
+
+
+@pytest.mark.parametrize(
+    "args",
+    _COLD_READ_ONLY_REQUESTS,
+    ids=["snapshot", "read", "find", "wait", "tabs"],
+)
+def test_browser_read_only_operation_on_cold_session_fails_without_starting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: dict[str, JSONValue]
+) -> None:
+    # DOT [FINDING] P1 2026-12-08: на холодной сессии наблюдение не
+    # запускает браузер — ни headless, ни (с headless=false) видимый.
+    # Fail-closed: typed failure, ноль вызовов sync_playwright.
+    stub = _NeverStartedPlaywright()
+    monkeypatch.setattr("tools.desktop_browser_tool.sync_playwright", stub)
+    backend = PlaywrightBrowserBackend(_security(tmp_path), cancelled=lambda: False)
+
+    result = backend.handle(ToolRequest("desktop_browser", args))
+
+    assert not result.ok
+    assert "not started" in (result.error or "")
+    assert stub.calls == 0
+    assert stub.start_calls == 0
+    assert backend._browser is None
+    assert backend._context is None
+
+
+def test_browser_close_on_cold_session_does_not_start_browser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Тот же класс: холодный close запускал Chromium, чтобы тут же его
+    # закрыть. Теперь — no-op success без единого вызова Playwright.
+    stub = _NeverStartedPlaywright()
+    monkeypatch.setattr("tools.desktop_browser_tool.sync_playwright", stub)
+    backend = PlaywrightBrowserBackend(_security(tmp_path), cancelled=lambda: False)
+
+    result = backend.handle(ToolRequest("desktop_browser", {"operation": "close"}))
+
+    assert result.ok
+    assert result.data["verified"] is True
+    assert stub.calls == 0
+    assert stub.start_calls == 0
+    assert backend._browser is None
+    assert backend._context is None
+
+
+def test_browser_state_changing_open_on_cold_session_still_starts_browser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # State-changing операции _ensure_started сохраняют: холодный open
+    # по-прежнему запускает браузер (по умолчанию headless).
+    context = _StartedContext()
+    browser = _FakeBrowser(context)
+    chromium = _FakeChromium(browser)
+    playwright = _FakePlaywright(chromium)
+    monkeypatch.setattr("tools.desktop_browser_tool.sync_playwright", lambda: playwright)
+    backend = PlaywrightBrowserBackend(_security(tmp_path), cancelled=lambda: False)
+
+    opened = backend.handle(
+        ToolRequest("desktop_browser", {"operation": "open", "url": "https://example.test/opened"})
+    )
+
+    assert opened.ok
+    assert opened.data["url"] == "https://example.test/opened"
+    assert playwright.start_calls == 1
+    assert chromium.launch_calls == [True]
+    # Fake Playwright objects are not typed as Browser/BrowserContext:
+    # identity against the launched objects is the assertion here.
+    assert backend._browser is browser  # type: ignore[comparison-overlap]
+    assert backend._context is context  # type: ignore[comparison-overlap]
+
+
+def test_browser_read_only_operations_match_descriptor() -> None:
+    # Дескриптор — авторитет классификации; backend не должен дрейфовать
+    # от него ни в одну сторону: лишняя операция в гарде сломала бы
+    # state-changing путь, недостающая — вернула бы холодный запуск.
+    assert _READ_ONLY_OPERATIONS == TOOL_METADATA["desktop_browser"].read_only_operations

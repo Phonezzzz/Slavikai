@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from core.approval_policy import ApprovalContext, ApprovalRequired
+from core.browser_service import BrowserService
 from core.desktop_policy import (
     DesktopApprovalRule,
     DesktopApprovalScope,
@@ -37,6 +38,7 @@ from core.tool_gateway import ToolGateway
 from llm.brain_base import Brain
 from llm.types import LLMResult, ToolCall
 from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
+from tools.desktop_browser_tool import DesktopBrowserTool, PlaywrightBrowserBackend
 from tools.desktop_tools import (
     DesktopFileReadTool,
     DesktopFileSearchTool,
@@ -1796,3 +1798,127 @@ def test_desktop_run_resume_effect_before_pause_verifies_pre_pause_write(
     names = [check.name for check in outcome.canonical_outcome.verification.checks]
     assert f"file_exists:{path}" in names
     assert f"file_content_matches:{path}" in names
+
+
+class _WarmBrowserPage:
+    """Минимальная страница для тёплого tabs: только то, что читает _tab_items."""
+
+    url = "https://example.test/"
+
+    def is_closed(self) -> bool:
+        return False
+
+    def title(self) -> str:
+        return "Example page"
+
+
+class _RaisingPlaywright:
+    """sync_playwright stub: любой запуск браузера роняет тест."""
+
+    def __call__(self) -> _RaisingPlaywright:
+        raise AssertionError("sync_playwright must not run on a cold observation")
+
+    def start(self) -> _RaisingPlaywright:
+        raise AssertionError("sync_playwright().start() must not run on a cold observation")
+
+
+def _desktop_registry_with_real_browser(
+    tmp_path: Path, *, warm: bool
+) -> tuple[ToolRegistry, PlaywrightBrowserBackend]:
+    # Реальный DesktopBrowserTool + реальный PlaywrightBrowserBackend
+    # вместо fake-функции из _desktop_registry_with_browser: production
+    # path, без настоящего Chromium — страницы подменяются фейками, а
+    # холодный запуск ловится стабом sync_playwright.
+    registry = _desktop_registry(tmp_path)
+    security = DesktopPathSecurity(
+        home=tmp_path,
+        policy_store_path=tmp_path / ".run" / "desktop-approvals.json",
+    )
+    backend = PlaywrightBrowserBackend(security, cancelled=lambda: False)
+    if warm:
+        backend._browser = object()  # type: ignore[assignment]
+        backend._context = object()  # type: ignore[assignment]
+        backend._pages["page-1"] = _WarmBrowserPage()  # type: ignore[assignment]
+        backend._active_page_id = "page-1"
+    tool = DesktopBrowserTool(security, service=BrowserService(lambda _profile: backend))
+    registry.register(
+        "desktop_browser",
+        tool.handle,
+        capability="exec",
+        execution_targets={"desktop"},
+    )
+    return registry, backend
+
+
+def test_browser_cold_snapshot_desktop_run_fails_closed_without_starting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT [FINDING] P1 2026-12-08, production path: холодный snapshot
+    # через реальный DesktopRuntime + реальный DesktopBrowserTool не
+    # запускает браузер (стаб sync_playwright роняет тест при любом
+    # запуске) и не даёт DONE — верификация FAILED, канонический исход
+    # UNVERIFIED.
+    registry, backend = _desktop_registry_with_real_browser(tmp_path, warm=False)
+    monkeypatch.setattr("tools.desktop_browser_tool.sync_playwright", _RaisingPlaywright())
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="snapshot",
+                tool_calls=[
+                    ToolCall(
+                        id="snapshot-1",
+                        name="desktop_browser",
+                        arguments={"operation": "snapshot", "page_id": "page-1"},
+                    )
+                ],
+            ),
+            LLMResult(text="done"),
+        ]
+    )
+    outcome = DesktopRuntime(DesktopParent(brain, registry), max_iterations=2).run(
+        "Look at the page"
+    )
+
+    assert backend._browser is None
+    assert backend._context is None
+    assert outcome.verification is not None
+    assert outcome.verification.status is VerificationStatus.FAILED
+    # The failure is the guard's typed refusal, not a launch attempt
+    # that blew up: on unfixed code the error is the stub's
+    # "sync_playwright must not run", never this message.
+    assert "not started" in (outcome.verification.error or "")
+    assert outcome.canonical_outcome is not None
+    assert not outcome.canonical_outcome.is_full_done
+    # The call itself failed (not merely unverified): the run reports
+    # FAILED, never DONE and never UNVERIFIED-as-if-it-ran.
+    assert outcome.canonical_outcome.ui_label == "FAILED"
+
+
+def test_browser_warm_tabs_desktop_run_is_done(tmp_path: Path) -> None:
+    # Тёплая сессия (контекст открыт до run — доверенный факт запуска):
+    # tabs работает как раньше, read-only run достигает полного DONE.
+    registry, backend = _desktop_registry_with_real_browser(tmp_path, warm=True)
+    brain = ScriptedBrain(
+        [
+            LLMResult(
+                text="tabs",
+                tool_calls=[
+                    ToolCall(
+                        id="tabs-1",
+                        name="desktop_browser",
+                        arguments={"operation": "tabs"},
+                    )
+                ],
+            ),
+            LLMResult(text="done"),
+        ]
+    )
+    outcome = DesktopRuntime(DesktopParent(brain, registry), max_iterations=2).run(
+        "Look at the open tabs"
+    )
+
+    assert backend._browser is not None
+    assert outcome.verification is None
+    assert outcome.canonical_outcome is not None
+    assert outcome.canonical_outcome.is_full_done
+    assert outcome.canonical_outcome.ui_label == "DONE"

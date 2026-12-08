@@ -43,6 +43,16 @@ MAX_BROWSER_FIND_RESULTS = 50
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 SENSITIVE_VALUE_MASK = "[redacted]"
 
+# E05-T03 fix-pass #3 (DOT [FINDING] P1 2026-12-08): операции, которые
+# только наблюдают уже открытую сессию. Они никогда не запускают
+# браузер: на холодной сессии (нет browser/context) наблюдение
+# возвращает fail-closed вместо запуска Chromium — запрос с
+# headless=false открыл бы видимое окно. Множество обязано совпадать
+# с read_only_operations дескриптора desktop_browser
+# (tools/tool_descriptors.py); дрейф ловит тест
+# test_browser_read_only_operations_match_descriptor.
+_READ_ONLY_OPERATIONS: frozenset[str] = frozenset({"snapshot", "read", "find", "wait", "tabs"})
+
 # E02-T09 rework round 4: ожидание свежего URL ограничено.
 # ``Page.evaluate`` в Playwright Python не имеет timeout: если JS
 # страницы блокирует основной поток (бесконечный цикл), evaluate
@@ -373,7 +383,29 @@ class PlaywrightBrowserBackend:
                     "pages": self._tab_items(),
                 }
             )
-        self._ensure_started(request)
+        if operation in _READ_ONLY_OPERATIONS:
+            # Наблюдение не запускает браузер (см. _READ_ONLY_OPERATIONS):
+            # для read-only нужен уже открытый контекст либо доверенный
+            # факт запуска; иначе — fail-closed, без эффекта.
+            if not self._is_started():
+                return ToolResult.failure(
+                    "Browser session is not started; an observation cannot start it. "
+                    "Call start first."
+                )
+        elif operation == "close":
+            # Закрытие тоже не запускает браузер: на холодной сессии
+            # закрывать нечего, а запуск Chromium ради немедленного
+            # закрытия — тот же класс побочного эффекта.
+            self.close()
+            return ToolResult.success(
+                {
+                    "output": "Browser automation session closed.",
+                    "operation": operation,
+                    "verified": True,
+                }
+            )
+        else:
+            self._ensure_started(request)
         if self._cancelled():
             return ToolResult.failure("Browser operation cancelled.")
         if operation in {"open", "new_tab"}:
@@ -616,15 +648,6 @@ class PlaywrightBrowserBackend:
             )
         if operation == "download":
             return self._download(request)
-        if operation == "close":
-            self.close()
-            return ToolResult.success(
-                {
-                    "output": "Browser automation session closed.",
-                    "operation": operation,
-                    "verified": True,
-                }
-            )
         return ToolResult.failure(
             "operation must be start|open|new_tab|navigate|snapshot|read|find|click|input|"
             "select|submit|wait|tabs|switch_tab|close_tab|download|close|login_handoff"
@@ -798,13 +821,23 @@ class PlaywrightBrowserBackend:
             self._close_error = error
             raise error
 
+    def _is_started(self) -> bool:
+        """True, когда контекст браузера уже открыт в этом процессе.
+
+        Единственный доверенный факт запуска, который backend может
+        проверить сам: живые browser и context. Read-only операции
+        работают на этом факте; всё остальное идёт через
+        ``_ensure_started``.
+        """
+        return self._browser is not None and self._context is not None
+
     def _ensure_started(self, request: ToolRequest, *, headless: bool | None = None) -> None:
         if self._close_error is not None:
             raise RuntimeError(
                 "browser close was not confirmed; refusing to start another "
                 "Chromium on this profile"
             )
-        if self._browser is not None and self._context is not None:
+        if self._is_started():
             return
         if headless is None:
             headless_raw = request.args.get("headless")
