@@ -10,6 +10,7 @@ from __future__ import annotations
 from core.run_outcome import run_outcome_from_state
 from core.task_run_storage import TaskRunStore
 from llm.types import LLMResult, LLMUsage, ToolCall
+from server.agent_provider import ScopedAgentProvider
 from shared.models import LLMMessage, ToolResult
 
 from .fakes import _create_client, _select_local_model
@@ -70,6 +71,12 @@ def test_the_http_continue_resumes_from_the_durable_record(tmp_path, monkeypatch
 
     async def run() -> None:
         client = await _create_client(agent)  # type: ignore[arg-type]
+        # A restarted server has no Agent instance for the session: this provider
+        # keeps none until a request asks for one.
+        provider: ScopedAgentProvider[object] = ScopedAgentProvider(
+            factory=lambda _scope, _config: agent
+        )
+        client.app["agent_provider"] = provider
         store = TaskRunStore(tmp_path / "runs.db")
         client.app["task_run_store"] = store
         session = (await (await client.get("/ui/api/status")).json())["session_id"]
@@ -85,10 +92,12 @@ def test_the_http_continue_resumes_from_the_durable_record(tmp_path, monkeypatch
         assert isinstance(resume_payload["durable_run_id"], str)
         assert executed == []
 
-        # The process that paused the run is gone: no in-memory approval left.
+        # The process that paused the run is gone: no in-memory approval left,
+        # and no Agent retained for the session either.
         agent.last_approval_request = None
         agent.last_approval_resume_payload = None
         agent._pending_chat_approval = None
+        provider._agents.clear()
 
         response = await client.post(
             "/ui/api/decision/respond",

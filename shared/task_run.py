@@ -423,6 +423,11 @@ class RunContinuationState:
     # How many postconditions the run had bound: fewer records than this means
     # the bar was not written, and the pause cannot be re-verified honestly.
     postconditions_declared: int = 0
+    # What the calls executed before the pause did: a read-only prefix keeps the
+    # run informational, a state-changing one must still be verified, and a
+    # failed one fails the run closed even when the resumed suffix succeeds.
+    prior_state_changing: bool = False
+    prior_tool_failure: bool = False
     paused_call: PausedCallFacts | None = None
 
     def __post_init__(self) -> None:
@@ -461,6 +466,9 @@ class RunContinuationState:
             type(self.deadline_seconds) is not int or self.deadline_seconds < 1
         ):
             raise RunStateCorruptError("continuation.deadline_seconds: ожидалось целое >= 1")
+        for flag in (self.prior_state_changing, self.prior_tool_failure):
+            if type(flag) is not bool:
+                raise RunStateCorruptError("continuation: ожидался bool")
         if len(self.touched_paths) > MAX_RUN_STATE_REFS:
             raise RunStateCorruptError("continuation.touched_paths: слишком много путей")
         for touched in self.touched_paths:
@@ -506,6 +514,8 @@ class RunContinuationState:
             "file_effects_complete": self.file_effects_complete,
             "deadline_seconds": self.deadline_seconds,
             "postconditions_declared": self.postconditions_declared,
+            "prior_state_changing": self.prior_state_changing,
+            "prior_tool_failure": self.prior_tool_failure,
             "paused_call": self.paused_call.to_payload() if self.paused_call is not None else None,
         }
 
@@ -549,6 +559,8 @@ class RunContinuationState:
                 "file_effects_complete",
                 "deadline_seconds",
                 "postconditions_declared",
+                "prior_state_changing",
+                "prior_tool_failure",
                 "paused_call",
             },
         )
@@ -623,6 +635,12 @@ class RunContinuationState:
             postconditions_declared=data["postconditions_declared"]
             if type(data["postconditions_declared"]) is int
             else -1,
+            prior_state_changing=data["prior_state_changing"]
+            if type(data["prior_state_changing"]) is bool
+            else False,
+            prior_tool_failure=data["prior_tool_failure"]
+            if type(data["prior_tool_failure"]) is bool
+            else False,
             paused_call=None if paused_call is None else PausedCallFacts.from_payload(paused_call),
         )
 

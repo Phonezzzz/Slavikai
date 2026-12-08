@@ -105,6 +105,8 @@ class RestoredPause:
     file_effects_complete: bool
     max_files_touched: int | None
     deadline_seconds: int | None
+    prior_state_changing: bool
+    prior_tool_failure: bool
 
 
 def restore_pause(state: RunOperatingState) -> RestoredPause:
@@ -196,4 +198,6 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
         file_effects_complete=continuation.file_effects_complete,
         max_files_touched=continuation.max_files_touched,
         deadline_seconds=continuation.deadline_seconds,
+        prior_state_changing=continuation.prior_state_changing,
+        prior_tool_failure=continuation.prior_tool_failure,
     )

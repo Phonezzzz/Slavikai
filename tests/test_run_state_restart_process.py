@@ -26,6 +26,7 @@ from core.run_outcome import run_outcome_from_state
 from core.task_run_storage import TaskRunStore
 from llm.brain_base import Brain
 from llm.types import LLMResult, LLMUsage, ToolCall
+from shared.models import ToolResult
 from shared.task_run import RunState, canonical_json
 from tests.test_run_state_product_path import PauseBrain, _agent, _durable_run
 from tests.test_run_state_recovery import _register_counter
@@ -387,3 +388,56 @@ def test_a_pause_that_dropped_part_of_its_batch_is_refused(tmp_path: Path) -> No
     assert state.continuation.pending_calls_remaining == 1
 
     _assert_refused(tmp_path, store, binding, "ok", "resume_batch_unavailable")
+
+
+def test_a_tool_failure_before_the_pause_still_fails_the_resumed_run(tmp_path: Path) -> None:
+    """Failures are not healed by a later success in another process."""
+
+    class _FailThenAsk(Brain):
+        supports_native_tools = True
+
+        def generate(self, messages, config=None, tools=None):
+            del config, tools
+            tool_messages = [m for m in messages if m.role == "tool"]
+            if not tool_messages:
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="read",
+                    tool_calls=[ToolCall(id="bad-1", name="pending_failing", arguments={})],
+                )
+            if len(tool_messages) == 1:
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="ask",
+                    tool_calls=[ToolCall(id="net-1", name="pending_network", arguments={})],
+                )
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done anyway")
+
+    agent = _agent(tmp_path, _FailThenAsk())
+    executed = _register_counter(agent)
+    agent.tool_registry.register(
+        "pending_failing",
+        lambda request: ToolResult.failure("boom"),
+        enabled=True,
+        capability="read",
+        risk_classes=[],
+        description="Always fails",
+        parameters_schema={"type": "object"},
+    )
+    store, binding, _scope = _durable_run(tmp_path)
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    with pytest.raises(ApprovalRequired):
+        preset.run("touch the network", capture_binding=binding)
+    assert executed == []
+    state = TaskRunStore(store.path).run_state(binding.run.scope, binding.run.task_run_id)
+    assert state.continuation is not None
+    assert state.continuation.prior_tool_failure is True
+
+    completed, marker = _run_worker(tmp_path, store.path, binding.run.task_run_id)
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert payload["ok"] is True, payload
+    assert marker.read_text(encoding="utf-8").splitlines() == ["executed"]
+    final = TaskRunStore(store.path).run_state(binding.run.scope, binding.run.task_run_id)
+    assert final.outcome is not None
+    assert run_outcome_from_state(final.outcome).ui_label != "DONE"

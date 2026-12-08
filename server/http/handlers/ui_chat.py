@@ -2142,7 +2142,20 @@ async def handle_ui_approval_continue(
     provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
     agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
     if agent is None:
-        return not_started("approval_continuation_unavailable")
+        # After a real restart no Agent exists for this session yet. The decision
+        # names a durable run, which is what it continues, so the scoped Agent is
+        # created for it rather than the resume being refused outright.
+        durable_run_id = resume_payload.get("durable_run_id")
+        if not isinstance(durable_run_id, str):
+            return not_started("approval_continuation_unavailable")
+        restart_config = await cast(
+            RuntimeModelResolverProtocol, request.app["runtime_model_resolver"]
+        ).resolve_main(session_id)
+        if restart_config is None:
+            return not_started("approval_continuation_unavailable")
+        agent = await provider.get_for_current_task(
+            _agent_scope(request, session_id), restart_config
+        )
     lock = _agent_lock_for_request(request, session_id)
     if lock.locked():
         return not_started("chat_generation_in_progress")

@@ -310,6 +310,8 @@ class RunOperatingStateRecorder:
         file_effects_complete: bool = True,
         deadline_seconds: int | None = None,
         postconditions_declared: int = 0,
+        prior_state_changing: bool = False,
+        prior_tool_failure: bool = False,
     ) -> None:
         """Record a pause: the continuation facts and the pending approval.
 
@@ -371,6 +373,8 @@ class RunOperatingStateRecorder:
                 file_effects_complete=file_effects_complete,
                 deadline_seconds=deadline_seconds,
                 postconditions_declared=postconditions_declared,
+                prior_state_changing=prior_state_changing,
+                prior_tool_failure=prior_tool_failure,
                 paused_call=paused_call,
             )
         except Exception as exc:  # noqa: BLE001 - recording never stops a run

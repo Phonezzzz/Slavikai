@@ -623,6 +623,13 @@ class AutoPresetRunner:
         # A resumed frame may already have executed tools before the pause; the
         # whole run, not just this loop, decides whether state changed.
         prior_effects = bool(continuation.executed) if continuation is not None else False
+        # What those earlier calls actually did, when the record can say: a
+        # read-only prefix must not turn a clean run into an unverified one.
+        prior_changed = (
+            _executed_state_changing(continuation.executed, self.parent.tool_registry)
+            if continuation is not None
+            else False
+        )
 
         def _record_stop(
             terminal_reason: TerminalReason,
@@ -725,6 +732,7 @@ class AutoPresetRunner:
                     capture_binding=frame.capture_binding,
                 )
                 prior_effects = prior_effects or frame.restored.prior_effects
+                prior_changed = frame.restored.prior_state_changing
             loop_result = AgentToolLoop(
                 **run_budget.loop_kwargs(started_monotonic=started_monotonic)
             ).run(
@@ -751,6 +759,10 @@ class AutoPresetRunner:
             }
             _record_model_usage(state, loop_result.model_usage)
             loop_changed_state = _loop_changed_state(loop_result) or prior_effects
+            if frame.restored is not None and frame.restored.prior_tool_failure:
+                # A call that failed before the pause is still unrecovered: a
+                # later success in this process does not prove it was performed.
+                loop_changed_state = True
             self._set_state(state)
             if loop_result.cancelled or (
                 cancellation_token is not None and cancellation_token.is_set()
@@ -849,7 +861,9 @@ class AutoPresetRunner:
                     next_steps=next_steps,
                 )
 
-            if _has_failed_tool_call(loop_result.tool_calls):
+            if _has_failed_tool_call(loop_result.tool_calls) or (
+                frame.restored is not None and frame.restored.prior_tool_failure
+            ):
                 _record_stop(TerminalReason.FAILED, state_changing=loop_changed_state)
                 reason = (
                     "Auto-run остановлен: tool call завершился ошибкой, а verifier "
@@ -1046,7 +1060,7 @@ class AutoPresetRunner:
             canonical = outcome_from_loop_result(
                 loop_result,
                 state_changing=_loop_state_changing(loop_result, self.parent.tool_registry)
-                or prior_effects,
+                or prior_changed,
                 verification=_canonical_verification(
                     verification, browser_verification, typed=typed_verification
                 ),
@@ -1174,6 +1188,10 @@ class AutoPresetRunner:
                     file_effects_complete=frame.file_effects.complete,
                     deadline_seconds=frame.budgets.max_runtime_seconds,
                     postconditions_declared=len(frame.bound_postconditions),
+                    prior_state_changing=_executed_state_changing(
+                        exc.continuation.executed, self.parent.tool_registry
+                    ),
+                    prior_tool_failure=_has_failed_tool_call(exc.continuation.executed),
                 )
             self._paused_runs[run_id_value] = _PausedRun(frame, exc.continuation)
             state["approval"] = {
@@ -1671,6 +1689,15 @@ def _browser_postcondition_result(
         (item.call.name, dict(item.call.arguments), item.result) for item in loop_result.tool_calls
     ]
     return VerifierRuntime().verify_browser_postconditions(calls)
+
+
+def _executed_state_changing(executed: list[ExecutedToolCall], registry: ToolRegistry) -> bool:
+    """True when any call that already ran may have changed state."""
+    for call in executed:
+        descriptor = registry.get_descriptor(call.call.name)
+        if descriptor is None or descriptor.capability != "read":
+            return True
+    return False
 
 
 def _loop_state_changing(loop_result: AgentToolLoopResult, registry: ToolRegistry) -> bool:
