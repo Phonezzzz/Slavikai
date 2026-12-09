@@ -1,5 +1,5 @@
 version: 2
-revision: 54
+revision: 55
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -398,7 +398,8 @@ tickets:
   stream: D
   status: needs_refinement
   priority: 33
-  depends_on: []
+  depends_on:
+  - E05-T04
   scope: []
   worktree: null
   branch: null
@@ -435,7 +436,7 @@ tickets:
     меняет статус, claim требует ready; ручная правка claim запрещена — нужна новая операция очереди (claim-correct/reassign-claim)
     с CAS и валидацией. E05-T04 не закрывается и остаётся in_progress.'
   updated_by: buffy
-  updated_at: '2026-12-09T03:32:41.923865+00:00'
+  updated_at: '2026-12-09T03:32:54.527409+00:00'
 mode_order:
   url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/229
   author: Phonezzzz
