@@ -1,5 +1,5 @@
 version: 2
-revision: 56
+revision: 57
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -405,7 +405,7 @@ tickets:
   branch: null
   pr: null
   merged_sha: null
-  refinement: null
+  refinement: docs/refinement/E05-T05.md
   evidence: null
   claim: null
   blocker: null
@@ -434,13 +434,15 @@ tickets:
     нет; file_content_matches.expected может содержать секрет. Политика хранения — отдельное решение Техдиректора
     по формату E05-T04 (как сейчас / шифрование / только digest с повторным approval); в срезе E05-T05
     это не исправлять. Канонический контракт docs/architecture/TASK_RUN_LIFECYCLE_CONTRACT.md:564 требует
-    hash, и он есть — нарушения канона нет. Остаётся открытым: acceptance criteria E05-T05 по привязке
-    approve_once к subject и версии паузы; пакет docs/refinement/E05-T05.md в репозитории отсутствует;
-    три TD-вопроса PR #272 и §9.2 открыты. Статус needs_refinement сохранён: in_review недостижим штатными
-    add/edit, depends_on E05-T04 в in_progress запрещает ready. Claim E05-T04 указывает branch pr-e05-t04-persisted-run-state,
-    которая не влита; штатной операции смены claim у in_progress нет, нужна операция claim-correct/reassign-claim.'
+    hash; hash сохраняется; привязка approval не доказана, политика хранения открыта. Остаётся открытым:
+    acceptance criteria E05-T05 по привязке approve_once к subject и версии паузы; пакет docs/refinement/E05-T05.md
+    открыт в PR #273 (ветка pr-e05-t05-refinement, HEAD d8fd52746e10377170a81e6076915316e9e6f2fc) и не
+    влит; три TD-вопроса PR #272 и §9.2 открыты. Статус needs_refinement сохранён: in_review недостижим
+    штатными add/edit, depends_on E05-T04 в in_progress запрещает ready. Claim E05-T04 указывает branch
+    pr-e05-t04-persisted-run-state, которая не влита; штатной операции смены claim у in_progress нет,
+    нужна операция claim-correct/reassign-claim.'
   updated_by: buffy
-  updated_at: '2026-12-09T03:36:48.828671+00:00'
+  updated_at: '2026-12-09T05:03:16.122127+00:00'
 mode_order:
   url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/229
   author: Phonezzzz
