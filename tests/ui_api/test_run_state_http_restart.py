@@ -26,7 +26,7 @@ from server.http.common.ui_settings import _resolve_provider_api_key
 from server.http_api import create_app
 from server.ui_session_storage import InMemoryUISessionStorage, SQLiteUISessionStorage
 from shared.models import LLMMessage, ToolResult
-from shared.task_run import RunScope
+from shared.task_run import RunScope, RunState
 
 from .fakes import (
     TEST_API_TOKEN,
@@ -712,8 +712,8 @@ def test_the_http_restart_cycle_runs_in_a_fresh_process(tmp_path, monkeypatch) -
     assert reopened.run_state(scope, run_id).outcome is not None
 
 
-def test_a_result_write_conflict_keeps_the_decision_pending(tmp_path, monkeypatch) -> None:  # noqa: ANN001
-    """A stale result row is a refusal of this answer, not a server fault."""
+def test_an_unrecorded_result_does_not_reopen_the_decision(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """The tool ran; only its result is missing, so the decision stays consumed."""
     monkeypatch.chdir(tmp_path)
     executed: list[str] = []
 
@@ -726,6 +726,7 @@ def test_a_result_write_conflict_keeps_the_decision_pending(tmp_path, monkeypatc
             session, decision = await _pause_once(
                 client, client.app["ui_hub"], key="result-conflict"
             )
+            run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
             store = client.app["task_run_store"]
             store._mark_unfinished_for_recovery()
             agent.last_approval_request = None
@@ -746,9 +747,32 @@ def test_a_result_write_conflict_keeps_the_decision_pending(tmp_path, monkeypatc
                 },
             )
             payload = await response.json()
-            assert response.status == 409, payload
-            assert payload["error"]["code"] == "run_result_conflict", payload
-            assert (await client.app["ui_hub"].get_session_decision(session))["status"] == "pending"
+            assert response.status == 200, payload
+            # The answer is consumed: the action happened, so no new approval.
+            assert payload["status"] == "resolved", payload
+            assert payload["resume"]["ok"] is False, payload
+            assert payload["resume"]["error"] == "run_result_unrecorded", payload
+            assert payload["resume"]["result_recorded"] is False, payload
+            # The tool ran exactly once, and the run still has no recorded result.
+            assert executed == ["pending_network"]
+            current = await client.app["ui_hub"].get_session_decision(session)
+            assert current is not None and current["status"] == "resolved"
+            run_scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+            assert store.get(run_scope, run_id).state is RunState.RUNNING
+
+            # A second answer is refused before any effect: the decision is closed.
+            again = await client.post(
+                "/ui/api/decision/respond",
+                headers={"X-Slavik-Session": session},
+                json={
+                    "session_id": session,
+                    "decision_id": decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            again_payload = await again.json()
+            assert again.status == 409, again_payload
+            assert again_payload["error"]["code"] == "decision_already_resolved", again_payload
             assert executed == ["pending_network"]
         finally:
             await client.close()

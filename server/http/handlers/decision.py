@@ -1818,7 +1818,6 @@ async def _complete_ui_decision(
         "resume_runtime_root_changed",
         "resume_subject_unavailable",
         "resume_version_unsupported",
-        "run_result_conflict",
         "run_state_corrupt",
         "chat_generation_in_progress",
         "resume_payload_missing",

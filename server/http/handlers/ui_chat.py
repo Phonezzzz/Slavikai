@@ -2388,6 +2388,7 @@ async def handle_ui_approval_continue(
                     if auto_state is not None:
                         await hub.set_session_workflow(session_id, auto_state=auto_state)
                     await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
+                result_recorded = True
                 submit_run = (
                     response.task_run
                     if restart_run_id is not None and response.task_run is not None
@@ -2397,19 +2398,36 @@ async def handle_ui_approval_continue(
                     # A restart claim already moved the run to RUNNING in its own
                     # write, so the result goes to the run row that claim returned;
                     # the pre-claim snapshot would be a stale version.
+                    producer_report = response.producer_report()
                     try:
                         run_store.submit_result(
                             run_scope,
                             submit_run.task_run_id,
                             expected_version=submit_run.version,
-                            report=response.producer_report(),
+                            report=producer_report,
                             reason_code="approval_result_submitted",
                         )
                     except RunConflictError:
-                        # The operation may already have run; the result could
-                        # not be written to the row the claim returned. That is
-                        # a refusal of this continuation, not a server fault.
-                        return not_started("run_result_conflict")
+                        # The row moved under the claim, but the tool has already
+                        # run. Reconcile on the row as it is now; never reopen the
+                        # approval, because a second answer could run it again.
+                        try:
+                            current_run = run_store.get(run_scope, submit_run.task_run_id)
+                        except LookupError:
+                            current_run = None
+                        if current_run is None or current_run.state is not RunState.RUNNING:
+                            result_recorded = False
+                        else:
+                            try:
+                                run_store.submit_result(
+                                    run_scope,
+                                    current_run.task_run_id,
+                                    expected_version=current_run.version,
+                                    report=producer_report,
+                                    reason_code="approval_result_reconciled",
+                                )
+                            except (LookupError, RunConflictError):
+                                result_recorded = False
                 text, report = _project_agent_response(response)
                 approval = _serialize_approval_request(agent.last_approval_request)
                 next_decision: dict[str, JSONValue] | None = None
@@ -2499,8 +2517,8 @@ async def handle_ui_approval_continue(
                 await _publish_chat_stream_from_text(
                     hub, session_id=session_id, stream_id=stream_id, content=text, lane="chat"
                 )
-                return {
-                    "ok": True,
+                result: dict[str, JSONValue] = {
+                    "ok": result_recorded,
                     "source_endpoint": "chat.tool_continue",
                     "resume_started": True,
                     "data": {
@@ -2513,6 +2531,13 @@ async def handle_ui_approval_continue(
                         else None,
                     },
                 }
+                if not result_recorded:
+                    # The action ran; only its result is missing. The decision was
+                    # already resolved above, so the UI must not ask to approve the
+                    # same operation again.
+                    result["error"] = "run_result_unrecorded"
+                    result["result_recorded"] = False
+                return result
             finally:
                 if added_categories and not started:
                     categories = await session_store.revoke(scope, added_categories)
