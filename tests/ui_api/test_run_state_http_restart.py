@@ -733,7 +733,10 @@ def test_an_unrecorded_result_does_not_reopen_the_decision(tmp_path, monkeypatch
             agent.last_approval_resume_payload = None
             agent._pending_chat_approval = None
 
+            submissions: list[str] = []
+
             def refuse(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+                submissions.append(str(kwargs.get("reason_code")))
                 raise RunConflictError("stale-result-row")
 
             monkeypatch.setattr(TaskRunStore, "submit_result", refuse)
@@ -753,8 +756,10 @@ def test_an_unrecorded_result_does_not_reopen_the_decision(tmp_path, monkeypatch
             assert payload["resume"]["ok"] is False, payload
             assert payload["resume"]["error"] == "run_result_unrecorded", payload
             assert payload["resume"]["result_recorded"] is False, payload
-            # The tool ran exactly once, and the run still has no recorded result.
+            # The tool ran exactly once, and the run still has no recorded result:
+            # no second submit on a freshly read version is attempted.
             assert executed == ["pending_network"]
+            assert submissions == ["approval_result_submitted"]
             current = await client.app["ui_hub"].get_session_decision(session)
             assert current is not None and current["status"] == "resolved"
             run_scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)

@@ -2408,26 +2408,11 @@ async def handle_ui_approval_continue(
                             reason_code="approval_result_submitted",
                         )
                     except RunConflictError:
-                        # The row moved under the claim, but the tool has already
-                        # run. Reconcile on the row as it is now; never reopen the
-                        # approval, because a second answer could run it again.
-                        try:
-                            current_run = run_store.get(run_scope, submit_run.task_run_id)
-                        except LookupError:
-                            current_run = None
-                        if current_run is None or current_run.state is not RunState.RUNNING:
-                            result_recorded = False
-                        else:
-                            try:
-                                run_store.submit_result(
-                                    run_scope,
-                                    current_run.task_run_id,
-                                    expected_version=current_run.version,
-                                    report=producer_report,
-                                    reason_code="approval_result_reconciled",
-                                )
-                            except (LookupError, RunConflictError):
-                                result_recorded = False
+                        # The row moved under the claim, and a RUNNING revision
+                        # does not prove it belongs to this execution. Never write
+                        # the report onto another revision: report it as
+                        # unrecorded and keep the decision consumed.
+                        result_recorded = False
                 text, report = _project_agent_response(response)
                 approval = _serialize_approval_request(agent.last_approval_request)
                 next_decision: dict[str, JSONValue] | None = None
