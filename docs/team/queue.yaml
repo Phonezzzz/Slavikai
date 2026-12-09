@@ -1,5 +1,5 @@
 version: 2
-revision: 64
+revision: 65
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -128,16 +128,22 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'История release (2026-12-08T13:01:50Z): claim muse был просрочен по stall-порогу (2026-12-08T04:57:11Z
-    -> 13:01Z = 8.07 ч при policy.stall_after_hours.in_progress=8), handover не передан; освобождение
-    выполнено штатной операцией release по решению Buffy на основании полномочия Owner от 2026-12-06:
-    «где ты упрёшься в моё решение, решай сама, я разрешаю». Это история, текущий шаг другой: PR #253
-    OPEN письменно передан Buffy на 28c55e1 (ветка pr-e05-t03-desktop-channel-not-applicable, worktree
-    Slavikai-verification); следующий шаг — JIT rebase в Slavikai-integration и гейты на новом HEAD. READY
-    и claim не меняются. Источник: письменный handover #253 (Muse -> Buffy, 2026-12-08 15:24 EET, HEAD
-    28c55e1); release выше сохранён как история.'
+  note: 'Срез PR #253 влит, тикет не закрыт. PR #253 MERGED fast-forward: `main` `ff46d86` -> `71a91ede93245451939a0da11d3588cbe8554c26`
+    (mergedAt 2026-12-09T22:54:18Z, 2026-12-10 00:54 EET), head ветки `pr-e05-t03-desktop-channel-not-applicable`
+    = merge SHA. Гейты на этом SHA: CI quality x2 success (runs 48418093458, 48418101622), независимый
+    review PASS `pullrequestreview-6270725140` (P1: нет, P2: нет), `make check` и `make git-check` exit
+    0. Закрыто merge: fake verifier semantics по пакету `docs/refinement/E05-T03.md` — desktop-канал без
+    проверяемого эффекта возвращает `None`, `DEC-E05-T03-Q1-Q2-001` Q1/Q2 вариант A, fail-closed для неизвестного
+    эффекта. НЕ закрыто, DONE не выставлен: DOT `[DOT][FINDING] P2 CONFIRMED` (2026-12-10 00:54Z, ts 1796856892.927179)
+    — `tools/desktop_browser_tool.py:617-626` (в цитате DOT :393-410) на холодной сессии возвращает `verified:
+    true`, хотя закрывать нечего, а `core/mwv/verifier_runtime.py:153-160` (`_desktop_change_is_verified`)
+    принимает флаг как доказательство эффекта, так что один вызов даёт PASSED. Требуемая правка: представить
+    «уже закрыто» как подтверждённое отсутствие эффекта и не выдавать PASSED за изменение; тёплый `close`
+    остаётся изменяющей операцией с проверкой отмены до эффекта; регрессионный тест — холодная сессия
+    не запускается и не получает ложный PASSED, тесты тёплого пути сохраняются. Тикет остаётся `ready`,
+    claim null.'
   updated_by: buffy
-  updated_at: '2026-12-09T22:01:04.483086+00:00'
+  updated_at: '2026-12-09T22:58:23.880642+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
