@@ -1,5 +1,5 @@
 version: 2
-revision: 59
+revision: 60
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -451,13 +451,14 @@ tickets:
   stream: D
   status: needs_refinement
   priority: 34
-  depends_on: []
+  depends_on:
+  - E05-T05
   scope: []
   worktree: null
   branch: null
   pr: null
   merged_sha: null
-  refinement: null
+  refinement: docs/refinement/E05-T06.md
   evidence: null
   claim: null
   blocker: null
@@ -471,7 +472,7 @@ tickets:
     expiry/consumption grant-а. §19 контракта требует перепроверки полномочий после рестарта, включая
     срок и одноразовость.'
   updated_by: buffy
-  updated_at: '2026-12-09T06:53:46.175657+00:00'
+  updated_at: '2026-12-09T06:54:21.451563+00:00'
 mode_order:
   url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/229
   author: Phonezzzz
