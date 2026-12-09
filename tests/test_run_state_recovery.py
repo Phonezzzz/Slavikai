@@ -278,6 +278,7 @@ def test_the_restored_continuation_carries_the_call_its_budget_and_the_answer(
         deadline_seconds=900,
         prior_state_changing=False,
         prior_tool_failure=False,
+        postconditions=(),
     )
     continuation = _restored_continuation(
         restored,

@@ -34,6 +34,7 @@ from shared.task_run import (
     RunState,
     RunStateCorruptError,
     canonical_json,
+    sha256_hex,
 )
 from shared.tool_capture import CaptureBinding
 from tests.test_run_state_product_path import PauseBrain, _agent, _durable_run
@@ -100,24 +101,26 @@ def test_a_claim_on_a_stale_revision_writes_nothing(tmp_path: Path) -> None:
 
 def test_a_concurrent_resume_dispatches_the_pending_call_once(tmp_path: Path) -> None:
     """Two processes that both read the pause must not both run it."""
-    agent_obj, store, binding, scope, _preset, _executed = _pause(tmp_path)
+    agent_obj, store, binding, scope, _preset, executed = _pause(tmp_path)
     run_id = binding.run.task_run_id
-    state = store.run_state(scope, run_id)
-    assert state.continuation is not None
-    claimed = replace(state.continuation, claimed=True, paused_call=None)
+    run = store.get(scope, run_id)
+    # Both processes prove the same pause before either writes: proving is
+    # read-only, so both hold the revision that was read.
+    first = AutoPresetRunner(agent_obj, workspace_root=tmp_path)
+    second = AutoPresetRunner(agent_obj, workspace_root=tmp_path)
+    first.prove_durable_pause(store, run)
+    second.prove_durable_pause(store, run)
 
-    outcomes = [
-        store.claim_pause(
-            scope, run_id, expected_version=state.continuation_version, continuation=claimed
-        )
-        for _ in range(2)
-    ]
+    first.resume_durable(CaptureBinding(TaskRunStore(store.path), run))
 
-    assert outcomes.count(True) == 1
+    # The loser cannot claim the revision the winner consumed, so it never
+    # dispatches the pending call a second time.
     with pytest.raises(AutoContinuationUnavailable, match="resume_already_claimed"):
-        AutoPresetRunner(agent_obj, workspace_root=tmp_path).resume_durable(
-            type(binding)(TaskRunStore(store.path), binding.run)
-        )
+        second.resume_durable(CaptureBinding(TaskRunStore(store.path), run))
+
+    assert executed == ["pending_network"]
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.continuation.claimed is True
 
 
 # Finding 2: a refused resume leaves state, version and history exactly as read.
@@ -126,6 +129,10 @@ def test_a_concurrent_resume_dispatches_the_pending_call_once(tmp_path: Path) ->
 def test_a_policy_mismatch_writes_no_transition_and_no_history(tmp_path: Path) -> None:
     agent_obj, store, binding, scope, _preset, executed = _pause(tmp_path)
     run_id = binding.run.task_run_id
+    # What the restarting server does on startup: the unfinished run waits for
+    # recovery, and the refusal must leave it exactly there.
+    store._mark_unfinished_for_recovery()
+    assert store.get(scope, run_id).state is RunState.RECOVERY_REQUIRED
     before = (
         store.get(scope, run_id).state,
         _continuation_version(store, scope, run_id),
@@ -146,7 +153,7 @@ def test_a_policy_mismatch_writes_no_transition_and_no_history(tmp_path: Path) -
         _records(store),
     )
     assert after == before
-    assert store.get(scope, run_id).state is RunState.RECOVERY_REQUIRED or after[0] == before[0]
+    assert store.get(scope, run_id).state is RunState.RECOVERY_REQUIRED
 
 
 # Finding 3: a second pause does not forget what the first restart proved.
@@ -530,6 +537,46 @@ def test_a_pause_without_its_start_refuses_before_the_transition(tmp_path: Path)
         _continuation_version(store, scope, run_id),
         _records(store),
     ) == before
+    assert executed == []
+
+
+# DOT: a bar this version cannot rebuild is refused before the claim.
+
+
+def test_an_unknown_postcondition_kind_refuses_before_the_transition(tmp_path: Path) -> None:
+    agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    store._mark_unfinished_for_recovery()
+    check = {"kind": "not_a_check", "params": {}}
+    payload = canonical_json(
+        {"refs": [{"check": check, "revision": sha256_hex(canonical_json(check))}]}
+    )
+    with sqlite3.connect(store.path) as conn, conn:
+        conn.execute(
+            "INSERT INTO run_state_records"
+            " (task_run_id, kind, version, schema_version, payload, payload_sha256, created_at)"
+            " VALUES (?, 'postconditions',"
+            " (SELECT COALESCE(MAX(version), 0) + 1 FROM run_state_records"
+            "  WHERE task_run_id = ? AND kind = 'postconditions'), 1, ?, ?,"
+            " '2026-12-08T00:00:00Z')",
+            (run_id, run_id, payload, sha256_hex(payload)),
+        )
+    before = (
+        store.get(scope, run_id).state,
+        _continuation_version(store, scope, run_id),
+        _records(store),
+    )
+
+    with pytest.raises(ChatApprovalUnavailable, match="run_state_corrupt"):
+        agent.resume_restarted_auto_run(run_id, store=store)
+
+    # The refusal is a preflight one: no transition, no claim, no record.
+    assert (
+        store.get(scope, run_id).state,
+        _continuation_version(store, scope, run_id),
+        _records(store),
+    ) == before
+    assert store.get(scope, run_id).state is RunState.RECOVERY_REQUIRED
     assert executed == []
 
 

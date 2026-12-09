@@ -1804,6 +1804,22 @@ async def _complete_ui_decision(
     validation_error_codes = {
         "approval_continuation_unavailable",
         "approval_continuation_not_started",
+        # Restart-path refusals (E05-T05): the decision a user answered must stay
+        # pending, because the run was not continued and may still be resumed.
+        "approval_session_grant_unavailable",
+        "policy_mismatch",
+        "policy_unrecorded",
+        "resume_already_claimed",
+        "resume_approval_not_pending",
+        "resume_batch_unavailable",
+        "resume_deadline_unprovable",
+        "resume_pause_not_claimed",
+        "resume_postconditions_unavailable",
+        "resume_runtime_root_changed",
+        "resume_subject_unavailable",
+        "resume_version_unsupported",
+        "run_result_conflict",
+        "run_state_corrupt",
         "chat_generation_in_progress",
         "resume_payload_missing",
         "plan_revision_mismatch",

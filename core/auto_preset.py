@@ -296,25 +296,6 @@ def _restored_state(
     }
 
 
-def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, ...]:
-    """The bar the run declared, read back from the criterion it stored."""
-    from core.postconditions import Postcondition
-
-    restored: list[Postcondition] = []
-    for record in state.postconditions or ():
-        try:
-            restored.append(
-                Postcondition.from_json(
-                    {"kind": record.check["kind"], "params": record.check["params"]}
-                )
-            )
-        except (KeyError, ValueError, TypeError):
-            # A record this version cannot rebuild means the run's bar cannot be
-            # re-evaluated: refuse rather than verify against a smaller one.
-            raise DurablePauseRefused("run_state_corrupt") from None
-    return tuple(check.with_revision() for check in restored)
-
-
 def _original_start_monotonic(started_at: str | None) -> float:
     """A monotonic start that leaves the run only its original runtime budget.
 
@@ -1325,7 +1306,10 @@ class AutoPresetRunner:
         live path uses — with a frame rebuilt from those facts.
         """
         restored, state, run_root = self.prove_durable_pause(binding.store, binding.run)
-        _claim_pause(binding, state)
+        try:
+            _claim_pause(binding, state)
+        except DurablePauseRefused as exc:
+            raise AutoContinuationUnavailable(exc.code) from exc
         return self.resume_claimed(
             binding, restored, state, run_root, cancellation_token=cancellation_token
         )
@@ -1375,7 +1359,7 @@ class AutoPresetRunner:
             verifier_criterion_sha256=restored.verifier_criterion_sha256,
             repo_verification_required=restored.repo_verification_required,
             verifier_criterion_rejected=restored.verifier_criterion_rejected,
-            bound_postconditions=_restored_postconditions(state),
+            bound_postconditions=restored.postconditions,
             # The bar was fixed at start: a reader rebuilt now must not capture a
             # criterion that appeared while the run was paused.
             postcondition_reader=make_user_postcondition_reader(

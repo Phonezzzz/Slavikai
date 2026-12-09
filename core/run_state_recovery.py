@@ -23,6 +23,7 @@ from shared.task_run import (
 )
 
 if TYPE_CHECKING:
+    from core.postconditions import Postcondition
     from core.run_contract import RunPolicy
     from shared.task_run import RunContinuationState, RunScope
     from shared.tool_capture import CaptureBinding
@@ -116,6 +117,31 @@ class RestoredPause:
     deadline_seconds: int | None
     prior_state_changing: bool
     prior_tool_failure: bool
+    postconditions: tuple[Postcondition, ...]
+
+
+def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, ...]:
+    """The bar the run declared, read back from the criterion it stored.
+
+    Rebuilding it here, not after the claim, keeps a record this version cannot
+    re-evaluate a preflight refusal: the run's state, version and history stay
+    exactly as they were read.
+    """
+    from core.postconditions import Postcondition
+
+    restored: list[Postcondition] = []
+    for record in state.postconditions or ():
+        try:
+            restored.append(
+                Postcondition.from_json(
+                    {"kind": record.check["kind"], "params": record.check["params"]}
+                )
+            )
+        except (KeyError, ValueError, TypeError):
+            # A record this version cannot rebuild means the run's bar cannot be
+            # re-evaluated: refuse rather than verify against a smaller one.
+            raise DurablePauseRefused("run_state_corrupt") from None
+    return tuple(check.with_revision() for check in restored)
 
 
 def restore_pause(state: RunOperatingState) -> RestoredPause:
@@ -140,6 +166,7 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
         # The run bound conditions it could not store: verifying against the
         # records that happen to be there would silently shrink its bar.
         raise DurablePauseRefused("resume_postconditions_unavailable")
+    postconditions = _restored_postconditions(state)
     if continuation.started_at is None or continuation.deadline_seconds is None:
         # Without both facts the run's original runtime budget cannot be rebuilt,
         # and a fresh one would grant it time it never had. This is a preflight
@@ -222,4 +249,5 @@ def restore_pause(state: RunOperatingState) -> RestoredPause:
         deadline_seconds=continuation.deadline_seconds,
         prior_state_changing=continuation.prior_state_changing,
         prior_tool_failure=continuation.prior_tool_failure,
+        postconditions=postconditions,
     )

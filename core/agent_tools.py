@@ -37,6 +37,7 @@ from core.mwv.models import (
 )
 from core.rule_engine import PolicyApplication
 from core.run_contract import RunBudget, RunSpec, build_run_spec
+from core.run_state_recovery import DurablePauseRefused
 from core.skills.candidates import CandidateDraft, sanitize_text, suggest_patterns
 from core.skills.index import SkillMatch, SkillMatchDecision, SkillResolution
 from core.skills.models import SkillRisk
@@ -578,6 +579,8 @@ class AgentToolsMixin:
             )
         except AutoContinuationUnavailable as exc:
             raise ChatApprovalUnavailable(str(exc)) from exc
+        except DurablePauseRefused as exc:
+            raise ChatApprovalUnavailable(exc.code) from exc
         except ApprovalRequired as exc:
             # The resumed run asked for another action: that is a new pause of the
             # same run, and it goes through the same capture the live path uses.

@@ -2397,13 +2397,19 @@ async def handle_ui_approval_continue(
                     # A restart claim already moved the run to RUNNING in its own
                     # write, so the result goes to the run row that claim returned;
                     # the pre-claim snapshot would be a stale version.
-                    run_store.submit_result(
-                        run_scope,
-                        submit_run.task_run_id,
-                        expected_version=submit_run.version,
-                        report=response.producer_report(),
-                        reason_code="approval_result_submitted",
-                    )
+                    try:
+                        run_store.submit_result(
+                            run_scope,
+                            submit_run.task_run_id,
+                            expected_version=submit_run.version,
+                            report=response.producer_report(),
+                            reason_code="approval_result_submitted",
+                        )
+                    except RunConflictError:
+                        # The operation may already have run; the result could
+                        # not be written to the row the claim returned. That is
+                        # a refusal of this continuation, not a server fault.
+                        return not_started("run_result_conflict")
                 text, report = _project_agent_response(response)
                 approval = _serialize_approval_request(agent.last_approval_request)
                 next_decision: dict[str, JSONValue] | None = None
