@@ -1,5 +1,5 @@
 version: 2
-revision: 60
+revision: 61
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -416,7 +416,7 @@ tickets:
     merged 2026-12-09T03:17:38Z; CI на main зелёный (run 48219765773). depends_on: E05-T04 (persist/read
     RunState), остаётся in_progress. Покрыто merge: durable continuation-запись v2 с ожидающей операцией
     (paused_call.call_id/tool, request_json + request_sha256, категории/сессия/prompt, iteration и бюджеты,
-    frame-факты); fail-closed для v1 (run_state_corrupt); AutoPresetRunner.resume_durable и agent.resume_restarted_auto_run
+    frame-факты); fail-closed для v1 (resume_version_unsupported); AutoPresetRunner.resume_durable и agent.resume_restarted_auto_run
     повторно входят в тот же _execute_frame; typed отказы без выполнения эффекта; два процесса: pending-операция
     выполняется один раз, пауза дважды + два рестарта; UI-вход /ui/api/chat/send -> /ui/api/decision/respond
     без in-memory approval; тесты tests/test_run_state_restart_process.py и tests/ui_api/test_run_state_http_restart.py.
@@ -435,16 +435,15 @@ tickets:
     по формату E05-T04 (как сейчас / шифрование / только digest с повторным approval); в срезе E05-T05
     это не исправлять. Канонический контракт docs/architecture/TASK_RUN_LIFECYCLE_CONTRACT.md:564 требует
     hash; hash сохраняется; привязка approval не доказана, политика хранения открыта. Остаётся открытым:
-    acceptance criteria E05-T05 по привязке approve_once к subject и версии паузы; пакет docs/refinement/E05-T05.md
-    открыт в PR #273 (ветка pr-e05-t05-refinement, HEAD d8fd52746e10377170a81e6076915316e9e6f2fc) и не
-    влит; три TD-вопроса PR #272 и §9.2 открыты. Статус needs_refinement сохранён: in_review недостижим
-    штатными add/edit, depends_on E05-T04 в in_progress запрещает ready. Claim E05-T04 указывает branch
-    pr-e05-t04-persisted-run-state, которая не влита; штатной операции смены claim у in_progress нет,
-    нужна операция claim-correct/reassign-claim. Пакет docs/refinement/E05-T05.md влит в main через PR
-    #273 (merge SHA 594762ee, 2026-12-09T06:41:35Z, CI на main run 48245758810 success). Статус остаётся
-    needs_refinement: критерий «crash -> resume без дублей» открыт.'
+    acceptance criteria E05-T05 по привязке approve_once к subject и версии паузы; три TD-вопроса PR #272
+    и §9.2 открыты. Статус needs_refinement сохранён: in_review недостижим штатными add/edit, depends_on
+    E05-T04 в in_progress запрещает ready. Claim E05-T04 указывает branch pr-e05-t04-persisted-run-state,
+    которая не влита; штатной операции смены claim у in_progress нет, нужна операция claim-correct/reassign-claim.
+    Пакет docs/refinement/E05-T05.md влит в main через PR #273 (merge SHA 594762ee, 2026-12-09T06:41:35Z,
+    CI на main run 48245758810 success). Статус остаётся needs_refinement: критерий «crash -> resume без
+    дублей» открыт.'
   updated_by: buffy
-  updated_at: '2026-12-09T06:53:23.760876+00:00'
+  updated_at: '2026-12-09T07:18:43.899737+00:00'
 - id: E05-T06
   title: 'Verification/recovery: E05-T06 — approval recovery (привязка решения к операции и версии паузы)'
   epic: E05
