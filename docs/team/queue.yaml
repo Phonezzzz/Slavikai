@@ -1,10 +1,10 @@
 version: 2
-revision: 62
+revision: 63
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
 resume_requires: Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины.
-updated_at: '2026-12-09'
+updated_at: '2026-12-10'
 updated_by: buffy
 policy:
   stall_after_hours:
@@ -128,15 +128,16 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'История release (2026-12-08T13:01:50Z): claim muse был просрочен по stall-порогу
-    (2026-12-08T04:57:11Z -> 13:01Z = 8.07 ч при policy.stall_after_hours.in_progress=8), handover не передан;
-    освобождение выполнено штатной операцией release по решению Buffy на основании полномочия Owner от 2026-12-06:
-    «где ты упрёшься в моё решение, решай сама, я разрешаю». Это история, текущий шаг другой: PR #253 OPEN
-    письменно передан Buffy на 28c55e1 (ветка pr-e05-t03-desktop-channel-not-applicable, worktree Slavikai-verification);
-    следующий шаг — JIT rebase в Slavikai-integration и гейты на новом HEAD. READY и claim не меняются.
-    Источник: DOT [OBLIGATION], ts 1796815007.283259.'
+  note: 'История release (2026-12-08T13:01:50Z): claim muse был просрочен по stall-порогу (2026-12-08T04:57:11Z
+    -> 13:01Z = 8.07 ч при policy.stall_after_hours.in_progress=8), handover не передан; освобождение
+    выполнено штатной операцией release по решению Buffy на основании полномочия Owner от 2026-12-06:
+    «где ты упрёшься в моё решение, решай сама, я разрешаю». Это история, текущий шаг другой: PR #253
+    OPEN письменно передан Buffy на 28c55e1 (ветка pr-e05-t03-desktop-channel-not-applicable, worktree
+    Slavikai-verification); следующий шаг — JIT rebase в Slavikai-integration и гейты на новом HEAD. READY
+    и claim не меняются. Источник: письменный handover #253 (Muse -> Buffy, 2026-12-08 15:24 EET, HEAD
+    28c55e1); release выше сохранён как история.'
   updated_by: buffy
-  updated_at: '2026-12-09T11:20:00+00:00'
+  updated_at: '2026-12-09T22:01:04.483086+00:00'
 - id: E05-T02
   title: 'Effect binding: принят частичный срез #211, остальной scope не READY'
   epic: E05
