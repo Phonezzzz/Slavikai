@@ -1,5 +1,5 @@
 version: 2
-revision: 63
+revision: 64
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -439,13 +439,14 @@ tickets:
     hash; hash сохраняется; привязка approval не доказана, политика хранения открыта. Остаётся открытым:
     acceptance criteria E05-T05 по привязке approve_once к subject и версии паузы; три TD-вопроса PR #272
     и §9.2 открыты. Статус needs_refinement сохранён: in_review недостижим штатными add/edit, depends_on
-    E05-T04 в in_progress запрещает ready. Claim E05-T04 указывает branch pr-e05-t04-persisted-run-state,
-    которая не влита; штатной операции смены claim у in_progress нет, нужна операция claim-correct/reassign-claim.
-    Пакет docs/refinement/E05-T05.md влит в main через PR #273 (merge SHA 594762ee, 2026-12-09T06:41:35Z,
-    CI на main run 48245758810 success). Статус остаётся needs_refinement: критерий «crash -> resume без
-    дублей» открыт.'
+    E05-T04 в in_progress запрещает ready. Claim E05-T04 указывает branch pr-e05-t04-persisted-run-state;
+    ветка влита: её tip 8d7ef6ce61cda2c4f9326d832497ceea827c707a — merge SHA PR #267 и содержится в main
+    (compare ff46d86...8d7ef6c: 0 коммитов впереди). Штатной операции смены claim у in_progress нет, нужна
+    операция claim-correct/reassign-claim. Пакет docs/refinement/E05-T05.md влит в main через PR #273
+    (merge SHA 594762ee, 2026-12-09T06:41:35Z, CI на main run 48245758810 success). Статус остаётся needs_refinement:
+    критерий «crash -> resume без дублей» открыт.'
   updated_by: buffy
-  updated_at: '2026-12-09T07:18:43.899737+00:00'
+  updated_at: '2026-12-09T22:03:15.550020+00:00'
 - id: E05-T06
   title: 'Verification/recovery: E05-T06 — approval recovery (привязка решения к операции и версии паузы)'
   epic: E05
