@@ -1,5 +1,5 @@
 version: 2
-revision: 58
+revision: 59
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -445,6 +445,33 @@ tickets:
     needs_refinement: критерий «crash -> resume без дублей» открыт.'
   updated_by: buffy
   updated_at: '2026-12-09T06:53:23.760876+00:00'
+- id: E05-T06
+  title: 'Verification/recovery: E05-T06 — approval recovery (привязка решения к операции и версии паузы)'
+  epic: E05
+  stream: D
+  status: needs_refinement
+  priority: 34
+  depends_on: []
+  scope: []
+  worktree: null
+  branch: null
+  pr: null
+  merged_sha: null
+  refinement: null
+  evidence: null
+  claim: null
+  blocker: null
+  audit:
+    state: none
+    report: null
+  note: 'Пакет docs/refinement/E05-T06.md открыт в PR #274 (ветка pr-e05-t06-refinement), не влит; в main
+    файла нет. Тикет не READY: depends_on E05-T05 в needs_refinement. Открытые вопросы Техдиректору: политика
+    хранения аргументов; поведение при policy mismatch; состав decision; источник доказательства решения
+    (RunState или каноническая подсистема approvals); паузы с request_json is None; scope по режимам;
+    expiry/consumption grant-а. §19 контракта требует перепроверки полномочий после рестарта, включая
+    срок и одноразовость.'
+  updated_by: buffy
+  updated_at: '2026-12-09T06:53:46.175657+00:00'
 mode_order:
   url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/229
   author: Phonezzzz
