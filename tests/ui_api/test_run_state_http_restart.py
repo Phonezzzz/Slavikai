@@ -785,6 +785,84 @@ def test_an_unrecorded_result_does_not_reopen_the_decision(tmp_path, monkeypatch
     asyncio.run(run())
 
 
+def test_a_pause_that_was_not_recorded_keeps_its_decision_answerable(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """A refusal before the claim must not close the decision it answered."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+
+    async def run() -> None:
+        from dataclasses import replace
+
+        agent = _agent_with_counter(tmp_path, _ApprovalBrain(), executed)
+        store = TaskRunStore(tmp_path / "runs.db")
+        client = await _start_server(agent, InMemoryUISessionStorage(), store)
+        try:
+            session, decision = await _pause_once(
+                client, client.app["ui_hub"], key="pause-unrecorded"
+            )
+            run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
+            run_scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+            assert executed == []
+
+            store._mark_unfinished_for_recovery()
+            assert store.get(run_scope, run_id).state is RunState.RECOVERY_REQUIRED
+            agent.last_approval_request = None
+            agent.last_approval_resume_payload = None
+            agent._pending_chat_approval = None
+
+            # The pause record is written best-effort. Simulate a write that is
+            # not there when the restarted process reads it: every other fact of
+            # the run stays as recorded, and the recorder is not changed.
+            recorded_state = TaskRunStore.run_state
+
+            def state_without_the_pause(self, scope, task_run_id):  # noqa: ANN001, ANN202
+                return replace(recorded_state(self, scope, task_run_id), continuation=None)
+
+            monkeypatch.setattr(TaskRunStore, "run_state", state_without_the_pause)
+
+            response = await client.post(
+                "/ui/api/decision/respond",
+                headers={"X-Slavik-Session": session},
+                json={
+                    "session_id": session,
+                    "decision_id": decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            payload = await response.json()
+            assert response.status == 409, payload
+            assert payload["error"]["code"] == "auto_continuation_unavailable", payload
+            # The refused resume wrote nothing: no tool ran and the run is still
+            # in recovery, exactly as the missing pause left it.
+            assert executed == []
+            assert store.get(run_scope, run_id).state is RunState.RECOVERY_REQUIRED
+            pending = await client.app["ui_hub"].get_session_decision(session)
+            assert pending is not None and pending["status"] == "pending"
+
+            # The same answer again is refused the same way: no tool runs and no
+            # 200 claims the pause was continued.
+            again = await client.post(
+                "/ui/api/decision/respond",
+                headers={"X-Slavik-Session": session},
+                json={
+                    "session_id": session,
+                    "decision_id": decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            again_payload = await again.json()
+            assert again.status == 409, again_payload
+            assert again_payload["error"]["code"] == "auto_continuation_unavailable", again_payload
+            assert executed == []
+            assert store.get(run_scope, run_id).state is RunState.RECOVERY_REQUIRED
+            still_pending = await client.app["ui_hub"].get_session_decision(session)
+            assert still_pending is not None and still_pending["status"] == "pending"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_a_restarted_run_pauses_again_and_a_live_approval_finishes_it(
     tmp_path, monkeypatch
 ) -> None:  # noqa: ANN001

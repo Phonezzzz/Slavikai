@@ -1807,6 +1807,9 @@ async def _complete_ui_decision(
         # Restart-path refusals (E05-T05): the decision a user answered must stay
         # pending, because the run was not continued and may still be resumed.
         "approval_session_grant_unavailable",
+        # The run's pause record is not there (its write is best-effort): the
+        # resume refused before the claim, so the same answer can be retried.
+        "auto_continuation_unavailable",
         "policy_mismatch",
         "policy_unrecorded",
         "resume_already_claimed",
