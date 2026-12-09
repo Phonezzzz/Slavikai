@@ -1,5 +1,5 @@
 version: 2
-revision: 55
+revision: 56
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -414,29 +414,33 @@ tickets:
     report: null
   note: 'Срез resume после рестарта влит: PR #272 MERGED, base main, merge SHA 705de668e7addea0084b4bb4b7ff6c471952a92e,
     merged 2026-12-09T03:17:38Z; CI на main зелёный (run 48219765773). depends_on: E05-T04 (persist/read
-    RunState), которая остаётся in_progress. Покрыто merge: durable continuation-запись v2 содержит саму
-    ожидающую операцию (paused_call.call_id/tool, request_json + request_sha256, требуемые категории/сессия/категория/prompt,
-    iteration и бюджеты max_iterations/max_tool_calls/max_model_tokens/model_usage, frame-факты goal/run_id/runtime_root/started_at/verifier_criterion_sha256/repo_verification_required/verifier_criterion_rejected/prior_effects);
-    v1 отклоняется fail-closed (run_state_corrupt); AutoPresetRunner.resume_durable и agent.resume_restarted_auto_run
-    заново входят в тот же _execute_frame; отказы auto_continuation_unavailable, run_state_corrupt, policy_unrecorded,
-    policy_mismatch, resume_runtime_root_changed, resume_subject_unavailable без выполнения эффекта; принятие
-    в двух процессах (новый интерпретатор, пустая память) выполняет pending-операцию ровно один раз, пауза
-    дважды + два рестарта; UI-вход /ui/api/chat/send -> /ui/api/decision/respond без in-memory approval;
-    тесты tests/test_run_state_restart_process.py и tests/ui_api/test_run_state_http_restart.py; roadmap
-    acceptance «создать запись/файл один раз -> crash -> resume не создаёт duplicate» доказан тестом двух
-    процессов. Остаётся открытым: (1) граница привязки решения approve_once к точному subject и версии
-    паузы после рестарта проверяется отдельным post-merge review, поэтому соответствующие acceptance criteria
-    E05-T05 открыты; (2) пакета docs/refinement/E05-T05.md в репозитории нет; (3) три TD-вопроса из PR
-    #272 (хранение секретоподобных аргументов A/B/C, policy_mismatch: отказ или явный re-approve, отсутствие
-    истории сообщений модели) остаются открытыми решениями TD; (4) §9.2 остаётся открытым пунктом. Статус:
-    in_review недостижим штатными add/edit (add создаёт needs_refinement; edit допускает только ready/needs_refinement/blocked/paused),
-    а depends_on E05-T04 в in_progress запрещает ready; нужна штатная операция для частично влитого среза.
-    Claim E05-T04 указывает branch pr-e05-t04-persisted-run-state, которая не влита (влита pr-e05-t05-restart-resume);
-    штатной операции смены claim у in_progress нет: edit запрещён для занятых, release снимает claim и
-    меняет статус, claim требует ready; ручная правка claim запрещена — нужна новая операция очереди (claim-correct/reassign-claim)
-    с CAS и валидацией. E05-T04 не закрывается и остаётся in_progress.'
+    RunState), остаётся in_progress. Покрыто merge: durable continuation-запись v2 с ожидающей операцией
+    (paused_call.call_id/tool, request_json + request_sha256, категории/сессия/prompt, iteration и бюджеты,
+    frame-факты); fail-closed для v1 (run_state_corrupt); AutoPresetRunner.resume_durable и agent.resume_restarted_auto_run
+    повторно входят в тот же _execute_frame; typed отказы без выполнения эффекта; два процесса: pending-операция
+    выполняется один раз, пауза дважды + два рестарта; UI-вход /ui/api/chat/send -> /ui/api/decision/respond
+    без in-memory approval; тесты tests/test_run_state_restart_process.py и tests/ui_api/test_run_state_http_restart.py.
+    Post-merge review границы на 705de668: (1) привязка решения approve_once к точному subject и к версии
+    паузы после рестарта не доказана и в этот срез не входит: resume_payload решения несёт только continuation_id,
+    execution_mode и durable_run_id (core/agent_tools.py:455-461); выбор паузы идёт по durable_run_id
+    (server/http/handlers/ui_chat.py:2196-2205); approval пересобирается из continuation.paused_call.request_json
+    (core/run_state_recovery.py:196-230); CAS закрывает только участок чтение -> claim (core/task_run_storage.py:1053-1059).
+    Привязка относится к E05-T06. Acceptance criterion crash -> resume без duplicate этим не закрывать.
+    (2) Хранение аргументов в RunState: каждый replayable-фрагмент {name,args} пишется в run_state_records
+    открытым текстом — paused_call.request_json (core/run_state_recorder.py:239-300); строки пишутся только
+    под именами path/file/name/id и до 256 символов; имена command/argv/script/shell/code/content/text/data
+    и credential-имена не пишутся, остаётся digest, и resume отказывает resume_subject_unavailable; в
+    ту же таблицу открытым текстом лежат goal (до 16 КиБ), touched_paths и несо́леные digest-ы; шифрования
+    нет; file_content_matches.expected может содержать секрет. Политика хранения — отдельное решение Техдиректора
+    по формату E05-T04 (как сейчас / шифрование / только digest с повторным approval); в срезе E05-T05
+    это не исправлять. Канонический контракт docs/architecture/TASK_RUN_LIFECYCLE_CONTRACT.md:564 требует
+    hash, и он есть — нарушения канона нет. Остаётся открытым: acceptance criteria E05-T05 по привязке
+    approve_once к subject и версии паузы; пакет docs/refinement/E05-T05.md в репозитории отсутствует;
+    три TD-вопроса PR #272 и §9.2 открыты. Статус needs_refinement сохранён: in_review недостижим штатными
+    add/edit, depends_on E05-T04 в in_progress запрещает ready. Claim E05-T04 указывает branch pr-e05-t04-persisted-run-state,
+    которая не влита; штатной операции смены claim у in_progress нет, нужна операция claim-correct/reassign-claim.'
   updated_by: buffy
-  updated_at: '2026-12-09T03:32:54.527409+00:00'
+  updated_at: '2026-12-09T03:36:48.828671+00:00'
 mode_order:
   url: https://api.github.com/repos/Phonezzzz/Slavikai/issues/229
   author: Phonezzzz
