@@ -123,6 +123,33 @@ K-7: snapshot, продолжение вместо перезапуска, от�
 **Факт.** Не реализован. Нужен K-12: семантика STOP и ownership binding `(principal_id, run_id)`
 плюс wiring по target'ам. Semantics — Execution, wiring browser/host — Interaction.
 
+### E03-T10 — остаток приёмки после PR #213
+
+**Факт.** PR #213 влит в `main` как `55b0d1b` (2026-12-10 21:20 UTC). Merge не равен приёмке;
+приёмка **не подтверждена**. На `55b0d1b` проходят `ruff`, `mypy` strict (244 файла) и полный
+`pytest` (4539 passed / 35 skipped / 0 failed), но эти проверки не доказывают семантику STOP,
+изоляцию кадра и достижимость гарантий на фактической границе.
+
+Закрыто на этом SHA: гонка STOP/shutdown, capability `host.process.stop`, аннотация STOP в
+`daemon.py:848`, `health` при недоступном observe.
+
+**Аудит.** Read-only аудит влитого SHA — `docs/audit/E03-T10-acceptance-55b0d1b.md`, ветка
+`audit/e03-t10-55b0d1b`, коммит `c356d14`; ссылка в PR #213, комментарий `7603013572`.
+
+**Остаток разложен на срезы** (§5 аудита): O — observe; C1 — upstream-first session-split и
+explicit close; C2 — fail-closed для недоступных гарантий; S — STOP/TTL; R — гонки `cul_mcp`.
+
+**Открытые блокеры.** Не объявлять сделанным:
+
+- после TTL повторный STOP отдаёт `stopped: true` при возможно живом CUL
+  (`host_bridge/desktop.py:2399–2428`) — security-critical;
+- session-split в коде отсутствует, control-маршрут не fail-closed;
+- pixel isolation не доказана — Gate 3 открыт;
+- A14 live не выполнен — Gate 4 открыт;
+- гонки `cul_mcp` (`_a11y_bus_address_for`, identity в reader/stderr) и bool `window_id`.
+
+TTL-значение — решение TD (issue #225, комментарий `7500761541`).
+
 ### Поддержание контракта E01
 
 Outcome, disposition и verification-матрица уже в `main`. Изменение семантики RunOutcome —
