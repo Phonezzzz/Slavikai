@@ -71,8 +71,8 @@ QUEUE_TOOL="${QUEUE_TOOL:-$HOME/slavikai-queue-tool}"   # каталог вне 
   cd "$QUEUE_TOOL"
   [ -d .git ]
   [ -f scripts/team/queue.py ]
-  [ "$(git remote get-url origin)" = https://github.com/Phonezzzz/Slavikai.git ]
-  [ "$(git remote get-url --push origin)" = https://github.com/Phonezzzz/Slavikai.git ]
+  [ "$(git remote get-url --all origin)" = https://github.com/Phonezzzz/Slavikai.git ]
+  [ "$(git remote get-url --push --all origin)" = https://github.com/Phonezzzz/Slavikai.git ]
   git show 71a91ede:scripts/team/queue.py | cmp -s - scripts/team/queue.py
   python scripts/team/queue.py close <TICKET> --pr <номер PR> --sha <merge-sha> \
     --expect-commit <commit из show> --by <имя> )
@@ -81,7 +81,7 @@ QUEUE_TOOL="${QUEUE_TOOL:-$HOME/slavikai-queue-tool}"   # каталог вне 
 `--pr` и `--sha` обязательны: `close` сверяет SHA с head и merge SHA указанного PR через `gh`.
 `--expect-commit` обязателен: при изменившемся tip скрипт отказывает и ничего не пишет.
 `close` сам публикует CAS-запись обычным push и перечитывает tip; отдельный `git push` не нужен.
-Non-fast-forward, отказ защиты или отказ любой проверки в `$QUEUE_TOOL` — STOP, а не повод для force. Блок проверяет по порядку: переход `cd`, каталог `.git`, файл `scripts/team/queue.py`, fetch URL `origin`, push URL `origin` (оба ровно `https://github.com/Phonezzzz/Slavikai.git`), извлечение эталона `git show 71a91ede:scripts/team/queue.py` и его совпадение с рабочим файлом (`cmp` в конвейере, `pipefail` передаёт отказ `git show`). При отказе любой проверки `close` не запускается; `close` выполняется только из проверенного изолированного клона, как и подготовка.
+Non-fast-forward, отказ защиты или отказ любой проверки в `$QUEUE_TOOL` — STOP, а не повод для force. Блок проверяет по порядку: переход `cd`, каталог `.git`, файл `scripts/team/queue.py`, все fetch URL и все push URL `origin` (`git remote get-url --all` и `git remote get-url --push --all`): каждая проверка требует ровно одну строку `https://github.com/Phonezzzz/Slavikai.git`, поэтому второй адрес любого вида даёт многострочный вывод и отказ, извлечение эталона `git show 71a91ede:scripts/team/queue.py` и его совпадение с рабочим файлом (`cmp` в конвейере, `pipefail` передаёт отказ `git show`). При отказе любой проверки `close` не запускается; `close` выполняется только из проверенного изолированного клона, как и подготовка.
 
 **Проверка на изолированной копии очереди (2026-12-10).** Скрипт из `71a91ede`, копия
 r67 `2d55f38` в отдельном bare-репозитории; реальная `governance/queue` не участвовала.
