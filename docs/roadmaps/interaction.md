@@ -43,7 +43,7 @@ merge SHA — только в GitHub.
 ### E03-T11 — открытые обязательства Host Bridge
 
 **Факт.** Пакет полон и синхронизирован с DEC-E03-T11-ARCH-001 Q1–Q5. Осталось: разделение
-GUI, OS-level FS isolation самого daemon, authority для scoped diagnostics, подтверждённый STOP
+GUI, OS-level FS isolation самого демона, authority для scoped diagnostics, подтверждённый STOP
 на реальном target. Полная E2E-приёмка Desktop-target — после T10. Offline-проверки по Q4
 допустимы параллельно.
 

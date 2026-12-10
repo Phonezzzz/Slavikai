@@ -19,7 +19,7 @@ end-to-end: refinement, декомпозиция, исследования, ре
 состоянию, а не по утверждению инструмента.
 
 **Отвечает за.** Ядро Run и его контракты: tool loop, ToolGateway, postconditions, RunSpec и
-RunOutcome, durable RunState и recovery, workspace executor и его backend-и, process registry,
+RunOutcome, durable RunState и recovery, workspace executor и его бэкенды, process registry,
 tool qualification, approvals, семантика STOP, Mission/Judge, orchestration.
 
 | Пути | Примечание |
@@ -27,7 +27,7 @@ tool qualification, approvals, семантика STOP, Mission/Judge, orchestra
 | `core/agent.py`, `core/tool_loop.py`, `core/agent_tools.py`, `core/tool_gateway.py` | композиционный корень и единственный execution loop |
 | `core/run_contract.py`, `core/run_outcome.py`, `core/task_run_storage.py`, `core/run_state_*.py` | контракт Run и durable состояние |
 | `core/postconditions.py`, `core/postcondition_binding.py`, `core/mwv/*` | проверка эффекта и verifier |
-| `core/managed_workspace.py`, `core/rootless_podman.py`, `core/rootless_staging.py`, `core/workspace_python_execution.py` | workspace и backend-и |
+| `core/managed_workspace.py`, `core/rootless_podman.py`, `core/rootless_staging.py`, `core/workspace_python_execution.py` | workspace и бэкенды |
 | `core/approval_policy.py`, `core/auto_preset.py`, `core/plan_execute.py`, `core/plan_compiler.py`, `core/auto_runtime.py`, `core/agent_routing.py` | политика, план, presets |
 | `tools/tool_registry.py`, `tools/workspace_tools.py`, `tools/filesystem_tool.py`, `tools/shell_tool.py`, `tools/terminal_tool.py`, `tools/project_tool.py`, `tools/postcondition_readers.py`, `tools/tool_descriptors.py` | каталог инструментов и их реализации |
 | `shared/*` | фундамент: Execution — владелец, остальные двигатели только читают |

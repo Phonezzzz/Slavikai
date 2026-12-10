@@ -70,7 +70,7 @@
    приёмки, failure paths, зависимости, что проверено и что осталось гипотезой.
 4. Реализация минимальным связным изменением; targeted tests на механизм и failure paths;
    anti-pseudo audit по `AGENTS.md`; `make check`.
-5. Ветка от `origin/main`, PR с ссылкой на задачу и evidence; CI и независимое review текущего
+5. Ветка от `origin/main`, PR со ссылкой на задачу и evidence; CI и независимое review текущего
    HEAD; исправить подтверждённое, оспорить необоснованное с evidence, повторить проверки на
    новом HEAD.
 6. Перед merge: fetch; при движении `origin/main` — rebase, `make check`, push, review нового
