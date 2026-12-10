@@ -17,35 +17,40 @@
 
 ## Что осталось
 
-### E03-T10 — hybrid DesktopBackend (PR #213)
+### E03-T10 — hybrid DesktopBackend (PR #213 влит, приёмка не подтверждена)
 
-**Факт (проверено 2026-12-10).** PR #213 открыт с 2026-12-02. HEAD `1d4afef8`, base `main`,
-`mergeable: CONFLICTING`, `mergeStateStatus: DIRTY`: ветка расходится с `main` и требует
-синхронизации.
+**Факт (2026-12-10).** PR #213 влит в `main` как `55b0d1b` (2026-12-10 21:20 UTC). Merge не равен
+приёмке: приёмка не подтверждена. На `55b0d1b` проходят `ruff`, `mypy` strict (244 файла) и
+полный `pytest` (4539 passed / 35 skipped / 0 failed); эти проверки не доказывают семантику
+STOP, изоляцию кадра и достижимость гарантий на фактической границе.
 
-Записи прежней очереди о двух high-finding относятся к более раннему HEAD `732c238`. На
-текущем HEAD соответствующие места выглядят исправленными и требуют перепроверки, а не
-пересказа:
+Закрыто на этом SHA: гонка STOP/shutdown, capability `host.process.stop`, аннотация STOP в
+`daemon.py:848`, `health` при недоступном observe.
 
-- ветка остановки с живыми профилями в `host_bridge/daemon.py` теперь пишет эффект
-  (`effect["desktop_stopped"]`) и ссылается на finding Gemini `daemon.py:848`;
-- `host.desktop.health` исключён из gate наблюдаемости: условие
-  `elif request.capability != CAPABILITY_DESKTOP_HEALTH and not observe_available`
-  в `host_bridge/daemon.py`.
+**Аудит.** Read-only аудит влитого SHA — `docs/audit/E03-T10-acceptance-55b0d1b.md` на ветке
+`audit/e03-t10-55b0d1b`, коммит `c356d14`; ссылка в PR #213 — комментарий `7603013572`.
+В `main` этого файла нет: он существует только на ветке аудита.
 
-Оба исправления есть только в ветке PR #213 (`1d4afef8`). На `main` `9a660316` их нет: файл
-`host_bridge/daemon.py` — 567 строк, `desktop_stopped`, `CAPABILITY_DESKTOP_HEALTH` и
-`observe_available` в нём отсутствуют, desktop-сервиса нет. Засчитывать исправление как landed
-на `main` нельзя; оно входит в приёмку T10.
+**Остаток.** Разложен на срезы с критериями приёмки (§5 аудита): O — observe; C1 —
+upstream-first session-split и explicit close; C2 — fail-closed для недоступных гарантий;
+S — STOP/TTL; R — гонки `cul_mcp`.
 
-Открыто: конфликт с `main`, решение TD по TTL для неподтверждённого kill
-(`STOPPED_RUN_MARK_TTL_S = 600.0`, `host_bridge/desktop.py:231`) и idle backend
-(`BACKEND_IDLE_TTL_S = 600.0`, `:299`; запрос TD 7500761541), проверки и review на новом HEAD.
+**Открытые блокеры.** Не объявлять сделанным:
 
-**Приёмка.** Ветка синхронизирована с `main`; семантика STOP не зависит от наличия profiles;
-`desktop.health` доступен;
-регрессионные тесты на оба механизма; TTL выбран TD и закрыт тем же механизмом; CI и одно
-независимое review на точном опубликованном SHA; `make git-check`; fast-forward.
+- после TTL повторный STOP отдаёт `stopped: true` при возможно живом CUL
+  (`host_bridge/desktop.py:2399–2428`) — security-critical;
+- session-split в коде отсутствует, control-маршрут не fail-closed;
+- pixel isolation не доказана — Gate 3 открыт;
+- A14 live не выполнен — Gate 4 открыт;
+- гонки `cul_mcp` (`_a11y_bus_address_for`, identity в reader/stderr) и bool `window_id`.
+
+TTL для неподтверждённого kill и idle backend — запрос к TD (issue #225, комментарий
+`7500761541`); решение не принято.
+
+**Приёмка.** Каждый срез O/C1/C2/S/R принят по своему критерию на своём merge SHA; семантика
+STOP не зависит от наличия profiles; `desktop.health` доступен; регрессионные тесты на
+механизмы; значение TTL выбрано TD; CI и одно независимое review на точном опубликованном SHA;
+`make git-check`.
 
 **Ограничение.** Live-прогоны Desktop-target — только со свежим согласием Owner. Гейты
 распоряжения Owner 7490302299 (Gate 2 session-split и revalidation, Gate 3 политика публикации

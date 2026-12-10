@@ -123,32 +123,19 @@ K-7: snapshot, продолжение вместо перезапуска, от�
 **Факт.** Не реализован. Нужен K-12: семантика STOP и ownership binding `(principal_id, run_id)`
 плюс wiring по target'ам. Semantics — Execution, wiring browser/host — Interaction.
 
-### E03-T10 — остаток приёмки после PR #213
+### E03-T10 — STOP/TTL и остаток приёмки (запись — Interaction)
 
-**Факт.** PR #213 влит в `main` как `55b0d1b` (2026-12-10 21:20 UTC). Merge не равен приёмке;
-приёмка **не подтверждена**. На `55b0d1b` проходят `ruff`, `mypy` strict (244 файла) и полный
-`pytest` (4539 passed / 35 skipped / 0 failed), но эти проверки не доказывают семантику STOP,
-изоляцию кадра и достижимость гарантий на фактической границе.
+**Факт.** PR #213 влит в `main` как `55b0d1b` (2026-12-10 21:20 UTC); приёмка не подтверждена.
+Действующая запись о тикете, его приёмке, аудите и открытых блокерах — `interaction.md`,
+E03-T10. Здесь только часть контракта, которая касается Execution.
 
-Закрыто на этом SHA: гонка STOP/shutdown, capability `host.process.stop`, аннотация STOP в
-`daemon.py:848`, `health` при недоступном observe.
+**Контракт STOP/TTL.** `stopped: true` означает только подтверждённую смерть дерева. На
+`55b0d1b` после истечения TTL повторный STOP отдаёт `stopped: true` при возможно живом CUL
+(`host_bridge/desktop.py:2399–2428`) — security-critical; это срез S (§5 аудита
+`docs/audit/E03-T10-acceptance-55b0d1b.md`, ветка `audit/e03-t10-55b0d1b`, коммит `c356d14`).
+Значение TTL не выбрано: `7500761541` в issue #225 — запрос к TD, а не решение.
 
-**Аудит.** Read-only аудит влитого SHA — `docs/audit/E03-T10-acceptance-55b0d1b.md`, ветка
-`audit/e03-t10-55b0d1b`, коммит `c356d14`; ссылка в PR #213, комментарий `7603013572`.
-
-**Остаток разложен на срезы** (§5 аудита): O — observe; C1 — upstream-first session-split и
-explicit close; C2 — fail-closed для недоступных гарантий; S — STOP/TTL; R — гонки `cul_mcp`.
-
-**Открытые блокеры.** Не объявлять сделанным:
-
-- после TTL повторный STOP отдаёт `stopped: true` при возможно живом CUL
-  (`host_bridge/desktop.py:2399–2428`) — security-critical;
-- session-split в коде отсутствует, control-маршрут не fail-closed;
-- pixel isolation не доказана — Gate 3 открыт;
-- A14 live не выполнен — Gate 4 открыт;
-- гонки `cul_mcp` (`_a11y_bus_address_for`, identity в reader/stderr) и bool `window_id`.
-
-TTL-значение — решение TD (issue #225, комментарий `7500761541`).
+**Остаток.** Срезы O/C1/C2/S/R и открытые блокеры — `interaction.md`, E03-T10.
 
 ### Поддержание контракта E01
 
