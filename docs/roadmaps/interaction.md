@@ -32,6 +32,11 @@ merge SHA — только в GitHub.
   `elif request.capability != CAPABILITY_DESKTOP_HEALTH and not observe_available`
   в `host_bridge/daemon.py`.
 
+Оба исправления есть только в ветке PR #213 (`1d4afef8`). На `main` `9a660316` их нет: файл
+`host_bridge/daemon.py` — 567 строк, `desktop_stopped`, `CAPABILITY_DESKTOP_HEALTH` и
+`observe_available` в нём отсутствуют, desktop-сервиса нет. Засчитывать исправление как landed
+на `main` нельзя; оно входит в приёмку T10.
+
 Открыто: конфликт с `main`, решение TD по TTL для неподтверждённого kill
 (`STOPPED_RUN_MARK_TTL_S = 600.0`, `host_bridge/desktop.py:231`) и idle backend
 (`BACKEND_IDLE_TTL_S = 600.0`, `:299`; запрос TD 7500761541), проверки и review на новом HEAD.
