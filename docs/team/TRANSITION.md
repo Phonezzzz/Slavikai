@@ -120,12 +120,12 @@ Make прежней модели не возвращаются, `make queue-chec
 
 | # | Условие | Как проверить | Evidence в этом файле |
 |---|---|---|---|
-| A1 | Назначения разработчиков по двигателям | решение Owner с именами и двигателями | ссылка на решение |
-| A2 | Worktrees | `git worktree list`: у каждого двигателя своё дерево, чужих checkout нет | вывод команды и дата |
-| A3 | Открытые ветки и PR | `git ls-remote --heads origin`, `gh pr list --state open`: ни одна ветка не теряется при переходе | список и дата |
-| A4 | Фактически загруженные инструкции и Goals | readback настроек с платформы каждого участника: что именно загружено сейчас, плюс результат его действия по тестовому событию | readback и ссылка на действие |
-| A5 | Расписания | расписание доставлено, сработало на тестовом событии и дало действие; старое отключено | ссылка на событие и действие |
-| A6 | Заморозка очереди и сверка tip | §4.1: все писатели прекращают все записи; `ls-remote` до и сразу после переключения | ожидаемый SHA, оба фактических SHA и время |
+| A1 | Назначения разработчиков по двигателям | решение Owner с именами и двигателями | §6, A1: `pending Owner`, открытый вопрос §6.1 |
+| A2 | Worktrees | `git worktree list`: у каждого двигателя своё дерево, чужих checkout нет | §6, A2: вывод и время |
+| A3 | Открытые ветки и PR | `git ls-remote --heads origin`, `gh pr list --state open`: ни одна ветка не теряется при переходе | §6, A3: списки и время |
+| A4 | Фактически загруженные инструкции и Goals | readback настроек с платформы каждого участника: что именно загружено сейчас, плюс результат его действия по тестовому событию | §6, A4: `не подтверждено`, причина и способ получения |
+| A5 | Расписания | расписание доставлено, сработало на тестовом событии и дало действие; старое отключено | §6, A5: что найдено в репозитории, что не подтверждено |
+| A6 | Заморозка очереди и сверка tip | §4.1: все писатели прекращают все записи; `ls-remote` до и сразу после переключения | §6, A6: ожидаемый SHA, время, пробелы документа |
 
 Ссылка на доставленный текст не заменяет A4: нужен readback фактически загруженных настроек.
 Настройка канала или ответ в Slack не заменяют A4 и A5: нужен результат действия по тестовому
@@ -171,6 +171,238 @@ SHA очереди на этот момент и список расписани
 запрещена: она меняет HEAD и замыкает review в круг, после которого сверка уже не последняя.
 
 Если SHA на шаге 2 расходится с ожидаемым, переключение не готовится: статус остаётся `target`.
+
+## 6. Evidence для стадии 1
+
+Собрано 2026-12-10, 05:00Z, координатор Buffy, база — `main`
+`2cd6bea193967780291d33392864f27631585363`. Это evidence стадии 1 (§5.1): статус остаётся
+`target`, модель не активирована, очередь `governance/queue` продолжает действовать.
+
+| # | Статус | Факт |
+|---|---|---|
+| A1 | `pending Owner` | назначения по двигателям не приняты и в репозитории не записаны (§6.1) |
+| A2 | собрано | 23 дерева `git worktree list`; 3 грязных, 3 с незапушенными коммитами |
+| A3 | собрано | 15 открытых PR, 391 ветка `origin`; 283 несведённые ветки без открытого PR |
+| A4 | `не подтверждено` | readback загруженных настроек Muse 1, Muse 2, DOT и TD недоступен из репозитория |
+| A5 | `не подтверждено` | активное автоматическое расписание в репозитории одно — Dependabot (PR, не очередь); расписания участников не проверяются |
+| A6 | собрано | перечень писателей и команд полон; ожидаемый SHA зафиксирован; найдены два пробела |
+
+### 6.1 A1 — назначения по двигателям (`pending Owner`)
+
+**Что есть в документах на `2cd6bea1`.**
+
+- `docs/team/ENGINES.md:18-76` — три двигателя: Execution Engine (§1), Interaction Engine (§2),
+  Intelligence Engine (§3), у каждого миссия, таблица путей и roadmap.
+- `docs/team/ENGINES.md:15` — «Конкретное назначение разработчиков по двигателям — отдельное
+  решение Owner. До него документы называют двигатель, а не человека».
+- `docs/team/TEAM.md:25-31` — роли: Product Owner (Owner), Technical Director (ChatGPT),
+  Developer (Buffy, Muse 1, Muse 2), Independent Auditor (DOT), independent reviewers.
+- `docs/team/TEAM.md:31` — три разработчика равны, старшинства нет.
+- `docs/team/prompts/developer.md:4` — «Твой двигатель назначен Owner; назначение фиксируется в
+  переписке и не выводится из файла».
+- `docs/roadmaps/execution.md:3`, `docs/roadmaps/interaction.md:3`, `docs/roadmaps/intelligence.md:3`
+  — «Владелец: разработчик, назначенный на <engine> (решение Owner)».
+
+**Кто занят и что ведёт (факт).** Все заняты роли, а не двигатели: Owner, TD, DOT, Buffy, Muse 1,
+Muse 2 перечислены в `TEAM.md:25-31`. Авторство PR не различает разработчиков: все 15 открытых PR
+и последние merge (#288, #289) имеют автора `Phonezzzz` (`gh pr list --json author`).
+
+**Фактические деревья и активные ветки** (полностью — A2): Interaction-объём E03-T10 живёт в
+`Slavikai-rebuild` (`pr-e03-t10-hybrid-desktop-backend`), verification-объём E05-T05 — в
+`Slavikai-verification` (`pr-e05-t05-restart-resume`), workspace-объём E04-T03 — в
+`Slavikai-workspace` (`pr-e04-t03-prelaunch-typed`). Эти имена не доказывают назначения: дерево
+не закреплено за разработчиком ни одним файлом.
+
+**Открытый вопрос Owner (один).** Кто из Buffy, Muse 1, Muse 2 ведёт Execution, Interaction и
+Intelligence Engine? Варианты:
+
+1. Закрепить текущий фактический расклад: Interaction — Buffy, Execution — Muse 1,
+   Intelligence — Muse 2.
+2. Назначить по свободному дереву: Interaction — тот, кто ведёт `Slavikai-rebuild`, Execution —
+   владелец `Slavikai-workspace`/`Slavikai-verification`, Intelligence — третий разработчик.
+3. Решение по каждому двигателю отдельно, с записью в этом файле до merge стадии 2.
+
+Вариант не выбран: A1 остаётся `pending Owner`. Без него стадия 2 (§5.2) не готовится.
+
+### 6.2 A2 — worktrees
+
+Источник: `git worktree list` и `git -C <path> status --porcelain`, `rev-list --count @{u}..HEAD`,
+2026-12-10 05:00Z. Всего 23 дерева одного репозитория (`git worktree list` даёт 23 строки).
+
+| Дерево | Ветка | HEAD | Грязных | Впереди upstream |
+|---|---|---|---|---|
+| `/home/ki/Project/Slavikai` (Owner, read-only) | `main` | `c0655254` | 2 (`refinement-E04-T03-draft.md`, файл с именем `ystemctl status cloudflared.service`) | 0 (отстаёт на 195) |
+| `Slavikai-rebuild` | `pr-e03-t10-hybrid-desktop-backend` | `1d4afef8` | 0 | 0 |
+| `Slavikai-verification` | `pr-e05-t05-restart-resume` | `705de668` | 0 | 0 |
+| `Slavikai-workspace` | `pr-e04-t03-prelaunch-typed` | `a06227aa` | 0 | 0 |
+| `Slavikai-foundation` | `gov/queue-integration-only-invariant` | `111330cb` | 2 | 0 |
+| `Slavikai-integration` | `pr-e05-t03-desktop-channel-not-applicable` | `71a91ede` | 0 | 0 |
+| `Slavikai-gov-queue-fix` | `gov/queue-authority-boundaries` | `1c11144c` | 0 | 0 |
+| `Slavikai-freebuff` | `gov/team-model-2026-12-05` | `8c69d495` | 0 | 0 (отстаёт на 1) |
+| `Slavikai-mergestorm-212-fix` | `fix/mergestorm-212-test-bugs` | `4ec765ae` | 0 | 0 |
+| `.freebuff/worktrees/0e556bf4` | `freebuff/slavikai-3` | `ff46d86f` | 1 | нет upstream |
+| `.freebuff/worktrees/76d827e8` | `freebuff/slavikai-2` | `4ffd7f62` | 0 | нет upstream |
+| `.freebuff/worktrees/9855d69a` | `freebuff/slavikai` | `c0655254` | 0 | нет upstream |
+| `.freebuff/worktrees/ba2ef423` | `freebuff/utr-meaning-inquiry` | `c0655254` | 0 | нет upstream |
+| `.freebuff/worktrees/25ee3b03` | `pr-buffy-docs-sync` | `9c536c08` | 0 | 0 |
+| `.freebuff/worktrees/738a1cee` | `pr-gov-three-engines-2026-12-10` | `9a660316` | 0 | 0 |
+| `.freebuff/worktrees/94b2f44c` | `buffy/refinement-e03-t11-e05-t04` | `889ebe01` | 0 | **5** (отстаёт 42) |
+| `.freebuff/worktrees/dd6632f7` | `pr-buffy-e04-t04-t05-full` | `2415d3c3` | 0 | **5** (отстаёт 25) |
+| `.freebuff/worktrees/refine-gov-queue` | `buffy/refinement-gov-queue-01` | `b0808f39` | 0 | **10** (отстаёт 37) |
+| `.freebuff/worktrees/e05-t04-remainder` | `pr-e05-t04-remainder-params` | `71a91ede` | 0 | нет upstream |
+| `.freebuff/worktrees/e05-t05-refinement` | `pr-e05-t05-refinement` | `594762ee` | 0 | 0 |
+| `/tmp/slavikai-e05t06` | `docs/e05-t06-review-fixes` | `ff46d86f` | 0 | 0 |
+| `/tmp/slavikai-fix288` | `pr-fix-after-288` | `2cd6bea1` | 0 | 0 |
+| `/tmp/slavikai-transition-evid` | `pr-gov-transition-evidence-2026-12-10` | `2cd6bea1` | 0 | нет upstream |
+
+Факт: 23 дерева — больше закрытого списка `AGENTS.md` (четыре потока плюс дерево Owner). Ни один
+файл не закрепляет дерево за разработчиком; колонка «чей» пуста по этой причине, а не по недосмотру.
+Кандидаты на разбор при переходе: три дерева с незапушенными коммитами (`94b2f44c`, `dd6632f7`,
+`refine-gov-queue`) и два временных дерева в `/tmp`.
+
+### 6.3 A3 — открытые ветки и PR
+
+Источник: `gh pr list --state open`, `git ls-remote --heads origin`, `--is-ancestor origin/main`,
+2026-12-10 05:00Z.
+
+**Ветки.** Всего `origin` содержит 391 ветку. 108 влиты в `main`. 283 не влиты и не имеют
+открытого PR; из них 60 не имеют PR ни в каком состоянии. Ветка `governance/queue`
+(`2d55f38`) PR не имеет.
+
+**Открытые PR (15).**
+
+| PR | Ветка | HEAD | База | `mergeStateStatus` |
+|---|---|---|---|---|
+| #213 | `pr-e03-t10-hybrid-desktop-backend` | `1d4afef8` | `main` | DIRTY |
+| #252 | `gov/queue-order-repo-and-pushurl` | `93cedff6` | `main` | DIRTY |
+| #254 | `gov/queue-authority-boundaries` | `1c11144c` | `gov/queue-order-repo-and-pushurl` | CLEAN |
+| #276 | `dependabot/npm_and_yarn/ui/tailwind-merge-3.7.3` | `50713993` | `main` | CLEAN |
+| #277 | `dependabot/npm_and_yarn/ui/radix-ui/react-dropdown-menu-2.2.3` | `c45d2cba` | `main` | CLEAN |
+| #278 | `dependabot/npm_and_yarn/ui/multi-75c0a8599d` | `cacd01f0` | `main` | UNSTABLE |
+| #279 | `dependabot/npm_and_yarn/ui/vite-8.4.1` | `9bf23f46` | `main` | UNSTABLE |
+| #280 | `dependabot/pip/idna-3.21` | `a83c3a8d` | `main` | CLEAN |
+| #281 | `dependabot/pip/pytest-9.2.0` | `37b1687c` | `main` | CLEAN |
+| #282 | `dependabot/pip/pygments-2.21.0` | `94c63cf6` | `main` | CLEAN |
+| #283 | `dependabot/pip/mypy-2.4.1` | `9b55ea82` | `main` | CLEAN |
+| #284 | `dependabot/pip/python-dotenv-1.2.4` | `8d796c97` | `main` | CLEAN |
+| #285 | `dependabot/pip/types-pyyaml-6.0.12.20261206` | `c5af45c6` | `main` | CLEAN |
+| #286 | `dependabot/pip/ruff-0.17.6` | `db5f9c28` | `main` | UNSTABLE |
+| #287 | `dependabot/pip/pydantic-2.14.4` | `0beb1ca` | `main` | UNSTABLE |
+
+**Отдельные случаи.**
+
+- #213 (E03-T10) — OPEN, база `main`, `DIRTY`: ветка конфликтует с текущим `main`.
+- #252 и #254 — governance-цепочка: база #254 — не `main`, а ветка `gov/queue-order-repo-and-pushurl`
+  (PR #252). #254 не может влиться раньше #252; #252 вливается без #254, но оставляет #254 без
+  базы. Судьба цепочки — решение Owner (§6.7, вопрос 2).
+- #253 (E05-T03) — MERGED 2026-12-09T22:54:18Z, head `71a91ede`. Тикет не закрыт: в
+  `governance/queue` `E05-T03` имеет `status: ready` (`git show origin/governance/queue:docs/team/queue.yaml`, строки 113-118).
+- #278, #279, #287 — не вливать по одному. Причина записана в комментариях самих PR
+  (`[BUFFY]`, со ссылкой на `[DOT][FINDING] P2 CONFIRMED`): React DOM 19 против React 18
+  (`npm ci` падает с `ERESOLVE`), Vite 8 вне диапазона `@tailwindcss/vite`/`@vitejs/plugin-react`,
+  pydantic поднимает `typing-extensions` 4.16.0 только в `constraints.txt`. Все три сейчас
+  `UNSTABLE`.
+
+Ветки без PR не удаляются и не переносятся этим переходом: их 283, история сохраняется как есть.
+
+### 6.4 A4 — фактически загруженные инструкции и Goals (`не подтверждено`)
+
+**Что можно прочитать из репозитория.** Текст инструкций: `docs/team/prompts/developer.md`,
+`docs/team/prompts/chatgpt.md`, `docs/team/prompts/dot.md`; Goals прежней модели —
+`docs/history/governance-2026-12-10/goals.md`. Это исходный текст, а не readback.
+
+**Где лежит readback.** Только в настройках платформы каждого участника. В репозитории нет ни
+файла, ни лога с фактически загруженными настройками. Единственный прецедент метода —
+`docs/history/governance-2026-12-10/pause-audit.md:94-110` (раздел «Runtime-readback»): значение
+берётся из настроек и вносится таблицей «что / значение / как получено».
+
+**Как получить.** Каждый участник открывает свои настройки (постоянные instructions и Goals),
+копирует фактический текст и действие по тестовому событию. Требование прежней модели уже
+записано: `git readback` документа доказательством загруженного мандата не является
+(`pause-audit.md:190`), нужна сверка настроек **и** поведение после события.
+
+**Подтверждено только для Buffy.** В текущей сессии загружены инструкции PM/BA и интегратора
+(дельта к `AGENTS.md`, `docs/team/TEAM.md`, `docs/team/QUEUE.md`, `dev_workflow.md`,
+`docs/team/prompts/buffy.md`) и проектные инструкции `AGENTS.md`. Факт расхождения: в этом списке
+есть `docs/team/QUEUE.md` и `docs/team/prompts/buffy.md`, но в `main` на `2cd6bea1` таких файлов
+нет — они переехали в `docs/history/governance-2026-12-10/` (`ls docs/team` даёт `ENGINES.md`,
+`README.md`, `TEAM.md`, `TRANSITION.md`, `prompts/`; в `prompts/` только `chatgpt.md`, `developer.md`,
+`dot.md`). Загруженный текст ссылается на удалённые пути. Readback остальных участников
+недоступен без их действия: у Muse 1, Muse 2, DOT и TD нет ни общего файла настроек, ни доступа
+к их платформам из репозитория. Один открытый вопрос — кто публикует readback (§6.7, вопрос 3).
+
+### 6.5 A5 — расписания
+
+Источник: `.github/workflows/check.yml`, `.github/dependabot.yml`, `docs/history/governance-2026-12-10/schedules.md`.
+
+| Что | Владелец | Период | Пишет |
+|---|---|---|---|
+| Dependabot, `pip` `/` | GitHub (`.github/dependabot.yml:2-6`) | weekly, до 10 PR | PR в репозиторий |
+| Dependabot, `npm` `/ui` | GitHub (`.github/dependabot.yml:8-13`) | weekly, до 10 PR | PR в репозиторий |
+| CI `check` / job `quality` | GitHub (`.github/workflows/check.yml:3-5`) | на `push` и `pull_request` | ничего (только проверка) |
+
+`schedule:`/`cron:` в `.github/workflows/` нет — единственное расписание GitHub-сторон, Dependabot.
+Расписаний, которые пишут в `governance/queue`, не найдено.
+
+Расписания участников (DOT 30–60 мин, пробуждение Buffy по Slack, проверка PR у Muse) описаны
+только в историческом `schedules.md:33-37` и не проверяемы из репозитория. Требование A5 —
+«доставлено, сработало на тестовом событии, дало действие; старое отключено» — не выполнено.
+Статус `не подтверждено`, причина: платформы участников и Slack вне репозитория.
+
+При заморозке останавливать: писателей в очередь — нет; Dependabot пишет PR, а не очередь, и
+продолжает работу, если Owner не решит иначе (§6.1, вопрос 3 в теле PR).
+
+### 6.6 A6 — заморозка и сверка tip
+
+**Ожидаемый SHA (шаг 2 §4.1):** `2d55f3892ff51a7bd5fe92f2a93e5ffb4d4bc5ef`, прочитан
+2026-12-10T05:00:41Z командой `git ls-remote origin refs/heads/governance/queue`;
+`revision: 67`, `mode: active`, `updated_by: buffy` (`git show origin/governance/queue:docs/team/queue.yaml`).
+
+**Перечень писателей.** `queue.py:50` — `WRITERS = ("buffy", "muse", "dot", "td", "owner")`;
+§4.1 (`TRANSITION.md:139-142`) называет тот же список. Пробелов нет.
+
+**Перечень пишущих команд.** `queue.py` на `71a91ede` публикует коммит только через две точки:
+`queue.py:706` (`_publish`, общий CAS-push) и `queue.py:1656-1658` (`init`). Все подкоманды
+разобраны в `main`: `init` (`:1646`), `claim` (`:1690`), `review` (`:1720`), `release` (`:1735`),
+`close` (`:1750`), `edit` (`:1771`), `add` (`:1801`), `worktrees` (`:1836`), `mode` (`:1880`);
+`show` (`:1672`) и `check` (`:1676`) только читают. §4.1 (`TRANSITION.md:143-146`) перечисляет все
+девять пишущих команд и разрешает чтение. Пробелов нет.
+
+**Расписания и начатые операции.** §4.1 покрывает оба случая: «все автоматические расписания,
+которые могут писать в очередь» (`:139-142`) и операцию, начатую до заморозки (`:155-159`).
+
+**Сверка tip.** §4.1 требует четыре чтения с временем: объявление (`:160-164`), перед merge
+стадии 1 (`:165`), сразу после merge стадии 1 (`:166-167`), перед merge стадии 2 комментарием
+(`:168-172`), с правилами отказа (`:174-178`). Пробелов нет.
+
+**Найденные пробелы (вне перечня команд).**
+
+1. §4.1 ограничивает заморозку командами `queue.py` и списком `WRITERS` (`TRANSITION.md:139-146`),
+   но не прямым `git push` в `governance/queue`. Ветка не защищена: `gh api
+   repos/Phonezzzz/Slavikai/branches/governance%2Fqueue/protection` вернул `Branch not protected`
+   (404, 2026-12-10 05:00Z). `main` тоже не защищён. Любой с правом записи может опубликовать
+   коммит мимо `queue.py`.
+2. Перечень расписаний не поименован: §4.1 говорит «все автоматические расписания» без списка.
+   Фактический список даёт A5 (§6.5), но сам текст заморозки его не требует.
+
+**Что не объявлено в этом PR.** Заморозка не объявлена: §4.1 (`:147-149`) относит объявление к
+моменту перед merge стадии 1, а A1 ещё `pending Owner`. Ожидаемый SHA зафиксирован выше, чтобы
+объявление ссылалось на проверенное значение.
+
+### 6.7 Открытые вопросы Owner
+
+1. **Назначения по двигателям (A1).** Кто из Buffy, Muse 1, Muse 2 ведёт Execution, Interaction и
+   Intelligence Engine? Варианты — §6.1.
+2. **Судьба governance-цепочки #252/#254 (A3).** Обе ветки продолжают привязку распоряжения
+   Owner к очереди, которую эта модель выводит из действия. Варианты: влить цепочку до активации;
+   закрыть без merge и сохранить ветки; оставить OPEN как историю.
+3. **Кто публикует readback по A4 (и подтверждение A5).** Readback доступен только из настроек
+   платформы участника. Варианты: публикует каждый участник сам в PR стадии 2; публикует DOT как
+   независимый аудитор; публикует координатор по полученным от участников настройкам.
+
+Пока эти вопросы открыты, §5.3 действует: `Статус: target`, прежняя очередь продолжает работу.
+
+## 7. Границы
 Если SHA на шаге 3 расходится с шагом 2, активация не состоялась: файл остаётся в `target`, модель
 не включается, разбор и повторное объявление заморозки — заново. Если SHA на шаге 4 расходится с
 шагами 2 и 3, merge стадии 2 не выполняется, статус остаётся `target`.
