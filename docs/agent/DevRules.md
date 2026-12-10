@@ -138,15 +138,16 @@ expected state или correlated follow-up observation.
 
 ## 10) Git workflow (режим A)
 
-- Работа начинается с `main`: `git checkout main`.
-- На PR создаётся ветка: `git checkout -b pr-<номер>-<название>`.
+- Работа начинается от актуального `origin/main` в своём worktree: `git switch -c pr-<slug> origin/main`.
+  В `main` и в чужом worktree ветки не переключаются; прямой работы в `main` нет.
 - На новой чистой PR-ветке до изменений запускай `make preflight`; upstream ещё не требуется.
 - Перед merge синхронизируй remote refs. Если `origin/main` продвинулся, rebase PR-ветку,
-  повтори `make check` и push; затем запускай `make git-check`.
-- После одобрения PR: `git merge --ff-only <pr-branch>`, `git push origin main`.
+  повтори `make check`, push и review нового HEAD; затем запускай `make git-check`.
+- Merge после всех gates — fast-forward из своего worktree: `git push origin <pr-branch>:refs/heads/main`.
+  Force-push в `main` запрещён; non-fast-forward — STOP, а не обход.
 - Перед финализацией изменений запускай `make check`.
 - Нельзя продолжать новую фичу в старой ветке.
-- После PR — всегда обратно на `main`.
+- Полный порядок и исключения — [dev_workflow](../workflow/dev_workflow.md).
 
 ## 11) Memory Companion: инварианты (policies-first, без auto-changes)
 

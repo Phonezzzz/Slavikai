@@ -1,0 +1,133 @@
+# Roadmap — Execution Engine
+
+**Владелец:** разработчик, назначенный на Execution Engine (решение Owner).
+**Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §1.
+**Состояние факта:** снимок 2026-12-10, baseline `main` `71a91ede`. Актуальные PR, checks и
+merge SHA — только в GitHub; roadmap не дублирует статус.
+
+## Что уже работает
+
+- Канонический контракт Run → AgentToolLoop → ToolGateway → executor → observation →
+  postcondition → outcome (E01, merged).
+- ToolGateway как единственная production-точка исполнения, approvals и workspace binding.
+- Durable TaskRunStore, scoped admission/transition log, ограниченное продолжение после
+  restart с CAS, persisted outcome.
+- Canonical workspace FS (E04-T02, PR #234) и квалифицированный Python/узкий командный
+  verifier через rootless backend.
+
+## Что осталось
+
+### E04-T03 — полный qualified process backend
+
+**Факт.** Pre-launch срез влит (PR #266). Объявленный набор срезов S1–S6 закрыт не полностью:
+S1–S4 и S6 подтверждены на merge SHA `c036a09`, S5 открыт. Generic sandbox commands и все
+process consumers не квалифицированы; узкий verifier без backend выдаёт отказ.
+
+**Приёмка.** Каждый объявленный срез подтверждён на своём merge SHA; generic process path
+квалифицирован либо явно исключён с записанным ограничением; отсутствие backend — явная
+ошибка эффекта, а не молчаливый успех.
+
+**Пакет.** `docs/refinement/E04-T03.md`.
+
+### E04-T04 — tool qualification (health → model tool list)
+
+**Факт.** Пакет полон, состояние `needs_refinement` по прежней модели из-за зависимости от
+T03. Реальный объём: состояние `health`/`is_available` и его влияние на список инструментов,
+доступных модели.
+
+**Пакет.** `docs/refinement/E04-T04.md`.
+
+### E04-T05 — long-running process registry
+
+**Факт.** Пакет полон. Нужны стабильные ID, poll/log/kill, персистенция, quota.
+
+**Пакет.** `docs/refinement/E04-T05.md`.
+
+### E04-T06 — real workspace E2E
+
+**Факт.** В программе есть, отдельного пакета нет. Проверяет реальный workspace-путь целиком,
+а не только unit-механизмы.
+
+### E05-T02 — effect binding за пределами принятого среза
+
+**Факт.** PR #211 принят как частичный срез; остальной объём (привязка эффекта к
+postcondition за пределами принятого случая) не закрыт. Отдельного пакета нет: объём
+уточняется перед стартом по коду и claims.
+
+### E05-T04 — durable run state после принятия T02/T03
+
+**Факт.** Persist/read код в `main`; в очереди запись была переведена в `ready` снятием
+claim. Остаток согласуется с точным контрактом RunState (K-7), а не с прежним описанием
+тикета.
+
+**Пакет.** `docs/refinement/E05-T04.md`.
+
+### E05-T03 — остаток verification/recovery
+
+**Факт.** Срез `pr-e05-t03-desktop-channel-not-applicable` влит (`main` `71a91ede`). Открыт
+подтверждённый finding DOT P2: на холодной сессии `tools/desktop_browser_tool.py:617-626`
+возвращает `verified: true`, хотя закрывать нечего, а `core/mwv/verifier_runtime.py:153-160`
+принимает флаг как доказательство эффекта — один вызов даёт `PASSED`.
+
+**Приёмка.** «Уже закрыто» представлено как подтверждённое отсутствие эффекта, а не как
+изменение; ложный `PASSED` невозможен; регрессионный тест на холодную сессию; тёплый `close`
+остаётся изменяющей операцией с проверкой отмены до эффекта.
+
+**Владение.** Семантика verifier — Execution. Файл инструмента — Interaction: правка
+согласуется как seam, а не переписывается целиком.
+
+**Пакет.** `docs/refinement/E05-T03.md`.
+
+### E05-T05 — restart/resume: остаток
+
+**Факт.** Scoped restart slice влит (PR #272). Остаток — полный restart/resume по контракту
+K-7: snapshot, продолжение вместо перезапуска, отсутствие повторов non-idempotent действий,
+pending approval с exact subject binding.
+
+**Пакет.** `docs/refinement/E05-T05.md`.
+
+### E05-T06 — unknown effect и retention
+
+**Факт.** Не реализованы: сверка неизвестного эффекта, полный file effects accounting,
+retention данных, восстановление всех targets.
+
+**Пакет.** `docs/refinement/E05-T06.md`.
+
+### E05-T07 — unified STOP
+
+**Факт.** Не реализован. Нужен K-12: семантика STOP и ownership binding `(principal_id, run_id)`
+плюс wiring по target'ам. Semantics — Execution, wiring browser/host — Interaction.
+
+### Поддержание контракта E01
+
+Outcome, disposition и verification-матрица уже в `main`. Изменение семантики RunOutcome —
+только вместе с тестом и обновлением `docs/runtime_contract_claims.json`.
+
+## Зависимости и порядок
+
+Порядок — намеренный, не очередь. Разработчик выбирает следующий элемент сам.
+
+1. E05-T03 остаток — маленький, подтверждённый finding; закрывает открытый дефект.
+2. E04-T03 остаток S5 → E04-T04 → E04-T05.
+3. E05-T06 и E05-T05 — на общем формате K-7; формализовать формат до расширения recovery.
+4. E05-T07 после K-12.
+5. E04-T06 — когда workspace-путь стабилен по E04-T03/T05.
+
+Seam'ы, которые нужны другим двигателям (заказчик формулирует, Execution реализует):
+
+- точка вызова компакции в `core/tool_loop.py` — заказчик Intelligence;
+- формат RunState/checkpoint для compression — заказчик Intelligence;
+- запрет новых tool calls после STOP — потребитель Interaction.
+
+## Открытые решения
+
+| Вопрос | Владелец |
+|---|---|
+| Квалификация generic process backend: объём и границы | TD вместе с владельцем двигателя |
+| TTL-политика для неподтверждённого kill (из E03-T10, `host_bridge/desktop.py:231,299`) | TD (запрос 7500761541) |
+| Retention и хранение effect ledger | TD; security-границы — Owner |
+
+## Non-goals
+
+Scheduler/proactive monitoring, distributed workers, PTY terminal, multi-node orchestration,
+generic plugin framework — до завершения foundation.

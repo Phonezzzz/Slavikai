@@ -22,10 +22,11 @@
 
 ## Порядок разработки и актуальное состояние
 
-[Git workflow](workflow/dev_workflow.md) задаёт процедуру разработки и интеграции;
-[ROADMAP](../ROADMAP.md) — утверждённый объём; [queue.yaml](https://github.com/Phonezzzz/Slavikai/blob/governance/queue/docs/team/queue.yaml)
-и проекция [STATE](../STATE.md) — текущий режим, очередь, назначения и блокеры. Исторический roadmap не назначает
-работу. GitHub подтверждает состояние PR/HEAD, но не заменяет acceptance и runtime evidence.
+[Git workflow](workflow/dev_workflow.md) задаёт процедуру разработки и гейты интеграции;
+[ROADMAP](../ROADMAP.md) — указатель объёма, три roadmap в `docs/roadmaps/` — объём и порядок
+по двигателям; [STATE](../STATE.md) — короткий указатель, а не источник. Исторический roadmap
+и архивная программа не назначают работу. GitHub подтверждает состояние PR/HEAD, но не
+заменяет acceptance и runtime evidence.
 
 ## Статусы claims
 

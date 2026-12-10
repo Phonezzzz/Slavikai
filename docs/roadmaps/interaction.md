@@ -1,0 +1,120 @@
+# Roadmap — Interaction Engine
+
+**Владелец:** разработчик, назначенный на Interaction Engine (решение Owner).
+**Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §2.
+**Состояние факта:** снимок 2026-12-10, baseline `main` `71a91ede`. Актуальные PR, checks и
+merge SHA — только в GitHub.
+
+## Что уже работает
+
+- Host Bridge: daemon, версия протокола, allowlisted capability, bounded FS и процессы,
+  ADR-0013 (E03-T01–T09).
+- BrowserService и lease владеют persistent Chromium profile; browser acceptance E02 принят.
+- UI и HTTP-слой: единая точка входа `server/http/app.py`, WebSocket-шина, SQLite-хранилище
+  сессий с устойчивой `seq`.
+- Identity: Cloudflare Access JWT как основной путь, Bearer для `/v1`, opt-in local bypass.
+
+## Что осталось
+
+### E03-T10 — hybrid DesktopBackend (PR #213)
+
+**Факт.** PR #213 открыт с 2026-12-02, `blocked`. На проверенном HEAD CI зелёный, но есть два
+подтверждённых high-finding в `host_bridge/daemon.py`:
+
+- `:820-850` — при `stop_run()` `is None` ветка `has_profiles` не пишет ни `result.desktop`, ни
+  `effect.desktop_stopped`, тогда как ветка без profiles в той же ситуации отдаёт
+  `desktop.stopped=true`. Поведение STOP зависит от наличия profiles.
+- `:980` — `host.desktop.health` не входит в `DESKTOP_CONTROL_CAPABILITIES` и попадает в
+  `elif not observe_available`, получая `desktop_unavailable`, что противоречит комментарию
+  `:960-966`: health — диагностика блокера и должен оставаться доступным.
+
+Плюс два finding Greptile о выборе TTL (`:793`, `:2428`; константы
+`STOPPED_RUN_MARK_TTL_S=600` в `host_bridge/desktop.py:231` и `BACKEND_IDLE_TTL_S=600` в `:299`)
+и ожидаемое решение TD (запрос 7500761541).
+
+**Приёмка.** Семантика STOP не зависит от наличия profiles; `desktop.health` доступен;
+регрессионные тесты на оба механизма; TTL выбран TD и закрыт тем же механизмом; CI и одно
+независимое review на точном опубликованном SHA; `make git-check`; fast-forward.
+
+**Ограничение.** Live-прогоны Desktop-target — только со свежим согласием Owner. Гейты
+распоряжения Owner 7490302299 (Gate 2 session-split и revalidation, Gate 3 политика публикации
+кадра, PD-002, A14) остаются обязательными.
+
+### E03-T11 — открытые обязательства Host Bridge
+
+**Факт.** Пакет полон и синхронизирован с DEC-E03-T11-ARCH-001 Q1–Q5. Осталось: разделение
+GUI, OS-level FS isolation самого daemon, authority для scoped diagnostics, подтверждённый STOP
+на реальном target. Полная E2E-приёмка Desktop-target — после T10. Offline-проверки по Q4
+допустимы параллельно.
+
+**Пакет.** `docs/refinement/E03-T11.md`.
+
+### E06 — modes, policy и UI
+
+**Факт.** Не реализовано. Объём: убрать runtime-разделение режимов после coverage parity,
+`Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как target,
+UI-словарь без архитектурных названий, отображение цели, intent, target, действия, approval,
+effects, verification, процессов, состояния browser/bridge, STOP и финала.
+
+**Владение.** Владелец — Interaction. Удаление runtime-концептов Act/Auto затрагивает ядро:
+исполнитель seam — Execution, контрактный ревьюер — Execution/TD.
+
+### Доставка результатов
+
+**Факт.** UIHub ведёт bounded event buffer и resync; SQLite сохраняет snapshot и delta с
+устойчивой `seq`. Нужны: семантический progress/wait/final, стабильный delivery ID, replay
+принятого терминала без дубликата и подавление устаревшего progress; identity/version/retention
+системных артефактов.
+
+**Приёмка.** Повторное подключение не создаёт дубликат финального сообщения; устаревший
+progress не перекрывает финал; терминальное состояние воспроизводимо из сохранённого состояния.
+
+### Identity и principal isolation
+
+**Факт.** JWT и Bearer разведены; scoped Agent и lock на principal/session есть; persistent
+Memory разделена по principal. До расширения состава пользователей нужны проверки отдельных
+чтений, diagnostics, delegation, metadata и session lifecycle: наличие JWT не решает доступ к
+фактам другого principal.
+
+**Приёмка.** Тест на двух principals: чтения, diagnostics и delegation одного недоступны
+другому; отказ явный, а не пустой результат.
+
+### E08 — deployment, observability и UI-аудиты
+
+**Факт.** Часть эксплуатации и UI-чистки принадлежит Interaction: deployment, наблюдаемость,
+удаление legacy UI (есть `make check-no-legacy-ui`), судьба shim `server/http_api.py`.
+Удаление идёт к владельцу удаляемой подсистемы; «lane cleanup» чужого кода не существует.
+
+### Поддержание E02
+
+Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
+исправляются здесь же.
+
+## Зависимости и порядок
+
+Порядок — намеренный, не очередь.
+
+1. E03-T10: два high-finding и TTL — самый старый блокер; закрыть до расширения Desktop.
+2. Доставка результатов — пользовательская ценность без зависимости от E03.
+3. Identity/principal проверки — до допуска members.
+4. E06 после coverage parity по режимам; E03-T11 — после T10 либо offline по Q4.
+5. E08 — по владельцу удаляемой подсистемы.
+
+Seam'ы, которые нужны другим двигателям:
+
+- STOP wiring для browser и owner-host target — по контракту K-12 от Execution;
+- стабильный delivery ID для replay — потребитель UI, источник — Execution (RunState).
+
+## Открытые решения
+
+| Вопрос | Владелец |
+|---|---|
+| TTL для неподтверждённого kill и idle backend | TD (запрос 7500761541) |
+| Политика публикации кадра и capture scope | Owner (Gate 3) |
+| Судьба `server/http_api.py` shim | TD (вход: E08) |
+| Расширение состава членов закрытой группы | Owner, после principal-проверок |
+
+## Non-goals
+
+Site-specific browser connectors, automatic social posting, PTY terminal, Kubernetes,
+multi-node orchestration — до завершения foundation.

@@ -1,7 +1,8 @@
 # Workflow docs
 
-Документы по разработке, проверкам и contribution. Текущая очередь и режим: ветка `governance/queue` (`python scripts/team/queue.py show`); [STATE](../../STATE.md) — снимок, не источник.
+Документы по разработке, проверкам и contribution. Объём и порядок работ — `docs/roadmaps/`
+по двигателям; организация — `docs/team/TEAM.md`; указатель состояния — [STATE](../../STATE.md).
 
 - `CONTRIBUTING.md` — локальная разработка и contribution notes.
-- `dev_workflow.md` — обязательный git workflow.
+- `dev_workflow.md` — обязательный git workflow и гейты интеграции.
 - `TEST_TAXONOMY.md` — словарь тестовых слоёв.

@@ -1,0 +1,131 @@
+# Три инженерных двигателя
+
+**Статус:** действующая модель. Введена решением Owner 2026-12-10 (MISSION «Атомарная
+реорганизация разработки SlavikAI»). Роли и полномочия — [TEAM.md](TEAM.md); процесс —
+[dev_workflow](../workflow/dev_workflow.md).
+
+Разработка SlavikAI разделена на три области ответственности. Каждая область имеет одного
+владельца, собственный roadmap и собственное рабочее дерево. Разработчик ведёт свою область
+end-to-end: refinement, декомпозиция, исследования, реализация, тесты, делегирование
+субагентам, review/fix и интеграция своей работы.
+
+Конкретное назначение разработчиков по двигателям — отдельное решение Owner. До него
+документы называют двигатель, а не человека.
+
+## 1. Execution Engine
+
+**Миссия.** Run выполняется один раз, предсказуемо и доказуемо: намерение, target, политика и
+бюджет заданы до старта, каждый эффект проходит одну точку контроля, результат проверяется по
+состоянию, а не по утверждению инструмента.
+
+**Отвечает за.** Ядро Run и его контракты: tool loop, ToolGateway, postconditions, RunSpec и
+RunOutcome, durable RunState и recovery, workspace executor и его backend-и, process registry,
+tool qualification, approvals, семантика STOP, Mission/Judge, orchestration.
+
+| Пути | Примечание |
+|---|---|
+| `core/agent.py`, `core/tool_loop.py`, `core/agent_tools.py`, `core/tool_gateway.py` | композиционный корень и единственный execution loop |
+| `core/run_contract.py`, `core/run_outcome.py`, `core/task_run_storage.py`, `core/run_state_*.py` | контракт Run и durable состояние |
+| `core/postconditions.py`, `core/postcondition_binding.py`, `core/mwv/*` | проверка эффекта и verifier |
+| `core/managed_workspace.py`, `core/rootless_podman.py`, `core/rootless_staging.py`, `core/workspace_python_execution.py` | workspace и backend-и |
+| `core/approval_policy.py`, `core/auto_preset.py`, `core/plan_execute.py`, `core/plan_compiler.py`, `core/auto_runtime.py`, `core/agent_routing.py` | политика, план, presets |
+| `tools/tool_registry.py`, `tools/workspace_tools.py`, `tools/filesystem_tool.py`, `tools/shell_tool.py`, `tools/terminal_tool.py`, `tools/project_tool.py`, `tools/postcondition_readers.py`, `tools/tool_descriptors.py` | каталог инструментов и их реализации |
+| `shared/*` | фундамент: Execution — владелец, остальные двигатели только читают |
+
+**Roadmap.** [`docs/roadmaps/execution.md`](../roadmaps/execution.md).
+
+## 2. Interaction Engine
+
+**Миссия.** Пользователь и внешний мир получают честное состояние работы: что выполняется, где,
+с какими правами, что уже произошло и чем это подтверждено. Доступ к owner host, браузеру и
+интерфейсу ограничен объявленными capability.
+
+**Отвечает за.** Host Bridge и его протокол, desktop target, browser sessions и profiles, UI,
+HTTP-слой и UI-handlers, modes/policy в интерфейсе, identity и principal-контекст запроса,
+доставку результатов, deployment и наблюдаемость.
+
+| Пути | Примечание |
+|---|---|
+| `host_bridge/*` | daemon, протокол AF_UNIX/NDJSON, allowlisted capability (ADR-0013) |
+| `core/desktop_runtime.py`, `core/desktop_policy.py`, `core/desktop_security.py` | desktop target и его политика |
+| `core/browser_service.py`, `core/browser_lease.py`, `tools/desktop_browser_tool.py`, `tools/desktop_*_tool.py` | браузер как ресурс и desktop-инструменты |
+| `server/http/app.py`, `server/http/handlers/*`, `server/http_api.py`, `server/ui_hub.py`, `server/principal_storage.py`, `server/agent_provider.py` | HTTP, handlers, доставка событий, identity |
+| `ui/src/*`, `deploy/*` | интерфейс и эксплуатация |
+
+**Roadmap.** [`docs/roadmaps/interaction.md`](../roadmaps/interaction.md).
+
+## 3. Intelligence Engine
+
+**Миссия.** Модель получает ровно тот контекст, который нужен для текущего шага, в пределах
+бюджета и полномочий, а долговременные знания сохраняются с провенансом и подтверждением.
+
+**Отвечает за.** Memory и её хранилища, extraction/rating/promotion, context assembly и
+compression, caching и pinning, LLM providers и brain-интерфейс, model capabilities и usage,
+retrieval, prompt assembly, skills.
+
+| Пути | Примечание |
+|---|---|
+| `memory/*` | canonical atoms, categorized, companion, vectors, retrieval, summarizer |
+| `core/agent_memory.py` | слот памяти в runtime; изменения согласуются с Execution |
+| `llm/*`, `config/model_store.py`, `config/system_prompts.py`, `config/api_keys.py` | провайдеры, brain-интерфейс, каталог моделей |
+| `skills/`, `skills/_generated/`, `skills/_schema/` | определения навыков и манифест |
+
+**Roadmap.** [`docs/roadmaps/intelligence.md`](../roadmaps/intelligence.md).
+
+## 4. Границы и совместная работа
+
+Архитектурной независимости «по каталогам» в этом коде нет: ядро Run затрагивает большинство
+вертикальных задач. Поэтому действуют три правила.
+
+1. **Один владелец пути.** Таблица выше задаёт владельца. Другой двигатель меняет чужой файл
+   только как заказчик через владельца: он формулирует нужный seam и приёмку, реализует
+   владелец. Владелец не отказывает в seam без причины и не переписывает чужую область.
+2. **Один владелец задачи.** У каждой задачи один двигатель-владелец — тот, чья семантика
+   меняется. Второй двигатель выступает контрактным ревьюером своей части.
+3. **Семантика не дублируется.** Execution владеет семантикой исполнения, approvals и
+   переходов Run. Interaction реализует адаптеры и интерфейс против этой семантики.
+   Intelligence работает с контекстом и моделями в рамках выданных полномочий и не принимает
+   решения о допустимости эффекта.
+
+Типичные пересечения и владелец:
+
+| Пересечение | Владелец | Второй участник |
+|---|---|---|
+| `server/http/handlers/ui_chat.py`, `recovery.py` (RunState в HTTP) | Interaction | Execution — семантика RunState |
+| `core/agent_memory.py` (слот памяти в композиции агента) | Intelligence | Execution — композиция `core/agent.py` |
+| Точка вызова компакции в `core/tool_loop.py` | Execution | Intelligence — заказчик seam |
+| STOP: семантика и ownership binding | Execution | Interaction — wiring по browser/host target |
+| `config/api_keys.py` и прочее security-чувствительное | совместно | решение TD |
+| `docs/runtime_contract_claims.json`, `AGENTS.md`, `docs/team/*` | governance | изменение — отдельный PR, не продуктовый |
+
+## 5. Межкомпонентные контракты
+
+Контракты ниже — ориентир и предмет решения TD при пересечении. Это не prerequisite gate:
+разработчик начинает работу, когда его собственный контракт определён, и не ждёт закрытия
+чужих открытых вопросов. Существенная развилка передаётся TD как решение, а не как запрос
+подтверждения.
+
+| # | Контракт | Владелец |
+|---|---|---|
+| K-1 | Kernel ownership: ядро Run и `shared/task_run.py` меняет только Execution | Execution / TD |
+| K-2 | RunSpec immutable; ToolGateway — единственная точка исполнения; обходы запрещены | Execution |
+| K-3 | Postcondition проверяет состояние, а не ответ инструмента; неподтверждённый эффект — `UNVERIFIED` | Execution |
+| K-4 | Canonical workspace backend; без binding — fail-closed, а не молчаливый успех | Execution |
+| K-5 | Bridge protocol: AF_UNIX, `SO_PEERCRED`, allowlist capability, без произвольного shell | Interaction |
+| K-6 | Browser profile и lease: persistent профиль, один writer lease, граница секретов | Interaction |
+| K-7 | RunState/checkpoint: сериализуемый версионированный snapshot; resume — продолжение, не перезапуск | Execution (формат), Intelligence (потребитель) |
+| K-8 | Memory split: история Run отдельно от curated memory; vector index — rebuildable derived | Intelligence |
+| K-9 | Compression: preserved set, версионированный формат, стабильность префикса, учёт cache read | Intelligence (эпик), Execution (seam'ы) |
+| K-10 | UI contract: цель, intent, target, действие, approval, effects, verification, STOP, финал | Interaction |
+| K-11 | Integration contract: одна ветка → один PR → review точного HEAD → fast-forward, один PR за раз | все разработчики |
+| K-12 | Unified STOP: новые tool calls после STOP запрещены; ownership binding `(principal_id, run_id)` | Execution (семантика), Interaction (wiring) |
+| K-13 | Model catalog и brain-интерфейс: сигнатуры меняются только по согласованию двигателей | Intelligence / Execution |
+
+Контракт меняется тем двигателем, который им владеет, вместе с тестом механизма. Изменение,
+затрагивающее чужую семантику, проходит через TD.
+
+## 6. Общее, что не принадлежит двигателю
+
+`docs/runtime_contract_claims.json`, `AGENTS.md`, `docs/team/*`, `docs/roadmaps/*`, `Makefile`
+и `.github/workflows/` — общий governance. Их изменение идёт отдельным governance PR вместе с
+работающим механизмом, который они описывают, и не смешивается с продуктовой задачей.

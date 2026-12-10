@@ -1,0 +1,117 @@
+# Roadmap — Intelligence Engine
+
+**Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
+**Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
+**Состояние факта:** снимок 2026-12-10, baseline `main` `71a91ede`. Актуальные PR, checks и
+merge SHA — только в GitHub.
+
+## Что уже работает
+
+- Canonical Memory: атомы с revision, подтверждением, конфликтами, поиском и проверенным
+  удалением; persistent Memory разделена по principal.
+- Сборка контекста: слоты с лимитами в символах, short-term buffer (20 user/assistant), session
+  summary как отдельный кандидат, а не автоматическая запись.
+- LLM: generic OpenAI-compatible onboarding, brain factory/manager, каталог моделей, usage,
+  opt-in owner ChatGPTPlanBrain.
+
+## Что осталось
+
+### E07 — Memory и контекст
+
+**Факт.** Три параллельных SQLite-хранилища памяти не сведены; promotion authority заблокирована
+решением `B-2026-09-24-02`; связь extracted atom с исходной ревизией, основание retrieval и
+инвалидирование уточнены не полностью.
+
+**Объём.**
+1. Инвентаризация текущих путей чтения и записи памяти (E07-T01-подобная работа): кто пишет,
+   кто читает, какая граница владения у каждого хранилища.
+2. Решение по promotion authority: без явного approve авто-промоушен запрещён (K-8).
+3. Сведение хранилищ либо явное обоснование, почему их несколько; vector index остаётся
+   rebuildable derived.
+4. Провенанс: retrieval объясним ссылкой на источник и ревизию; правка curated memory не меняет
+   историю Run.
+
+**Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
+Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.
+
+### Эпик Context Compression
+
+**Факт.** Не реализован. Текущее ограничение — слоты в 12 000 символов не ограничивают весь
+prompt с tool schemas, историей и output reserve; общего per-turn compaction/rebuild на tool
+loops нет.
+
+**Объём и контракты** (K-9):
+- preserved set — что обязано пережить сжатие (цель, политика, approvals, открытые
+  postconditions, факты пользователя);
+- версионированный формат сжатой истории;
+- стабильность префикса для cache;
+- учёт `fresh = max(0, input − cacheRead)`;
+- checkpoint/resume семантика при сжатии;
+- extraction → rating → promotion как отдельный путь, а не побочный эффект сжатия;
+- постепенная интеграция, а не одномоментная замена истории.
+
+**Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
+- точка вызова компакции в `core/tool_loop.py`;
+- формат RunState/checkpoint.
+
+**Приёмка.** Один настоящий Ask, один длинный tool loop и restart после сжатия сохраняют
+обязательные факты; сжатие не теряет approvals и открытые postconditions; prompt укладывается в
+бюджет с tool schemas и output reserve; повторная prompt injection после compaction не
+становится доверенной инструкцией.
+
+### Модели, capability и usage
+
+**Факт.** Generic provider path есть; subscription route помечен `target` в реестре claims, и
+условный путь присутствует. Нужны live acceptance точного account/route/deployment перед
+повышением claim, общая таблица model capability и usage, видимость различий
+configured/effective.
+
+**Приёмка.** Capability-таблица строится по фактической проверке провайдера, а не копируется из
+документации; claim повышается только после live acceptance; различия configured/effective
+видны в интерфейсе состояния.
+
+### Prompt assembly и бюджет
+
+**Факт.** Слоты ограничивают отдельные части, но не весь запрос. Нужен один scoped context
+input с полным бюджетом и ссылками на источники, совместимый с compaction.
+
+**Приёмка.** Полный prompt (system, memory slots, history, tool schemas, output reserve) не
+превышает бюджет; при превышении поведение явное, а не молчаливая обрезка в неизвестном месте.
+
+### Skills
+
+**Факт.** Два формата: markdown-источник и сгенерированный манифест v2; риск рассинхрона ловится
+`skills-check`. Нужна одна проверяемая модель источника и генерации; заглушки собственных
+навыков заменяются работающими или удаляются.
+
+## Зависимости и порядок
+
+Порядок — намеренный, не очередь.
+
+1. Инвентаризация памяти и решение по promotion authority — без них нельзя менять хранилища.
+2. Seam'ы compaction в tool loop и формат RunState — согласовать с Execution до реализации
+   эпика compression.
+3. Compression — после seam'ов и после бюджетного контракта prompt assembly.
+4. Capability/usage и subscription acceptance — независимо, можно параллельно.
+5. Skills — независимо, отдельными срезами.
+
+Пересечения:
+
+- `core/agent_memory.py` — владелец Intelligence, композиция `core/agent.py` — Execution;
+- `config/model_store.py` и `config/settings.py` читают все двигатели: изменение сигнатур — по
+  согласованию (K-13);
+- security-чувствительная конфигурация (`config/api_keys.py`) — совместно, решение TD.
+
+## Открытые решения
+
+| Вопрос | Владелец |
+|---|---|
+| Promotion authority памяти (`B-2026-09-24-02`) | TD / Owner |
+| Сводить ли три хранилища памяти в одно | TD после инвентаризации |
+| Целевой бюджет prompt и output reserve | TD вместе с владельцем двигателя |
+| Допуск локальной модели (Ollama) и members | Owner, после проверки роли и middleware |
+
+## Non-goals
+
+Vector-first memory architecture, layered memory из target PDF целиком, generic plugin framework,
+новая provider abstraction ради красоты, делегирование субагентам как runtime-механизм.

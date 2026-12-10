@@ -218,15 +218,6 @@ check-no-legacy-ui:
 check-contracts:
 	"$(PYTHON)" scripts/check_source_of_truth.py
 
-# Проверка переходов очереди выполняется только там, где меняется очередь:
-# на ветке governance/queue и при отдельном ручном вызове, не в обычном PR.
-.PHONY: queue-check
-queue-check: venv
-	@git fetch --quiet origin refs/heads/governance/queue:refs/remotes/origin/governance/queue || \
-		{ echo "queue-check: ветка governance/queue недоступна"; exit 1; }
-	"$(VENV_PY)" scripts/team/queue.py check \
-		--remote origin --ref refs/heads/governance/queue --since-previous
-
 .PHONY: skills-check
 skills-check: venv
 	"$(VENV_PY)" skills/tools/lint_skills.py

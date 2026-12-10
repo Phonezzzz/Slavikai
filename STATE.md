@@ -1,35 +1,27 @@
 # SlavikAI — состояние разработки
 
-**Это снимок, а не источник.** Единственный источник очереди, зависимостей, назначений,
-режима и блокеров — `docs/team/queue.yaml` на выделенной ветке `governance/queue`. В `main`
-копии очереди нет; обычный PR не обязан менять ревизию очереди. Факты о коде (PR, checks,
-reviews, merge SHA) живут только в GitHub и здесь не дублируются.
+**Это указатель, а не источник.** Объём и порядок работ живут в трёх roadmap по двигателям.
+Факты о коде (PR, checks, reviews, merge SHA) живут только в GitHub и здесь не дублируются.
 
-Модель команды, полномочия и порядок решений — [docs/team/TEAM.md](docs/team/TEAM.md).
-Схема очереди — [docs/team/QUEUE.md](docs/team/QUEUE.md).
-
-<!-- team-queue:begin -->
-**Очередь живёт отдельно от `main`.**
-
-- Источник: ветка [`governance/queue`](../../../tree/governance/queue), файл `docs/team/queue.yaml`.
-- Просмотр: `python scripts/team/queue.py show`.
-- Проверка переходов: `make queue-check` (только для изменений очереди, не для обычного PR).
-- Этот файл — снимок, а не источник. `updated_by` в очереди — журнал, не полномочия.
-<!-- team-queue:end -->
+- Модель команды и полномочия — [docs/team/TEAM.md](docs/team/TEAM.md).
+- Три двигателя, владение путями и контракты — [docs/team/ENGINES.md](docs/team/ENGINES.md).
+- Roadmap двигателей — [docs/roadmaps/](docs/roadmaps/README.md):
+  [execution](docs/roadmaps/execution.md), [interaction](docs/roadmaps/interaction.md),
+  [intelligence](docs/roadmaps/intelligence.md).
+- Процесс и гейты — [docs/workflow/dev_workflow.md](docs/workflow/dev_workflow.md).
 
 ## Как читать
 
-- `Активная работа` — тикеты, по которым уже есть claim и PR. Пустой список при `paused`
-  означает, что незавершённых реализаций нет, а не что работа идёт.
-- `Следующие` — `ready` в порядке приоритета. Тикет отсюда берётся без запроса, если режим
-  `active` и есть свободный разрешённый worktree.
-- `Блокеры` — конкретный gate и условие снятия; «ждём» блокером не считается.
-- Проекция не заменяет сверку: перед действием проверяются `origin/main`, HEAD открытых PR
-  и `git worktree list`.
+- Состояние работ читается из GitHub: открытые PR, их HEAD, checks и review, merge SHA.
+- Что осталось и от чего это зависит — в roadmap владельца двигателя.
+- Пауза и resume — решение Owner; под паузой новые старты не начинаются.
+- Перед действием проверяются `origin/main`, HEAD открытых PR и `git worktree list`.
+  Указатель не заменяет сверку.
 
 ## История
 
-Прежний `STATE.md` (снимок до перехода на единую очередь, включая записи по PR #151–#219)
-сохранён как [docs/history/STATE-2026-12-05.md](docs/history/STATE-2026-12-05.md). Это
-исторический материал, а не действующие инструкции. Решения и evidence отдельных тикетов
-остаются в истории PR и в `docs/audit/`.
+Прежняя модель с единой очередью, диспетчером и захватом тикета выведена из действия
+2026-12-10 решением Owner. Её документы сохранены как evidence:
+[docs/history/governance-2026-12-10/](docs/history/governance-2026-12-10/README.md).
+Прежний `STATE.md` (снимок до перехода на единую очередь, включая записи по PR #151–#219) —
+[docs/history/STATE-2026-12-05.md](docs/history/STATE-2026-12-05.md).
