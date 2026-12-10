@@ -64,17 +64,24 @@ QUEUE_TOOL="${QUEUE_TOOL:-$HOME/slavikai-queue-tool}"   # каталог вне 
   python scripts/team/queue.py show --root . && python scripts/team/queue.py check --root . )
 ```
 
-Закрытие claim — одна команда, без отдельного push:
+Закрытие claim — один ручной шаг, без отдельного push:
 
 ```bash
-cd "$QUEUE_TOOL" && [ -d .git ] && [ -f scripts/team/queue.py ] && [ "$(git remote get-url origin)" = https://github.com/Phonezzzz/Slavikai.git ] \
-  && cmp -s scripts/team/queue.py <(git show 71a91ede:scripts/team/queue.py) && python scripts/team/queue.py close <TICKET> --pr <номер PR> --sha <merge-sha> --expect-commit <commit из show> --by <имя>
+( set -euo pipefail
+  cd "$QUEUE_TOOL"
+  [ -d .git ]
+  [ -f scripts/team/queue.py ]
+  [ "$(git remote get-url origin)" = https://github.com/Phonezzzz/Slavikai.git ]
+  [ "$(git remote get-url --push origin)" = https://github.com/Phonezzzz/Slavikai.git ]
+  git show 71a91ede:scripts/team/queue.py | cmp -s - scripts/team/queue.py
+  python scripts/team/queue.py close <TICKET> --pr <номер PR> --sha <merge-sha> \
+    --expect-commit <commit из show> --by <имя> )
 ```
 
 `--pr` и `--sha` обязательны: `close` сверяет SHA с head и merge SHA указанного PR через `gh`.
 `--expect-commit` обязателен: при изменившемся tip скрипт отказывает и ничего не пишет.
 `close` сам публикует CAS-запись обычным push и перечитывает tip; отдельный `git push` не нужен.
-Non-fast-forward, отказ защиты или отказ любой проверки в `$QUEUE_TOOL` (переход `cd`, каталог `.git`, файл `scripts/team/queue.py`, remote `origin` = `Phonezzzz/Slavikai`, совпадение скрипта с `71a91ede:scripts/team/queue.py`) — STOP, а не повод для force: при отказе `close` не запускается. `close` выполняется только из проверенного изолированного клона, как и подготовка.
+Non-fast-forward, отказ защиты или отказ любой проверки в `$QUEUE_TOOL` — STOP, а не повод для force. Блок проверяет по порядку: переход `cd`, каталог `.git`, файл `scripts/team/queue.py`, fetch URL `origin`, push URL `origin` (оба ровно `https://github.com/Phonezzzz/Slavikai.git`), извлечение эталона `git show 71a91ede:scripts/team/queue.py` и его совпадение с рабочим файлом (`cmp` в конвейере, `pipefail` передаёт отказ `git show`). При отказе любой проверки `close` не запускается; `close` выполняется только из проверенного изолированного клона, как и подготовка.
 
 **Проверка на изолированной копии очереди (2026-12-10).** Скрипт из `71a91ede`, копия
 r67 `2d55f38` в отдельном bare-репозитории; реальная `governance/queue` не участвовала.
@@ -364,7 +371,7 @@ A1 ещё `pending Owner`. Поэтому условие не выполнено
 заново.
 
 **Писатели.** `queue.py:50` — `WRITERS = ("buffy", "muse", "dot", "td", "owner")`; §4.1
-(`TRANSITION.md:142-144`) называет тот же список.
+(`TRANSITION.md:149-151`) называет тот же список.
 
 **Файл `scripts/team/queue.py` в текущем `main` отсутствует.** На `7533c6dd` файла нет: он
 удалён. Строки `queue.py` ниже приведены по коммиту `71a91ede`, где файл существовал. Для текущего
@@ -374,27 +381,27 @@ A1 ещё `pending Owner`. Поэтому условие не выполнено
 (общий CAS-push) и `queue.py:1656-1658` (`init`). Dispatch покрывает `init` (`:1646`), `claim`
 (`:1690`), `review` (`:1720`), `release` (`:1735`), `close` (`:1750`), `edit` (`:1771`), `add`
 (`:1801`), `worktrees` (`:1836`), `mode` (`:1880`); `show` (`:1672`) и `check` (`:1676`) только
-читают. §4.1 (`:146-148`) перечисляет те же девять пишущих команд.
+читают. §4.1 (`:153-155`) перечисляет те же девять пишущих команд.
 
 **Расписания и начатые операции.** Заморозка не объявлена: ниже описан текст объявления, а не
 действие. Объявление называет две группы: писатели очереди и проверенные расписания.
 
 - **Остановлены писатели очереди:** только подтверждённые писатели — расписания участников, и
-  только после подтверждения по A5. §4.1 останавливает все записи в очередь (`:142-144`) и
-  операцию, начатую до заморозки (`:158-161`).
+  только после подтверждения по A5. §4.1 останавливает все записи в очередь (`:149-151`) и
+  операцию, начатую до заморозки (`:165-168`).
 - **Проверены, продолжают работать:** Dependabot `pip` (weekly) и Dependabot `npm` в `ui` (weekly)
   открывают PR зависимостей и в `governance/queue` не пишут (§6.5); обязательный CI `check`
   (`push` и `pull_request`) остаётся включённым — workflow выполняет `make check` и в очередь не
   пишет. Отключений CI в репозитории нет.
 
-**Сверка tip.** §4.1 требует четыре чтения с временем: объявление (`:163-166`), перед merge
-стадии 1 (`:167`), сразу после merge стадии 1 (`:168`), перед merge стадии 2 комментарием
-(`:169-170`), с правилами отказа (`:176-179`).
+**Сверка tip.** §4.1 требует четыре чтения с временем: объявление (`:170-173`), перед merge
+стадии 1 (`:174`), сразу после merge стадии 1 (`:175`), перед merge стадии 2 комментарием
+(`:176-177`), с правилами отказа (`:183-186`).
 
 **Не хватает для A6.**
 
 1. Заморозка не объявлена, подтверждений от писателей нет.
-2. §4.1 ограничивает заморозку командами `queue.py` и списком `WRITERS` (`:142-148`), но не
+2. §4.1 ограничивает заморозку командами `queue.py` и списком `WRITERS` (`:149-155`), но не
    прямым `git push`. Обе ветки — `governance/queue` и `main` — не защищены: `gh api` вернул
    `Branch not protected` (404) для обеих (2026-12-10). Любой с правом записи может
    опубликовать коммит мимо `queue.py`.
