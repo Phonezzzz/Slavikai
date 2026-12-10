@@ -55,8 +55,8 @@ Mission.
 поэтому отсутствие файла в рабочем дереве нормально.
 
 ```bash
-git clone https://github.com/Phonezzzz/Slavikai.git /tmp/slavikai-queue-tool
-cd /tmp/slavikai-queue-tool
+QUEUE_TOOL="${QUEUE_TOOL:-$HOME/slavikai-queue-tool}"   # каталог вне деревьев двигателей и дерева Owner
+git clone https://github.com/Phonezzzz/Slavikai.git "$QUEUE_TOOL" && cd "$QUEUE_TOOL"
 mkdir -p scripts/team
 git show 71a91ede:scripts/team/queue.py > scripts/team/queue.py
 
@@ -93,7 +93,7 @@ r67 `2d55f38`; живая ветка не участвовала. Цепочка
 
 | Шаг | Тикет и аргументы | Tip до | Tip после |
 |---|---|---|---|
-| `claim` | `E05-T04 --worktree Slavikai-verification --branch pr-e05-t04-sandbox --base-main 9a660316…` | `2d55f38` | `95ca207b` (rev 68) |
+| `claim` | `E05-T04 --worktree sandbox-slot --branch pr-e05-t04-sandbox --base-main 9a660316…` | `2d55f38` | `95ca207b` (rev 68) |
 | `review` | `E05-T04 --pr 288` | `95ca207b` | `bf387c35` (rev 69) |
 | `close` | `E05-T04 --pr 288 --sha 9a660316…` | `bf387c35` | `c8b45376` (rev 70) |
 
