@@ -58,8 +58,8 @@ Mission.
 QUEUE_TOOL="${QUEUE_TOOL:-$HOME/slavikai-queue-tool}"   # каталог вне деревьев двигателей и дерева Owner
 ( set -eu
   git clone https://github.com/Phonezzzz/Slavikai.git "$QUEUE_TOOL"
-  [ -d "$QUEUE_TOOL/.git" ] || { echo "клон не создан: $QUEUE_TOOL" >&2; exit 1; }
-  cd "$QUEUE_TOOL" && mkdir -p scripts/team
+  cd "$QUEUE_TOOL" && [ -d .git ] || { echo "клон недоступен: $QUEUE_TOOL" >&2; exit 1; }
+  mkdir -p scripts/team
   git show 71a91ede:scripts/team/queue.py > scripts/team/queue.py
   python scripts/team/queue.py show --root . && python scripts/team/queue.py check --root . )
 ```
