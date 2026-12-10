@@ -1,5 +1,5 @@
 version: 2
-revision: 66
+revision: 67
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -241,14 +241,18 @@ tickets:
   audit:
     state: none
     report: null
-  note: 'Claim снят, тикет не закрыт: DONE ждёт приёмки DOT. Независимый аудит приёмки на `71a91ede` (2026-12-10
-    02:08Z): §9-P1…§9-N5 выполнены по коду и тестам (105 passed: tests/test_run_state_*.py, tests/test_task_run_storage.py);
-    §9-P6 (processes) неполон по назначению — пакет §8 отдаёт источник ссылок на процессы E04-T05, правка
-    кода в T04 не требуется. PR #267 MERGED (merge `8d7ef6c` в `71a91ede`), продолжения среза #268-#271
-    влиты. Запись очереди была устаревшей: claim держал влитую ветку, base_main `a06227aa`, revision 52.
-    Дерево Slavikai-verification освобождено под следующий тикет стрима D (E05-T03 ready).'
+  note: 'Claim снят, тикет ready. Срез влит: PR #267 MERGED, merge 8d7ef6ce61cda2c4f9326d832497ceea827c707a
+    содержится в 71a91ede93245451939a0da11d3588cbe8554c26; продолжения #268-#271 влиты. Независимая проверка
+    §9 на 71a91ede: остальные критерии закрыты по коду и тестам (105 passed: tests/test_run_state_*.py,
+    tests/test_task_run_storage.py). НЕ закрыто: §9-N3 — postcondition_record() сохраняет params.to_json()
+    (core/postconditions.py:769-782), CustomCommandParams.to_json() (:532) отдаёт полный argv, production-путь
+    core/auto_preset.py:641-643 -> core/run_state_recorder.py:345-356 пишет это в RunState (DOT P1 CONFIRMED,
+    ts 1796861608.923009); нужна безопасная проекция или независимое доказательство чтения после рестарта
+    без хранения запрещённых данных, при отсутствии — явный отказ без повторного эффекта. §9-P6 — E04-T05
+    поставляет ссылки, но §9 требует их хранения и чтения после рестарта, критерий не снимается трактовкой.
+    Дерево Slavikai-verification свободно.'
   updated_by: buffy
-  updated_at: '2026-12-10T00:11:28.332332+00:00'
+  updated_at: '2026-12-10T00:15:18.213747+00:00'
 - id: E04-T03
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
