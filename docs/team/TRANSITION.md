@@ -56,12 +56,12 @@ Mission.
 
 ```bash
 QUEUE_TOOL="${QUEUE_TOOL:-$HOME/slavikai-queue-tool}"   # каталог вне деревьев двигателей и дерева Owner
-git clone https://github.com/Phonezzzz/Slavikai.git "$QUEUE_TOOL" && cd "$QUEUE_TOOL"
-mkdir -p scripts/team
-git show 71a91ede:scripts/team/queue.py > scripts/team/queue.py
-
-python scripts/team/queue.py show --root .
-python scripts/team/queue.py check --root .
+( set -eu
+  git clone https://github.com/Phonezzzz/Slavikai.git "$QUEUE_TOOL"
+  [ -d "$QUEUE_TOOL/.git" ] || { echo "клон не создан: $QUEUE_TOOL" >&2; exit 1; }
+  cd "$QUEUE_TOOL" && mkdir -p scripts/team
+  git show 71a91ede:scripts/team/queue.py > scripts/team/queue.py
+  python scripts/team/queue.py show --root . && python scripts/team/queue.py check --root . )
 ```
 
 Закрытие claim — одна команда, без отдельного push:
