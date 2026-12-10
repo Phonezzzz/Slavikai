@@ -67,14 +67,14 @@ QUEUE_TOOL="${QUEUE_TOOL:-$HOME/slavikai-queue-tool}"   # каталог вне 
 Закрытие claim — одна команда, без отдельного push:
 
 ```bash
-python scripts/team/queue.py close <TICKET> --pr <номер PR> --sha <merge-sha> \
+cd "$QUEUE_TOOL" && python scripts/team/queue.py close <TICKET> --pr <номер PR> --sha <merge-sha> \
   --expect-commit <commit из show> --by <имя>
 ```
 
 `--pr` и `--sha` обязательны: `close` сверяет SHA с head и merge SHA указанного PR через `gh`.
 `--expect-commit` обязателен: при изменившемся tip скрипт отказывает и ничего не пишет.
 `close` сам публикует CAS-запись обычным push и перечитывает tip; отдельный `git push` не нужен.
-Non-fast-forward или отказ защиты — STOP, а не повод для force.
+Non-fast-forward, отказ защиты или отказ `cd` в `$QUEUE_TOOL` — STOP, а не повод для force; `close` выполняется только из проверенного изолированного клона, как и подготовка.
 
 **Проверка на изолированной копии очереди (2026-12-10).** Скрипт из `71a91ede`, копия
 r67 `2d55f38` в отдельном bare-репозитории; реальная `governance/queue` не участвовала.
