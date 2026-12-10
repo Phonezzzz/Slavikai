@@ -90,10 +90,10 @@ QUEUE_TOOL="${QUEUE_TOOL:-$HOME/slavikai-queue-tool}"   # каталог вне 
 Non-fast-forward, отказ защиты или отказ любой проверки в `$QUEUE_TOOL` — STOP, а не повод для
 force. Блок проверяет по порядку: что `QUEUE_TOOL` задан и не пуст, переход `cd`, каталог `.git`,
 файл `scripts/team/queue.py`, все fetch URL и все push URL `origin` (`git remote get-url --all` и
-`git remote get-url --push --all`): каждая проверка требует ровно одну строку
-`https://github.com/Phonezzzz/Slavikai.git`, поэтому второй адрес любого вида даёт многострочный
-вывод и отказ, извлечение эталона `git show 71a91ede:scripts/team/queue.py` и его совпадение с
-рабочим файлом (`cmp` в конвейере). Каждая своя проверка при отказе печатает в stderr строку
+`git remote get-url --push --all`): каждая проверка ждёт ровно один канонический адрес
+`https://github.com/Phonezzzz/Slavikai.git`; другой адрес в списке даёт отказ, а одинаковый
+дубликат адреса git не хранит (схлопывает) — такой случай проходит, извлечение эталона
+`git show 71a91ede:scripts/team/queue.py` и его совпадение с рабочим файлом (`cmp` в конвейере). Каждая своя проверка при отказе печатает в stderr строку
 `STOP: …` с именем проверки (например `STOP: push URL of origin is not …`) и завершает блок
 раньше, чем запустится `close`; ошибки самого `close` блок не переписывает. Пустой или
 незаданный `QUEUE_TOOL` — тоже STOP, а не `unbound variable`. Блок проверяет происхождение
