@@ -18,21 +18,26 @@ merge SHA — только в GitHub.
 
 ### E03-T10 — hybrid DesktopBackend (PR #213)
 
-**Факт.** PR #213 открыт с 2026-12-02, `blocked`. На проверенном HEAD CI зелёный, но есть два
-подтверждённых high-finding в `host_bridge/daemon.py`:
+**Факт (проверено 2026-12-10).** PR #213 открыт с 2026-12-02. HEAD `1d4afef8`, base `main`,
+`mergeable: CONFLICTING`, `mergeStateStatus: DIRTY`: ветка расходится с `main` и требует
+синхронизации.
 
-- `:820-850` — при `stop_run()` `is None` ветка `has_profiles` не пишет ни `result.desktop`, ни
-  `effect.desktop_stopped`, тогда как ветка без profiles в той же ситуации отдаёт
-  `desktop.stopped=true`. Поведение STOP зависит от наличия profiles.
-- `:980` — `host.desktop.health` не входит в `DESKTOP_CONTROL_CAPABILITIES` и попадает в
-  `elif not observe_available`, получая `desktop_unavailable`, что противоречит комментарию
-  `:960-966`: health — диагностика блокера и должен оставаться доступным.
+Записи прежней очереди о двух high-finding относятся к более раннему HEAD `732c238`. На
+текущем HEAD соответствующие места выглядят исправленными и требуют перепроверки, а не
+пересказа:
 
-Плюс два finding Greptile о выборе TTL (`:793`, `:2428`; константы
-`STOPPED_RUN_MARK_TTL_S=600` в `host_bridge/desktop.py:231` и `BACKEND_IDLE_TTL_S=600` в `:299`)
-и ожидаемое решение TD (запрос 7500761541).
+- ветка остановки с живыми профилями в `host_bridge/daemon.py` теперь пишет эффект
+  (`effect["desktop_stopped"]`) и ссылается на finding Gemini `daemon.py:848`;
+- `host.desktop.health` исключён из gate наблюдаемости: условие
+  `elif request.capability != CAPABILITY_DESKTOP_HEALTH and not observe_available`
+  в `host_bridge/daemon.py`.
 
-**Приёмка.** Семантика STOP не зависит от наличия profiles; `desktop.health` доступен;
+Открыто: конфликт с `main`, решение TD по TTL для неподтверждённого kill
+(`STOPPED_RUN_MARK_TTL_S = 600.0`, `host_bridge/desktop.py:231`) и idle backend
+(`BACKEND_IDLE_TTL_S = 600.0`, `:299`; запрос TD 7500761541), проверки и review на новом HEAD.
+
+**Приёмка.** Ветка синхронизирована с `main`; семантика STOP не зависит от наличия profiles;
+`desktop.health` доступен;
 регрессионные тесты на оба механизма; TTL выбран TD и закрыт тем же механизмом; CI и одно
 независимое review на точном опубликованном SHA; `make git-check`; fast-forward.
 
