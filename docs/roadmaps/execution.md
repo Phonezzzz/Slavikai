@@ -2,8 +2,8 @@
 
 **Владелец:** разработчик, назначенный на Execution Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §1.
-**Состояние факта:** снимок 2026-12-10, baseline `main` `71a91ede`. Актуальные PR, checks и
-merge SHA — только в GitHub; roadmap не дублирует статус.
+**Состояние факта:** снимок 2026-12-10, baseline `main` `9a660316` (после fast-forward merge PR #288).
+Актуальные PR, checks и merge SHA — только в GitHub; roadmap не дублирует статус.
 
 ## Что уже работает
 
@@ -58,15 +58,31 @@ postcondition за пределами принятого случая) не за
 
 **Факт.** Persist/read код в `main`; в очереди запись была переведена в `ready` снятием
 claim. Остаток согласуется с точным контрактом RunState (K-7), а не с прежним описанием
-тикета.
+тикета. Принятый срез — сохранение и чтение записи после рестарта без выполнения эффектов;
+merge среза не закрывает тикет.
+
+**Открыто, не объявлять сделанным.** Пакет §9, независимая проверка на `71a91ede`
+(запись очереди r67, `E05-T04`):
+
+- §9-N3 — в RunState попадает raw `argv`: `postcondition_record()` сохраняет
+  `params.to_json()` (`core/postconditions.py:769-782`), `CustomCommandParams.to_json()`
+  (`:532`) отдаёт полный `argv`; production-путь `core/auto_preset.py:641-643` →
+  `core/run_state_recorder.py:345-356`. Нужна безопасная проекция либо независимое
+  доказательство чтения после рестарта без запрещённых данных; при отсутствии — явный
+  отказ без повторного эффекта.
+- §9-P6 — ссылки на процессы: E04-T05 поставляет `process_id`, но §9 требует хранения и
+  чтения ссылок после рестарта; ссылка на E04-T05 этот критерий не снимает.
+
+**Владелец остатка.** Execution. Остальные критерии §9 подтверждены на `71a91ede` по коду
+и тестам (`tests/test_run_state_*.py`, `tests/test_task_run_storage.py`).
 
 **Пакет.** `docs/refinement/E05-T04.md`.
 
 ### E05-T03 — остаток verification/recovery
 
 **Факт.** Срез `pr-e05-t03-desktop-channel-not-applicable` влит (`main` `71a91ede`). Открыт
-подтверждённый finding DOT P2: на холодной сессии `tools/desktop_browser_tool.py:617-626`
-возвращает `verified: true`, хотя закрывать нечего, а `core/mwv/verifier_runtime.py:153-160`
+подтверждённый finding DOT P2: на холодной сессии `tools/desktop_browser_tool.py:395-411`
+возвращает `verified: true`, хотя закрывать нечего, а `core/mwv/verifier_runtime.py:153-159`
 принимает флаг как доказательство эффекта — один вызов даёт `PASSED`.
 
 **Приёмка.** «Уже закрыто» представлено как подтверждённое отсутствие эффекта, а не как
@@ -81,15 +97,24 @@ claim. Остаток согласуется с точным контракто�
 ### E05-T05 — restart/resume: остаток
 
 **Факт.** Scoped restart slice влит (PR #272). Остаток — полный restart/resume по контракту
-K-7: snapshot, продолжение вместо перезапуска, отсутствие повторов non-idempotent действий,
-pending approval с exact subject binding.
+K-7: snapshot, продолжение вместо перезапуска, отсутствие повторов non-idempotent действий.
+Критерий «crash → resume без дублей» merge среза не закрывает. Привязка `approve_once` к
+точному subject и версии паузы — не T05, а T06 (см. ниже).
 
 **Пакет.** `docs/refinement/E05-T05.md`.
 
-### E05-T06 — unknown effect и retention
+### E05-T06 — approval recovery: привязка решения к субъекту, версии и полномочиям
 
-**Факт.** Не реализованы: сверка неизвестного эффекта, полный file effects accounting,
-retention данных, восстановление всех targets.
+**Факт.** Не реализовано. Тикет — привязка решения к точному субъекту (principal, run,
+операция и hash аргументов), версии паузы и полномочиям, которые перепроверяются после
+рестарта, включая срок и одноразовость consumption. Канон —
+`docs/architecture/TASK_RUN_LIFECYCLE_CONTRACT.md` §19; объём —
+`docs/refinement/E05-T06.md` §1.
+
+**Открыто вне T06.** Неизвестный эффект и retention не входят в T06 и не являются его
+приёмкой: сверка неизвестного эффекта и полный file effects accounting — остаток E05,
+владелец Execution; retention и хранение effect ledger — решение TD (см. «Открытые
+решения»).
 
 **Пакет.** `docs/refinement/E05-T06.md`.
 
