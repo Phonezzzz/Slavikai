@@ -1,5 +1,5 @@
 version: 2
-revision: 65
+revision: 66
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
@@ -227,35 +227,28 @@ tickets:
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
   stream: D
-  status: in_progress
+  status: ready
   priority: 32
   depends_on: []
-  worktree: Slavikai-verification
-  branch: pr-e05-t04-persisted-run-state
+  worktree: null
+  branch: null
   pr: null
   merged_sha: null
   refinement: docs/refinement/E05-T04.md
   evidence: null
-  claim:
-    base_main: a06227aaaff756e7ce0784151276b714e67bf4e4
-    queue_revision: 52
-    worktree: Slavikai-verification
-    branch: pr-e05-t04-persisted-run-state
-    by: buffy
-    at: '2026-12-08T13:02:03.226951+00:00'
+  claim: null
   blocker: null
   audit:
     state: none
     report: null
-  note: 'Пакет приведён к DEC-E05-T04-ARCH-001 Q2/§12 и влит: PR #249 MERGED, main 60cead73 (2026-12-08
-    00:43Z). Принятый срез T04 — сохранение и чтение валидной записи после рестарта без выполнения эффектов;
-    safe replay/reconstruction — E05-T05, approval recovery — E05-T06. §8 исправлен: ребро E05-T03 снято
-    в rev 19 (c81f503, PR #238), rev 20 f1bfd38 его не трогал. RunOutcome/D1 подтверждён для среза: персистятся
-    структурированные факты outcome, ui_label (включая UNVERIFIED) — производная функция чтения (:409-431),
-    BLOCKED не подставляется. READY восстановлен штатным edit после merge правки; worktree Slavikai-verification
-    свободен, claim — за Muse. Заголовок записи не меняется (title вне whitelist Q3).'
+  note: 'Claim снят, тикет не закрыт: DONE ждёт приёмки DOT. Независимый аудит приёмки на `71a91ede` (2026-12-10
+    02:08Z): §9-P1…§9-N5 выполнены по коду и тестам (105 passed: tests/test_run_state_*.py, tests/test_task_run_storage.py);
+    §9-P6 (processes) неполон по назначению — пакет §8 отдаёт источник ссылок на процессы E04-T05, правка
+    кода в T04 не требуется. PR #267 MERGED (merge `8d7ef6c` в `71a91ede`), продолжения среза #268-#271
+    влиты. Запись очереди была устаревшей: claim держал влитую ветку, base_main `a06227aa`, revision 52.
+    Дерево Slavikai-verification освобождено под следующий тикет стрима D (E05-T03 ready).'
   updated_by: buffy
-  updated_at: '2026-12-08T13:02:03.227134+00:00'
+  updated_at: '2026-12-10T00:11:28.332332+00:00'
 - id: E04-T03
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
