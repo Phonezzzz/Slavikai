@@ -38,7 +38,7 @@ referencing==0.37.0
     # via types-jsonschema
 rpds-py==0.30.0
     # via referencing
-ruff==0.14.11
+ruff==0.17.6
     # via -r requirements-dev.in
 types-jsonschema==4.26.0.20260518
     # via -r requirements-dev.in
