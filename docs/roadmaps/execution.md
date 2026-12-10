@@ -67,7 +67,7 @@ merge среза не закрывает тикет.
 - §9-N3 — в RunState попадает raw `argv`: `postcondition_record()` сохраняет
   `params.to_json()` (`core/postconditions.py:769-782`), `CustomCommandParams.to_json()`
   (`:532`) отдаёт полный `argv`; production-путь `core/auto_preset.py:641-643` →
-  `core/run_state_recorder.py:345-356`. Нужна безопасная проекция либо независимое
+  `core/run_state_recorder.py:349-356`. Нужна безопасная проекция либо независимое
   доказательство чтения после рестарта без запрещённых данных; при отсутствии — явный
   отказ без повторного эффекта.
 - §9-P6 — ссылки на процессы: E04-T05 поставляет `process_id`, но §9 требует хранения и
