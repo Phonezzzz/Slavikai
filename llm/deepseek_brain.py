@@ -137,14 +137,19 @@ class DeepSeekBrain(Brain):
             return {"type": "enabled"}
         return {"type": "disabled"}
 
-    def generate(
+    def _build_payload(
         self,
         messages: list[LLMMessage],
-        config: ModelConfig | None = None,
-        tools: list[ToolSpec] | None = None,
-    ) -> LLMResult:
-        cfg = self._resolve_config(config)
-        headers = self._build_headers()
+        cfg: ModelConfig,
+        *,
+        tools: list[ToolSpec] | None,
+        stream: bool,
+    ) -> dict[str, JSONValue]:
+        """Единственное место сборки тела запроса DeepSeek.
+
+        Используется и отправкой (``generate``/``generate_stream_events``),
+        и ``prepare_provider_payload`` для замера бюджета.
+        """
         payload: dict[str, JSONValue] = {
             "model": cfg.model,
             "messages": [
@@ -162,6 +167,33 @@ class DeepSeekBrain(Brain):
             payload["max_tokens"] = cfg.max_tokens
         if cfg.top_p is not None:
             payload["top_p"] = cfg.top_p
+        if stream:
+            payload["stream"] = True
+        return payload
+
+    def prepare_provider_payload(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None = None,
+        tools: list[ToolSpec] | None = None,
+        *,
+        stream: bool = False,
+    ) -> dict[str, JSONValue] | None:
+        try:
+            cfg = self._resolve_config(config)
+        except RuntimeError:
+            return None
+        return self._build_payload(messages, cfg, tools=tools, stream=stream)
+
+    def generate(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None = None,
+        tools: list[ToolSpec] | None = None,
+    ) -> LLMResult:
+        cfg = self._resolve_config(config)
+        headers = self._build_headers()
+        payload = self._build_payload(messages, cfg, tools=tools, stream=False)
 
         response = request_with_retry(
             lambda: requests.post(
@@ -216,24 +248,7 @@ class DeepSeekBrain(Brain):
             return
         cfg = self._resolve_config(config)
         headers = self._build_headers()
-        payload: dict[str, JSONValue] = {
-            "model": cfg.model,
-            "messages": [
-                message.to_provider_dict() for message in self._inject_system(messages, cfg)
-            ],
-            "temperature": cfg.temperature,
-            "stream": True,
-        }
-        thinking = self._build_thinking(cfg)
-        if thinking is not None:
-            payload["thinking"] = thinking
-        if tools:
-            payload["tools"] = [_tool_spec_to_provider_dict(tool) for tool in tools]
-            payload["tool_choice"] = "auto"
-        if cfg.max_tokens is not None:
-            payload["max_tokens"] = cfg.max_tokens
-        if cfg.top_p is not None:
-            payload["top_p"] = cfg.top_p
+        payload = self._build_payload(messages, cfg, tools=tools, stream=True)
 
         response = requests.post(
             DEEPSEEK_ENDPOINT,

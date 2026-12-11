@@ -13,6 +13,7 @@ from core.tool_gateway import ToolGateway
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from llm.brain_base import Brain
 from llm.cancellation import GenerationCancelled, cancellation_requested
+from llm.prompt_budget import PromptBudgetSample, measure_provider_payload
 from llm.stream_model import (
     Done,
     Error,
@@ -150,6 +151,8 @@ class AgentToolLoop:
         continuation: ToolLoopContinuation | None = None,
         record_model_usage: bool = False,
         capture_binding: CaptureBinding | None = None,
+        on_before_generate: Callable[[PromptBudgetSample], None] | None = None,
+        prompt_budget_chars: int | None = None,
     ) -> AgentToolLoopResult:
         if capture_binding is not None and not isinstance(capture_binding, CaptureBinding):
             raise ToolCaptureFault("workspace_capture_binding_invalid")
@@ -226,6 +229,19 @@ class AgentToolLoop:
                             iterations=iteration - 1,
                             error=token_error,
                             model_usage=model_usage,
+                        )
+                    if on_before_generate is not None:
+                        _emit_prompt_budget_sample(
+                            on_before_generate,
+                            _probe_provider_prompt_budget(
+                                brain=brain,
+                                messages=history,
+                                tools=tools,
+                                config=config,
+                                iteration=iteration,
+                                stream=False,
+                                budget_chars=prompt_budget_chars,
+                            ),
                         )
                     if model_usage is not None:
                         model_usage = model_usage.start_call()
@@ -483,6 +499,8 @@ class AgentToolLoop:
         config: ModelConfig | None = None,
         cancellation_token: asyncio.Event | None = None,
         final_gate: Callable[[Sequence[ExecutedToolCall]], str | None] | None = None,
+        on_before_generate: Callable[[PromptBudgetSample], None] | None = None,
+        prompt_budget_chars: int | None = None,
     ) -> Generator[StreamEvent, None, AgentToolLoopResult]:
         history = list(messages)
         executed: list[ExecutedToolCall] = []
@@ -516,6 +534,19 @@ class AgentToolLoop:
             provider_stopped = False
             responses_items: tuple[dict[str, JSONValue], ...] = ()
             stream_tools = tools if tools else None
+            if on_before_generate is not None:
+                _emit_prompt_budget_sample(
+                    on_before_generate,
+                    _probe_provider_prompt_budget(
+                        brain=brain,
+                        messages=history,
+                        tools=stream_tools,
+                        config=config,
+                        iteration=iteration,
+                        stream=True,
+                        budget_chars=prompt_budget_chars,
+                    ),
+                )
             try:
                 if cancellation_token is None:
                     provider_events = brain.generate_stream_events(
@@ -956,6 +987,57 @@ def _serialize_tool_result(result: ToolResult) -> str:
         "meta": result.meta,
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _probe_provider_prompt_budget(
+    *,
+    brain: Brain,
+    messages: Sequence[LLMMessage],
+    tools: Sequence[ToolSpec] | None,
+    config: ModelConfig | None,
+    iteration: int,
+    stream: bool,
+    budget_chars: int | None,
+) -> PromptBudgetSample:
+    """Замер фактического тела запроса провайдеру перед generate (measure-only).
+
+    Тело берётся у провайдерского builder'а (``prepare_provider_payload``)
+    ровно с теми аргументами, с которыми будет вызван ``generate``. Любой
+    сбой пробы даёт sample с ``report=None`` и не меняет поведение loop.
+    """
+    try:
+        payload = brain.prepare_provider_payload(
+            list(messages),
+            config,
+            list(tools) if tools is not None else None,
+            stream=stream,
+        )
+    except Exception:  # noqa: BLE001 - проба не меняет поведение выполнения
+        return PromptBudgetSample(
+            iteration=iteration, stream=stream, unavailable_reason="provider_payload_error"
+        )
+    if payload is None:
+        return PromptBudgetSample(
+            iteration=iteration, stream=stream, unavailable_reason="provider_payload_not_exposed"
+        )
+    try:
+        report = measure_provider_payload(payload, budget_chars=budget_chars)
+    except Exception:  # noqa: BLE001 - проба не меняет поведение выполнения
+        return PromptBudgetSample(
+            iteration=iteration, stream=stream, unavailable_reason="provider_payload_measure_failed"
+        )
+    return PromptBudgetSample(iteration=iteration, stream=stream, report=report)
+
+
+def _emit_prompt_budget_sample(
+    callback: Callable[[PromptBudgetSample], None],
+    sample: PromptBudgetSample,
+) -> None:
+    """Отдать sample заказчику; сбой callback не меняет поведение loop."""
+    try:
+        callback(sample)
+    except Exception:  # noqa: BLE001 - проба не меняет поведение выполнения
+        return
 
 
 def _token_admission_error(cap: int | None, usage: ModelUsageSummary | None) -> str | None:

@@ -32,19 +32,25 @@ from config.memory_config import ContextBudgetConfig
 from config.system_prompts import DEFAULT_ASSISTANT_PROMPT
 from core.agent import Agent
 from core.agent_response import ResponseProduced
+from core.tool_gateway import ToolGateway
+from core.tool_loop import AgentToolLoop
 from llm.brain_base import Brain
+from llm.deepseek_brain import DeepSeekBrain
 from llm.prompt_budget import (
     PromptBudgetComponents,
+    PromptBudgetSample,
     measure_prompt_budget,
+    measure_provider_payload,
     measure_request_budget,
     message_chars,
     probe_request_chars,
     split_history_chars,
     tool_schemas_chars,
 )
-from llm.stream_model import Done
-from llm.types import LLMResult, ModelConfig, ToolSpec
-from shared.models import LLMMessage
+from llm.stream_model import Done, ToolCallCompleted
+from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec
+from shared.models import LLMMessage, ToolResult
+from tools.tool_registry import ToolRegistry
 
 
 # --- Фикстуры: реальный путь сборки контекста ---------------------------
@@ -440,15 +446,301 @@ def test_chat_probe_failure_does_not_break_response(tmp_path: Path, monkeypatch)
 
 
 def test_chat_stream_probe_logs_measurement(tmp_path: Path) -> None:
-    """Stream chat: та же проба вызывается из второй точки сборки."""
+    """Stream chat идёт через tool loop: замер пишется hook'ом.
+
+    ``_SimpleBrain`` не раскрывает тело запроса, поэтому замер честно
+    фиксируется как недоступный (обещания приблизительного числа нет).
+    """
     brain = _SimpleBrain("hello")
     agent = _make_agent(tmp_path, brain)
-    events = _probe_events(agent)
+    events: list[dict] = []
+
+    def _capture(event_type: str, message: str, meta: dict | None = None) -> None:
+        if event_type == "prompt_budget_request":
+            events.append({"message": message, "meta": meta or {}})
+
+    agent.tracer.log = _capture  # type: ignore[method-assign]
     stream_events = list(agent.respond_stream([LLMMessage(role="user", content="привет")]))
     produced = [event for event in stream_events if isinstance(event, ResponseProduced)]
     assert len(produced) == 1
     assert "hello" in produced[0].response.text
     assert isinstance(stream_events[-1], Done)
     assert len(events) == 1
-    assert events[0]["meta"]["total_chars"] == len("привет")
-    assert events[0]["meta"]["unit"] == "chars"
+    assert events[0]["meta"]["iteration"] == 1
+    assert events[0]["meta"]["stream"] is True
+    assert events[0]["meta"]["unavailable_reason"] == "provider_payload_not_exposed"
+
+
+# --- 5. Замер на каждой итерации tool loop по фактическому запросу --------
+class _PayloadLoopBrain(Brain):
+    """Tool loop brain: две итерации с tool call, затем финальный текст.
+
+    ``prepare_provider_payload`` — тот же builder, что и ``generate``;
+    тело запроса включает tools, tool_choice и max_tokens.
+    """
+
+    supports_native_tools = True
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def prepare_provider_payload(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None = None,
+        tools: list[ToolSpec] | None = None,
+        *,
+        stream: bool = False,
+    ) -> dict | None:
+        payload: dict = {
+            "model": "mock-model",
+            "messages": [message.to_provider_dict() for message in messages],
+            "temperature": 0.0,
+        }
+        if tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters_schema,
+                    },
+                }
+                for tool in tools
+            ]
+            payload["tool_choice"] = "auto"
+        if config is not None and config.max_tokens is not None:
+            payload["max_tokens"] = config.max_tokens
+        if stream:
+            payload["stream"] = True
+        return payload
+
+    def generate(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None = None,
+        tools: list[ToolSpec] | None = None,
+    ) -> LLMResult:
+        self.calls += 1
+        if self.calls <= 2:
+            return LLMResult(
+                text="",
+                tool_calls=[
+                    ToolCall(id=f"call-{self.calls}", name="echo", arguments={"n": self.calls})
+                ],
+            )
+        return LLMResult(text="final")
+
+    def generate_stream_events(self, messages, config=None, tools=None, cancellation_token=None):
+        result = self.generate(messages, config, tools)
+        for call in result.tool_calls:
+            yield ToolCallCompleted(call=call)
+        yield Done()
+
+
+def _echo_registry() -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register(
+        "echo",
+        lambda request: ToolResult.success({"n": request.args["n"]}),
+        description="Echo a number",
+        parameters_schema={"type": "object"},
+    )
+    return registry
+
+
+def _run_payload_loop(
+    *,
+    brain: Brain,
+    budget_chars: int | None = None,
+) -> tuple[list[PromptBudgetSample], object]:
+    registry = _echo_registry()
+    samples: list[PromptBudgetSample] = []
+    result = AgentToolLoop(max_iterations=5).run(
+        brain=brain,
+        gateway=ToolGateway(registry),
+        messages=[LLMMessage(role="user", content="go")],
+        tools=registry.list_tool_specs(),
+        config=ModelConfig(provider="deepseek", model="mock-model", max_tokens=128),
+        on_before_generate=samples.append,
+        prompt_budget_chars=budget_chars,
+    )
+    return samples, result
+
+
+def test_probe_runs_on_every_tool_loop_iteration() -> None:
+    """Не только первая итерация: замер на 1, 2 и 3 итерации."""
+    samples, result = _run_payload_loop(brain=_PayloadLoopBrain())
+    assert result.text == "final"
+    assert result.iterations == 3
+    assert [sample.iteration for sample in samples] == [1, 2, 3]
+    assert all(sample.report is not None for sample in samples)
+    reports = [sample.report for sample in samples if sample.report is not None]
+    assert all(report.tool_schemas_chars > 0 for report in reports)
+    # History растёт с каждой итерацией — растёт и измеренное тело запроса.
+    assert reports[0].payload_chars < reports[1].payload_chars < reports[2].payload_chars
+
+
+def test_measurement_matches_payload_sent_to_mock_provider(monkeypatch) -> None:
+    """Значения замера равны тому JSON, который реально ушёл провайдеру."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    captured: list[dict] = []
+    responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "echo",
+                                    "arguments": json.dumps({"n": 1}),
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+        {"choices": [{"message": {"content": "final", "role": "assistant"}}]},
+    ]
+
+    def fake_post(url, **kwargs):  # noqa: ARG001
+        captured.append(kwargs["json"])
+        body = responses[min(len(captured) - 1, len(responses) - 1)]
+
+        class FakeResponse:
+            status_code = 200
+            encoding = "utf-8"
+
+            @staticmethod
+            def json():
+                return body
+
+            @staticmethod
+            def raise_for_status():
+                pass
+
+        return FakeResponse()
+
+    monkeypatch.setattr("llm.deepseek_brain.requests.post", fake_post)
+    samples, result = _run_payload_loop(brain=DeepSeekBrain())
+    assert result.text == "final"
+    assert len(captured) == 2
+    assert len(samples) == 2
+    for payload, sample in zip(captured, samples, strict=True):
+        report = sample.report
+        assert report is not None
+        assert report.payload_chars == len(json.dumps(payload, allow_nan=False))
+        assert report.messages_chars == len(json.dumps(payload["messages"], allow_nan=False))
+        assert report.tool_schemas_chars == len(json.dumps(payload["tools"], allow_nan=False))
+        assert report.output_reserve_tokens == 128
+        assert payload["max_tokens"] == 128
+        assert "tool_choice" in report.provider_fields
+        assert "max_tokens" in report.provider_fields
+        assert "tools" not in report.provider_fields  # схемы измерены отдельно
+        assert "messages" not in report.provider_fields
+
+
+def test_over_budget_is_recorded_without_changing_behavior() -> None:
+    base_samples, base_result = _run_payload_loop(brain=_PayloadLoopBrain())
+    over_samples, over_result = _run_payload_loop(brain=_PayloadLoopBrain(), budget_chars=1)
+    assert all(sample.report is not None for sample in base_samples)
+    base_reports = [sample.report for sample in base_samples if sample.report is not None]
+    assert all(report.over_budget is None for report in base_reports)
+    over_reports = []
+    for sample in over_samples:
+        assert sample.report is not None
+        assert sample.report.over_budget is True
+        assert sample.report.over_by_chars == sample.report.payload_chars - 1
+        over_reports.append(sample.report)
+    # Поведение выполнения не меняется.
+    assert over_result.text == base_result.text == "final"
+    assert over_result.iterations == base_result.iterations
+    assert len(over_result.tool_calls) == len(base_result.tool_calls) == 2
+    assert [r.payload_chars for r in over_reports] == [r.payload_chars for r in base_reports]
+
+
+def test_missing_provider_fields_do_not_break_measurement() -> None:
+    """Нет max_tokens и tools в теле — замер не падает, поля явные."""
+
+    class _MinimalPayloadBrain(_PayloadLoopBrain):
+        def prepare_provider_payload(
+            self,
+            messages: list[LLMMessage],
+            config: ModelConfig | None = None,
+            tools: list[ToolSpec] | None = None,
+            *,
+            stream: bool = False,
+        ) -> dict | None:
+            del config, tools, stream
+            return {
+                "model": "minimal-model",
+                "messages": [message.to_provider_dict() for message in messages],
+            }
+
+    registry = _echo_registry()
+    samples: list[PromptBudgetSample] = []
+    AgentToolLoop(max_iterations=5).run(
+        brain=_MinimalPayloadBrain(),
+        gateway=ToolGateway(registry),
+        messages=[LLMMessage(role="user", content="go")],
+        tools=registry.list_tool_specs(),
+        on_before_generate=samples.append,
+    )
+    assert samples
+    for sample in samples:
+        assert sample.report is not None
+        assert sample.report.output_reserve_tokens is None
+        assert sample.report.tool_schemas_chars == 0
+        assert tuple(sample.report.provider_fields) == ("model",)
+        assert sample.report.over_budget is None
+
+
+def test_unavailable_provider_payload_is_recorded_not_estimated() -> None:
+    class _HiddenPayloadBrain(_PayloadLoopBrain):
+        def prepare_provider_payload(self, messages, config=None, tools=None, *, stream=False):
+            del messages, config, tools, stream
+            return None
+
+    samples, result = _run_payload_loop(brain=_HiddenPayloadBrain())
+    assert result.text == "final"
+    assert [sample.unavailable_reason for sample in samples] == [
+        "provider_payload_not_exposed",
+        "provider_payload_not_exposed",
+        "provider_payload_not_exposed",
+    ]
+    assert all(sample.report is None for sample in samples)
+
+
+def test_stream_loop_probe_measures_every_iteration() -> None:
+    registry = _echo_registry()
+    brain = _PayloadLoopBrain()
+    samples: list[PromptBudgetSample] = []
+    events = list(
+        AgentToolLoop(max_iterations=5).run_stream_events(
+            brain=brain,
+            gateway=ToolGateway(registry),
+            messages=[LLMMessage(role="user", content="go")],
+            tools=registry.list_tool_specs(),
+            on_before_generate=samples.append,
+        )
+    )
+    assert isinstance(events[-1], Done)
+    assert [sample.iteration for sample in samples] == [1, 2, 3]
+    assert all(sample.stream for sample in samples)
+    for sample in samples:
+        assert sample.report is not None
+        assert "stream" in sample.report.provider_fields
+
+
+def test_measure_provider_payload_rejects_empty_payload() -> None:
+    with pytest.raises(ValueError):
+        measure_provider_payload({})
+    with pytest.raises(ValueError):
+        measure_provider_payload({"messages": []}, budget_chars=0)

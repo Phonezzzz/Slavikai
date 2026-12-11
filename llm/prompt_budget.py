@@ -56,14 +56,18 @@ Slice 1. До него измерение работает в режиме "meas
 в ``core/agent_routing.py`` считает компоненты и total, но вердикт
 ``over_budget`` не выносит (``budget_chars`` неизвестен).
 
-Точка измерения
+Точки измерения
 ---------------
-Проба первой итерации chat-пути — ``core/agent_routing.py``
-(``_run_chat_response`` / ``_run_chat_response_stream``), после сборки
-``messages_with_context`` и до вызова tool loop / ``brain.generate``.
-Для итераций 2..N внутри tool loop нужен seam ``on_before_generate``
-в ``core/tool_loop.py`` (владелец — Execution); см.
-``docs/roadmaps/intelligence-memory-inventory.md``.
+1. ``core/tool_loop.py`` — hook ``on_before_generate``: на каждой
+   итерации tool loop измеряется ФАКТИЧЕСКОЕ тело запроса, которое
+   builder провайдера отдаёт в ``prepare_provider_payload``
+   (``measure_provider_payload``). Это диагностический замер, не
+   основание для admission/compaction: единицы — символы, а источника
+   бюджета контекста модели нет (K-13).
+2. ``core/agent_routing.py`` — оценочная проба первой итерации
+   direct-generate пути (``probe_request_chars``), где tool loop не
+   выполняется. Она пересобирает разбивку из сообщений и поэтому
+   годится только для диагностики; в tool loop она не дублируется.
 
 Стиль: как в соседних модулях (``llm/usage.py``,
 ``config/memory_config.py``): ``from __future__ import annotations``,
@@ -368,3 +372,135 @@ def measure_request_budget(
         output_reserve_chars=output_reserve_chars,
     )
     return measure_prompt_budget(components, budget_chars)
+
+
+# --------------------------------------------------------------------------
+# Замер фактического тела запроса провайдеру (tool loop, каждая итерация)
+# --------------------------------------------------------------------------
+#
+# Единица — символы ASCII-экранированного JSON. ``requests`` кодирует
+# ``json=payload`` через ``json.dumps(payload, allow_nan=False)`` с
+# ``ensure_ascii=True``, поэтому длина такой строки равна длине тела
+# запроса в байтах. Это и есть объект, который уходит провайдеру.
+
+#: Ключи, под которыми провайдерский путь кладёт список сообщений:
+#: chat-completions использует ``messages``, Responses API — ``input``.
+_REQUEST_MESSAGE_KEYS: tuple[str, ...] = ("messages", "input")
+
+
+def _serialized_chars(value: JSONValue) -> int:
+    return len(json.dumps(value, ensure_ascii=True, allow_nan=False))
+
+
+@dataclass(frozen=True)
+class ProviderPayloadBudgetReport:
+    """Замер фактического тела запроса провайдеру. Только данные.
+
+    ``payload_chars`` — полная длина тела запроса. Разбивка
+    (``messages_chars`` / ``tool_schemas_chars`` / ``provider_fields_chars``)
+    измеряется по отдельным частям того же объекта; их сумма может быть
+    меньше ``payload_chars`` на JSON-обвязку (ключи, скобки, запятые).
+    Полная длина тела — авторитетное значение.
+
+    ``output_reserve_tokens`` — значение провайдерского поля резерва ответа
+    (``max_tokens``), в ТОКЕНАХ, как его отправляет провайдер. Оно не
+    пересчитывается в символы (проверенного пересчёта нет) и не входит
+    отдельным слагаемым в ``payload_chars``: оно уже внутри тела запроса.
+    """
+
+    payload_chars: int
+    messages_chars: int
+    tool_schemas_chars: int
+    provider_fields_chars: int
+    provider_fields: tuple[str, ...]
+    output_reserve_tokens: int | None
+    budget_chars: int | None
+    over_budget: bool | None
+    over_by_chars: int | None
+    unit: BudgetUnit = "chars"
+
+    def breakdown(self) -> dict[str, int | None]:
+        return {
+            "payload_chars": self.payload_chars,
+            "messages_chars": self.messages_chars,
+            "tool_schemas_chars": self.tool_schemas_chars,
+            "provider_fields_chars": self.provider_fields_chars,
+            "output_reserve_tokens": self.output_reserve_tokens,
+            "budget_chars": self.budget_chars,
+            "over_budget": self.over_budget,
+            "over_by_chars": self.over_by_chars,
+        }
+
+
+@dataclass(frozen=True)
+class PromptBudgetSample:
+    """Один замер итерации tool loop (результат hook ``on_before_generate``).
+
+    ``report is None`` означает, что тело запроса не измерено; причина —
+    в ``unavailable_reason``. Приблизительная пересборка вместо
+    недоступного объекта не делается.
+    """
+
+    iteration: int
+    stream: bool = False
+    report: ProviderPayloadBudgetReport | None = None
+    unavailable_reason: str | None = None
+
+
+def measure_provider_payload(
+    payload: dict[str, JSONValue],
+    *,
+    budget_chars: int | None = None,
+) -> ProviderPayloadBudgetReport:
+    """Измерить фактическое тело запроса провайдеру (measure-only).
+
+    Args:
+        payload: ровно тот dict, который уходит в ``requests``/провайдерский
+            HTTP-путь.
+        budget_chars: необязательный бюджет в символах. ``None`` — вердикт
+            не выносится (``over_budget=None``): достоверного источника
+            лимита контекста модели в репозитории нет (K-13).
+
+    Raises:
+        ValueError: пустой payload или неположительный/нечисловой
+            ``budget_chars``. Это ошибка вызывающего кода.
+    """
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("payload должен быть непустым dict")
+    if budget_chars is not None:
+        if isinstance(budget_chars, bool) or not isinstance(budget_chars, int):
+            raise ValueError("budget_chars должен быть int или None")
+        if budget_chars <= 0:
+            raise ValueError("budget_chars должен быть положительным")
+
+    message_key = next((key for key in _REQUEST_MESSAGE_KEYS if key in payload), None)
+    messages_chars = _serialized_chars(payload[message_key]) if message_key is not None else 0
+    tools_raw = payload.get("tools")
+    tool_chars = _serialized_chars(tools_raw) if tools_raw else 0
+    provider_field_names = tuple(
+        sorted(key for key in payload if key != message_key and key != "tools")
+    )
+    provider_fields_chars = (
+        _serialized_chars({key: payload[key] for key in provider_field_names})
+        if provider_field_names
+        else 0
+    )
+
+    max_tokens = payload.get("max_tokens")
+    output_reserve_tokens = (
+        max_tokens if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) else None
+    )
+    payload_chars = _serialized_chars(payload)
+    over_budget = None if budget_chars is None else payload_chars > budget_chars
+    over_by_chars = None if budget_chars is None else max(0, payload_chars - budget_chars)
+    return ProviderPayloadBudgetReport(
+        payload_chars=payload_chars,
+        messages_chars=messages_chars,
+        tool_schemas_chars=tool_chars,
+        provider_fields_chars=provider_fields_chars,
+        provider_fields=provider_field_names,
+        output_reserve_tokens=output_reserve_tokens,
+        budget_chars=budget_chars,
+        over_budget=over_budget,
+        over_by_chars=over_by_chars,
+    )

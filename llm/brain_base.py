@@ -8,7 +8,7 @@ from llm.cancellation import cancellation_requested
 from llm.capabilities import CapabilityEvidence, NativeToolCapability
 from llm.stream_model import Done, StreamEvent, stream_events_from_result
 from llm.types import LLMResult, ModelConfig, ToolSpec
-from shared.models import LLMMessage
+from shared.models import JSONValue, LLMMessage
 
 
 class Brain(ABC):
@@ -51,6 +51,23 @@ class Brain(ABC):
 
     def tool_dispatch_guard(self, config: ModelConfig | None) -> Callable[[], None] | None:
         """Return a grant check bound to the provider route of this tool loop, if needed."""
+        return None
+
+    def prepare_provider_payload(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None = None,
+        tools: list[ToolSpec] | None = None,
+        *,
+        stream: bool = False,
+    ) -> dict[str, JSONValue] | None:
+        """Точное тело запроса, которое этот brain отправит провайдеру.
+
+        Тот же builder используют ``generate``/``generate_stream_events``,
+        поэтому замер по этому объекту не расходится с отправленным JSON.
+        ``None`` — адаптер не раскрывает тело; замер фиксируется как
+        недоступный, а не пересчитывается приблизительной оценкой.
+        """
         return None
 
     def generate_stream_events(

@@ -244,7 +244,14 @@ class LocalHttpBrain(Brain):
         cfg: ModelConfig,
         messages: list[LLMMessage],
         tools: list[ToolSpec] | None,
+        *,
+        stream: bool = False,
     ) -> dict[str, JSONValue]:
+        """Единственное место сборки тела chat-запроса.
+
+        Используется и отправкой, и ``prepare_provider_payload`` для замера
+        бюджета, поэтому замер не расходится с отправленным JSON.
+        """
         payload: dict[str, JSONValue] = {
             "model": cfg.model,
             "messages": [
@@ -259,7 +266,22 @@ class LocalHttpBrain(Brain):
             payload["max_tokens"] = cfg.max_tokens
         if cfg.top_p is not None:
             payload["top_p"] = cfg.top_p
+        if stream:
+            payload["stream"] = True
         return payload
+
+    def prepare_provider_payload(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None = None,
+        tools: list[ToolSpec] | None = None,
+        *,
+        stream: bool = False,
+    ) -> dict[str, JSONValue] | None:
+        cfg = self._resolve_config(config)
+        if cfg is None:
+            return None
+        return self._build_chat_payload(cfg, messages, tools, stream=stream)
 
     def generate_stream_events(
         self,
@@ -286,21 +308,7 @@ class LocalHttpBrain(Brain):
             return
         cfg = self._resolve_config(config)
         headers = self._build_headers(cfg)
-        payload: dict[str, JSONValue] = {
-            "model": cfg.model,
-            "messages": [
-                message.to_provider_dict() for message in self._inject_system(messages, cfg)
-            ],
-            "temperature": cfg.temperature,
-            "stream": True,
-        }
-        if tools:
-            payload["tools"] = [_tool_spec_to_provider_dict(tool) for tool in tools]
-            payload["tool_choice"] = "auto"
-        if cfg.max_tokens is not None:
-            payload["max_tokens"] = cfg.max_tokens
-        if cfg.top_p is not None:
-            payload["top_p"] = cfg.top_p
+        payload = self._build_chat_payload(cfg, messages, tools, stream=True)
 
         try:
             with closing(

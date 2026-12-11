@@ -24,7 +24,7 @@ from core.skills.index import SkillMatchDecision
 from core.tool_loop import AgentToolLoop, AgentToolLoopResult, ToolLoopExecutionError
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from llm.cancellation import GenerationCancelled, cancellation_requested
-from llm.prompt_budget import probe_request_chars
+from llm.prompt_budget import PromptBudgetSample, probe_request_chars
 from llm.retry import visible_provider_error
 from llm.stream_model import Done, Error, StreamEvent, TextDelta, Usage
 from llm.types import LLMResult, ToolSpec, WebSearchEvidence
@@ -639,10 +639,10 @@ class AgentRoutingMixin:
         добавляется из ``main_config`` явно. Вердикт ``over_budget`` не
         выносится: достоверного источника лимита контекста модели в
         репозитории нет (K-13), ``budget_chars`` и ``output_reserve_chars``
-        в событии — ``None``. Покрывает только первую итерацию chat-пути:
-        внутри tool loop history растёт в ``core/tool_loop.py``, и без
-        seam'а ``on_before_generate`` (Execution) проба её не видит.
-        Любой сбой пробы гасится: проба никогда не ломает ответ.
+        в событии — ``None``. Покрывает только direct-generate путь: когда
+        выполняется tool loop, замер идёт по фактическому телу запроса на
+        каждой итерации (``_log_prompt_budget_sample``). Любой сбой пробы
+        гасится: проба никогда не ломает ответ.
         """
         try:
             # Резолв схем — внутри try: сбой registry/brain не должен
@@ -678,6 +678,39 @@ class AgentRoutingMixin:
         except Exception as exc:  # noqa: BLE001
             self.logger.warning("Prompt budget probe failed: %s", exc)
 
+    def _log_prompt_budget_sample(self, sample: PromptBudgetSample) -> None:
+        """Записать замер фактического тела запроса tool loop (measure-only)."""
+        report = sample.report
+        if report is None:
+            self.tracer.log(
+                "prompt_budget_request",
+                "unavailable",
+                {
+                    "iteration": sample.iteration,
+                    "stream": sample.stream,
+                    "unavailable_reason": sample.unavailable_reason,
+                },
+            )
+            return
+        self.tracer.log(
+            "prompt_budget_request",
+            f"iteration={sample.iteration} payload_chars={report.payload_chars}",
+            {
+                "iteration": sample.iteration,
+                "stream": sample.stream,
+                "payload_chars": report.payload_chars,
+                "messages_chars": report.messages_chars,
+                "tool_schemas_chars": report.tool_schemas_chars,
+                "provider_fields_chars": report.provider_fields_chars,
+                "provider_fields": list(report.provider_fields),
+                "output_reserve_tokens": report.output_reserve_tokens,
+                "budget_chars": report.budget_chars,
+                "over_budget": report.over_budget,
+                "over_by_chars": report.over_by_chars,
+                "unit": report.unit,
+            },
+        )
+
     def _run_chat_response(
         self,
         messages: list[LLMMessage],
@@ -699,17 +732,14 @@ class AgentRoutingMixin:
                 messages_with_context,
                 web_evidence,
             )
-            # Проба полного бюджета первой итерации (measure-only, E07-T01):
-            # измеряются ровно те схемы, которые уйдут в первый вызов LLM
-            # (tool loop — если native tools разрешены, иначе generate без tools).
-            self._probe_prompt_budget(
-                messages_with_context,
-                lambda: (
-                    self._chat_read_tool_specs()
-                    if self._get_main_brain().native_tool_capability().allowed
-                    else []
-                ),
-            )
+            # Оценочная проба (measure-only) — только для direct-generate пути.
+            # Когда выполняется tool loop, каждая итерация измеряется по
+            # фактическому телу запроса через ``on_before_generate``.
+            if not self._chat_tool_loop_available():
+                self._probe_prompt_budget(
+                    messages_with_context,
+                    lambda: [],
+                )
             tool_loop_result = self._run_chat_tool_loop_if_available(messages_with_context)
             runtime_result = tool_loop_result
             if tool_loop_result is not None:
@@ -907,23 +937,28 @@ class AgentRoutingMixin:
         )
         return response
 
+    def _chat_tool_loop_available(self) -> bool:
+        """Будет ли sync chat выполняться через canonical tool loop."""
+        brain = self._get_main_brain()
+        if not brain.native_tool_capability().allowed:
+            return False
+        return bool(self._chat_read_tool_specs())
+
     def _run_chat_tool_loop_if_available(
         self,
         messages: list[LLMMessage],
     ) -> AgentToolLoopResult | None:
         brain = self._get_main_brain()
-        capability = brain.native_tool_capability()
-        if not capability.allowed:
+        if not self._chat_tool_loop_available():
             return None
         tool_specs = self._chat_read_tool_specs()
-        if not tool_specs:
-            return None
         result = AgentToolLoop().run(
             brain=brain,
             gateway=self._build_tool_gateway(safe_mode_override=None),
             messages=messages,
             tools=tool_specs,
             config=self.main_config,
+            on_before_generate=self._log_prompt_budget_sample,
         )
         return result
 
@@ -970,24 +1005,15 @@ class AgentRoutingMixin:
                 messages_with_context,
                 web_evidence,
             )
-            # Проба полного бюджета первой итерации (measure-only, E07-T01):
-            # xai-native ветка вызывает generate без tools, остальные —
-            # с read-only specs при поддержке stream native tools.
-            self._probe_prompt_budget(
-                messages_with_context,
-                lambda: (
-                    []
-                    if web_evidence.requested and web_evidence.provider == "xai_native"
-                    else (
-                        self._chat_read_tool_specs()
-                        if self._get_main_brain().can_stream_native_tools()
-                        else []
-                    )
-                ),
-            )
+            # xai-native вызывает generate без tools — для него остаётся
+            # оценочная проба. Остальные ветки идут через tool loop, где каждая
+            # итерация измеряется по фактическому телу запроса.
+            xai_native = web_evidence.requested and web_evidence.provider == "xai_native"
+            if xai_native:
+                self._probe_prompt_budget(messages_with_context, lambda: [])
             collected_text = ""
             brain = self._get_main_brain()
-            if web_evidence.requested and web_evidence.provider == "xai_native":
+            if xai_native:
                 if cancellation_requested(cancellation_token):
                     yield Done(finish_reason="cancelled")
                     return
@@ -1029,6 +1055,7 @@ class AgentRoutingMixin:
                         tools=tool_specs,
                         config=self.main_config,
                         cancellation_token=cancellation_token,
+                        on_before_generate=self._log_prompt_budget_sample,
                     )
                 )
                 runtime_result = tool_loop_result

@@ -26,8 +26,9 @@ merge SHA — только в GitHub.
 1. Инвентаризация текущих путей чтения и записи памяти (E07-T01-подобная работа): кто пишет,
    кто читает, какая граница владения у каждого хранилища. Выполнено в Slice 1:
    [`intelligence-memory-inventory.md`](intelligence-memory-inventory.md) (база `main` `c0aa657`),
-   модуль измерения полного бюджета prompt — `llm/prompt_budget.py`, проба первой итерации
-   chat-пути — `core/agent_routing.py` (`prompt_budget_probe`, measure-only).
+   модуль замера — `llm/prompt_budget.py`: замер по фактическому телу запроса для диагностики
+   (не основание для admission или compaction), плюс оценочная проба первой итерации
+   direct-generate пути в `core/agent_routing.py` (`prompt_budget_probe`, measure-only).
 2. Решение по promotion authority: без явного approve авто-промоушен запрещён (K-8).
 3. Сведение хранилищ либо явное обоснование, почему их несколько; vector index остаётся
    rebuildable derived.
@@ -61,8 +62,13 @@ Slice 2 дал чистый механический компектор исто
 - точка вызова компакции в `core/tool_loop.py`;
 - формат RunState/checkpoint;
 - проба бюджета на каждой итерации tool loop — hook `on_before_generate` в
-  `core/tool_loop.py` (см. `intelligence-memory-inventory.md` §6); Slice 1 покрывает
-  пробой только первую итерацию chat-пути.
+  `core/tool_loop.py` (см. `intelligence-memory-inventory.md` §6). Реализовано (measure-only):
+  на каждой итерации измеряется фактическое тело запроса, которое builder провайдера
+  (`prepare_provider_payload`) отдаёт в отправку, включая tool schemas и провайдерские поля
+  (`tool_choice`, `max_tokens`, `thinking`, `stream`); резерв ответа виден как значение
+  `max_tokens` в токенах и в символы не пересчитывается. Вердикт `over_budget` выносится
+  только при явно переданном бюджете; источника лимита контекста модели в репозитории нет
+  (K-13), поэтому в production он остаётся `None`.
 
 **Приёмка.** Один настоящий Ask, один длинный tool loop и restart после сжатия сохраняют
 обязательные факты; сжатие не теряет approvals и открытые postconditions; prompt укладывается в
@@ -82,11 +88,16 @@ configured/effective.
 
 ### Prompt assembly и бюджет
 
-**Факт.** Слоты ограничивают отдельные части, но не весь запрос. Нужен один scoped context
-input с полным бюджетом и ссылками на источники, совместимый с compaction.
+**Факт.** Слоты ограничивают отдельные части, но не весь запрос. Замер фактического тела
+запроса на каждой итерации tool loop есть; он в символах и предназначен для диагностики, а не
+для admission или compaction. Принятого бюджета контекста модели (K-13) пока нет, поэтому
+вердикт `over_budget` в production не выносится.
 
-**Приёмка.** Полный prompt (system, memory slots, history, tool schemas, output reserve) не
-превышает бюджет; при превышении поведение явное, а не молчаливая обрезка в неизвестном месте.
+**Приёмка.** Замер совпадает с фактически отправленным телом запроса (system, memory slots,
+history, tool schemas, provider-specific поля, резерв ответа); при явно заданном бюджете
+превышение фиксируется как факт, а поведение выполнения не меняется, пока TD не примет
+бюджетный контракт и источник лимита контекста модели. Молчаливая обрезка в неизвестном
+месте не допускается.
 
 ### Skills
 
