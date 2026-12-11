@@ -765,6 +765,12 @@ class AutoPresetRunner:
             # Auto Run does not pass on_before_generate/prompt_budget_chars: this
             # loop is outside the prompt-budget seam scope (see the Intelligence
             # roadmap); no budget samples are recorded here.
+            if continuation is not None:
+                # E04-T04 §9: a resumed run is re-qualified at this start, not
+                # resold the snapshot taken when it paused — the loop restores
+                # ``continuation.tools`` as-is. Only the list is refreshed;
+                # budget, pause subject and history stay as recorded.
+                continuation = replace(continuation, tools=tool_specs)
             loop_result = AgentToolLoop(
                 **run_budget.loop_kwargs(started_monotonic=started_monotonic)
             ).run(

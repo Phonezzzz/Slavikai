@@ -16,7 +16,7 @@ from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.sandbox_execution import SandboxExecutionUnavailable, sandbox_execution_failure
 from shared.tool_availability import ToolAvailability
 from shared.tool_capture import ToolCaptureContext
-from shared.workspace_binding import WorkspaceBinding
+from shared.workspace_binding import WorkspaceBinding, WorkspaceUnavailable
 
 
 class ContainerCommandRunner(Protocol):
@@ -68,21 +68,43 @@ class ContainerComputerBackend:
             and self.project_root.absolute() == executor.workspace.root
         )
 
+    @staticmethod
+    def _staging_ready(executor: RootlessPythonExecutor) -> bool:
+        """The bounded staging helper a Python run needs must be alive.
+
+        ``RootlessPythonExecutor.is_available`` qualifies the profile only; a
+        run additionally takes a slot from the staging pool, whose helper can
+        die on its own (``RootlessStagePool.prepare`` then refuses). Publishing
+        on the profile alone would advertise a tool that cannot execute, so
+        the listing criterion includes the pool fact the dispatch path needs.
+        """
+        pool = executor.staging_pool
+        if pool is None or pool.profile is not executor.profile:
+            return False
+        try:
+            pool.check_current()
+        except WorkspaceUnavailable:
+            return False
+        return True
+
     def python_availability(self) -> ToolAvailability:
         """Whether ``workspace_run`` may be published and would execute now.
 
-        ``UNKNOWN`` is reserved for a probe that cannot answer: the profile
-        check raising anything untyped proves nothing about the environment.
+        ``UNKNOWN`` is reserved for a probe that cannot answer: a check raising
+        anything untyped proves nothing about the environment.
         """
         if not self._python_execution_qualified():
             return ToolAvailability.UNAVAILABLE
         executor = self.python_executor
         assert executor is not None  # justified by the qualification above
         try:
-            available = executor.is_available()
+            if not executor.is_available():
+                return ToolAvailability.UNAVAILABLE
+            if not self._staging_ready(executor):
+                return ToolAvailability.UNAVAILABLE
         except Exception:  # noqa: BLE001 - a failed probe is not availability
             return ToolAvailability.UNKNOWN
-        return ToolAvailability.AVAILABLE if available else ToolAvailability.UNAVAILABLE
+        return ToolAvailability.AVAILABLE
 
     def execute_python(
         self,

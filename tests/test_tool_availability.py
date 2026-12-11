@@ -16,6 +16,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from core.agent import Agent
 from core.computer_backend import LocalComputerBackend, python_execution_availability
 from core.container_computer_backend import ContainerComputerBackend
@@ -50,34 +52,58 @@ def _names(registry: ToolRegistry, policy: RunPolicy | None = None) -> set[str]:
     return {spec.name for spec in registry.list_tool_specs(policy=policy)}
 
 
-def _executor(root: Path, *, available: bool = True) -> SimpleNamespace:
+def _executor(
+    root: Path,
+    *,
+    available: bool = True,
+    staging: bool = True,
+    staging_error: Exception | None = None,
+) -> SimpleNamespace:
     """Stand-in for ``RootlessPythonExecutor``: one health fact, one gate.
 
-    The real executor refuses inside ``execute_python`` when the profile is
-    stale (``is_available`` False), so the double must refuse the same way or
-    the "listing and dispatch agree" check would test a fiction.
+    The real executor refuses inside ``execute_python`` when the profile or the
+    staging helper is stale, so the double must refuse the same way or the
+    "listing and dispatch agree" check would test a fiction.
     """
 
     def execute_python(*_args: object, **_kwargs: object) -> object:
         from core.workspace_python_execution import unavailable_python_execution
 
-        if not available:
+        if not available or not staging:
             return unavailable_python_execution()
         raise AssertionError("dispatch must not run through the fake executor")
 
+    profile = SimpleNamespace()
+
+    def check_current() -> None:
+        if staging_error is not None:
+            raise staging_error
+
     return SimpleNamespace(
+        profile=profile,
         workspace=SimpleNamespace(root=root),
         is_available=lambda: available,
+        staging_pool=(
+            SimpleNamespace(profile=profile, check_current=check_current) if staging else None
+        ),
         execute_python=execute_python,
     )
 
 
-def _qualified_backend(root: Path, *, available: bool = True) -> ContainerComputerBackend:
+def _qualified_backend(
+    root: Path,
+    *,
+    available: bool = True,
+    staging: bool = True,
+    staging_error: Exception | None = None,
+) -> ContainerComputerBackend:
     return ContainerComputerBackend(
         image=QUALIFIED_PYTHON_IMAGE,
         project_root=root,
         runtime="podman",
-        python_executor=_executor(root, available=available),
+        python_executor=_executor(
+            root, available=available, staging=staging, staging_error=staging_error
+        ),
     )
 
 
@@ -163,6 +189,21 @@ def test_container_backend_without_executor_is_unavailable(tmp_path: Path) -> No
     assert backend.python_availability() is ToolAvailability.UNAVAILABLE
 
 
+def test_container_backend_without_staging_pool_is_unavailable(tmp_path: Path) -> None:
+    """A run needs a staging slot: profile health alone is not enough."""
+    backend = _qualified_backend(tmp_path, staging=False)
+    assert backend.python_availability() is ToolAvailability.UNAVAILABLE
+
+
+def test_container_backend_with_dead_staging_helper_is_unavailable(tmp_path: Path) -> None:
+    from shared.workspace_binding import WorkspaceUnavailable
+
+    backend = _qualified_backend(
+        tmp_path, staging_error=WorkspaceUnavailable("staging helper is unavailable")
+    )
+    assert backend.python_availability() is ToolAvailability.UNAVAILABLE
+
+
 def test_availability_helper_is_fail_closed() -> None:
     assert python_execution_availability(None) is ToolAvailability.UNAVAILABLE
     # A backend that cannot answer is unknown, not available.
@@ -244,3 +285,103 @@ def test_agent_hides_workspace_run_when_the_backend_goes_stale(tmp_path: Path) -
 
     names = {spec.name for spec in agent.tool_registry.list_tool_specs()}
     assert "workspace_run" not in names
+
+
+# ── re-qualification on resume (E04-T04 §9, positive 5) ─────────────────────
+
+
+def test_resume_publishes_the_current_health_not_the_paused_snapshot(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    """A resumed run re-qualifies its tools; the pause snapshot is not a claim.
+
+    The loop restores ``continuation.tools`` when it continues a pause, so a
+    backend that lost qualification while the user was deciding would still be
+    advertised to the model. The run must publish the health it has now.
+    """
+    import asyncio
+    import sqlite3
+
+    from core.approval_policy import ApprovalRequired
+    from core.auto_preset import AutoPresetRunner
+    from core.desktop_policy import DesktopPolicyStore
+    from core.response_preferences import ResponsePreferences
+    from core.skills.index import SkillIndex
+    from llm.types import LLMUsage, ToolCall
+
+    monkeypatch.chdir(tmp_path)  # type: ignore[attr-defined]
+    original_connect = sqlite3.connect
+
+    def isolated_connect(database: str, *args: object, **kwargs: object) -> object:
+        assert Path(database).resolve().is_relative_to(tmp_path)
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", isolated_connect)  # type: ignore[attr-defined]
+
+    health = {"state": ToolAvailability.AVAILABLE}
+    seen_tools: list[list[str]] = []
+
+    class RecordingBrain(Brain):
+        supports_native_tools = True
+
+        def generate(
+            self,
+            messages: list[LLMMessage],
+            config: ModelConfig | None = None,
+            tools: list[object] | None = None,
+        ) -> LLMResult:
+            seen_tools.append([getattr(spec, "name", "") for spec in tools or []])
+            if messages[-1].role == "tool":
+                return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="run",
+                tool_calls=[ToolCall(id="pending", name="pending_network", arguments={})],
+            )
+
+    brain = RecordingBrain()
+    agent = Agent(
+        brain=brain,
+        enable_tools={"safe_mode": True},
+        memory_companion_db_path=str(tmp_path / "mc.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+        memory_db_path=str(tmp_path / "memory.db"),
+        vectors_db_path=str(tmp_path / "vectors.db"),
+        desktop_policy_store=DesktopPolicyStore(tmp_path / "desktop.json"),
+    )
+    agent.set_session_context("auto-session", set())
+    agent.set_runtime_state(
+        mode="auto", active_plan=None, active_task=None, enforce_plan_guard=False
+    )
+    agent.apply_runtime_workspace_root(str(tmp_path))
+    (tmp_path / "Makefile").write_text("check:\n\t@true\n")
+    agent.tool_registry.register(
+        "pending_network",
+        lambda request: ToolResult.success({"output": request.name}),
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={"type": "object"},
+        availability=lambda: health["state"],
+    )
+    agent.response_preferences = ResponsePreferences("technical", "PRIVATE")
+    preset = AutoPresetRunner(agent, workspace_root=tmp_path)
+    try:
+        with pytest.raises(ApprovalRequired):
+            skill = SkillIndex.load_default(dev_mode=False).resolve("workspace-files")
+            preset.run("use the network", skill_resolution=skill)
+
+        assert "pending_network" in seen_tools[0]
+        # The backend loses its qualification while the user is deciding.
+        health["state"] = ToolAvailability.UNAVAILABLE
+
+        run_id = agent.last_auto_state["run_id"]
+        agent.set_session_context("auto-session", {"NETWORK_RISK"})
+        preset.resume(run_id)
+
+        assert "pending_network" not in seen_tools[-1]
+    finally:
+        agent.close()
+        asyncio.set_event_loop(asyncio.new_event_loop())
