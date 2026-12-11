@@ -55,6 +55,16 @@ metadata-stub без выбрасывания сообщений и разрыв
 over_budget). Seam Execution `on_before_generate` (E07-T01) — observe-only замер;
 подключение compaction/working-set требует transform-seam от Execution и источника
 budget_chars (K-13, TD).
+Slice 7 дал версионированный формат checkpoint контекста
+(`llm/context_checkpoint.py`: сообщения после compaction/working-set, отчёты
+компакции, provenance-ссылки памяти stable_key+revision из Slice 5, sha256
+digest канонического JSON для целостности формата — не подпись; строгая
+загрузка с ValueError на неизвестной версии/kind, битом digest, лишних полях
+и невалидных ролях; `responses_items` не сериализуются). Граница: формат не
+подключён к runtime и не является approval — доверие к содержимому не
+повышается; хранилище, RunState и решение о resume остаются за Execution
+(checkpoint seam), источник budget_chars — TD K-13, promotion authority —
+`B-2026-09-24-02`.
 
 **Объём и контракты** (K-9):
 - preserved set — что обязано пережить сжатие (цель, политика, approvals, открытые
