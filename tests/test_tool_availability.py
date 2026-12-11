@@ -248,10 +248,18 @@ class _SimpleBrain(Brain):
 
 
 def _agent(tmp_path: Path) -> Agent:
+    """An Agent whose every store lives in this test's ``tmp_path``.
+
+    The constructor opens memory, vector and canonical-atom stores; leaving
+    any path at its default would write into the repository's local data.
+    """
     return Agent(
         brain=_SimpleBrain(),
         memory_companion_db_path=str(tmp_path / "mc.db"),
         memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        memory_db_path=str(tmp_path / "memory.db"),
+        vectors_db_path=str(tmp_path / "vectors.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
     )
 
 
