@@ -171,3 +171,16 @@ def test_non_str_content_rejected() -> None:
     messages = [LLMMessage(role="user", content=None)]  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         compact_history(messages, budget_chars=900)
+
+
+def test_no_compaction_if_stub_makes_it_larger() -> None:
+    messages = [
+        LLMMessage(role="system", content="s" * 100),
+        LLMMessage(role="user", content="g" * 100),
+        LLMMessage(role="assistant", content="small"),
+    ]
+    result = compact_history(messages, budget_chars=202)
+    assert result.messages == tuple(messages)
+    assert result.report.compacted is False
+    assert result.report.result_chars == 205
+    assert result.report.over_budget is True

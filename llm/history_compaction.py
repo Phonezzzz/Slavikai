@@ -202,6 +202,25 @@ def compact_history(
         result.append(message)
 
     result_chars = sum(message_chars(message) for message in result)
+    if dropped_indices and result_chars >= original_chars:
+        # Stub больше выброшенного сегмента: компакция увеличила бы
+        # историю и при этом потеряла контекст. Честный исход —
+        # исходная история без изменений и явный over_budget.
+        return CompactionResult(
+            messages=tuple(messages),
+            report=CompactionReport(
+                version=COMPACTION_FORMAT_VERSION,
+                budget_chars=budget_chars,
+                original_chars=original_chars,
+                result_chars=original_chars,
+                original_count=len(messages),
+                kept_count=len(messages),
+                dropped_count=0,
+                dropped_tool_names=(),
+                compacted=False,
+                over_budget=original_chars > budget_chars,
+            ),
+        )
     return CompactionResult(
         messages=tuple(result),
         report=CompactionReport(
