@@ -33,7 +33,11 @@ merge SHA — только в GitHub.
 3. Сведение хранилищ либо явное обоснование, почему их несколько; vector index остаётся
    rebuildable derived.
 4. Провенанс: retrieval объясним ссылкой на источник и ревизию; правка curated memory не меняет
-   историю Run.
+   историю Run. Slice 5 дал provenance рядом с капсулой
+   (`memory/memory_retrieval.py`: `atom_provenance`, поле `provenance` в items и
+   капсуле; текст капсулы для prompt не изменён). Честная граница: canonical
+   store не персистит `source_kind`/`source_id` исходного Claim, поэтому они
+   явно `None`; персистентный source — отдельное решение по схеме/promotion.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.

@@ -12,6 +12,19 @@ from shared.models import JSONValue
 
 logger = logging.getLogger("SlavikAI.MemoryRetrieval")
 
+#: Версия формата provenance в капсуле retrieval (Slice 5). Provenance —
+#: метаданные РЯДОМ с текстом капсулы: сам текст (то, что уходит в prompt
+#: слотом canonical_memory) не меняется, чтобы не менять поведение prompt
+#: и не повышать доверие к retrieved-контенту.
+PROVENANCE_VERSION = 1
+
+#: Источник атомов капсулы. Canonical store НЕ хранит source_kind/source_id
+#: исходного Claim (они есть только на входе extraction/aggregation и в
+#: таблицу canonical_atom не пишутся), поэтому provenance честно несёт
+#: source_kind=None / source_id=None, а не выдуманный источник. Добавление
+#: персистентного source — отдельное решение (схема + promotion authority).
+PROVENANCE_SOURCE_STORE = "canonical_atom_store"
+
 
 @dataclass(frozen=True)
 class RetrievalConfig:
@@ -125,6 +138,32 @@ def rank_atoms(
     return ranked
 
 
+def atom_provenance(atom: CanonicalAtom) -> dict[str, JSONValue]:
+    """Provenance одного атома: только поля, реально хранящиеся в store.
+
+    ``revision`` — ревизия canonical store на момент retrieval (пустая
+    строка у ещё не сохранённого атома нормализуется в ``None``: отсутствие
+    ревизии не маскируется под ревизию). ``source_kind``/``source_id``
+    исходного Claim в canonical store не персистятся — ``None`` явно.
+    """
+    return {
+        "version": PROVENANCE_VERSION,
+        "stable_key": atom.stable_key,
+        "atom_id": atom.atom_id,
+        "revision": atom.revision or None,
+        "source_store": PROVENANCE_SOURCE_STORE,
+        "source_kind": None,
+        "source_id": None,
+        "claim_type": atom.claim_type.value,
+        "status": atom.status.value,
+        "confidence": atom.confidence,
+        "support_count": atom.support_count,
+        "contradict_count": atom.contradict_count,
+        "last_seen_at": atom.last_seen_at,
+        "pinned": atom.pinned,
+    }
+
+
 def pack_context(
     atoms: list[CanonicalAtom],
     *,
@@ -156,6 +195,7 @@ def pack_context(
                 "contradict_count": atom.contradict_count,
                 "last_seen_at": atom.last_seen_at,
                 "summary_text": atom.summary_text,
+                "provenance": atom_provenance(atom),
             }
         )
     return "\n".join(lines), items
@@ -194,4 +234,7 @@ def build_memory_capsule(
         "items": packed_items,
         "count": len(packed_items),
         "text": packed_text,
+        # Provenance в том же порядке, что items/text: потребитель может
+        # объяснить retrieval (источник+ревизия), не парся текст капсулы.
+        "provenance": [item["provenance"] for item in packed_items],
     }
