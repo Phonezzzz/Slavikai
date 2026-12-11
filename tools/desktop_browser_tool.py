@@ -401,11 +401,26 @@ class PlaywrightBrowserBackend:
             # 2026-12-08 — регрессия fix-pass #3).
             if self._is_started() and self._cancelled():
                 return ToolResult.failure("Browser operation cancelled.")
+            started = self._is_started()
             self.close()
+            if not started:
+                # Холодная сессия: закрывать было нечего. Это подтверждённое
+                # отсутствие эффекта, а не изменение состояния, поэтому
+                # ``verified`` (доказательство изменения) не ставится
+                # (DOT [FINDING] P2, E05-T03). Факт — ``already_closed``.
+                return ToolResult.success(
+                    {
+                        "output": "Browser automation session was already closed.",
+                        "operation": operation,
+                        "already_closed": True,
+                        "changed": False,
+                    }
+                )
             return ToolResult.success(
                 {
                     "output": "Browser automation session closed.",
                     "operation": operation,
+                    "changed": True,
                     "verified": True,
                 }
             )

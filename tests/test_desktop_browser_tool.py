@@ -607,6 +607,8 @@ def test_browser_close_on_cold_session_does_not_start_browser(
 ) -> None:
     # Тот же класс: холодный close запускал Chromium, чтобы тут же его
     # закрыть. Теперь — no-op success без единого вызова Playwright.
+    # E05-T03: закрывать было нечего, поэтому это подтверждённое отсутствие
+    # эффекта (``already_closed``), а не изменение — ``verified`` не ставится.
     stub = _NeverStartedPlaywright()
     monkeypatch.setattr("tools.desktop_browser_tool.sync_playwright", stub)
     backend = PlaywrightBrowserBackend(_security(tmp_path), cancelled=lambda: False)
@@ -614,7 +616,9 @@ def test_browser_close_on_cold_session_does_not_start_browser(
     result = backend.handle(ToolRequest("desktop_browser", {"operation": "close"}))
 
     assert result.ok
-    assert result.data["verified"] is True
+    assert result.data["already_closed"] is True
+    assert result.data["changed"] is False
+    assert "verified" not in result.data
     assert stub.calls == 0
     assert stub.start_calls == 0
     assert backend._browser is None

@@ -158,12 +158,27 @@ def _browser_state_confirms(args: dict[str, JSONValue], result: ToolResult) -> b
     return evaluate_browser_state(params, [facts]).outcome is CheckOutcome.PASSED
 
 
+def _is_confirmed_no_effect(result: ToolResult) -> bool:
+    """Успешный вызов, который сам сообщает об отсутствии изменения (E05-T03).
+
+    ``already_closed`` — state-факт tool, а не заявление об изменении: целевое
+    состояние (браузер не запущен) держалось до вызова и после него. Такой
+    вызов подтверждает отсутствие эффекта и никогда не считается проверенным
+    изменением (K-3: проверяется состояние, а не утверждение инструмента).
+    ``changed`` важнее: явное изменение отменяет no-effect.
+    """
+    return result.data.get("already_closed") is True and result.data.get("changed") is not True
+
+
 def _desktop_change_is_verified(
     name: str,
     args: dict[str, JSONValue],
     result: ToolResult,
     later: Sequence[tuple[str, dict[str, JSONValue], ToolResult]],
 ) -> bool:
+    if _is_confirmed_no_effect(result):
+        # Ничего не изменилось — подтверждать нечего (E05-T03).
+        return False
     if result.data.get("verified") is True:
         return True
     verifications = [
@@ -395,15 +410,24 @@ class VerifierRuntime:
                 duration_seconds=time.monotonic() - start,
             )
         if successful_changes:
-            for index, name, args, result in successful_changes:
+            effective_changes = [
+                (index, name, args, result)
+                for index, name, args, result in successful_changes
+                if not _is_confirmed_no_effect(result)
+            ]
+            for index, name, args, result in effective_changes:
                 later = calls[index + 1 :]
-                if _desktop_change_is_verified(name, args, result, later):
-                    continue
-                return _desktop_observation_result(
-                    status=VerificationStatus.FAILED,
-                    reason=f"desktop_result_verification_required:{name}",
-                    duration_seconds=time.monotonic() - start,
-                )
+                if not _desktop_change_is_verified(name, args, result, later):
+                    return _desktop_observation_result(
+                        status=VerificationStatus.FAILED,
+                        reason=f"desktop_result_verification_required:{name}",
+                        duration_seconds=time.monotonic() - start,
+                    )
+            if not effective_changes:
+                # Только подтверждённые no-effect вызовы («уже закрыто»):
+                # эффекта не было, проверять нечего — канал неприменим
+                # вместо PASSED (E05-T03).
+                return None
             return _desktop_observation_result(
                 status=VerificationStatus.PASSED,
                 reason=f"Verified {len(calls)} Desktop tool observation(s).",
@@ -506,7 +530,17 @@ class VerifierRuntime:
                 reason=change_attempts[-1][2].error or "browser_state_change_failed",
                 duration_seconds=time.monotonic() - start,
             )
-        for index, args, result in successful_changes:
+        effective_changes = [
+            (index, args, result)
+            for index, args, result in successful_changes
+            if not _is_confirmed_no_effect(result)
+        ]
+        if not effective_changes:
+            # Все успешные изменения оказались подтверждённым no-effect
+            # («уже закрыто»): изменять было нечего, поэтому канал
+            # неприменим, а не PASSED (E05-T03).
+            return None
+        for index, args, result in effective_changes:
             if result.data.get("verified") is True:
                 continue
             operation = args.get("operation")
@@ -528,7 +562,7 @@ class VerifierRuntime:
             )
         return _desktop_observation_result(
             status=VerificationStatus.PASSED,
-            reason=f"Verified {len(successful_changes)} browser postcondition(s).",
+            reason=f"Verified {len(effective_changes)} browser postcondition(s).",
             duration_seconds=time.monotonic() - start,
         )
 
