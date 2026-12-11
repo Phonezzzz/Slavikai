@@ -43,7 +43,7 @@ class ModelConfig:
     web_search_enabled: bool = False
 
 
-CacheAccounting = Literal["subset_of_prompt", "separate_from_prompt"]
+CacheAccounting = Literal["subset_of_prompt"]
 
 
 @dataclass(frozen=True)

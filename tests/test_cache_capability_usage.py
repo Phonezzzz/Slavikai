@@ -72,15 +72,17 @@ def test_deepseek_hit_tokens_subset_and_miss_is_not_write():
     assert fresh_prompt_tokens(usage) == 36
 
 
-def test_anthropic_style_separate_from_prompt():
+def test_anthropic_style_accounting_unknown_until_live_probe():
+    # Нет native Anthropic brain: форма приходит через роутер, чья
+    # нормализация prompt_tokens не проверена live. Read/write записаны,
+    # семантика не угадывается, fresh не вычисляется.
     usage = parse_reported_usage(
         {**CORE, "cache_read_input_tokens": 80, "cache_creation_input_tokens": 5}
     )
     assert usage.cache_read_tokens == 80
     assert usage.cache_write_tokens == 5
-    assert usage.cache_accounting == "separate_from_prompt"
-    # prompt_tokens уже без cache read; creation — свежий ввод.
-    assert fresh_prompt_tokens(usage) == 105
+    assert usage.cache_accounting is None
+    assert fresh_prompt_tokens(usage) is None
 
 
 @pytest.mark.parametrize(
@@ -147,30 +149,19 @@ def test_sum_usage_with_unknown_cache_does_not_fabricate_zero():
     assert fresh_prompt_tokens(total) is None
 
 
-def test_sum_usage_with_mixed_semantics_becomes_unknown():
+def test_sum_usage_with_unknown_semantics_becomes_unknown():
     subset = parse_reported_usage({**CORE, "prompt_cache_hit_tokens": 40})
-    separate = parse_reported_usage({**CORE, "cache_read_input_tokens": 40})
-    total = sum_reported_usage(subset, separate)
+    unknown = parse_reported_usage({**CORE, "cache_read_input_tokens": 40})
+    total = sum_reported_usage(subset, unknown)
     assert total.cache_read_tokens is None
     assert total.cache_accounting is None
 
 
-def test_fresh_separate_requires_known_write_not_read():
-    # Только cache_read: write unknown -> fresh unknown, не подмена нулём.
-    read_only = parse_reported_usage({**CORE, "cache_read_input_tokens": 80})
-    assert read_only.cache_write_tokens is None
-    assert fresh_prompt_tokens(read_only) is None
-    # Только cache_write: read для формулы не нужен.
-    write_only = parse_reported_usage({**CORE, "cache_creation_input_tokens": 5})
-    assert write_only.cache_read_tokens is None
-    assert fresh_prompt_tokens(write_only) == 105
-
-
 def test_sum_usage_read_and_write_independent():
-    first = parse_reported_usage({**CORE, "cache_creation_input_tokens": 5})
-    second = parse_reported_usage({**CORE, "cache_creation_input_tokens": 7})
+    # Write суммируется независимо от read внутри известной семантики.
+    first = LLMUsage(100, 10, 110, None, 5, "subset_of_prompt")
+    second = LLMUsage(100, 10, 110, None, 7, "subset_of_prompt")
     total = sum_reported_usage(first, second)
     assert total.cache_read_tokens is None
     assert total.cache_write_tokens == 12
-    assert total.cache_accounting == "separate_from_prompt"
-    assert fresh_prompt_tokens(total) == 212
+    assert total.cache_accounting == "subset_of_prompt"

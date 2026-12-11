@@ -28,7 +28,7 @@ def _cache_fields(
     невалидное или конфликтующее значение даёт unknown (None), а не ноль
     и не угаданную семантику.
     """
-    candidates: list[tuple[int | None, int | None, CacheAccounting]] = []
+    candidates: list[tuple[int | None, int | None, CacheAccounting | None]] = []
 
     for key in ("prompt_tokens_details", "input_tokens_details"):
         if key in raw:
@@ -39,6 +39,11 @@ def _cache_fields(
             (_valid_count(raw.get("prompt_cache_hit_tokens")), None, "subset_of_prompt")
         )
     if "cache_read_input_tokens" in raw or "cache_creation_input_tokens" in raw:
+        # Anthropic-style shape: в этом репозитории нет native Anthropic
+        # brain, форма может прийти только через роутер (OpenRouter/custom),
+        # чья нормализация prompt_tokens live не проверена. Read/write
+        # записываем, но семантику не угадываем: accounting unknown,
+        # fresh не вычисляется до live probe конкретного маршрута.
         read = (
             _valid_count(raw.get("cache_read_input_tokens"))
             if "cache_read_input_tokens" in raw
@@ -49,7 +54,7 @@ def _cache_fields(
             if "cache_creation_input_tokens" in raw
             else None
         )
-        candidates.append((read, write, "separate_from_prompt"))
+        candidates.append((read, write, None))
 
     known = [item for item in candidates if item[0] is not None or item[1] is not None]
     if len(known) != 1:
@@ -89,18 +94,10 @@ def fresh_prompt_tokens(usage: LLMUsage) -> int | None:
 
     subset_of_prompt: cache_read входит в prompt_tokens,
     fresh = max(0, prompt - cache_read); нужен известный cache_read.
-    separate_from_prompt: prompt_tokens уже без cache_read, а cache_write —
-    свежий ввод, fresh = prompt + cache_write; нужен известный cache_write
-    (unknown не подменяется нулём), cache_read для формулы не требуется.
+    Неизвестная семантика (accounting=None) — fresh unknown, не угадываем.
     """
-    if usage.cache_accounting == "subset_of_prompt":
-        if usage.cache_read_tokens is None:
-            return None
+    if usage.cache_accounting == "subset_of_prompt" and usage.cache_read_tokens is not None:
         return max(0, usage.prompt_tokens - usage.cache_read_tokens)
-    if usage.cache_accounting == "separate_from_prompt":
-        if usage.cache_write_tokens is None:
-            return None
-        return usage.prompt_tokens + usage.cache_write_tokens
     return None
 
 

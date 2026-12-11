@@ -82,7 +82,7 @@ class ProviderCacheCapability:
     cache_control: CacheControlState
     provider_support: ProviderSupportState
     usage_cache_shapes: tuple[str, ...]
-    cache_accounting: Literal["subset_of_prompt", "separate_from_prompt", "unknown"]
+    cache_accounting: Literal["subset_of_prompt", "unknown"]
     pinning: PinningState
     notes: str
 
