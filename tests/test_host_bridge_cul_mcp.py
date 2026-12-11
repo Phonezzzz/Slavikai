@@ -1156,6 +1156,60 @@ def test_a11y_bus_address_caps_gdbus_timeout_at_dbus_limit(
     assert seen["timeout"] == 10.0
 
 
+def test_a11y_bus_address_concurrent_callers_both_get_address(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Audit E03-T10 finding #4: _a11y_bus_address_for set
+    # _a11y_bus_address_tried = True BEFORE the gdbus probe, without a
+    # lock — a second parallel caller read None and reported a false
+    # password_role_unverified. Both callers must get the real address.
+    def slow_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        time.sleep(0.3)
+        return subprocess.CompletedProcess(
+            args=["gdbus"],
+            returncode=0,
+            stdout="('unix:path=/run/user/1000/bus;',)",
+            stderr="",
+        )
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.run", slow_run)
+    backend = CulMcpBackend(config)
+    results: list[str | None] = []
+    barrier = threading.Barrier(2)
+
+    def lookup() -> None:
+        barrier.wait(timeout=10.0)
+        results.append(backend._a11y_bus_address_for(None))
+
+    threads = [threading.Thread(target=lookup, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert not any(thread.is_alive() for thread in threads)
+    assert results.count("unix:path=/run/user/1000/bus;") == 2
+    assert backend._a11y_bus_address_tried is True
+
+
+def test_a11y_bus_address_failed_lookup_is_not_retried(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The flag fix must not change the documented rule: a failed
+    # lookup is never retried within one backend lifetime.
+    calls: list[None] = []
+
+    def failing_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(None)
+        raise FileNotFoundError("no gdbus")
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.run", failing_run)
+    backend = CulMcpBackend(config)
+    assert backend._a11y_bus_address_for(None) is None
+    assert backend._a11y_bus_address_tried is True
+    assert backend._a11y_bus_address_for(None) is None
+    assert len(calls) == 1
+
+
 def test_atspi_role_caps_gdbus_timeout_at_role_limit(
     config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1630,6 +1684,110 @@ def test_drain_stderr_truncates_overlong_line(
     backend._drain_stderr()
     assert "".join(backend._stderr_tail) == "x" * 10 + "\n" + "ok\n"
     assert all(len(entry) <= 11 for entry in backend._stderr_tail)
+
+
+def test_read_lines_stale_reader_does_not_poison_new_queue(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Audit E03-T10 finding #5: a reader thread that survives its
+    # generation must not deliver lines or the EOF sentinel into the
+    # queue a respawn created — a new _call would read EOF and kill
+    # the new process. The respawn below mirrors what spawn() does
+    # with the shared state (fresh queue, fresh proc, bytes reset).
+    import queue
+    from types import SimpleNamespace
+
+    backend = CulMcpBackend(config)
+    r_old, w_old = os.pipe()
+    old_stdout = os.fdopen(r_old, "r", encoding="utf-8", errors="replace", buffering=1)
+    w_old_text = os.fdopen(w_old, "w", encoding="utf-8", errors="replace", buffering=1)
+    old_proc = SimpleNamespace(stdout=old_stdout)
+    backend._proc = old_proc  # type: ignore[assignment]
+    old_lines = backend._lines
+    reader = threading.Thread(target=backend._read_lines, daemon=True, name="test-cul-reader")
+    reader.start()
+    try:
+        # Prove the reader is live and serving the old generation.
+        w_old_text.write('{"probe": 1}\n')
+        w_old_text.flush()
+        deadline = time.monotonic() + 5.0
+        while old_lines.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not old_lines.empty()
+        # Respawn: exactly what spawn() does with the shared state.
+        new_lines: queue.Queue[str | None] = queue.Queue()
+        with backend._state_lock:
+            backend._proc = SimpleNamespace(stdout=io.StringIO(""))  # type: ignore[assignment]
+            backend._lines = new_lines
+            backend._lines_bytes = 0
+        # The old proc delivers one more line, then EOF.
+        w_old_text.write('{"stale": 1}\n')
+        w_old_text.flush()
+        w_old_text.close()
+        reader.join(timeout=5.0)
+        assert not reader.is_alive()
+        # The stale line and the old EOF never reach the new queue...
+        assert new_lines.empty()
+        assert backend._lines_bytes == 0
+        # ...and the probe line already delivered stays in the old queue.
+        queued: list[object] = []
+        while not old_lines.empty():
+            queued.append(old_lines.get_nowait())
+        assert queued == ['{"probe": 1}\n']
+    finally:
+        try:
+            w_old_text.close()
+        except (OSError, ValueError):
+            pass
+        old_stdout.close()
+
+
+def test_drain_stderr_stale_thread_does_not_touch_new_tail(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Audit E03-T10 finding #6: same generation rule as _read_lines —
+    # a stderr thread that survives its generation must not append to,
+    # or trim, the tail a respawn created.
+    from types import SimpleNamespace
+
+    backend = CulMcpBackend(config)
+    r_old, w_old = os.pipe()
+    old_stderr = os.fdopen(r_old, "r", encoding="utf-8", errors="replace", buffering=1)
+    w_old_text = os.fdopen(w_old, "w", encoding="utf-8", errors="replace", buffering=1)
+    old_proc = SimpleNamespace(stderr=old_stderr)
+    backend._proc = old_proc  # type: ignore[assignment]
+    old_tail = backend._stderr_tail
+    drainer = threading.Thread(target=backend._drain_stderr, daemon=True, name="test-cul-stderr")
+    drainer.start()
+    try:
+        # Prove the drainer is live and serving the old generation.
+        w_old_text.write("old\n")
+        w_old_text.flush()
+        deadline = time.monotonic() + 5.0
+        while not old_tail and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert old_tail == ["old\n"]
+        # Respawn: exactly what spawn() does with the shared state.
+        new_tail: list[str] = []
+        with backend._state_lock:
+            backend._proc = SimpleNamespace(stderr=io.StringIO(""))  # type: ignore[assignment]
+            backend._stderr_tail = new_tail
+            backend._stderr_chars = 0
+        # The old proc delivers one more line, then EOF.
+        w_old_text.write("stale\n")
+        w_old_text.flush()
+        w_old_text.close()
+        drainer.join(timeout=5.0)
+        assert not drainer.is_alive()
+        assert new_tail == []
+        assert backend._stderr_chars == 0
+        assert old_tail == ["old\n"]
+    finally:
+        try:
+            w_old_text.close()
+        except (OSError, ValueError):
+            pass
+        old_stderr.close()
 
 
 def test_enrich_password_roles_aborts_after_first_failed_lookup(

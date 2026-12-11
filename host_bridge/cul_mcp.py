@@ -935,6 +935,21 @@ class CulMcpBackend(DesktopBackend):
             return True
         return True
 
+    def _kill_tree_if_current(self, proc: object) -> None:
+        """Kill the tree only if ``proc`` is still the live backend proc.
+
+        A stale reader thread (audit E03-T10 finding #5) must never
+        kill a newer generation's process: the overlong/over-budget
+        refusal belongs to the generation that produced the offending
+        line. A respawn cannot intervene between the check and the
+        kill — a kill marks the backend stopped, and spawn refuses a
+        stopped backend — so the check-then-kill here is exact.
+        """
+        with self._state_lock:
+            current = self._proc is proc
+        if current:
+            self._kill_tree()
+
     def _read_lines(self) -> None:
         """Reader thread: stdout lines -> queue; None marks EOF.
 
@@ -951,7 +966,15 @@ class CulMcpBackend(DesktopBackend):
         the bytes of each line it consumes, so the budget bounds what
         is QUEUED, not what the backend ever sent.
         """
-        proc = self._proc
+        # Capture the generation this thread serves: the proc AND the
+        # queue it writes to, as one pair under _state_lock. A respawn
+        # replaces self._lines (spawn :629); a reader that survived
+        # the old generation must never deliver lines or the EOF
+        # sentinel into the new queue — a new _call would read EOF
+        # and kill the new process (audit E03-T10 finding #5).
+        with self._state_lock:
+            proc = self._proc
+            lines = self._lines
         stream = proc.stdout if proc is not None else None
         try:
             if stream is not None:
@@ -965,9 +988,13 @@ class CulMcpBackend(DesktopBackend):
                         # newline, when the line is longer). A line
                         # that fits entirely in the limit — with or
                         # without its newline — is queued as-is.
-                        self._kill_tree()
+                        self._kill_tree_if_current(proc)
                         return
                     with self._state_lock:
+                        if self._proc is not proc or self._lines is not lines:
+                            # A newer generation owns the queue now;
+                            # this thread's lines belong to a dead proc.
+                            return
                         self._lines_bytes += len(line)
                         over_budget = self._lines_bytes > _MAX_QUEUE_BYTES
                     if over_budget:
@@ -975,13 +1002,18 @@ class CulMcpBackend(DesktopBackend):
                         # refusal as an overlong line. The queued prefix
                         # stays for the caller; the EOF sentinel follows
                         # from the finally below.
-                        self._kill_tree()
+                        self._kill_tree_if_current(proc)
                         return
-                    self._lines.put(line)
+                    lines.put(line)
         except (OSError, ValueError):
             pass
         finally:
-            self._lines.put(None)
+            # The EOF sentinel belongs to this thread's generation
+            # only: after a respawn the new queue must not receive it.
+            with self._state_lock:
+                current = self._lines is lines
+            if current:
+                lines.put(None)
 
     def _drain_stderr(self) -> None:
         """Stderr thread: keep a bounded tail for failure diagnostics.
@@ -994,7 +1026,13 @@ class CulMcpBackend(DesktopBackend):
         Diagnostics only - never a refusal, never a _kill_tree call,
         so no self-join risk on this path.
         """
-        proc = self._proc
+        # Same generation rule as _read_lines (audit E03-T10 finding
+        # #6): capture the proc and the tail list this thread serves.
+        # A stale thread must never append to — or trim — the tail a
+        # respawn created.
+        with self._state_lock:
+            proc = self._proc
+            tail = self._stderr_tail
         stream = proc.stderr if proc is not None else None
         try:
             if stream is not None:
@@ -1009,6 +1047,9 @@ class CulMcpBackend(DesktopBackend):
                             if not rest or rest.endswith("\n"):
                                 break
                     with self._state_lock:
+                        if self._proc is not proc or self._stderr_tail is not tail:
+                            # A newer generation owns the tail now.
+                            return
                         self._stderr_tail.append(line)
                         self._stderr_chars += len(line)
                         while (
@@ -1964,19 +2005,26 @@ class CulMcpBackend(DesktopBackend):
         reported role names). A failed lookup is NOT retried: the
         backend lives for one run, and a fresh run re-tries.
         """
-        if self._a11y_bus_address_tried:
-            return self._a11y_bus_address
-        self._a11y_bus_address_tried = True
+        with self._state_lock:
+            if self._a11y_bus_address_tried:
+                return self._a11y_bus_address
+        # The tried flag is set only AFTER the probe finishes (audit
+        # E03-T10 finding #4): setting it before the probe let a
+        # second parallel caller read None and report a false
+        # password_role_unverified. A concurrent caller probes again
+        # instead of trusting a half-finished lookup; the probe is an
+        # idempotent read, so the duplicate work is harmless. A failed
+        # lookup is still never retried: the flag is set on every exit.
+        # The lock is held only for the flag check/set, never across
+        # the gdbus call, so stop()/spawn() stay unblocked.
+        address: str | None = None
         try:
             # Read helper (Codex #213 wave 6, P2 4781425017): the AT-SPI
             # bus address is needed for password-role enrichment on
             # every get_app_state, including reads from a non-Wayland
             # session — the read env, never the gated control env.
             env = desktop_subprocess_env_for_read(self.config)
-        except DesktopError:
-            return None
-        timeout_s = self._dbus_timeout_for(token)
-        try:
+            timeout_s = self._dbus_timeout_for(token)
             completed = subprocess.run(
                 [
                     "gdbus",
@@ -1996,17 +2044,19 @@ class CulMcpBackend(DesktopBackend):
                 timeout=timeout_s,
                 env=env,
             )
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-            return None
-        if completed.returncode != 0:
-            return None
-        try:
-            address = _parse_gdbus_string(completed.stdout)
-        except DesktopError:
-            return None
-        if not address.startswith("unix:"):
-            return None
-        self._a11y_bus_address = address
+            if completed.returncode == 0:
+                try:
+                    parsed = _parse_gdbus_string(completed.stdout)
+                except DesktopError:
+                    parsed = None
+                if parsed is not None and parsed.startswith("unix:"):
+                    address = parsed
+        except (DesktopError, FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            address = None
+        finally:
+            with self._state_lock:
+                self._a11y_bus_address = address
+                self._a11y_bus_address_tried = True
         return address
 
     def _atspi_role(self, address: str, object_ref: str, token: CancelToken | None) -> int | None:

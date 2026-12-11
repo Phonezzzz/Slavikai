@@ -647,7 +647,11 @@ class BridgeEffectRecorder:
             "desktop.window",
         ):
             window_id = effect.get("window_id")
-            if isinstance(window_id, int):
+            # isinstance(True, int): a bool window_id must never become
+            # the bogus subject "window:True" (audit E03-T10 finding
+            # #7) — same guard as _window_audit and the health
+            # projection below.
+            if isinstance(window_id, int) and not isinstance(window_id, bool):
                 subjects.add(f"window:{window_id}")
         return subjects
 

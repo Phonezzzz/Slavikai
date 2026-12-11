@@ -789,6 +789,44 @@ def test_observation_subject_mismatch_is_rejected(recorder: BridgeEffectRecorder
         )
 
 
+def test_observation_bool_window_id_is_not_a_subject(recorder: BridgeEffectRecorder) -> None:
+    # Audit E03-T10 finding #7: isinstance(True, int) let a bool
+    # window_id produce the bogus subject "window:True" — the bool
+    # guard already exists in _window_audit and the health projection,
+    # but not in _effect_subjects. An observation about "window:True"
+    # must be rejected, while a real int window_id stays a subject.
+    assert (
+        BridgeEffectRecorder._effect_subjects(
+            {"effect": {"kind": "desktop.click", "window_id": True}}
+        )
+        == set()
+    )
+    assert BridgeEffectRecorder._effect_subjects(
+        {"effect": {"kind": "desktop.click", "window_id": 7}}
+    ) == {"window:7"}
+    outcome = recorder.record_success(
+        capability="host.desktop.click_at",
+        request_id="req-click-bool",
+        principal_id=_OWNER,
+        run_id=None,
+        params={"window_id": True, "screenshot_id": "s1", "x": 10, "y": 20},
+        result={"effect": _effect(seq=1, kind="desktop.click", window_id=True)},
+    )
+    assert outcome.outcome == "effect"
+    assert outcome.seq is not None
+    with pytest.raises(ValueError):
+        recorder.attach_observation(
+            effect_seq=outcome.seq,
+            source=OBSERVATION_SOURCE_MANUAL,
+            source_ref=None,
+            payload={
+                "subject": "window:True",
+                "observed_at": "2026-11-25T00:01:00+00:00",
+                "state": "exists",
+            },
+        )
+
+
 def test_observation_for_stop_accepts_a_listed_process(recorder: BridgeEffectRecorder) -> None:
     outcome = recorder.record_success(
         capability="host.process.stop",
