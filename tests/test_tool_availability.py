@@ -657,3 +657,28 @@ def test_a_restored_batch_that_pauses_again_keeps_its_original_catalog() -> None
 
     recorded = {spec.name for spec in paused.value.continuation.tools}
     assert {"workspace_run", "net_lookup"} <= recorded
+
+
+def test_chat_catalog_keeps_the_chat_exposed_filter(tmp_path: Path) -> None:
+    """The chat resume uses this catalog: it must stay the Chat one.
+
+    Passing the run catalog on resume widened the list to every model tool,
+    including read tools that are not chat_exposed.
+    """
+    agent = _agent(tmp_path)
+    exposed = "workspace_search"
+    assert agent.tool_registry.get_descriptor(exposed) is not None
+    agent.tool_registry.register(
+        "workspace_read",
+        lambda request: ToolResult.success({"output": ""}),
+        enabled=True,
+        capability="read",
+        description="Read a file",
+        parameters_schema={"type": "object"},
+        chat_exposed=False,
+    )
+
+    names = {spec.name for spec in agent._chat_read_tool_specs()}  # noqa: SLF001
+
+    assert exposed in names
+    assert "workspace_read" not in names

@@ -62,7 +62,7 @@ from llm.cancellation import cancellation_requested
 from llm.capabilities import NativeToolQualification
 from llm.chatgpt_plan import ChatGPTPlanError
 from llm.local_http_brain import LocalHttpBrain
-from llm.types import ModelConfig, WebSearchEvidence
+from llm.types import ModelConfig, ToolSpec, WebSearchEvidence
 from shared.memory_companion_models import (
     BlockedReason,
     ChatInteractionLog,
@@ -217,6 +217,7 @@ class AgentToolsMixin:
             response_text: str,
         ) -> str: ...
         def _build_brain(self) -> Brain: ...
+        def _chat_read_tool_specs(self) -> list[ToolSpec]: ...
         def build_memory_save_preview(
             self,
             text: str,
@@ -733,14 +734,15 @@ class AgentToolsMixin:
                 return self._finalize_desktop_response(
                     outcome, pending.raw_input, pending.record_in_history
                 )
-            chat_gateway = self._build_tool_gateway(safe_mode_override=None)
             result = AgentToolLoop(max_iterations=pending.continuation.max_iterations).run(
                 brain=pending.brain,
-                gateway=chat_gateway,
+                gateway=self._build_tool_gateway(safe_mode_override=None),
                 messages=[],
                 # The loop generates with the list it is given and uses the
                 # restored continuation only as the batch allowlist (E04-T04).
-                tools=self.tool_registry.list_tool_specs(policy=chat_gateway.run_policy),
+                # It is the Chat catalog, not the run catalog: the same
+                # chat_exposed/read-only filter the live Chat loop publishes.
+                tools=self._chat_read_tool_specs(),
                 continuation=pending.continuation,
                 cancellation_token=cancellation_token,
             )
