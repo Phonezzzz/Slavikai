@@ -278,6 +278,8 @@ def _tool_names(
     names: list[str] = []
     for index in indices:
         for call in messages[index].tool_calls or []:
+            if not isinstance(call, dict):
+                raise ValueError("LLMMessage.tool_calls должен содержать dict")
             function = call.get("function")
             if isinstance(function, dict):
                 name = function.get("name")

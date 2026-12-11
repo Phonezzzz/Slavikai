@@ -199,3 +199,18 @@ def test_stub_indices_exact_with_preserved_gap() -> None:
     stub = next(m.content for m in result.messages if m.content.startswith(STUB_PREFIX))
     assert "indices 2, 4," in stub
     assert any(m.content == "keep-me" for m in result.messages)
+
+
+def test_non_dict_tool_call_rejected() -> None:
+    messages = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal"),
+        LLMMessage(
+            role="assistant",
+            content="x" * 400,
+            tool_calls=["not-a-dict"],  # type: ignore[list-item]
+        ),
+        LLMMessage(role="user", content="latest"),
+    ]
+    with pytest.raises(ValueError):
+        compact_history(messages, budget_chars=100)
