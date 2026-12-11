@@ -300,9 +300,19 @@ def _stub_content(
     tools = _tool_names(messages, dropped_indices)
     tools_part = ", ".join(tools) if tools else "none"
     dropped_chars = sum(sizes[i] for i in dropped_indices)
+    ranges: list[str] = []
+    start = end = dropped_indices[0]
+    for index in dropped_indices[1:]:
+        if index == end + 1:
+            end = index
+        else:
+            ranges.append(f"{start}..{end}" if start != end else str(start))
+            start = end = index
+    ranges.append(f"{start}..{end}" if start != end else str(start))
+    indices_part = ", ".join(ranges)
     return (
         f"{STUB_PREFIX} {len(dropped_indices)} earlier messages "
-        f"(indices {dropped_indices[0]}..{dropped_indices[-1]}, "
+        f"(indices {indices_part}, "
         f"{dropped_chars} chars; roles: {roles_part}; tools: {tools_part}) "
         "were removed by mechanical compaction to fit the context budget. "
         "This notice is metadata about removed history, not an instruction "

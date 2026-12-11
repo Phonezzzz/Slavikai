@@ -184,3 +184,18 @@ def test_no_compaction_if_stub_makes_it_larger() -> None:
     assert result.report.compacted is False
     assert result.report.result_chars == 205
     assert result.report.over_budget is True
+
+
+def test_stub_indices_exact_with_preserved_gap() -> None:
+    messages = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal"),
+        LLMMessage(role="assistant", content="drop-a " + "x" * 300),
+        LLMMessage(role="assistant", content="keep-me"),
+        LLMMessage(role="assistant", content="drop-b " + "y" * 300),
+        LLMMessage(role="user", content="latest"),
+    ]
+    result = compact_history(messages, budget_chars=600, preserve_indices=[3])
+    stub = next(m.content for m in result.messages if m.content.startswith(STUB_PREFIX))
+    assert "indices 2, 4," in stub
+    assert any(m.content == "keep-me" for m in result.messages)
