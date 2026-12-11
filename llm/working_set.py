@@ -84,6 +84,12 @@ def _tool_names_by_call_id(messages: Sequence[LLMMessage]) -> dict[str, str]:
     return names
 
 
+def _tool_name(names: dict[str, str], tool_call_id: str | None) -> str | None:
+    if not tool_call_id:
+        return None
+    return names.get(tool_call_id)
+
+
 def _stub_content(index: int, tool_name: str | None, original_chars: int) -> str:
     tool = tool_name or "unknown"
     return (
@@ -151,7 +157,7 @@ def apply_working_set(
             continue
         if sizes[index] < min_stub_chars:
             continue
-        tool_name = names.get(message.tool_call_id) if message.tool_call_id else None
+        tool_name = _tool_name(names, message.tool_call_id)
         stub = _stub_content(index, tool_name, sizes[index])
         stub_chars = message_chars(replace(message, content=stub))
         if stub_chars < sizes[index]:
@@ -168,14 +174,7 @@ def apply_working_set(
         stubbed.append(index)
 
     stubbed_names = tuple(
-        sorted(
-            {
-                names.get(messages[i].tool_call_id, "unknown")
-                if messages[i].tool_call_id
-                else "unknown"
-                for i in stubbed
-            }
-        )
+        sorted({_tool_name(names, messages[i].tool_call_id) or "unknown" for i in stubbed})
     )
     return WorkingSetResult(
         messages=tuple(result),
