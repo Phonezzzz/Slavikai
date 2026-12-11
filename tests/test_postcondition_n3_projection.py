@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
+from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND, CANONICAL_CHECK_VERSION
 from core.postconditions import (
     CustomCommandParams,
     DirExistsParams,
@@ -47,6 +47,7 @@ from shared.task_run import (
 )
 
 SCOPE = RunScope("owner@example.com", "session-1")
+DIGEST = "0123456789abcdef" * 4  # Valid-format SHA-256 digest (harmless test data).
 FINGERPRINT = "a" * 64
 SECRET = "tok_live_9f27d41c-secret"
 
@@ -65,7 +66,7 @@ def _admitted(store: TaskRunStore):
     )
 
 
-def _canonical_check(hash_value: str | None = "abc") -> Postcondition:
+def _canonical_check(hash_value: str | None = DIGEST) -> Postcondition:
     return Postcondition(
         kind=PostconditionKind.CUSTOM_COMMAND,
         params=CustomCommandParams(
@@ -75,17 +76,17 @@ def _canonical_check(hash_value: str | None = "abc") -> Postcondition:
 
 
 def test_custom_command_record_drops_argv() -> None:
-    record = postcondition_record(_canonical_check("deadbeef"))
+    record = postcondition_record(_canonical_check(DIGEST))
     assert record.check == {
         "kind": "custom_command",
-        "params": {"criterion_sha256": "deadbeef"},
+        "params": {"criterion_sha256": DIGEST, "criterion_version": CANONICAL_CHECK_VERSION},
     }
     assert "argv" not in repr(record.to_payload())
     assert record.revision == sha256_hex(canonical_json(record.check))
 
 
 def test_custom_command_record_round_trips_canonical() -> None:
-    check = _canonical_check("deadbeef").with_revision()
+    check = _canonical_check(DIGEST).with_revision()
     restored = postcondition_from_record(postcondition_record(check).check).with_revision()
     assert restored == check
     assert restored.revision() == check.revision()
@@ -183,7 +184,7 @@ def test_restored_bar_reads_back_after_restart(tmp_path: Path) -> None:
         Postcondition(
             kind=PostconditionKind.FILE_EXISTS, params=FileExistsParams(path="README.md")
         ),
-        _canonical_check("deadbeef"),
+        _canonical_check(DIGEST),
     ]
     recorder.record_postconditions(bar)
     # Fresh store instance on the same file: the restart.
@@ -225,3 +226,99 @@ def test_short_bar_after_withhold_refuses_resume(tmp_path: Path) -> None:
             RunOperatingState(continuation=continuation, postconditions=state.postconditions)
         )
     assert refused.value.code == "resume_postconditions_unavailable"
+
+
+@pytest.mark.parametrize(
+    "bad_digest", ["not-a-digest", "a" * 63, "A" * 64, "0123456789abcdef" * 4 + "0"]
+)
+def test_custom_command_record_withholds_bad_format_digest(bad_digest: str) -> None:
+    """A criterion value that is not a verified SHA-256 digest is never stored."""
+    with pytest.raises(UnstorablePostconditionError):
+        postcondition_record(_canonical_check(bad_digest))
+
+
+def test_projected_record_with_bad_format_digest_refuses_read() -> None:
+    """A stored record carrying a non-digest criterion value refuses at read."""
+    record = {
+        "kind": "custom_command",
+        "params": {
+            "criterion_sha256": "not-a-digest",
+            "criterion_version": CANONICAL_CHECK_VERSION,
+        },
+    }
+    with pytest.raises(ValueError, match="SHA-256 digest"):
+        postcondition_from_record(record)
+
+
+def test_projected_record_with_unknown_version_refuses_read() -> None:
+    """A record pinned to another criterion version refuses at read."""
+    record = {
+        "kind": "custom_command",
+        "params": {"criterion_sha256": DIGEST, "criterion_version": CANONICAL_CHECK_VERSION + 1},
+    }
+    with pytest.raises(ValueError, match="criterion_version"):
+        postcondition_from_record(record)
+
+
+def test_projected_record_without_version_refuses_read() -> None:
+    """A projected record without a pinned version refuses at read."""
+    record = {
+        "kind": "custom_command",
+        "params": {"criterion_sha256": DIGEST},
+    }
+    with pytest.raises(ValueError, match="criterion_version"):
+        postcondition_from_record(record)
+
+
+def test_projected_record_pins_criterion_version() -> None:
+    record = postcondition_record(_canonical_check(DIGEST))
+    assert record.check["params"]["criterion_version"] == CANONICAL_CHECK_VERSION
+
+
+def test_stale_version_bar_refuses_resume_before_claim(tmp_path: Path) -> None:
+    """A bar pinned to another criterion version refuses in the prove step.
+
+    ``restore_pause`` rebuilds the bar before any claim, so the refusal
+    leaves the run untouched and no effect is dispatched.
+    """
+    stale = RunPostconditionRecord(
+        check={
+            "kind": "custom_command",
+            "params": {
+                "criterion_sha256": DIGEST,
+                "criterion_version": CANONICAL_CHECK_VERSION + 1,
+            },
+        },
+        revision=sha256_hex(
+            canonical_json(
+                {
+                    "kind": "custom_command",
+                    "params": {
+                        "criterion_sha256": DIGEST,
+                        "criterion_version": CANONICAL_CHECK_VERSION + 1,
+                    },
+                }
+            )
+        ),
+    )
+    continuation = RunContinuationState(
+        schema_version=CONTINUATION_SCHEMA_VERSION,
+        pending_subject=None,
+        operation_ids=(),
+        observation_ids=(),
+        next_step=1,
+        goal="resume the run",
+        run_id="run-1",
+        postconditions_declared=1,
+    )
+    with pytest.raises(DurablePauseRefused) as refused:
+        restore_pause(RunOperatingState(continuation=continuation, postconditions=(stale,)))
+    assert refused.value.code == "run_state_corrupt"
+
+
+def test_custom_command_record_with_none_hash_round_trips() -> None:
+    """No trusted hash (F2): the projection stores None and reads back exactly."""
+    check = _canonical_check(None).with_revision()
+    restored = postcondition_from_record(postcondition_record(check).check).with_revision()
+    assert restored == check
+    assert restored.params.criterion_sha256 is None

@@ -109,6 +109,22 @@ def _require_str(value: object, *, field_name: str) -> str:
     return value
 
 
+_SHA256_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _is_sha256_digest(value: object) -> bool:
+    """True only for a verified SHA-256 digest: 64 lowercase hex chars (§9-N3).
+
+    Anything else — a placeholder, an uppercase digest, a shorter string — is
+    not a digest this layer will keep in a durable record.
+    """
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in _SHA256_HEX_DIGITS for char in value)
+    )
+
+
 def _require_int(value: object, *, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{field_name} must be an integer")
@@ -782,21 +798,33 @@ def _projected_check(postcondition: Postcondition) -> dict[str, JSONValue] | Non
 
     Only what recovery can rebuild without forbidden data is kept (§9-N3):
     paths, process references and service states name the subject, never its
-    content; a ``custom_command`` keeps only the criterion hash because the
+    content; a ``custom_command`` keeps only the criterion hash — None or a
+    verified SHA-256 digest — and the pinned criterion version, because the
     command line is the canonical check — the only one that ever executes —
-    and the reader rebuilds it from the trusted constant. Expected file
-    content cannot be projected (substring matching needs the string; a
-    digest would change what the check means), so it is withheld.
+    and the reader rebuilds it from the trusted constant. A hash of any other
+    shape is not a digest and is withheld. Expected file content cannot be
+    projected (substring matching needs the string; a digest would change
+    what the check means), so it is withheld.
     """
     params = postcondition.params
     if isinstance(params, CustomCommandParams):
         # Local import: verifier_runtime imports this module, and the
         # canonical command stays its single source of truth.
-        from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
+        from core.mwv.verifier_runtime import (
+            CANONICAL_CHECK_COMMAND,
+            CANONICAL_CHECK_VERSION,
+        )
 
         if tuple(params.argv) != tuple(CANONICAL_CHECK_COMMAND):
             return None
-        return {"criterion_sha256": params.criterion_sha256}
+        criterion = params.criterion_sha256
+        if criterion is not None and not _is_sha256_digest(criterion):
+            # Not a verified digest: nothing safe to store (§9-N3).
+            return None
+        return {
+            "criterion_sha256": criterion,
+            "criterion_version": CANONICAL_CHECK_VERSION,
+        }
     if isinstance(params, FileContentMatchesParams):
         return None
     return params.to_json()
@@ -826,12 +854,16 @@ def postcondition_record(postcondition: Postcondition) -> RunPostconditionRecord
 def postcondition_from_record(check: dict[str, object]) -> Postcondition:
     """Rebuild a postcondition from its stored (projected) check.
 
-    A stored ``custom_command`` record carries only the criterion hash; the
+    A stored ``custom_command`` record carries only the criterion hash — None
+    or a verified SHA-256 digest — and the pinned criterion version; the
     command line is the canonical check — the only one that ever executes —
     so it is rebuilt from the trusted constant, never from a stored argv.
-    Records written before the projection still carry ``argv`` and read back
-    exactly. Anything the stored form cannot rebuild raises ``ValueError``
-    and the caller refuses the bar instead of verifying against a smaller one.
+    A hash of any other shape, or a version this code does not know, raises
+    ``ValueError``: the caller refuses the bar instead of pairing a stored
+    hash with a different command. Records written before the projection
+    still carry ``argv`` and read back exactly. Anything the stored form
+    cannot rebuild raises ``ValueError`` and the caller refuses the bar
+    instead of verifying against a smaller one.
     """
     if not isinstance(check, dict):
         raise ValueError("stored postcondition check must be an object")
@@ -842,15 +874,23 @@ def postcondition_from_record(check: dict[str, object]) -> Postcondition:
         and isinstance(params, dict)
         and "argv" not in params
     ):
-        if set(params) - {"criterion_sha256"}:
+        if set(params) - {"criterion_sha256", "criterion_version"}:
             raise ValueError("custom_command record has unknown fields")
         criterion = params.get("criterion_sha256")
-        if criterion is not None and not isinstance(criterion, str):
-            raise ValueError("criterion_sha256 must be a string or null")
+        if criterion is not None and not _is_sha256_digest(criterion):
+            raise ValueError("criterion_sha256 must be a SHA-256 digest or null")
         # Local import: verifier_runtime imports this module, and the
         # canonical command stays its single source of truth.
-        from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
+        from core.mwv.verifier_runtime import (
+            CANONICAL_CHECK_COMMAND,
+            CANONICAL_CHECK_VERSION,
+        )
 
+        version = params.get("criterion_version")
+        if type(version) is not int or version != CANONICAL_CHECK_VERSION:
+            # A record pinned to another (or no) criterion version cannot be
+            # paired with the current command: refuse before claim.
+            raise ValueError("criterion_version is unknown for this canonical check")
         return Postcondition(
             kind=PostconditionKind.CUSTOM_COMMAND,
             params=CustomCommandParams(

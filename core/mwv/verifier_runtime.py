@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from core.mwv.models import RunContext, TaskPacket, VerificationResult, VerificationStatus
 from core.mwv.verifier import (
@@ -58,6 +58,14 @@ class CommandExecutorProtocol(Protocol):
 
 _DEFAULT_TIMEOUT_SECONDS = 60 * 30
 CANONICAL_CHECK_COMMAND: tuple[str, ...] = ("make", "-B", "-r", "-f", "Makefile", "check")
+CANONICAL_CHECK_VERSION: Final[int] = 1
+"""Version of the canonical check criterion.
+
+Stored postcondition records pin this version alongside the criterion hash.
+Bump it whenever CANONICAL_CHECK_COMMAND changes: a record pinned to an
+older version refuses at read time instead of silently pairing its hash
+with the new command.
+"""
 
 NON_REPO_VERIFIER_REQUIRED_ERROR = "verifier_command_required_for_non_repo_workspace"
 
