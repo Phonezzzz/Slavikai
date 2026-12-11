@@ -214,3 +214,18 @@ def test_non_dict_tool_call_rejected() -> None:
     ]
     with pytest.raises(ValueError):
         compact_history(messages, budget_chars=100)
+
+
+def test_fragmented_dropped_indices_do_not_exceed_budget() -> None:
+    # Greedy-выбор свежих единиц фрагментирует выброшенный набор;
+    # оценка stub обязана быть верхней границей, иначе результат
+    # превысит бюджет на длину indices_part.
+    sizes = [50, 400, 50, 400, 50, 400, 50, 400, 50, 400, 50, 10]
+    messages = [
+        LLMMessage(role="system", content="policy"),
+        LLMMessage(role="user", content="goal"),
+    ] + [LLMMessage(role="assistant", content="x" * size) for size in sizes]
+    result = compact_history(messages, budget_chars=439)
+    assert result.report.compacted is True
+    assert result.report.result_chars <= 439
+    assert result.report.over_budget is False

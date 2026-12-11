@@ -174,7 +174,11 @@ def compact_history(
     # обычным единицам: реальный stub не больше, бюджет не превысится.
     droppable = [unit for unit in units if not unit.preserved]
     droppable_indices = [i for unit in droppable for i in unit.indices]
-    stub_budget = len(_stub_content(messages, droppable_indices, sizes)) if droppable_indices else 0
+    stub_budget = (
+        len(_stub_content(messages, droppable_indices, sizes, worst_case=True))
+        if droppable_indices
+        else 0
+    )
 
     kept: set[int] = set()
     remaining = budget_chars - preserved_chars - stub_budget
@@ -296,22 +300,31 @@ def _stub_content(
     messages: Sequence[LLMMessage],
     dropped_indices: Sequence[int],
     sizes: Sequence[int],
+    *,
+    worst_case: bool = False,
 ) -> str:
+    # worst_case: индексы без группировки в диапазоны — гарантированная
+    # верхняя граница длины stub. Фактически выброшенный набор может
+    # быть фрагментирован сохранёнными единицами, и его indices_part
+    # длиннее, чем у непрерывного списка всех droppable индексов.
     roles = Counter(messages[i].role for i in dropped_indices)
     roles_part = ", ".join(f"{role}={roles[role]}" for role in sorted(roles))
     tools = _tool_names(messages, dropped_indices)
     tools_part = ", ".join(tools) if tools else "none"
     dropped_chars = sum(sizes[i] for i in dropped_indices)
-    ranges: list[str] = []
-    start = end = dropped_indices[0]
-    for index in dropped_indices[1:]:
-        if index == end + 1:
-            end = index
-        else:
-            ranges.append(f"{start}..{end}" if start != end else str(start))
-            start = end = index
-    ranges.append(f"{start}..{end}" if start != end else str(start))
-    indices_part = ", ".join(ranges)
+    if worst_case:
+        indices_part = ", ".join(str(index) for index in dropped_indices)
+    else:
+        ranges: list[str] = []
+        start = end = dropped_indices[0]
+        for index in dropped_indices[1:]:
+            if index == end + 1:
+                end = index
+            else:
+                ranges.append(f"{start}..{end}" if start != end else str(start))
+                start = end = index
+        ranges.append(f"{start}..{end}" if start != end else str(start))
+        indices_part = ", ".join(ranges)
     return (
         f"{STUB_PREFIX} {len(dropped_indices)} earlier messages "
         f"(indices {indices_part}, "
