@@ -1200,7 +1200,7 @@ def test_a11y_bus_address_failing_probe_first_never_clobbers_success(
     # old unconditional finally write (the late success was already
     # correct here; the pin is the reverse order below).
     good = "unix:path=/run/user/1000/bus;"
-    loser_done = threading.Event()
+    loser_returned = threading.Event()
     entered = threading.Barrier(2)
 
     def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1209,9 +1209,8 @@ def test_a11y_bus_address_failing_probe_first_never_clobbers_success(
         # reads the cached value instead of probing.
         entered.wait(timeout=10.0)
         if threading.current_thread().name == "loser":
-            loser_done.set()
             raise subprocess.TimeoutExpired(cmd="gdbus", timeout=1.0)
-        assert loser_done.wait(timeout=10.0)
+        assert loser_returned.wait(timeout=10.0)
         return subprocess.CompletedProcess(
             args=["gdbus"],
             returncode=0,
@@ -1225,6 +1224,8 @@ def test_a11y_bus_address_failing_probe_first_never_clobbers_success(
 
     def lookup(name: str) -> None:
         results[name] = backend._a11y_bus_address_for(None)
+        if name == "loser":
+            loser_returned.set()
 
     threads = [
         threading.Thread(target=lookup, args=(name,), name=name, daemon=True)
@@ -1251,7 +1252,7 @@ def test_a11y_bus_address_late_failing_probe_keeps_cached_address(
     # tried=True disabled password-role enrichment for the rest of
     # the backend life.
     good = "unix:path=/run/user/1000/bus;"
-    winner_done = threading.Event()
+    winner_returned = threading.Event()
     entered = threading.Barrier(2)
 
     def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1260,14 +1261,13 @@ def test_a11y_bus_address_late_failing_probe_keeps_cached_address(
         # reads the cached value instead of probing.
         entered.wait(timeout=10.0)
         if threading.current_thread().name == "winner":
-            winner_done.set()
             return subprocess.CompletedProcess(
                 args=["gdbus"],
                 returncode=0,
                 stdout=f"('{good}',)",
                 stderr="",
             )
-        assert winner_done.wait(timeout=10.0)
+        assert winner_returned.wait(timeout=10.0)
         raise subprocess.TimeoutExpired(cmd="gdbus", timeout=1.0)
 
     monkeypatch.setattr("host_bridge.cul_mcp.subprocess.run", run)
@@ -1276,6 +1276,8 @@ def test_a11y_bus_address_late_failing_probe_keeps_cached_address(
 
     def lookup(name: str) -> None:
         results[name] = backend._a11y_bus_address_for(None)
+        if name == "winner":
+            winner_returned.set()
 
     threads = [
         threading.Thread(target=lookup, args=(name,), name=name, daemon=True)
