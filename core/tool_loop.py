@@ -355,6 +355,10 @@ class AgentToolLoop:
                     iterations=iteration,
                 )
 
+            # The batch the model just emitted was generated against this list.
+            # A later pause must record THIS list, not a mid-batch refresh, or
+            # its remaining calls would be rejected after approval (E04-T04).
+            batch_tools = tools
             for call_index, tool_call in enumerate(result.tool_calls):
                 if cancellation_requested(cancellation_token):
                     return AgentToolLoopResult(
@@ -428,7 +432,7 @@ class AgentToolLoop:
                             final_text,
                             iteration,
                             maximum,
-                            tools,
+                            batch_tools,
                             config,
                             call_cap,
                             prior_calls,

@@ -733,11 +733,14 @@ class AgentToolsMixin:
                 return self._finalize_desktop_response(
                     outcome, pending.raw_input, pending.record_in_history
                 )
+            chat_gateway = self._build_tool_gateway(safe_mode_override=None)
             result = AgentToolLoop(max_iterations=pending.continuation.max_iterations).run(
                 brain=pending.brain,
-                gateway=self._build_tool_gateway(safe_mode_override=None),
+                gateway=chat_gateway,
                 messages=[],
-                tools=[],
+                # The loop generates with the list it is given and uses the
+                # restored continuation only as the batch allowlist (E04-T04).
+                tools=self.tool_registry.list_tool_specs(policy=chat_gateway.run_policy),
                 continuation=pending.continuation,
                 cancellation_token=cancellation_token,
             )
