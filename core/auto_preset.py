@@ -789,6 +789,11 @@ class AutoPresetRunner:
                 cancellation_token=cancellation_token,
                 record_model_usage=True,
                 capture_binding=frame.capture_binding,
+                # E04-T04: a proven runtime loss mid-run re-reads the list
+                # instead of advertising a tool that just refused.
+                tool_specs_provider=lambda: (
+                    self.parent.tool_registry.list_tool_specs(policy=gateway.run_policy)
+                ),
             )
             state["execution_metrics"] = {
                 "tool_calls_used": len(loop_result.tool_calls),

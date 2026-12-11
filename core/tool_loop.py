@@ -113,6 +113,20 @@ class ToolLoopContinuation:
     dispatch_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
+_UNAVAILABLE_REASON = "sandbox_execution_unavailable"
+
+
+def _availability_lost(result: ToolResult) -> bool:
+    """Whether a call proved its backend cannot execute (E04-T04).
+
+    Only the typed pre-launch refusal counts: ``execution_started`` is False
+    and the reason is the sandbox-unavailable code. An unknown outcome is not
+    a proven loss and must not shrink the list.
+    """
+    meta = result.meta or {}
+    return meta.get("reason_code") == _UNAVAILABLE_REASON and meta.get("execution_started") is False
+
+
 class AgentToolLoop:
     def __init__(
         self,
@@ -153,7 +167,15 @@ class AgentToolLoop:
         capture_binding: CaptureBinding | None = None,
         on_before_generate: Callable[[PromptBudgetSample], None] | None = None,
         prompt_budget_chars: int | None = None,
+        tool_specs_provider: Callable[[], list[ToolSpec]] | None = None,
     ) -> AgentToolLoopResult:
+        """Run the loop.
+
+        ``tool_specs_provider`` (E04-T04) re-reads the published list when a
+        call proves the backend is unavailable: the run then stops advertising
+        a capability that just refused. Without it the list is the snapshot the
+        caller passed, and nothing changes.
+        """
         if capture_binding is not None and not isinstance(capture_binding, CaptureBinding):
             raise ToolCaptureFault("workspace_capture_binding_invalid")
         if (
@@ -441,6 +463,12 @@ class AgentToolLoop:
                         cause,
                     ) from cause
                 executed.append(ExecutedToolCall(call=tool_call, result=tool_result))
+                if tool_specs_provider is not None and _availability_lost(tool_result):
+                    # E04-T04: a proven runtime loss re-qualifies the list for
+                    # the next model request instead of advertising a tool that
+                    # just refused to execute.
+                    tools = tool_specs_provider()
+                    allowed_tool_names = {tool.name for tool in tools}
                 history.append(
                     LLMMessage(
                         role="tool",

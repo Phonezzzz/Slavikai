@@ -24,7 +24,7 @@ from core.container_computer_backend import ContainerComputerBackend
 from core.rootless_podman import QUALIFIED_PYTHON_IMAGE
 from core.run_contract import RunPolicy
 from llm.brain_base import Brain
-from llm.types import LLMResult, ModelConfig
+from llm.types import LLMResult, LLMUsage, ModelConfig, ToolCall
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from shared.sandbox_execution import SandboxExecutionReason
 from shared.tool_availability import ToolAvailability
@@ -393,3 +393,80 @@ def test_resume_publishes_the_current_health_not_the_paused_snapshot(
     finally:
         agent.close()
         asyncio.set_event_loop(asyncio.new_event_loop())
+
+
+def test_runtime_loss_requalifies_the_list_for_the_next_model_request() -> None:
+    """E04-T04 §9: a proven loss mid-run shrinks the list, not just new runs.
+
+    The loop holds the list it was given. Without a refresh hook a tool that
+    just answered ``sandbox_execution_unavailable`` stays advertised, so the
+    model keeps planning on a capability the backend already denied.
+    """
+    from core.approval_policy import ApprovalContext
+    from core.tool_gateway import ToolGateway
+    from core.tool_loop import AgentToolLoop, _availability_lost
+
+    health = {"state": ToolAvailability.AVAILABLE}
+    seen: list[list[str]] = []
+
+    def handler(request: ToolRequest) -> ToolResult:
+        health["state"] = ToolAvailability.UNAVAILABLE  # the backend just died
+        return ToolResult.failure(
+            "Запуск недоступен",
+            meta={"reason_code": "sandbox_execution_unavailable", "execution_started": False},
+        )
+
+    registry = ToolRegistry()
+    registry.register(
+        "workspace_run",
+        handler,
+        enabled=True,
+        capability="exec",
+        availability=lambda: health["state"],
+    )
+    policy = RunPolicy(mode="auto", execution_target="sandbox")
+    gateway = ToolGateway(registry, approval_context=ApprovalContext(False, "s1", set()))
+
+    class _ToolCallingBrain(Brain):
+        supports_native_tools = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(
+            self,
+            messages: list[LLMMessage],
+            config: ModelConfig | None = None,
+            tools: list[object] | None = None,
+        ) -> LLMResult:
+            seen.append([getattr(spec, "name", "") for spec in tools or []])
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="run",
+                    tool_calls=[
+                        ToolCall(id="run-1", name="workspace_run", arguments={"path": "x.py"})
+                    ],
+                )
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+    initial = registry.list_tool_specs(policy=policy)
+    AgentToolLoop(max_iterations=3).run(
+        brain=_ToolCallingBrain(),
+        gateway=gateway,
+        messages=[LLMMessage(role="user", content="go")],
+        tools=initial,
+        tool_specs_provider=lambda: registry.list_tool_specs(policy=policy),
+    )
+
+    assert "workspace_run" in seen[0]
+    assert "workspace_run" not in seen[1]
+    # Negative control: only a typed pre-launch refusal is a proven loss.
+    assert (
+        _availability_lost(
+            ToolResult.failure("x", meta={"reason_code": "sandbox_execution_unavailable"})
+        )
+        is False
+    )
+    assert _availability_lost(ToolResult.failure("x", meta={"execution_started": False})) is False
