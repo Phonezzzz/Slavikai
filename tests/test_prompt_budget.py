@@ -226,6 +226,22 @@ def test_message_chars_counts_tool_calls_json() -> None:
     assert message_chars(msg) == len(json.dumps(msg.tool_calls, ensure_ascii=False))
 
 
+def test_non_str_content_raises_value_error() -> None:
+    """Невалидный вход — исключение, а не молчаливый подсчёт 0.
+
+    В репозитории пути с content=None нет (LLMMessage.content: str,
+    HTTP-валидатор отклоняет не-str, _assistant_message принимает
+    text: str), но защита явная: будущий вызов из tool loop получит
+    понятный ValueError вместо TypeError/AttributeError, а проба в
+    routing его гасит и не ломает ответ (см. тест ниже про сбой пробы).
+    """
+    bad = LLMMessage(role="assistant", content=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        message_chars(bad)
+    with pytest.raises(ValueError):
+        split_history_chars([bad])
+
+
 def test_tool_schemas_measured_from_serialized_provider_dicts(
     realistic_tools: list[ToolSpec],
 ) -> None:

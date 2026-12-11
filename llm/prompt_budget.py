@@ -208,7 +208,19 @@ def message_chars(message: LLMMessage) -> int:
     JSON в ``to_provider_dict``) + ``reasoning_content``, если есть.
     ``responses_items`` (stateless Responses context, только для native
     tool loop) не учитываются: это не chat-сообщения.
+
+    ``content`` по типу — ``str`` (``shared/models.py``: ``LLMMessage``
+    объявляет его non-Optional, а HTTP-валидатор
+    ``server/http/common/chat_request.py`` отклоняет не-``str`` content
+    из истории клиента); не-``str`` здесь — ошибка вызывающего кода,
+    поэтому это ``ValueError``, а не молчаливый подсчёт 0: измерение
+    бюджета не должно занижать размер промпта.
+
+    Raises:
+        ValueError: ``message.content`` — не ``str``.
     """
+    if not isinstance(message.content, str):
+        raise ValueError("LLMMessage.content должен быть str")
     total = len(message.content)
     if message.tool_calls is not None:
         total += len(json.dumps(message.tool_calls, ensure_ascii=False))
