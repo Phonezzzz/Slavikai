@@ -762,6 +762,9 @@ class AutoPresetRunner:
                     capture_binding=frame.capture_binding,
                 )
                 # already known before the loop: see above
+            # Auto Run does not pass on_before_generate/prompt_budget_chars: this
+            # loop is outside the prompt-budget seam scope (see the Intelligence
+            # roadmap); no budget samples are recorded here.
             loop_result = AgentToolLoop(
                 **run_budget.loop_kwargs(started_monotonic=started_monotonic)
             ).run(
