@@ -1428,11 +1428,12 @@ def test_read_lines_kills_tree_on_overlong_line(
 
     monkeypatch.setattr("host_bridge.cul_mcp._MAX_REPLY_LINE_CHARS", 10)
     backend = CulMcpBackend(config)
-    backend._proc = SimpleNamespace(stdout=io.StringIO("x" * 11 + "\n" + "ok\n"))  # type: ignore[assignment]
-    killed: list[bool] = []
-    monkeypatch.setattr(backend, "_kill_tree", lambda expected=None: killed.append(True))
+    proc = SimpleNamespace(stdout=io.StringIO("x" * 11 + "\n" + "ok\n"))
+    backend._proc = proc  # type: ignore[assignment]
+    killed: list[object] = []
+    monkeypatch.setattr(backend, "_kill_tree", lambda expected=None: killed.append(expected))
     backend._read_lines()
-    assert killed == [True]
+    assert killed == [proc]
     queued: list[object] = []
     while not backend._lines.empty():
         queued.append(backend._lines.get_nowait())
@@ -1470,6 +1471,53 @@ class _CapturingThread(threading.Thread):
             super().run()
         except BaseException as exc:  # noqa: BLE001 - observing, not handling
             self.error = exc
+
+
+def test_stale_kill_request_does_not_claim_replaced_process(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = CulMcpBackend(config)
+    old_proc = object()
+    replacement = mock.Mock()
+    replacement.pid = 12345
+    replacement.poll.return_value = 0
+    replacement.wait.return_value = 0
+    backend._proc = old_proc  # type: ignore[assignment]
+    monkeypatch.setattr(backend, "_group_alive", lambda pgid: False)
+
+    at_claim = threading.Event()
+    allow_claim = threading.Event()
+    original_kill = backend._kill_tree
+
+    def gated_kill(expected: object | None = None) -> bool:
+        at_claim.set()
+        assert allow_claim.wait(timeout=10.0)
+        if expected is None:
+            return original_kill()
+        return original_kill(expected=expected)
+
+    monkeypatch.setattr(backend, "_kill_tree", gated_kill)
+    worker = _CapturingThread(target=backend._kill_tree_if_current, args=(old_proc,), daemon=True)
+    worker.start()
+    try:
+        assert at_claim.wait(timeout=10.0)
+        with backend._state_lock:
+            backend._proc = replacement
+    finally:
+        allow_claim.set()
+        worker.join(timeout=10.0)
+
+    assert not worker.is_alive()
+    assert worker.error is None
+    assert backend._proc is replacement
+    assert not backend.stopped
+
+
+def test_stale_kill_request_without_process_does_not_stop_backend(config: DesktopConfig) -> None:
+    backend = CulMcpBackend(config)
+    backend._kill_tree_if_current(object())
+    assert backend._proc is None
+    assert not backend.stopped
 
 
 def test_read_lines_overlong_line_does_not_self_join(
@@ -1736,11 +1784,12 @@ def test_read_lines_kills_tree_when_total_queue_budget_exceeded(
 
     monkeypatch.setattr("host_bridge.cul_mcp._MAX_QUEUE_BYTES", 16)
     backend = CulMcpBackend(config)
-    backend._proc = SimpleNamespace(stdout=io.StringIO("012345678\n" * 5))  # type: ignore[assignment]
-    killed: list[bool] = []
-    monkeypatch.setattr(backend, "_kill_tree", lambda expected=None: killed.append(True))
+    proc = SimpleNamespace(stdout=io.StringIO("012345678\n" * 5))
+    backend._proc = proc  # type: ignore[assignment]
+    killed: list[object] = []
+    monkeypatch.setattr(backend, "_kill_tree", lambda expected=None: killed.append(expected))
     backend._read_lines()
-    assert killed == [True]
+    assert killed == [proc]
     queued: list[object] = []
     while not backend._lines.empty():
         queued.append(backend._lines.get_nowait())

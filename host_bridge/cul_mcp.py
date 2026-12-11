@@ -804,11 +804,9 @@ class CulMcpBackend(DesktopBackend):
         # Claim the kill, or wait for the one already running.
         while True:
             with self._state_lock:
-                if expected is not None and self._proc is not None and self._proc is not expected:
-                    # Stale expectation: the live proc belongs to a
-                    # newer generation — never kill it (Gemini #312
-                    # round 5, medium). The check and the claim share
-                    # this lock section, so no swap can intervene.
+                if expected is not None and self._proc is not expected:
+                    # A stale reader cannot claim a different proc or
+                    # turn a backend with no proc into stopped state.
                     return self._kill_confirmed
                 proc, self._proc = self._proc, None
                 self._stopped = True
@@ -962,7 +960,7 @@ class CulMcpBackend(DesktopBackend):
         and any claim marks the backend stopped, after which spawn
         refuses forever — but the atomic check no longer relies on it.
         """
-        self._kill_tree(proc)
+        self._kill_tree(expected=proc)
 
     def _read_lines(self) -> None:
         """Reader thread: stdout lines -> queue; None marks EOF.
