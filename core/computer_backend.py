@@ -6,8 +6,38 @@ from typing import Protocol, runtime_checkable
 from core.tool_gateway import ToolGateway
 from core.workspace_python_execution import WorkspacePythonOutcome, unavailable_python_execution
 from shared.models import ToolRequest, ToolResult
+from shared.tool_availability import ToolAvailability
 from shared.tool_capture import ToolCaptureContext
 from shared.workspace_binding import WorkspaceBinding
+
+
+@runtime_checkable
+class PythonAvailabilityProbe(Protocol):
+    """Backend that can answer whether Python execution is available now.
+
+    Separate from ``ComputerBackend``: a backend that cannot answer is not
+    assumed healthy, and a test double without the method must not silently
+    publish the tool (E04-T04 negative 3).
+    """
+
+    def python_availability(self) -> ToolAvailability: ...
+
+
+def python_execution_availability(backend: ComputerBackend | None) -> ToolAvailability:
+    """Availability of ``workspace_run`` from the backend that would run it.
+
+    One criterion for listing and calling: a backend that is absent cannot run
+    the script, a probing backend reports its own typed state, and a failure of
+    the probe itself is ``UNKNOWN`` — never availability.
+    """
+    if backend is None:
+        return ToolAvailability.UNAVAILABLE
+    if not isinstance(backend, PythonAvailabilityProbe):
+        return ToolAvailability.UNKNOWN
+    try:
+        return backend.python_availability()
+    except Exception:  # noqa: BLE001 - a failed probe proves nothing (E04-T04)
+        return ToolAvailability.UNKNOWN
 
 
 @runtime_checkable
@@ -55,6 +85,10 @@ class LocalComputerBackend:
     """
 
     gateway: ToolGateway
+
+    def python_availability(self) -> ToolAvailability:
+        """This backend never runs a script, so it never publishes the tool."""
+        return ToolAvailability.UNAVAILABLE
 
     def execute_python(
         self,

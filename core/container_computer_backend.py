@@ -14,6 +14,7 @@ from core.workspace_python_execution import (
 )
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.sandbox_execution import SandboxExecutionUnavailable, sandbox_execution_failure
+from shared.tool_availability import ToolAvailability
 from shared.tool_capture import ToolCaptureContext
 from shared.workspace_binding import WorkspaceBinding
 
@@ -52,6 +53,37 @@ class ContainerComputerBackend:
     python_executor: RootlessPythonExecutor | None = None
     file_gateway: ToolGateway | None = None
 
+    def _python_execution_qualified(self) -> bool:
+        """The shape a Python run requires: qualified engine, image and root.
+
+        One predicate, used by both the listing probe and the dispatch gate, so
+        a published tool and a call can never disagree about the environment.
+        """
+        executor = self.python_executor
+        return (
+            executor is not None
+            and self.runtime == "podman"
+            and self.image == QUALIFIED_PYTHON_IMAGE
+            and self.container_workspace == "/workspace"
+            and self.project_root.absolute() == executor.workspace.root
+        )
+
+    def python_availability(self) -> ToolAvailability:
+        """Whether ``workspace_run`` may be published and would execute now.
+
+        ``UNKNOWN`` is reserved for a probe that cannot answer: the profile
+        check raising anything untyped proves nothing about the environment.
+        """
+        if not self._python_execution_qualified():
+            return ToolAvailability.UNAVAILABLE
+        executor = self.python_executor
+        assert executor is not None  # justified by the qualification above
+        try:
+            available = executor.is_available()
+        except Exception:  # noqa: BLE001 - a failed probe is not availability
+            return ToolAvailability.UNKNOWN
+        return ToolAvailability.AVAILABLE if available else ToolAvailability.UNAVAILABLE
+
     def execute_python(
         self,
         binding: WorkspaceBinding,
@@ -63,13 +95,7 @@ class ContainerComputerBackend:
         already_touched: frozenset[str] = frozenset(),
     ) -> WorkspacePythonOutcome:
         executor = self.python_executor
-        if (
-            executor is None
-            or self.runtime != "podman"
-            or self.image != QUALIFIED_PYTHON_IMAGE
-            or self.container_workspace != "/workspace"
-            or self.project_root.absolute() != executor.workspace.root
-        ):
+        if not self._python_execution_qualified() or executor is None:
             return unavailable_python_execution()
         return executor.execute_python(
             binding,

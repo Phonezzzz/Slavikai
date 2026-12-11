@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final, Literal, cast
 
@@ -18,7 +19,11 @@ from core.approval_policy import ApprovalCategory, ApprovalRequest
 from core.auto_preset import AutoPresetRunner
 from core.browser_service import BrowserProfile
 from core.computer_activity_log import ComputerActivityLog
-from core.computer_backend import ComputerBackend, LocalComputerBackend
+from core.computer_backend import (
+    ComputerBackend,
+    LocalComputerBackend,
+    python_execution_availability,
+)
 from core.container_computer_backend import ContainerComputerBackend
 from core.decision.handler import DecisionHandler
 from core.decision.models import DecisionPacket
@@ -63,6 +68,7 @@ from shared.models import (
     WorkspaceDiffEntry,
 )
 from shared.sandbox import CHATGPT_PLAN_STORAGE
+from shared.tool_availability import ToolAvailability
 from tools.desktop_browser_tool import DesktopBrowserTool
 from tools.desktop_gui_tool import DesktopGuiTool
 from tools.desktop_system_tools import (
@@ -442,6 +448,15 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self._native_tool_qualification = proof
         self.brain = self._build_brain()
 
+    def _workspace_run_availability(self) -> ToolAvailability:
+        """Health of the backend that would run the model's script (E04-T04).
+
+        Evaluated on every listing: no TTL cache, so a backend that loses or
+        regains its qualified profile changes the published list at the next
+        run start instead of serving a stale claim.
+        """
+        return python_execution_availability(self._python_backend)
+
     def _register_tools(self) -> None:
         def register_tool(
             name: str,
@@ -451,6 +466,8 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             capability: ToolCapability | None = None,
             risk_classes: list[str] | None = None,
             execution_targets: set[str] | None = None,
+            model_exposed: bool = True,
+            availability: Callable[[], ToolAvailability] | None = None,
         ) -> None:
             metadata = get_tool_metadata(name)
             # No explicit capability: the tool spec is the authority
@@ -469,6 +486,8 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                 parameters_schema=metadata.parameters_schema,
                 chat_exposed=name in CHAT_EXPOSED_READ_TOOLS,
                 execution_targets=execution_targets,
+                model_exposed=model_exposed,
+                availability=availability,
             )
 
         register_tool(
@@ -588,6 +607,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             enabled=self.tools_enabled.get("workspace_run", True),
             capability="exec",
             risk_classes=["execute"],
+            # E04-T04: the model sees this tool only while the qualified
+            # backend proves it can run a script.
+            availability=self._workspace_run_availability,
         )
         register_tool(
             "workspace_terminal_run",
@@ -595,6 +617,11 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             enabled=self.tools_enabled.get("workspace_run", True),
             capability="exec",
             risk_classes=["execute"],
+            # The one-shot host command path is not qualified: it refuses
+            # every call (tools/terminal_tool.py:138). It stays callable for
+            # the internal LocalComputerBackend lane, but the model must not
+            # see a tool that can only answer "unavailable" (E04-T04).
+            model_exposed=False,
         )
         desktop_open = DesktopOpenTool(self.desktop_security)
         desktop_launcher = DesktopLaunchTool(

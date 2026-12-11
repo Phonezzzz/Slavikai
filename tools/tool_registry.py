@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from core.user_auth import NEEDS_USER_AUTH, UserAuthRequired
 from llm.types import ToolSpec
 from shared.models import JSONValue, ToolCallRecord, ToolRequest, ToolResult
+from shared.tool_availability import ToolAvailability, availability_of
 from shared.tool_capture import ToolCaptureFault
 from shared.workspace_binding import WorkspaceConflict, WorkspaceUnavailable
 from tools.protocols import Tool
@@ -51,6 +52,10 @@ class ToolDescriptor:
     # (materialized from the tool spec at registration). None means the
     # tool is not operation-dispatched: the tool-level capability decides.
     read_only_operations: frozenset[str] | None = None
+    # Live health of the backend behind the tool (E04-T04). None means the
+    # tool has no backend to qualify and is published as before; a probe's
+    # UNKNOWN answer never publishes the tool.
+    availability: Callable[[], ToolAvailability] | None = None
 
 
 CallEffect = Literal["read_only", "state_changing", "unknown"]
@@ -154,6 +159,7 @@ class ToolRegistry:
         confirmed_decision_only: bool = False,
         execution_targets: set[str] | None = None,
         read_only_operations: set[str] | frozenset[str] | None = None,
+        availability: Callable[[], ToolAvailability] | None = None,
     ) -> None:
         if confirmed_decision_only and model_exposed:
             raise ValueError("confirmed_decision_only tool не может быть model_exposed")
@@ -194,6 +200,7 @@ class ToolRegistry:
             confirmed_decision_only=confirmed_decision_only,
             execution_targets=self._normalize_execution_targets(execution_targets),
             read_only_operations=resolved_operations,
+            availability=availability,
         )
         self._logger.info(
             "tool_registered",
@@ -253,6 +260,22 @@ class ToolRegistry:
             operation=args.get("operation"),
         )
 
+    def _published(self, descriptor: ToolDescriptor) -> bool:
+        """Whether this tool may be listed for the model right now.
+
+        The user's ``enabled`` flag and the run policy decide first; health
+        only ever removes a tool. A probe that fails or answers ``UNKNOWN``
+        removes it (E04-T04 negative 3): an unproven backend is not a
+        capability the model may plan on.
+        """
+        if descriptor.availability is None:
+            return True
+        try:
+            return availability_of(descriptor.availability()).publishes
+        except Exception:  # noqa: BLE001 - a failed probe proves nothing
+            self._logger.warning("tool_availability_probe_failed", extra={"tool": descriptor.name})
+            return False
+
     def list_tool_specs(self, *, policy: RunPolicy | None = None) -> list[ToolSpec]:
         """Tools the model may see in this run.
 
@@ -291,6 +314,7 @@ class ToolRegistry:
                         descriptor.name, descriptor.capability, policy=policy
                     )
                     is None
+                    and self._published(descriptor)
                 )
             ]
         return [
@@ -304,6 +328,7 @@ class ToolRegistry:
                 descriptor.enabled
                 and descriptor.model_exposed
                 and "sandbox" in descriptor.execution_targets
+                and self._published(descriptor)
             )
         ]
 
