@@ -2,8 +2,8 @@
 
 **Владелец:** разработчик, назначенный на Interaction Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §2.
-**Состояние факта:** снимок состояния 2026-12-10; актуальная база `main` `c84c7741` (коммит от
-2026-12-11); факты ниже привязаны к ней. Прежний снимок `71a91ede` — исторический baseline,
+**Состояние факта:** снимок состояния 2026-12-11; актуальная база `main` `8f656bc1` (коммит от
+2026-12-11); факты ниже привязаны к ней. Прежний снимок `c84c7741` — исторический baseline,
 текущей базой не является.
 Актуальные PR, checks и merge SHA — только в GitHub.
 
@@ -38,14 +38,21 @@
 upstream-first session-split и explicit close; C2 — fail-closed для недоступных гарантий;
 S — STOP/TTL; R — гонки `cul_mcp`.
 
+**Слито.** O — observe: PR #314, `main` `44a5d4d2` (claim `runtime.desktop.observe` +
+negative controls). C2 — fail-closed для недоступных гарантий: PR #321, `main` `b8be0b44`
+(visual-only `click_at` без PD-002 scope; claim `runtime.desktop.control`). R — гонки
+`cul_mcp`: PR #312, `main` `8f656bc1` (generation-identity reader/stderr, a11y probe,
+bool `window_id`). Осталось: C1 (blocked — upstream CUL session-split) и S (blocked —
+решение TD по TTL).
+
 **Открытые блокеры.** Не объявлять сделанным:
 
 - после TTL повторный STOP отдаёт `stopped: true` при возможно живом CUL
   (`host_bridge/desktop.py:2399–2428`) — security-critical;
-- session-split в коде отсутствует, control-маршрут не fail-closed;
+- session-split в коде отсутствует (C1 — blocked, upstream CUL session-split); fail-closed
+  для недоступных гарантий закрыт срезом C2 (PR #321, `main` `b8be0b44`);
 - pixel isolation не доказана — Gate 3 открыт;
-- A14 live не выполнен — Gate 4 открыт;
-- гонки `cul_mcp` (`_a11y_bus_address_for`, identity в reader/stderr) и bool `window_id`.
+- A14 live не выполнен — Gate 4 открыт.
 
 TTL для неподтверждённого kill и idle backend — запрос к TD (issue #225, комментарий
 `7500761541`); решение не принято.
@@ -113,10 +120,10 @@ Browser profile/lease — принятый контракт K-6. Регресс�
 
 Порядок — намеренный, не очередь.
 
-1. E03-T10: открыты срезы O / C1 / C2 / S / R и вопрос TTL — самый старый блокер; закрыть до
-   расширения Desktop. Остаток: недоказанная изоляция кадра (Gate 3), живой A14 (Gate 4),
-   ложный `stopped: true` после TTL, отсутствие session-split с fail-closed, гонки `cul_mcp`
-   и bool `window_id`; TTL — открытый вопрос к TD (issue #225, комментарий `7500761541`).
+1. E03-T10: слиты срезы O / C2 / R (PR #314 / #321 / #312); открыты C1 / S и вопрос TTL —
+   самый старый блокер; закрыть до расширения Desktop. Остаток: недоказанная изоляция
+   кадра (Gate 3), живой A14 (Gate 4), ложный `stopped: true` после TTL, отсутствие
+   session-split (C1); TTL — открытый вопрос к TD (issue #225, комментарий `7500761541`).
 2. Доставка результатов — пользовательская ценность без зависимости от E03.
 3. Identity/principal проверки — до допуска members.
 4. E06 после coverage parity по режимам; E03-T11 — после T10 либо offline по Q4.
