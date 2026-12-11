@@ -1,0 +1,358 @@
+"""Чистое измерение полного бюджета prompt (Intelligence Engine, Slice 1).
+
+Назначение
+---------
+Одна чистая функция, которая отвечает на вопрос «сколько символов мы
+собираемся отправить модели в этом вызове, и влезает ли это в бюджет?».
+
+Пять компонентов — это ровно то, что уходит провайдеру в одном вызове
+``brain.generate*``: системный prompt, слоты памяти, история, схемы
+инструментов и резерв под ответ. Сегодня полного бюджета нет нигде:
+``ContextBudgetConfig`` (``config/memory_config.py``) ограничивает только
+слоты памяти (``total_chars=12000``), а system/history/tools/output_reserve
+вообще никем не считаются.
+
+Единица измерения: CHARS, НЕ ТОКЕНЫ.
+-------------------------------
+В репозитории нет проверенного счётчика токенов для prompt:
+``tiktoken`` отсутствует в зависимостях; ``tokenizers`` есть только как
+транзитивная зависимость эмбеддингов, не счётчик chat-prompt;
+``llm/usage.py`` только парсит provider-reported токены ПОСЛЕ вызова.
+Поэтому все поля — в символах, а отчёт явно несёт ``unit="chars"``,
+чтобы chars никогда молча не прочитали как токены.
+
+Почему превышение — это данные, а не исключение
+----------------------------------------------
+1. Превышение бюджета — ожидаемое, предсказуемое состояние, а не
+   ошибка программиста.
+2. Функция вызывается в горячем цикле (каждая итерация tool loop);
+   исключение заставило бы каждый call site оборачиваться в
+   try/except ради штатной ветки.
+3. Это конвенция соседнего кода: ``_token_admission_error`` в
+   ``core/tool_loop.py`` возвращает код-строку, а не бросает исключение;
+   ``parse_reported_usage`` в ``llm/usage.py`` возвращает ``None`` при
+   неизвестных данных. Admission — это данные.
+4. Решение о политике (log / stop / compact / truncate) принимает
+   ВЫЗЫВАЮЩАЯ сторона. Этот модуль политику не определяет и сам
+   ничего не обрезает, не компактит и не выбрасывает.
+   Исключение — только для невалидного входа (отрицательные значения,
+   ``budget_chars <= 0``): это ошибка вызывающего кода.
+
+Откуда брать budget_chars (источник бюджета модели)
+---------------------------------------------------
+В репозитории СЕЙЧАС НЕТ достоверного источника лимита контекста модели:
+- ``ModelConfig.max_tokens`` (``llm/types.py``) — опциональный лимит
+  OUTPUT-токенов, по умолчанию ``None``; это не бюджет входного
+  контекста и не в тех единицах (токены, не chars);
+- ``config/model_store.py`` / ``config/settings.py`` не содержат
+  context window ни для одной модели;
+- ``RunBudget.max_model_tokens`` — кумулятивный cap на СУММУ reported
+  токенов за весь run, а не per-request бюджет prompt.
+Поэтому ``budget_chars`` — обязательный явный аргумент, без default
+и без fallback: молчаливый fallback на неверное значение хуже
+отсутствия значения. Введение источника (например, опциональное поле
+каталога моделей) — отдельное решение TD по контракту K-13, вне
+Slice 1. До него измерение работает в режиме "measure-only": проба
+в ``core/agent_routing.py`` считает компоненты и total, но вердикт
+``over_budget`` не выносит (``budget_chars`` неизвестен).
+
+Точка измерения
+---------------
+Проба первой итерации chat-пути — ``core/agent_routing.py``
+(``_run_chat_response`` / ``_run_chat_response_stream``), после сборки
+``messages_with_context`` и до вызова tool loop / ``brain.generate``.
+Для итераций 2..N внутри tool loop нужен seam ``on_before_generate``
+в ``core/tool_loop.py`` (владелец — Execution); см.
+``docs/roadmaps/intelligence-memory-inventory.md``.
+
+Стиль: как в соседних модулях (``llm/usage.py``,
+``config/memory_config.py``): ``from __future__ import annotations``,
+frozen dataclasses, typing, docstring на русском.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from llm.types import ToolSpec
+from shared.models import JSONValue, LLMMessage
+
+#: Единица измерения этого модуля. Единственное допустимое значение —
+#: символы. Токенов здесь нет: проверенного счётчика токенов в репозитории
+#: нет (см. модуль docstring).
+BudgetUnit = Literal["chars"]
+
+#: Маркер слота памяти в сериализованном контексте. Формат задаёт
+#: ``core/agent_memory.py::_build_context_messages``:
+#: ``f"[[SLOT:{name}]]\\n{text}\\n[[/SLOT]]"``, слоты склеены ``"\\n\\n"``.
+SLOT_PREFIX = "[[SLOT:"
+
+
+@dataclass(frozen=True)
+class PromptBudgetComponents:
+    """Пять компонентов одного вызова модели, в символах (chars).
+
+    Все поля — уже сериализованные размеры, т.е. длина того, что реально
+    уйдёт провайдеру, включая служебные маркеры и разделители.
+    """
+
+    system_chars: int = 0
+    memory_slots_chars: int = 0
+    history_chars: int = 0
+    tool_schemas_chars: int = 0
+    output_reserve_chars: int = 0
+
+    def total_chars(self) -> int:
+        """Сумма всех пяти компонентов."""
+        return (
+            self.system_chars
+            + self.memory_slots_chars
+            + self.history_chars
+            + self.tool_schemas_chars
+            + self.output_reserve_chars
+        )
+
+
+@dataclass(frozen=True)
+class PromptBudgetReport:
+    """Результат измерения полного бюджета prompt. Только данные.
+
+    ``over_budget=True`` — это ЯВНЫЙ сигнал о превышении, а не ошибка:
+    вызывающая сторона решает, что делать (залогировать, остановить
+    итерацию, запросить compaction). Модуль сам ничего не обрезает.
+    """
+
+    components: PromptBudgetComponents
+    budget_chars: int
+    total_chars: int
+    remaining_chars: int
+    over_budget: bool
+    over_by_chars: int
+    unit: BudgetUnit = "chars"
+
+    def breakdown(self) -> dict[str, int]:
+        """Разбивка по компонентам (+ итог) для логов/tracer."""
+        return {
+            "system_chars": self.components.system_chars,
+            "memory_slots_chars": self.components.memory_slots_chars,
+            "history_chars": self.components.history_chars,
+            "tool_schemas_chars": self.components.tool_schemas_chars,
+            "output_reserve_chars": self.components.output_reserve_chars,
+            "total_chars": self.total_chars,
+            "budget_chars": self.budget_chars,
+        }
+
+
+def measure_prompt_budget(
+    components: PromptBudgetComponents,
+    budget_chars: int,
+) -> PromptBudgetReport:
+    """Чистая функция: посчитать полный бюджет prompt.
+
+    Args:
+        components: пять компонентов в символах (см. PromptBudgetComponents).
+        budget_chars: бюджет модели в символах. Обязательный явный аргумент;
+            достоверного источника лимита контекста модели в репозитории
+            сейчас нет (см. модуль docstring) — fallback запрещён.
+
+    Returns:
+        PromptBudgetReport с суммой, остатком, флагом превышения и
+        разбивкой. При превышении возвращается отчёт с
+        ``over_budget=True`` и ``over_by_chars > 0``; исключение НЕ
+        бросается — это штатный исход, а не ошибка.
+
+    Raises:
+        ValueError: отрицательный компонент или ``budget_chars <= 0``.
+            Это ошибка вызывающего кода, а не состояние бюджета.
+    """
+    _validate_components(components)
+    if isinstance(budget_chars, bool) or not isinstance(budget_chars, int):
+        raise ValueError("budget_chars должен быть int")
+    if budget_chars <= 0:
+        raise ValueError("budget_chars должен быть положительным")
+
+    total = components.total_chars()
+    remaining = budget_chars - total
+    over_by = max(0, total - budget_chars)
+    return PromptBudgetReport(
+        components=components,
+        budget_chars=budget_chars,
+        total_chars=total,
+        remaining_chars=remaining,
+        over_budget=total > budget_chars,
+        over_by_chars=over_by,
+    )
+
+
+def _validate_components(components: PromptBudgetComponents) -> None:
+    for name, value in (
+        ("system_chars", components.system_chars),
+        ("memory_slots_chars", components.memory_slots_chars),
+        ("history_chars", components.history_chars),
+        ("tool_schemas_chars", components.tool_schemas_chars),
+        ("output_reserve_chars", components.output_reserve_chars),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} должен быть int")
+        if value < 0:
+            raise ValueError(f"{name} не должен быть отрицательным")
+
+
+def message_chars(message: LLMMessage) -> int:
+    """Длина одного сообщения в том виде, как оно уйдёт провайдеру.
+
+    Считается ``content`` + сериализованные ``tool_calls`` (уходят как
+    JSON в ``to_provider_dict``) + ``reasoning_content``, если есть.
+    ``responses_items`` (stateless Responses context, только для native
+    tool loop) не учитываются: это не chat-сообщения.
+    """
+    total = len(message.content)
+    if message.tool_calls is not None:
+        total += len(json.dumps(message.tool_calls, ensure_ascii=False))
+    if message.reasoning_content is not None:
+        total += len(message.reasoning_content)
+    return total
+
+
+def split_history_chars(messages: Sequence[LLMMessage]) -> PromptBudgetComponents:
+    """Разложить готовый ``history`` на system / memory_slots / history.
+
+    Используется в точке измерения, где исходное разделение уже потеряно,
+    а есть только финальный список сообщений. Эвристика опирается на
+    реальный формат ``_build_context_messages``: системное сообщение
+    слотов памяти — единственное системное сообщение, чей ``content``
+    начинается с ``[[SLOT:`` (все слоты склеены в одно сообщение через
+    ``"\\n\\n"``). Остальные system-сообщения — это system из истории
+    клиента, policy-инструкции и web-search инструкция (они добавляются
+    в ``core/agent_routing.py`` после слотов); остальные роли — история
+    диалога. System prompt модели (``ModelConfig.system_prompt``) в
+    списке отсутствует — Brain инжектит его сам при генерации, поэтому
+    его длина добавляется вызывающей стороной отдельно
+    (см. ``probe_request_chars``).
+
+    Возвращает компоненты с ``tool_schemas_chars=0`` и
+    ``output_reserve_chars=0``: схемы инструментов и резерв измеряются
+    отдельно (см. ``tool_schemas_chars``) и добавляются вызывающей
+    стороной через ``dataclasses.replace``.
+    """
+    system_chars = 0
+    memory_slots_chars = 0
+    history_chars = 0
+    for message in messages:
+        size = message_chars(message)
+        if message.role == "system" and message.content.startswith(SLOT_PREFIX):
+            memory_slots_chars += size
+        elif message.role == "system":
+            system_chars += size
+        else:
+            history_chars += size
+    return PromptBudgetComponents(
+        system_chars=system_chars,
+        memory_slots_chars=memory_slots_chars,
+        history_chars=history_chars,
+    )
+
+
+def _default_tool_spec_to_provider_dict(tool: ToolSpec) -> dict[str, JSONValue]:
+    """Каноническая OpenAI-function сериализация ToolSpec.
+
+    Та же форма, что ``_tool_spec_to_provider_dict`` в
+    ``llm/deepseek_brain.py`` (и аналоги в других ``*_brain.py``).
+    Сериализаторы у brain'ов различаются; до появления единого
+    сериализатора (контракт K-13, вне Slice 1) вызывающая сторона может
+    передать сериализатор конкретного brain'а.
+    """
+    parameters: dict[str, JSONValue] = tool.parameters_schema or {
+        "type": "object",
+        "properties": {},
+    }
+    return {
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": parameters,
+        },
+    }
+
+
+def tool_schemas_chars(
+    tools: Sequence[ToolSpec] | None,
+    serialize: Callable[[ToolSpec], dict[str, JSONValue]] | None = None,
+) -> int:
+    """Суммарная длина JSON-сериализации схем инструментов.
+
+    Измеряется ровно то, что уйдёт провайдеру: ``json.dumps`` с
+    ``ensure_ascii=False`` от provider-dict каждой схемы. ``tools=None``
+    (вызов без инструментов) даёт 0.
+    """
+    if not tools:
+        return 0
+    to_provider_dict = serialize or _default_tool_spec_to_provider_dict
+    return sum(len(json.dumps(to_provider_dict(tool), ensure_ascii=False)) for tool in tools)
+
+
+def probe_request_chars(
+    messages: Sequence[LLMMessage],
+    tools: Sequence[ToolSpec] | None,
+    *,
+    system_prompt_chars: int = 0,
+    serialize_tool: Callable[[ToolSpec], dict[str, JSONValue]] | None = None,
+) -> PromptBudgetComponents:
+    """Измерить входные компоненты одного вызова модели (measure-only).
+
+    Собирает system / memory_slots / history из готового списка сообщений
+    и добавляет схемы инструментов. ``system_prompt_chars`` — длина
+    system prompt модели (``ModelConfig.system_prompt`` плюс
+    ``THINKING_PROMPT``, если включён): Brain инжектит его сам, в списке
+    сообщений его нет, поэтому вызывающая сторона передаёт длину явно.
+    ``output_reserve_chars`` остаётся 0: резерв нельзя вывести из
+    ``ModelConfig.max_tokens`` (это токены output, а не chars;
+    проверенного пересчёта токены→chars нет).
+
+    Raises:
+        ValueError: отрицательный ``system_prompt_chars``.
+    """
+    if isinstance(system_prompt_chars, bool) or not isinstance(system_prompt_chars, int):
+        raise ValueError("system_prompt_chars должен быть int")
+    if system_prompt_chars < 0:
+        raise ValueError("system_prompt_chars не должен быть отрицательным")
+    components = split_history_chars(messages)
+    return replace(
+        components,
+        system_chars=components.system_chars + system_prompt_chars,
+        tool_schemas_chars=tool_schemas_chars(tools, serialize_tool),
+    )
+
+
+def measure_request_budget(
+    messages: Sequence[LLMMessage],
+    tools: Sequence[ToolSpec] | None,
+    *,
+    budget_chars: int,
+    output_reserve_chars: int,
+    system_prompt_chars: int = 0,
+    serialize_tool: Callable[[ToolSpec], dict[str, JSONValue]] | None = None,
+) -> PromptBudgetReport:
+    """Удобная обёртка для точки измерения в ``core/tool_loop.py``.
+
+    Собирает все пять компонентов из реальных ``history``/``tools`` одного
+    вызова и считает отчёт. ``output_reserve_chars`` — явный аргумент:
+    его НЕЛЬЗЯ вывести из ``ModelConfig.max_tokens`` (это токены output,
+    а не chars; проверенного пересчёта токены→chars нет).
+    ``system_prompt_chars`` — длина system prompt модели, которого нет
+    в списке сообщений (см. ``probe_request_chars``).
+    """
+    components = replace(
+        probe_request_chars(
+            messages,
+            tools,
+            system_prompt_chars=system_prompt_chars,
+            serialize_tool=serialize_tool,
+        ),
+        output_reserve_chars=output_reserve_chars,
+    )
+    return measure_prompt_budget(components, budget_chars)

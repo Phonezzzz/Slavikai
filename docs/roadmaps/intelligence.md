@@ -24,7 +24,10 @@ merge SHA — только в GitHub.
 
 **Объём.**
 1. Инвентаризация текущих путей чтения и записи памяти (E07-T01-подобная работа): кто пишет,
-   кто читает, какая граница владения у каждого хранилища.
+   кто читает, какая граница владения у каждого хранилища. Выполнено в Slice 1:
+   [`intelligence-memory-inventory.md`](intelligence-memory-inventory.md) (база `main` `c0aa657`),
+   модуль измерения полного бюджета prompt — `llm/prompt_budget.py`, проба первой итерации
+   chat-пути — `core/agent_routing.py` (`prompt_budget_probe`, measure-only).
 2. Решение по promotion authority: без явного approve авто-промоушен запрещён (K-8).
 3. Сведение хранилищ либо явное обоснование, почему их несколько; vector index остаётся
    rebuildable derived.
@@ -52,7 +55,10 @@ loops нет.
 
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py`;
-- формат RunState/checkpoint.
+- формат RunState/checkpoint;
+- проба бюджета на каждой итерации tool loop — hook `on_before_generate` в
+  `core/tool_loop.py` (см. `intelligence-memory-inventory.md` §6); Slice 1 покрывает
+  пробой только первую итерацию chat-пути.
 
 **Приёмка.** Один настоящий Ask, один длинный tool loop и restart после сжатия сохраняют
 обязательные факты; сжатие не теряет approvals и открытые postconditions; prompt укладывается в
