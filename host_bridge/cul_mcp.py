@@ -1999,11 +1999,13 @@ class CulMcpBackend(DesktopBackend):
     def _a11y_bus_address_for(self, token: CancelToken | None) -> str | None:
         """Address of the AT-SPI bus (``org.a11y.Bus.GetAddress``), cached.
 
-        Best-effort: None on any failure (the caller —
-        ``_enrich_password_roles`` — then reports the tree unverified
-        and ``get_app_state`` refuses it, rather than trusting the
-        reported role names). A failed lookup is NOT retried: the
-        backend lives for one run, and a fresh run re-tries.
+        Best-effort: None on any failure when no address is cached
+        (the caller — ``_enrich_password_roles`` — then reports the
+        tree unverified and ``get_app_state`` refuses it, rather than
+        trusting the reported role names). A failed lookup is NOT
+        retried: the backend lives for one run, and a fresh run
+        re-tries. A failed probe returns the cached address when a
+        parallel probe already retrieved one.
         """
         with self._state_lock:
             if self._a11y_bus_address_tried:
@@ -2065,6 +2067,14 @@ class CulMcpBackend(DesktopBackend):
                 if address is not None or self._a11y_bus_address is None:
                     self._a11y_bus_address = address
                 self._a11y_bus_address_tried = True
+                # Gemini review round 2 on PR #312 (036a6ff5): return
+                # the cached value, not the local probe result — a
+                # failing concurrent probe must not report None to its
+                # caller when a parallel probe already cached a good
+                # address (false password_role_unverified for that one
+                # request). A failure with nothing cached still
+                # returns None.
+                address = self._a11y_bus_address
         return address
 
     def _atspi_role(self, address: str, object_ref: str, token: CancelToken | None) -> int | None:

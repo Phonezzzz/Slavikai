@@ -1286,7 +1286,10 @@ def test_a11y_bus_address_late_failing_probe_keeps_cached_address(
     for thread in threads:
         thread.join(timeout=10.0)
     assert not any(thread.is_alive() for thread in threads)
-    assert results == {"winner": good, "loser": None}
+    # Gemini review round 2 on PR #312 (036a6ff5): the failing
+    # caller returns the cached address too, not its local None —
+    # the parallel success already proved the bus reachable.
+    assert results == {"winner": good, "loser": good}
     assert backend._a11y_bus_address == good
     assert backend._a11y_bus_address_tried is True
     assert backend._a11y_bus_address_for(None) == good
