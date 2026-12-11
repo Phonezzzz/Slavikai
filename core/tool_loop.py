@@ -349,6 +349,7 @@ class AgentToolLoop:
                     iterations=iteration,
                 )
 
+            requalified = False
             for call_index, tool_call in enumerate(result.tool_calls):
                 if cancellation_requested(cancellation_token):
                     return AgentToolLoopResult(
@@ -466,9 +467,12 @@ class AgentToolLoop:
                 if tool_specs_provider is not None and _availability_lost(tool_result):
                     # E04-T04: a proven runtime loss re-qualifies the list for
                     # the next model request instead of advertising a tool that
-                    # just refused to execute.
+                    # just refused to execute. The allowlist stays as it was for
+                    # the batch the model already emitted: the remaining calls
+                    # of this response were generated against it and stay
+                    # fail-closed at the gateway and in the handler.
                     tools = tool_specs_provider()
-                    allowed_tool_names = {tool.name for tool in tools}
+                    requalified = True
                 history.append(
                     LLMMessage(
                         role="tool",
@@ -506,6 +510,10 @@ class AgentToolLoop:
                         iterations=iteration,
                         cancelled=True,
                     )
+            if requalified:
+                # The refreshed list governs the NEXT model request; every call
+                # of the batch that produced the loss was already dispatched.
+                allowed_tool_names = {tool.name for tool in tools}
 
         message = f"Цикл инструментов превысил лимит: {maximum} итераций."
         return AgentToolLoopResult(

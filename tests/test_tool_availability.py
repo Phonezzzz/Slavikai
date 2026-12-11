@@ -470,3 +470,75 @@ def test_runtime_loss_requalifies_the_list_for_the_next_model_request() -> None:
         is False
     )
     assert _availability_lost(ToolResult.failure("x", meta={"execution_started": False})) is False
+
+
+def test_loss_in_a_batch_does_not_reject_the_rest_of_the_batch() -> None:
+    """Codex P2: refresh the list, not the allowlist of the current batch.
+
+    Both calls came from one model response. Shrinking the allowlist inside
+    the batch would answer the second call with MODEL_TOOL_NOT_EXPOSED and
+    abort the run as a policy denial instead of letting the model adapt.
+    """
+    from core.approval_policy import ApprovalContext
+    from core.tool_gateway import ToolGateway
+    from core.tool_loop import AgentToolLoop
+
+    seen: list[list[str]] = []
+    dispatched: list[str] = []
+    health = {"state": ToolAvailability.AVAILABLE}
+
+    def handler(request: ToolRequest) -> ToolResult:
+        dispatched.append(str(request.args.get("path", "")))
+        health["state"] = ToolAvailability.UNAVAILABLE
+        return ToolResult.failure(
+            "Запуск недоступен",
+            meta={"reason_code": "sandbox_execution_unavailable", "execution_started": False},
+        )
+
+    registry = ToolRegistry()
+    registry.register(
+        "workspace_run",
+        handler,
+        enabled=True,
+        capability="exec",
+        availability=lambda: health["state"],
+    )
+    policy = RunPolicy(mode="auto", execution_target="sandbox")
+    gateway = ToolGateway(registry, approval_context=ApprovalContext(False, "s1", set()))
+
+    class _BatchBrain(Brain):
+        supports_native_tools = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(
+            self,
+            messages: list[LLMMessage],
+            config: ModelConfig | None = None,
+            tools: list[object] | None = None,
+        ) -> LLMResult:
+            seen.append([getattr(spec, "name", "") for spec in tools or []])
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="run both",
+                    tool_calls=[
+                        ToolCall(id="run-1", name="workspace_run", arguments={"path": "a.py"}),
+                        ToolCall(id="run-2", name="workspace_run", arguments={"path": "b.py"}),
+                    ],
+                )
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+    result = AgentToolLoop(max_iterations=3).run(
+        brain=_BatchBrain(),
+        gateway=gateway,
+        messages=[LLMMessage(role="user", content="go")],
+        tools=registry.list_tool_specs(policy=policy),
+        tool_specs_provider=lambda: registry.list_tool_specs(policy=policy),
+    )
+
+    assert dispatched == ["a.py", "b.py"]
+    assert result.error is None
+    assert "workspace_run" not in seen[-1]
