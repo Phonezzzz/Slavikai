@@ -8371,6 +8371,62 @@ def test_observe_screenshot_refuses_static_overlap(
     assert any(entry[0] == "get_app_state" for entry in fake.calls)
 
 
+def test_observe_screenshot_refusal_is_load_bearing(
+    service: HostDesktopService,
+    fake: FakeBackend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Negative control for test_observe_screenshot_refuses_static_overlap
+    # (E03-T10 slice O): the refusal test must pass BECAUSE of the shared
+    # two-sided criterion in _windowed_frame_refusal, not for an incidental
+    # reason. With the refusal disabled the same overlapping fixture
+    # publishes the frame — so the refusal test would fail if the
+    # mechanism were removed.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 200, "y": 200, "width": 500, "height": 400},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    monkeypatch.setattr("host_bridge.desktop._windowed_frame_refusal", lambda *args, **kwargs: None)
+    observed = _call(
+        service,
+        "host.desktop.observe",
+        {"window_id": 1, "include_screenshot": True},
+    )
+    assert observed["screenshot"] is not None
+    assert observed["screenshot"]["screenshot_id"]
+    shots_dir = tmp_path / "shots"
+    assert shots_dir.exists() and any(shots_dir.iterdir())
+
+
+def test_observe_emits_no_control_effect(service: HostDesktopService, fake: FakeBackend) -> None:
+    # Slice O invariant: observe is a read-only surface — it must never
+    # dispatch a control operation on the backend (and it records no
+    # effect: BridgeEffectRecorder publishes effects for control kinds
+    # only, audit section 4.5).
+    _call(
+        service,
+        "host.desktop.observe",
+        {"window_id": 1, "include_screenshot": True},
+    )
+    control_calls = {
+        "activate_window",
+        "click_at",
+        "click_element",
+        "press_key",
+        "set_value",
+        "type_text_focused",
+    }
+    assert not any(entry[0] in control_calls for entry in fake.calls)
+
+
 def test_observe_screenshot_publishes_disjoint_windows(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
