@@ -194,6 +194,9 @@ class AgentToolLoop:
         executed: list[ExecutedToolCall] = []
         final_text = ""
         allowed_tool_names = {tool.name for tool in tools}
+        # The catalog a restored batch was generated with; it stays the batch
+        # allowlist for the batch it belongs to (E04-T04).
+        restored_tools: list[ToolSpec] | None = None
 
         if continuation is not None:
             continuation = deepcopy(continuation)
@@ -207,6 +210,7 @@ class AgentToolLoop:
             # is the list the pending batch was generated with, so it is the
             # allowlist for that batch only (E04-T04). Generation after the
             # batch uses the fresh list.
+            restored_tools = continuation.tools
             allowed_tool_names = {tool.name for tool in continuation.tools}
         first_iteration = continuation.iteration if continuation is not None else 1
         maximum = (
@@ -358,7 +362,9 @@ class AgentToolLoop:
             # The batch the model just emitted was generated against this list.
             # A later pause must record THIS list, not a mid-batch refresh, or
             # its remaining calls would be rejected after approval (E04-T04).
-            batch_tools = tools
+            # A restored batch keeps the catalog it was generated with, even
+            # when it pauses again.
+            batch_tools = restored_tools if restored_tools is not None else tools
             for call_index, tool_call in enumerate(result.tool_calls):
                 if cancellation_requested(cancellation_token):
                     return AgentToolLoopResult(
@@ -522,6 +528,7 @@ class AgentToolLoop:
             # this run published, including any re-qualification after a proven
             # loss. A restored batch kept its own allowlist above (E04-T04).
             allowed_tool_names = {tool.name for tool in tools}
+            restored_tools = None
 
         message = f"Цикл инструментов превысил лимит: {maximum} итераций."
         return AgentToolLoopResult(

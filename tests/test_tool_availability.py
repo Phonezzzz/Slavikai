@@ -560,3 +560,100 @@ def test_loss_in_a_batch_does_not_reject_the_rest_of_the_batch() -> None:
     assert dispatched == ["a.py", "b.py"]
     assert result.error is None
     assert "workspace_run" not in seen[-1]
+
+
+def test_a_restored_batch_that_pauses_again_keeps_its_original_catalog() -> None:
+    """Codex P2: two approvals in one batch must not lose the catalog.
+
+    The first call proves the backend is gone (the list narrows), the second
+    pauses for approval. The saved continuation must record the catalog the
+    batch was generated with, or the rest of the batch is rejected after the
+    next resume.
+    """
+    from core.approval_policy import ApprovalPrompt, ApprovalRequest, ApprovalRequired
+    from core.tool_loop import AgentToolLoop
+
+    health = {"state": ToolAvailability.AVAILABLE}
+
+    def unavailable(request: ToolRequest) -> ToolResult:
+        health["state"] = ToolAvailability.UNAVAILABLE
+        return ToolResult.failure(
+            "Запуск недоступен",
+            meta={"reason_code": "sandbox_execution_unavailable", "execution_started": False},
+        )
+
+    registry = ToolRegistry()
+    registry.register(
+        "workspace_run",
+        unavailable,
+        enabled=True,
+        capability="exec",
+        availability=lambda: health["state"],
+    )
+    registry.register(
+        "net_lookup",
+        lambda request: ToolResult.success({"output": "ok"}),
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Network read",
+        parameters_schema={"type": "object"},
+    )
+    policy = RunPolicy(mode="auto", execution_target="sandbox")
+
+    class _PausingGateway:
+        """Real dispatch for the exec call, an approval pause for the read."""
+
+        run_policy = policy
+
+        def call(self, request: ToolRequest, **_kwargs: object) -> ToolResult:
+            if request.name == "net_lookup":
+                raise ApprovalRequired(
+                    ApprovalRequest(
+                        category="NETWORK_RISK",
+                        required_categories=["NETWORK_RISK"],
+                        prompt=ApprovalPrompt(
+                            what="lookup", why="test", risk="network", changes=[]
+                        ),
+                        tool="net_lookup",
+                        details={},
+                        session_id="s1",
+                    )
+                )
+            return unavailable(request)
+
+    class _TwoStepBrain(Brain):
+        supports_native_tools = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(
+            self,
+            messages: list[LLMMessage],
+            config: ModelConfig | None = None,
+            tools: list[object] | None = None,
+        ) -> LLMResult:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="both",
+                    tool_calls=[
+                        ToolCall(id="run-1", name="workspace_run", arguments={"path": "a.py"}),
+                        ToolCall(id="net-1", name="net_lookup", arguments={"q": "x"}),
+                    ],
+                )
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+    with pytest.raises(ApprovalRequired) as paused:
+        AgentToolLoop(max_iterations=3).run(
+            brain=_TwoStepBrain(),
+            gateway=_PausingGateway(),
+            messages=[LLMMessage(role="user", content="go")],
+            tools=registry.list_tool_specs(policy=policy),
+            tool_specs_provider=lambda: registry.list_tool_specs(policy=policy),
+        )
+
+    recorded = {spec.name for spec in paused.value.continuation.tools}
+    assert {"workspace_run", "net_lookup"} <= recorded
