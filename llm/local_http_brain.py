@@ -270,6 +270,15 @@ class LocalHttpBrain(Brain):
             payload["stream"] = True
         return payload
 
+    def _uses_sse_stream(self, config: ModelConfig | None) -> bool:
+        """Единственное решение о SSE: только квалифицированный endpoint.
+
+        Неqualification означает, что SSE не подтверждён, поэтому stream-chat
+        идёт plain completion без поля ``stream``. Это же решение использует
+        ``prepare_provider_payload``, поэтому замер совпадает с отправкой.
+        """
+        return self.native_tool_capability_for(config).allowed
+
     def prepare_provider_payload(
         self,
         messages: list[LLMMessage],
@@ -281,7 +290,8 @@ class LocalHttpBrain(Brain):
         cfg = self._resolve_config(config)
         if cfg is None:
             return None
-        return self._build_chat_payload(cfg, messages, tools, stream=stream)
+        effective_stream = stream and self._uses_sse_stream(config)
+        return self._build_chat_payload(cfg, messages, tools, stream=effective_stream)
 
     def generate_stream_events(
         self,
@@ -292,7 +302,7 @@ class LocalHttpBrain(Brain):
     ) -> Generator[StreamEvent, None, None]:
         if tools and not self.native_tool_capability_for(config).allowed:
             raise RuntimeError("native_tools_required")
-        if not self.native_tool_capability_for(config).allowed:
+        if not self._uses_sse_stream(config):
             # Unqualified dynamic endpoint: SSE support is not verified, so
             # never claim native streaming. Use a plain (non-SSE) chat
             # completion, cancellable through the standard token, and convert
@@ -308,7 +318,9 @@ class LocalHttpBrain(Brain):
             return
         cfg = self._resolve_config(config)
         headers = self._build_headers(cfg)
-        payload = self._build_chat_payload(cfg, messages, tools, stream=True)
+        payload = self._build_chat_payload(
+            cfg, messages, tools, stream=self._uses_sse_stream(config)
+        )
 
         try:
             with closing(

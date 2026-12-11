@@ -36,6 +36,7 @@ from core.tool_gateway import ToolGateway
 from core.tool_loop import AgentToolLoop
 from llm.brain_base import Brain
 from llm.deepseek_brain import DeepSeekBrain
+from llm.local_http_brain import LocalHttpBrain
 from llm.prompt_budget import (
     PromptBudgetComponents,
     PromptBudgetSample,
@@ -645,6 +646,60 @@ def test_measurement_matches_payload_sent_to_mock_provider(monkeypatch) -> None:
         assert "max_tokens" in report.provider_fields
         assert "tools" not in report.provider_fields  # схемы измерены отдельно
         assert "messages" not in report.provider_fields
+
+
+def test_local_http_plain_completion_measurement_matches_sent_body(monkeypatch) -> None:
+    """Local HTTP без SSE: stream-chat идёт plain completion без поля stream.
+
+    Замер обязан совпасть с телом, которое реально ушло в mock POST: то же
+    решение о fallback, а не отдельная ветка в пробе.
+    """
+    captured: list[dict] = []
+
+    def fake_post(url, **kwargs):  # noqa: ARG001
+        captured.append(kwargs["json"])
+
+        class FakeResponse:
+            status_code = 200
+            encoding = "utf-8"
+
+            @staticmethod
+            def json():
+                return {"choices": [{"message": {"content": "final", "role": "assistant"}}]}
+
+            @staticmethod
+            def raise_for_status():
+                pass
+
+        return FakeResponse()
+
+    monkeypatch.setattr("llm.local_http_brain.requests.post", fake_post)
+    brain = LocalHttpBrain(
+        ModelConfig(provider="local-http", model="local-model", max_tokens=64),
+        base_url="http://127.0.0.1:9/v1/chat/completions",
+        native_tools=False,
+    )
+    samples: list[PromptBudgetSample] = []
+    events = list(
+        AgentToolLoop(max_iterations=2).run_stream_events(
+            brain=brain,
+            gateway=ToolGateway(ToolRegistry()),
+            messages=[LLMMessage(role="user", content="go")],
+            tools=[],
+            on_before_generate=samples.append,
+        )
+    )
+    assert isinstance(events[-1], Done)
+    assert len(captured) == 1
+    assert len(samples) == 1
+    assert samples[0].stream is True
+    report = samples[0].report
+    assert report is not None
+    # SSE не квалифицирован: тело уходит без stream, замер это повторяет.
+    assert "stream" not in captured[0]
+    assert "stream" not in report.provider_fields
+    assert report.payload_chars == len(json.dumps(captured[0], allow_nan=False))
+    assert report.output_reserve_tokens == 64
 
 
 def test_over_budget_is_recorded_without_changing_behavior() -> None:

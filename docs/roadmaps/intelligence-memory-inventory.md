@@ -282,65 +282,62 @@ Writers: Intelligence (W-V1/W-V2, через canonical) + Execution
 | MemoryCompanionStore | 6 групп (W-M1..W-M6; живые только W-M1/W-M2/W-M3) | 4 группы (R-M1..R-M4; живые только R-M1/R-M2) | 8+ (batch-review API, candidate API, `add_policy_rule`, `get_recent`) |
 | VectorIndex (+AtomEmbeddingIndex) | 4 (W-V1..W-V4) | 5 (R-V1..R-V5; с БД — R-V1..R-V3) | 4 (`index_batch`, `delete_path`, `clear_namespace`, `rebuild`) |
 
-## 6. Точка сборки списка сообщений и проба полного бюджета (Slice 1)
+## 6. Точка сборки списка сообщений и проба полного бюджета
 
 Единой точки сборки списка сообщений для LLM нет — их минимум пять
 (chat sync/stream, desktop, auto, plan step, plan compile); только chat-путь
 принадлежит Intelligence полностью. Точка пробы Slice 1 — chat-путь,
 `core/agent_routing.py`: `_run_chat_response` (после сборки
 `messages_with_context`, `:637-648`) и `_run_chat_response_stream` (`:897-905`).
+С PR #316 замер идёт на каждой итерации tool loop (см. seam ниже).
 
-- Модуль измерения: `llm/prompt_budget.py` — `measure_prompt_budget`,
-  `measure_request_budget`, `probe_request_chars`, `split_history_chars`,
-  `tool_schemas_chars`. Единица — chars (`unit="chars"`); `budget_chars` —
-  обязательный явный аргумент без default; превышение — данные
-  (`over_budget`/`over_by_chars`), а не исключение; без обрезки/компакции,
-  без новых зависимостей. Тесты: `tests/test_prompt_budget.py`.
-- Проба в routing: `_probe_prompt_budget()` — только подсчёт +
-  tracer-событие `prompt_budget_probe` (разбивка по пяти компонентам,
-  total, `unit="chars"`), без изменения списка сообщений и аргументов
-  вызовов. Измеряются ровно те tool schemas, которые уйдут в первый
-  вызов LLM. Сбой пробы гасится и не ломает ответ.
-- Честное ограничение пробы: вердикт `over_budget` в событии — `None`.
-  В репозитории нет достоверного источника лимита контекста модели:
-  `ModelConfig.max_tokens` — лимит output-токенов, не бюджет входа;
-  `config/model_store.py` / `config/settings.py` context window не содержат;
-  `RunBudget.max_model_tokens` — кумулятивный cap reported токенов за run.
-  Источник `budget_chars` — решение TD по контракту K-13, вне Slice 1.
-  `output_reserve_chars` также `None`: резерв нельзя вывести из
-  `max_tokens` (токены, не chars; пересчёта нет).
-- Проба покрывает только первую итерацию chat-пути. Внутри tool loop
-  history растёт в `core/tool_loop.py` (`history` — локальная переменная
-  `run`, `:168`; append'ы `:271-282`, `:411-418`, `:289-298`/`:639-648`),
-  и снаружи недоступна до возврата `AgentToolLoopResult`. Desktop/auto/plan
-  пути `_build_context_messages` не вызывают и пробой не покрыты.
+- Модуль измерения: `llm/prompt_budget.py` — `measure_provider_payload`,
+  `ProviderPayloadBudgetReport`, `PromptBudgetSample`; базовые функции
+  (`measure_prompt_budget`, `measure_request_budget`, `probe_request_chars`,
+  `split_history_chars`, `tool_schemas_chars`) сохранены. Единица — chars
+  (`unit="chars"`); `budget_chars` — явный аргумент, в production — `None`,
+  поэтому `over_budget` тоже `None`; превышение — данные
+  (`over_budget`/`over_by_chars`), а не исключение; без обрезки/компакции.
+  Тесты: `tests/test_prompt_budget.py`.
+- Замер в tool loop: hook `on_before_generate` получает `PromptBudgetSample`
+  на каждой итерации, перед каждым настоящим generate (sync и stream).
+  Resume-итерация не генерирует запрос и не замеряется. `core/agent_routing.py`
+  пишет tracer-событие `prompt_budget_request` на каждую итерацию.
+- Проба в routing: `_probe_prompt_budget()` — только для direct-generate пути
+  (первая итерация, tracer-событие `prompt_budget_probe`), чтобы не было двух
+  разных чисел для одной итерации.
+- Источника лимита контекста модели по-прежнему нет: `ModelConfig.max_tokens`
+  — лимит output-токенов, не бюджет входа; `config/model_store.py` /
+  `config/settings.py` context window не содержат; `RunBudget.max_model_tokens`
+  — кумулятивный cap reported токенов за run. Источник `budget_chars` —
+  решение TD по контракту K-13. `output_reserve_tokens` — значение
+  `max_tokens` в токенах, без пересчёта в символы.
+- Покрытие: chat-путь для DeepSeek и local OpenAI-compatible HTTP.
+  Desktop/plan пути `_build_context_messages` не вызывают; Auto Run
+  (`core/auto_preset.py`) вызывает тот же `AgentToolLoop` без callback.
+  Для local HTTP без SSE stream-chat уходит plain completion без поля
+  `stream`, и `prepare_provider_payload` принимает то же решение
+  (`_uses_sse_stream`), что и отправка.
 
-### Seam для Execution (минимальный, вне Slice 1)
+### Seam от Execution (реализован, PR #316)
 
-Для пробы на каждой итерации tool loop (включая resume и stream) нужен один
-hook в `core/tool_loop.py`, владелец — Execution Engine. Intelligence
-поставляет чистую функцию измерения, Execution — точку вызова:
+Seam реализован в `core/tool_loop.py`; Intelligence измеряет, Execution вызывает:
 
 ```python
-# core/tool_loop.py — AgentToolLoop.run(...) и run_stream_events(...):
-# новый опциональный параметр (default None => поведение не меняется):
-on_before_generate: Callable[
-    [list[LLMMessage], ModelConfig | None, list[ToolSpec]], None
-] | None = None
+# AgentToolLoop.run(...) и run_stream_events(...):
+on_before_generate: Callable[[PromptBudgetSample], None] | None = None
+prompt_budget_chars: int | None = None  # только диагностический вердикт
 ```
 
-- Вызов hook'а — в `run` непосредственно перед `brain.generate_for_run`
-  (`tool_loop.py:233`) и в `run_stream_events` перед
-  `brain.generate_stream_events` (`:521,527`), с аргументами
-  `(history, config, tools)` — на этот момент это и есть полный промпт
-  итерации (включая дописанные assistant/tool сообщения и system prompt
-  из `config`, который hook учитывает сам).
-- Hook — только наблюдение (подсчёт + сигнал через tracer); loop не обязан
-  реагировать на его возврат. Реакция (пропуск/остановка) — отдельный
-  контракт, не часть seam'а.
-- Альтернатива без нового параметра — проба снаружи по
-  `AgentToolLoopResult.messages` после завершения run: не подходит, т.к.
-  это post-hoc и не даёт сигнала *до* генерации.
+- Перед каждым настоящим generate loop передаёт sample с телом от
+  `brain.prepare_provider_payload(messages, config, tools, stream=...)` и
+  флагами `iteration`/`stream`; resume-итерация не генерирует запрос.
+- Hook — только наблюдение; loop не зависит от его результата, сбой пробы
+  или callback гасится и даёт `report=None` с причиной.
+- Для провайдеров без раскрытого тела (xAI, Inception, ChatGPT-plan,
+  OpenRouter) sample идёт с `unavailable_reason="provider_payload_not_exposed"`.
+- Auto Run и замер того же объекта в точке отправки — отдельный evidence
+  для K-13, в этом срезе не закрываются.
 
 ## 7. Не подтверждено (требует проверки вне кода / следующим шагом)
 
