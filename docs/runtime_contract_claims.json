@@ -1054,6 +1054,18 @@
         "tests/test_host_bridge_daemon.py"
       ],
       "summary": "Desktop observe (E03-T10, ADR-0013 section 6): host.desktop.observe is a read-only surface - it returns the app tree/metadata and never dispatches a control effect (no control backend call, no effect record). A frame is published only when the shared two-sided criterion in _windowed_frame_refusal confirms it on both sides of the get_app_state capture (both window lists readable, the target present on both sides, its bounds agreeing on both sides, no overlap on either side, each side checked against its own geometry); on refusal no frame is stored, no file is created and the answer carries no screenshot path, while the tree still returns. The observe frame is viewable but not clickable: its bounds come from a single get_app_state RPC, so click_at refuses it with stale_screenshot (PD-005 residual - take a dedicated screenshot for clicking). When observe is not ready the daemon hides the observe family from capabilities and refuses observe calls with typed desktop_unavailable, while host.desktop.health stays available and reports the blocker. Absolute pixel isolation is NOT claimed: the criterion refuses visible overlap, it does not prove the crop holds no foreign pixels (Gate 3 stays open); full-desktop capture is a separate scope."
+    },
+    {
+      "id": "runtime.desktop.control",
+      "scope": "runtime",
+      "status": "implemented",
+      "owner": "runtime",
+      "version": 1,
+      "source": "host_bridge/desktop.py",
+      "verified_by": [
+        "tests/test_host_bridge_desktop.py"
+      ],
+      "summary": "Desktop control (E03-T10 slice C2, PD-002, ADR-0013 section 6): control ops dispatch only through the portal route after fresh pre-dispatch checks (elevation windows are a hard deny, allowlist, portal route, tree scope). Password fields are a hard deny wherever a tree is consulted (password_field); a password-role enrichment failure refuses outright (password_role_unverified). Visual-only click_at with no accessibility tree - password status unverifiable - refuses with password_status_unverified unless the caller explicitly passes allow_unverified_password_status=true (the PD-002 scope); with the scope the click proceeds unverified with a fresh post-click screenshot and the target/geometry binding (fresh bounds must equal captured bounds, two-sided). The indicator pill is mandatory: an unreachable, foreign-agent or malformed pill refuses with indicator_unavailable before dispatch, a stale same-op pill refuses until it hides, and a call whose pill was never observed is never confirmed (unverified). A pre-effect pill gate is NOT achievable on pinned CUL v0.7.62 - the server emits the indicator event inside the tool call, just before dispatch - so the pill is observed concurrently with the effect, not gated on it; this residual stays disclosed and closing it needs a CUL-side control point (upstream)."
     }
   ]
 }

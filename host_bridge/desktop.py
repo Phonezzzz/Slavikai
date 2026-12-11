@@ -4872,8 +4872,27 @@ class HostDesktopService:
         bounds (A18: screenshot pixels -> screen coordinates -> target
         window). A window-cropped screenshot is refused: CUL does not
         report the crop origin, so its pixels have no screen mapping.
+
+        E03-T10 slice C2 (PD-002): with no accessibility tree the
+        password status of the point is unverifiable, so the click is
+        refused with ``password_status_unverified`` unless the caller
+        explicitly passes ``allow_unverified_password_status=true``
+        (the PD-002 scope — the caller accepts the residual risk that
+        the point may be a password field). With a tree the password
+        check runs on the point node and the scope is ignored.
         """
-        _check_params(params, frozenset({"window_id", "screenshot_id", "x", "y"}))
+        _check_params(
+            params,
+            frozenset(
+                {
+                    "window_id",
+                    "screenshot_id",
+                    "x",
+                    "y",
+                    "allow_unverified_password_status",
+                }
+            ),
+        )
         if params.get("window_id") is None:
             raise _invalid_params("params.window_id is required")
         window_id = _int_param(params, "window_id", default=0, minimum=1, maximum=2**31 - 1)
@@ -4882,6 +4901,9 @@ class HostDesktopService:
             raise _invalid_params("params.x and params.y are required")
         x = _int_param(params, "x", default=0, minimum=0, maximum=100000)
         y = _int_param(params, "y", default=0, minimum=0, maximum=100000)
+        allow_unverified_password_status = _bool_param(
+            params, "allow_unverified_password_status", default=False
+        )
         if screenshot_id is None:
             raise _invalid_params("params.screenshot_id is required")
         meta = self._screenshot_meta(screenshot_id)
@@ -5017,8 +5039,9 @@ class HostDesktopService:
             # Codex #213 wave 6, P1 4781425030 (sweep): the point-check
             # reads the same possibly-truncated tree as focused input —
             # a password node in the dropped tail is invisible to
-            # _node_at_point. Refuse before dispatch; visual-only
-            # (no tree) is unaffected (F1/PD-002 boundary).
+            # _node_at_point. Refuse before dispatch; the no-tree
+            # case is refused below without the PD-002 scope
+            # (E03-T10 slice C2).
             _require_complete_tree(pre_state, "click_at")
             if _is_password_node(pre_point_node):
                 raise DesktopError(
@@ -5026,6 +5049,24 @@ class HostDesktopService:
                     f"point ({screen_x},{screen_y}) is inside a password field; "
                     "interaction with password fields is a hard deny (test A19)",
                 )
+        if not pre_state.get("has_tree") and not allow_unverified_password_status:
+            # E03-T10 slice C2 (PD-002): with no tree the password
+            # status of the point is unverifiable — the service cannot
+            # prove the click does not land in a password field. The
+            # old F1/PD-002 boundary let the visual-only click proceed
+            # silently; it now refuses with a typed error unless the
+            # caller explicitly grants the PD-002 scope
+            # (allow_unverified_password_status=true). Elevation is
+            # still denied upstream in _pre_dispatch; this refusal is
+            # about the password status only. No dispatch, no
+            # indicator check, no side effect.
+            raise DesktopError(
+                "password_status_unverified",
+                f"point ({screen_x},{screen_y}) has no accessibility tree, so its "
+                "password status cannot be verified; visual-only click_at refuses "
+                "without the PD-002 scope (pass allow_unverified_password_status=true "
+                "to click with unverified password status)",
+            )
         pre_caret = pre_point_node.caret_offset if pre_point_node is not None else None
         pre_focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
         pre_focused_ref = pre_focused.object_ref if pre_focused is not None else None

@@ -2011,12 +2011,21 @@ def test_click_at_visual_only_is_unverified_without_effect(
     # (route asserted) but the daemon cannot confirm its effect from
     # pixels, so the result is honestly UNVERIFIED with no effect and
     # a fresh post-click screenshot for the caller to compare.
+    # E03-T10 slice C2 (PD-002): the click proceeds only with the
+    # explicit scope (allow_unverified_password_status=true) — the
+    # password status of the point is unverifiable without a tree.
     fake.tree_nodes = _tree_nodes(visual_only=True)
     meta = _screenshot(scoped_service, full_screen=True)
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 640,
+            "y": 360,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
     assert result["verified"] is False
@@ -2050,7 +2059,13 @@ def test_click_at_visual_only_post_screenshot_failure_is_unverified(
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 640,
+            "y": 360,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
     assert result["verified"] is False
@@ -8235,22 +8250,49 @@ def test_click_at_refuses_truncated_tree(
     assert not any(entry[0] == "click_at" for entry in fake.calls)
 
 
-def test_click_at_visual_only_truncated_tree_still_clicks(
+def test_click_at_visual_only_without_pd002_scope_refused(
     scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
 ) -> None:
-    # Boundary of the truncated-tree refusal (F1/PD-002): with NO tree
-    # there is no tree-based check to be wrong — the visual-only click
-    # proceeds as before. The refusal applies only where a tree is
-    # consulted for a dispatch decision.
+    # E03-T10 slice C2 (PD-002): with NO tree the password status of
+    # the point is unverifiable — the visual-only click no longer
+    # proceeds silently (the old F1/PD-002 boundary). Without the
+    # explicit scope it is refused with a typed error before any
+    # dispatch; the backend sees no click_at call.
     fake.tree_nodes = _tree_nodes(visual_only=True)
     fake.tree_truncated = True
     meta = _screenshot(scoped_service, full_screen=True)
-    result = _call(
-        scoped_service,
-        "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+        )
+        == "password_status_unverified"
     )
-    assert result["ok"] is True
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_visual_only_scope_param_must_be_bool(
+    scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # The PD-002 scope is a strict boolean: a non-bool value is
+    # rejected as invalid params, never coerced.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 100,
+                "y": 100,
+                "allow_unverified_password_status": "yes",
+            },
+        )
+        == "invalid_params"
+    )
 
 
 def test_click_at_visual_only_post_click_store_failure_stays_unverified(
@@ -8288,7 +8330,13 @@ def test_click_at_visual_only_post_click_store_failure_stays_unverified(
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 100,
+            "y": 100,
+            "allow_unverified_password_status": True,
+        },
     )
     assert attempted  # the post-click store was attempted and saw ENOSPC
     assert result["ok"] is True
@@ -10872,17 +10920,24 @@ def test_observe_returns_unscoped_tree(service: HostDesktopService, fake: FakeBa
 def test_click_at_visual_only_unscoped_tree_still_clicks(
     scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
 ) -> None:
-    # Boundary of the tree_not_scoped refusal (F1/PD-002 shape): with NO
-    # content tree there is no tree-based check to be wrong — the
-    # visual-only click proceeds as before. The refusal applies only
-    # where a tree is consulted for a dispatch decision.
+    # Boundary of the tree_not_scoped refusal: with NO content tree
+    # there is no tree-based check to be wrong, so tree_not_scoped
+    # does not apply — but the visual-only click still needs the
+    # PD-002 scope (E03-T10 slice C2), granted here, because the
+    # password status of the point is unverifiable without a tree.
     fake.tree_nodes = _tree_nodes(visual_only=True)
     fake.tree_scoped = False
     meta = _screenshot(scoped_service, full_screen=True)
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 100,
+            "y": 100,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
 
@@ -12079,7 +12134,13 @@ def test_post_click_frame_overlapped_is_discarded(
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 640,
+            "y": 360,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
     assert result["verified"] is False
@@ -12099,7 +12160,13 @@ def test_post_click_frame_clean_is_kept(
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 640,
+            "y": 360,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
     assert result["verified"] is False
@@ -12135,7 +12202,13 @@ def test_post_click_frame_discarded_when_target_absent_from_pre_capture(
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 640,
+            "y": 360,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
     assert result["verified"] is False
@@ -12172,7 +12245,13 @@ def test_post_click_frame_discarded_when_target_absent_from_post_capture(
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 640,
+            "y": 360,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
     assert result["verified"] is False
@@ -12215,7 +12294,13 @@ def test_post_click_frame_discarded_when_target_moves_during_click(
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 640,
+            "y": 360,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
     assert result["verified"] is False
@@ -12272,7 +12357,13 @@ def test_post_click_frame_discarded_when_overlap_appears_after_click(
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 640,
+            "y": 360,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
     assert result["verified"] is False
@@ -12317,7 +12408,13 @@ def test_post_click_frame_discarded_when_post_read_fails(
     result = _call(
         scoped_service,
         "host.desktop.click_at",
-        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 640, "y": 360},
+        {
+            "window_id": 1,
+            "screenshot_id": meta["screenshot_id"],
+            "x": 640,
+            "y": 360,
+            "allow_unverified_password_status": True,
+        },
     )
     assert result["ok"] is True
     assert result["verified"] is False
