@@ -1,11 +1,11 @@
 version: 2
-revision: 67
+revision: 68
 mode: active
 mode_reason: Governance/runtime synchronization audit
 mode_changed_at: '2026-12-07'
 resume_requires: Отдельное распоряжение Owner с маркером [QUEUE-RESUME] после снятия причины.
-updated_at: '2026-12-10'
-updated_by: buffy
+updated_at: '2026-12-11'
+updated_by: muse
 policy:
   stall_after_hours:
     ready: 24
@@ -227,16 +227,22 @@ tickets:
   title: 'Verification/recovery: T04–T06 после принятия T02/T03'
   epic: E05
   stream: D
-  status: ready
+  status: in_progress
   priority: 32
   depends_on: []
-  worktree: null
-  branch: null
+  worktree: Slavikai-verification
+  branch: pr-e05-t04-n3-safe-projection
   pr: null
   merged_sha: null
   refinement: docs/refinement/E05-T04.md
   evidence: null
-  claim: null
+  claim:
+    base_main: 17bc20c3fea8579c836452e1f89b2f46a2caed0c
+    queue_revision: 67
+    worktree: Slavikai-verification
+    branch: pr-e05-t04-n3-safe-projection
+    by: muse
+    at: '2026-12-11T05:35:52.852067+00:00'
   blocker: null
   audit:
     state: none
@@ -251,8 +257,8 @@ tickets:
     без хранения запрещённых данных, при отсутствии — явный отказ без повторного эффекта. §9-P6 — E04-T05
     поставляет ссылки, но §9 требует их хранения и чтения после рестарта, критерий не снимается трактовкой.
     Дерево Slavikai-verification свободно.'
-  updated_by: buffy
-  updated_at: '2026-12-10T00:15:18.213747+00:00'
+  updated_by: muse
+  updated_at: '2026-12-11T05:35:52.852220+00:00'
 - id: E04-T03
   title: 'Workspace Executor: полный qualified process backend (verifier-срез #164 закрыт)'
   epic: E04
