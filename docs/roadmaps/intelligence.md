@@ -45,8 +45,12 @@ Run; retrieval возвращает провенанс; vector index восст�
 полного бюджета в chars (`llm/prompt_budget.py`, проба первой итерации — оценка, не admission).
 Slice 2 дал чистый механический компектор истории с preserved set
 (`llm/history_compaction.py`: system + цель + явные preserve_indices, атомарные tool-пары,
-версионированный stub только с метаданными, явный over_budget) — механизм на фикстурах,
-к runtime не подключён до seam Execution.
+версионированный stub только с метаданными, явный over_budget) — механизм на фикстурах.
+Slice 4 дал working set (`llm/working_set.py`: свежие tool results целиком, старые крупные —
+metadata-stub без выбрасывания сообщений и разрыва tool-пар, preserved set, явный
+over_budget). Seam Execution `on_before_generate` (E07-T01) — observe-only замер;
+подключение compaction/working-set требует transform-seam от Execution и источника
+budget_chars (K-13, TD).
 
 **Объём и контракты** (K-9):
 - preserved set — что обязано пережить сжатие (цель, политика, approvals, открытые
