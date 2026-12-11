@@ -113,18 +113,21 @@ class ToolLoopContinuation:
     dispatch_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
-_UNAVAILABLE_REASON = "sandbox_execution_unavailable"
+_UNAVAILABLE_REASONS = frozenset({"sandbox_execution_unavailable", "workspace_unavailable"})
 
 
 def _availability_lost(result: ToolResult) -> bool:
     """Whether a call proved its backend cannot execute (E04-T04).
 
-    Only the typed pre-launch refusal counts: ``execution_started`` is False
-    and the reason is the sandbox-unavailable code. An unknown outcome is not
-    a proven loss and must not shrink the list.
+    Only a typed pre-launch refusal counts: ``execution_started`` is False and
+    the reason is one of the unavailable codes (no sandbox backend, or a
+    staging helper that died before the run). An unknown outcome is not a
+    proven loss and must not shrink the list.
     """
     meta = result.meta or {}
-    return meta.get("reason_code") == _UNAVAILABLE_REASON and meta.get("execution_started") is False
+    return (
+        meta.get("reason_code") in _UNAVAILABLE_REASONS and meta.get("execution_started") is False
+    )
 
 
 class AgentToolLoop:
@@ -199,9 +202,12 @@ class AgentToolLoop:
             history = continuation.history
             executed = continuation.executed
             final_text = continuation.text
-            tools = continuation.tools
             config = continuation.config
-            allowed_tool_names = {tool.name for tool in tools}
+            # The caller passes the list qualified NOW; ``continuation.tools``
+            # is the list the pending batch was generated with, so it is the
+            # allowlist for that batch only (E04-T04). Generation after the
+            # batch uses the fresh list.
+            allowed_tool_names = {tool.name for tool in continuation.tools}
         first_iteration = continuation.iteration if continuation is not None else 1
         maximum = (
             min(self.max_iterations, continuation.max_iterations)
@@ -349,7 +355,6 @@ class AgentToolLoop:
                     iterations=iteration,
                 )
 
-            requalified = False
             for call_index, tool_call in enumerate(result.tool_calls):
                 if cancellation_requested(cancellation_token):
                     return AgentToolLoopResult(
@@ -472,7 +477,6 @@ class AgentToolLoop:
                     # of this response were generated against it and stay
                     # fail-closed at the gateway and in the handler.
                     tools = tool_specs_provider()
-                    requalified = True
                 history.append(
                     LLMMessage(
                         role="tool",
@@ -510,10 +514,10 @@ class AgentToolLoop:
                         iterations=iteration,
                         cancelled=True,
                     )
-            if requalified:
-                # The refreshed list governs the NEXT model request; every call
-                # of the batch that produced the loss was already dispatched.
-                allowed_tool_names = {tool.name for tool in tools}
+            # The batch is done: the next model request is governed by the list
+            # this run published, including any re-qualification after a proven
+            # loss. A restored batch kept its own allowlist above (E04-T04).
+            allowed_tool_names = {tool.name for tool in tools}
 
         message = f"Цикл инструментов превысил лимит: {maximum} итераций."
         return AgentToolLoopResult(

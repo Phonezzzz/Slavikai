@@ -328,6 +328,7 @@ def test_resume_publishes_the_current_health_not_the_paused_snapshot(
 
     health = {"state": ToolAvailability.AVAILABLE}
     seen_tools: list[list[str]] = []
+    executed: list[str] = []
 
     class RecordingBrain(Brain):
         supports_native_tools = True
@@ -341,10 +342,16 @@ def test_resume_publishes_the_current_health_not_the_paused_snapshot(
             seen_tools.append([getattr(spec, "name", "") for spec in tools or []])
             if messages[-1].role == "tool":
                 return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+            # One response with a batch: the second call must still run after
+            # the pause, even though the fresh list no longer publishes the
+            # tool (E04-T04, restored-batch allowlist).
             return LLMResult(
                 usage=LLMUsage(0, 0, 0),
                 text="run",
-                tool_calls=[ToolCall(id="pending", name="pending_network", arguments={})],
+                tool_calls=[
+                    ToolCall(id="pending", name="pending_network", arguments={"n": "1"}),
+                    ToolCall(id="pending-2", name="pending_network", arguments={"n": "2"}),
+                ],
             )
 
     brain = RecordingBrain()
@@ -366,7 +373,8 @@ def test_resume_publishes_the_current_health_not_the_paused_snapshot(
     (tmp_path / "Makefile").write_text("check:\n\t@true\n")
     agent.tool_registry.register(
         "pending_network",
-        lambda request: ToolResult.success({"output": request.name}),
+        lambda request: executed.append(str(request.args.get("n")))
+        or ToolResult.success({"output": request.name}),
         enabled=True,
         capability="read",
         risk_classes=["network"],
@@ -389,6 +397,7 @@ def test_resume_publishes_the_current_health_not_the_paused_snapshot(
         agent.set_session_context("auto-session", {"NETWORK_RISK"})
         preset.resume(run_id)
 
+        assert executed == ["1", "2"]
         assert "pending_network" not in seen_tools[-1]
     finally:
         agent.close()
@@ -470,6 +479,15 @@ def test_runtime_loss_requalifies_the_list_for_the_next_model_request() -> None:
         is False
     )
     assert _availability_lost(ToolResult.failure("x", meta={"execution_started": False})) is False
+    # A dead staging helper refuses before the run under its own code.
+    assert (
+        _availability_lost(
+            ToolResult.failure(
+                "x", meta={"reason_code": "workspace_unavailable", "execution_started": False}
+            )
+        )
+        is True
+    )
 
 
 def test_loss_in_a_batch_does_not_reject_the_rest_of_the_batch() -> None:
