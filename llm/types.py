@@ -43,13 +43,25 @@ class ModelConfig:
     web_search_enabled: bool = False
 
 
+CacheAccounting = Literal["subset_of_prompt", "separate_from_prompt"]
+
+
 @dataclass(frozen=True)
 class LLMUsage:
-    """Полные reported counters; unknown metadata представлена LLMResult.usage=None."""
+    """Полные reported counters; unknown metadata представлена LLMResult.usage=None.
+
+    Cache-поля опциональны: None означает unknown (провайдер не сообщил или
+    shape не распознан), а не ноль. cache_accounting фиксирует семантику
+    cache_read_tokens относительно prompt_tokens; без неё fresh-токены не
+    вычисляются (llm.usage.fresh_prompt_tokens).
+    """
 
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    cache_accounting: CacheAccounting | None = None
 
 
 @dataclass(frozen=True)

@@ -86,7 +86,11 @@ Slice 2 дал чистый механический компектор исто
 **Факт.** Generic provider path есть; subscription route помечен `target` в реестре claims, и
 условный путь присутствует. Нужны live acceptance точного account/route/deployment перед
 повышением claim, общая таблица model capability и usage, видимость различий
-configured/effective.
+configured/effective. Slice 3 (Lane B) дал таблицу cache/pinning capability по фактической
+сериализации каждого brain (`llm/capabilities.py`: cache control нигде не отправляется,
+content — плоская строка, pinning отсутствует, поддержка провайдерами live не проверена) и
+cache usage accounting (`LLMUsage.cache_read/write_tokens` + семантика, `fresh_prompt_tokens`,
+`sum_reported_usage`); включение cache control требует live probe и capability-gate.
 
 **Приёмка.** Capability-таблица строится по фактической проверке провайдера, а не копируется из
 документации; claim повышается только после live acceptance; различия configured/effective

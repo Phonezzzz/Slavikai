@@ -81,15 +81,16 @@ def _extract_usage(data: dict[str, JSONValue]) -> LLMUsage | None:
     usage_block = data.get("usage")
     if not isinstance(usage_block, dict):
         return None
-    return parse_reported_usage(
-        {
-            "prompt_tokens": usage_block.get("prompt_tokens", usage_block.get("input_tokens")),
-            "completion_tokens": usage_block.get(
-                "completion_tokens", usage_block.get("output_tokens")
-            ),
-            "total_tokens": usage_block.get("total_tokens"),
-        }
-    )
+    normalized: dict[str, JSONValue] = {
+        "prompt_tokens": usage_block.get("prompt_tokens", usage_block.get("input_tokens")),
+        "completion_tokens": usage_block.get("completion_tokens", usage_block.get("output_tokens")),
+        "total_tokens": usage_block.get("total_tokens"),
+    }
+    # Cache details не теряем при нормализации input/output -> prompt/completion.
+    for key in ("prompt_tokens_details", "input_tokens_details"):
+        if key in usage_block:
+            normalized[key] = usage_block[key]
+    return parse_reported_usage(normalized)
 
 
 def _extract_citations(data: dict[str, JSONValue]) -> list[JSONValue] | None:

@@ -280,13 +280,14 @@ def _completed(response: JSONValue, tools: list[ToolSpec] | None) -> LLMResult:
     usage = None
     raw_usage = response.get("usage")
     if isinstance(raw_usage, dict):
-        usage = parse_reported_usage(
-            {
-                "prompt_tokens": raw_usage.get("input_tokens"),
-                "completion_tokens": raw_usage.get("output_tokens"),
-                "total_tokens": raw_usage.get("total_tokens"),
-            }
-        )
+        normalized_usage: dict[str, JSONValue] = {
+            "prompt_tokens": raw_usage.get("input_tokens"),
+            "completion_tokens": raw_usage.get("output_tokens"),
+            "total_tokens": raw_usage.get("total_tokens"),
+        }
+        if "input_tokens_details" in raw_usage:
+            normalized_usage["input_tokens_details"] = raw_usage["input_tokens_details"]
+        usage = parse_reported_usage(normalized_usage)
     return LLMResult(
         text="".join(texts),
         usage=usage,
