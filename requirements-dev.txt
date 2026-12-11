@@ -4,7 +4,7 @@
 #
 #    pip-compile --constraint=requirements.txt --output-file=requirements-dev.txt --strip-extras requirements-dev.in
 #
-ast-serialize==0.6.0
+ast-serialize==0.13.1
     # via mypy
 attrs==25.4.0
     # via referencing
@@ -12,9 +12,9 @@ coverage==7.15.3
     # via pytest-cov
 iniconfig==2.3.0
     # via pytest
-librt==0.13.0
+librt==0.16.0
     # via mypy
-mypy==2.3.0
+mypy==2.4.1
     # via -r requirements-dev.in
 mypy-extensions==1.1.0
     # via mypy
