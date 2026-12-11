@@ -8402,8 +8402,14 @@ def test_observe_screenshot_refusal_is_load_bearing(
     )
     assert observed["screenshot"] is not None
     assert observed["screenshot"]["screenshot_id"]
-    shots_dir = tmp_path / "shots"
-    assert shots_dir.exists() and any(shots_dir.iterdir())
+    # Pin the actual artifact, not just "some entry appeared" (Gemini
+    # review on PR #314): the published frame must be the .jpg under
+    # desktop-screenshots/ named by the returned meta, with its bytes
+    # on disk.
+    shot_path = tmp_path / "shots" / str(observed["screenshot"]["path"])
+    assert str(observed["screenshot"]["path"]).startswith("desktop-screenshots/")
+    assert shot_path.suffix == ".jpg"
+    assert shot_path.is_file() and shot_path.read_bytes() == b"fake-jpeg"
 
 
 def test_observe_emits_no_control_effect(service: HostDesktopService, fake: FakeBackend) -> None:
