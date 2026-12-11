@@ -891,6 +891,37 @@ def test_kill_tree_kills_child_when_leader_dies_on_sigterm(
             pass
 
 
+def test_kill_tree_with_stale_expected_proc_kills_nothing(
+    config: DesktopConfig, tmp_path: Path
+) -> None:
+    # Gemini #312 round 5, medium (TOCTOU in _kill_tree_if_current):
+    # a stale caller must never kill the live proc. The identity
+    # check and the claim are one atomic lock section in _kill_tree,
+    # so neither _kill_tree(expected=stale) nor
+    # _kill_tree_if_current(stale) touches the live tree; a plain
+    # stop() afterwards still kills it.
+    proc, child_pid = _spawn_leader_with_ignoring_child(tmp_path, leader_exits=False)
+    assert proc.poll() is None  # leader is alive
+    assert _pid_alive(child_pid)
+    backend = CulMcpBackend(config)
+    backend._proc = proc  # type: ignore[assignment]
+    stale = object()
+    try:
+        assert backend._kill_tree(expected=stale) is True
+        assert proc.poll() is None
+        assert _pid_alive(child_pid)
+        backend._kill_tree_if_current(stale)
+        assert proc.poll() is None
+        assert _pid_alive(child_pid)
+        backend.stop()
+        assert _wait_pid_dead(child_pid, timeout=5.0)
+    finally:
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
 class _NeverExitingProc:
     """A proc whose exit is never observed (DOT P1 2026-12-07 21:21).
 
@@ -1399,7 +1430,7 @@ def test_read_lines_kills_tree_on_overlong_line(
     backend = CulMcpBackend(config)
     backend._proc = SimpleNamespace(stdout=io.StringIO("x" * 11 + "\n" + "ok\n"))  # type: ignore[assignment]
     killed: list[bool] = []
-    monkeypatch.setattr(backend, "_kill_tree", lambda: killed.append(True))
+    monkeypatch.setattr(backend, "_kill_tree", lambda expected=None: killed.append(True))
     backend._read_lines()
     assert killed == [True]
     queued: list[object] = []
@@ -1707,7 +1738,7 @@ def test_read_lines_kills_tree_when_total_queue_budget_exceeded(
     backend = CulMcpBackend(config)
     backend._proc = SimpleNamespace(stdout=io.StringIO("012345678\n" * 5))  # type: ignore[assignment]
     killed: list[bool] = []
-    monkeypatch.setattr(backend, "_kill_tree", lambda: killed.append(True))
+    monkeypatch.setattr(backend, "_kill_tree", lambda expected=None: killed.append(True))
     backend._read_lines()
     assert killed == [True]
     queued: list[object] = []

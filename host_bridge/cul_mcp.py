@@ -757,7 +757,7 @@ class CulMcpBackend(DesktopBackend):
 
     # -- internals: process tree ----------------------------------------
 
-    def _kill_tree(self) -> bool:
+    def _kill_tree(self, expected: object | None = None) -> bool:
         """Kill the whole CUL process group; mark the backend stopped.
 
         Never raises: kill failures (already dead, no such group) just
@@ -793,10 +793,23 @@ class CulMcpBackend(DesktopBackend):
         returning while the process is still alive. The wait never
         holds _state_lock: _call takes it, so holding it across the
         ~8 s kill would wedge the handshake and is_call_in_flight.
+
+        ``expected`` (Gemini #312 round 5, medium): when given, only the
+        proc identical to ``expected`` is killed — the identity check
+        and the claim are one atomic section under ``_state_lock``, so
+        a stale caller can never kill a newer generation's process
+        even if ``self._proc`` changed between its own check and this
+        call. Without ``expected`` the current proc (if any) is killed.
         """
         # Claim the kill, or wait for the one already running.
         while True:
             with self._state_lock:
+                if expected is not None and self._proc is not None and self._proc is not expected:
+                    # Stale expectation: the live proc belongs to a
+                    # newer generation — never kill it (Gemini #312
+                    # round 5, medium). The check and the claim share
+                    # this lock section, so no swap can intervene.
+                    return self._kill_confirmed
                 proc, self._proc = self._proc, None
                 self._stopped = True
                 reader, self._reader = self._reader, None
@@ -941,14 +954,15 @@ class CulMcpBackend(DesktopBackend):
         A stale reader thread (audit E03-T10 finding #5) must never
         kill a newer generation's process: the overlong/over-budget
         refusal belongs to the generation that produced the offending
-        line. A respawn cannot intervene between the check and the
-        kill — a kill marks the backend stopped, and spawn refuses a
-        stopped backend — so the check-then-kill here is exact.
+        line. The identity check is atomic with the claim inside
+        ``_kill_tree(expected=proc)`` (Gemini #312 round 5, medium) —
+        the old check-then-call here left a window between the check
+        and the claim. Belt and braces: a backend instance never has
+        a second proc anyway — spawn refuses while ``_proc`` is set,
+        and any claim marks the backend stopped, after which spawn
+        refuses forever — but the atomic check no longer relies on it.
         """
-        with self._state_lock:
-            current = self._proc is proc
-        if current:
-            self._kill_tree()
+        self._kill_tree(proc)
 
     def _read_lines(self) -> None:
         """Reader thread: stdout lines -> queue; None marks EOF.
