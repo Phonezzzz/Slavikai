@@ -255,3 +255,130 @@ def test_desktop_no_effect_does_not_mask_an_earlier_failure() -> None:
     assert outcome is not None
     assert outcome.status is VerificationStatus.FAILED
     assert outcome.excerpt == "write failed"
+
+
+# --------------------------------------------------------------------------
+# P2 (DOT): несколько no-effect вызовов и их комбинации не теряют FAILED
+# и не дают скрытого PASSED.
+# --------------------------------------------------------------------------
+
+
+def _failed_click() -> tuple[str, dict[str, JSONValue], ToolResult]:
+    return _call("click", {}, args={"selector": "#publish"}, ok=False, error="click failed")
+
+
+def _unconfirmed_click() -> tuple[str, dict[str, JSONValue], ToolResult]:
+    return _call(
+        "click",
+        {
+            "page_id": PAGE,
+            "requires_followup_observation": True,
+            "url": "https://example.test/form",
+        },
+        args={"selector": "#publish"},
+    )
+
+
+def _failed_write() -> tuple[str, dict[str, JSONValue], ToolResult]:
+    return (
+        "desktop_file_write",
+        {"path": "/tmp/example.txt"},
+        ToolResult.failure("write failed"),
+    )
+
+
+def _unconfirmed_write() -> tuple[str, dict[str, JSONValue], ToolResult]:
+    return (
+        "desktop_file_write",
+        {"path": "/tmp/example.txt", "content": "data"},
+        ToolResult.success({"path": "/tmp/example.txt"}),
+    )
+
+
+def test_browser_channel_only_no_effect_calls_stay_not_applicable() -> None:
+    """Только no-effect вызовы: None, а не PASSED, даже когда их несколько."""
+    outcome = VerifierRuntime().verify_browser_postconditions(
+        [_cold_close(), _cold_close(), _cold_close()]
+    )
+
+    assert outcome is None
+
+
+def test_browser_no_effect_before_unconfirmed_change_fails() -> None:
+    """no-effect не заменяет проверку неподтверждённого изменения."""
+    outcome = VerifierRuntime().verify_browser_postconditions([_cold_close(), _unconfirmed_click()])
+
+    assert outcome is not None
+    assert outcome.status is VerificationStatus.FAILED
+    assert outcome.excerpt == "browser_postcondition_unconfirmed:click"
+
+
+def test_browser_multiple_no_effect_after_failure_keep_failed() -> None:
+    """Несколько no-effect после отказа не превращают FAILED в None."""
+    outcome = VerifierRuntime().verify_browser_postconditions(
+        [_failed_click(), _cold_close(), _cold_close()]
+    )
+
+    assert outcome is not None
+    assert outcome.status is VerificationStatus.FAILED
+    assert outcome.excerpt == "click failed"
+
+
+def test_browser_no_effect_between_failure_and_unconfirmed_change_keeps_failed() -> None:
+    """Отказ не теряется: канал отдаёт FAILED, а не None.
+
+    Позднее неподтверждённое изменение — собственный отказ, поэтому итоговая
+    причина именно она; главное — статус FAILED, а не скрытый None/PASSED.
+    """
+    outcome = VerifierRuntime().verify_browser_postconditions(
+        [_failed_click(), _cold_close(), _unconfirmed_click()]
+    )
+
+    assert outcome is not None
+    assert outcome.status is VerificationStatus.FAILED
+    assert outcome.excerpt == "browser_postcondition_unconfirmed:click"
+
+
+def test_desktop_channel_only_no_effect_calls_stay_not_applicable() -> None:
+    outcome = VerifierRuntime().verify_desktop_observations(
+        [_cold_close(), _cold_close(), _cold_close()]
+    )
+
+    assert outcome is None
+
+
+def test_desktop_no_effect_before_unconfirmed_change_fails() -> None:
+    outcome = VerifierRuntime().verify_desktop_observations([_cold_close(), _unconfirmed_write()])
+
+    assert outcome is not None
+    assert outcome.status is VerificationStatus.FAILED
+    assert outcome.excerpt == "desktop_result_verification_required:desktop_file_write"
+
+
+def test_desktop_multiple_no_effect_after_failure_keep_failed() -> None:
+    outcome = VerifierRuntime().verify_desktop_observations(
+        [_failed_write(), _cold_close(), _cold_close()]
+    )
+
+    assert outcome is not None
+    assert outcome.status is VerificationStatus.FAILED
+    assert outcome.excerpt == "write failed"
+
+
+def test_desktop_no_effect_between_failure_and_unconfirmed_change_keeps_failed() -> None:
+    """То же для desktop: FAILED сохраняется, канал не отдаёт None."""
+    outcome = VerifierRuntime().verify_desktop_observations(
+        [_failed_write(), _cold_close(), _unconfirmed_write()]
+    )
+
+    assert outcome is not None
+    assert outcome.status is VerificationStatus.FAILED
+    assert outcome.excerpt == "desktop_result_verification_required:desktop_file_write"
+
+
+def test_browser_failure_corrected_by_real_change_still_passes() -> None:
+    """Сохранённое поведение: отказ, исправленный реальным изменением, не блокирует."""
+    outcome = VerifierRuntime().verify_browser_postconditions([_failed_click(), _navigate()])
+
+    assert outcome is not None
+    assert outcome.status is VerificationStatus.PASSED
