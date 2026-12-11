@@ -153,3 +153,24 @@ def test_sum_usage_with_mixed_semantics_becomes_unknown():
     total = sum_reported_usage(subset, separate)
     assert total.cache_read_tokens is None
     assert total.cache_accounting is None
+
+
+def test_fresh_separate_requires_known_write_not_read():
+    # Только cache_read: write unknown -> fresh unknown, не подмена нулём.
+    read_only = parse_reported_usage({**CORE, "cache_read_input_tokens": 80})
+    assert read_only.cache_write_tokens is None
+    assert fresh_prompt_tokens(read_only) is None
+    # Только cache_write: read для формулы не нужен.
+    write_only = parse_reported_usage({**CORE, "cache_creation_input_tokens": 5})
+    assert write_only.cache_read_tokens is None
+    assert fresh_prompt_tokens(write_only) == 105
+
+
+def test_sum_usage_read_and_write_independent():
+    first = parse_reported_usage({**CORE, "cache_creation_input_tokens": 5})
+    second = parse_reported_usage({**CORE, "cache_creation_input_tokens": 7})
+    total = sum_reported_usage(first, second)
+    assert total.cache_read_tokens is None
+    assert total.cache_write_tokens == 12
+    assert total.cache_accounting == "separate_from_prompt"
+    assert fresh_prompt_tokens(total) == 212

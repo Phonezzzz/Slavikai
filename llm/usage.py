@@ -88,15 +88,20 @@ def fresh_prompt_tokens(usage: LLMUsage) -> int | None:
     """Свежие (не из cache) prompt-токены; None, если семантика неизвестна.
 
     subset_of_prompt: cache_read входит в prompt_tokens,
-    fresh = max(0, prompt - cache_read).
+    fresh = max(0, prompt - cache_read); нужен известный cache_read.
     separate_from_prompt: prompt_tokens уже без cache_read, а cache_write —
-    свежий ввод, fresh = prompt + (cache_write or 0).
+    свежий ввод, fresh = prompt + cache_write; нужен известный cache_write
+    (unknown не подменяется нулём), cache_read для формулы не требуется.
     """
-    if usage.cache_read_tokens is None or usage.cache_accounting is None:
-        return None
     if usage.cache_accounting == "subset_of_prompt":
+        if usage.cache_read_tokens is None:
+            return None
         return max(0, usage.prompt_tokens - usage.cache_read_tokens)
-    return usage.prompt_tokens + (usage.cache_write_tokens or 0)
+    if usage.cache_accounting == "separate_from_prompt":
+        if usage.cache_write_tokens is None:
+            return None
+        return usage.prompt_tokens + usage.cache_write_tokens
+    return None
 
 
 def sum_reported_usage(first: LLMUsage, second: LLMUsage) -> LLMUsage:
@@ -110,14 +115,10 @@ def sum_reported_usage(first: LLMUsage, second: LLMUsage) -> LLMUsage:
     cache_read: int | None = None
     cache_write: int | None = None
     accounting: CacheAccounting | None = None
-    if (
-        first.cache_accounting is not None
-        and first.cache_accounting == second.cache_accounting
-        and first.cache_read_tokens is not None
-        and second.cache_read_tokens is not None
-    ):
+    if first.cache_accounting is not None and first.cache_accounting == second.cache_accounting:
         accounting = first.cache_accounting
-        cache_read = first.cache_read_tokens + second.cache_read_tokens
+        if first.cache_read_tokens is not None and second.cache_read_tokens is not None:
+            cache_read = first.cache_read_tokens + second.cache_read_tokens
         if first.cache_write_tokens is not None and second.cache_write_tokens is not None:
             cache_write = first.cache_write_tokens + second.cache_write_tokens
     return LLMUsage(
