@@ -400,13 +400,20 @@ class VerifierRuntime:
             for index, name, args, result in change_attempts
             if result.ok
         ]
-        if change_attempts and not change_attempts[-1][3].ok:
+        effective_attempts = [
+            (index, name, args, result)
+            for index, name, args, result in change_attempts
+            if not (result.ok and _is_confirmed_no_effect(result))
+        ]
+        if effective_attempts and not effective_attempts[-1][3].ok:
             # Последнее state-changing действие упало и не исправлено
             # последующим успешным: успешный setup не скрывает отказ
-            # выполнения (дефект E02-T08, фаза 3).
+            # выполнения (дефект E02-T08, фаза 3). Подтверждённый no-effect
+            # («уже закрыто») ничего не исправляет, поэтому не скрывает
+            # более ранний отказ (E05-T03).
             return _desktop_observation_result(
                 status=VerificationStatus.FAILED,
-                reason=change_attempts[-1][3].error or "desktop_state_change_failed",
+                reason=effective_attempts[-1][3].error or "desktop_state_change_failed",
                 duration_seconds=time.monotonic() - start,
             )
         if successful_changes:
@@ -524,10 +531,16 @@ class VerifierRuntime:
                 reason=last_error,
                 duration_seconds=time.monotonic() - start,
             )
-        if not change_attempts[-1][2].ok:
+        effective_attempts = [
+            (index, args, result)
+            for index, args, result in change_attempts
+            if not (result.ok and _is_confirmed_no_effect(result))
+        ]
+        if effective_attempts and not effective_attempts[-1][2].ok:
+            # Подтверждённый no-effect не исправляет более ранний отказ.
             return _desktop_observation_result(
                 status=VerificationStatus.FAILED,
-                reason=change_attempts[-1][2].error or "browser_state_change_failed",
+                reason=effective_attempts[-1][2].error or "browser_state_change_failed",
                 duration_seconds=time.monotonic() - start,
             )
         effective_changes = [

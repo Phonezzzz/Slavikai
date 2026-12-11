@@ -218,3 +218,40 @@ def test_unconfirmed_change_still_fails() -> None:
     assert outcome is not None
     assert outcome.status is VerificationStatus.FAILED
     assert outcome.excerpt == "browser_postcondition_unconfirmed:click"
+
+
+def test_browser_no_effect_does_not_mask_an_earlier_failure() -> None:
+    """Gemini P1 (PR #313): успешный no-effect не исправляет ранний отказ.
+
+    Сценарий: ``click`` упал, затем холодный ``close`` вернул успех без эффекта.
+    Раньше проверка смотрела только на последний state-changing вызов и ошибка
+    клика маскировалась.
+    """
+    failed_click = _call(
+        "click",
+        {},
+        args={"selector": "#publish"},
+        ok=False,
+        error="click failed",
+    )
+
+    outcome = VerifierRuntime().verify_browser_postconditions([failed_click, _cold_close()])
+
+    assert outcome is not None
+    assert outcome.status is VerificationStatus.FAILED
+    assert outcome.excerpt == "click failed"
+
+
+def test_desktop_no_effect_does_not_mask_an_earlier_failure() -> None:
+    """То же для desktop-канала: упавшая запись файла не скрывается close."""
+    failed_write = (
+        "desktop_file_write",
+        {"path": "/tmp/example.txt"},
+        ToolResult.failure("write failed"),
+    )
+
+    outcome = VerifierRuntime().verify_desktop_observations([failed_write, _cold_close()])
+
+    assert outcome is not None
+    assert outcome.status is VerificationStatus.FAILED
+    assert outcome.excerpt == "write failed"
