@@ -347,13 +347,30 @@ class RunOperatingStateRecorder:
         return self._policy_recorded
 
     def record_postconditions(self, postconditions: Sequence[Postcondition]) -> None:
-        """Store the bound bar itself, not a name that recovery cannot resolve."""
-        from core.postconditions import postcondition_record
+        """Store the bound bar itself, not a name that recovery cannot resolve.
 
-        records = tuple(postcondition_record(check) for check in postconditions)
+        Only the checks that can be kept without forbidden data are stored
+        (§9-N3): a check whose criterion cannot be projected safely (a
+        non-canonical command line, expected file content) is withheld here
+        and the run continues — recording never stops a run. The bar is then
+        short, and resume refuses it (``resume_postconditions_unavailable``)
+        instead of verifying against a smaller one.
+        """
+        from core.postconditions import UnstorablePostconditionError, postcondition_record
+
+        records: list[RunPostconditionRecord] = []
+        for check in postconditions:
+            try:
+                records.append(postcondition_record(check))
+            except UnstorablePostconditionError as exc:
+                self._log.warning(
+                    "postcondition withheld from RunState (%s): %s",
+                    check.kind.value,
+                    exc,
+                )
         self._write(
             "postconditions",
-            lambda: self._store.record_postconditions(self._scope, self._run_id, records),
+            lambda: self._store.record_postconditions(self._scope, self._run_id, tuple(records)),
         )
 
     def record_pause(

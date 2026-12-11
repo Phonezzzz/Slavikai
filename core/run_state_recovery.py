@@ -127,16 +127,12 @@ def _restored_postconditions(state: RunOperatingState) -> tuple[Postcondition, .
     re-evaluate a preflight refusal: the run's state, version and history stay
     exactly as they were read.
     """
-    from core.postconditions import Postcondition
+    from core.postconditions import postcondition_from_record
 
     restored: list[Postcondition] = []
     for record in state.postconditions or ():
         try:
-            restored.append(
-                Postcondition.from_json(
-                    {"kind": record.check["kind"], "params": record.check["params"]}
-                )
-            )
+            restored.append(postcondition_from_record(record.check))
         except (KeyError, ValueError, TypeError):
             # A record this version cannot rebuild means the run's bar cannot be
             # re-evaluated: refuse rather than verify against a smaller one.

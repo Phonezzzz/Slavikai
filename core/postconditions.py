@@ -50,7 +50,7 @@ from typing import Final, Literal, Protocol
 
 from core.mwv.models import VerificationResult, VerificationStatus
 from shared.models import JSONValue, ToolResult
-from shared.task_run import RunPostconditionRecord
+from shared.task_run import RunPostconditionRecord, canonical_json, sha256_hex
 
 MAX_DETAIL_CHARS: Final[int] = 500
 """Human-readable evaluation details are truncated to this length."""
@@ -766,19 +766,98 @@ class PostconditionEvaluation:
     evidence: dict[str, JSONValue] = field(default_factory=dict)
 
 
+class UnstorablePostconditionError(ValueError):
+    """A postcondition whose criterion cannot be kept without forbidden data.
+
+    Raised by :func:`postcondition_record` for a check no safe projection
+    covers (a non-canonical command line, expected file content). The
+    recorder withholds such a check instead of storing it; resume then
+    refuses the short bar (``resume_postconditions_unavailable``) rather
+    than verifying against a smaller one.
+    """
+
+
+def _projected_check(postcondition: Postcondition) -> dict[str, JSONValue] | None:
+    """The stored check dict, or ``None`` when no safe projection exists.
+
+    Only what recovery can rebuild without forbidden data is kept (§9-N3):
+    paths, process references and service states name the subject, never its
+    content; a ``custom_command`` keeps only the criterion hash because the
+    command line is the canonical check — the only one that ever executes —
+    and the reader rebuilds it from the trusted constant. Expected file
+    content cannot be projected (substring matching needs the string; a
+    digest would change what the check means), so it is withheld.
+    """
+    params = postcondition.params
+    if isinstance(params, CustomCommandParams):
+        # Local import: verifier_runtime imports this module, and the
+        # canonical command stays its single source of truth.
+        from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
+
+        if tuple(params.argv) != tuple(CANONICAL_CHECK_COMMAND):
+            return None
+        return {"criterion_sha256": params.criterion_sha256}
+    if isinstance(params, FileContentMatchesParams):
+        return None
+    return params.to_json()
+
+
 def postcondition_record(postcondition: Postcondition) -> RunPostconditionRecord:
     """The stored form of a declared postcondition (criterion + its revision).
 
     Recovery reads the criterion back instead of re-deriving it from a name, and
-    ``revision`` is the hash of exactly the stored kind+params.
+    ``revision`` is the hash of exactly the stored kind+params. Only the safe
+    projection is stored (§9-N3): raw ``argv`` and expected file content never
+    enter the record — see :func:`_projected_check`.
     """
+    check = _projected_check(postcondition)
+    if check is None:
+        raise UnstorablePostconditionError(
+            f"{postcondition.kind.value} postcondition cannot be stored without "
+            "forbidden data (argv or file content)"
+        )
+    stored: dict[str, object] = {"kind": postcondition.kind.value, "params": check}
     return RunPostconditionRecord(
-        check={
-            "kind": postcondition.kind.value,
-            "params": postcondition.params.to_json(),
-        },
-        revision=postcondition.revision(),
+        check=stored,
+        revision=sha256_hex(canonical_json(stored)),
     )
+
+
+def postcondition_from_record(check: dict[str, object]) -> Postcondition:
+    """Rebuild a postcondition from its stored (projected) check.
+
+    A stored ``custom_command`` record carries only the criterion hash; the
+    command line is the canonical check — the only one that ever executes —
+    so it is rebuilt from the trusted constant, never from a stored argv.
+    Records written before the projection still carry ``argv`` and read back
+    exactly. Anything the stored form cannot rebuild raises ``ValueError``
+    and the caller refuses the bar instead of verifying against a smaller one.
+    """
+    if not isinstance(check, dict):
+        raise ValueError("stored postcondition check must be an object")
+    kind = check.get("kind")
+    params = check.get("params")
+    if (
+        kind == PostconditionKind.CUSTOM_COMMAND.value
+        and isinstance(params, dict)
+        and "argv" not in params
+    ):
+        if set(params) - {"criterion_sha256"}:
+            raise ValueError("custom_command record has unknown fields")
+        criterion = params.get("criterion_sha256")
+        if criterion is not None and not isinstance(criterion, str):
+            raise ValueError("criterion_sha256 must be a string or null")
+        # Local import: verifier_runtime imports this module, and the
+        # canonical command stays its single source of truth.
+        from core.mwv.verifier_runtime import CANONICAL_CHECK_COMMAND
+
+        return Postcondition(
+            kind=PostconditionKind.CUSTOM_COMMAND,
+            params=CustomCommandParams(
+                argv=tuple(CANONICAL_CHECK_COMMAND), criterion_sha256=criterion
+            ),
+        )
+    return Postcondition.from_json(check)
 
 
 def check_identity(postcondition: Postcondition) -> str:
