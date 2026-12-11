@@ -1191,6 +1191,107 @@ def test_a11y_bus_address_concurrent_callers_both_get_address(
     assert backend._a11y_bus_address_tried is True
 
 
+def test_a11y_bus_address_failing_probe_first_never_clobbers_success(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini review on PR #312 (78ccd9f9): two concurrent probes, the
+    # failing one finishes FIRST and the succeeding one last — the
+    # cached address must end up the good one, not None. Red on the
+    # old unconditional finally write (the late success was already
+    # correct here; the pin is the reverse order below).
+    good = "unix:path=/run/user/1000/bus;"
+    loser_done = threading.Event()
+    entered = threading.Barrier(2)
+
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        # Both callers must be inside the probe (past the tried-flag
+        # check) before either finishes; otherwise the late caller
+        # reads the cached value instead of probing.
+        entered.wait(timeout=10.0)
+        if threading.current_thread().name == "loser":
+            loser_done.set()
+            raise subprocess.TimeoutExpired(cmd="gdbus", timeout=1.0)
+        assert loser_done.wait(timeout=10.0)
+        return subprocess.CompletedProcess(
+            args=["gdbus"],
+            returncode=0,
+            stdout=f"('{good}',)",
+            stderr="",
+        )
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.run", run)
+    backend = CulMcpBackend(config)
+    results: dict[str, str | None] = {}
+
+    def lookup(name: str) -> None:
+        results[name] = backend._a11y_bus_address_for(None)
+
+    threads = [
+        threading.Thread(target=lookup, args=(name,), name=name, daemon=True)
+        for name in ("loser", "winner")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert not any(thread.is_alive() for thread in threads)
+    assert results == {"loser": None, "winner": good}
+    assert backend._a11y_bus_address == good
+    assert backend._a11y_bus_address_tried is True
+    assert backend._a11y_bus_address_for(None) == good
+
+
+def test_a11y_bus_address_late_failing_probe_keeps_cached_address(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini review on PR #312 (78ccd9f9): the same race in the other
+    # order — the succeeding probe finishes FIRST and the failing one
+    # last. Red on the old unconditional finally write: the late
+    # TimeoutExpired overwrote the good cached address with None and
+    # tried=True disabled password-role enrichment for the rest of
+    # the backend life.
+    good = "unix:path=/run/user/1000/bus;"
+    winner_done = threading.Event()
+    entered = threading.Barrier(2)
+
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        # Both callers must be inside the probe (past the tried-flag
+        # check) before either finishes; otherwise the late caller
+        # reads the cached value instead of probing.
+        entered.wait(timeout=10.0)
+        if threading.current_thread().name == "winner":
+            winner_done.set()
+            return subprocess.CompletedProcess(
+                args=["gdbus"],
+                returncode=0,
+                stdout=f"('{good}',)",
+                stderr="",
+            )
+        assert winner_done.wait(timeout=10.0)
+        raise subprocess.TimeoutExpired(cmd="gdbus", timeout=1.0)
+
+    monkeypatch.setattr("host_bridge.cul_mcp.subprocess.run", run)
+    backend = CulMcpBackend(config)
+    results: dict[str, str | None] = {}
+
+    def lookup(name: str) -> None:
+        results[name] = backend._a11y_bus_address_for(None)
+
+    threads = [
+        threading.Thread(target=lookup, args=(name,), name=name, daemon=True)
+        for name in ("winner", "loser")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert not any(thread.is_alive() for thread in threads)
+    assert results == {"winner": good, "loser": None}
+    assert backend._a11y_bus_address == good
+    assert backend._a11y_bus_address_tried is True
+    assert backend._a11y_bus_address_for(None) == good
+
+
 def test_a11y_bus_address_failed_lookup_is_not_retried(
     config: DesktopConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

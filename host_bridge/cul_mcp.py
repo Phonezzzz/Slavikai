@@ -2055,7 +2055,15 @@ class CulMcpBackend(DesktopBackend):
             address = None
         finally:
             with self._state_lock:
-                self._a11y_bus_address = address
+                # Gemini review on PR #312 (78ccd9f9): a failing
+                # concurrent probe must never clobber an address a
+                # parallel probe already retrieved — the unconditional
+                # write let a late TimeoutExpired turn a good cached
+                # address into None for the rest of the backend life
+                # (tried=True means no retry). A failure only writes
+                # when nothing is cached yet.
+                if address is not None or self._a11y_bus_address is None:
+                    self._a11y_bus_address = address
                 self._a11y_bus_address_tried = True
         return address
 
