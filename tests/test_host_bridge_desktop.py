@@ -8422,6 +8422,11 @@ def test_observe_emits_no_control_effect(service: HostDesktopService, fake: Fake
         "host.desktop.observe",
         {"window_id": 1, "include_screenshot": True},
     )
+    # Pin the read side first (Gemini review on PR #314): without this
+    # the assertion below is vacuous — a call that never reached the
+    # backend would also emit no control calls. Same pattern as
+    # test_observe_screenshot_refuses_static_overlap.
+    assert any(entry[0] == "get_app_state" for entry in fake.calls)
     control_calls = {
         "activate_window",
         "click_at",
