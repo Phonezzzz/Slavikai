@@ -233,21 +233,35 @@ def compare_prefixes(
             if markers:
                 break
 
+    # Структурное изменение списка сегментов определяется раньше
+    # специального сравнения tool schemas: иначе удаление слота перед
+    # tool_schemas сравнивало бы текст слота со схемами по индексу.
     cause: DivergenceCause
-    if segment is not None and segment.kind == "tool_schemas" and prev_segment is not None:
-        prev_tools = set(prev_segment.text.splitlines())
-        curr_tools = set(segment.text.splitlines())
-        cause = "tool_order_changed" if prev_tools == curr_tools else "segment_changed"
-    elif sorted(prev_names) == sorted(curr_names) and prev_names != curr_names:
+    if sorted(prev_names) == sorted(curr_names) and prev_names != curr_names:
         cause = "segment_reordered"
     elif segment is not None and segment.name not in prev_names:
         cause = "segment_added"
     elif prev_segment is not None and prev_segment.name not in curr_names:
         cause = "segment_removed"
+    elif (
+        segment is not None
+        and prev_segment is not None
+        and segment.kind == "tool_schemas"
+        and prev_segment.kind == "tool_schemas"
+        and segment.name == prev_segment.name
+    ):
+        prev_tools = set(prev_segment.text.splitlines())
+        curr_tools = set(segment.text.splitlines())
+        cause = "tool_order_changed" if prev_tools == curr_tools else "segment_changed"
     else:
         cause = "segment_changed"
 
-    diverging = segment if segment is not None else prev_segment
+    # Для удаления расходящийся сегмент — удалённый (предыдущий), а не тот,
+    # что сдвинулся на его индекс в текущем списке.
+    if cause == "segment_removed":
+        diverging = prev_segment
+    else:
+        diverging = segment if segment is not None else prev_segment
     return report(
         cause,
         divergence_segment=diverging.name if diverging else None,

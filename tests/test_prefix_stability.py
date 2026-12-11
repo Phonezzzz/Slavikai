@@ -189,3 +189,14 @@ def test_segment_validation() -> None:
         PrefixSegment(name=" ", kind="system", text="x")
     with pytest.raises(ValueError):
         PrefixSegment(name="x", kind="bogus", text="x")  # type: ignore[arg-type]
+
+
+def test_slot_removed_before_tool_schemas_is_segment_removed() -> None:
+    prev = _snapshot(_system(), _slot("memory", "MEMORY"), tool_schemas_segment(_tools()))
+    curr = _snapshot(_system(), tool_schemas_segment(_tools()))
+    report = compare_prefixes(prev, curr)
+    assert report.cause == "segment_removed"
+    assert report.divergence_segment == "memory"
+    added = compare_prefixes(curr, prev)
+    assert added.cause == "segment_added"
+    assert added.divergence_segment == "memory"
