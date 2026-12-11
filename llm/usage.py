@@ -104,15 +104,18 @@ def fresh_prompt_tokens(usage: LLMUsage) -> int | None:
 def sum_reported_usage(first: LLMUsage, second: LLMUsage) -> LLMUsage:
     """Сумма reported usage двух вызовов без фабрикации нулей.
 
-    Cache суммируется только если известен у обоих и семантика совпадает;
-    иначе результат — unknown (None). Потребители агрегации (tool loop,
+    Cache суммируется только если известен у обоих и семантика совпадает
+    (включая оба unknown — сумма сохраняет unknown); иначе результат —
+    unknown (None). Потребители агрегации (tool loop,
     auto preset) должны использовать этот helper вместо явного конструктора
     из трёх полей, иначе cache-поля молча теряются.
     """
     cache_read: int | None = None
     cache_write: int | None = None
     accounting: CacheAccounting | None = None
-    if first.cache_accounting is not None and first.cache_accounting == second.cache_accounting:
+    # Одинаковая семантика, включая оба unknown: read/write суммируются,
+    # unknown сохраняется. Известная + неизвестная — результат unknown.
+    if first.cache_accounting == second.cache_accounting:
         accounting = first.cache_accounting
         if first.cache_read_tokens is not None and second.cache_read_tokens is not None:
             cache_read = first.cache_read_tokens + second.cache_read_tokens

@@ -165,3 +165,17 @@ def test_sum_usage_read_and_write_independent():
     assert total.cache_read_tokens is None
     assert total.cache_write_tokens == 12
     assert total.cache_accounting == "subset_of_prompt"
+
+
+def test_sum_usage_both_unknown_semantics_preserves_sums():
+    first = parse_reported_usage(
+        {**CORE, "cache_read_input_tokens": 80, "cache_creation_input_tokens": 5}
+    )
+    second = parse_reported_usage(
+        {**CORE, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 7}
+    )
+    total = sum_reported_usage(first, second)
+    assert total.cache_read_tokens == 100
+    assert total.cache_write_tokens == 12
+    assert total.cache_accounting is None
+    assert fresh_prompt_tokens(total) is None
