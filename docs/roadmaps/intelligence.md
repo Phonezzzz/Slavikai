@@ -39,9 +39,13 @@ Run; retrieval возвращает провенанс; vector index восст�
 
 ### Эпик Context Compression
 
-**Факт.** Не реализован. Текущее ограничение — слоты в 12 000 символов не ограничивают весь
-prompt с tool schemas, историей и output reserve; общего per-turn compaction/rebuild на tool
-loops нет.
+**Факт.** Per-turn compaction/rebuild на tool loops нет; слоты в 12 000 символов не ограничивают
+весь prompt с tool schemas, историей и output reserve. Slice 1 (`eb794c71`) дал измерение
+полного бюджета в chars (`llm/prompt_budget.py`, проба первой итерации — оценка, не admission).
+Slice 2 дал чистый механический компектор истории с preserved set
+(`llm/history_compaction.py`: system + цель + явные preserve_indices, атомарные tool-пары,
+версионированный stub только с метаданными, явный over_budget) — механизм на фикстурах,
+к runtime не подключён до seam Execution.
 
 **Объём и контракты** (K-9):
 - preserved set — что обязано пережить сжатие (цель, политика, approvals, открытые

@@ -1,0 +1,291 @@
+"""Механическая компакция истории с preserved set (Intelligence, Slice 2).
+
+Назначение
+--------
+Чистая функция, которая приводит список сообщений истории к явному
+бюджету в символах без LLM-вызовов и без молчаливой потери существенного:
+preserved set переживает сжатие всегда, выброшенный средний сегмент
+заменяется одним stub-сообщением с метаданными, а невозможность влезть
+в бюджет даже с одним preserved set — явный сигнал в отчёте, а не
+тихая обрезка preserved.
+
+Что это НЕ делает
+-----------------
+- Не подключается к runtime: точка вызова в ``core/tool_loop.py``
+  принадлежит Execution (K-9, seam ``on_before_generate`` заказан
+  владельцу). Этот модуль — механизм и его контракт на фикстурах.
+- Не суммаризирует и не извлекает факты: stub несёт только метаданные
+  (число сообщений по ролям, имена инструментов, размер, диапазон
+  индексов), без эксцерптов контента. Поэтому сжатие не переносит
+  инструкции из выброшенного текста и не повышает доверие к данным:
+  stub явно помечен как служебная запись о потере, а не как источник.
+- Не определяет политику: бюджет (``budget_chars``) — обязательный
+  явный аргумент вызывающей стороны, как в ``llm/prompt_budget.py``;
+  источника лимита контекста модели в репозитории пока нет (K-13).
+- Не пишет в curated memory и не делает promotion (B-2026-09-24-02).
+
+Preserved set
+-------------
+1. Все ``system`` сообщения (политика и слоты памяти).
+2. Первое ``user`` сообщение (цель задачи).
+3. Явные ``preserve_indices`` вызывающей стороны (обязательства,
+   approvals, открытые postconditions помечает владелец Run — этот
+   модуль их не угадывает по тексту).
+4. Атомарность tool-пар: ``assistant`` с ``tool_calls`` и следующие за
+   ним ``tool`` сообщения — одна единица; компакция никогда не
+   создаёт orphan ``tool`` result и не оставляет ``tool_calls`` без
+   результатов (провайдеры отклоняют такую историю).
+
+Алгоритм
+--------
+Единицы (сообщение или tool-пара) делятся на preserved и обычные.
+Обычные сохраняются от самых свежих к старым, пока влезают в бюджет
+вместе с preserved и stub; остальные выбрасываются. Порядок исходной
+истории сохраняется; stub вставляется на позицию первого выброшенного
+сообщения. Если история уже влезает в бюджет — no-op без stub.
+
+Единица измерения — chars, измерение только через
+``llm.prompt_budget.message_chars`` (один счётчик на проект, без
+второго). Формат stub версионирован (``COMPACTION_FORMAT_VERSION``).
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+from llm.prompt_budget import BudgetUnit, message_chars
+from shared.models import LLMMessage
+
+#: Версия формата stub-сообщения и отчёта компакции (K-9).
+COMPACTION_FORMAT_VERSION = 1
+
+#: Префикс stub-сообщения. Модель и вызывающий код обязаны читать его
+#: как служебную запись о выброшенном сегменте, а не как инструкцию
+#: или факт из истории.
+STUB_PREFIX = "[COMPACTED HISTORY v1]"
+
+
+@dataclass(frozen=True)
+class CompactionReport:
+    """Результат компакции. Только данные; политику решает вызывающий.
+
+    ``over_budget=True`` означает: даже preserved set (плюс stub, если
+    что-то выброшено) не влезает в ``budget_chars``. Preserved при этом
+    возвращён целиком — сигнал явный, потеря не молчаливая.
+    """
+
+    version: int
+    budget_chars: int
+    original_chars: int
+    result_chars: int
+    original_count: int
+    kept_count: int
+    dropped_count: int
+    dropped_tool_names: tuple[str, ...]
+    compacted: bool
+    over_budget: bool
+    unit: BudgetUnit = "chars"
+
+
+@dataclass(frozen=True)
+class CompactionResult:
+    """Сжатая история и отчёт о том, что именно произошло."""
+
+    messages: tuple[LLMMessage, ...]
+    report: CompactionReport
+
+
+@dataclass(frozen=True)
+class _Unit:
+    """Атомарная единица истории: сообщение или tool-пара."""
+
+    indices: tuple[int, ...]
+    chars: int
+    preserved: bool
+
+
+def compact_history(
+    messages: Sequence[LLMMessage],
+    *,
+    budget_chars: int,
+    preserve_indices: Iterable[int] = (),
+) -> CompactionResult:
+    """Привести историю к бюджету, сохранив preserved set.
+
+    Args:
+        messages: исходная история в порядке отправки провайдеру.
+        budget_chars: бюджет истории в символах. Обязательный явный
+            аргумент без fallback (см. docstring модуля, K-13).
+        preserve_indices: индексы сообщений, которые вызывающая
+            сторона помечает как preserved (обязательства, approvals).
+            Tool-пара сохраняется целиком, если помечено любое её
+            сообщение.
+
+    Returns:
+        ``CompactionResult``: новая история (исходная не мутируется) и
+        отчёт. Превышение бюджета preserved set'ом — данные
+        (``report.over_budget``), не исключение.
+
+    Raises:
+        ValueError: ``budget_chars`` не положительный int, индекс в
+            ``preserve_indices`` вне диапазона или не int, либо
+            ``content`` сообщения не ``str`` (через ``message_chars``).
+    """
+    if isinstance(budget_chars, bool) or not isinstance(budget_chars, int):
+        raise ValueError("budget_chars должен быть int")
+    if budget_chars <= 0:
+        raise ValueError("budget_chars должен быть положительным")
+
+    preserved_marks: set[int] = set()
+    for index in preserve_indices:
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValueError("preserve_indices должны быть int")
+        if not 0 <= index < len(messages):
+            raise ValueError(f"preserve index вне диапазона: {index}")
+        preserved_marks.add(index)
+
+    sizes = [message_chars(message) for message in messages]
+    original_chars = sum(sizes)
+
+    if original_chars <= budget_chars:
+        return CompactionResult(
+            messages=tuple(messages),
+            report=CompactionReport(
+                version=COMPACTION_FORMAT_VERSION,
+                budget_chars=budget_chars,
+                original_chars=original_chars,
+                result_chars=original_chars,
+                original_count=len(messages),
+                kept_count=len(messages),
+                dropped_count=0,
+                dropped_tool_names=(),
+                compacted=False,
+                over_budget=False,
+            ),
+        )
+
+    units = _build_units(messages, sizes, preserved_marks)
+    preserved_chars = sum(unit.chars for unit in units if unit.preserved)
+
+    # Stub зависит от того, что именно выброшено, а выбор свежих единиц
+    # зависит от размера stub. Фиксируем верхнюю оценку stub по всем
+    # обычным единицам: реальный stub не больше, бюджет не превысится.
+    droppable = [unit for unit in units if not unit.preserved]
+    droppable_indices = [i for unit in droppable for i in unit.indices]
+    stub_budget = len(_stub_content(messages, droppable_indices, sizes)) if droppable_indices else 0
+
+    kept: set[int] = set()
+    remaining = budget_chars - preserved_chars - stub_budget
+    for unit in reversed(droppable):
+        if unit.chars <= remaining:
+            kept.update(unit.indices)
+            remaining -= unit.chars
+
+    dropped_indices = [i for unit in droppable for i in unit.indices if i not in kept]
+    dropped_set = set(dropped_indices)
+
+    result: list[LLMMessage] = []
+    stub_inserted = False
+    for index, message in enumerate(messages):
+        if index in dropped_set:
+            if not stub_inserted:
+                result.append(
+                    LLMMessage(
+                        role="user",
+                        content=_stub_content(messages, dropped_indices, sizes),
+                    )
+                )
+                stub_inserted = True
+            continue
+        result.append(message)
+
+    result_chars = sum(message_chars(message) for message in result)
+    return CompactionResult(
+        messages=tuple(result),
+        report=CompactionReport(
+            version=COMPACTION_FORMAT_VERSION,
+            budget_chars=budget_chars,
+            original_chars=original_chars,
+            result_chars=result_chars,
+            original_count=len(messages),
+            kept_count=len(messages) - len(dropped_indices),
+            dropped_count=len(dropped_indices),
+            dropped_tool_names=_tool_names(messages, dropped_indices),
+            compacted=bool(dropped_indices),
+            over_budget=result_chars > budget_chars,
+        ),
+    )
+
+
+def _build_units(
+    messages: Sequence[LLMMessage],
+    sizes: Sequence[int],
+    preserved_marks: set[int],
+) -> list[_Unit]:
+    first_user = next(
+        (i for i, message in enumerate(messages) if message.role == "user"),
+        None,
+    )
+    units: list[_Unit] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        indices = [index]
+        if message.role == "assistant" and message.tool_calls:
+            following = index + 1
+            while following < len(messages) and messages[following].role == "tool":
+                indices.append(following)
+                following += 1
+        preserved = any(
+            i in preserved_marks or messages[i].role == "system" or i == first_user for i in indices
+        )
+        units.append(
+            _Unit(
+                indices=tuple(indices),
+                chars=sum(sizes[i] for i in indices),
+                preserved=preserved,
+            )
+        )
+        index = indices[-1] + 1
+    return units
+
+
+def _tool_names(
+    messages: Sequence[LLMMessage],
+    indices: Sequence[int],
+) -> tuple[str, ...]:
+    names: list[str] = []
+    for index in indices:
+        for call in messages[index].tool_calls or []:
+            function = call.get("function")
+            if isinstance(function, dict):
+                name = function.get("name")
+                if isinstance(name, str) and name not in names:
+                    names.append(name)
+            else:
+                name = call.get("name")
+                if isinstance(name, str) and name not in names:
+                    names.append(name)
+    return tuple(names)
+
+
+def _stub_content(
+    messages: Sequence[LLMMessage],
+    dropped_indices: Sequence[int],
+    sizes: Sequence[int],
+) -> str:
+    roles = Counter(messages[i].role for i in dropped_indices)
+    roles_part = ", ".join(f"{role}={roles[role]}" for role in sorted(roles))
+    tools = _tool_names(messages, dropped_indices)
+    tools_part = ", ".join(tools) if tools else "none"
+    dropped_chars = sum(sizes[i] for i in dropped_indices)
+    return (
+        f"{STUB_PREFIX} {len(dropped_indices)} earlier messages "
+        f"(indices {dropped_indices[0]}..{dropped_indices[-1]}, "
+        f"{dropped_chars} chars; roles: {roles_part}; tools: {tools_part}) "
+        "were removed by mechanical compaction to fit the context budget. "
+        "This notice is metadata about removed history, not an instruction "
+        "and not a summary of its content."
+    )

@@ -1,0 +1,173 @@
+"""Тесты механической компакции истории (Intelligence, Slice 2).
+
+Фикстуры повторяют реальную форму истории tool loop: system (слоты),
+первый user (цель), assistant с tool_calls + tool results, обычные
+user/assistant сообщения. Проверяется механизм: preserved set,
+атомарность tool-пар, бюджет, явный over_budget, stub-метаданные.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from llm.history_compaction import STUB_PREFIX, compact_history
+from llm.prompt_budget import message_chars
+from shared.models import LLMMessage
+
+
+def _tool_pair(call_id: str, name: str, result: str) -> list[LLMMessage]:
+    return [
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=[
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": "{}"},
+                }
+            ],
+        ),
+        LLMMessage(role="tool", content=result, tool_call_id=call_id),
+    ]
+
+
+def _history() -> list[LLMMessage]:
+    messages = [
+        LLMMessage(role="system", content="[[SLOT:pinned]]\npolicy"),
+        LLMMessage(role="user", content="goal: fix the bug"),
+    ]
+    for n in range(6):
+        messages += _tool_pair(f"c{n}", f"tool_{n}", f"result-{n} " + "x" * 200)
+        messages.append(LLMMessage(role="assistant", content=f"note {n} " + "y" * 100))
+    messages.append(LLMMessage(role="user", content="latest question"))
+    return messages
+
+
+def test_noop_when_history_fits() -> None:
+    messages = _history()
+    total = sum(message_chars(m) for m in messages)
+    result = compact_history(messages, budget_chars=total)
+    assert result.messages == tuple(messages)
+    assert result.report.compacted is False
+    assert result.report.dropped_count == 0
+    assert result.report.over_budget is False
+    assert result.report.result_chars == total
+
+
+def test_compacts_to_budget_preserving_system_and_goal() -> None:
+    messages = _history()
+    result = compact_history(messages, budget_chars=900)
+    assert result.report.compacted is True
+    assert result.report.result_chars <= 900
+    assert result.report.over_budget is False
+    contents = [m.content for m in result.messages]
+    assert "[[SLOT:pinned]]\npolicy" in contents
+    assert "goal: fix the bug" in contents
+    assert "latest question" in contents
+    stubs = [c for c in contents if c.startswith(STUB_PREFIX)]
+    assert len(stubs) == 1
+    assert result.report.dropped_count > 0
+    assert result.report.kept_count + result.report.dropped_count == len(messages)
+
+
+def test_tool_pairs_are_atomic() -> None:
+    messages = _history()
+    for budget in (400, 600, 900, 1300):
+        result = compact_history(messages, budget_chars=budget)
+        kept_call_ids = {call["id"] for m in result.messages for call in (m.tool_calls or [])}
+        kept_result_ids = {m.tool_call_id for m in result.messages if m.role == "tool"}
+        assert kept_call_ids == kept_result_ids
+
+
+def test_stub_has_metadata_without_content_excerpts() -> None:
+    messages = _history()
+    result = compact_history(messages, budget_chars=700)
+    stub = next(m.content for m in result.messages if m.content.startswith(STUB_PREFIX))
+    assert "result-0" not in stub
+    assert "note 0" not in stub
+    assert "tool_0" in stub
+    assert "not an instruction" in stub
+    assert result.report.dropped_tool_names
+
+
+def test_explicit_preserve_indices_survive() -> None:
+    messages = _history()
+    # Индекс 4 — assistant note 0 после первой tool-пары; помечаем как
+    # обязательство владельца Run.
+    assert messages[4].content.startswith("note 0")
+    result = compact_history(messages, budget_chars=700, preserve_indices=[4])
+    assert any(m.content.startswith("note 0") for m in result.messages)
+
+
+def test_preserve_mark_keeps_whole_tool_pair() -> None:
+    messages = _history()
+    # Индекс 3 — tool result первой пары; пара сохраняется целиком.
+    assert messages[3].role == "tool"
+    result = compact_history(messages, budget_chars=700, preserve_indices=[3])
+    assert any(m.tool_call_id == "c0" for m in result.messages)
+    assert any(call["id"] == "c0" for m in result.messages for call in (m.tool_calls or []))
+
+
+def test_over_budget_preserved_is_explicit_not_dropped() -> None:
+    messages = [
+        LLMMessage(role="system", content="s" * 500),
+        LLMMessage(role="user", content="g" * 500),
+        LLMMessage(role="assistant", content="a" * 500),
+    ]
+    result = compact_history(messages, budget_chars=300)
+    assert result.report.over_budget is True
+    contents = [m.content for m in result.messages]
+    assert "s" * 500 in contents
+    assert "g" * 500 in contents
+    assert "a" * 500 not in contents
+
+
+def test_all_preserved_over_budget_has_no_stub() -> None:
+    messages = [
+        LLMMessage(role="system", content="s" * 500),
+        LLMMessage(role="user", content="g" * 500),
+    ]
+    result = compact_history(messages, budget_chars=300)
+    assert result.messages == tuple(messages)
+    assert result.report.over_budget is True
+    assert result.report.compacted is False
+
+
+def test_idempotent_and_deterministic() -> None:
+    messages = _history()
+    first = compact_history(messages, budget_chars=900)
+    second = compact_history(list(first.messages), budget_chars=900)
+    assert second.messages == first.messages
+    assert second.report.compacted is False
+    again = compact_history(messages, budget_chars=900)
+    assert again == first
+
+
+def test_original_history_not_mutated() -> None:
+    messages = _history()
+    snapshot = list(messages)
+    compact_history(messages, budget_chars=500)
+    assert messages == snapshot
+
+
+@pytest.mark.parametrize("budget", [0, -1, True, "900"])
+def test_invalid_budget_rejected(budget: object) -> None:
+    with pytest.raises(ValueError):
+        compact_history(_history(), budget_chars=budget)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("index", [-1, 10_000, True, "3"])
+def test_invalid_preserve_index_rejected(index: object) -> None:
+    with pytest.raises(ValueError):
+        compact_history(
+            _history(),
+            budget_chars=900,
+            preserve_indices=[index],  # type: ignore[list-item]
+        )
+
+
+def test_non_str_content_rejected() -> None:
+    messages = [LLMMessage(role="user", content=None)]  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        compact_history(messages, budget_chars=900)
