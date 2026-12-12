@@ -29,7 +29,7 @@
 | Версия для CAS | `shared/task_run.py:881-883` | `continuation_version` — ревизия, по которой идёт claim |
 | Ownership | `core/task_run_storage.py:1501-1509` (`_owned_row`) | строки прогона видны только при совпадении `principal_id` и `session_id` |
 | Доверенная привязка исполнения | `shared/tool_capture.py:177-187` (`CaptureBinding`) | требует `RunState.RUNNING`, копируется как неизменяемый |
-| Ограничение размера | `shared/task_run.py:120-124`, `_record_bounded` `:196-198` | запись RunState ≤ 64 КиБ, ≤ 256 ссылок |
+| Ограничение размера | `shared/task_run.py:105-106` (`MAX_RUN_STATE_PAYLOAD_BYTES`, `MAX_RUN_STATE_REFS`), `_record_bounded` `:196-198` | запись RunState ≤ 64 КиБ, ≤ 256 ссылок |
 | Битые записи | `shared/task_run.py:137-145` | `RunStateCorruptError`: отказ, а не «пустое состояние» |
 
 ## 2. Поля и кто их пишет
@@ -38,16 +38,16 @@
 |---|---|---|---|
 | `RunScope` (`principal_id`, `session_id`) | `shared/task_run.py:25` | `TaskRunStore.admit` из серверного контекста (`ui_chat.py:948`) | `_owned_row` (`task_run_storage.py:1501`), восстановление паузы (`run_state_recovery.py:58`) |
 | `TaskRun.state`, `version` | `shared/task_run.py:42-44` | `TaskRunStore.transition` с `TransitionAuthority` | `ui_chat.py`, recovery, acceptance |
-| `RunPolicyState(projection, sha256)` | `shared/task_run.py:227-234` | `RunOperatingStateRecorder.record_policy` (`run_state_recorder.py:336-353`) | recovery/PauseReader |
-| `PausedCallFacts` | `shared/task_run.py:257-276` | `record_pause` (`run_state_recorder.py:376+`) | восстановление паузы (`run_state_recovery.py:143`) |
-| `RunContinuationState` | `shared/task_run.py:376-434` | `record_pause`, `claim_pause` | `auto_preset._durable_pause_of` (`auto_preset.py:359-379`) |
-| `RunPostconditionRecord` | `shared/task_run.py:681-691` | `record_postconditions` (с фильтром `§9-N3`) | `run_state_recovery._restored_postconditions` (`:123`) |
-| `RunApprovalState` | `shared/task_run.py:724-729` | `record_approvals` (`task_run_storage.py:1353`) | recovery, resume |
-| `RunProcessRef` | `shared/task_run.py:756-761` | `record_processes` (`task_run_storage.py:1361`) | recovery evidence |
-| `RunOutcomeState` | `shared/task_run.py:786-800` | `record_outcome` (`task_run_storage.py:1369`) | `core/run_outcome`, чтение итога |
+| `RunPolicyState(projection, sha256)` | `shared/task_run.py:227-238` | `RunOperatingStateRecorder.record_policy` (`run_state_recorder.py:336-353`) | `core/run_state_recovery.py:75-82` (сверка хэша), `core/auto_preset.py:1383` |
+| `PausedCallFacts` | `shared/task_run.py:257-276` | `record_pause` (`run_state_recorder.py:376+`) | `core/run_state_recovery.py:143-196` (subject, `request_json`) |
+| `RunContinuationState` | `shared/task_run.py:376-434` | `record_pause`, `claim_pause` | `core/run_state_recovery.py:143-161`, `core/auto_preset.py:359-379` |
+| `RunPostconditionRecord` | `shared/task_run.py:681-691` | `record_postconditions` (с фильтром `§9-N3`) | `core/run_state_recovery.py:123-133` |
+| `RunApprovalState` | `shared/task_run.py:724-729` | `record_approvals` (`task_run_storage.py:1353`) | `core/run_state_recovery.py:191` (approved pause не возобновляется) |
+| `RunProcessRef` | `shared/task_run.py:755-761` | `record_processes` (`task_run_storage.py:1361`) | **runtime-читателя нет:** только десериализация `core/task_run_storage.py:1488-1494`. Тип помечен как будущий реестр E04-T05 (`shared/task_run.py:755-757`) |
+| `RunOutcomeState` | `shared/task_run.py:786-800` | `record_outcome` (`task_run_storage.py:1369-1376`) | **runtime-читателя нет:** запись валидируется `core/run_outcome.py:646` и собирается в `RunOperatingState`; потребителя проекции пока нет |
 | `RunOperatingState` (чтение) | `shared/task_run.py:877-888` | — (сборочная структура) | `task_run_storage.run_state` |
-| `RunSubmission` | `shared/task_run.py:91-101` | `TaskRunStore.submit_result` (`:647`) | acceptance |
-| `RunTransition` (история) | `shared/task_run.py:48-56` | `transition` | `events` (`:1268`), recovery evidence |
+| `RunSubmission` | `shared/task_run.py:91-101` | `TaskRunStore.submit_result` (`:647`) | acceptance `core/task_run_storage.py:796-812`, recovery evidence `:1148` |
+| `RunTransition` (история) | `shared/task_run.py:48-56` | `transition` | `events` (`core/task_run_storage.py:1268`), recovery evidence `:1127-1150` |
 
 ## 3. Граница доверия
 
@@ -64,8 +64,11 @@
   `outcome` (структурные факты, `RunOutcomeState` докстринг `:786-793`: `ui_label` не хранится).
 - **Цель прогона** хранится в `RunContinuationState.goal` (`shared/task_run.py:392`) как текст
   пользователя, не как текст модели.
-- **История** не хранится целиком: `history_only` (`:434`) сообщает, что историю надо собрать
-  заново из цели и ожидающей операции (`:383-386`).
+- **История** не хранится целиком. Поддерживаемая continuation v2 не хранит переписку: её
+  собирают заново из цели и ожидающей операции (`shared/task_run.py:383-386`). Признак
+  `history_only` (`shared/task_run.py:432-434`) — другое: это запись старой схемы v1, которая
+  читается только как история и никогда не возобновляется; `core/run_state_recovery.py:156-158`
+  отказывает ей с `resume_version_unsupported`.
 
 ## 4. Что Muse 1 и Muse 2 могут брать из RunState (предложение Execution)
 
@@ -78,8 +81,8 @@ Muse не пишет в RunState и не меняет `state`.
 | Идентичность | `RunScope` (`shared/task_run.py:25`), `TaskRun.task_run_id`, `attempt_id` (`:36-45`) | `admit` | идентичность выдаёт серверный слой; иначе Muse сможет назваться другим principal |
 | Разрешения | `RunPolicyState.projection` и `sha256` (`:227-238`), `RunApprovalState` (`:724-729`) | `record_policy`, `record_approvals` | approvals выданы пользователем; Muse не вправе их расширять |
 | Состояние бюджета | `RunContinuationState.max_tool_calls`, `max_model_tokens`, `tool_calls_used`, `model_usage` (`:397-407`), `deadline_seconds` (`:422`) | `record_pause`, `claim_pause` | бюджет уже списан движком; читатель не должен его тратить |
-| История ходов | `RunTransition` (`:48-56`), `RunSubmission` (`:91-101`), `history_only` (`:434`) | `transition`, `submit_result` | история — доверенные переходы; Muse не восстанавливает её из своей памяти |
-| Результат исполнения | `RunOutcomeState` (`:786-800`), `RunSubmission.content_digest` | `record_outcome`, `submit_result` | итог вычисляется из структурных фактов (`core/run_outcome`), а не из текста модели |
+| История ходов | `RunTransition` (`:48-56`), `RunSubmission` (`:91-101`) | `transition`, `submit_result` | история — доверенные переходы; Muse не восстанавливает её из своей памяти и не возобновляет старые записи v1 (`history_only`, `:432-434`) |
+| Результат исполнения | `RunOutcomeState` (`:786-800`), `RunSubmission.content_digest` | `record_outcome`, `submit_result` | итог вычисляется из структурных фактов (`core/run_outcome.py:646`), а не из текста модели. Читателя проекции сейчас нет — seam придётся добавить |
 | Состояние прогона | `TaskRun.state` (`:42`), `RunOperatingState` (`:877-888`) | `transition`, recorder | чтение нужно для маршрутизации; запись — только Execution |
 
 Минимальный seam, если это согласуют: одна функция чтения `run_state(scope, task_run_id)`
@@ -90,7 +93,7 @@ Muse не пишет в RunState и не меняет `state`.
 
 - Изменяемых ссылок на внутренние структуры: `CaptureBinding.store` (`shared/tool_capture.py:177-179`),
   `ToolCaptureStore`, `TaskRunStore`, `staging_pool`, объект `Agent`. Чтение идёт через проекцию.
-- Полномочий: `approved_categories`, approval-контекст Gateway (`core/tool_gateway.py:126`),
+- Полномочий: `approved_categories`, approval-контекст Gateway (`core/tool_gateway.py:123`),
   Desktop rules. Доступ ≠ разрешение.
 - Данных, восстановленных из checkpoint или памяти Muse: `RunContinuationState` читается
   только из store и только в scope (`core/run_state_recovery.py:40-64`);
@@ -98,8 +101,9 @@ Muse не пишет в RunState и не меняет `state`.
 - Полей, не привязанных к `Run` и principal: любые строки прогона вне `RunScope`
   (`core/task_run_storage.py:1501-1509`), тексты модели без пометки недоверия,
   аргументы инструментов сверх сохранённого subject.
-- Остатков исполнения: `processes`, retained stage, container identity
-  (`shared/task_run.py:756-761`; `core/workspace_python_execution.py:279-299`).
+- Остатков исполнения: `processes` (тип есть, runtime-потребителя нет,
+  `shared/task_run.py:755-757`), retained stage и container identity
+  (`core/workspace_python_execution.py:279-299`).
 
 ## 6. Открытые вопросы Техдиректору
 
