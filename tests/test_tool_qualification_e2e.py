@@ -10,8 +10,8 @@ helper for real (``RootlessStagePool.close``), refuses the next call before the
 launch with the exact reason and ``execution_started=False``, and runs again
 after a fresh pool restores the environment.
 
-State root: ``SLAVIK_VERIFIER_E2E_STATE`` (same cache as the verifier E2E), so
-the images are pulled once and each worktree sets its own value.
+State root: a fresh root per run under ``SLAVIK_VERIFIER_E2E_STATE`` with its
+own images, so cleanup of this run cannot touch a parallel run (DOT on #329).
 
 Qualification prerequisite found by running it: ``core/rootless_stage_helper.py``
 must not be group/world-writable (``chmod 644``); otherwise
@@ -60,12 +60,24 @@ def _requires_flag():
     )
 
 
-def _qualified_state() -> RootlessPodmanProfile:
-    """Reuse the verifier E2E qualification: same state root, same images."""
+def _state_helper():
     sys.path.insert(0, str(Path(__file__).parent))
-    from test_verifier_command_execution import _qualified_state as qualify
+    from tests import qualified_e2e_state
 
-    return qualify()
+    return qualified_e2e_state
+
+
+def _qualified_state() -> RootlessPodmanProfile:
+    """A per-run state root on the shared image cache.
+
+    ``tests/qualified_e2e_state.py`` links the immutable image layers and
+    copies the writable engine metadata, so cleanup of this run cannot stop a
+    container of a parallel run (DOT finding on #329).
+    """
+    sys.path.insert(0, str(Path(__file__).parent))
+    from tests import qualified_e2e_state
+
+    return qualified_e2e_state.qualify_run()
 
 
 def _staging_limits() -> StagingLimits:
@@ -178,3 +190,4 @@ def test_registered_workspace_run_through_gateway_follows_the_engine(
         assert _runs(workspace) == 2
     finally:
         pool.close()
+        _state_helper().release_run(profile.state_root)

@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import subprocess
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,12 +26,7 @@ from core.mwv.verifier_runtime import (
 )
 from core.rootless_podman import (
     CANONICAL_CHECK_COMMAND,
-    QUALIFIED_AMD64_DIGEST,
-    QUALIFIED_COMMAND_AMD64_DIGEST,
-    QUALIFIED_COMMAND_DIGEST,
     QUALIFIED_COMMAND_IMAGE,
-    QUALIFIED_PYTHON_DIGEST,
-    QUALIFIED_PYTHON_IMAGE,
     PreparedCommandContainer,
     RootlessPodmanProfile,
 )
@@ -44,6 +37,7 @@ from core.workspace_python_execution import (
     WorkspacePythonOutcome,
 )
 from shared.workspace_binding import WorkspaceUnavailable
+from tests import qualified_e2e_state
 
 CHECK_MAKEFILE = (
     "check:\n"
@@ -1011,75 +1005,16 @@ def test_command_executor_rejects_snapshot_criterion_mismatch(tmp_path, monkeypa
 # постоянном каталоге на диске: образы пуллятся один раз и переиспользуются.
 # Переопределить: SLAVIK_VERIFIER_E2E_STATE.
 
-E2E_STATE_ENV = "SLAVIK_VERIFIER_E2E_STATE"
-E2E_STATE_DEFAULT = "/home/ki/.cache/slavikai-qualified-verifier-e2e"
 
+def _run_profile():
+    """A fresh per-run engine state on the shared image cache.
 
-def _qualified_state():
-    state_root = Path(os.environ.get(E2E_STATE_ENV, E2E_STATE_DEFAULT))
-    state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for name in ("home", "config", "data", "storage", "runroot", "tmp", "hooks"):
-        (state_root / name).mkdir(mode=0o700, exist_ok=True)
-    (state_root / "containers.conf").write_text('[engine]\nruntime = "runc"\n')
-    # umask 002 даёт 664 — qualify требует не group/world-writable.
-    os.chmod(state_root / "containers.conf", 0o600)
-    probe = RootlessPodmanProfile(state_root, os.geteuid(), os.getegid(), "unqualified", (), ())
-    # Чистим только свои контейнеры от упавших прогонов; чужие не трогаем.
-    names = (
-        subprocess.run(
-            probe.argv() + ["ps", "--all", "--format", "{{.Names}}"],
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
-        .stdout.decode()
-        .split()
-    )
-    for name in names:
-        if name.startswith("slavikai-workspace-"):
-            subprocess.run(
-                probe.argv() + ["rm", "--force", "--time=1", "--ignore", name],
-                check=True,
-                timeout=60,
-            )
-    # Пулл строго по digest'ам: qualify требует в RepoDigests ОБА digest
-    # (index + amd64 manifest). Пулл по тегу ненадёжен — теги двигаются
-    # (python:3.12.16-slim-bookworm уже указывает на другой индекс), а пулл
-    # одного digest'а записывает только одну запись. Поэтому тянем оба
-    # digest'а: индекс + amd64-манифест, оба указывают на тот же образ.
-    # Пиннинг проверяет сам qualify (Id/Digest/RepoDigests).
-    for image_id, digests in (
-        (
-            QUALIFIED_PYTHON_IMAGE,
-            (QUALIFIED_PYTHON_DIGEST, QUALIFIED_AMD64_DIGEST),
-        ),
-        (
-            QUALIFIED_COMMAND_IMAGE,
-            (QUALIFIED_COMMAND_DIGEST, QUALIFIED_COMMAND_AMD64_DIGEST),
-        ),
-    ):
-        inspected = subprocess.run(
-            probe.argv() + ["image", "inspect", "--", image_id, "--format", "{{.RepoDigests}}"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        bound = inspected.returncode == 0 and all(
-            f"docker.io/library/python@{digest}" in inspected.stdout for digest in digests
-        )
-        if not bound:
-            subprocess.run(
-                probe.argv() + ["rmi", "--force", "--ignore", image_id],
-                check=False,
-                timeout=120,
-            )
-            for digest in digests:
-                subprocess.run(
-                    probe.argv() + ["pull", "--", f"docker.io/library/python@{digest}"],
-                    check=True,
-                    timeout=300,
-                )
-    return RootlessPodmanProfile.qualify(state_root)
+    Container state is per run (``tests/qualified_e2e_state.py``): the image
+    layers are linked read-only, the writable metadata is copied. Cleanup then
+    only reaches this run's containers (DOT finding on #329: one shared root
+    let a sweep of ``slavikai-workspace-*`` stop a parallel run).
+    """
+    return qualified_e2e_state.qualify_run()
 
 
 @pytest.mark.skipif(
@@ -1087,7 +1022,7 @@ def _qualified_state():
     reason="qualified verifier E2E needs a real rootless Podman state (opt-in)",
 )
 def test_qualified_command_executor_verifies_fixture_makefile(tmp_path):
-    profile = _qualified_state()
+    profile = _run_profile()
     assert profile.command_revision is not None
     pool = RootlessStagePool.open(profile, StagingLimits(16 * 1024 * 1024, 1024, 2))
     try:
@@ -1191,3 +1126,4 @@ def test_qualified_command_executor_verifies_fixture_makefile(tmp_path):
         assert not any(name.startswith("slavikai-workspace-") for name in names)
     finally:
         pool.close()
+        qualified_e2e_state.release_run(profile.state_root)
