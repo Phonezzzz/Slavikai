@@ -273,6 +273,12 @@ export function useSessionTransport({
     bufferedMessageEventsRef.current = bufferedMessageEventsRef.current.filter(
       (event) => event.seq > retainAfter,
     );
+    if (active.length === 0 && recoveredMessagesRef.current !== null
+      && initialLoadBoundaryRef.current === null) {
+      // The last overlapping load ended without applying a snapshot
+      // (error path): run the deferred reconciliation reload now.
+      void refreshMessagesRef.current?.();
+    }
   };
   const applyAppendedMessage = (appended: ChatMessage) => {
     setChatMessages((prev) => appendMessageIfAbsent(prev, appended));
@@ -332,11 +338,12 @@ export function useSessionTransport({
   const abandonInitialLoad = () => {
     // Initial load failed: close its snapshot boundary so later resync
     // snapshots are not merged against a load that will never land.
-    if (initialLoadBoundaryRef.current !== null) {
-      endSnapshotLoad(initialLoadBoundaryRef.current);
-      initialLoadBoundaryRef.current = null;
-    }
     recoveredMessagesRef.current = null;
+    if (initialLoadBoundaryRef.current !== null) {
+      const boundary = initialLoadBoundaryRef.current;
+      initialLoadBoundaryRef.current = null;
+      endSnapshotLoad(boundary);
+    }
   };
 
   const clearConversationState = () => {
