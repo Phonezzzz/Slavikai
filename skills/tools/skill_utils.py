@@ -8,6 +8,28 @@ import yaml
 
 SchemaData = dict[str, object]
 
+#: Front-matter keys defined by ``skills/_schema/skill.schema.json``
+#: (``additionalProperties: false``). Unknown keys must be rejected here:
+#: ``validate_front_matter`` builds its payload from known fields only, so
+#: without this check a typo'd key (e.g. ``dependecies``) would be silently
+#: dropped and the skill would ship without the intended metadata.
+KNOWN_FRONT_MATTER_KEYS = frozenset(
+    {
+        "id",
+        "version",
+        "title",
+        "entrypoints",
+        "patterns",
+        "requires",
+        "dependencies",
+        "supporting",
+        "risk",
+        "tests",
+        "deprecated",
+        "replaced_by",
+    }
+)
+
 
 @dataclass(frozen=True)
 class SkillFrontMatter:
@@ -112,6 +134,9 @@ def _normalize_keys(raw: dict[object, object], path: Path) -> dict[str, object]:
 
 
 def _coerce_front_matter(front: dict[str, object], path: Path) -> SkillFrontMatter:
+    unknown = sorted(set(front) - KNOWN_FRONT_MATTER_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown front matter keys {unknown}: {path}")
     return SkillFrontMatter(
         id=_require_str(front, "id", path),
         version=_require_str(front, "version", path),

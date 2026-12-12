@@ -74,10 +74,60 @@ def write_manifest(path: Path, manifest: dict[str, object]) -> None:
 
 
 def check_manifest(path: Path, manifest: dict[str, object]) -> bool:
+    return not manifest_drift(path, manifest)
+
+
+def manifest_drift(path: Path, manifest: dict[str, object]) -> list[str]:
+    """Per-skill drift between the committed manifest and the source tree.
+
+    ``--check`` used to report only "out of date"; naming the added,
+    removed and changed skills (and which fields changed, never the
+    instruction bodies) tells the author whether the fix is a rebuild
+    or a source edit that was not meant to ship.
+    """
     if not path.exists():
-        return False
-    existing = json.loads(path.read_text(encoding="utf-8"))
-    return existing == manifest
+        return [f"manifest missing: {path}"]
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return [f"manifest unreadable: {exc}"]
+    if not isinstance(existing, dict):
+        return ["manifest payload is not an object"]
+    drift: list[str] = []
+    if existing.get("manifest_version") != manifest.get("manifest_version"):
+        drift.append(
+            "manifest_version: "
+            f"{existing.get('manifest_version')!r} != {manifest.get('manifest_version')!r}"
+        )
+    existing_skills = _skills_by_id(existing.get("skills"))
+    if existing_skills is None:
+        return [*drift, "manifest skills is not a list of entries with ids"]
+    built_skills = _skills_by_id(manifest.get("skills")) or {}
+    for skill_id in sorted(set(built_skills) - set(existing_skills)):
+        drift.append(f"skill added in source, missing from manifest: {skill_id}")
+    for skill_id in sorted(set(existing_skills) - set(built_skills)):
+        drift.append(f"skill in manifest, missing from source: {skill_id}")
+    for skill_id in sorted(set(existing_skills) & set(built_skills)):
+        before, after = existing_skills[skill_id], built_skills[skill_id]
+        changed = sorted(
+            key for key in set(before) | set(after) if before.get(key) != after.get(key)
+        )
+        if changed:
+            drift.append(f"skill changed: {skill_id} ({', '.join(changed)})")
+    return drift
+
+
+def _skills_by_id(raw: object) -> dict[str, dict[str, object]] | None:
+    if not isinstance(raw, list):
+        return None
+    by_id: dict[str, dict[str, object]] = {}
+    for entry in raw:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            return None
+        if entry["id"] in by_id:
+            return None
+        by_id[entry["id"]] = entry
+    return by_id
 
 
 def _hash_file(path: Path) -> str:
@@ -105,9 +155,12 @@ def main() -> int:
     args = _parse_args()
     manifest = build_manifest(skills_root=args.skills_root, schema_path=args.schema)
     if args.check:
-        if check_manifest(args.output, manifest):
+        drift = manifest_drift(args.output, manifest)
+        if not drift:
             return 0
-        print("skills.manifest.json is out of date", file=sys.stderr)
+        print("skills.manifest.json is out of date:", file=sys.stderr)
+        for line in drift:
+            print(f"  {line}", file=sys.stderr)
         return 1
     write_manifest(args.output, manifest)
     return 0

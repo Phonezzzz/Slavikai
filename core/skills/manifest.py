@@ -65,10 +65,15 @@ def _parse_manifest(data: object) -> SkillManifest:
     if not isinstance(raw_skills, list):
         raise SkillManifestError("skills must be a list")
     skills: list[SkillEntry] = []
+    seen_ids: set[str] = set()
     for raw in raw_skills:
         if not isinstance(raw, dict):
             raise SkillManifestError("skill entry must be an object")
-        skills.append(_parse_entry(raw))
+        entry = _parse_entry(raw)
+        if entry.id in seen_ids:
+            raise SkillManifestError(f"duplicate skill id in manifest: {entry.id}")
+        seen_ids.add(entry.id)
+        skills.append(entry)
     return SkillManifest(manifest_version=manifest_version, skills=skills)
 
 
@@ -120,9 +125,9 @@ def _require_str_list(raw: dict[str, object], key: str) -> list[str]:
     value = raw.get(key)
     if not isinstance(value, list):
         raise SkillManifestError(f"{key} must be a list")
-    if not all(isinstance(item, str) for item in value):
-        raise SkillManifestError(f"{key} must be a list of strings")
-    return [item for item in value if item]
+    if not all(isinstance(item, str) and item for item in value):
+        raise SkillManifestError(f"{key} must be a list of non-empty strings")
+    return list(value)
 
 
 def _require_risk(raw: dict[str, object], key: str) -> SkillRisk:

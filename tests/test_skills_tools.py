@@ -82,3 +82,215 @@ def test_lint_rejects_empty_instruction_body(tmp_path: Path) -> None:
     errors = lint_skills(skills_root, schema_dst)
 
     assert any("instructions body must be non-empty" in error for error in errors)
+
+
+def _skills_root(tmp_path: Path) -> tuple[Path, Path]:
+    repo_root = Path(__file__).resolve().parents[1]
+    skills_root = tmp_path / "skills"
+    schema_dst = skills_root / "_schema" / "skill.schema.json"
+    schema_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(repo_root / "skills" / "_schema" / "skill.schema.json", schema_dst)
+    return skills_root, schema_dst
+
+
+def _write_named_skill(
+    skills_root: Path,
+    skill_id: str,
+    *,
+    supporting: bool = False,
+    dependencies: str = "[]",
+    patterns: str | None = None,
+    extra: str = "",
+) -> Path:
+    path = skills_root / skill_id / "skill.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if patterns is None:
+        patterns = "[]" if supporting else f"[{skill_id} pattern]"
+    entrypoints = "[]" if supporting else "[tool]"
+    path.write_text(
+        "---\n"
+        f"id: {skill_id}\n"
+        "version: 1.0.0\n"
+        f"title: {skill_id}\n"
+        f"entrypoints: {entrypoints}\n"
+        f"patterns: {patterns}\n"
+        "requires: []\n"
+        f"dependencies: {dependencies}\n"
+        f"supporting: {str(supporting).lower()}\n"
+        "risk: low\n"
+        "tests: []\n"
+        f"{extra}"
+        "---\n\n"
+        f"# {skill_id}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_lint_rejects_unknown_front_matter_key(tmp_path: Path) -> None:
+    skills_root, schema = _skills_root(tmp_path)
+    _write_named_skill(skills_root, "example", extra="dependecies: []\n")
+
+    errors = lint_skills(skills_root, schema)
+
+    assert any("Unknown front matter keys" in error for error in errors)
+
+
+def test_lint_rejects_id_directory_mismatch(tmp_path: Path) -> None:
+    skills_root, schema = _skills_root(tmp_path)
+    path = _write_named_skill(skills_root, "example")
+    moved = skills_root / "renamed" / "skill.md"
+    moved.parent.mkdir(parents=True)
+    path.rename(moved)
+
+    errors = lint_skills(skills_root, schema)
+
+    assert any("does not match directory" in error for error in errors)
+
+
+def test_lint_rejects_missing_and_non_supporting_dependencies(tmp_path: Path) -> None:
+    skills_root, schema = _skills_root(tmp_path)
+    _write_named_skill(skills_root, "helper")
+    _write_named_skill(skills_root, "example", dependencies="[helper, ghost]")
+
+    errors = lint_skills(skills_root, schema)
+
+    assert any("dependency helper is not supporting" in error for error in errors)
+    assert any("depends on missing skill ghost" in error for error in errors)
+
+
+def test_lint_rejects_dependency_cycle(tmp_path: Path) -> None:
+    skills_root, schema = _skills_root(tmp_path)
+    _write_named_skill(skills_root, "alpha", supporting=True, dependencies="[beta]")
+    _write_named_skill(skills_root, "beta", supporting=True, dependencies="[alpha]")
+
+    errors = lint_skills(skills_root, schema)
+
+    assert any("dependency cycle" in error for error in errors)
+
+
+def test_lint_rejects_dangling_replaced_by(tmp_path: Path) -> None:
+    skills_root, schema = _skills_root(tmp_path)
+    _write_named_skill(
+        skills_root,
+        "old",
+        extra="deprecated: true\nreplaced_by: ghost\n",
+    )
+
+    errors = lint_skills(skills_root, schema)
+
+    assert any("replaced_by missing skill ghost" in error for error in errors)
+
+
+def test_lint_rejects_pattern_collision_between_workflow_skills(tmp_path: Path) -> None:
+    skills_root, schema = _skills_root(tmp_path)
+    _write_named_skill(skills_root, "alpha", patterns="[shared pattern]")
+    _write_named_skill(skills_root, "beta", patterns="[Shared Pattern]")
+
+    errors = lint_skills(skills_root, schema)
+
+    assert any("claimed by both alpha and beta" in error for error in errors)
+
+
+def test_lint_allows_deprecated_pattern_overlap(tmp_path: Path) -> None:
+    skills_root, schema = _skills_root(tmp_path)
+    _write_named_skill(skills_root, "alpha", patterns="[shared pattern]")
+    _write_named_skill(
+        skills_root,
+        "old",
+        patterns="[shared pattern]",
+        extra="deprecated: true\nreplaced_by: alpha\n",
+    )
+
+    assert lint_skills(skills_root, schema) == []
+
+
+def test_lint_rejects_test_path_escaping_repository(tmp_path: Path) -> None:
+    skills_root, schema = _skills_root(tmp_path)
+    path = _write_named_skill(skills_root, "example")
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("tests: []", "tests: [../outside.py]"),
+        encoding="utf-8",
+    )
+
+    errors = lint_skills(skills_root, schema)
+
+    assert any("escapes repository" in error for error in errors)
+
+
+def test_manifest_drift_names_added_removed_and_changed_skills(tmp_path: Path) -> None:
+    import json
+
+    from skills.tools.build_manifest import manifest_drift, write_manifest
+
+    skills_root, schema = _skills_root(tmp_path)
+    _write_named_skill(skills_root, "alpha")
+    _write_named_skill(skills_root, "beta")
+    manifest = build_manifest(skills_root=skills_root, schema_path=schema)
+    manifest_path = skills_root / "_generated" / "skills.manifest.json"
+    write_manifest(manifest_path, manifest)
+    assert manifest_drift(manifest_path, manifest) == []
+
+    committed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    committed["skills"] = [s for s in committed["skills"] if s["id"] != "beta"]
+    committed["skills"][0]["title"] = "Stale title"
+    committed["skills"].append({**committed["skills"][0], "id": "ghost"})
+    manifest_path.write_text(json.dumps(committed), encoding="utf-8")
+
+    drift = manifest_drift(manifest_path, manifest)
+
+    assert any("missing from manifest: beta" in line for line in drift)
+    assert any("missing from source: ghost" in line for line in drift)
+    assert any("skill changed: alpha (title)" in line for line in drift)
+
+
+def test_manifest_drift_reports_missing_and_unreadable(tmp_path: Path) -> None:
+    from skills.tools.build_manifest import manifest_drift
+
+    missing = tmp_path / "nope.json"
+    assert manifest_drift(missing, {"manifest_version": 2, "skills": []})
+
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    drift = manifest_drift(broken, {"manifest_version": 2, "skills": []})
+    assert any("unreadable" in line for line in drift)
+
+
+def test_runtime_manifest_rejects_duplicate_ids_and_empty_list_items(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    import pytest
+
+    from core.skills.manifest import SkillManifestError, load_manifest
+
+    entry = {
+        "id": "alpha",
+        "version": "1.0.0",
+        "title": "Alpha",
+        "entrypoints": ["tool"],
+        "patterns": ["alpha"],
+        "requires": [],
+        "dependencies": [],
+        "supporting": False,
+        "risk": "low",
+        "tests": [],
+        "path": "skills/alpha/skill.md",
+        "content_hash": "hash",
+        "instructions": "Do alpha.",
+    }
+    path = tmp_path / "skills.manifest.json"
+    path.write_text(
+        json.dumps({"manifest_version": 2, "skills": [entry, entry]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SkillManifestError, match="duplicate skill id"):
+        load_manifest(path, dev_mode=False)
+
+    path.write_text(
+        json.dumps({"manifest_version": 2, "skills": [{**entry, "patterns": ["alpha", ""]}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SkillManifestError, match="non-empty strings"):
+        load_manifest(path, dev_mode=False)
