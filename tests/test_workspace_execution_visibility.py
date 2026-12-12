@@ -244,11 +244,46 @@ def test_the_agent_reports_a_blocked_principal_as_its_own_case(tmp_path: Path) -
 
     agent = _agent(tmp_path)
     agent._python_backend = _Backend()  # type: ignore[assignment]
-    detail = agent._workspace_run_hidden_detail(ToolAvailability.UNAVAILABLE)
+    # The stage answer belongs to the probe pass: read both in one pass.
+    observed = agent._workspace_run_availability()
+    detail = agent._workspace_run_hidden_detail(observed)
+
     assert detail is not None
     assert detail[0] == "workspace_principal_stage_busy"
     assert detail[2] is True
     assert "удержанный stage" in detail[1]
+    assert "недоступна" not in detail[1]
+
+
+def test_the_stage_and_the_probe_are_read_once_per_pass(tmp_path: Path) -> None:
+    """DOT on #338: one reading of one state per listing pass."""
+    reads: list[str] = []
+    stage = {"blocked": False}
+
+    class _Pool:
+        def principal_blocked(self, principal_id: str) -> bool:
+            del principal_id
+            reads.append("stage")
+            return stage["blocked"]
+
+    class _Backend:
+        python_executor = type("E", (), {"staging_pool": _Pool()})()
+
+        def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
+            del principal_id
+            return ToolAvailability.UNAVAILABLE
+
+    agent = _agent(tmp_path)
+    agent._python_backend = _Backend()  # type: ignore[assignment]
+    observed = agent._workspace_run_availability()
+    # The stage becomes busy after the probe: the pass must not change its mind.
+    stage["blocked"] = True
+    detail = agent._workspace_run_hidden_detail(observed)
+
+    assert reads == ["stage"]
+    assert detail is not None
+    assert detail[0] == "sandbox_execution_unavailable"
+    assert "stage" not in detail[1]
 
 
 def test_the_reason_comes_from_the_probe_that_hid_the_tool(tmp_path: Path) -> None:

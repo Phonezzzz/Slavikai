@@ -4,6 +4,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, cast
 
@@ -151,6 +152,14 @@ CHAT_EXPOSED_READ_TOOLS: Final[frozenset[str]] = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class _WorkspaceRunObservation:
+    """One reading of the run backend: health plus the stage of the principal."""
+
+    availability: ToolAvailability
+    stage_blocked: bool
+
+
 class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
     """SlavikAI Core v1.0 — Распределённый рассуждающий агент."""
 
@@ -207,6 +216,8 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         # E04-T04: remembered only to tell a degraded environment from one that
         # was never qualified.
         self._workspace_run_was_available = False
+        # The last listing reading; a reason is built only from its own pass.
+        self._workspace_run_observation: _WorkspaceRunObservation | None = None
         self._workspace_access = workspace_access
         self._workspace_pool = workspace_pool
         self._chatgpt_plan = chatgpt_plan
@@ -457,13 +468,31 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         Evaluated on every listing: no TTL cache, so a backend that loses or
         regains its qualified profile changes the published list at the next
         run start instead of serving a stale claim.
+
+        The stage question is asked here, next to the probe, and both answers
+        travel together: the reason for hiding the tool is built from this one
+        reading, never from a later second look at the same state (DOT on #338).
         """
+        observation = self._observe_workspace_run()
+        self._workspace_run_observation = observation
+        if observation.availability is ToolAvailability.AVAILABLE:
+            self._workspace_run_was_available = True
+        return observation.availability
+
+    def _observe_workspace_run(self) -> _WorkspaceRunObservation:
+        """The probe and the stage question, read once for one listing pass."""
         availability = python_execution_availability(
             self._python_backend, principal_id=self.user_id
         )
-        if availability is ToolAvailability.AVAILABLE:
-            self._workspace_run_was_available = True
-        return availability
+        blocked = False
+        executor = getattr(self._python_backend, "python_executor", None)
+        pool = getattr(executor, "staging_pool", None)
+        if pool is not None:
+            try:
+                blocked = bool(pool.principal_blocked(self.user_id))
+            except Exception:  # noqa: BLE001 - the note is best effort
+                blocked = False
+        return _WorkspaceRunObservation(availability=availability, stage_blocked=blocked)
 
     def _workspace_run_hidden_detail(
         self, availability: ToolAvailability
@@ -483,14 +512,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                 "отсутствует. Нужна проверка конфигурации rootless-среды.",
                 False,
             )
-        executor = getattr(self._python_backend, "python_executor", None)
-        pool = getattr(executor, "staging_pool", None)
-        if pool is not None:
-            try:
-                blocked = bool(pool.principal_blocked(self.user_id))
-            except Exception:  # noqa: BLE001 - the note is best effort
-                blocked = False
-            if blocked:
+        observation = self._workspace_run_observation
+        if observation is not None and observation.availability is availability:
+            if observation.stage_blocked:
                 return (
                     "workspace_principal_stage_busy",
                     "У principal есть активный или удержанный stage: следующий запуск "
