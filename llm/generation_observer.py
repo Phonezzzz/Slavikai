@@ -24,8 +24,9 @@ Boundaries, mirroring the seam contract:
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol, Sequence
+from typing import Protocol
 
 from llm.prefix_stability import (
     PrefixSegment,
