@@ -354,9 +354,30 @@ def test_pin_unpin_keeps_vector_revision_in_sync(tmp_path, monkeypatch) -> None:
         assert action("preference:response_format") is not None
         atom = agent._canonical_store.get_by_stable_key("preference:response_format")
         assert atom is not None
-        records = [r for r in agent.vectors.list_namespace("atoms") if r.path == "preference:response_format"]
+        records = [
+            r
+            for r in agent.vectors.list_namespace("atoms")
+            if r.path == "preference:response_format"
+        ]
         assert len(records) == 1
         assert records[0].meta["revision"] == atom.revision
+
+
+def test_pin_succeeds_when_vector_sync_fails(tmp_path, monkeypatch) -> None:
+    agent = _build_agent(tmp_path, monkeypatch)
+    agent.capture_memory_claims_from_text(
+        "remember i prefer markdown output",
+        source_kind="chat.explicit_remember",
+        source_id="session-pin-fail",
+    )
+
+    def _boom(atom):
+        raise RuntimeError("embeddings unavailable")
+
+    agent._atom_embedding_index.sync_atom = _boom  # type: ignore[method-assign]
+    pinned = agent.pin_memory_atom("preference:response_format")
+    assert pinned is not None
+    assert pinned["pinned"] is True
 
 
 def test_agent_context_includes_session_summary_slot(tmp_path, monkeypatch) -> None:
