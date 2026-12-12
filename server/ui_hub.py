@@ -1653,7 +1653,8 @@ class UIHub:
                 and self._messages_for_lane(state.messages, lane=lane) != expected_history
             ):
                 raise MessageHistoryConflictError("Accepted history changed")
-            state.messages.append(normalized_message)
+            previous_messages = state.messages
+            state.messages = [*previous_messages, normalized_message]
             if (
                 self._max_messages_per_session > 0
                 and len(state.messages) > self._max_messages_per_session
@@ -1661,7 +1662,14 @@ class UIHub:
                 state.messages = state.messages[-self._max_messages_per_session :]
             history = self._messages_for_lane(state.messages, lane=lane)
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            try:
+                await self._persist_session_locked(session_id)
+            except Exception:
+                # Roll back: an unpersisted message must not satisfy the
+                # idempotent-append check on retry, or the retry would
+                # report success without persisting or publishing.
+                state.messages = previous_messages
+                raise
             self._prune_sessions_locked(keep_session_id=session_id)
             subscribers = list(state.subscribers.values())
             event = self._build_event(
@@ -2173,12 +2181,28 @@ class UIHub:
             return
         # Must-deliver: evict droppable progress first, then superseded
         # snapshot control events. Queued terminal events are never evicted.
-        if self._evict_oldest_droppable_event(queue) or self._evict_oldest_snapshot_event(queue):
+        if self._evict_oldest_droppable_event(queue):
             try:
                 queue.put_nowait(event)
                 return
             except asyncio.QueueFull:
                 pass
+        evicted_snapshot = self._evict_oldest_snapshot_event(queue)
+        if evicted_snapshot is not None:
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+            else:
+                if evicted_snapshot == "session.workflow" and event.get("type") != (
+                    "session.workflow"
+                ):
+                    # The evicted workflow snapshot is not replaced by this
+                    # event; without resync the tab keeps stale mode/task
+                    # state indefinitely.
+                    self._mark_subscriber_out_of_sync(subscriber, reason="snapshot_evicted")
+                    self._flush_pending_resync(subscriber)
+                return
         # Delivery is impossible without dropping a terminal event: fail
         # loudly via resync instead of losing the event silently. The
         # persisted message/workflow state is reloaded by the client.
@@ -2336,21 +2360,24 @@ class UIHub:
                 return True
         return False
 
-    def _evict_oldest_snapshot_event(self, queue: asyncio.Queue[dict[str, JSONValue]]) -> bool:
+    def _evict_oldest_snapshot_event(
+        self, queue: asyncio.Queue[dict[str, JSONValue]]
+    ) -> str | None:
         """Evict the oldest superseded snapshot (status/workflow).
 
-        Snapshots are re-read on resync/reconnect, unlike terminal events,
-        which are never evicted.
+        Returns the evicted event type, or None. Snapshots are re-read on
+        resync/reconnect, unlike terminal events, which are never evicted.
         """
         queue_items_raw = getattr(queue, "_queue", None)
         if not isinstance(queue_items_raw, deque):
-            return False
+            return None
         queue_items = cast(deque[dict[str, JSONValue]], queue_items_raw)
         for idx, candidate in enumerate(queue_items):
             if isinstance(candidate, dict) and candidate.get("type") in _SNAPSHOT_EVENT_TYPES:
+                evicted_type = candidate.get("type")
                 del queue_items[idx]
-                return True
-        return False
+                return evicted_type if isinstance(evicted_type, str) else None
+        return None
 
     def _mark_subscriber_out_of_sync(self, subscriber: _SubscriberState, *, reason: str) -> None:
         subscriber.out_of_sync = True

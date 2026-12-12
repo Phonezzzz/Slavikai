@@ -2489,6 +2489,12 @@ async def handle_ui_approval_continue(
                             mode=str(mode), active_plan=None, active_task=None
                         ),
                     )
+                # Stream before append, like the normal send path: clients
+                # apply message.append immediately, so appending first
+                # would show the final and then a transient copy of it.
+                await _publish_chat_stream_from_text(
+                    hub, session_id=session_id, stream_id=stream_id, content=text, lane="chat"
+                )
                 await hub.append_message(
                     session_id,
                     hub.create_message(
@@ -2499,9 +2505,6 @@ async def handle_ui_approval_continue(
                 await hub.set_session_output(session_id, text)
                 if next_decision is not None:
                     await hub.set_session_decision(session_id, next_decision)
-                await _publish_chat_stream_from_text(
-                    hub, session_id=session_id, stream_id=stream_id, content=text, lane="chat"
-                )
                 result: dict[str, JSONValue] = {
                     "ok": result_recorded,
                     "source_endpoint": "chat.tool_continue",

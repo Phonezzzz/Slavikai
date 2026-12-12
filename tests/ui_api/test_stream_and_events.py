@@ -2435,3 +2435,82 @@ def test_ui_hub_queued_resync_signal_is_never_evicted() -> None:
         assert "message.append" in _queued_types(queue)
 
     asyncio.run(run())
+
+
+def test_ui_hub_append_rolls_back_when_persist_fails() -> None:
+    async def run() -> None:
+        from server.ui_session_storage import InMemoryUISessionStorage
+
+        class FlakyStorage(InMemoryUISessionStorage):
+            fail_next_save = False
+
+            def save_session(self, session, **kwargs) -> None:
+                if self.fail_next_save:
+                    self.fail_next_save = False
+                    raise OSError("disk full")
+                super().save_session(session, **kwargs)
+
+        storage = FlakyStorage()
+        hub = UIHub(storage=storage)
+        session_id = "append-persist-failure-session"
+        queue = await hub.subscribe(session_id)
+        message = hub.create_message(
+            role="assistant", content="final", lane="chat", message_id="persist-1"
+        )
+        storage.fail_next_save = True
+        with pytest.raises(OSError):
+            await hub.append_message(session_id, message, lane="chat")
+        assert await hub.get_messages(session_id, lane="chat") == []
+        assert _queued_types(queue).count("message.append") == 0
+        # Retry with the same message_id really persists and publishes.
+        await hub.append_message(session_id, dict(message), lane="chat")
+        stored = await hub.get_messages(session_id, lane="chat")
+        assert [item["message_id"] for item in stored] == ["persist-1"]
+        assert _queued_types(queue).count("message.append") == 1
+
+    asyncio.run(run())
+
+
+def test_ui_hub_workflow_snapshot_eviction_requests_resync() -> None:
+    async def run() -> None:
+        hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        session_id = "workflow-eviction-session"
+        queue = await hub.subscribe(session_id)
+        await hub.publish(
+            session_id,
+            {"type": "message.append", "payload": {"session_id": session_id, "lane": "chat"}},
+        )
+        await hub.publish(
+            session_id,
+            {"type": "session.workflow", "payload": {"session_id": session_id, "mode": "auto"}},
+        )
+        await hub.publish(
+            session_id,
+            {"type": "chat.stream.done", "payload": {"session_id": session_id, "stream_id": "s-1"}},
+        )
+        assert _queued_types(queue) == ["message.append", "chat.stream.done"]
+        _ = await queue.get()
+        await hub.flush_pending_resync(session_id, queue)
+        assert "session.resync_required" in _queued_types(queue)
+
+        # A newer workflow snapshot replacing an older one needs no resync.
+        hub2 = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        queue2 = await hub2.subscribe(session_id)
+        await hub2.publish(
+            session_id,
+            {"type": "message.append", "payload": {"session_id": session_id, "lane": "chat"}},
+        )
+        await hub2.publish(
+            session_id,
+            {"type": "session.workflow", "payload": {"session_id": session_id, "mode": "ask"}},
+        )
+        await hub2.publish(
+            session_id,
+            {"type": "session.workflow", "payload": {"session_id": session_id, "mode": "auto"}},
+        )
+        assert _queued_types(queue2) == ["message.append", "session.workflow"]
+        _ = await queue2.get()
+        await hub2.flush_pending_resync(session_id, queue2)
+        assert "session.resync_required" not in _queued_types(queue2)
+
+    asyncio.run(run())

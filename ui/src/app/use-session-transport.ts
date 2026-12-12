@@ -427,7 +427,8 @@ export function useSessionTransport({
         );
         } finally {
           messagesSnapshotInFlight = false;
-          const buffered = bufferedMessageEvents.splice(0);
+          const buffered = cancelled ? [] : bufferedMessageEvents.splice(0);
+          bufferedMessageEvents.length = 0;
           buffered.forEach((bufferedEvent) => {
             if (bufferedEvent.kind === 'append') {
               applyAppendedMessage(bufferedEvent.message);
