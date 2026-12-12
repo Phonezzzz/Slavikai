@@ -138,3 +138,20 @@ def test_system_limit_exceeded_is_reported() -> None:
 def test_invalid_system_limit_raises() -> None:
     with pytest.raises(ValueError):
         validate_resume(_payload([]), max_system_messages=-1)
+
+
+def test_tool_result_outside_contiguous_block_is_not_ok() -> None:
+    """Регрессия Codex P2 PR #339: user между вызовом и результатом."""
+    messages = [
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=[{"id": "c1", "type": "function", "function": {"name": "read"}}],
+        ),
+        LLMMessage(role="user", content="interruption"),
+        LLMMessage(role="tool", content="late result", tool_call_id="c1"),
+    ]
+    result = validate_resume(_payload(messages))
+    assert not result.ok
+    assert result.dangling_call_ids == ("c1",)
+    assert result.orphan_tool_indices == (2,)

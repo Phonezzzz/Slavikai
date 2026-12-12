@@ -81,11 +81,25 @@ class ResumeValidation:
 def _tool_pair_issues(
     messages: Sequence[LLMMessage],
 ) -> tuple[tuple[int, ...], tuple[str, ...]]:
-    """Orphan tool-сообщения и dangling вызовы в порядке истории."""
+    """Orphan tool-сообщения и dangling вызовы в порядке истории.
+
+    Результаты валидны только непрерывным блоком непосредственно после
+    ``assistant`` с tool_calls: промежуточное сообщение другого типа
+    закрывает блок, незакрытые вызовы становятся dangling, а поздний
+    ``tool`` с тем же id — orphan. Иначе история с нарушенным порядком
+    native tool calling объявлялась бы пригодной для восстановления.
+    """
     pending: dict[str, int] = {}
+    dangling: set[str] = set()
     orphans: list[int] = []
+
+    def close_block() -> None:
+        dangling.update(pending)
+        pending.clear()
+
     for index, message in enumerate(messages):
         if message.role == "assistant" and message.tool_calls:
+            close_block()
             for call in message.tool_calls:
                 if isinstance(call, dict):
                     call_id = call.get("id")
@@ -99,8 +113,10 @@ def _tool_pair_issues(
                     del pending[call_id]
             else:
                 orphans.append(index)
-    dangling = tuple(sorted(pending))
-    return tuple(orphans), dangling
+        else:
+            close_block()
+    close_block()
+    return tuple(orphans), tuple(sorted(dangling))
 
 
 def validate_resume(
