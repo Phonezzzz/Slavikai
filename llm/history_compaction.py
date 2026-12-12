@@ -91,10 +91,18 @@ class CompactionReport:
 
 @dataclass(frozen=True)
 class CompactionResult:
-    """Сжатая история и отчёт о том, что именно произошло."""
+    """Сжатая история и отчёт о том, что именно произошло.
+
+    ``kept_positions[i]`` — позиция исходного сообщения ``i`` в
+    ``messages`` или ``None``, если оно выброшено. Карта по позициям,
+    а не по идентичности объектов: один и тот же объект ``LLMMessage``
+    может встречаться в истории несколько раз, и потребитель
+    (context pipeline) обязан защищать именно указанное вхождение.
+    """
 
     messages: tuple[LLMMessage, ...]
     report: CompactionReport
+    kept_positions: tuple[int | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -164,6 +172,7 @@ def compact_history(
                 compacted=False,
                 over_budget=False,
             ),
+            kept_positions=tuple(range(len(messages))),
         )
 
     units = _build_units(messages, sizes, preserved_marks)
@@ -191,6 +200,7 @@ def compact_history(
     dropped_set = set(dropped_indices)
 
     result: list[LLMMessage] = []
+    kept_positions: list[int | None] = [None] * len(messages)
     stub_inserted = False
     for index, message in enumerate(messages):
         if index in dropped_set:
@@ -203,6 +213,7 @@ def compact_history(
                 )
                 stub_inserted = True
             continue
+        kept_positions[index] = len(result)
         result.append(message)
 
     result_chars = sum(message_chars(message) for message in result)
@@ -224,6 +235,7 @@ def compact_history(
                 compacted=False,
                 over_budget=original_chars > budget_chars,
             ),
+            kept_positions=tuple(range(len(messages))),
         )
     return CompactionResult(
         messages=tuple(result),
@@ -239,6 +251,7 @@ def compact_history(
             compacted=bool(dropped_indices),
             over_budget=result_chars > budget_chars,
         ),
+        kept_positions=tuple(kept_positions),
     )
 
 

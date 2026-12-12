@@ -222,30 +222,28 @@ def _expand_preserved_units(
 
 def _map_preserved_indices(
     original: Sequence[LLMMessage],
-    compacted: Sequence[LLMMessage],
+    kept_positions: Sequence[int | None],
     preserve_indices: Sequence[int],
 ) -> tuple[int, ...]:
     """Перевести preserve_indices исходной истории в координаты compaction.
 
-    Compaction возвращает те же объекты сообщений (кроме stub), поэтому
-    соответствие ищется по идентичности; каждая позиция compacted
-    используется не более одного раза. Preserved сообщение обязано
-    пережить compaction — отсутствие означает нарушение инварианта
-    механизма, а не штатный исход.
+    Используется карта позиций ``CompactionResult.kept_positions``,
+    а не идентичность объектов: один объект ``LLMMessage`` может
+    встречаться в истории несколько раз, и защищать нужно именно
+    указанное вхождение. Preserved сообщение обязано пережить
+    compaction — отсутствие означает нарушение инварианта механизма,
+    а не штатный исход.
     """
-    used: set[int] = set()
+    if len(kept_positions) != len(original):
+        raise RuntimeError("kept_positions compaction не соответствует исходной истории")
     mapped: list[int] = []
     for index in _expand_preserved_units(original, preserve_indices):
-        target = original[index]
-        for position, message in enumerate(compacted):
-            if position not in used and message is target:
-                used.add(position)
-                mapped.append(position)
-                break
-        else:
+        position = kept_positions[index]
+        if position is None:
             raise RuntimeError(
                 f"preserved сообщение с исходным индексом {index} потеряно при compaction"
             )
+        mapped.append(position)
     return tuple(mapped)
 
 
@@ -317,7 +315,7 @@ def run_context_pipeline(
         budget_chars=(
             budget_chars if working_set_budget_chars is None else working_set_budget_chars
         ),
-        preserve_indices=_map_preserved_indices(history, compacted.messages, preserve),
+        preserve_indices=_map_preserved_indices(history, compacted.kept_positions, preserve),
         min_stub_chars=min_stub_chars,
     )
 

@@ -260,3 +260,32 @@ def test_working_set_budget_stubs_old_tool_but_not_preserved_after_shift() -> No
     assert len(kept) == 1
     assert kept[0].content == "p" * 2000
     assert result.over_budget is False
+
+
+def test_preserved_occurrence_of_duplicated_object_is_protected() -> None:
+    """Один объект LLMMessage дважды в истории: защищается указанное вхождение.
+
+    Регрессия по Codex review PR #331: перевод preserved индексов по
+    идентичности объектов защищал первое вхождение, а явно помеченное
+    второе заменялось stub'ом working set.
+    """
+    shared_tool = LLMMessage(role="tool", content="shared result " + "s" * 2000, tool_call_id="c")
+    history = [
+        LLMMessage(role="user", content="goal"),
+        *_tool_pair("c1", "placeholder")[:1],
+        shared_tool,
+        LLMMessage(role="user", content="next"),
+        *_tool_pair("c2", "placeholder")[:1],
+        shared_tool,
+    ]
+    result = run_context_pipeline(
+        history,
+        budget_chars=10000,
+        preserve_indices=[5],
+        working_set_budget_chars=2500,
+    )
+    # Помеченное вхождение (позиция 5) целиком, первое — stub.
+    assert result.messages[5].content == shared_tool.content
+    assert result.messages[2].content != shared_tool.content
+    assert 2 in result.working_set_report.stubbed_indices
+    assert 5 not in result.working_set_report.stubbed_indices
