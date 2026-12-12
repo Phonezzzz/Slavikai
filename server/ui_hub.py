@@ -2814,12 +2814,19 @@ class UIHub:
                 if updated_at < cutoff:
                     to_remove.add(session_id)
         if self._max_sessions > 0:
-            sessions_sorted = sorted(
-                self._sessions.items(),
-                key=lambda item: self._parse_session_timestamp(item[1].updated_at),
-                reverse=True,
-            )
-            keep_ids = {session_id for session_id, _ in sessions_sorted[: self._max_sessions]}
+            # The cap applies per principal: one principal creating
+            # sessions must not evict another principal's sessions.
+            by_principal: dict[str, list[tuple[str, _SessionState]]] = {}
+            for session_id, state in self._sessions.items():
+                by_principal.setdefault(state.principal_id, []).append((session_id, state))
+            keep_ids: set[str] = set()
+            for owned in by_principal.values():
+                owned_sorted = sorted(
+                    owned,
+                    key=lambda item: self._parse_session_timestamp(item[1].updated_at),
+                    reverse=True,
+                )
+                keep_ids.update(session_id for session_id, _ in owned_sorted[: self._max_sessions])
             if keep_session_id is not None:
                 keep_ids.add(keep_session_id)
             for session_id in self._sessions:

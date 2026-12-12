@@ -598,6 +598,7 @@ def test_stream_not_supported(monkeypatch, tmp_path) -> None:
 
 
 def test_unknown_sampling_param_logged(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", "admin-secret")
     trace_path = tmp_path / "trace.log"
     agent = DummyAgent(trace_path)
 
@@ -617,7 +618,12 @@ def test_unknown_sampling_param_logged(monkeypatch, tmp_path) -> None:
             trace_id = payload.get("slavik_meta", {}).get("trace_id")
             assert isinstance(trace_id, str)
 
-            trace_resp = await client.get(f"/slavik/trace/{trace_id}")
+            # Automation trace diagnostics require ownership or the admin
+            # Bearer; the plain api token no longer reads the global log.
+            trace_resp = await client.get(
+                f"/slavik/trace/{trace_id}",
+                headers={"Authorization": "Bearer admin-secret"},
+            )
             assert trace_resp.status == 200
             trace_payload = await trace_resp.json()
             events = trace_payload.get("events", [])
@@ -875,6 +881,7 @@ def test_agent_init_with_external_brain_does_not_resolve_file_main() -> None:
 
 
 def test_trace_endpoint_returns_events(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", "admin-secret")
     trace_path = tmp_path / "trace.log"
     agent = DummyAgent(trace_path)
 
@@ -893,7 +900,12 @@ def test_trace_endpoint_returns_events(monkeypatch, tmp_path) -> None:
             trace_id = payload.get("slavik_meta", {}).get("trace_id")
             assert isinstance(trace_id, str)
 
-            trace_resp = await client.get(f"/slavik/trace/{trace_id}")
+            # Automation trace diagnostics require ownership or the admin
+            # Bearer; the plain api token no longer reads the global log.
+            trace_resp = await client.get(
+                f"/slavik/trace/{trace_id}",
+                headers={"Authorization": "Bearer admin-secret"},
+            )
             assert trace_resp.status == 200
             trace_payload = await trace_resp.json()
             events = trace_payload.get("events", [])

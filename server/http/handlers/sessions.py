@@ -151,8 +151,13 @@ async def handle_ui_chats_import(request: web.Request) -> web.Response:
             )
 
     sessions: list[PersistedSession] = []
+    sanitization_report: dict[str, int] = {}
     for index, item in enumerate(sessions_raw):
-        parsed = _parse_imported_session(item, principal_id=principal_id)
+        parsed = _parse_imported_session(
+            item,
+            principal_id=principal_id,
+            sanitization_report=sanitization_report,
+        )
         if parsed is None:
             return error_response(
                 status=400,
@@ -166,6 +171,9 @@ async def handle_ui_chats_import(request: web.Request) -> web.Response:
         {
             "imported": imported,
             "mode": mode,
+            # Import never grants host privileges; report what was
+            # stripped or downgraded so the client can say so honestly.
+            "sanitized": sanitization_report,
         },
     )
 
@@ -405,7 +413,11 @@ def _start_local_ollama_runtime() -> dict[str, JSONValue]:
 
 
 async def handle_ui_local_ollama_start(request: web.Request) -> web.Response:
-    del request
+    # Starting a host process is an owner-only global side effect,
+    # like the TTS and embeddings-download gates.
+    owner_error = _require_owner(request)
+    if owner_error is not None:
+        return owner_error
     result = await asyncio.to_thread(_start_local_ollama_runtime)
     if result.get("status") == "error":
         error_raw = result.get("error")

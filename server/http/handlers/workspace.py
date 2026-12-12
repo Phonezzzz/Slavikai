@@ -9,7 +9,7 @@ from config.tools_config import DEFAULT_TOOLS_STATE
 from core.approval_policy import ApprovalCategory, ApprovalRequired
 from core.managed_workspace import ManagedWorkspacePool
 from server import http_api as api
-from server.http.common.auth import _owner_principal_id, _request_principal_id
+from server.http.common.auth import _owner_principal_id, _request_principal_id, _require_owner
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
     AgentProtocol,
@@ -1665,6 +1665,12 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
                 )
 
             if profile == "yolo":
+                # Yolo removes safe mode on the host: raising a session
+                # to yolo is owner-only. Members may still lower the
+                # profile or choose sandbox/index.
+                owner_error = _require_owner(request)
+                if owner_error is not None:
+                    return owner_error
                 confirm_raw = policy_raw.get("yolo_confirm")
                 confirm_text_raw = policy_raw.get("yolo_confirm_text")
                 confirm_ok = (

@@ -441,7 +441,12 @@ _normalize_policy_profile = _ui_settings._normalize_policy_profile
 _tools_state_for_profile = _ui_settings._tools_state_for_profile
 
 
-def _parse_imported_session(raw: object, *, principal_id: str) -> PersistedSession | None:
+def _parse_imported_session(
+    raw: object,
+    *,
+    principal_id: str,
+    sanitization_report: dict[str, int] | None = None,
+) -> PersistedSession | None:
     return session_transfer._parse_imported_session(
         raw,
         principal_id=principal_id,
@@ -452,6 +457,7 @@ def _parse_imported_session(raw: object, *, principal_id: str) -> PersistedSessi
         normalize_task_payload_fn=_normalize_task_payload,
         normalize_auto_state_fn=_normalize_auto_state,
         utc_iso_fn=_utc_iso,
+        sanitization_report=sanitization_report,
     )
 
 

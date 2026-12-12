@@ -121,12 +121,35 @@ Execution projection.
 ### Identity и principal isolation
 
 **Факт.** JWT и Bearer разведены; scoped Agent и lock на principal/session есть; persistent
-Memory разделена по principal. До расширения состава пользователей нужны проверки отдельных
-чтений, diagnostics, delegation, metadata и session lifecycle: наличие JWT не решает доступ к
-фактам другого principal.
+Memory разделена по principal. Срез principal isolation закрыл класс «member/automation
+поднимает себе host-привилегии или читает чужое»: import сессий санитизируется для всех,
+включая owner (yolo → index, `yolo_armed` сброшен, `workspace_root` сброшен — root
+выбирается заново через root/select, `trace_id` сообщений вырезан, desktop → ask,
+approved/running план возвращается в draft без approvals, `active_task`/`auto_state`
+сброшены; ответ import честно перечисляет санитизацию в `sanitized`); лимит сессий
+prune'ится per-principal и не вытесняет чужие сессии; automation trace diagnostics
+(`/slavik/trace`, `/slavik/tool-calls`, `/slavik/feedback`) требуют владения трейсом
+через сообщение своей сессии либо admin Bearer — `/v1` не пишет сообщения в hub-сессии,
+а глобальный trace log principal не записывает, поэтому владение automation-трейсом
+недоказуемо по данным и plain api token получает 404 `trace_not_found`; повышение
+сессии до yolo, переход в desktop mode, старт локальной Ollama и STT — owner-only
+(403 `owner_required`), member сохраняет sandbox/index и ask/plan/act/auto. Claim
+`identity.principal_isolation` v4, тесты двух principals —
+`tests/test_principal_isolation_gates.py`.
+
+**Остаток.** Существующие сессии member с уже установленным yolo/desktop не
+мигрируются молча — решение Owner, если такие существуют. Member с index-профилем
+по-прежнему может выбрать root вне домашней директории, а глобальная конфигурация
+частично видна member в settings/models/embeddings status. Oracle 403/404 между
+principal не унифицирован. `/healthz` публичен и отдаёт version/build_sha. Automation
+lane — один principal на токен (api и admin — разные principal). Static-agent режим
+остаётся отдельной поверхностью. До расширения состава пользователей нужны проверки
+остальных чтений, delegation и metadata: наличие JWT не решает доступ к фактам
+другого principal.
 
 **Приёмка.** Тест на двух principals: чтения, diagnostics и delegation одного недоступны
-другому; отказ явный, а не пустой результат.
+другому; отказ явный, а не пустой результат. Для закрытого класса — выполнено тестами
+выше; остаток приёмку не закрывает.
 
 ### E08 — deployment, observability и UI-аудиты
 

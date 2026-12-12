@@ -67,17 +67,19 @@ def test_valid_combined_security_and_rejected_policy_preserve_existing_guards(
             await hub.set_workspace_root(session, str(tmp_path))
             headers = {"Cf-Access-Jwt-Assertion": who, "X-Slavik-Session": session}
             before = await hub.get_session(session)
-            for policy in [
-                {"profile": "yolo"},
-                {"profile": "unexpected"},
-                {"profile": "sandbox", "yolo_armed": True},
+            for policy, expected_status in [
+                # Yolo is owner-only: member is refused before the
+                # confirmation check, owner still gets the 400 guard.
+                ({"profile": "yolo"}, 400 if who == "owner" else 403),
+                ({"profile": "unexpected"}, 400),
+                ({"profile": "sandbox", "yolo_armed": True}, 400),
             ]:
                 rejected = await client.post(
                     "/ui/api/session/security",
                     headers=await _session_security_headers(client, headers),
                     json={"policy": policy, "tools": {"state": {"fs": False}}},
                 )
-                assert rejected.status == 400
+                assert rejected.status == expected_status
                 assert await hub.get_session(session) == before
             saved = await client.post(
                 "/ui/api/session/security",

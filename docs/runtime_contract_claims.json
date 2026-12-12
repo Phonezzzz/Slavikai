@@ -38,7 +38,7 @@
       "scope": "security",
       "status": "implemented",
       "owner": "security",
-      "version": 3,
+      "version": 4,
       "source": "docs/SOURCE_OF_TRUTH.md",
       "verified_by": [
         "tests/ui_api/test_auth_and_session.py",
@@ -47,9 +47,10 @@
         "tests/test_desktop_policy.py",
         "tests/test_principal_runtime_isolation.py",
         "server/agent_provider.py",
-        "server/principal_storage.py"
+        "server/principal_storage.py",
+        "tests/test_principal_isolation_gates.py"
       ],
-      "summary": "Sessions, mutable Agent runtime state, Memory, vectors and persistent Desktop approvals are principal-scoped; owner retains the legacy data paths."
+      "summary": "Sessions, mutable Agent runtime state, Memory, vectors and persistent Desktop approvals are principal-scoped; owner retains the legacy data paths. Session import never grants host privileges (yolo downgraded to index, workspace root and trace ids stripped, desktop mode downgraded to ask, plan approvals/task/auto state cleared), the session cap prunes per principal, automation trace diagnostics require trace ownership or the admin Bearer, and raising a session to yolo, switching to desktop mode, starting local Ollama and STT are owner-only."
     },
     {
       "id": "runtime.ask.zero_side_effects",

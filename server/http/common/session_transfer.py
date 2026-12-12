@@ -51,7 +51,9 @@ def _parse_imported_message(
     lane_raw = raw.get("lane")
     content_raw = raw.get("content")
     created_at_raw = raw.get("created_at")
-    trace_id_raw = raw.get("trace_id")
+    # Trace ownership is derived from session messages, so an imported
+    # trace_id must never be adopted: it would grant read access to a
+    # trace that belongs to another principal.
     parent_raw = raw.get("parent_user_message_id")
     attachments_raw = raw.get("attachments")
     if not isinstance(message_id_raw, str) or not message_id_raw.strip():
@@ -62,11 +64,9 @@ def _parse_imported_message(
         return None
     if not isinstance(created_at_raw, str) or not created_at_raw.strip():
         return None
-    if trace_id_raw is not None and (not isinstance(trace_id_raw, str) or not trace_id_raw.strip()):
-        return None
     if parent_raw is not None and (not isinstance(parent_raw, str) or not parent_raw.strip()):
         return None
-    trace_id: str | None = trace_id_raw.strip() if isinstance(trace_id_raw, str) else None
+    trace_id: str | None = None
     parent_user_message_id: str | None = parent_raw.strip() if isinstance(parent_raw, str) else None
     attachments: list[dict[str, str]] = []
     if attachments_raw is None:
@@ -123,6 +123,7 @@ def _parse_imported_session(
     normalize_task_payload_fn: Callable[[object], dict[str, JSONValue] | None],
     normalize_auto_state_fn: Callable[[object], dict[str, JSONValue] | None],
     utc_iso_fn: Callable[[], str] = _utc_iso,
+    sanitization_report: dict[str, int] | None = None,
 ) -> PersistedSession | None:
     if not isinstance(raw, dict):
         return None
@@ -146,6 +147,19 @@ def _parse_imported_session(
         messages_raw = []
     if not isinstance(messages_raw, list):
         return None
+
+    def _note(key: str) -> None:
+        if sanitization_report is not None:
+            sanitization_report[key] = sanitization_report.get(key, 0) + 1
+
+    def _count_stripped_trace_ids(items: list[object]) -> None:
+        for entry in items:
+            if isinstance(entry, dict):
+                raw_trace = entry.get("trace_id")
+                if isinstance(raw_trace, str) and raw_trace.strip():
+                    _note("trace_ids_stripped")
+
+    _count_stripped_trace_ids(messages_raw)
     for item in messages_raw:
         parsed_message = _parse_imported_message(item, default_lane="chat")
         if parsed_message is None:
@@ -155,6 +169,7 @@ def _parse_imported_session(
     if workspace_messages_raw is not None:
         if not isinstance(workspace_messages_raw, list):
             return None
+        _count_stripped_trace_ids(workspace_messages_raw)
         for item in workspace_messages_raw:
             parsed_message = _parse_imported_message(item, default_lane="workspace")
             if parsed_message is None:
@@ -162,20 +177,46 @@ def _parse_imported_session(
             messages.append(parsed_message)
     policy_raw = raw.get("policy")
     policy = policy_raw if isinstance(policy_raw, dict) else {}
+    # Import must not grant host privileges: yolo is owner-gated at the
+    # security endpoint, and a stored workspace_root is later used
+    # without the profile checks that root/select applies. Both are
+    # reset here for every importer, owner included; the root is
+    # chosen again through root/select.
     policy_profile = normalize_policy_profile_fn(policy.get("profile"))
-    yolo_armed = policy.get("yolo_armed") is True
-    yolo_armed_at_raw = policy.get("yolo_armed_at")
-    yolo_armed_at = (
-        yolo_armed_at_raw.strip()
-        if isinstance(yolo_armed_at_raw, str) and yolo_armed_at_raw.strip()
-        else None
-    )
+    if policy_profile == "yolo":
+        policy_profile = "index"
+        _note("yolo_profiles_downgraded")
+    if policy.get("yolo_armed") is True:
+        _note("yolo_armed_cleared")
     workspace_root_raw = raw.get("workspace_root")
-    workspace_root = (
-        workspace_root_raw.strip()
-        if isinstance(workspace_root_raw, str) and workspace_root_raw.strip()
-        else None
-    )
+    if isinstance(workspace_root_raw, str) and workspace_root_raw.strip():
+        _note("workspace_roots_cleared")
+    mode = normalize_mode_value_fn(raw.get("mode"))
+    if mode == "desktop":
+        # Desktop mode is owner-only; see the mode endpoint gate.
+        mode = "ask"
+        _note("desktop_modes_downgraded")
+    active_plan = normalize_plan_payload_fn(raw.get("active_plan"))
+    if active_plan is not None and active_plan.get("status") in {"approved", "running"}:
+        # An imported approval is not the importer's approval: plan
+        # execution requires status=approved, so the plan returns to
+        # draft and must be approved again in this session.
+        active_plan = {
+            **active_plan,
+            "status": "draft",
+            "approved_at": None,
+            "approved_by": None,
+            "approvals": {"approved_categories": []},
+        }
+        _note("plan_approvals_cleared")
+    if raw.get("active_task") is not None:
+        # A task claims execution in flight (with a compiled packet);
+        # nothing is running for an imported session.
+        _note("active_tasks_cleared")
+    if raw.get("auto_state") is not None:
+        # Auto state carries a root_path and approval record for a run
+        # that does not exist in this deployment.
+        _note("auto_states_cleared")
     return PersistedSession(
         session_id=session_id,
         principal_id=principal_id,
@@ -184,15 +225,15 @@ def _parse_imported_session(
         status="ok",
         decision=None,
         messages=messages,
-        workspace_root=workspace_root,
+        workspace_root=None,
         policy_profile=policy_profile,
-        yolo_armed=yolo_armed,
-        yolo_armed_at=yolo_armed_at,
+        yolo_armed=False,
+        yolo_armed_at=None,
         tools_state=normalize_tools_state_payload_fn(raw.get("tools_state")),
-        mode=normalize_mode_value_fn(raw.get("mode")),
-        active_plan=normalize_plan_payload_fn(raw.get("active_plan")),
-        active_task=normalize_task_payload_fn(raw.get("active_task")),
-        auto_state=normalize_auto_state_fn(raw.get("auto_state")),
+        mode=mode,
+        active_plan=active_plan,
+        active_task=None,
+        auto_state=None,
     )
 
 

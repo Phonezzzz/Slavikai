@@ -302,6 +302,15 @@ def _require_owner(request: web.Request) -> web.Response | None:
     )
 
 
+def _is_admin_bearer(request: web.Request) -> bool:
+    """True when the presented Bearer is the configured admin token."""
+    admin_token = os.environ.get("SLAVIK_ADMIN_TOKEN", "").strip()
+    if not admin_token:
+        return False
+    presented_token = _extract_bearer_token(request)
+    return presented_token is not None and hmac.compare_digest(presented_token, admin_token)
+
+
 def _require_admin_bearer(request: web.Request) -> web.Response | None:
     admin_token = os.environ.get("SLAVIK_ADMIN_TOKEN", "").strip()
     if not admin_token:

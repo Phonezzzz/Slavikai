@@ -7,7 +7,12 @@ from aiohttp import web
 
 from core.approval_policy import ApprovalCategory
 from server.agent_provider import AgentScope
-from server.http.common.auth import _automation_principal_id, _request_principal_id
+from server.http.common.auth import (
+    _automation_principal_id,
+    _is_admin_bearer,
+    _request_identity,
+    _request_principal_id,
+)
 from server.http.common.responses import error_response, json_response
 from server.http_api import (
     _CATEGORY_MAP,
@@ -36,6 +41,8 @@ async def handle_trace(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    if await _trace_access_session(request, trace_id) is None and not _trace_admin_access(request):
+        return _trace_not_found_response()
     records = _parse_trace_log(_trace_log_path())
     groups = _build_trace_groups(records)
     for group in groups:
@@ -68,6 +75,8 @@ async def handle_tool_calls(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    if await _trace_access_session(request, trace_id) is None and not _trace_admin_access(request):
+        return _trace_not_found_response()
     tool_calls = _tool_calls_for_trace_id(trace_id)
     if tool_calls is None:
         return error_response(
@@ -187,6 +196,10 @@ async def _handle_feedback(
         session_id = await _owned_ui_trace_session(request, normalized_interaction_id)
         if session_id is None:
             return _trace_not_found_response()
+    else:
+        session_id = await _trace_access_session(request, normalized_interaction_id)
+        if session_id is None and not _trace_admin_access(request):
+            return _trace_not_found_response()
     agent = await _resolve_agent_for_base_http(request, session_id)
     if agent is None:
         return _model_not_selected_response()
@@ -215,6 +228,27 @@ async def _owned_ui_trace_session(request: web.Request, trace_id: str) -> str | 
         return None
     hub = cast(UIHub, request.app["ui_hub"])
     return await hub.find_owned_trace_session(trace_id, principal_id)
+
+
+async def _trace_access_session(request: web.Request, trace_id: str) -> str | None:
+    """Session proving the caller owns this trace, if any.
+
+    Ownership is provable only through a session message carrying the
+    trace_id. The /v1 lane never appends messages to hub sessions and
+    the global trace log records no principal, so automation-generated
+    traces have no provable owner; those fall back to the admin Bearer
+    (see _trace_admin_access) instead of being readable by every
+    automation token.
+    """
+    return await _owned_ui_trace_session(request, trace_id)
+
+
+def _trace_admin_access(request: web.Request) -> bool:
+    if _is_admin_bearer(request):
+        return True
+    identity = _request_identity(request)
+    # Opt-in local bypass is a single-user owner lane.
+    return identity is not None and identity.auth_method == "local"
 
 
 async def _require_owned_ui_trace(

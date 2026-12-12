@@ -1073,6 +1073,10 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
 
 
 async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
+    # STT spends the owner's provider key: owner-only, like TTS.
+    owner_error = _require_owner(request)
+    if owner_error is not None:
+        return owner_error
     api_key = api._resolve_provider_api_key("openai")
     if not api_key:
         return error_response(

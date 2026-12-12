@@ -5,6 +5,7 @@ from pathlib import Path
 from aiohttp import web
 
 from core.mwv.verifier_runtime import has_canonical_repo_verifier
+from server.http.common.auth import _require_owner
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import SessionApprovalStore
@@ -123,6 +124,12 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     next_mode = _normalize_mode_value(mode_raw, default="ask")
+    if next_mode == "desktop":
+        # Desktop mode drives the owner's host: owner-only. Members
+        # keep ask/plan/act/auto.
+        owner_error = _require_owner(request)
+        if owner_error is not None:
+            return owner_error
     workflow = await hub.get_session_workflow(session_id)
     current_mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     active_plan = _normalize_plan_payload(workflow.get("active_plan"))
