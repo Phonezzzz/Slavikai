@@ -401,12 +401,28 @@ export function useSessionTransport({
     const lane: MessageLane = 'chat';
     const traceIdFromPayload = parseTraceId(body.trace_id);
     const mwvReportFromPayload = parseMwvReport(body.mwv_report);
-    const parsedChatMessagesState =
+    let parsedChatMessagesState =
       body.messages !== undefined ? parseMessages(body.messages) : null;
+    let mergedRecovered = false;
 
     if (parsedChatMessagesState !== null) {
+      // A snapshot applied while another load is in flight may be fresher
+      // than that load's snapshot: remember it so the later snapshot
+      // merges instead of overwriting (and vice versa below).
+      const recovered = recoveredMessagesRef.current;
+      if (recovered !== null) {
+        parsedChatMessagesState = mergeRecoveredMessages(
+          parsedChatMessagesState,
+          recovered,
+        );
+        recoveredMessagesRef.current = null;
+        mergedRecovered = true;
+      }
       setChatMessages(parsedChatMessagesState);
-      if (initialLoadBoundaryRef.current !== null) {
+      const otherLoadInFlight = activeSnapshotBoundariesRef.current.some(
+        (boundary) => boundary !== options.snapshotBoundary,
+      );
+      if (otherLoadInFlight || initialLoadBoundaryRef.current !== null) {
         recoveredMessagesRef.current = parsedChatMessagesState;
       }
     }
@@ -460,6 +476,10 @@ export function useSessionTransport({
 
     if (parsedChatMessagesState !== null) {
       applyBufferedMessageEvents(options.snapshotBoundary ?? 0);
+      if (mergedRecovered) {
+        // Merge cannot express deletions; a fresh reload reconciles.
+        void refreshMessagesRef.current?.();
+      }
     }
     if (options.applyDisplay) {
       const displayDecision = parseDisplayDecision(body.display);
