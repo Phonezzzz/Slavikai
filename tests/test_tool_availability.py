@@ -1067,6 +1067,102 @@ def _resume_over_hidden_batch(
     )
 
 
+def test_a_new_pause_keeps_the_reasons_of_its_own_batch() -> None:
+    """A real pause stores the map of the list it was generated with."""
+    from core.approval_policy import ApprovalContext, ApprovalRequired
+    from core.tool_gateway import ToolGateway as _Gateway
+    from core.tool_loop import AgentToolLoop as _Loop
+
+    registry = ToolRegistry()
+    registry.register(
+        "workspace_run",
+        _ok,
+        capability="exec",
+        availability=lambda: ToolAvailability.UNAVAILABLE,
+    )
+    registry.register("net_ping", _ok, capability="read", risk_classes=["network"])
+    policy = RunPolicy(mode="auto", execution_target="sandbox")
+    catalog = registry.list_tool_specs(policy=policy)
+    hidden = {
+        "workspace_run": (
+            "sandbox_execution_unavailable",
+            "Среда недоступна при выдаче этого списка.",
+            False,
+        )
+    }
+
+    class _Brain(Brain):
+        supports_native_tools = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(
+            self,
+            messages: list[LLMMessage],
+            config: ModelConfig | None = None,
+            tools: list[object] | None = None,
+        ) -> LLMResult:
+            del messages, config, tools
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="",
+                    tool_calls=[
+                        ToolCall(id="p1", name="net_ping", arguments={}),
+                        ToolCall(id="w1", name="workspace_run", arguments={"path": "a.py"}),
+                    ],
+                )
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+    def _gateway() -> object:
+        return _Gateway(
+            registry,
+            approval_context=ApprovalContext(
+                safe_mode=True, session_id="session", approved_categories=set()
+            ),
+            run_policy=policy,
+        )
+
+    with pytest.raises(ApprovalRequired) as paused:
+        _Loop(max_iterations=3).run(
+            brain=_Brain(),
+            gateway=_gateway(),
+            messages=[],
+            tools=catalog,
+            hidden_tools=hidden,
+        )
+
+    continuation = paused.value.continuation
+    assert continuation is not None
+    assert continuation.hidden_tools == hidden
+
+    # The environment is now "degraded" in the fresh map; the restored batch
+    # must still answer from the map it was generated with.
+    fresh = {
+        "workspace_run": (
+            "sandbox_execution_unavailable",
+            "Среда деградировала после выдачи списка.",
+            False,
+        )
+    }
+    result = _Loop(max_iterations=3).run(
+        brain=_Brain(),
+        gateway=_gateway(),
+        messages=[],
+        tools=catalog,
+        continuation=continuation,
+        hidden_tools=fresh,
+    )
+
+    refusal = result.tool_calls[-1].result
+    assert refusal.ok is False
+    assert refusal.meta["reason_code"] == "sandbox_execution_unavailable"
+    assert "при выдаче этого списка" in (refusal.error or "")
+    assert "деградировала" not in (refusal.error or "")
+
+
 def test_a_resumed_batch_without_its_snapshot_stays_generic() -> None:
     """No stored reason: do not explain the batch with a later state."""
     result = _resume_over_hidden_batch(

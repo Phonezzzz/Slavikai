@@ -379,6 +379,11 @@ class AgentToolLoop:
             # A restored batch keeps the catalog it was generated with, even
             # when it pauses again.
             batch_tools = restored_tools if restored_tools is not None else tools
+            if restored_tools is None:
+                # A new batch is explained by the reasons captured with the list
+                # it was generated against, not by a refresh inside the batch
+                # (DOT P2 on #340).
+                batch_reasons = dict(reasons)
             for call_index, tool_call in enumerate(result.tool_calls):
                 if cancellation_requested(cancellation_token):
                     return AgentToolLoopResult(
@@ -441,7 +446,7 @@ class AgentToolLoop:
                             tool_call=tool_call,
                             allowed_tool_names=allowed_tool_names,
                             capture_binding=capture_binding,
-                            hidden_tools=batch_reasons if resuming else reasons,
+                            hidden_tools=batch_reasons,
                         )
                 except (ApprovalRequired, UserAuthRequired) as exc:
                     exc.continuation = deepcopy(
