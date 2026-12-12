@@ -79,6 +79,14 @@ compaction, одинаковый вход даёт одинаковый digest. 
 transform-seam Execution (seam observe-only), источник `budget_chars`
 TD K-13, promotion authority `B-2026-09-24-02`, cache control не
 включён.
+Slice 9 дал аллокацию полного бюджета prompt assembly
+(`llm/prompt_assembly.py`: явный `total_budget_chars` минус system,
+memory slots, tool schemas, policy и output reserve в chars =
+`history_budget_chars` для pipeline Slice 8; infeasible план — явный
+факт с дефицитом, pipeline не запускается и история не трогается).
+Граница: источник полного бюджета не выдуман (TD K-13), резерв из
+токенов в символы не пересчитывается, фиксированные компоненты не
+обрезаются, runtime не подключён (transform-seam Execution).
 
 **Объём и контракты** (K-9):
 - preserved set — что обязано пережить сжатие (цель, политика, approvals, открытые
