@@ -1053,6 +1053,7 @@ def test_ui_hub_subscriber_queue_is_bounded_and_coalesces_deltas() -> None:
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
         session_id = "queue-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
 
         await hub.publish(
@@ -1136,6 +1137,7 @@ def test_ui_hub_overflow_terminal_event_evicts_snapshot_instead_of_resync() -> N
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
         session_id = "control-overflow-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
 
         await hub.publish(
@@ -1175,6 +1177,7 @@ def test_ui_hub_overflow_keeps_control_event_by_evicting_non_control() -> None:
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
         session_id = "control-priority-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
 
         await hub.publish(
@@ -2114,6 +2117,7 @@ def test_ui_hub_overflow_never_loses_message_append_silently() -> None:
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
         session_id = "append-overflow-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
         await hub.publish(
             session_id,
@@ -2146,6 +2150,7 @@ def test_ui_hub_overflow_never_loses_message_append_silently() -> None:
         # Queue full of terminal events: the next terminal cannot be queued
         # without evicting one, so delivery fails loudly via resync.
         hub2 = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        await hub2.get_or_create_session(session_id, principal_id="legacy")
         queue2 = await hub2.subscribe(session_id)
         await hub2.publish(
             session_id,
@@ -2171,6 +2176,7 @@ def test_ui_hub_control_event_does_not_evict_terminal_final() -> None:
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
         session_id = "control-vs-final-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
         await hub.publish(
             session_id,
@@ -2197,6 +2203,7 @@ def test_ui_hub_control_event_does_not_evict_terminal_final() -> None:
         # With only terminal events queued, a snapshot control event yields
         # to resync instead of evicting the final.
         hub2 = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        await hub2.get_or_create_session(session_id, principal_id="legacy")
         queue2 = await hub2.subscribe(session_id)
         await hub2.publish(
             session_id,
@@ -2224,6 +2231,7 @@ def test_ui_hub_append_message_is_idempotent_by_message_id() -> None:
 
         hub = UIHub()
         session_id = "idempotent-append-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
         message = hub.create_message(
             role="assistant", content="final", lane="chat", message_id="dup-1"
@@ -2255,6 +2263,7 @@ def test_ui_hub_coalescing_does_not_merge_across_terminal_barrier() -> None:
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=3, subscriber_drop_policy="coalesce_deltas")
         session_id = "coalesce-barrier-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
 
         def delta(text: str) -> dict:
@@ -2272,6 +2281,7 @@ def test_ui_hub_coalescing_does_not_merge_across_terminal_barrier() -> None:
         # Only a pre-barrier delta is queued: the post-done delta must not
         # merge into it across done.
         hub0 = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        await hub0.get_or_create_session(session_id, principal_id="legacy")
         queue0 = await hub0.subscribe(session_id)
         await hub0.publish(session_id, delta("A"))
         await hub0.publish(
@@ -2306,6 +2316,7 @@ def test_ui_hub_coalescing_does_not_merge_across_terminal_barrier() -> None:
         # Merged delta carries the newest event id, so replay after the
         # merged event does not re-deliver its second half.
         hub2 = UIHub(subscriber_queue_maxsize=1, subscriber_drop_policy="coalesce_deltas")
+        await hub2.get_or_create_session(session_id, principal_id="legacy")
         queue2 = await hub2.subscribe(session_id)
         await hub2.publish(session_id, {**delta("A"), "id": "delta-a"})
         await hub2.publish(session_id, {**delta("B"), "id": "delta-b"})
@@ -2321,6 +2332,7 @@ def test_ui_hub_decision_clear_publishes_cleared_packet() -> None:
     async def run() -> None:
         hub = UIHub()
         session_id = "decision-clear-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
         await hub.set_session_decision(session_id, {"id": "d-1", "status": "pending"})
         await hub.set_session_decision(session_id, None)
@@ -2414,6 +2426,7 @@ def test_ui_hub_queued_resync_signal_is_never_evicted() -> None:
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
         session_id = "resync-not-evicted-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
         for event_type in ("chat.stream.done", "message.append", "messages.removed"):
             await hub.publish(
@@ -2453,6 +2466,7 @@ def test_ui_hub_append_rolls_back_when_persist_fails() -> None:
         storage = FlakyStorage()
         hub = UIHub(storage=storage)
         session_id = "append-persist-failure-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
         message = hub.create_message(
             role="assistant", content="final", lane="chat", message_id="persist-1"
@@ -2475,6 +2489,7 @@ def test_ui_hub_workflow_snapshot_eviction_requests_resync() -> None:
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
         session_id = "workflow-eviction-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
         await hub.publish(
             session_id,
@@ -2495,6 +2510,7 @@ def test_ui_hub_workflow_snapshot_eviction_requests_resync() -> None:
 
         # A newer workflow snapshot replacing an older one needs no resync.
         hub2 = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        await hub2.get_or_create_session(session_id, principal_id="legacy")
         queue2 = await hub2.subscribe(session_id)
         await hub2.publish(
             session_id,
@@ -2539,6 +2555,7 @@ def test_ui_hub_append_cancelled_during_persist_still_publishes() -> None:
         storage = BlockingStorage()
         hub = UIHub(storage=storage)
         session_id = "append-cancel-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
         message = hub.create_message(
             role="assistant", content="final", lane="chat", message_id="cancel-1"
@@ -2565,6 +2582,7 @@ def test_ui_hub_coalescing_never_jumps_over_intermediate_events() -> None:
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
         session_id = "coalesce-cursor-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
 
         def delta(text: str, event_id: str) -> dict:
@@ -2603,6 +2621,7 @@ def test_ui_hub_append_trim_publishes_removed_for_trimmed_ids() -> None:
     async def run() -> None:
         hub = UIHub(max_messages_per_session=2)
         session_id = "append-trim-session"
+        await hub.get_or_create_session(session_id, principal_id="legacy")
         queue = await hub.subscribe(session_id)
         for index in range(3):
             await hub.append_message(

@@ -1284,23 +1284,13 @@ class UIHub:
 
     async def get_session_status_event(self, session_id: str) -> dict[str, JSONValue]:
         async with self._lock:
-            state = self._sessions.get(session_id)
-            if state is None:
-                state = _SessionState()
-                self._sessions[session_id] = state
-                await self._persist_session_locked(session_id)
-                self._prune_sessions_locked(keep_session_id=session_id)
+            state = self._sessions.get(session_id) or _SessionState()
             payload = self._status_payload(session_id, state.status_state)
         return self._build_event("status", payload)
 
     async def get_session_workflow_event(self, session_id: str) -> dict[str, JSONValue]:
         async with self._lock:
-            state = self._sessions.get(session_id)
-            if state is None:
-                state = _SessionState()
-                self._sessions[session_id] = state
-                await self._persist_session_locked(session_id)
-                self._prune_sessions_locked(keep_session_id=session_id)
+            state = self._sessions.get(session_id) or _SessionState()
             payload: dict[str, JSONValue] = {
                 "session_id": session_id,
                 "mode": state.mode,
@@ -1324,10 +1314,7 @@ class UIHub:
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
-                state = _SessionState()
-                self._sessions[session_id] = state
-                await self._persist_session_locked(session_id)
-                self._prune_sessions_locked(keep_session_id=session_id)
+                return [], normalized_last_id is not None
             self._trim_event_buffer_locked(state)
             if normalized_last_id is None:
                 return [], False
@@ -1346,12 +1333,7 @@ class UIHub:
 
     async def get_session_workflow(self, session_id: str) -> dict[str, JSONValue]:
         async with self._lock:
-            state = self._sessions.get(session_id)
-            if state is None:
-                state = _SessionState()
-                self._sessions[session_id] = state
-                await self._persist_session_locked(session_id)
-                self._prune_sessions_locked(keep_session_id=session_id)
+            state = self._sessions.get(session_id) or _SessionState()
             return {
                 "mode": state.mode,
                 "active_plan": dict(state.active_plan) if state.active_plan is not None else None,
@@ -1855,10 +1837,7 @@ class UIHub:
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
-                state = _SessionState()
-                self._sessions[session_id] = state
-                await self._persist_session_locked(session_id)
-                self._prune_sessions_locked(keep_session_id=session_id)
+                raise KeyError(session_id)
             subscriber = _SubscriberState(session_id=session_id, queue=queue)
             state.subscribers[queue] = subscriber
             self._flush_pending_resync(subscriber)

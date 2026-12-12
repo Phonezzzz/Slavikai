@@ -55,7 +55,13 @@ async def _handle_ui_events_stream(
         if isinstance(last_event_id_raw, str) and last_event_id_raw.strip()
         else None
     )
-    queue = await hub.subscribe(session_id)
+    try:
+        queue = await hub.subscribe(session_id)
+    except KeyError:
+        return web.json_response(
+            {"error": "session_not_found", "message": "Session not found."},
+            status=404,
+        )
 
     response = web.StreamResponse(
         status=200,

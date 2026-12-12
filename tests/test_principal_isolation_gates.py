@@ -12,6 +12,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -487,5 +488,21 @@ def test_import_over_capacity_refused_before_replace(monkeypatch, tmp_path) -> N
             assert await hub.get_session_access("imported-1", member) == "missing"
         finally:
             await client.close()
+
+    asyncio.run(run())
+
+
+def test_read_paths_do_not_materialize_missing_session() -> None:
+    async def run() -> None:
+        hub = UIHub(storage=InMemoryUISessionStorage())
+        workflow = await hub.get_session_workflow("missing")
+        assert workflow["mode"] == "ask"
+        await hub.get_session_status_event("missing")
+        await hub.get_session_workflow_event("missing")
+        events, stale = await hub.get_events_since("missing", last_event_id="evt-1")
+        assert events == [] and stale is True
+        with pytest.raises(KeyError):
+            await hub.subscribe("missing")
+        assert hub._sessions == {}
 
     asyncio.run(run())
