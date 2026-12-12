@@ -84,3 +84,19 @@ it('parses presentation additively and falls back for old payloads', () => {
     current_mode: 'plan', presentation: { intent: 'bogus', target: 'mars' }, targets,
   })?.presentation).toEqual({ intent: 'plan', target: 'chat' });
 });
+
+it('ignores a stale transitions snapshot after a mode change from another tab', () => {
+  const change = vi.fn(async () => {});
+  // Mode already switched to chat (SSE), transitions snapshot still desktop.
+  render(<ComposerModes sessionId="C" mode="ask" transitions={transitions('desktop')} busy={false} onChangeMode={change} />);
+  expect((screen.getByRole('combobox', { name: 'Рабочая среда' }) as HTMLSelectElement).value).toBe('chat');
+  expect((screen.getByRole('button', { name: 'План' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'План' }));
+  expect(change).not.toHaveBeenCalled();
+});
+
+it('ignores stale chat permissions when the mode already switched to computer', () => {
+  render(<ComposerModes sessionId="C" mode="desktop" transitions={transitions('ask')} busy={false} onChangeMode={vi.fn()} />);
+  expect((screen.getByRole('combobox', { name: 'Рабочая среда' }) as HTMLSelectElement).value).toBe('computer');
+  expect((screen.getByRole('combobox', { name: 'Рабочая среда' }) as HTMLSelectElement).disabled).toBe(true);
+});
