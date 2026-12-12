@@ -452,9 +452,10 @@ export function useSessionTransport({
           { applyDisplay: false, applyRuntime: false },
         );
         } finally {
-          if (cancelled) {
-            bufferedMessageEventsRef.current = [];
-          } else {
+          // A cancelled (previous-session) reload must not clear the
+          // buffer: it may already hold events of the new session. The
+          // effect cleanup owns discarding the old session buffer.
+          if (!cancelled) {
             applyBufferedMessageEvents();
           }
         }
