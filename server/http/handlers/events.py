@@ -6,6 +6,7 @@ from collections.abc import Mapping
 
 from aiohttp import web
 
+from server.http.common.responses import error_response
 from server.http_api import (
     UI_SESSION_HEADER,
     _resolve_ui_session_id_for_principal,
@@ -58,9 +59,11 @@ async def _handle_ui_events_stream(
     try:
         queue = await hub.subscribe(session_id)
     except KeyError:
-        return web.json_response(
-            {"error": "session_not_found", "message": "Session not found."},
+        return error_response(
             status=404,
+            message="Session not found.",
+            error_type="invalid_request_error",
+            code="session_not_found",
         )
 
     response = web.StreamResponse(
