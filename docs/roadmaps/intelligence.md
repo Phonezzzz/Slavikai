@@ -191,6 +191,16 @@ schemas; в runtime не подключено, порядок сборки не 
 покрыт. Принятого бюджета контекста модели (K-13) пока нет, поэтому в production
 `budget_chars`/`over_budget` = `None` и вердикт не выносится.
 
+Slice 17 дал consumer для observer-seam Execution (`on_generation_request`,
+каждая итерация tool loop, frozen копии adapter input): `llm/generation_observer.py`
+— frozen observation на итерацию (system/history/tool-schema chars, prefix
+stability против предыдущей итерации Slice 6, over_budget только при явно
+заданном бюджете) и bounded агрегат без роста памяти на длинном loop.
+Граница: observe-only, измеряется adapter input, а не provider body (system
+инжекция адаптера и лимиты не видны); wiring в loop — композиция Execution,
+источник бюджета — TD K-13, transform/compaction по-прежнему требует
+transform-seam.
+
 **Приёмка.** Замер совпадает с фактически отправленным телом запроса (system, memory slots,
 history, tool schemas, provider-specific поля, резерв ответа) в точке отправки и покрывает
 Auto Run; пока это отдельный evidence, а не свойство текущего среза. При явно заданном бюджете
