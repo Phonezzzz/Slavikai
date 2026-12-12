@@ -57,7 +57,7 @@ def _hidden_registry(
         "workspace_run",
         _ok,
         availability=lambda: ToolAvailability.UNAVAILABLE,
-        unavailable_detail=lambda: (reason_code, message, review_required),
+        unavailable_detail=lambda _availability: (reason_code, message, review_required),
     )
     return registry
 
@@ -200,7 +200,7 @@ def test_a_proven_unavailable_first_probe_keeps_the_unavailable_code(tmp_path: P
     """The code follows the current probe, not history (DOT P2 on #338)."""
     agent = _agent(tmp_path)
     agent._python_backend = _UnavailableBackend()
-    first = agent._workspace_run_hidden_detail()
+    first = agent._workspace_run_hidden_detail(ToolAvailability.UNAVAILABLE)
     assert first is not None
     assert first[0] == "sandbox_execution_unavailable"
     assert "деградировала" not in first[1]
@@ -210,7 +210,7 @@ def test_degraded_wording_keeps_the_same_unavailable_code(tmp_path: Path) -> Non
     agent = _agent(tmp_path)
     agent._python_backend = _UnavailableBackend()
     agent._workspace_run_was_available = True
-    degraded = agent._workspace_run_hidden_detail()
+    degraded = agent._workspace_run_hidden_detail(ToolAvailability.UNAVAILABLE)
     assert degraded is not None
     assert degraded[0] == "sandbox_execution_unavailable"
     assert "деградировала" in degraded[1]
@@ -222,7 +222,7 @@ def test_unknown_after_available_is_not_a_proven_loss(tmp_path: Path) -> None:
     agent = _agent(tmp_path)
     agent._python_backend = _UnknownBackend()
     agent._workspace_run_was_available = True
-    detail = agent._workspace_run_hidden_detail()
+    detail = agent._workspace_run_hidden_detail(ToolAvailability.UNKNOWN)
     assert detail is not None
     assert detail[0] == "sandbox_execution_unverified"
     assert detail[0] != "sandbox_execution_unavailable"
@@ -244,16 +244,38 @@ def test_the_agent_reports_a_blocked_principal_as_its_own_case(tmp_path: Path) -
 
     agent = _agent(tmp_path)
     agent._python_backend = _Backend()  # type: ignore[assignment]
-    detail = agent._workspace_run_hidden_detail()
+    detail = agent._workspace_run_hidden_detail(ToolAvailability.UNAVAILABLE)
     assert detail is not None
     assert detail[0] == "workspace_principal_stage_busy"
     assert detail[2] is True
     assert "удержанный stage" in detail[1]
 
 
-def test_the_agent_distinguishes_a_missing_backend(tmp_path: Path) -> None:
-    detail = _agent(tmp_path)._workspace_run_hidden_detail()
+def test_the_reason_comes_from_the_probe_that_hid_the_tool(tmp_path: Path) -> None:
+    """UNKNOWN then UNAVAILABLE must not become a proven loss (DOT P2)."""
+    calls: list[ToolAvailability] = []
+
+    class _FlappingBackend:
+        def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
+            del principal_id
+            calls.append(ToolAvailability.UNKNOWN)
+            return ToolAvailability.UNKNOWN
+
+    agent = _agent(tmp_path)
+    agent._python_backend = _FlappingBackend()  # type: ignore[assignment]
+    recorded = agent._workspace_run_availability()
+    detail = agent._workspace_run_hidden_detail(recorded)
+
+    assert len(calls) == 1
+    assert recorded is ToolAvailability.UNKNOWN
     assert detail is not None
+    assert detail[0] == "sandbox_execution_unverified"
+
+
+def test_the_agent_distinguishes_a_missing_backend(tmp_path: Path) -> None:
+    detail = _agent(tmp_path)._workspace_run_hidden_detail(ToolAvailability.UNAVAILABLE)
+    assert detail is not None
+    assert detail[0] == "sandbox_execution_unavailable"
     assert "квалифицированный backend" in detail[1]
 
 

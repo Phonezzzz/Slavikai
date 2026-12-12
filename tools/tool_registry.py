@@ -56,10 +56,10 @@ class ToolDescriptor:
     # tool has no backend to qualify and is published as before; a probe's
     # UNKNOWN answer never publishes the tool.
     availability: Callable[[], ToolAvailability] | None = None
-    # Why the tool is not published: (reason_code, message, review_required).
-    # A caller that asks for a hidden tool gets this instead of "not
-    # registered" (E04-T04).
-    unavailable_detail: Callable[[], tuple[str, str, bool] | None] | None = None
+    # Why the tool is not published: (reason_code, message, review_required)
+    # for the probe result that hid it. The formatter never probes again, so
+    # the reported reason is the one that removed the tool (DOT P2 on #338).
+    unavailable_detail: Callable[[ToolAvailability], tuple[str, str, bool] | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -177,7 +177,8 @@ class ToolRegistry:
         execution_targets: set[str] | None = None,
         read_only_operations: set[str] | frozenset[str] | None = None,
         availability: Callable[[], ToolAvailability] | None = None,
-        unavailable_detail: Callable[[], tuple[str, str, bool] | None] | None = None,
+        unavailable_detail: Callable[[ToolAvailability], tuple[str, str, bool] | None]
+        | None = None,
     ) -> None:
         if confirmed_decision_only and model_exposed:
             raise ValueError("confirmed_decision_only tool не может быть model_exposed")
@@ -290,19 +291,37 @@ class ToolRegistry:
         if descriptor.availability is None:
             return True
         try:
-            return availability_of(descriptor.availability()).publishes
+            return availability_of(self._probe(descriptor)).publishes
         except Exception:  # noqa: BLE001 - a failed probe proves nothing
             self._logger.warning("tool_availability_probe_failed", extra={"tool": descriptor.name})
             return False
 
-    def _hidden_detail(self, descriptor: ToolDescriptor) -> tuple[str, str, bool]:
+    def _probe(self, descriptor: ToolDescriptor) -> ToolAvailability:
+        """One health answer per listing pass: UNKNOWN when the probe fails."""
+        if descriptor.availability is None:
+            return ToolAvailability.AVAILABLE
+        try:
+            return descriptor.availability()
+        except Exception:  # noqa: BLE001 - a failed probe proves nothing
+            self._logger.warning("tool_availability_probe_failed", extra={"tool": descriptor.name})
+            return ToolAvailability.UNKNOWN
+
+    def _hidden_detail(
+        self, descriptor: ToolDescriptor, availability: ToolAvailability
+    ) -> tuple[str, str, bool]:
         if descriptor.unavailable_detail is not None:
             try:
-                detail = descriptor.unavailable_detail()
+                detail = descriptor.unavailable_detail(availability)
             except Exception:  # noqa: BLE001 - the note is best effort
                 detail = None
             if detail is not None:
                 return detail
+        if availability is ToolAvailability.UNKNOWN:
+            return (
+                "sandbox_execution_unverified",
+                "Изолированное исполнение не подтверждено: проба среды не дала ответа.",
+                False,
+            )
         return (
             "sandbox_execution_unavailable",
             "Изолированное исполнение недоступно: проба среды не подтвердила запуск.",
@@ -344,8 +363,13 @@ class ToolRegistry:
                     False,
                 )
                 continue
-            if not self._published(descriptor):
-                hidden[descriptor.name] = self._hidden_detail(descriptor)
+            if descriptor.availability is not None:
+                availability = self._probe(descriptor)
+                if not availability_of(availability).publishes:
+                    hidden[descriptor.name] = self._hidden_detail(descriptor, availability)
+                    continue
+            elif not self._published(descriptor):
+                hidden[descriptor.name] = self._hidden_detail(descriptor, ToolAvailability.UNKNOWN)
                 continue
             specs.append(
                 ToolSpec(

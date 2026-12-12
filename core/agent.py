@@ -465,13 +465,16 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             self._workspace_run_was_available = True
         return availability
 
-    def _workspace_run_hidden_detail(self) -> tuple[str, str, bool] | None:
+    def _workspace_run_hidden_detail(
+        self, availability: ToolAvailability
+    ) -> tuple[str, str, bool] | None:
         """Why ``workspace_run`` is hidden: (reason_code, message, review).
 
-        A blocked principal is not a broken environment: the retained stage of
-        the same principal refuses ``prepare`` while the profile and the helper
-        are healthy, so it keeps its own reason and asks for review of the
-        earlier run (E04-T04).
+        Called with the probe result that hid the tool, so the answer is that
+        result and never a second probe (DOT P2 on #338). A blocked principal
+        is not a broken environment: the retained stage of the same principal
+        refuses ``prepare`` while the profile and the helper are healthy, so it
+        keeps its own reason and asks for review of the earlier run.
         """
         if self._python_backend is None:
             return (
@@ -494,25 +497,23 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                     "заблокирован до проверки предыдущего исполнения.",
                     True,
                 )
-        availability = python_execution_availability(
-            self._python_backend, principal_id=self.user_id
-        )
         if availability is ToolAvailability.AVAILABLE:
             return None
-        # The code follows the current probe only (DOT P2 on #338): history may
-        # change the wording, never the fact. UNKNOWN is not a proven loss.
         if availability is ToolAvailability.UNAVAILABLE:
-            message = (
-                "Среда изолированного исполнения недоступна: проба не подтвердила запуск. "
-                "Нужна проверка среды."
-            )
             if self._workspace_run_was_available:
-                message = (
+                return (
+                    "sandbox_execution_unavailable",
                     "Среда изолированного исполнения деградировала после начала работы: проба "
                     "перестала подтверждать запуск. Автоматическое восстановление не "
-                    "выполняется, нужна проверка среды."
+                    "выполняется, нужна проверка среды.",
+                    False,
                 )
-            return ("sandbox_execution_unavailable", message, False)
+            return (
+                "sandbox_execution_unavailable",
+                "Среда изолированного исполнения недоступна: проба не подтвердила запуск. "
+                "Нужна проверка среды.",
+                False,
+            )
         return (
             "sandbox_execution_unverified",
             "Среда изолированного исполнения не подтверждена: проба не дала доступного "
@@ -531,7 +532,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             execution_targets: set[str] | None = None,
             model_exposed: bool = True,
             availability: Callable[[], ToolAvailability] | None = None,
-            unavailable_detail: Callable[[], tuple[str, str, bool] | None] | None = None,
+            unavailable_detail: (
+                Callable[[ToolAvailability], tuple[str, str, bool] | None] | None
+            ) = None,
         ) -> None:
             metadata = get_tool_metadata(name)
             # No explicit capability: the tool spec is the authority
