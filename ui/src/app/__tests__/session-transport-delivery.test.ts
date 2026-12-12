@@ -10,6 +10,10 @@ import {
   takeDeferredReconciliation,
 } from '../use-session-transport';
 import type { ChatMessage } from '../types';
+import {
+  RootReconcileGuard,
+  shouldAbandonInitialLoadOnError,
+} from '../root-reconcile';
 
 const message = (messageId: string, content = 'final'): ChatMessage => ({
   message_id: messageId,
@@ -68,6 +72,18 @@ describe('result delivery helpers', () => {
     // Initial load pending: never queue from a load end.
     const pendingRef = { current: [message('m-1')] as ChatMessage[] | null };
     expect(takeDeferredReconciliation(pendingRef, 0, true)).toBe(false);
+  });
+
+  it('does not abandon selected chat load when deleting another chat fails', () => {
+    const guard = new RootReconcileGuard();
+    const selectedLoad = guard.begin();
+    // Delete of another chat started no replacement load.
+    expect(shouldAbandonInitialLoadOnError(null, guard)).toBe(false);
+    // The load this operation started, still current: abandon.
+    expect(shouldAbandonInitialLoadOnError(selectedLoad, guard)).toBe(true);
+    // Superseded by a newer selection: do not abandon the new load.
+    guard.begin();
+    expect(shouldAbandonInitialLoadOnError(selectedLoad, guard)).toBe(false);
   });
 
   it('bounds the closed-stream set', () => {

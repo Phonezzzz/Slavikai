@@ -1,7 +1,7 @@
 import { useBrowserSubject } from './browser-subject';
 import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 
-import { RootReconcileGuard } from './root-reconcile';
+import { RootReconcileGuard, shouldAbandonInitialLoadOnError } from './root-reconcile';
 import type { ComposerUiSettings } from './session-payload';
 import {
   extractErrorMessage,
@@ -813,6 +813,7 @@ export function useSessionRuntimeController({
       return;
     }
     setDeletingSessionId(sessionId);
+    let replacementLoadGeneration: number | null = null;
     try {
       const response = await fetch(`/ui/api/sessions/${encodeURIComponent(sessionId)}`, {
         method: 'DELETE',
@@ -828,6 +829,7 @@ export function useSessionRuntimeController({
         if (updatedSessions.length > 0) {
           const nextSession = updatedSessions[0].session_id;
           const generation = beginConversationChange();
+          replacementLoadGeneration = generation;
           setSelectedConversation(nextSession);
           await loadConversation(nextSession, generation);
           if (!reconcileGuardRef.current.isCurrent(generation)) {
@@ -841,6 +843,7 @@ export function useSessionRuntimeController({
             return;
           }
           if (created.sessionId) {
+            replacementLoadGeneration = generation;
             setSelectedConversation(created.sessionId);
             await loadConversation(created.sessionId, generation);
             if (!reconcileGuardRef.current.isCurrent(generation)) {
@@ -859,7 +862,12 @@ export function useSessionRuntimeController({
 
       onStatusMessage(null);
     } catch (error) {
-      transportRef.current?.abandonInitialLoad();
+      if (shouldAbandonInitialLoadOnError(
+        replacementLoadGeneration,
+        reconcileGuardRef.current,
+      )) {
+        transportRef.current?.abandonInitialLoad();
+      }
       const message = error instanceof Error ? error.message : 'Failed to delete chat.';
       onStatusMessage(message);
     } finally {
