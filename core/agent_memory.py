@@ -568,6 +568,9 @@ class AgentMemoryMixin:
         atom = self._canonical_store.get_by_stable_key(stable_key)
         if atom is None:
             return None
+        # set_pinned bumps revision; keep vector meta revision in sync or
+        # retrieval ranking would treat the row as stale (Slice 16).
+        self._atom_embedding_index.sync_atom(atom)
         self.tracer.log("memory_atom_pinned", stable_key, {"stable_key": stable_key})
         return self._atom_to_payload(atom)
 
@@ -577,6 +580,7 @@ class AgentMemoryMixin:
         atom = self._canonical_store.get_by_stable_key(stable_key)
         if atom is None:
             return None
+        self._atom_embedding_index.sync_atom(atom)
         self.tracer.log("memory_atom_unpinned", stable_key, {"stable_key": stable_key})
         return self._atom_to_payload(atom)
 
