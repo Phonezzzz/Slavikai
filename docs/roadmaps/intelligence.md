@@ -145,6 +145,13 @@ Slice 11 дал агрегацию reported usage по маршрутам provid
 расход маршрута). Граница: чистая агрегация уже reported данных,
 live probe и включение cache control по-прежнему требуют
 разрешённого маршрута Owner/TD.
+Slice 12 дал отчёт configured vs effective capability маршрута
+(`llm/route_capability.py`: запрошенные cache control/pinning против
+фактов Slice 3 — расхождения явными кодами, неизвестный провайдер —
+unknown, а не выдуманная таблица). Граница: cache control и pinning
+не включаются, live acceptance по-прежнему требует разрешённого
+маршрута Owner/TD.
+
 
 
 **Приёмка.** Capability-таблица строится по фактической проверке провайдера, а не копируется из
