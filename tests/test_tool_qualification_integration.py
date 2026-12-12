@@ -26,7 +26,8 @@ from core.workspace_python_execution import (
 )
 from llm.brain_base import Brain
 from llm.types import LLMResult, ModelConfig
-from shared.models import LLMMessage, ToolRequest
+from shared.models import LLMMessage, ToolRequest, ToolResult
+from shared.sandbox_execution import SandboxExecutionReason
 from shared.tool_availability import ToolAvailability
 from shared.workspace_binding import WorkspaceUnavailable
 
@@ -49,7 +50,7 @@ class _HealthBackend:
         from core.workspace_python_execution import WorkspacePythonOutcome
 
         self.executed.append(ToolRequest(name="workspace_run", args={"path": script}))
-        return WorkspacePythonOutcome("ok", b"done\n", b"", 0, True, None, "published")
+        return WorkspacePythonOutcome("finished", b"done\n", b"", 0, True, None, "published")
 
 
 class _SimpleBrain(Brain):
@@ -72,6 +73,32 @@ def _published(agent: Agent) -> set[str]:
     return {spec.name for spec in agent.tool_registry.list_tool_specs()}
 
 
+def _call_workspace_run(backend: _HealthBackend, tmp_path: Path) -> ToolResult:
+    """Dispatch through the same backend object the listing probes.
+
+    Production registers ``RunCodeTool(backend=...)`` with the backend the
+    Agent qualifies, so the call and the listing read one fact.
+    """
+    from core.managed_workspace import ManagedWorkspace
+    from tools.workspace_tools import RunCodeTool, workspace_root_context
+
+    workspace_dir = tmp_path / "project"
+    (workspace_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (workspace_dir / "scripts" / "run.py").write_text("print('x')\n", encoding="utf-8")
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700, exist_ok=True)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+    with workspace_root_context(workspace_dir):
+        return RunCodeTool(backend=backend).handle(  # type: ignore[arg-type]
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/run.py"},
+                workspace_binding=binding,
+            )
+        )
+
+
 def test_one_agent_follows_healthy_lost_restored(tmp_path: Path) -> None:
     """healthy -> lost -> restored changes the published list, not the config."""
     agent = _agent(tmp_path)
@@ -86,15 +113,19 @@ def test_one_agent_follows_healthy_lost_restored(tmp_path: Path) -> None:
     # The user's own switch is not rewritten by health.
     assert agent.tool_registry.is_enabled("workspace_run") is True
 
-    # A direct call while lost still answers the typed refusal, not success.
-    refusal = agent.tool_registry.call(
-        ToolRequest(name="workspace_run", args={"path": "script.py"})
-    )
-    assert refusal.ok is False
+    # The dispatch half reads the same fact: refused while lost, runs when
+    # healthy, and the refusal is typed with "nothing started".
+    refused = _call_workspace_run(backend, tmp_path)
+    assert refused.ok is False
+    assert refused.meta["reason_code"] == SandboxExecutionReason.UNAVAILABLE.value
+    assert refused.meta["execution_started"] is False
     assert backend.executed == []
 
     backend.health = ToolAvailability.AVAILABLE
     assert "workspace_run" in _published(agent)
+    ran = _call_workspace_run(backend, tmp_path)
+    assert ran.ok is True, ran.error
+    assert backend.executed != []
 
 
 def test_a_dead_staging_helper_hides_the_tool_and_the_verifier_refuses(
