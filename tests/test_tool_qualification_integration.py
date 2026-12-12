@@ -1,0 +1,138 @@
+"""E04-T04 acceptance: one health fact governs listing, call and the verifier.
+
+The unit tests pin the mechanism of each gate. These integration checks pin the
+contract between them:
+
+- one Agent, one backend: healthy -> published and executable; lost -> hidden
+  *and* a direct call answers the typed refusal, never a "sandbox unavailable"
+  surprise after the model planned on it; restored -> published again;
+- one staging fact (the helper) -> the command verifier is unavailable and the
+  model tool is hidden, so the two paths cannot disagree about the environment.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+from core.agent import Agent
+from core.computer_backend import python_execution_availability
+from core.container_computer_backend import ContainerComputerBackend
+from core.rootless_podman import QUALIFIED_PYTHON_IMAGE
+from core.workspace_python_execution import (
+    RootlessCommandExecutor,
+    WorkspaceLimits,
+    unavailable_python_execution,
+)
+from llm.brain_base import Brain
+from llm.types import LLMResult, ModelConfig
+from shared.models import LLMMessage, ToolRequest
+from shared.tool_availability import ToolAvailability
+from shared.workspace_binding import WorkspaceUnavailable
+
+
+class _HealthBackend:
+    """Backend whose one health fact drives listing and execution together."""
+
+    def __init__(self, root: Path) -> None:
+        self.health = ToolAvailability.AVAILABLE
+        self._root = root
+        self.executed: list[ToolRequest] = []
+
+    def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
+        del principal_id
+        return self.health
+
+    def execute_python(self, binding: object, script: str, **kwargs: object) -> object:
+        if self.health is not ToolAvailability.AVAILABLE:
+            return unavailable_python_execution()
+        from core.workspace_python_execution import WorkspacePythonOutcome
+
+        self.executed.append(ToolRequest(name="workspace_run", args={"path": script}))
+        return WorkspacePythonOutcome("ok", b"done\n", b"", 0, True, None, "published")
+
+
+class _SimpleBrain(Brain):
+    def generate(self, messages: list[LLMMessage], config: ModelConfig | None = None) -> LLMResult:
+        return LLMResult(text="ok")
+
+
+def _agent(tmp_path: Path) -> Agent:
+    return Agent(
+        brain=_SimpleBrain(),
+        memory_companion_db_path=str(tmp_path / "mc.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        memory_db_path=str(tmp_path / "memory.db"),
+        vectors_db_path=str(tmp_path / "vectors.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+
+
+def _published(agent: Agent) -> set[str]:
+    return {spec.name for spec in agent.tool_registry.list_tool_specs()}
+
+
+def test_one_agent_follows_healthy_lost_restored(tmp_path: Path) -> None:
+    """healthy -> lost -> restored changes the published list, not the config."""
+    agent = _agent(tmp_path)
+    backend = _HealthBackend(tmp_path)
+    agent._python_backend = backend  # noqa: SLF001
+
+    assert "workspace_run" in _published(agent)
+
+    backend.health = ToolAvailability.UNAVAILABLE
+    published = _published(agent)
+    assert "workspace_run" not in published
+    # The user's own switch is not rewritten by health.
+    assert agent.tool_registry.is_enabled("workspace_run") is True
+
+    # A direct call while lost still answers the typed refusal, not success.
+    refusal = agent.tool_registry.call(
+        ToolRequest(name="workspace_run", args={"path": "script.py"})
+    )
+    assert refusal.ok is False
+    assert backend.executed == []
+
+    backend.health = ToolAvailability.AVAILABLE
+    assert "workspace_run" in _published(agent)
+
+
+def test_a_dead_staging_helper_hides_the_tool_and_the_verifier_refuses(
+    tmp_path: Path,
+) -> None:
+    """The tool path and the command verifier read the same staging fact."""
+    profile = SimpleNamespace(
+        check_current=lambda: None,
+        command_revision="rev-1",
+        state_root=tmp_path,
+    )
+    workspace = SimpleNamespace(root=tmp_path)
+
+    def dead_helper() -> None:
+        raise WorkspaceUnavailable("staging helper is unavailable")
+
+    pool = SimpleNamespace(profile=profile, check_current=dead_helper)
+    command = RootlessCommandExecutor(
+        profile=profile,  # type: ignore[arg-type]
+        workspace=workspace,  # type: ignore[arg-type]
+        limits=WorkspaceLimits(1024, 4096, 20, 8),
+        max_output_bytes=1024,
+        staging_pool=pool,  # type: ignore[arg-type]
+    )
+    python_backend = ContainerComputerBackend(
+        image=QUALIFIED_PYTHON_IMAGE,
+        project_root=tmp_path,
+        runtime="podman",
+        python_executor=SimpleNamespace(
+            profile=profile,
+            workspace=workspace,
+            staging_pool=pool,
+            is_available=lambda: True,
+        ),  # type: ignore[arg-type]
+    )
+
+    # The profile itself is fine: only the staging fact is dead, and both
+    # paths read that one fact.
+    assert command.is_available() is False
+    assert python_execution_availability(python_backend) is ToolAvailability.UNAVAILABLE
+    assert python_execution_availability(None) is ToolAvailability.UNAVAILABLE

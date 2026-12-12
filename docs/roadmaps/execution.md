@@ -31,9 +31,23 @@ process consumers не квалифицированы; узкий verifier бе�
 
 ### E04-T04 — tool qualification (health → model tool list)
 
-**Факт.** Пакет полон, состояние `needs_refinement` по прежней модели из-за зависимости от
-T03. Реальный объём: состояние `health`/`is_available` и его влияние на список инструментов,
-доступных модели.
+**Факт.** Список модели теперь следует доказанному health backend'а, а не только флагам
+реестра. Влито:
+
+- PR #324 (`main` `6bc48334`): типизированный факт `available | unavailable | unknown`;
+  публикует только `available`; `workspace_run` скрыт без доказанного backend'а
+  (profile + живой staging helper); `workspace_terminal_run` не `model_exposed`; прямой
+  вызов при неподтверждённом backend остаётся fail-closed; список переквалифицируется при
+  resume, при известной runtime-потере и не сужает allowlist текущего batch; Chat resume
+  идёт через Chat-каталог (`chat_exposed`).
+- PR #325 (`main` `1e913e39`): active/retained stage principal'а (`RootlessStagePool.
+  principal_blocked`, тот же критерий, что `prepare`) скрывает `workspace_run` при зелёном
+  общем health; тесты по трём finding'ам DOT P2 (retained, две последовательные паузы,
+  восстановленный batch).
+
+**Остаток.** E2E-приёмка на реальном engine (opt-in, требует квалифицированной среды) и
+generic process backend — зависит от E04-T03/TD. Health-контракт tool-пути и
+command-verifier'а закреплён тестом `tests/test_tool_qualification_integration.py`.
 
 **Пакет.** `docs/refinement/E04-T04.md`.
 
