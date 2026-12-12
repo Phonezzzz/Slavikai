@@ -127,11 +127,14 @@ _UNAVAILABLE_REASONS = frozenset({"sandbox_execution_unavailable", "workspace_un
 
 @dataclass(frozen=True)
 class GenerationRequestView:
-    """One provider request as the loop sends it (Muse-2 read-only seam).
+    """The adapter input of one iteration (Muse-2 read-only seam).
 
-    ``messages`` and ``tools`` are copies: a hook may change them without
-    changing the request, and there is no way to change the run through this
-    view. ``tools`` is ``None`` when the iteration sends no list.
+    ``messages`` and ``tools`` are the arguments the loop hands to the brain
+    adapter, copied. They are not the provider body: the adapter may add a
+    system instruction, serialize schemas and set limits on its own, and none
+    of that is visible here. The hook observes only; a change to these copies
+    cannot reach the adapter. ``tools`` is ``None`` when the iteration sends no
+    list.
     """
 
     iteration: int

@@ -101,14 +101,53 @@ def test_the_hook_sees_each_iteration_once(streaming: bool) -> None:
     assert len(brain.seen) == 2
 
 
+class _AdapterBrain:
+    """Adapter-shaped brain: records its input, then builds a different body.
+
+    The provider body adds a system instruction and serializes the tool
+    schemas, like ``llm/deepseek_brain.py`` does. The hook must show the input,
+    never that body.
+    """
+
+    supports_native_tools = True
+
+    def __init__(self, results: list[LLMResult]) -> None:
+        self.results = list(results)
+        self.adapter_input: list[tuple[list[LLMMessage], list[ToolSpec] | None]] = []
+        self.provider_body: list[dict[str, Any]] = []
+
+    def _body(self, messages, tools) -> dict[str, Any]:
+        return {
+            "messages": [
+                {"role": "system", "content": "ADAPTER SYSTEM"},
+                *[message.to_provider_dict() for message in messages],
+            ],
+            "tools": [
+                {"name": tool.name, "schema": tool.parameters_schema} for tool in tools or ()
+            ],
+            "max_tokens": 99,
+        }
+
+    def _record(self, messages, tools):
+        self.adapter_input.append((list(messages), list(tools) if tools is not None else None))
+        self.provider_body.append(self._body(messages, tools))
+        return self.results.pop(0)
+
+    def generate(self, messages, config=None, tools=None):  # type: ignore[override]
+        del config
+        return self._record(messages, tools)
+
+    def generate_stream_events(self, messages, config=None, tools=None, **_kwargs):  # type: ignore[override]
+        del config
+        self._record(messages, tools)
+        yield TextDelta(text="done")
+        yield Done()
+
+
 @pytest.mark.parametrize("streaming", [False, True])
-def test_the_hook_sees_the_same_request_the_provider_gets(streaming: bool) -> None:
+def test_the_hook_sees_the_adapter_input_not_the_provider_body(streaming: bool) -> None:
     registry = _registry()
-    brain = (
-        _StreamBrain([LLMResult(text="done")])
-        if streaming
-        else _SyncBrain([LLMResult(text="done")])
-    )
+    brain = _AdapterBrain([LLMResult(text="done")])
     seen: list[GenerationRequestView] = []
     loop = AgentToolLoop(max_iterations=2)
     kwargs = {
@@ -123,15 +162,24 @@ def test_the_hook_sees_the_same_request_the_provider_gets(streaming: bool) -> No
     else:
         loop.run(**kwargs)
 
-    provider_messages, provider_tools = brain.seen[0]
+    adapter_messages, adapter_tools = brain.adapter_input[0]
     view = seen[0]
     assert [message.content for message in view.messages] == [
-        message.content for message in provider_messages
+        message.content for message in adapter_messages
     ]
-    assert [tool.name for tool in view.tools or ()] == [tool.name for tool in provider_tools or ()]
+    assert [tool.name for tool in view.tools or ()] == [tool.name for tool in adapter_tools or ()]
     assert view.tools is not None and view.tools[0].parameters_schema == (
-        provider_tools[0].parameters_schema
+        adapter_tools[0].parameters_schema
     )
+
+    # The adapter changed the body; the hook must not have shown that body.
+    body = brain.provider_body[0]
+    assert body["messages"][0]["content"] == "ADAPTER SYSTEM"
+    assert body["max_tokens"] == 99
+    assert len(view.messages) == len(adapter_messages)
+    assert [message.role for message in view.messages] == [
+        message.role for message in adapter_messages
+    ]
 
 
 @pytest.mark.parametrize("streaming", [False, True])
