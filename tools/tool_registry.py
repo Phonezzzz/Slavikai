@@ -56,9 +56,10 @@ class ToolDescriptor:
     # tool has no backend to qualify and is published as before; a probe's
     # UNKNOWN answer never publishes the tool.
     availability: Callable[[], ToolAvailability] | None = None
-    # Why the tool is not published, in the tool's own words (E04-T04): a
-    # caller that asks for a hidden tool gets this instead of "not registered".
-    availability_note: Callable[[], str] | None = None
+    # Why the tool is not published: (reason_code, message, review_required).
+    # A caller that asks for a hidden tool gets this instead of "not
+    # registered" (E04-T04).
+    unavailable_detail: Callable[[], tuple[str, str, bool] | None] | None = None
 
 
 CallEffect = Literal["read_only", "state_changing", "unknown"]
@@ -163,7 +164,7 @@ class ToolRegistry:
         execution_targets: set[str] | None = None,
         read_only_operations: set[str] | frozenset[str] | None = None,
         availability: Callable[[], ToolAvailability] | None = None,
-        availability_note: Callable[[], str] | None = None,
+        unavailable_detail: Callable[[], tuple[str, str, bool] | None] | None = None,
     ) -> None:
         if confirmed_decision_only and model_exposed:
             raise ValueError("confirmed_decision_only tool не может быть model_exposed")
@@ -205,7 +206,7 @@ class ToolRegistry:
             execution_targets=self._normalize_execution_targets(execution_targets),
             read_only_operations=resolved_operations,
             availability=availability,
-            availability_note=availability_note,
+            unavailable_detail=unavailable_detail,
         )
         self._logger.info(
             "tool_registered",
@@ -281,8 +282,8 @@ class ToolRegistry:
             self._logger.warning("tool_availability_probe_failed", extra={"tool": descriptor.name})
             return False
 
-    def hidden_reason(self, name: str) -> tuple[str, str] | None:
-        """Why a registered tool is hidden right now, as (reason_code, message).
+    def hidden_reason(self, name: str) -> tuple[str, str, bool] | None:
+        """Why a registered tool is hidden: (reason_code, message, review_required).
 
         ``None`` means the tool is unknown here or is published: the caller
         keeps its own answer. A hidden tool must not look like a tool that was
@@ -291,6 +292,13 @@ class ToolRegistry:
         descriptor = self._tools.get(name)
         if descriptor is None or self._published(descriptor):
             return None
+        if descriptor.unavailable_detail is not None:
+            try:
+                detail = descriptor.unavailable_detail()
+            except Exception:  # noqa: BLE001 - the note is best effort
+                detail = None
+            if detail is not None:
+                return detail
         try:
             availability = descriptor.availability() if descriptor.availability else None
         except Exception:  # noqa: BLE001 - a failed probe proves nothing
@@ -300,14 +308,8 @@ class ToolRegistry:
             if availability is ToolAvailability.UNAVAILABLE
             else "sandbox_execution_unverified"
         )
-        note = None
-        if descriptor.availability_note is not None:
-            try:
-                note = descriptor.availability_note()
-            except Exception:  # noqa: BLE001 - the note is best effort
-                note = None
-        message = note or "Изолированное исполнение недоступно: проба среды не подтвердила запуск."
-        return reason_code, message
+        message = "Изолированное исполнение недоступно: проба среды не подтвердила запуск."
+        return reason_code, message, False
 
     def list_tool_specs(self, *, policy: RunPolicy | None = None) -> list[ToolSpec]:
         """Tools the model may see in this run.

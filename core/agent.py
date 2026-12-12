@@ -465,26 +465,53 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             self._workspace_run_was_available = True
         return availability
 
-    def _workspace_run_hidden_note(self) -> str:
-        """Why ``workspace_run`` is hidden, for the caller who asks for it.
+    def _workspace_run_hidden_detail(self) -> tuple[str, str, bool] | None:
+        """Why ``workspace_run`` is hidden: (reason_code, message, review).
 
-        Distinguishes an environment that never qualified from one that
-        degraded after the run started (E04-T04).
+        A blocked principal is not a broken environment: the retained stage of
+        the same principal refuses ``prepare`` while the profile and the helper
+        are healthy, so it keeps its own reason and asks for review of the
+        earlier run (E04-T04).
         """
         if self._python_backend is None:
             return (
+                "sandbox_execution_unavailable",
                 "Изолированное исполнение не выдано этому агенту: квалифицированный backend "
-                "отсутствует. Нужна проверка конфигурации rootless-среды."
+                "отсутствует. Нужна проверка конфигурации rootless-среды.",
+                False,
             )
+        executor = getattr(self._python_backend, "python_executor", None)
+        pool = getattr(executor, "staging_pool", None)
+        if pool is not None:
+            try:
+                blocked = bool(pool.principal_blocked(self.user_id))
+            except Exception:  # noqa: BLE001 - the note is best effort
+                blocked = False
+            if blocked:
+                return (
+                    "workspace_principal_stage_busy",
+                    "У principal есть активный или удержанный stage: следующий запуск "
+                    "заблокирован до проверки предыдущего исполнения.",
+                    True,
+                )
+        availability = python_execution_availability(
+            self._python_backend, principal_id=self.user_id
+        )
+        if availability is ToolAvailability.AVAILABLE:
+            return None
         if self._workspace_run_was_available:
             return (
+                "sandbox_execution_unavailable",
                 "Среда изолированного исполнения деградировала после начала работы: проба "
                 "перестала подтверждать запуск. Автоматическое восстановление не выполняется, "
-                "нужна проверка среды."
+                "нужна проверка среды.",
+                False,
             )
         return (
+            "sandbox_execution_unverified",
             "Среда изолированного исполнения не подтверждена: проба не дала доступного "
-            "ответа. Запуск не выполнялся; нужна проверка квалификации окружения."
+            "ответа. Запуск не выполнялся; нужна проверка квалификации окружения.",
+            False,
         )
 
     def _register_tools(self) -> None:
@@ -498,7 +525,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             execution_targets: set[str] | None = None,
             model_exposed: bool = True,
             availability: Callable[[], ToolAvailability] | None = None,
-            availability_note: Callable[[], str] | None = None,
+            unavailable_detail: Callable[[], tuple[str, str, bool] | None] | None = None,
         ) -> None:
             metadata = get_tool_metadata(name)
             # No explicit capability: the tool spec is the authority
@@ -519,7 +546,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                 execution_targets=execution_targets,
                 model_exposed=model_exposed,
                 availability=availability,
-                availability_note=availability_note,
+                unavailable_detail=unavailable_detail,
             )
 
         register_tool(
@@ -642,7 +669,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             # E04-T04: the model sees this tool only while the qualified
             # backend proves it can run a script.
             availability=self._workspace_run_availability,
-            availability_note=self._workspace_run_hidden_note,
+            unavailable_detail=self._workspace_run_hidden_detail,
         )
         register_tool(
             "workspace_terminal_run",

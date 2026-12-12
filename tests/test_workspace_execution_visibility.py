@@ -46,22 +46,49 @@ def _ok(_: ToolRequest) -> ToolResult:
     return ToolResult.success({"output": "ok"})
 
 
-def _hidden_registry(note: str) -> ToolRegistry:
+def _hidden_registry(
+    message: str,
+    *,
+    reason_code: str = "sandbox_execution_unavailable",
+    review_required: bool = False,
+) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
         "workspace_run",
         _ok,
         availability=lambda: ToolAvailability.UNAVAILABLE,
-        availability_note=lambda: note,
+        unavailable_detail=lambda: (reason_code, message, review_required),
     )
     return registry
 
 
 def test_a_hidden_tool_names_its_reason_and_message() -> None:
     registry = _hidden_registry("Среда изолированного исполнения деградировала.")
-    reason_code, message = registry.hidden_reason("workspace_run") or ("", "")
+    reason_code, message, review_required = registry.hidden_reason("workspace_run") or (
+        "",
+        "",
+        False,
+    )
     assert reason_code == "sandbox_execution_unavailable"
     assert "деградировала" in message
+    assert review_required is False
+
+
+def test_a_blocked_principal_keeps_its_own_reason_over_the_probe() -> None:
+    """A retained stage is not a broken environment (Codex P2 on #338)."""
+    registry = _hidden_registry(
+        "У principal есть активный или удержанный stage.",
+        reason_code="workspace_principal_stage_busy",
+        review_required=True,
+    )
+    reason_code, message, review_required = registry.hidden_reason("workspace_run") or (
+        "",
+        "",
+        False,
+    )
+    assert reason_code == "workspace_principal_stage_busy"
+    assert review_required is True
+    assert "удержанный stage" in message
 
 
 def test_a_published_tool_has_no_hidden_reason() -> None:
@@ -89,6 +116,7 @@ def test_a_call_to_a_hidden_tool_is_not_reported_as_an_unknown_tool() -> None:
     assert "скрыт" in result.error
     assert "не подтверждена" in result.error
     assert "не зарегистрирован" not in result.error
+    assert result.meta["execution_review_required"] is False
 
 
 class _UnavailableBackend:
@@ -103,19 +131,46 @@ class _UnavailableBackend:
 def test_the_agent_says_whether_the_environment_degraded(tmp_path: Path) -> None:
     agent = _agent(tmp_path)
     agent._python_backend = _UnavailableBackend()
-    never = agent._workspace_run_hidden_note()
-    assert "не подтверждена" in never
-    assert "деградировала" not in never
+    never = agent._workspace_run_hidden_detail()
+    assert never is not None
+    assert never[0] == "sandbox_execution_unverified"
+    assert "не подтверждена" in never[1]
+    assert "деградировала" not in never[1]
 
     agent._workspace_run_was_available = True
-    degraded = agent._workspace_run_hidden_note()
-    assert "деградировала" in degraded
-    assert "Автоматическое восстановление не выполняется" in degraded
+    degraded = agent._workspace_run_hidden_detail()
+    assert degraded is not None
+    assert degraded[0] == "sandbox_execution_unavailable"
+    assert "деградировала" in degraded[1]
+    assert "Автоматическое восстановление не выполняется" in degraded[1]
+
+
+def test_the_agent_reports_a_blocked_principal_as_its_own_case(tmp_path: Path) -> None:
+    class _BlockedPool:
+        def principal_blocked(self, principal_id: str) -> bool:
+            del principal_id
+            return True
+
+    class _Backend:
+        python_executor = type("E", (), {"staging_pool": _BlockedPool()})()
+
+        def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
+            del principal_id
+            return ToolAvailability.UNAVAILABLE
+
+    agent = _agent(tmp_path)
+    agent._python_backend = _Backend()  # type: ignore[assignment]
+    detail = agent._workspace_run_hidden_detail()
+    assert detail is not None
+    assert detail[0] == "workspace_principal_stage_busy"
+    assert detail[2] is True
+    assert "удержанный stage" in detail[1]
 
 
 def test_the_agent_distinguishes_a_missing_backend(tmp_path: Path) -> None:
-    note = _agent(tmp_path)._workspace_run_hidden_note()
-    assert "квалифицированный backend" in note
+    detail = _agent(tmp_path)._workspace_run_hidden_detail()
+    assert detail is not None
+    assert "квалифицированный backend" in detail[1]
 
 
 def _health_app(**state: object) -> web.Application:

@@ -981,13 +981,14 @@ def _dispatch_model_tool_call(
             # E04-T04: a tool that exists but is hidden says why, with the same
             # shape as any other pre-launch refusal, instead of looking like an
             # unknown tool.
-            reason_code, message = hidden
+            reason_code, message, review_required = hidden
             return ToolResult.failure(
                 f"TOOL_UNAVAILABLE: инструмент '{tool_call.name}' скрыт. {message}",
                 meta={
                     "policy_reason": "model_tool_not_exposed",
                     "reason_code": reason_code,
                     "execution_started": False,
+                    "execution_review_required": review_required,
                 },
             )
         return ToolResult.failure(
