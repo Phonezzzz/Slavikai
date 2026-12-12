@@ -2406,16 +2406,25 @@ class RunCodeTool:
             if self.backend is None:
                 return sandbox_execution_failure()
             if request.workspace_binding is None:
-                # The environment fence keeps its answer: when the backend
-                # cannot execute at all, the refusal stays
-                # ``sandbox_execution_unavailable``. Only a healthy backend
-                # with a missing scoped binding answers ``workspace_binding_
-                # required`` — a caller/policy fact, not an environment loss
-                # (E04-T04).
+                # E04-T04 DOT P2 (27f7e6a): three separate facts, three
+                # separate answers. Only a proven UNAVAILABLE backend reports
+                # ``sandbox_execution_unavailable`` — that code is the loop's
+                # proven environment loss. A failed probe is UNKNOWN: no
+                # execution, no loss signal. A healthy backend without a
+                # scoped binding is a caller/policy fact.
                 from core.computer_backend import python_execution_availability
 
-                if python_execution_availability(self.backend) is not ToolAvailability.AVAILABLE:
+                availability = python_execution_availability(self.backend)
+                if availability is ToolAvailability.UNAVAILABLE:
                     return sandbox_execution_failure()
+                if availability is not ToolAvailability.AVAILABLE:
+                    return ToolResult.failure(
+                        "Состояние изолированной среды не подтверждено.",
+                        meta={
+                            "reason_code": "sandbox_execution_unverified",
+                            "execution_started": False,
+                        },
+                    )
                 return ToolResult.failure(
                     "Запуск требует scoped workspace binding.",
                     meta={

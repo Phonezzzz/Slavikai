@@ -125,7 +125,7 @@ def test_one_agent_follows_healthy_lost_restored(tmp_path: Path) -> None:
     assert refused.ok is False
     assert refused.meta["reason_code"] == SandboxExecutionReason.UNAVAILABLE.value
     assert refused.meta["execution_started"] is False
-    assert len(backend.executed) == 1, "a refused call must not reach the backend"
+    assert len(backend.executed) == 1, "the backend refused before it ran anything"
 
     # 3. Restored: published again and the same call runs.
     backend.health = ToolAvailability.AVAILABLE
@@ -214,3 +214,54 @@ def test_the_missing_binding_refusal_is_not_a_proven_availability_loss() -> None
         )
         is False
     )
+
+
+def test_a_failed_probe_without_a_binding_is_not_a_proven_loss(tmp_path: Path) -> None:
+    """UNKNOWN: no execution and no claim that the environment is gone.
+
+    A failed health probe answers ``sandbox_execution_unverified``. The
+    ``sandbox_execution_unavailable`` code is the loop's proven-loss signal,
+    so it must stay reserved for a backend that answered UNAVAILABLE.
+    """
+    from core.tool_loop import _availability_lost
+    from tools.workspace_tools import RunCodeTool, workspace_root_context
+
+    workspace_dir = tmp_path / "project"
+    (workspace_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (workspace_dir / "scripts" / "run.py").write_text("print('x')\n", encoding="utf-8")
+    backend = _HealthBackend(tmp_path)
+    backend.health = ToolAvailability.UNKNOWN
+
+    with workspace_root_context(workspace_dir):
+        result = RunCodeTool(backend=backend).handle(  # type: ignore[arg-type]
+            ToolRequest(name="workspace_run", args={"path": "scripts/run.py"})
+        )
+
+    assert result.ok is False
+    assert result.meta["reason_code"] == "sandbox_execution_unverified"
+    assert result.meta["execution_started"] is False
+    assert backend.executed == []
+    assert _availability_lost(result) is False
+
+
+def test_a_proven_unavailable_backend_keeps_the_sandbox_code(tmp_path: Path) -> None:
+    """UNAVAILABLE: the fence keeps its proven-loss answer."""
+    from core.tool_loop import _availability_lost
+    from tools.workspace_tools import RunCodeTool, workspace_root_context
+
+    workspace_dir = tmp_path / "project"
+    (workspace_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (workspace_dir / "scripts" / "run.py").write_text("print('x')\n", encoding="utf-8")
+    backend = _HealthBackend(tmp_path)
+    backend.health = ToolAvailability.UNAVAILABLE
+
+    with workspace_root_context(workspace_dir):
+        result = RunCodeTool(backend=backend).handle(  # type: ignore[arg-type]
+            ToolRequest(name="workspace_run", args={"path": "scripts/run.py"})
+        )
+
+    assert result.ok is False
+    assert result.meta["reason_code"] == SandboxExecutionReason.UNAVAILABLE.value
+    assert result.meta["execution_started"] is False
+    assert backend.executed == []
+    assert _availability_lost(result) is True
