@@ -20,6 +20,7 @@ from shared.sandbox import (
     source_mount_root,
 )
 from shared.sandbox_execution import sandbox_execution_failure
+from shared.tool_availability import ToolAvailability
 from shared.tool_capture import MAX_CAPTURE_BYTES, MAX_VIEW_BYTES, ToolCaptureFault
 from shared.workspace_binding import WorkspaceFileBudgetExceeded, WorkspaceUnavailable
 from tools.terminal_tool import TerminalTool
@@ -2405,10 +2406,16 @@ class RunCodeTool:
             if self.backend is None:
                 return sandbox_execution_failure()
             if request.workspace_binding is None:
-                # A missing scoped binding is a caller/policy fact, not a
-                # broken environment: reporting "sandbox unavailable" here
-                # both mislabels the refusal and re-qualifies the run as if
-                # the backend were lost (E04-T04).
+                # The environment fence keeps its answer: when the backend
+                # cannot execute at all, the refusal stays
+                # ``sandbox_execution_unavailable``. Only a healthy backend
+                # with a missing scoped binding answers ``workspace_binding_
+                # required`` — a caller/policy fact, not an environment loss
+                # (E04-T04).
+                from core.computer_backend import python_execution_availability
+
+                if python_execution_availability(self.backend) is not ToolAvailability.AVAILABLE:
+                    return sandbox_execution_failure()
                 return ToolResult.failure(
                     "Запуск требует scoped workspace binding.",
                     meta={
