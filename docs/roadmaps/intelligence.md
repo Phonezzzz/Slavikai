@@ -65,6 +65,20 @@ digest канонического JSON для целостности форма�
 повышается; хранилище, RunState и решение о resume остаются за Execution
 (checkpoint seam), источник budget_chars — TD K-13, promotion authority —
 `B-2026-09-24-02`.
+Slice 8 дал интеграционный чистый pipeline контекста
+(`llm/context_pipeline.py`: история + явный `budget_chars` +
+`preserve_indices` + memory refs/provenance -> compaction ->
+working set -> checkpoint -> serialize/deserialize roundtrip
+validation -> измерение бюджета и, при previous snapshot,
+стабильности префикса; frozen результат с checkpoint, payload/digest,
+отчётами стадий и явными over_budget фактами). Граница: pipeline не
+подключён к runtime, preserved set и tool-пары переживают обе стадии
+(индексы переводятся в координаты после compaction, пара защищается
+целиком), роли не повышаются, `responses_items` отклоняются до
+compaction, одинаковый вход даёт одинаковый digest. Блокеры прежние:
+transform-seam Execution (seam observe-only), источник `budget_chars`
+TD K-13, promotion authority `B-2026-09-24-02`, cache control не
+включён.
 
 **Объём и контракты** (K-9):
 - preserved set — что обязано пережить сжатие (цель, политика, approvals, открытые
