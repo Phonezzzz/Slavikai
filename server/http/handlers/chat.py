@@ -38,6 +38,7 @@ from server.http_api import (
     _resolve_provider_api_key,
     _workspace_root_for_session,
 )
+from server.ui_hub import SessionCapacityError
 from shared.models import JSONValue
 from shared.task_run import RunScope, RunState, TaskRun, TransitionAuthority
 from shared.tool_capture import CaptureBinding
@@ -148,6 +149,13 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             )
         try:
             await hub.get_or_create_session(explicit_session_id, principal_id=principal_id)
+        except SessionCapacityError:
+            return error_response(
+                status=503,
+                message="Session capacity exceeded.",
+                error_type="configuration_error",
+                code="session_capacity_exceeded",
+            )
         except PermissionError:
             return error_response(
                 status=403,

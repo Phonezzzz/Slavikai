@@ -127,7 +127,9 @@ Memory разделена по principal. Срез principal isolation закр�
 выбирается заново через root/select, `trace_id` сообщений вырезан, desktop → ask,
 approved/running план возвращается в draft без approvals, `active_task`/`auto_state`
 сброшены; ответ import честно перечисляет санитизацию в `sanitized`); лимит сессий
-prune'ится per-principal и не вытесняет чужие сессии; automation trace diagnostics
+prune'ится per-principal под общим бюджетом экземпляра: при исчерпании бюджета новая
+сессия отклоняется явно, чужие не вытесняются, вместимость import проверяется до
+replace; automation trace diagnostics
 (`/slavik/trace`, `/slavik/tool-calls`, `/slavik/feedback`) требуют владения трейсом
 через сообщение своей сессии либо admin Bearer — `/v1` не пишет сообщения в hub-сессии,
 а глобальный trace log principal не записывает, поэтому владение automation-трейсом

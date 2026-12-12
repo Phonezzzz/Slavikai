@@ -57,6 +57,10 @@ _UNSET: object = object()
 DEFAULT_LEGACY_PRINCIPAL_ID = "legacy"
 
 
+class SessionCapacityError(RuntimeError):
+    """A new session would exceed the per-principal or global budget."""
+
+
 class MessageHistoryConflictError(RuntimeError):
     """Accepted lane history changed before the atomic append."""
 
@@ -90,6 +94,10 @@ class _SessionListSortableItem(TypedDict):
 DEFAULT_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_COMPUTER_EVENTS = 200
 DEFAULT_MAX_SESSIONS = 200
+# Instance-wide budget across principals. The per-principal cap alone
+# would let total sessions grow with the number of principals; at the
+# global budget new sessions are refused, never evicted from others.
+DEFAULT_MAX_TOTAL_SESSIONS = 1000
 DEFAULT_MAX_MESSAGES_PER_SESSION = 500
 DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE = 256
 SubscriberDropPolicy = Literal["drop_newest", "coalesce_deltas"]
@@ -324,6 +332,7 @@ class UIHub:
         storage: UISessionStorage | None = None,
         session_ttl_seconds: int = DEFAULT_SESSION_TTL_SECONDS,
         max_sessions: int = DEFAULT_MAX_SESSIONS,
+        max_total_sessions: int = DEFAULT_MAX_TOTAL_SESSIONS,
         max_messages_per_session: int = DEFAULT_MAX_MESSAGES_PER_SESSION,
         subscriber_queue_maxsize: int = DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE,
         subscriber_drop_policy: SubscriberDropPolicy = DEFAULT_SUBSCRIBER_DROP_POLICY,
@@ -357,6 +366,7 @@ class UIHub:
         self._folders: dict[str, _FolderState] = {}
         self._session_ttl_seconds = session_ttl_seconds
         self._max_sessions = max_sessions
+        self._max_total_sessions = max_total_sessions
         self._max_messages_per_session = max_messages_per_session
         self._subscriber_queue_maxsize = (
             subscriber_queue_maxsize
@@ -394,6 +404,16 @@ class UIHub:
             state.model_provider, state.model_id = selected
         return state
 
+    def _check_session_admission_locked(self, principal_id: str) -> None:
+        if self._max_total_sessions <= 0 or len(self._sessions) < self._max_total_sessions:
+            return
+        # Rotating within the caller's own quota keeps the total flat:
+        # creating prunes the caller's oldest session, nobody else's.
+        own = sum(1 for state in self._sessions.values() if state.principal_id == principal_id)
+        if self._max_sessions > 0 and own >= self._max_sessions:
+            return
+        raise SessionCapacityError("session capacity exceeded")
+
     async def get_or_create_session(self, session_id: str | None, principal_id: str) -> str:
         normalized = session_id.strip() if session_id else ""
         normalized_principal = self._normalize_principal_id(principal_id)
@@ -402,11 +422,13 @@ class UIHub:
             if normalized:
                 state = self._sessions.get(normalized)
                 if state is None:
+                    self._check_session_admission_locked(normalized_principal)
                     self._sessions[normalized] = self._new_session_state(normalized_principal)
                     await self._persist_session_locked(normalized)
                 elif state.principal_id != normalized_principal:
                     raise PermissionError("session belongs to another principal")
                 return normalized
+            self._check_session_admission_locked(normalized_principal)
             new_id = uuid.uuid4().hex
             while new_id in self._sessions:
                 new_id = uuid.uuid4().hex
@@ -850,6 +872,30 @@ class UIHub:
     ) -> int:
         normalized_principal = self._normalize_principal_id(principal_id)
         async with self._lock:
+            # Capacity is checked before replace drops anything, so a
+            # refused import leaves existing sessions intact and the
+            # reported count never claims sessions the cap then prunes.
+            admissible_ids = {
+                item.session_id
+                for item in sessions
+                if not (
+                    (existing := self._sessions.get(item.session_id)) is not None
+                    and existing.principal_id != normalized_principal
+                )
+            }
+            own_existing_ids = {
+                session_id
+                for session_id, state in self._sessions.items()
+                if state.principal_id == normalized_principal
+            }
+            resulting_own = (
+                len(admissible_ids) if mode == "replace" else len(own_existing_ids | admissible_ids)
+            )
+            if self._max_sessions > 0 and resulting_own > self._max_sessions:
+                raise SessionCapacityError("session capacity exceeded")
+            resulting_total = len(self._sessions) - len(own_existing_ids) + resulting_own
+            if self._max_total_sessions > 0 and resulting_total > self._max_total_sessions:
+                raise SessionCapacityError("session capacity exceeded")
             if mode == "replace":
                 self._drop_sessions_locked(
                     [
@@ -858,7 +904,6 @@ class UIHub:
                         if state.principal_id == normalized_principal
                     ]
                 )
-            imported = 0
             for item in sessions:
                 decision = dict(item.decision) if item.decision is not None else None
                 last_decision_id: str | None = None
@@ -909,9 +954,9 @@ class UIHub:
                 self._sessions[item.session_id] = next_state
                 if cancelled:
                     raise asyncio.CancelledError()
-                imported += 1
             self._prune_sessions_locked()
-            return imported
+            # Report what actually survived, not what was attempted.
+            return sum(1 for session_id in admissible_ids if session_id in self._sessions)
 
     async def get_session(self, session_id: str) -> dict[str, JSONValue] | None:
         async with self._lock:

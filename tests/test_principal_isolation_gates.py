@@ -426,3 +426,59 @@ def test_member_cannot_switch_to_desktop_mode(monkeypatch, tmp_path) -> None:
 def test_import_payload_is_plain_json() -> None:
     # Guard the fixture itself: the hostile payload must stay serializable.
     assert json.loads(json.dumps(_hostile_import_payload("s")))["mode"] == "merge"
+
+
+def test_global_session_budget_refuses_new_without_evicting_others() -> None:
+    from server.ui_hub import SessionCapacityError
+
+    async def run() -> None:
+        hub = UIHub(storage=InMemoryUISessionStorage(), max_sessions=2, max_total_sessions=3)
+        owner = principal_id_for_email("owner@example.com")
+        member = principal_id_for_email("member@example.com")
+        owner_sessions = [await hub.create_session(owner) for _ in range(2)]
+        await hub.create_session(member)
+        # Global budget full: a new member session is refused, and the
+        # owner's sessions are not evicted to make room.
+        try:
+            await hub.create_session(member)
+        except SessionCapacityError:
+            pass
+        else:
+            raise AssertionError("expected SessionCapacityError")
+        for session_id in owner_sessions:
+            assert await hub.get_session_access(session_id, owner) == "owned"
+        # Rotating within the owner's own quota keeps the total flat.
+        rotated = await hub.create_session(owner)
+        assert await hub.get_session_access(rotated, owner) == "owned"
+        assert await hub.get_session_access(owner_sessions[0], owner) == "missing"
+
+    asyncio.run(run())
+
+
+def test_import_over_capacity_refused_before_replace(monkeypatch, tmp_path) -> None:
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path)
+        try:
+            hub = client.app["ui_hub"]
+            hub._max_sessions = 2
+            member = principal_id_for_email("member@example.com")
+            existing = await hub.create_session(member)
+            payload = _hostile_import_payload("imported-1")
+            sessions = payload["sessions"]
+            assert isinstance(sessions, list)
+            sessions.append({**sessions[0], "session_id": "imported-2"})
+            sessions.append({**sessions[0], "session_id": "imported-3"})
+            payload["mode"] = "replace"
+            response = await client.post(
+                "/ui/api/settings/chats/import", headers=MEMBER, json=payload
+            )
+            assert response.status == 409
+            assert (await response.json())["error"]["code"] == "session_capacity_exceeded"
+            # Replace was refused before dropping: existing session intact,
+            # nothing partially imported.
+            assert await hub.get_session_access(existing, member) == "owned"
+            assert await hub.get_session_access("imported-1", member) == "missing"
+        finally:
+            await client.close()
+
+    asyncio.run(run())

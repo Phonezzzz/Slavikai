@@ -17,6 +17,7 @@ from server.http.common.request_identity import (
     RequestIdentity,
 )
 from server.http.common.responses import error_response
+from server.ui_hub import SessionCapacityError
 from shared.identity import normalize_email, principal_id_for_email
 
 if TYPE_CHECKING:
@@ -331,6 +332,15 @@ def _require_admin_bearer(request: web.Request) -> web.Response | None:
     return None
 
 
+def _session_capacity_response() -> web.Response:
+    return error_response(
+        status=503,
+        message="Session capacity exceeded.",
+        error_type="configuration_error",
+        code="session_capacity_exceeded",
+    )
+
+
 def _session_forbidden_response() -> web.Response:
     return error_response(
         status=403,
@@ -362,6 +372,10 @@ async def _resolve_ui_session_id_for_principal(
         )
     except PermissionError:
         return None, _session_forbidden_response()
+    except SessionCapacityError:
+        # Global budget reached: refuse the new session explicitly
+        # instead of evicting another principal's sessions.
+        return None, _session_capacity_response()
     return session_id, None
 
 

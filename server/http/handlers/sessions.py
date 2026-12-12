@@ -62,7 +62,7 @@ from server.http_api import (
     _utc_iso,
     _workspace_root_for_session,
 )
-from server.ui_hub import UIHub
+from server.ui_hub import SessionCapacityError, UIHub
 from server.ui_session_storage import PersistedSession
 from shared.models import JSONValue
 from tools.terminal_tool import TerminalTool
@@ -166,7 +166,15 @@ async def handle_ui_chats_import(request: web.Request) -> web.Response:
                 code="invalid_request_error",
             )
         sessions.append(parsed)
-    imported = await hub.import_sessions(sessions, principal_id=principal_id, mode=mode)
+    try:
+        imported = await hub.import_sessions(sessions, principal_id=principal_id, mode=mode)
+    except SessionCapacityError:
+        return error_response(
+            status=409,
+            message="Import exceeds session capacity; existing sessions are unchanged.",
+            error_type="invalid_request_error",
+            code="session_capacity_exceeded",
+        )
     return json_response(
         {
             "imported": imported,
@@ -730,7 +738,15 @@ async def handle_ui_sessions_create(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="unauthorized",
         )
-    session_id = await hub.create_session(principal_id)
+    try:
+        session_id = await hub.create_session(principal_id)
+    except SessionCapacityError:
+        return error_response(
+            status=503,
+            message="Session capacity exceeded.",
+            error_type="configuration_error",
+            code="session_capacity_exceeded",
+        )
     session = await hub.get_session(session_id)
     if session is None:
         return error_response(
