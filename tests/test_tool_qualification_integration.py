@@ -265,3 +265,44 @@ def test_a_proven_unavailable_backend_keeps_the_sandbox_code(tmp_path: Path) -> 
     assert result.meta["execution_started"] is False
     assert backend.executed == []
     assert _availability_lost(result) is True
+
+
+def test_a_blocked_principal_gets_its_own_reason_and_message(tmp_path: Path) -> None:
+    """The tool says "principal already holds a stage", not "nothing published"."""
+    from core.managed_workspace import ManagedWorkspace
+    from core.workspace_python_execution import WorkspacePythonOutcome
+    from tools.workspace_tools import RunCodeTool, workspace_root_context
+
+    class _BusyBackend:
+        def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
+            del principal_id
+            return ToolAvailability.UNAVAILABLE
+
+        def execute_python(self, binding: object, script: str, **kwargs: object) -> object:
+            del binding, script, kwargs
+            return WorkspacePythonOutcome(
+                "conflict", b"", b"", None, False, "workspace_principal_stage_busy", "none"
+            )
+
+    parent = tmp_path / "managed"
+    parent.mkdir(mode=0o700)
+    owner = ManagedWorkspace.create(parent, principal_id="alice")
+    (owner.root / "scripts").mkdir(exist_ok=True)
+    (owner.root / "scripts" / "run.py").write_text("print('x')\n", encoding="utf-8")
+    binding = owner.bind(principal_id="alice", session_id="chat")
+
+    with workspace_root_context(owner.root):
+        result = RunCodeTool(backend=_BusyBackend()).handle(  # type: ignore[arg-type]
+            ToolRequest(
+                name="workspace_run",
+                args={"path": "scripts/run.py"},
+                workspace_binding=binding,
+            )
+        )
+
+    assert result.ok is False
+    assert result.meta["reason_code"] == "workspace_principal_stage_busy"
+    assert result.meta["execution_started"] is False
+    assert result.meta["execution_review_required"] is True
+    assert "удержанный" in result.error
+    assert "Изменения среды не опубликованы" not in result.error

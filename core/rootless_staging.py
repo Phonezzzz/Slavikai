@@ -10,12 +10,17 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from core.managed_workspace import ManagedWorkspace, WorkspaceSnapshot, WorkspaceStage
-from shared.workspace_binding import WorkspaceConflict, WorkspaceUnavailable
+from shared.workspace_binding import (
+    WorkspaceConflict,
+    WorkspacePrincipalStageBusy,
+    WorkspaceUnavailable,
+)
 
 
 @dataclass(frozen=True)
@@ -109,6 +114,23 @@ class BoundedStage:
     engine_root: Path
     operation_root: Path
     operation_identity: tuple[int, int]
+
+
+def principal_stage_refusal(
+    entry_names: Iterable[str], *, prefix: str
+) -> WorkspacePrincipalStageBusy | None:
+    """The refusal a principal gets when it already owns an active or retained stage.
+
+    The blocking stage name travels with the refusal: an operator needs it to
+    reconcile, while the model only needs the distinct reason code (DOT
+    OBLIGATION P2). ``None`` means ``prepare`` may allocate.
+    """
+    blocking = next((name for name in entry_names if name.startswith(prefix)), None)
+    if blocking is None:
+        return None
+    return WorkspacePrincipalStageBusy(
+        f"principal already holds an active or retained staging stage ({blocking})"
+    )
 
 
 class RootlessStagePool:
@@ -298,8 +320,9 @@ class RootlessStagePool:
             available: Path | None = None
             for slot, _ in self._slots:
                 entries = list(slot.iterdir())
-                if any(entry.name.startswith(prefix) for entry in entries):
-                    raise WorkspaceConflict("principal has active or retained staging")
+                refusal = principal_stage_refusal((entry.name for entry in entries), prefix=prefix)
+                if refusal is not None:
+                    raise refusal
                 if not entries:
                     available = slot if available is None else available
             if available is None:

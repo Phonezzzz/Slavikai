@@ -2488,6 +2488,19 @@ class RunCodeTool:
                         },
                     )
                 return sandbox_execution_failure()
+            if outcome.reason_code == "workspace_principal_stage_busy":
+                # E04-T04 follow-up: a blocked principal is not "changes were not
+                # published" — this run never staged anything. The distinct code
+                # tells the operator to reconcile the earlier retained stage.
+                return ToolResult.failure(
+                    "Запуск заблокирован: у principal уже есть активный или удержанный "
+                    "stage; требуется проверка среды перед новым запуском.",
+                    meta={
+                        "reason_code": outcome.reason_code,
+                        "execution_started": False,
+                        "execution_review_required": True,
+                    },
+                )
             # Только view; для admitted Auto raw observation уже committed в Store.
             receipt = outcome.capture_receipt
             if request.capture is not None and outcome.execution_started is not False:

@@ -14,6 +14,16 @@ class WorkspaceConflict(WorkspaceUnavailable):
     reason_code: ClassVar[str] = "workspace_conflict"
 
 
+class WorkspacePrincipalStageBusy(WorkspaceConflict):
+    """У principal уже есть активный или удержанный stage.
+
+    Отдельный код, чтобы отказ в `prepare` не смешивался со сменой
+    environment binding и не читался как «изменения не опубликованы».
+    """
+
+    reason_code: ClassVar[str] = "workspace_principal_stage_busy"
+
+
 class WorkspaceCriterionChanged(WorkspaceConflict):
     """Staged содержимое не совпадает с доверенным критерием проверки."""
 

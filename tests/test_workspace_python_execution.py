@@ -1616,3 +1616,49 @@ def test_unexpected_prelaunch_fault_stays_typed(tmp_path, monkeypatch, caplog, s
         assert outcome.retained_stage is None
         assert not pool.allocations
         assert not records
+
+
+def test_a_blocked_principal_sees_its_own_reason_code(tmp_path, monkeypatch):
+    """DOT OBLIGATION P2: отказ заблокированному principal'у должен быть различим.
+
+    Раньше второй запуск приходил с общим ``workspace_conflict`` и текстом
+    «изменения не опубликованы», хотя этот запуск ничего не публиковал: причина —
+    активный или удержанный stage этого principal. Исполнитель обязан сохранить
+    отдельный код причины, а не свернуть его в общий конфликт.
+    """
+    from shared.workspace_binding import WorkspaceConflict, WorkspacePrincipalStageBusy
+
+    owner, binding, profile, pool, executor = _python_execution_case(tmp_path, monkeypatch)
+
+    def busy(workspace, snapshot):
+        raise WorkspacePrincipalStageBusy(
+            "principal already holds an active or retained staging stage (operation-aaa-bbb)"
+        )
+
+    monkeypatch.setattr(pool, "prepare", busy)
+
+    outcome = executor.execute_python(binding, "script.py", timeout=3)
+
+    assert outcome.state == "conflict"
+    assert outcome.reason_code == "workspace_principal_stage_busy"
+    assert outcome.reason_code != "workspace_conflict"
+    assert outcome.execution_started is False
+    assert outcome.publication == "none"
+    assert isinstance(WorkspacePrincipalStageBusy("x"), WorkspaceConflict), (
+        "the staging fence stays a conflict for every existing caller"
+    )
+
+
+def test_the_refusal_names_the_stage_that_blocks_the_principal() -> None:
+    """Идентификатор удержанного stage попадает в отказ principal'а."""
+    from core.rootless_staging import principal_stage_refusal
+    from shared.workspace_binding import WorkspacePrincipalStageBusy
+
+    prefix = "operation-" + "a" * 64 + "-"
+    blocking = prefix + "b" * 16
+
+    assert principal_stage_refusal(["other-entry"], prefix=prefix) is None
+    refusal = principal_stage_refusal([blocking, "other-entry"], prefix=prefix)
+    assert isinstance(refusal, WorkspacePrincipalStageBusy)
+    assert refusal.reason_code == "workspace_principal_stage_busy"
+    assert blocking in str(refusal)
