@@ -451,6 +451,13 @@ def test_global_session_budget_refuses_new_without_evicting_others() -> None:
         rotated = await hub.create_session(owner)
         assert await hub.get_session_access(rotated, owner) == "owned"
         assert await hub.get_session_access(owner_sessions[0], owner) == "missing"
+        # The explicit-id path rotates the same way instead of growing
+        # past the global budget.
+        explicit = await hub.get_or_create_session("explicit-new", principal_id=owner)
+        assert explicit == "explicit-new"
+        assert await hub.get_session_access(explicit, owner) == "owned"
+        assert await hub.get_session_access(owner_sessions[1], owner) == "missing"
+        assert len(hub._sessions) == 3
 
     asyncio.run(run())
 

@@ -425,6 +425,10 @@ class UIHub:
                     self._check_session_admission_locked(normalized_principal)
                     self._sessions[normalized] = self._new_session_state(normalized_principal)
                     await self._persist_session_locked(normalized)
+                    # Same post-create prune as the generated-id path:
+                    # quota rotation must actually evict the caller's
+                    # oldest session, or the global budget grows.
+                    self._prune_sessions_locked(keep_session_id=normalized)
                 elif state.principal_id != normalized_principal:
                     raise PermissionError("session belongs to another principal")
                 return normalized
@@ -1175,6 +1179,7 @@ class UIHub:
                 else state.policy_profile,
                 tools_state=state.tools_state,
             )
+            self._prune_sessions_locked(keep_session_id=session_id)
             return {"profile": state.policy_profile}
 
     async def get_session_tools_state(self, session_id: str) -> dict[str, bool] | None:
@@ -1209,6 +1214,7 @@ class UIHub:
             state = await self._commit_session_security_locked(
                 session_id, state, profile=state.policy_profile, tools_state=next_value
             )
+            self._prune_sessions_locked(keep_session_id=session_id)
             return self._normalize_tools_state(state.tools_state)
 
     async def set_session_model(self, session_id: str, provider: str, model_id: str) -> None:
@@ -1283,6 +1289,7 @@ class UIHub:
                 state = _SessionState()
                 self._sessions[session_id] = state
                 await self._persist_session_locked(session_id)
+                self._prune_sessions_locked(keep_session_id=session_id)
             payload = self._status_payload(session_id, state.status_state)
         return self._build_event("status", payload)
 
@@ -1293,6 +1300,7 @@ class UIHub:
                 state = _SessionState()
                 self._sessions[session_id] = state
                 await self._persist_session_locked(session_id)
+                self._prune_sessions_locked(keep_session_id=session_id)
             payload: dict[str, JSONValue] = {
                 "session_id": session_id,
                 "mode": state.mode,
@@ -1319,6 +1327,7 @@ class UIHub:
                 state = _SessionState()
                 self._sessions[session_id] = state
                 await self._persist_session_locked(session_id)
+                self._prune_sessions_locked(keep_session_id=session_id)
             self._trim_event_buffer_locked(state)
             if normalized_last_id is None:
                 return [], False
@@ -1342,6 +1351,7 @@ class UIHub:
                 state = _SessionState()
                 self._sessions[session_id] = state
                 await self._persist_session_locked(session_id)
+                self._prune_sessions_locked(keep_session_id=session_id)
             return {
                 "mode": state.mode,
                 "active_plan": dict(state.active_plan) if state.active_plan is not None else None,
@@ -1848,6 +1858,7 @@ class UIHub:
                 state = _SessionState()
                 self._sessions[session_id] = state
                 await self._persist_session_locked(session_id)
+                self._prune_sessions_locked(keep_session_id=session_id)
             subscriber = _SubscriberState(session_id=session_id, queue=queue)
             state.subscribers[queue] = subscriber
             self._flush_pending_resync(subscriber)
