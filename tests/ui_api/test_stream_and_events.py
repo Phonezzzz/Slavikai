@@ -2514,3 +2514,48 @@ def test_ui_hub_workflow_snapshot_eviction_requests_resync() -> None:
         assert "session.resync_required" not in _queued_types(queue2)
 
     asyncio.run(run())
+
+
+def test_ui_hub_append_cancelled_during_persist_still_publishes() -> None:
+    async def run() -> None:
+        import threading
+
+        from server.ui_session_storage import InMemoryUISessionStorage
+
+        class BlockingStorage(InMemoryUISessionStorage):
+            def __init__(self) -> None:
+                super().__init__()
+                self.block_next_save = False
+                self.save_started = threading.Event()
+                self.release_save = threading.Event()
+
+            def save_session(self, session, **kwargs) -> None:
+                if self.block_next_save:
+                    self.block_next_save = False
+                    self.save_started.set()
+                    assert self.release_save.wait(timeout=5)
+                super().save_session(session, **kwargs)
+
+        storage = BlockingStorage()
+        hub = UIHub(storage=storage)
+        session_id = "append-cancel-session"
+        queue = await hub.subscribe(session_id)
+        message = hub.create_message(
+            role="assistant", content="final", lane="chat", message_id="cancel-1"
+        )
+        storage.block_next_save = True
+        task = asyncio.create_task(hub.append_message(session_id, message, lane="chat"))
+        assert await asyncio.to_thread(storage.save_started.wait, 5)
+        task.cancel()
+        storage.release_save.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Persisted and published despite the cancellation; a retry is a
+        # no-op and does not publish a second event.
+        assert _queued_types(queue).count("message.append") == 1
+        stored = await hub.get_messages(session_id, lane="chat")
+        assert [item["message_id"] for item in stored] == ["cancel-1"]
+        await hub.append_message(session_id, dict(message), lane="chat")
+        assert _queued_types(queue).count("message.append") == 1
+
+    asyncio.run(run())

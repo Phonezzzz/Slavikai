@@ -1627,6 +1627,7 @@ class UIHub:
         normalized_message = _normalize_message_payload(message)
         normalized_message["lane"] = _normalize_message_lane(lane)
         event: dict[str, JSONValue] | None = None
+        cancelled = False
         subscribers: list[_SubscriberState] = []
         async with self._lock:
             state = self._sessions.get(session_id)
@@ -1663,7 +1664,9 @@ class UIHub:
             history = self._messages_for_lane(state.messages, lane=lane)
             state.updated_at = _utc_iso_now()
             try:
-                await self._persist_session_locked(session_id)
+                cancelled = await self._persist_session_state_locked_uninterruptible(
+                    session_id, state
+                )
             except Exception:
                 # Roll back: an unpersisted message must not satisfy the
                 # idempotent-append check on retry, or the retry would
@@ -1684,6 +1687,11 @@ class UIHub:
         if event is None:
             return dict(normalized_message), history
         self._publish_to_subscribers(subscribers, event)
+        if cancelled:
+            # The message is persisted and published; only now propagate
+            # the cancellation so subscribers are not left without the
+            # final (a retry would hit the idempotent early return).
+            raise asyncio.CancelledError()
         return dict(normalized_message), history
 
     async def delete_last_message_pair(
@@ -1695,6 +1703,7 @@ class UIHub:
     ) -> list[dict[str, JSONValue]] | None:
         normalized_lane = _normalize_message_lane(lane)
         event: dict[str, JSONValue] | None = None
+        cancelled = False
         subscribers: list[_SubscriberState] = []
         async with self._lock:
             state = self._sessions.get(session_id)
@@ -1728,10 +1737,20 @@ class UIHub:
             if parent_id is not None and parent_id != user_id:
                 return []
             removed = [dict(user_message), dict(assistant_message)]
-            del state.messages[assistant_index]
-            del state.messages[user_index]
+            previous_messages = state.messages
+            state.messages = [
+                message
+                for index, message in enumerate(previous_messages)
+                if index not in {user_index, assistant_index}
+            ]
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            try:
+                cancelled = await self._persist_session_state_locked_uninterruptible(
+                    session_id, state
+                )
+            except Exception:
+                state.messages = previous_messages
+                raise
             self._prune_sessions_locked(keep_session_id=session_id)
             subscribers = list(state.subscribers.values())
             event = self._build_event(
@@ -1745,6 +1764,8 @@ class UIHub:
             self._append_event_record_locked(state, event)
         if event is not None:
             self._publish_to_subscribers(subscribers, event)
+        if cancelled:
+            raise asyncio.CancelledError()
         return removed
 
     async def subscribe(self, session_id: str) -> asyncio.Queue[dict[str, JSONValue]]:
@@ -1838,7 +1859,9 @@ class UIHub:
             ]
             self._sessions[session_id] = next_state
             try:
-                await self._persist_session_locked(session_id)
+                cancelled = await self._persist_session_state_locked_uninterruptible(
+                    session_id, next_state
+                )
             except Exception:
                 self._sessions[session_id] = previous
                 raise
@@ -1853,6 +1876,8 @@ class UIHub:
                 self._publish_to_subscribers(subscribers, event)
             except Exception:  # noqa: BLE001
                 logging.getLogger(__name__).exception("Committed approval event delivery failed")
+        if cancelled:
+            raise asyncio.CancelledError()
         return True
 
     async def set_session_decision(
@@ -1862,6 +1887,7 @@ class UIHub:
     ) -> None:
         event: dict[str, JSONValue] | None = None
         decision_payload: dict[str, JSONValue] | None = None
+        cancelled = False
         subscribers: list[_SubscriberState] = []
         async with self._lock:
             state = self._sessions.get(session_id)
@@ -1876,7 +1902,13 @@ class UIHub:
                 return
             state.decision_packet = next_decision
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            try:
+                cancelled = await self._persist_session_state_locked_uninterruptible(
+                    session_id, state
+                )
+            except Exception:
+                state.decision_packet = previous_decision
+                raise
             self._prune_sessions_locked(keep_session_id=session_id)
             if state.decision_packet is None:
                 state.last_decision_id = None
@@ -1912,6 +1944,8 @@ class UIHub:
         self._publish_to_subscribers(subscribers, event)
         if decision_payload is not None:
             self._schedule_decision_expiry(session_id, decision_payload)
+        if cancelled:
+            raise asyncio.CancelledError()
 
     async def transition_session_decision(
         self,
@@ -1923,6 +1957,7 @@ class UIHub:
         cancellation_tokens: tuple[asyncio.Event, ...] = (),
     ) -> tuple[bool, dict[str, JSONValue] | None]:
         event: dict[str, JSONValue] | None = None
+        cancelled = False
         subscribers: list[_SubscriberState] = []
         async with self._lock:
             state = self._sessions.get(session_id)
@@ -1947,7 +1982,13 @@ class UIHub:
 
             state.decision_packet = candidate
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            try:
+                cancelled = await self._persist_session_state_locked_uninterruptible(
+                    session_id, state
+                )
+            except Exception:
+                state.decision_packet = previous_decision
+                raise
             self._prune_sessions_locked(keep_session_id=session_id)
             decision_id_raw = candidate.get("id")
             if isinstance(decision_id_raw, str):
@@ -1969,6 +2010,8 @@ class UIHub:
             return True, decision_payload
         self._publish_to_subscribers(subscribers, event)
         self._schedule_decision_expiry(session_id, decision_payload)
+        if cancelled:
+            raise asyncio.CancelledError()
         return True, decision_payload
 
     def _schedule_decision_expiry(

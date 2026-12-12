@@ -226,8 +226,62 @@ export function useSessionTransport({
   const toolStreamActivityRef = useRef<ToolActivity[]>([]);
   const closedStreamIdsRef = useRef<string[]>([]);
   const currentStreamIdRef = useRef<string | null>(null);
+  // SSE message events are buffered so a snapshot that predates them
+  // (initial conversation load, send response, resync reload) cannot
+  // overwrite a final that already arrived live: buffered events are
+  // re-applied after every snapshot replacement, then cleared.
+  type BufferedMessageEvent =
+    | { kind: 'append'; message: ChatMessage }
+    | { kind: 'removed'; messageIds: Set<string> };
+  const bufferedMessageEventsRef = useRef<BufferedMessageEvent[]>([]);
+  const applyAppendedMessage = (appended: ChatMessage) => {
+    setChatMessages((prev) => appendMessageIfAbsent(prev, appended));
+    if (appended.role === 'user') {
+      // The persisted user message replaces this tab's optimistic
+      // pending copy instead of duplicating it during generation.
+      setPendingUserMessage((prev) => (
+        prev && prev.content === appended.content ? null : prev
+      ));
+    }
+    setMessageRuntimeMetaById((prev) => (
+      prev[appended.message_id]
+        ? prev
+        : {
+          ...prev,
+          [appended.message_id]: toMessageRuntimeMeta(appended, 'chat', null),
+        }
+    ));
+  };
+  const applyRemovedMessages = (messageIds: Set<string>) => {
+    setChatMessages((prev) => removeMessagesById(prev, messageIds));
+    setMessageRuntimeMetaById((prev) => {
+      const next = { ...prev };
+      messageIds.forEach((messageId) => {
+        delete next[messageId];
+      });
+      return next;
+    });
+  };
+  const recordMessageEvent = (event: BufferedMessageEvent) => {
+    const buffer = bufferedMessageEventsRef.current;
+    buffer.push(event);
+    if (buffer.length > 512) {
+      buffer.splice(0, buffer.length - 512);
+    }
+  };
+  const applyBufferedMessageEvents = () => {
+    const buffered = bufferedMessageEventsRef.current.splice(0);
+    buffered.forEach((bufferedEvent) => {
+      if (bufferedEvent.kind === 'append') {
+        applyAppendedMessage(bufferedEvent.message);
+      } else {
+        applyRemovedMessages(bufferedEvent.messageIds);
+      }
+    });
+  };
 
   const clearConversationState = () => {
+    bufferedMessageEventsRef.current = [];
     setChatMessages([]);
     setMessageRuntimeMetaById({});
     setSessionFiles([]);
@@ -262,6 +316,7 @@ export function useSessionTransport({
       });
       return next;
     });
+    applyBufferedMessageEvents();
   };
 
   const applySessionPayload = (
@@ -337,6 +392,9 @@ export function useSessionTransport({
       return next;
     });
 
+    if (parsedChatMessagesState !== null) {
+      applyBufferedMessageEvents();
+    }
     if (options.applyDisplay) {
       const displayDecision = parseDisplayDecision(body.display);
       if (displayDecision?.target === 'canvas') {
@@ -359,48 +417,11 @@ export function useSessionTransport({
     }
     const activeSessionId = selectedConversation;
     let cancelled = false;
-    // Message events arriving while a resync snapshot is in flight are
-    // applied immediately and buffered: the snapshot may predate them, so
-    // they are re-applied after it instead of being overwritten by it.
-    type BufferedMessageEvent =
-      | { kind: 'append'; message: ChatMessage }
-      | { kind: 'removed'; messageIds: Set<string> };
-    let messagesSnapshotInFlight = false;
-    const bufferedMessageEvents: BufferedMessageEvent[] = [];
-    const applyAppendedMessage = (appended: ChatMessage) => {
-      setChatMessages((prev) => appendMessageIfAbsent(prev, appended));
-      if (appended.role === 'user') {
-        // The persisted user message replaces this tab's optimistic
-        // pending copy instead of duplicating it during generation.
-        setPendingUserMessage((prev) => (
-          prev && prev.content === appended.content ? null : prev
-        ));
-      }
-      setMessageRuntimeMetaById((prev) => (
-        prev[appended.message_id]
-          ? prev
-          : {
-            ...prev,
-            [appended.message_id]: toMessageRuntimeMeta(appended, 'chat', null),
-          }
-      ));
-    };
-    const applyRemovedMessages = (messageIds: Set<string>) => {
-      setChatMessages((prev) => removeMessagesById(prev, messageIds));
-      setMessageRuntimeMetaById((prev) => {
-        const next = { ...prev };
-        messageIds.forEach((messageId) => {
-          delete next[messageId];
-        });
-        return next;
-      });
-    };
     let messagesRefreshChain: Promise<void> = Promise.resolve();
     const refreshMessagesSnapshot = (): Promise<void> => {
       // Serialize snapshot reloads so an older response cannot land after
       // a newer one.
       messagesRefreshChain = messagesRefreshChain.catch(() => undefined).then(async () => {
-        messagesSnapshotInFlight = true;
         try {
         // Resync must recover a missed final, not only workflow state:
         // reload the persisted messages for this session.
@@ -431,16 +452,11 @@ export function useSessionTransport({
           { applyDisplay: false, applyRuntime: false },
         );
         } finally {
-          messagesSnapshotInFlight = false;
-          const buffered = cancelled ? [] : bufferedMessageEvents.splice(0);
-          bufferedMessageEvents.length = 0;
-          buffered.forEach((bufferedEvent) => {
-            if (bufferedEvent.kind === 'append') {
-              applyAppendedMessage(bufferedEvent.message);
-            } else {
-              applyRemovedMessages(bufferedEvent.messageIds);
-            }
-          });
+          if (cancelled) {
+            bufferedMessageEventsRef.current = [];
+          } else {
+            applyBufferedMessageEvents();
+          }
         }
       });
       return messagesRefreshChain;
@@ -503,9 +519,7 @@ export function useSessionTransport({
           return;
         }
         applyAppendedMessage(appended);
-        if (messagesSnapshotInFlight) {
-          bufferedMessageEvents.push({ kind: 'append', message: appended });
-        }
+        recordMessageEvent({ kind: 'append', message: appended });
         return;
       }
       if (envelope.type === 'messages.removed') {
@@ -520,9 +534,7 @@ export function useSessionTransport({
           return;
         }
         applyRemovedMessages(messageIds);
-        if (messagesSnapshotInFlight) {
-          bufferedMessageEvents.push({ kind: 'removed', messageIds });
-        }
+        recordMessageEvent({ kind: 'removed', messageIds });
         return;
       }
       if (envelope.type === 'chat.stream.start') {
@@ -699,6 +711,7 @@ export function useSessionTransport({
     };
     return () => {
       cancelled = true;
+      bufferedMessageEventsRef.current = [];
       chatEventSource.close();
       setChatStreamingState(null);
     };
