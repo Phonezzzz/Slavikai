@@ -138,6 +138,14 @@ configured/effective. Slice 3 (Lane B) дал таблицу cache/pinning capab
 content — плоская строка, pinning отсутствует, поддержка провайдерами live не проверена) и
 cache usage accounting (`LLMUsage.cache_read/write_tokens` + семантика, `fresh_prompt_tokens`,
 `sum_reported_usage`); включение cache control требует live probe и capability-gate.
+Slice 11 дал агрегацию reported usage по маршрутам provider+model
+(`llm/usage_report.py`: fresh-токены и cache hit ratio только при
+известной семантике учёта у каждого вызова; unknown usage и смешанная
+семантика — явные `None`/счётчики, а не частичные суммы, занижающие
+расход маршрута). Граница: чистая агрегация уже reported данных,
+live probe и включение cache control по-прежнему требуют
+разрешённого маршрута Owner/TD.
+
 
 **Приёмка.** Capability-таблица строится по фактической проверке провайдера, а не копируется из
 документации; claim повышается только после live acceptance; различия configured/effective
