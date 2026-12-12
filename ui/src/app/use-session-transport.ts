@@ -359,30 +359,85 @@ export function useSessionTransport({
     }
     const activeSessionId = selectedConversation;
     let cancelled = false;
-    const refreshMessagesSnapshot = async () => {
-      // Resync must recover a missed final, not only workflow state:
-      // reload the persisted messages for this session.
-      let sessionResponse: Response;
-      try {
-        sessionResponse = await fetch(
-          `/ui/api/sessions/${encodeURIComponent(activeSessionId)}`,
-          { headers: { [sessionHeader]: activeSessionId } },
+    // Message events arriving while a resync snapshot is in flight are
+    // applied immediately and buffered: the snapshot may predate them, so
+    // they are re-applied after it instead of being overwritten by it.
+    type BufferedMessageEvent =
+      | { kind: 'append'; message: ChatMessage }
+      | { kind: 'removed'; messageIds: Set<string> };
+    let messagesSnapshotInFlight = false;
+    const bufferedMessageEvents: BufferedMessageEvent[] = [];
+    const applyAppendedMessage = (appended: ChatMessage) => {
+      setChatMessages((prev) => appendMessageIfAbsent(prev, appended));
+      if (appended.role === 'user') {
+        // The persisted user message replaces this tab's optimistic
+        // pending copy instead of duplicating it during generation.
+        setPendingUserMessage((prev) => (
+          prev && prev.content === appended.content ? null : prev
+        ));
+      }
+      setMessageRuntimeMetaById((prev) => (
+        prev[appended.message_id]
+          ? prev
+          : {
+            ...prev,
+            [appended.message_id]: toMessageRuntimeMeta(appended, 'chat', null),
+          }
+      ));
+    };
+    const applyRemovedMessages = (messageIds: Set<string>) => {
+      setChatMessages((prev) => removeMessagesById(prev, messageIds));
+      setMessageRuntimeMetaById((prev) => {
+        const next = { ...prev };
+        messageIds.forEach((messageId) => {
+          delete next[messageId];
+        });
+        return next;
+      });
+    };
+    let messagesRefreshChain: Promise<void> = Promise.resolve();
+    const refreshMessagesSnapshot = (): Promise<void> => {
+      // Serialize snapshot reloads so an older response cannot land after
+      // a newer one.
+      messagesRefreshChain = messagesRefreshChain.then(async () => {
+        messagesSnapshotInFlight = true;
+        try {
+        // Resync must recover a missed final, not only workflow state:
+        // reload the persisted messages for this session.
+        let sessionResponse: Response;
+        try {
+          sessionResponse = await fetch(
+            `/ui/api/sessions/${encodeURIComponent(activeSessionId)}`,
+            { headers: { [sessionHeader]: activeSessionId } },
+          );
+        } catch {
+          return;
+        }
+        if (!sessionResponse.ok || cancelled) {
+          return;
+        }
+        const sessionPayload: unknown = await sessionResponse.json();
+        if (cancelled) {
+          return;
+        }
+        const session = (sessionPayload as { session?: { messages?: unknown } }).session;
+        applySessionPayload(
+          { messages: session?.messages },
+          { applyDisplay: false, applyRuntime: false },
         );
-      } catch {
-        return;
-      }
-      if (!sessionResponse.ok || cancelled) {
-        return;
-      }
-      const sessionPayload: unknown = await sessionResponse.json();
-      if (cancelled) {
-        return;
-      }
-      const session = (sessionPayload as { session?: { messages?: unknown } }).session;
-      applySessionPayload(
-        { messages: session?.messages },
-        { applyDisplay: false, applyRuntime: false },
-      );
+        } finally {
+          messagesSnapshotInFlight = false;
+          const buffered = bufferedMessageEvents.splice(0);
+          buffered.forEach((bufferedEvent) => {
+            if (bufferedEvent.kind === 'append') {
+              applyAppendedMessage(bufferedEvent.message);
+            } else {
+              applyRemovedMessages(bufferedEvent.messageIds);
+            }
+          });
+        }
+      });
+      return messagesRefreshChain;
     };
     const refreshWorkflowSnapshot = async () => {
       const stateResponse = await fetch('/ui/api/state', {
@@ -441,22 +496,10 @@ export function useSessionTransport({
         if (!appended || appended.lane === 'workspace') {
           return;
         }
-        setChatMessages((prev) => appendMessageIfAbsent(prev, appended));
-        if (appended.role === 'user') {
-          // The persisted user message replaces this tab's optimistic
-          // pending copy instead of duplicating it during generation.
-          setPendingUserMessage((prev) => (
-            prev && prev.content === appended.content ? null : prev
-          ));
+        applyAppendedMessage(appended);
+        if (messagesSnapshotInFlight) {
+          bufferedMessageEvents.push({ kind: 'append', message: appended });
         }
-        setMessageRuntimeMetaById((prev) => (
-          prev[appended.message_id]
-            ? prev
-            : {
-              ...prev,
-              [appended.message_id]: toMessageRuntimeMeta(appended, 'chat', null),
-            }
-        ));
         return;
       }
       if (envelope.type === 'messages.removed') {
@@ -470,14 +513,10 @@ export function useSessionTransport({
         if (messageIds.size === 0) {
           return;
         }
-        setChatMessages((prev) => removeMessagesById(prev, messageIds));
-        setMessageRuntimeMetaById((prev) => {
-          const next = { ...prev };
-          messageIds.forEach((messageId) => {
-            delete next[messageId];
-          });
-          return next;
-        });
+        applyRemovedMessages(messageIds);
+        if (messagesSnapshotInFlight) {
+          bufferedMessageEvents.push({ kind: 'removed', messageIds });
+        }
         return;
       }
       if (envelope.type === 'chat.stream.start') {

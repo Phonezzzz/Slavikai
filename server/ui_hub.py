@@ -114,7 +114,12 @@ _TERMINAL_EVENT_TYPES = {
     "chat.stream.error",
     "decision.packet",
 }
-_MUST_DELIVER_EVENT_TYPES = _CONTROL_EVENT_TYPES | _TERMINAL_EVENT_TYPES
+# The resync signal itself is must-deliver: once queued it must not be
+# evicted as droppable progress, or the subscriber loses both the missed
+# terminal event and the instruction to reload persisted state.
+_MUST_DELIVER_EVENT_TYPES = (
+    _CONTROL_EVENT_TYPES | _TERMINAL_EVENT_TYPES | {"session.resync_required"}
+)
 # Snapshot control events are superseded by a resync reload (workflow/state
 # is re-read), so they may be evicted to make room for a terminal event or
 # for the resync signal itself. decision.packet is terminal, not a snapshot.

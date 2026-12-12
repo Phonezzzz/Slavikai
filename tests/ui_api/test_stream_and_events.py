@@ -2408,3 +2408,30 @@ def test_message_append_lane_payload_matches_lane_filter() -> None:
     assert _event_matches_lane(workspace_event, "chat") is False
     assert _event_matches_lane(chat_event, "chat") is True
     assert _event_matches_lane(workspace_event, None) is True
+
+
+def test_ui_hub_queued_resync_signal_is_never_evicted() -> None:
+    async def run() -> None:
+        hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        session_id = "resync-not-evicted-session"
+        queue = await hub.subscribe(session_id)
+        for event_type in ("chat.stream.done", "message.append", "messages.removed"):
+            await hub.publish(
+                session_id,
+                {"type": event_type, "payload": {"session_id": session_id, "lane": "chat"}},
+            )
+        # Third terminal was lost to overflow; resync is pending behind the
+        # two queued terminals and is queued once space frees.
+        _ = await queue.get()
+        await hub.flush_pending_resync(session_id, queue)
+        assert _queued_types(queue) == ["message.append", "session.resync_required"]
+        # A later snapshot overflow must not evict the queued resync signal:
+        # it is the only path back to the missed final.
+        await hub.publish(
+            session_id,
+            {"type": "status", "payload": {"session_id": session_id, "state": "ok", "ok": True}},
+        )
+        assert "session.resync_required" in _queued_types(queue)
+        assert "message.append" in _queued_types(queue)
+
+    asyncio.run(run())
