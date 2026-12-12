@@ -455,7 +455,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         regains its qualified profile changes the published list at the next
         run start instead of serving a stale claim.
         """
-        return python_execution_availability(self._python_backend)
+        return python_execution_availability(self._python_backend, principal_id=self.user_id)
 
     def _register_tools(self) -> None:
         def register_tool(

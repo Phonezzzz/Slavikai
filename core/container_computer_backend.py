@@ -87,7 +87,7 @@ class ContainerComputerBackend:
             return False
         return True
 
-    def python_availability(self) -> ToolAvailability:
+    def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
         """Whether ``workspace_run`` may be published and would execute now.
 
         ``UNKNOWN`` is reserved for a probe that cannot answer: a check raising
@@ -102,6 +102,14 @@ class ContainerComputerBackend:
                 return ToolAvailability.UNAVAILABLE
             if not self._staging_ready(executor):
                 return ToolAvailability.UNAVAILABLE
+            if principal_id is not None:
+                pool = executor.staging_pool
+                assert pool is not None  # justified by _staging_ready
+                if pool.principal_blocked(principal_id):
+                    # A retained stage refuses this principal on the next run
+                    # (``prepare``), so a green helper does not make the tool
+                    # available to it (E04-T04, DOT P2).
+                    return ToolAvailability.UNAVAILABLE
         except Exception:  # noqa: BLE001 - a failed probe is not availability
             return ToolAvailability.UNKNOWN
         return ToolAvailability.AVAILABLE

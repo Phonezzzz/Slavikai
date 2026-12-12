@@ -20,10 +20,12 @@ class PythonAvailabilityProbe(Protocol):
     publish the tool (E04-T04 negative 3).
     """
 
-    def python_availability(self) -> ToolAvailability: ...
+    def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability: ...
 
 
-def python_execution_availability(backend: ComputerBackend | None) -> ToolAvailability:
+def python_execution_availability(
+    backend: ComputerBackend | None, *, principal_id: str | None = None
+) -> ToolAvailability:
     """Availability of ``workspace_run`` from the backend that would run it.
 
     One criterion for listing and calling: a backend that is absent cannot run
@@ -35,7 +37,7 @@ def python_execution_availability(backend: ComputerBackend | None) -> ToolAvaila
     if not isinstance(backend, PythonAvailabilityProbe):
         return ToolAvailability.UNKNOWN
     try:
-        return backend.python_availability()
+        return backend.python_availability(principal_id=principal_id)
     except Exception:  # noqa: BLE001 - a failed probe proves nothing (E04-T04)
         return ToolAvailability.UNKNOWN
 
@@ -86,8 +88,9 @@ class LocalComputerBackend:
 
     gateway: ToolGateway
 
-    def python_availability(self) -> ToolAvailability:
+    def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
         """This backend never runs a script, so it never publishes the tool."""
+        del principal_id
         return ToolAvailability.UNAVAILABLE
 
     def execute_python(

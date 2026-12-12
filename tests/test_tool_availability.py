@@ -58,6 +58,7 @@ def _executor(
     available: bool = True,
     staging: bool = True,
     staging_error: Exception | None = None,
+    blocked_principals: frozenset[str] = frozenset(),
 ) -> SimpleNamespace:
     """Stand-in for ``RootlessPythonExecutor``: one health fact, one gate.
 
@@ -84,7 +85,13 @@ def _executor(
         workspace=SimpleNamespace(root=root),
         is_available=lambda: available,
         staging_pool=(
-            SimpleNamespace(profile=profile, check_current=check_current) if staging else None
+            SimpleNamespace(
+                profile=profile,
+                check_current=check_current,
+                principal_blocked=lambda principal_id: principal_id in blocked_principals,
+            )
+            if staging
+            else None
         ),
         execute_python=execute_python,
     )
@@ -96,13 +103,18 @@ def _qualified_backend(
     available: bool = True,
     staging: bool = True,
     staging_error: Exception | None = None,
+    blocked_principals: frozenset[str] = frozenset(),
 ) -> ContainerComputerBackend:
     return ContainerComputerBackend(
         image=QUALIFIED_PYTHON_IMAGE,
         project_root=root,
         runtime="podman",
         python_executor=_executor(
-            root, available=available, staging=staging, staging_error=staging_error
+            root,
+            available=available,
+            staging=staging,
+            staging_error=staging_error,
+            blocked_principals=blocked_principals,
         ),
     )
 
@@ -682,3 +694,277 @@ def test_chat_catalog_keeps_the_chat_exposed_filter(tmp_path: Path) -> None:
 
     assert exposed in names
     assert "workspace_read" not in names
+
+
+def test_pool_blocked_principal_hides_the_tool_while_health_is_green(tmp_path: Path) -> None:
+    """DOT P2 (a): a retained stage blocks the principal, not the backend.
+
+    The helper and the profile are healthy, so the generic probe says
+    ``available``; the next ``prepare`` for this principal still refuses. The
+    listing must follow the principal, not only the environment.
+    """
+    backend = _qualified_backend(tmp_path, blocked_principals=frozenset({"alice"}))
+    assert backend.python_availability() is ToolAvailability.AVAILABLE
+    assert backend.python_availability(principal_id="alice") is ToolAvailability.UNAVAILABLE
+    assert backend.python_availability(principal_id="bob") is ToolAvailability.AVAILABLE
+
+
+def test_agent_hides_workspace_run_when_its_principal_holds_a_retained_stage(
+    tmp_path: Path,
+) -> None:
+    """The model never sees a tool that would be refused by retained staging."""
+    agent = _agent(tmp_path)
+    agent._python_backend = _qualified_backend(  # noqa: SLF001
+        tmp_path, blocked_principals=frozenset({agent.user_id})
+    )
+
+    names = {spec.name for spec in agent.tool_registry.list_tool_specs()}
+    assert "workspace_run" not in names
+
+    # Negative control: the same healthy backend publishes for another principal.
+    assert agent._python_backend.python_availability(principal_id="someone-else") is (  # noqa: SLF001
+        ToolAvailability.AVAILABLE
+    )
+
+
+class _PausingGateway:
+    """Gateway that pauses the named tools once each and dispatches the rest."""
+
+    def __init__(
+        self,
+        *,
+        paused: dict[str, int] | None = None,
+        results: dict[str, ToolResult] | None = None,
+        policy: RunPolicy | None = None,
+    ) -> None:
+        from core.approval_policy import ApprovalPrompt, ApprovalRequest
+
+        self.run_policy = policy
+        self.dispatched: list[str] = []
+        self._paused = dict(paused or {})
+        self._results = results or {}
+        self._prompt = ApprovalPrompt(what="x", why="test", risk="test", changes=[])
+        self._request_cls = ApprovalRequest
+
+    def _approval(self, tool: str) -> object:
+        from core.approval_policy import ApprovalRequired
+
+        return ApprovalRequired(
+            self._request_cls(
+                category="NETWORK_RISK",
+                required_categories=["NETWORK_RISK"],
+                prompt=self._prompt,
+                tool=tool,
+                details={},
+                session_id="s1",
+            )
+        )
+
+    def call(self, request: ToolRequest, **_kwargs: object) -> ToolResult:
+        self.dispatched.append(request.name)
+        remaining = self._paused.get(request.name, 0)
+        if remaining:
+            self._paused[request.name] = remaining - 1
+            raise self._approval(request.name)
+        return self._results.get(request.name, ToolResult.success({"output": request.name}))
+
+    def call_approved_once(self, request: ToolRequest, _pause: object) -> ToolResult:
+        self.dispatched.append(request.name + ":approved")
+        return self._results.get(request.name, ToolResult.success({"output": request.name}))
+
+
+def test_two_pauses_in_one_batch_keep_the_original_catalog() -> None:
+    """DOT P2 (b): a second pause must not record the narrowed list.
+
+    The batch is [exec, gate1, gate2, tail]. ``exec`` proves the backend is
+    gone, ``gate1`` and ``gate2`` pause one after another. Both continuations
+    must carry the catalog the model was given, or ``tail`` is rejected as
+    not-exposed after the second resume.
+    """
+    from core.tool_loop import AgentToolLoop
+
+    health = {"state": ToolAvailability.AVAILABLE}
+
+    def exec_handler(request: ToolRequest) -> ToolResult:
+        health["state"] = ToolAvailability.UNAVAILABLE
+        return ToolResult.failure(
+            "Запуск недоступен",
+            meta={"reason_code": "sandbox_execution_unavailable", "execution_started": False},
+        )
+
+    registry = ToolRegistry()
+    registry.register(
+        "exec_tool",
+        exec_handler,
+        enabled=True,
+        capability="exec",
+        availability=lambda: health["state"],
+    )
+    for name in ("gate1", "gate2", "tail"):
+        registry.register(
+            name,
+            lambda request: ToolResult.success({"output": request.name}),
+            enabled=True,
+            capability="read",
+            description="read",
+            parameters_schema={"type": "object"},
+        )
+    policy = RunPolicy(mode="auto", execution_target="sandbox")
+    gateway = _PausingGateway(paused={"gate1": 1, "gate2": 1}, policy=policy)
+    batch = [
+        ToolCall(id="exec", name="exec_tool", arguments={"path": "a.py"}),
+        ToolCall(id="g1", name="gate1", arguments={}),
+        ToolCall(id="g2", name="gate2", arguments={}),
+        ToolCall(id="t", name="tail", arguments={}),
+    ]
+
+    class _Brain(Brain):
+        supports_native_tools = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(
+            self,
+            messages: list[LLMMessage],
+            config: ModelConfig | None = None,
+            tools: list[object] | None = None,
+        ) -> LLMResult:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(usage=LLMUsage(0, 0, 0), text="batch", tool_calls=batch)
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+    from core.approval_policy import ApprovalRequired
+
+    provider = lambda: registry.list_tool_specs(policy=policy)  # noqa: E731
+    loop = AgentToolLoop(max_iterations=3)
+
+    with pytest.raises(ApprovalRequired) as first:
+        loop.run(
+            brain=_Brain(),
+            gateway=gateway,
+            messages=[LLMMessage(role="user", content="go")],
+            tools=provider(),
+            tool_specs_provider=provider,
+        )
+    assert {spec.name for spec in first.value.continuation.tools} == {
+        "exec_tool",
+        "gate1",
+        "gate2",
+        "tail",
+    }
+
+    with pytest.raises(ApprovalRequired) as second:
+        loop.run(
+            brain=_Brain(),
+            gateway=gateway,
+            messages=[],
+            tools=provider(),
+            continuation=first.value.continuation,
+            tool_specs_provider=provider,
+        )
+    assert {spec.name for spec in second.value.continuation.tools} == {
+        "exec_tool",
+        "gate1",
+        "gate2",
+        "tail",
+    }
+
+    result = loop.run(
+        brain=_Brain(),
+        gateway=gateway,
+        messages=[],
+        tools=provider(),
+        continuation=second.value.continuation,
+        tool_specs_provider=provider,
+    )
+    assert gateway.dispatched[-1] == "tail"
+    assert result.error is None
+
+
+def test_restored_batch_keeps_its_allowlist_and_generates_with_the_fresh_list() -> None:
+    """DOT P2 (c): two different lists on the first resumed pass.
+
+    The pending batch was generated while the tool was published, so its
+    allowlist comes from ``continuation.tools``; the next model request is
+    generated with the list qualified now.
+    """
+    from core.approval_policy import ApprovalPrompt, ApprovalRequest
+    from core.tool_loop import AgentToolLoop, ToolLoopContinuation
+
+    health = {"state": ToolAvailability.AVAILABLE}
+
+    registry = ToolRegistry()
+    registry.register(
+        "workspace_run",
+        lambda request: ToolResult.success({"output": "ran"}),
+        enabled=True,
+        capability="exec",
+        availability=lambda: health["state"],
+    )
+    registry.register(
+        "net_lookup",
+        lambda request: ToolResult.success({"output": "ok"}),
+        enabled=True,
+        capability="read",
+        description="read",
+        parameters_schema={"type": "object"},
+    )
+    policy = RunPolicy(mode="auto", execution_target="sandbox")
+    old_catalog = registry.list_tool_specs(policy=policy)
+    assert {"workspace_run", "net_lookup"} <= {spec.name for spec in old_catalog}
+
+    health["state"] = ToolAvailability.UNAVAILABLE
+    fresh_catalog = registry.list_tool_specs(policy=policy)
+    assert "workspace_run" not in {spec.name for spec in fresh_catalog}
+
+    seen: list[list[str]] = []
+
+    class _Brain(Brain):
+        supports_native_tools = True
+
+        def generate(
+            self,
+            messages: list[LLMMessage],
+            config: ModelConfig | None = None,
+            tools: list[object] | None = None,
+        ) -> LLMResult:
+            seen.append([getattr(spec, "name", "") for spec in tools or []])
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+    continuation = ToolLoopContinuation(
+        history=[LLMMessage(role="user", content="go")],
+        executed=[],
+        pending_calls=[
+            ToolCall(id="n1", name="net_lookup", arguments={}),
+            ToolCall(id="w1", name="workspace_run", arguments={"path": "a.py"}),
+        ],
+        approval=ApprovalRequest(
+            category="NETWORK_RISK",
+            required_categories=["NETWORK_RISK"],
+            prompt=ApprovalPrompt(what="x", why="test", risk="test", changes=[]),
+            tool="net_lookup",
+            details={},
+            session_id="s1",
+        ),
+        text="",
+        iteration=1,
+        max_iterations=3,
+        tools=old_catalog,
+        config=None,
+    )
+    gateway = _PausingGateway(policy=policy)
+
+    result = AgentToolLoop(max_iterations=3).run(
+        brain=_Brain(),
+        gateway=gateway,
+        messages=[],
+        tools=fresh_catalog,
+        continuation=continuation,
+        tool_specs_provider=lambda: registry.list_tool_specs(policy=policy),
+    )
+
+    assert gateway.dispatched == ["net_lookup:approved", "workspace_run"]
+    assert result.error is None
+    assert "workspace_run" not in seen[0]

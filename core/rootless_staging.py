@@ -267,6 +267,25 @@ class RootlessStagePool:
             ):
                 raise WorkspaceUnavailable("actual staging capacity differs")
 
+    def principal_blocked(self, principal_id: str) -> bool:
+        """Whether this principal already holds an active or retained stage.
+
+        ``prepare`` refuses that principal with ``WorkspaceConflict``; this is
+        the same criterion as a read-only question, so a listing can hide the
+        tool that would refuse (E04-T04, DOT P2). Slots that cannot be read
+        raise instead of answering ``False``: an unreadable pool proves nothing.
+        """
+        prefix = "operation-" + hashlib.sha256(principal_id.encode()).hexdigest() + "-"
+        with self._lock:
+            try:
+                for slot, _unused in self._slots:
+                    for entry in slot.iterdir():
+                        if entry.name.startswith(prefix):
+                            return True
+            except OSError as exc:
+                raise WorkspaceUnavailable("staging slots unreadable") from exc
+        return False
+
     def prepare(self, workspace: ManagedWorkspace, snapshot: WorkspaceSnapshot) -> BoundedStage:
         principal = hashlib.sha256(snapshot.binding.principal_id.encode()).hexdigest()
         prefix = "operation-" + principal + "-"
