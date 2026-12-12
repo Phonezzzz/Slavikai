@@ -388,6 +388,25 @@ class CanonicalAtomStore:
                 (stable_key,),
             )
 
+    def clear_vector_if_stale(self, stable_key: str) -> bool:
+        """Delete the derived vector only if canonical state agrees it is stale.
+
+        Rebuild cleanup passes keys absent from its input snapshot; a
+        concurrent writer may have created (or reactivated) that atom
+        after the snapshot. Checking current status inside the same
+        transaction as the delete keeps cleanup from removing a live
+        atom's vector: active/conflict atoms keep their row and the
+        rebuild verify reports it as unexpected instead.
+        """
+        if self._vectors_path is None:
+            raise ValueError("canonical_vector_binding_required")
+        with self.transaction():
+            current = self.get_by_stable_key(stable_key)
+            if current is not None and current.status is not AtomStatus.DEPRECATED:
+                return False
+            self._clear_vector(stable_key)
+            return True
+
     def publish_vector(
         self,
         atom: CanonicalAtom,

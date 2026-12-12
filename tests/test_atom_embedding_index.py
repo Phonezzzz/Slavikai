@@ -176,3 +176,31 @@ def test_rebuild_reports_stale_revision_atom(tmp_path, monkeypatch) -> None:
     assert report.skipped_stale == ("preference:a",)
     assert not report.verified
     assert "missing vector for preference:a" in report.problems
+
+
+def test_rebuild_cleanup_keeps_concurrently_created_atom_vector(tmp_path, monkeypatch) -> None:
+    _vectors, store, index = _index(tmp_path, monkeypatch)
+    first = store.upsert(_named_atom("preference:a", "one"))
+    other = store.upsert(_named_atom("preference:b", "two"))
+    index.sync_atom(other)
+
+    # Snapshot contains only A; B was created after the snapshot and its
+    # vector must survive cleanup, surfacing as unexpected instead.
+    report = index.rebuild([first])
+
+    assert report.removed_stale == ()
+    assert not report.verified
+    assert "unexpected vector for preference:b" in report.problems
+    assert index.verify([first, other]).verified
+
+
+def test_verify_names_malformed_embedding(tmp_path, monkeypatch) -> None:
+    vectors, store, index = _index(tmp_path, monkeypatch)
+    atom = store.upsert(_named_atom("preference:a", "one"))
+    assert index.rebuild([atom]).verified
+
+    with vectors.conn:
+        vectors.conn.execute("UPDATE vectors SET embedding = ? WHERE namespace = 'atoms'", (b"x",))
+    report = index.verify([atom])
+    assert not report.verified
+    assert "malformed embedding for preference:a" in report.problems

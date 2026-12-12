@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+from array import array
 from dataclasses import dataclass
 
 from memory.canonical_atom_store import CanonicalAtomStore
@@ -81,8 +83,12 @@ class AtomEmbeddingIndex:
         expected = {atom.stable_key for atom in unique if atom.status is not AtomStatus.DEPRECATED}
         removed: list[str] = []
         for record in self._vector_index.list_namespace(self.namespace):
-            if record.path not in expected and record.path not in removed:
-                self._vector_index.delete_path(record.path, namespace=self.namespace)
+            if record.path in expected or record.path in removed:
+                continue
+            # Only delete when canonical state agrees the row is stale;
+            # an atom created/reactivated after the input snapshot keeps
+            # its vector and verify reports it as unexpected.
+            if self._store.clear_vector_if_stale(record.path):
                 removed.append(record.path)
         report = self._verify(unique)
         return VectorRebuildReport(
@@ -124,6 +130,8 @@ class AtomEmbeddingIndex:
             for record in rows:
                 if not record.embedding:
                     problems.append(f"empty embedding for {path}")
+                elif len(record.embedding) % 4 or not _finite_float32(record.embedding):
+                    problems.append(f"malformed embedding for {path}")
                 dimensions.add(len(record.embedding))
                 if atom is None:
                     continue
@@ -179,3 +187,9 @@ def _records_digest(records: list[VectorRecord]) -> str:
         digest.update(str(revision).encode("utf-8"))
         digest.update(b"\n")
     return digest.hexdigest()
+
+
+def _finite_float32(embedding: bytes) -> bool:
+    values = array("f")
+    values.frombytes(embedding)
+    return all(math.isfinite(value) for value in values)
