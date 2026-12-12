@@ -102,3 +102,59 @@ def test_a_failed_run_setup_leaves_no_state_root(tmp_path: Path, monkeypatch) ->
         qualified_e2e_state.qualify_run(shared, run_id="run-broken")
 
     assert list((shared / "runs").iterdir()) == []
+
+
+def test_a_failed_e2e_setup_releases_its_pool_and_root(tmp_path: Path, monkeypatch) -> None:
+    """A failure right after the pair appears must not leak either part.
+
+    No engine: a stub state helper hands over a run root and a pool, and the
+    workspace creation (the first step after the pair) fails.
+    """
+    from types import SimpleNamespace
+
+    from tests import test_tool_qualification_e2e as e2e
+
+    root = tmp_path / "run-root"
+    root.mkdir()
+    closed: list[bool] = []
+    released: list[Path] = []
+
+    class FakePool:
+        def close(self) -> None:
+            closed.append(True)
+
+    class StubState:
+        def qualify_run_with_pool(self, *args, **kwargs):  # noqa: ANN002, ANN003, ARG002
+            return SimpleNamespace(state_root=root), FakePool()
+
+        def release_run(self, path: Path) -> None:
+            released.append(path)
+
+    def fail_create(*args, **kwargs):  # noqa: ANN002, ANN003, ARG001
+        raise OSError("skill write refused")
+
+    monkeypatch.setattr(e2e, "_state_helper", lambda: StubState())
+    monkeypatch.setattr(e2e, "ManagedWorkspace", SimpleNamespace(create=fail_create))
+
+    with pytest.raises(OSError, match="skill write refused"):
+        e2e.test_registered_workspace_run_through_gateway_follows_the_engine(tmp_path)
+
+    assert closed == [True]
+    assert released == [root]
+
+
+def test_release_reports_a_root_it_could_not_remove(tmp_path: Path, monkeypatch) -> None:
+    """A stuck delete is an error, never a silent success."""
+    shared = _fake_shared(tmp_path)
+    root = qualified_e2e_state.run_state_root(shared, run_id="run-stuck")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b""),
+    )
+    monkeypatch.setattr(qualified_e2e_state.shutil, "rmtree", lambda *a, **k: None)
+
+    with pytest.raises(RuntimeError, match="was not removed"):
+        qualified_e2e_state.release_run(root)
+
+    assert root.exists()

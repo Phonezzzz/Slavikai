@@ -157,22 +157,34 @@ def cleanup_run_containers(root: Path) -> list[str]:
     return removed
 
 
+def _remove_root(root: Path) -> None:
+    """Delete the root, with the user namespace when modes need it."""
+    try:
+        shutil.rmtree(root)
+        return
+    except OSError:
+        pass
+    # Restrictive modes inside image layers need the user namespace. A partly
+    # removed store cannot host the call, so try the plain engine first.
+    attempts = (
+        ["/usr/bin/podman", "unshare", "rm", "-rf", "--", str(root)],
+        _run_argv(root) + ["unshare", "rm", "-rf", "--", str(root)],
+    )
+    for argv in attempts:
+        if not root.exists():
+            return
+        subprocess.run(argv, check=False, timeout=300, capture_output=True)
+
+
 def release_run(root: Path) -> None:
-    """Drop this run's engine state; no other root is touched."""
+    """Drop this run's engine state; no other root is touched.
+
+    A root that survives every attempt is an error: a silent success would
+    hide a multi-gigabyte leak (DOT P2 on #330).
+    """
     try:
         cleanup_run_containers(root)
     finally:
-        try:
-            shutil.rmtree(root)
-        except OSError:
-            # Restrictive modes inside image layers need the user namespace.
-            # A partially removed store cannot host the call, so fall back to
-            # the plain engine invocation and then to the run's own store.
-            attempts = (
-                ["/usr/bin/podman", "unshare", "rm", "-rf", "--", str(root)],
-                _run_argv(root) + ["unshare", "rm", "-rf", "--", str(root)],
-            )
-            for argv in attempts:
-                if not root.exists():
-                    return
-                subprocess.run(argv, check=False, timeout=300, capture_output=True)
+        _remove_root(root)
+    if root.exists():
+        raise RuntimeError(f"run state root was not removed: {root}")

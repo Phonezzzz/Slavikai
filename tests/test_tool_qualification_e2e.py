@@ -97,60 +97,60 @@ def test_registered_workspace_run_through_gateway_follows_the_engine(
 ) -> None:
     """success -> real helper loss refusal -> success after a fresh pool."""
     profile, pool = _state_helper().qualify_run_with_pool()
-    limits = WorkspaceLimits(1024, 65536, 50, 8)
-    parent = tmp_path / "managed"
-    parent.mkdir(mode=0o700)
-    workspace = ManagedWorkspace.create(parent, principal_id="e2e")
-    (workspace.root / "scripts").mkdir(exist_ok=True)
-    (workspace.root / "scripts" / "count.py").write_text(COUNT_SCRIPT, encoding="utf-8")
-
-    executor = RootlessPythonExecutor(profile, workspace, limits, 65536, staging_pool=pool)
-    backend = ContainerComputerBackend(
-        image=QUALIFIED_PYTHON_IMAGE,
-        project_root=workspace.root,
-        runtime="podman",
-        python_executor=executor,
-    )
-    registry = ToolRegistry(call_logger=ToolCallLogger(tmp_path / "tools.log"))
-    # The listing probe is the same backend fact the dispatch gate reads, so a
-    # real engine loss changes both the catalog and the call.
-    registry.register(
-        "workspace_run",
-        RunCodeTool(backend=backend),
-        capability="exec",
-        availability=lambda: python_execution_availability(backend, principal_id="e2e"),
-    )
-    registry.set_execution_policy(mode="auto")
-
-    # Production wiring: the scoped Gateway issues the Python binding itself
-    # (``core/tool_gateway.py``), it never comes from tool arguments.
-    def scoped_gateway(executor: RootlessPythonExecutor) -> ToolGateway:
-        # Production wiring: the scoped Gateway issues the Python binding
-        # itself (``core/tool_gateway.py``) and checks the run context whose
-        # session owns the workspace access.
-        return ToolGateway(
-            registry=registry,
-            workspace_access=WorkspaceAccess(
-                workspace, "e2e", "chat-e2e", executor.environment_revision
-            ),
-            approval_context=ApprovalContext(
-                safe_mode=False,
-                session_id="chat-e2e",
-                approved_categories={"EXEC_ARBITRARY"},
-            ),
-        )
-
-    gateway = scoped_gateway(executor)
-
-    def listed() -> set[str]:
-        return {spec.name for spec in registry.list_tool_specs()}
-
-    def call(current: ToolGateway) -> ToolResult:
-        with workspace_root_context(workspace.root):
-            request = ToolRequest(name="workspace_run", args={"path": "scripts/count.py"})
-            return current.call(request)
-
     try:
+        limits = WorkspaceLimits(1024, 65536, 50, 8)
+        parent = tmp_path / "managed"
+        parent.mkdir(mode=0o700)
+        workspace = ManagedWorkspace.create(parent, principal_id="e2e")
+        (workspace.root / "scripts").mkdir(exist_ok=True)
+        (workspace.root / "scripts" / "count.py").write_text(COUNT_SCRIPT, encoding="utf-8")
+
+        executor = RootlessPythonExecutor(profile, workspace, limits, 65536, staging_pool=pool)
+        backend = ContainerComputerBackend(
+            image=QUALIFIED_PYTHON_IMAGE,
+            project_root=workspace.root,
+            runtime="podman",
+            python_executor=executor,
+        )
+        registry = ToolRegistry(call_logger=ToolCallLogger(tmp_path / "tools.log"))
+        # The listing probe is the same backend fact the dispatch gate reads, so a
+        # real engine loss changes both the catalog and the call.
+        registry.register(
+            "workspace_run",
+            RunCodeTool(backend=backend),
+            capability="exec",
+            availability=lambda: python_execution_availability(backend, principal_id="e2e"),
+        )
+        registry.set_execution_policy(mode="auto")
+
+        # Production wiring: the scoped Gateway issues the Python binding itself
+        # (``core/tool_gateway.py``), it never comes from tool arguments.
+        def scoped_gateway(executor: RootlessPythonExecutor) -> ToolGateway:
+            # Production wiring: the scoped Gateway issues the Python binding
+            # itself (``core/tool_gateway.py``) and checks the run context whose
+            # session owns the workspace access.
+            return ToolGateway(
+                registry=registry,
+                workspace_access=WorkspaceAccess(
+                    workspace, "e2e", "chat-e2e", executor.environment_revision
+                ),
+                approval_context=ApprovalContext(
+                    safe_mode=False,
+                    session_id="chat-e2e",
+                    approved_categories={"EXEC_ARBITRARY"},
+                ),
+            )
+
+        gateway = scoped_gateway(executor)
+
+        def listed() -> set[str]:
+            return {spec.name for spec in registry.list_tool_specs()}
+
+        def call(current: ToolGateway) -> ToolResult:
+            with workspace_root_context(workspace.root):
+                request = ToolRequest(name="workspace_run", args={"path": "scripts/count.py"})
+                return current.call(request)
+
         # 1. Healthy: the tool is published and the real engine runs the script.
         assert backend.python_availability(principal_id="e2e") is ToolAvailability.AVAILABLE
         assert "workspace_run" in listed()
