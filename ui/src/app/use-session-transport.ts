@@ -456,40 +456,51 @@ export function useSessionTransport({
     let messagesRefreshChain: Promise<void> = Promise.resolve();
     const refreshMessagesSnapshot = (): Promise<void> => {
       // Serialize snapshot reloads so an older response cannot land after
-      // a newer one.
+      // a newer one. The server consumes its pending resync when queueing
+      // the signal, so a transient GET failure must retry here (bounded
+      // backoff) instead of silently leaving a missed final invisible.
       messagesRefreshChain = messagesRefreshChain.catch(() => undefined).then(async () => {
-        const boundary = beginSnapshotLoad();
-        try {
-        // Resync must recover a missed final, not only workflow state:
-        // reload the persisted messages for this session.
-        let sessionResponse: Response;
-        try {
-          sessionResponse = await fetch(
-            `/ui/api/sessions/${encodeURIComponent(activeSessionId)}`,
-            { headers: { [sessionHeader]: activeSessionId } },
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          if (cancelled) {
+            return;
+          }
+          if (attempt > 0) {
+            await new Promise((resolve) => {
+              setTimeout(resolve, 1000 * 2 ** (attempt - 1));
+            });
+            if (cancelled) {
+              return;
+            }
+          }
+          const boundary = beginSnapshotLoad();
+          try {
+            const sessionResponse = await fetch(
+              `/ui/api/sessions/${encodeURIComponent(activeSessionId)}`,
+              { headers: { [sessionHeader]: activeSessionId } },
+            );
+            if (!sessionResponse.ok) {
+              continue;
+            }
+            const sessionPayload: unknown = await sessionResponse.json();
+            if (cancelled) {
+              return;
+            }
+            const session = (sessionPayload as { session?: { messages?: unknown } }).session;
+            applySessionPayload(
+              { messages: session?.messages },
+              { applyDisplay: false, applyRuntime: false, snapshotBoundary: boundary },
+            );
+            return;
+          } catch {
+            // Retry with backoff; the boundary is re-registered per attempt.
+          } finally {
+            endSnapshotLoad(boundary);
+          }
+        }
+        if (!cancelled) {
+          onStreamWarning(
+            'Не удалось восстановить сообщения после потери соединения; обновите страницу.',
           );
-        } catch {
-          return;
-        }
-        if (!sessionResponse.ok || cancelled) {
-          return;
-        }
-        let sessionPayload: unknown;
-        try {
-          sessionPayload = await sessionResponse.json();
-        } catch {
-          return;
-        }
-        if (cancelled) {
-          return;
-        }
-        const session = (sessionPayload as { session?: { messages?: unknown } }).session;
-        applySessionPayload(
-          { messages: session?.messages },
-          { applyDisplay: false, applyRuntime: false, snapshotBoundary: boundary },
-        );
-        } finally {
-          endSnapshotLoad(boundary);
         }
       });
       return messagesRefreshChain;
