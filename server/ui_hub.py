@@ -1927,13 +1927,10 @@ class UIHub:
                 return
             state.decision_packet = next_decision
             state.updated_at = _utc_iso_now()
-            try:
-                cancelled = await self._persist_session_state_locked_uninterruptible(
-                    session_id, state
-                )
-            except Exception:
-                state.decision_packet = previous_decision
-                raise
+            # No rollback on persist failure: the in-memory decision is
+            # the live state callers observe (session-end close relies on
+            # it surviving a persistence failure).
+            cancelled = await self._persist_session_state_locked_uninterruptible(session_id, state)
             self._prune_sessions_locked(keep_session_id=session_id)
             if state.decision_packet is None:
                 state.last_decision_id = None
@@ -2007,13 +2004,10 @@ class UIHub:
 
             state.decision_packet = candidate
             state.updated_at = _utc_iso_now()
-            try:
-                cancelled = await self._persist_session_state_locked_uninterruptible(
-                    session_id, state
-                )
-            except Exception:
-                state.decision_packet = previous_decision
-                raise
+            # No rollback on persist failure: the in-memory decision is
+            # the live state callers observe (session-end close relies on
+            # it surviving a persistence failure).
+            cancelled = await self._persist_session_state_locked_uninterruptible(session_id, state)
             self._prune_sessions_locked(keep_session_id=session_id)
             decision_id_raw = candidate.get("id")
             if isinstance(decision_id_raw, str):
