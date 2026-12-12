@@ -152,10 +152,20 @@ def _snapshot(view: GenerationRequestViewLike) -> PrefixSnapshot:
             PrefixSegment(
                 name=f"message:{index}:{message.role}",
                 kind="system" if message.role == "system" else "history",
-                text=json.dumps(message.to_provider_dict(), ensure_ascii=False, sort_keys=True),
+                text=_message_text(message),
                 stable=message.role == "system",
             )
         )
     if view.tools:
         segments.append(tool_schemas_segment(view.tools))
     return PrefixSnapshot(segments=tuple(segments))
+
+
+def _message_text(message: LLMMessage) -> str:
+    payload = message.to_provider_dict()
+    if message.responses_items:
+        # to_provider_dict omits stateless Responses context, but the
+        # adapter does send it; measuring without it would undercount
+        # exactly the long tool loops this observer exists for.
+        payload = {**payload, "responses_items": list(message.responses_items)}
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)

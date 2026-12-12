@@ -91,3 +91,24 @@ def test_observer_accepts_real_tool_loop_view() -> None:
     assert observation.iteration == 3
     assert observation.stream is True
     assert observation.message_count == 1
+
+
+def test_responses_items_are_measured() -> None:
+    observer = GenerationObserver(budget_chars=1000)
+    small = LLMMessage(
+        role="assistant",
+        content="ok",
+        responses_items=({"encrypted_content": "x" * 10},),
+    )
+    large = LLMMessage(
+        role="assistant",
+        content="ok",
+        responses_items=({"encrypted_content": "x" * 10000},),
+    )
+    first = observer(FakeView(iteration=0, stream=False, messages=(small,)))
+    second = observer(FakeView(iteration=1, stream=False, messages=(large,)))
+
+    assert second.total_chars > first.total_chars + 9000
+    assert second.over_budget is True
+    assert second.prefix is not None
+    assert second.prefix.cause != "identical"
