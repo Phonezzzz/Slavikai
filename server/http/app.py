@@ -205,11 +205,12 @@ def create_app(
             workspace_profile = RootlessPodmanProfile.qualify(state_root)
         except (WorkspaceUnavailable, OSError) as exc:
             workspace_profile = None
+            # Only stable facts leave the process: /healthz is unauthenticated,
+            # so the raw exception text stays in the operator log (DOT P2).
             workspace_startup = {
                 "state": "unavailable",
                 "step": "profile_qualification",
                 "reason_code": "sandbox_execution_unavailable",
-                "message": str(exc),
             }
             # Недоступен именно процессный backend; host fallback отсутствует.
             logger.warning("Rootless workspace execution unavailable: %s", exc)
@@ -223,7 +224,6 @@ def create_app(
                     "state": "unavailable",
                     "step": "staging_pool_open",
                     "reason_code": "sandbox_execution_unavailable",
-                    "message": str(exc),
                 }
                 logger.warning("Rootless staging pool unavailable: %s", exc)
     else:

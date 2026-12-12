@@ -499,14 +499,20 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         )
         if availability is ToolAvailability.AVAILABLE:
             return None
-        if self._workspace_run_was_available:
-            return (
-                "sandbox_execution_unavailable",
-                "Среда изолированного исполнения деградировала после начала работы: проба "
-                "перестала подтверждать запуск. Автоматическое восстановление не выполняется, "
-                "нужна проверка среды.",
-                False,
+        # The code follows the current probe only (DOT P2 on #338): history may
+        # change the wording, never the fact. UNKNOWN is not a proven loss.
+        if availability is ToolAvailability.UNAVAILABLE:
+            message = (
+                "Среда изолированного исполнения недоступна: проба не подтвердила запуск. "
+                "Нужна проверка среды."
             )
+            if self._workspace_run_was_available:
+                message = (
+                    "Среда изолированного исполнения деградировала после начала работы: проба "
+                    "перестала подтверждать запуск. Автоматическое восстановление не "
+                    "выполняется, нужна проверка среды."
+                )
+            return ("sandbox_execution_unavailable", message, False)
         return (
             "sandbox_execution_unverified",
             "Среда изолированного исполнения не подтверждена: проба не дала доступного "

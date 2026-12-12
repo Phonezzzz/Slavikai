@@ -124,25 +124,47 @@ class _UnavailableBackend:
         del principal_id
         return ToolAvailability.UNAVAILABLE
 
+
+class _UnknownBackend:
+    def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
+        del principal_id
+        return ToolAvailability.UNKNOWN
+
     def execute_python(self, binding: object, script: str, **kwargs: object) -> object:
         raise AssertionError("a hidden tool must not run")
 
 
-def test_the_agent_says_whether_the_environment_degraded(tmp_path: Path) -> None:
+def test_a_proven_unavailable_first_probe_keeps_the_unavailable_code(tmp_path: Path) -> None:
+    """The code follows the current probe, not history (DOT P2 on #338)."""
     agent = _agent(tmp_path)
     agent._python_backend = _UnavailableBackend()
-    never = agent._workspace_run_hidden_detail()
-    assert never is not None
-    assert never[0] == "sandbox_execution_unverified"
-    assert "не подтверждена" in never[1]
-    assert "деградировала" not in never[1]
+    first = agent._workspace_run_hidden_detail()
+    assert first is not None
+    assert first[0] == "sandbox_execution_unavailable"
+    assert "деградировала" not in first[1]
 
+
+def test_degraded_wording_keeps_the_same_unavailable_code(tmp_path: Path) -> None:
+    agent = _agent(tmp_path)
+    agent._python_backend = _UnavailableBackend()
     agent._workspace_run_was_available = True
     degraded = agent._workspace_run_hidden_detail()
     assert degraded is not None
     assert degraded[0] == "sandbox_execution_unavailable"
     assert "деградировала" in degraded[1]
     assert "Автоматическое восстановление не выполняется" in degraded[1]
+
+
+def test_unknown_after_available_is_not_a_proven_loss(tmp_path: Path) -> None:
+    """A failed probe is UNKNOWN even after the environment worked."""
+    agent = _agent(tmp_path)
+    agent._python_backend = _UnknownBackend()
+    agent._workspace_run_was_available = True
+    detail = agent._workspace_run_hidden_detail()
+    assert detail is not None
+    assert detail[0] == "sandbox_execution_unverified"
+    assert detail[0] != "sandbox_execution_unavailable"
+    assert "не потеряна" not in detail[1]
 
 
 def test_the_agent_reports_a_blocked_principal_as_its_own_case(tmp_path: Path) -> None:
@@ -204,7 +226,34 @@ def test_health_reports_a_startup_refusal_with_its_step() -> None:
             )
         )
     )
-    assert body["workspace_execution"]["step"] == "staging_pool_open"
+    assert body["workspace_execution"] == {
+        "state": "unavailable",
+        "step": "staging_pool_open",
+        "reason_code": "sandbox_execution_unavailable",
+    }
+
+
+def test_health_never_returns_the_raw_error_text() -> None:
+    """The route needs no app auth, so exception text stays in the log."""
+    import asyncio
+    import json
+
+    body = asyncio.run(
+        _health_body(
+            _health_app(
+                workspace_execution_startup={
+                    "state": "unavailable",
+                    "step": "profile_qualification",
+                    "reason_code": "sandbox_execution_unavailable",
+                    "message": "OSError: permission denied at /home/alice/.local/state",
+                    "path": "/home/alice/.local/state",
+                }
+            )
+        )
+    )
+    text = json.dumps(body)
+    assert "permission denied" not in text
+    assert "/home/alice" not in text
     assert body["workspace_execution"]["reason_code"] == "sandbox_execution_unavailable"
 
 
