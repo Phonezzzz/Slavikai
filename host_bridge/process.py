@@ -2012,7 +2012,11 @@ class HostProcessService:
         return self.probe().available
 
     def list_processes(
-        self, *, run_id: str | None = None, principal_id: str | None = None
+        self,
+        *,
+        run_id: str | None = None,
+        principal_id: str | None = None,
+        all_principals: bool = False,
     ) -> list[dict[str, object]]:
         """Read-only snapshot of the process records (E03-T07).
 
@@ -2023,10 +2027,18 @@ class HostProcessService:
         kind — a record whose reaper has not finalized it yet is
         reported with its last published state.
 
-        With ``run_id`` given, only the records bound to the
-        (principal_id, run_id) ownership pair are returned; an
-        unknown run yields an empty list. Without it — all records.
-        No argv/env/cwd/stdout/stderr/scope names ever leave the
+        Scoping is fail-closed (E03-T11): ``all_principals=True``
+        (the explicit trusted-context marker, wire ``scope="all"``)
+        returns every record; with ``run_id`` given, only the
+        records bound to the (principal_id, run_id) ownership pair
+        are returned (an unknown run yields an empty list);
+        otherwise only records whose principal matches
+        ``principal_id`` (all of that principal's runs — a ``None``
+        principal matches only unattributed records, never
+        everything). The diag handler additionally refuses a
+        principal-less request outright (``principal_required``)
+        unless the trusted marker is present. No
+        argv/env/cwd/stdout/stderr/scope names ever leave the
         service: the snapshot carries exactly the fields the wire
         schema allows.
         """
@@ -2043,7 +2055,12 @@ class HostProcessService:
                     "signal": record.exit_signal,
                 }
                 for record in self._records.values()
-                if run_id is None or (record.principal_id, record.run_id) == (principal_id, run_id)
+                if all_principals
+                or (
+                    (record.principal_id, record.run_id) == (principal_id, run_id)
+                    if run_id is not None
+                    else record.principal_id == principal_id
+                )
             ]
         entries.sort(key=lambda entry: (str(entry["started_at"]), str(entry["process_id"])))
         return entries

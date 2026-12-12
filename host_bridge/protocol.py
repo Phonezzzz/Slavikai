@@ -85,7 +85,12 @@ CAPABILITY_PROCESS_STOP: Final[str] = "host.process.stop"
 # the params of each capability lives in host_bridge.diag; the
 # envelope is unchanged. No deadlines entries: diag handlers are
 # instant by design (systemctl 2 s, disk under a shared 2 s budget),
-# so the 5 s default covers them with margin.
+# so the 5 s default covers them with margin. process_list scoping
+# (E03-T11): principal-scoped by default from the envelope
+# principal_id (attribution, not authentication — the server must
+# supply it from trusted run context); the whole registry requires
+# params scope="all", the explicit trusted-context marker; neither
+# principal nor marker is a typed principal_required refusal.
 CAPABILITY_DIAG_SERVICE_STATUS: Final[str] = "host.diag.service_status"
 CAPABILITY_DIAG_PROCESS_LIST: Final[str] = "host.diag.process_list"
 CAPABILITY_DIAG_DISK: Final[str] = "host.diag.disk"

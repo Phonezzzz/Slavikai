@@ -254,23 +254,41 @@ def process_list(
     run_id: str | None = None,
     *,
     principal_id: str | None = None,
+    all_principals: bool = False,
     timeout: float | None = None,
 ) -> dict[str, object]:
-    """Read-only process listing (E03-T07).
+    """Read-only process listing (E03-T07, scoped E03-T11).
 
-    With ``run_id`` given, only the processes bound to the
-    (principal_id, run_id) ownership pair are returned; the
-    principal goes in the envelope, the run id in the params —
-    exactly where the daemon reads them (same shape as ``stop``).
-    The result carries ``processes``, ``count`` (total matching)
-    and ``truncated`` (true when the frame budget trimmed it).
+    Principal-scoped by default (fail-closed at the daemon):
+    without ``run_id`` every record of ``principal_id`` (all its
+    runs) is returned; with ``run_id``, only the processes bound
+    to the (principal_id, run_id) ownership pair. The principal
+    goes in the envelope, the run id in the params — exactly
+    where the daemon reads them (same shape as ``stop``). A
+    request with no principal is refused by the daemon
+    (``principal_required``) unless ``all_principals=True`` asks
+    for the whole registry via the explicit ``scope="all"``
+    marker — that global listing is for a trusted context only.
+    The server-side caller must take principal/scope from its
+    trusted run context, never from model arguments: envelope
+    attribution is not authentication (ADR-0013 §4,
+    DEC-E03-T11-ARCH-001 Q2). ``all_principals`` together with
+    ``run_id`` is ambiguous and the daemon rejects it
+    (``invalid_params``). The result carries ``processes``,
+    ``count`` (total matching) and ``truncated`` (true when the
+    frame budget trimmed it).
     """
+    params: dict[str, object] = {}
+    if run_id is not None:
+        params["run_id"] = run_id
+    if all_principals:
+        params["scope"] = "all"
     result = call(
         socket_path,
         CAPABILITY_DIAG_PROCESS_LIST,
         principal_id=principal_id,
         run_id=run_id,
-        params={"run_id": run_id} if run_id is not None else None,
+        params=params or None,
         timeout=timeout,
     )
     processes = result.get("processes")

@@ -961,7 +961,10 @@ class HostBridgeDaemon:
             # answer exactly when the diagnosed subsystem is broken.
             # The envelope principal_id is the ownership key for the
             # process_list filter (E03-T06 pair), never read from
-            # params.
+            # params; process_list is principal-scoped by default
+            # and refuses a principal-less request unless params
+            # carry the trusted-context marker scope="all"
+            # (E03-T11 fail-closed scoping).
             return self._diag_service.handle(
                 request.capability,
                 request.params,

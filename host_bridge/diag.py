@@ -5,6 +5,20 @@ Four capabilities — ``host.diag.service_status`` / ``process_list`` /
 the host" as structured JSON from the daemon, never by parsing
 ``systemctl`` / ``ps`` / ``df`` output in a shell.
 
+``process_list`` is scoped fail-closed at the daemon boundary
+(E03-T11, DEC-E03-T11-ARCH-001 Q2): by default it returns only the
+envelope principal's records (all of that principal's runs, or one
+run when ``run_id`` is given); the whole registry requires the
+explicit ``scope="all"`` marker of a trusted context, and a request
+with neither a principal nor that marker is refused
+(``principal_required``) instead of answered with everything.
+Envelope attribution is not authentication (ADR-0013 §4): the
+server-side adopter must supply principal/scope from its trusted
+run context, never from model arguments. No server-side consumer
+of ``host.diag.*`` exists yet; this daemon-side default is defense
+in depth so a forgetful future adopter cannot leak other
+principals' records by omission.
+
 Read-only by construction (schema §4.6): no file is written, no run
 dir / scope / config is created, the process registry is only read
 (through the read-only snapshot API of ``HostProcessService``), and
@@ -301,21 +315,32 @@ class HostDiagService:
         from the shared validators is converted to ``DiagError`` so
         the client sees the typed code with the request echoed).
         ``principal_id`` comes from the request envelope (E03-T06
-        ownership key); it is never read from params."""
+        ownership key); it is never read from params. For
+        ``process_list`` it is the default scope key (E03-T11):
+        without it the request is refused unless the params carry
+        the explicit trusted-context marker ``scope="all"``."""
         try:
             if capability == "host.diag.service_status":
                 _check_params(params, frozenset())
                 return self.service_status(token=token)
             if capability == "host.diag.process_list":
-                _check_params(params, frozenset({"run_id"}))
+                _check_params(params, frozenset({"run_id", "scope"}))
                 run_id = _str_param(params, "run_id", required=False)
                 if run_id is not None and not 1 <= len(run_id) <= _MAX_RUN_ID_CHARS:
                     raise _invalid_params(
                         f"params.run_id must be a string of 1..{_MAX_RUN_ID_CHARS} characters"
                     )
+                scope = _str_param(params, "scope", required=False)
+                if scope is not None and scope != "all":
+                    raise _invalid_params('params.scope must be "all" when given')
+                if scope == "all" and run_id is not None:
+                    raise _invalid_params(
+                        'params.scope="all" and params.run_id are mutually exclusive'
+                    )
                 return self.process_list(
                     run_id=run_id,
                     principal_id=principal_id,
+                    all_principals=scope == "all",
                     request_id=request_id,
                     token=token,
                 )
@@ -380,6 +405,7 @@ class HostDiagService:
         *,
         run_id: str | None = None,
         principal_id: str | None = None,
+        all_principals: bool = False,
         request_id: str = "",
         token: CancelToken | None = None,
     ) -> dict[str, object]:
@@ -388,16 +414,21 @@ class HostDiagService:
         touches the private ``_records`` / ``_lock``; there is no
         second registry).
 
-        Ownership (E03-T06 key): with ``run_id`` given, only the
-        records bound to the envelope's ``principal_id`` and that
-        ``run_id`` are returned; an unknown run is a successful
-        empty answer. Without ``run_id`` — all records. Daemon-side
-        this is the full registry: in v1 every run is the owner's,
-        and scoping for untrusted contexts is a T11 adoption
-        obligation — the server-side ownership policy applies to
-        ``process_list`` there (see ROADMAP.md §E03-T11, owner
-        clarification 3). No argv/env/cwd/stdout/scope names ever
-        leave the daemon.
+        Scoping (E03-T11, DEC-E03-T11-ARCH-001 Q2; fail-closed at
+        the daemon boundary): ``all_principals`` (wire
+        ``scope="all"``, the explicit marker of a trusted context)
+        returns the whole registry. Otherwise the envelope
+        ``principal_id`` is required — absent, the request is
+        refused with ``principal_required``, never answered with
+        everything or with a misleading empty list. With
+        ``run_id`` given, only the records bound to the
+        (principal_id, run_id) pair are returned (an unknown run
+        is a successful empty answer); without it, all records of
+        that principal across its runs. Attribution is not
+        authentication (ADR-0013 §4): the server-side adopter must
+        take principal/scope from its trusted run context, not
+        from model arguments; no such consumer exists yet. No
+        argv/env/cwd/stdout/scope names ever leave the daemon.
 
         Frame budget (owner clarification 5): entries are dropped
         oldest-first until the serialized frame fits (the codebase
@@ -408,11 +439,19 @@ class HostDiagService:
         (``internal_error`` on an over-limit frame) never fires for
         diag.
         """
+        if not all_principals and principal_id is None:
+            raise DiagError(
+                "principal_required",
+                "host.diag.process_list requires an envelope principal_id "
+                'unless params.scope is "all" (trusted context only)',
+                request_id=request_id or None,
+            )
         # The snapshot API takes the envelope principal from the
         # caller (handle() passes request.principal_id through).
         entries = self._process_service.list_processes(
             run_id=run_id,
             principal_id=principal_id,
+            all_principals=all_principals,
         )
         result: dict[str, object] = {
             "processes": entries,

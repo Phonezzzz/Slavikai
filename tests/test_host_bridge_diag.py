@@ -12,6 +12,12 @@ Service-level tests drive ``HostDiagService.handle`` directly with a
 fake ``systemctl`` seam and seeded process records (no systemd, no
 enforcement); wire tests run a real daemon socket in a thread and
 call it through ``host_bridge.client``.
+
+``process_list`` scoping (E03-T11): principal-scoped by default,
+the whole registry only via the explicit ``scope="all"``
+trusted-context marker, and a principal-less unscoped request is
+refused (``principal_required``) — every process_list call below
+states its principal or its scope explicitly.
 """
 
 from __future__ import annotations
@@ -133,9 +139,13 @@ def _token(deadline_s: float = 5.0) -> CancelToken:
 
 
 def _call(
-    diag: HostDiagService, capability: str, params: dict[str, object] | None = None
+    diag: HostDiagService,
+    capability: str,
+    params: dict[str, object] | None = None,
+    *,
+    principal_id: str | None = None,
 ) -> dict[str, object]:
-    return diag.handle(capability, params or {}, "test-req", _token())
+    return diag.handle(capability, params or {}, "test-req", _token(), principal_id=principal_id)
 
 
 def _seed(
@@ -310,7 +320,7 @@ def test_process_list_returns_seeded_records(
     diag: HostDiagService, proc_service: HostProcessService
 ) -> None:
     ids = _seed(proc_service, count=2, state="exited")
-    result = _call(diag, "host.diag.process_list")
+    result = _call(diag, "host.diag.process_list", principal_id=_OWNER)
     assert result["count"] == 2
     assert result["truncated"] is False
     processes = result["processes"]
@@ -374,13 +384,78 @@ def test_process_list_filters_by_run_and_principal(
     assert missing == {"processes": [], "count": 0, "truncated": False}
 
 
-def test_process_list_without_run_id_returns_all(
+def test_process_list_without_run_id_is_principal_scoped(
     diag: HostDiagService, proc_service: HostProcessService
 ) -> None:
-    _seed(proc_service, count=2, run_id="run-1", principal_id=_OWNER)
-    _seed(proc_service, count=1, run_id="run-2", principal_id=_OTHER)
-    result = _call(diag, "host.diag.process_list")
+    """E03-T11 fail-closed default: without run_id and without the
+    trusted scope="all" marker, a principal sees exactly its own
+    records across all of its runs — never another principal's."""
+    owner_ids = _seed(proc_service, count=2, run_id="run-1", principal_id=_OWNER)
+    owner_ids += _seed(proc_service, count=1, run_id="run-2", principal_id=_OWNER)
+    other_ids = _seed(proc_service, count=1, run_id="run-1", principal_id=_OTHER)
+    other_ids += _seed(proc_service, count=2, run_id="run-2", principal_id=_OTHER)
+    result = _call(diag, "host.diag.process_list", principal_id=_OWNER)
     assert result["count"] == 3
+    assert {p["process_id"] for p in result["processes"]} == set(owner_ids)
+    assert {p["run_id"] for p in result["processes"]} == {"run-1", "run-2"}
+    other = _call(diag, "host.diag.process_list", principal_id=_OTHER)
+    assert other["count"] == 3
+    assert {p["process_id"] for p in other["processes"]} == set(other_ids)
+
+
+def test_process_list_without_principal_is_refused(
+    diag: HostDiagService, proc_service: HostProcessService
+) -> None:
+    """No envelope principal and no scope="all": a typed refusal,
+    not the whole registry and not a misleading empty list."""
+    _seed(proc_service, count=1, run_id="run-1", principal_id=_OWNER)
+    with pytest.raises(DiagError) as excinfo:
+        _call(diag, "host.diag.process_list")
+    assert excinfo.value.code == "principal_required"
+
+
+def test_process_list_run_id_without_principal_is_refused(
+    diag: HostDiagService, proc_service: HostProcessService
+) -> None:
+    _seed(proc_service, count=1, run_id="run-1", principal_id=_OWNER)
+    with pytest.raises(DiagError) as excinfo:
+        _call(diag, "host.diag.process_list", {"run_id": "run-1"})
+    assert excinfo.value.code == "principal_required"
+
+
+def test_process_list_scope_all_returns_every_principal(
+    diag: HostDiagService, proc_service: HostProcessService
+) -> None:
+    """scope="all" is the explicit trusted-context marker: the
+    whole registry, with or without an envelope principal."""
+    owner_ids = _seed(proc_service, count=2, run_id="run-1", principal_id=_OWNER)
+    other_ids = _seed(proc_service, count=1, run_id="run-2", principal_id=_OTHER)
+    result = _call(diag, "host.diag.process_list", {"scope": "all"})
+    assert result["count"] == 3
+    assert {p["process_id"] for p in result["processes"]} == set(owner_ids + other_ids)
+    with_principal = _call(diag, "host.diag.process_list", {"scope": "all"}, principal_id=_OWNER)
+    assert with_principal["count"] == 3
+
+
+def test_process_list_scope_all_with_run_id_is_rejected(
+    diag: HostDiagService, proc_service: HostProcessService
+) -> None:
+    _seed(proc_service, count=1, run_id="run-1", principal_id=_OWNER)
+    with pytest.raises(DiagError) as excinfo:
+        _call(
+            diag,
+            "host.diag.process_list",
+            {"scope": "all", "run_id": "run-1"},
+            principal_id=_OWNER,
+        )
+    assert excinfo.value.code == "invalid_params"
+
+
+@pytest.mark.parametrize("scope", ["everything", "", "ALL", 5, True])
+def test_process_list_rejects_unknown_scope(diag: HostDiagService, scope: object) -> None:
+    with pytest.raises(DiagError) as excinfo:
+        _call(diag, "host.diag.process_list", {"scope": scope}, principal_id=_OWNER)
+    assert excinfo.value.code == "invalid_params"
 
 
 def test_process_list_frame_budget_trims_oldest_first(
@@ -392,7 +467,7 @@ def test_process_list_frame_budget_trims_oldest_first(
     keeps the total, ``truncated`` marks the trimming."""
     run_id = "é" * 256
     ids = _seed(proc_service, count=40, run_id=run_id, principal_id=_OWNER)
-    result = _call(diag, "host.diag.process_list")
+    result = _call(diag, "host.diag.process_list", principal_id=_OWNER)
     assert result["count"] == 40
     assert result["truncated"] is True
     assert len(encode_success(result, "test-req")) - 1 <= MAX_FRAME_BYTES
@@ -689,11 +764,11 @@ def test_diag_calls_do_not_mutate(
         pid: (r.profile_id, r.state, r.run_id, r.principal_id, r.started_at)
         for pid, r in proc_service._records.items()
     }
-    before_list = _call(diag, "host.diag.process_list")
+    before_list = _call(diag, "host.diag.process_list", principal_id=_OWNER)
     _call(diag, "host.diag.service_status")
     _call(diag, "host.diag.disk")
     _call(diag, "host.diag.host")
-    after_list = _call(diag, "host.diag.process_list")
+    after_list = _call(diag, "host.diag.process_list", principal_id=_OWNER)
     after_files = _snapshot_tree(home)
     after_records = {
         pid: (r.profile_id, r.state, r.run_id, r.principal_id, r.started_at)
@@ -745,13 +820,13 @@ def test_wire_process_list_empty_then_seeded(
     bridge: tuple[Path, HostProcessService],
 ) -> None:
     socket_path, svc = bridge
-    assert client.process_list(socket_path) == {
+    assert client.process_list(socket_path, principal_id=_OWNER) == {
         "processes": [],
         "count": 0,
         "truncated": False,
     }
     ids = _seed(svc, count=2, run_id="run-1", principal_id=_OWNER)
-    result = client.process_list(socket_path)
+    result = client.process_list(socket_path, principal_id=_OWNER)
     assert result["count"] == 2
     assert [p["process_id"] for p in result["processes"]] == ids
     # Envelope principal + params run_id filter end to end.
@@ -759,6 +834,28 @@ def test_wire_process_list_empty_then_seeded(
     assert filtered["count"] == 2
     other = client.process_list(socket_path, "run-1", principal_id=_OTHER)
     assert other == {"processes": [], "count": 0, "truncated": False}
+
+
+def test_wire_process_list_principal_scoped_and_all_principals(
+    bridge: tuple[Path, HostProcessService],
+) -> None:
+    """E03-T11 over the wire: the client default is
+    principal-scoped, all_principals=True is the explicit global
+    (trusted-context) listing, and no principal at all is the
+    typed principal_required refusal."""
+    socket_path, svc = bridge
+    owner_ids = _seed(svc, count=1, run_id="run-1", principal_id=_OWNER)
+    owner_ids += _seed(svc, count=1, run_id="run-2", principal_id=_OWNER)
+    other_ids = _seed(svc, count=1, run_id="run-1", principal_id=_OTHER)
+    scoped = client.process_list(socket_path, principal_id=_OWNER)
+    assert scoped["count"] == 2
+    assert {p["process_id"] for p in scoped["processes"]} == set(owner_ids)
+    global_list = client.process_list(socket_path, all_principals=True)
+    assert global_list["count"] == 3
+    assert {p["process_id"] for p in global_list["processes"]} == set(owner_ids + other_ids)
+    with pytest.raises(client.BridgeClientError) as excinfo:
+        client.process_list(socket_path)
+    assert excinfo.value.code == "principal_required"
 
 
 def test_wire_process_list_unknown_run_is_empty(
@@ -795,25 +892,25 @@ def test_host_rejects_params(diag: HostDiagService) -> None:
 
 def test_process_list_rejects_unknown_param(diag: HostDiagService) -> None:
     with pytest.raises(DiagError) as excinfo:
-        _call(diag, "host.diag.process_list", {"bogus": 1})
+        _call(diag, "host.diag.process_list", {"bogus": 1}, principal_id=_OWNER)
     assert excinfo.value.code == "invalid_params"
 
 
 def test_process_list_rejects_non_string_run_id(diag: HostDiagService) -> None:
     with pytest.raises(DiagError) as excinfo:
-        _call(diag, "host.diag.process_list", {"run_id": 5})
+        _call(diag, "host.diag.process_list", {"run_id": 5}, principal_id=_OWNER)
     assert excinfo.value.code == "invalid_params"
 
 
 def test_process_list_rejects_empty_run_id(diag: HostDiagService) -> None:
     with pytest.raises(DiagError) as excinfo:
-        _call(diag, "host.diag.process_list", {"run_id": ""})
+        _call(diag, "host.diag.process_list", {"run_id": ""}, principal_id=_OWNER)
     assert excinfo.value.code == "invalid_params"
 
 
 def test_process_list_rejects_overlong_run_id(diag: HostDiagService) -> None:
     with pytest.raises(DiagError) as excinfo:
-        _call(diag, "host.diag.process_list", {"run_id": "x" * 257})
+        _call(diag, "host.diag.process_list", {"run_id": "x" * 257}, principal_id=_OWNER)
     assert excinfo.value.code == "invalid_params"
 
 

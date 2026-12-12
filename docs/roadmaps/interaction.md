@@ -77,10 +77,18 @@ STOP не зависит от наличия profiles; `desktop.health` дост
 
 ### E03-T11 — открытые обязательства Host Bridge
 
-**Факт.** Пакет полон и синхронизирован с DEC-E03-T11-ARCH-001 Q1–Q5. Осталось: разделение
-GUI, OS-level FS isolation самого демона, authority для scoped diagnostics, подтверждённый STOP
-на реальном target. Полная E2E-приёмка Desktop-target — после T10. Offline-проверки по Q4
-допустимы параллельно.
+**Факт.** Пакет полон и синхронизирован с DEC-E03-T11-ARCH-001 Q1–Q5. Scoped diagnostics:
+daemon-side default реализован срезом E03-T11 — `host.diag.process_list` по умолчанию
+principal-scoped (envelope principal, все его run'ы; run-скоуп — через `run_id` из доверенного
+контекста), глобальный реестр — только явный маркер доверенного контекста `scope="all"`, без
+principal и без маркера — типизированный отказ `principal_required`; attribution не является
+аутентификацией (ADR-0013 §4). Отклонение от формулировки acceptance пакета: недоверенный
+контекст получает записи своего principal (все run'ы), а не только одной пары (principal, run).
+Осталось: server-side adoption потребителя `host.diag.*` (потребителя пока нет), разделение GUI
+(определения в каноне нет — нужно решение TD/Owner), OS-level FS isolation самого демона
+(Landlock/seccomp сейчас только на дочерних процессах), подтверждённый STOP на реальном target
+(live). Полная E2E-приёмка Desktop-target — после T10. Offline-проверки по Q4 допустимы
+параллельно.
 
 **Пакет.** `docs/refinement/E03-T11.md`.
 
