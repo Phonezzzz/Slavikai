@@ -257,6 +257,7 @@ export function useSessionTransport({
   // flight (e.g. resync recovery): merged into the initial snapshot,
   // which may predate them.
   const recoveredMessagesRef = useRef<ChatMessage[] | null>(null);
+  const refreshMessagesRef = useRef<(() => Promise<void>) | null>(null);
   const beginSnapshotLoad = (): number => {
     const boundary = messageEventSeqRef.current;
     activeSnapshotBoundariesRef.current.push(boundary);
@@ -373,6 +374,11 @@ export function useSessionTransport({
     if (boundary !== null) {
       initialLoadBoundaryRef.current = null;
       endSnapshotLoad(boundary);
+    }
+    if (recovered !== null) {
+      // The merge above cannot express deletions the recovered snapshot
+      // already reflected; a fresh reload reconciles both directions.
+      void refreshMessagesRef.current?.();
     }
   };
 
@@ -530,6 +536,7 @@ export function useSessionTransport({
       });
       return messagesRefreshChain;
     };
+    refreshMessagesRef.current = refreshMessagesSnapshot;
     const refreshWorkflowSnapshot = async () => {
       const stateResponse = await fetch('/ui/api/state', {
         headers: {
@@ -786,6 +793,7 @@ export function useSessionTransport({
       }
       bufferedMessageEventsRef.current = [];
       recoveredMessagesRef.current = null;
+      refreshMessagesRef.current = null;
       chatEventSource.close();
       setChatStreamingState(null);
     };

@@ -1666,7 +1666,7 @@ class UIHub:
                 for message in trimmed:
                     message_id = message.get("message_id")
                     if isinstance(message_id, str):
-                        trimmed_lane = _normalize_message_lane(message.get("lane"))
+                        trimmed_lane: str = _normalize_message_lane(message.get("lane"))
                         trimmed_ids_by_lane.setdefault(trimmed_lane, []).append(message_id)
                 state.messages = state.messages[-self._max_messages_per_session :]
             history = self._messages_for_lane(state.messages, lane=lane)
