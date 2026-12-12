@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
@@ -14,6 +15,17 @@ if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
 
 EmbeddingsProvider = Literal["local", "openai"]
+
+
+@dataclass(frozen=True)
+class VectorRecord:
+    """One stored derived-index row, exactly as persisted."""
+
+    path: str
+    content: str
+    embedding: bytes
+    meta: dict[str, JSONValue]
+
 
 DEFAULT_LOCAL_EMBEDDINGS_MODEL = "all-MiniLM-L6-v2"
 DEFAULT_OPENAI_EMBEDDINGS_MODEL = "text-embedding-3-small"
@@ -226,6 +238,37 @@ class VectorIndex:
                 f"DELETE FROM vectors WHERE id IN ({','.join('?' for _ in to_delete)})",
                 to_delete,
             )
+
+    def list_namespace(self, namespace: str = "default") -> list[VectorRecord]:
+        """All rows of a namespace in deterministic (path, id) order.
+
+        Strict on purpose: a row whose meta is not a JSON object is index
+        corruption a rebuild/verify pass must surface, not silently skip
+        the way search ranking skips unusable vectors.
+        """
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT path, content, embedding, meta FROM vectors "
+            "WHERE namespace = ? ORDER BY path ASC, id ASC",
+            (namespace,),
+        )
+        records: list[VectorRecord] = []
+        for path, content, embedding, meta_json in cur.fetchall():
+            try:
+                meta = json.loads(meta_json) if meta_json else {}
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"vector meta is not valid JSON for {path}: {exc}") from exc
+            if not isinstance(meta, dict):
+                raise ValueError(f"vector meta is not a JSON object for {path}")
+            records.append(
+                VectorRecord(
+                    path=path,
+                    content=content or "",
+                    embedding=bytes(embedding or b""),
+                    meta=meta,
+                )
+            )
+        return records
 
     def delete_path(self, path: str, namespace: str = "default") -> int:
         with self.conn:

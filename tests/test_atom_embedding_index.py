@@ -50,3 +50,129 @@ def test_atom_embedding_index_sync_upsert_and_delete(tmp_path, monkeypatch) -> N
     )
     after = vectors.search("response", namespace="atoms", top_k=5)
     assert after == []
+
+
+class HashModel:
+    """Deterministic embedding: same text, same vector, across rebuilds."""
+
+    def encode(self, texts):
+        import hashlib
+
+        rows = []
+        for text in texts:
+            digest = hashlib.sha256(text.encode("utf-8")).digest()
+            rows.append([digest[0] / 255.0, digest[1] / 255.0, 1.0])
+        return np.array(rows, dtype=np.float32)
+
+
+def _named_atom(stable_key: str, value: str) -> CanonicalAtom:
+    return CanonicalAtom(
+        atom_id=f"atom-{stable_key}",
+        stable_key=stable_key,
+        claim_type=ClaimType.PREFERENCE,
+        value_json={"value": value},
+        confidence=0.8,
+        support_count=1,
+        contradict_count=0,
+        last_seen_at="2026-01-01T00:00:00+00:00",
+        status=AtomStatus.ACTIVE,
+        summary_text=f"{stable_key}={value}",
+    )
+
+
+def _index(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "memory.vector_index.VectorIndex.load_local_model",
+        lambda _self, _name: HashModel(),
+    )
+    vectors = VectorIndex(str(tmp_path / "vec.db"))
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    return vectors, store, AtomEmbeddingIndex(vectors, store)
+
+
+def test_rebuild_from_scratch_reproduces_digest(tmp_path, monkeypatch) -> None:
+    vectors, store, index = _index(tmp_path, monkeypatch)
+    atoms = [
+        store.upsert(_named_atom("preference:a", "one")),
+        store.upsert(_named_atom("preference:b", "two")),
+    ]
+
+    first = index.rebuild(atoms)
+    assert first.verified
+    assert first.indexed == ("preference:a", "preference:b")
+    assert first.removed_stale == ()
+
+    vectors.clear_namespace("atoms")
+    assert index.verify(atoms).problems == (
+        "missing vector for preference:a",
+        "missing vector for preference:b",
+    )
+
+    second = index.rebuild(atoms)
+    assert second.verified
+    assert second.digest == first.digest
+
+
+def test_rebuild_removes_stale_and_deprecated_rows(tmp_path, monkeypatch) -> None:
+    vectors, store, index = _index(tmp_path, monkeypatch)
+    keep = store.upsert(_named_atom("preference:keep", "yes"))
+    gone = store.upsert(_named_atom("preference:gone", "no"))
+    index.rebuild([keep, gone])
+    vectors.upsert_text("preference:ghost", "leftover", namespace="atoms")
+
+    deprecated = store.resolve_conflict(
+        stable_key="preference:gone", resolution=AtomStatus.DEPRECATED
+    )
+    report = index.rebuild([keep, deprecated])
+
+    assert report.verified
+    assert report.removed_stale == ("preference:ghost",)
+    assert report.indexed == ("preference:keep",)
+
+
+def test_verify_names_tampered_content_and_revision(tmp_path, monkeypatch) -> None:
+    vectors, store, index = _index(tmp_path, monkeypatch)
+    atom = store.upsert(_named_atom("preference:a", "one"))
+    assert index.rebuild([atom]).verified
+
+    with vectors.conn:
+        vectors.conn.execute("UPDATE vectors SET content = 'tampered' WHERE namespace = 'atoms'")
+    problems = index.verify([atom]).problems
+    assert "stale content for preference:a" in problems
+
+    index.rebuild([atom])
+    with vectors.conn:
+        vectors.conn.execute(
+            "UPDATE vectors SET meta = ? WHERE namespace = 'atoms'",
+            ('{"stable_key": "preference:a", "revision": "old"}',),
+        )
+    problems = index.verify([atom]).problems
+    assert "meta revision mismatch for preference:a" in problems
+
+
+def test_rebuild_rejects_conflicting_duplicate_input(tmp_path, monkeypatch) -> None:
+    _vectors, store, index = _index(tmp_path, monkeypatch)
+    atom = store.upsert(_named_atom("preference:a", "one"))
+    conflicting = _named_atom("preference:a", "other")
+
+    import pytest
+
+    with pytest.raises(ValueError, match="conflicting atoms"):
+        index.rebuild([atom, conflicting])
+    report = index.rebuild([atom, atom])
+    assert report.verified
+    assert report.requested == 1
+
+
+def test_rebuild_reports_stale_revision_atom(tmp_path, monkeypatch) -> None:
+    _vectors, store, index = _index(tmp_path, monkeypatch)
+    stale = store.upsert(_named_atom("preference:a", "one"))
+    from dataclasses import replace
+
+    store.upsert(replace(stale, value_json={"value": "two"}, summary_text="preference:a=two"))
+
+    report = index.rebuild([stale])
+
+    assert report.skipped_stale == ("preference:a",)
+    assert not report.verified
+    assert "missing vector for preference:a" in report.problems

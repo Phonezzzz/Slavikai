@@ -418,6 +418,8 @@ class CanonicalAtomStore:
                     json.dumps(
                         {
                             "stable_key": atom.stable_key,
+                            "atom_id": current.atom_id,
+                            "revision": current.revision,
                             "claim_type": atom.claim_type.value,
                             "status": atom.status.value,
                             "confidence": atom.confidence,

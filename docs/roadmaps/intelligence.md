@@ -32,6 +32,16 @@ merge SHA — только в GitHub.
 2. Решение по promotion authority: без явного approve авто-промоушен запрещён (K-8).
 3. Сведение хранилищ либо явное обоснование, почему их несколько; vector index остаётся
    rebuildable derived.
+   Slice 14 дал доказательство воспроизводимости derived vector index:
+   `AtomEmbeddingIndex.rebuild` принимает полный набор атомов, удаляет stale-строки
+   (удалённые/deprecated/остатки старого индекса), отчитывается frozen
+   `VectorRebuildReport` (synced/skipped_stale/removed_stale/indexed/problems/digest),
+   `verify` без мутаций называет расхождения (missing/unexpected/duplicate/stale content/
+   meta revision/empty embedding/разная размерность), digest по фактическим строкам —
+   удаление namespace и rebuild с детерминированной моделью воспроизводят тот же digest.
+   Meta строки вектора теперь несёт `atom_id`+`revision` атома, из которого построена.
+   Граница: вызывающий обязан передать полный набор атомов; сведение хранилищ и promotion
+   по-прежнему решения TD/Owner, live embedding provider не проверялся.
 4. Провенанс: retrieval объясним ссылкой на источник и ревизию; правка curated memory не меняет
    историю Run. Slice 5 дал provenance рядом с капсулой
    (`memory/memory_retrieval.py`: `atom_provenance`, поле `provenance` в items и
