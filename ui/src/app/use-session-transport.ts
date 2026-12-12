@@ -375,7 +375,7 @@ export function useSessionTransport({
       initialLoadBoundaryRef.current = null;
       endSnapshotLoad(boundary);
     }
-    if (recovered !== null) {
+    if (recovered !== null && activeSnapshotBoundariesRef.current.length === 0) {
       // The merge above cannot express deletions the recovered snapshot
       // already reflected; a fresh reload reconciles both directions.
       void refreshMessagesRef.current?.();
@@ -476,8 +476,15 @@ export function useSessionTransport({
 
     if (parsedChatMessagesState !== null) {
       applyBufferedMessageEvents(options.snapshotBoundary ?? 0);
-      if (mergedRecovered) {
+      const otherLoadStillInFlight = activeSnapshotBoundariesRef.current.some(
+        (boundary) => boundary !== options.snapshotBoundary,
+      );
+      if (mergedRecovered && !otherLoadStillInFlight
+        && initialLoadBoundaryRef.current === null) {
         // Merge cannot express deletions; a fresh reload reconciles.
+        // Deferred while another load is in flight: that load merges the
+        // recovered snapshot and triggers the final reconciliation, so
+        // overlapping resyncs cannot recurse into a request stream.
         void refreshMessagesRef.current?.();
       }
     }
