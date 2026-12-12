@@ -983,3 +983,38 @@ def test_restored_batch_keeps_its_allowlist_and_generates_with_the_fresh_list() 
     assert gateway.dispatched == ["net_lookup:approved", "workspace_run"]
     assert result.error is None
     assert "workspace_run" not in seen[0]
+
+
+def test_real_pool_answers_the_retained_question_from_its_slots(tmp_path: Path) -> None:
+    """Codex P1: the blocked check is the pool's own scan, not a lambda.
+
+    ``prepare`` finds a retained stage by the ``operation-<sha256(principal)>-``
+    prefix in its slots; the read-only question must read the same place.
+    """
+    import hashlib
+    from types import SimpleNamespace
+
+    from core.rootless_staging import RootlessStagePool, StagingLimits
+    from shared.workspace_binding import WorkspaceUnavailable
+
+    pool = RootlessStagePool(SimpleNamespace(state_root=tmp_path), StagingLimits(4096, 32, 1))
+    slot = tmp_path / "slot-a"
+    slot.mkdir()
+    pool._slots = ((slot, (0, 0)),)  # noqa: SLF001 - the slots are the subject here
+    prefix = "operation-" + hashlib.sha256(b"alice").hexdigest() + "-"
+
+    assert pool.principal_blocked("alice") is False
+    assert pool.principal_blocked("bob") is False
+
+    (slot / (prefix + "retained")).mkdir()
+    assert pool.principal_blocked("alice") is True
+    assert pool.principal_blocked("bob") is False
+
+    closed_slot = tmp_path / "slot-closed"
+    closed_slot.mkdir(mode=0o000)
+    pool._slots = ((closed_slot, (0, 0)),)  # noqa: SLF001
+    try:
+        with pytest.raises(WorkspaceUnavailable, match="unreadable"):
+            pool.principal_blocked("alice")
+    finally:
+        closed_slot.chmod(0o700)
