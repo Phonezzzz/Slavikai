@@ -112,6 +112,11 @@ class ToolLoopContinuation:
     max_model_tokens: int | None = None
     capture_binding: CaptureBinding | None = None
     dispatch_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # Why the tools of THIS batch were hidden when it was generated. A refusal
+    # after resume answers from here, so it never explains the batch with a
+    # state that did not exist when the model saw the list (DOT P2 on #340).
+    # Empty means "not stored": the refusal stays generic.
+    hidden_tools: dict[str, tuple[str, str, bool]] = field(default_factory=dict)
 
 
 _UNAVAILABLE_REASONS = frozenset({"sandbox_execution_unavailable", "workspace_unavailable"})
@@ -185,6 +190,7 @@ class AgentToolLoop:
         caller passed, and a refusal stays generic.
         """
         reasons = dict(hidden_tools or {})
+        batch_reasons: dict[str, tuple[str, str, bool]] = {}
         if capture_binding is not None and not isinstance(capture_binding, CaptureBinding):
             raise ToolCaptureFault("workspace_capture_binding_invalid")
         if (
@@ -218,6 +224,8 @@ class AgentToolLoop:
             # batch uses the fresh list.
             restored_tools = continuation.tools
             allowed_tool_names = {tool.name for tool in continuation.tools}
+            # The restored batch answers from its own snapshot, not the fresh one.
+            batch_reasons = dict(continuation.hidden_tools)
         first_iteration = continuation.iteration if continuation is not None else 1
         maximum = (
             min(self.max_iterations, continuation.max_iterations)
@@ -433,7 +441,7 @@ class AgentToolLoop:
                             tool_call=tool_call,
                             allowed_tool_names=allowed_tool_names,
                             capture_binding=capture_binding,
-                            hidden_tools=reasons,
+                            hidden_tools=batch_reasons if resuming else reasons,
                         )
                 except (ApprovalRequired, UserAuthRequired) as exc:
                     exc.continuation = deepcopy(
@@ -454,6 +462,7 @@ class AgentToolLoop:
                             token_cap,
                             capture_binding,
                             dispatch_guard,
+                            batch_reasons,
                         )
                     )
                     raise
@@ -853,6 +862,7 @@ class AgentToolLoop:
                             0,
                             self.expires_at_monotonic,
                             dispatch_guard=dispatch_guard,
+                            hidden_tools=dict(hidden_tools),
                         )
                     )
                     raise

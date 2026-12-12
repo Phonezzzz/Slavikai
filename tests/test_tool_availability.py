@@ -985,6 +985,154 @@ def test_restored_batch_keeps_its_allowlist_and_generates_with_the_fresh_list() 
     assert "workspace_run" not in seen[0]
 
 
+def _resume_over_hidden_batch(
+    *,
+    stored: dict[str, tuple[str, str, bool]],
+    fresh: dict[str, tuple[str, str, bool]],
+    pending: str = "workspace_run",
+    second_call: bool = False,
+) -> object:
+    """Resume a batch over a backend that is unhealthy now.
+
+    ``continuation.tools`` is the list of the restored batch. The hidden tool is
+    not in it, so a restored call for that tool hits the refusal path.
+    """
+    from core.tool_gateway import ToolGateway as _Gateway
+    from core.tool_loop import AgentToolLoop as _Loop
+    from core.tool_loop import ToolLoopContinuation as _Continuation
+    from core.user_auth import UserAuthRequest as _UserAuth
+
+    registry = ToolRegistry()
+    registry.register(
+        "workspace_run",
+        _ok,
+        capability="exec",
+        availability=lambda: ToolAvailability.UNAVAILABLE,
+    )
+    registry.register("net_lookup", _ok, capability="read")
+    policy = RunPolicy(mode="auto", execution_target="sandbox")
+    fresh_catalog = registry.list_tool_specs(policy=policy)
+    assert "workspace_run" not in {spec.name for spec in fresh_catalog}
+
+    class _Brain(Brain):
+        supports_native_tools = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(
+            self,
+            messages: list[LLMMessage],
+            config: ModelConfig | None = None,
+            tools: list[object] | None = None,
+        ) -> LLMResult:
+            del messages, config, tools
+            self.calls += 1
+            # The restored batch does not generate; this is the next request.
+            if second_call and self.calls == 1:
+                return LLMResult(
+                    usage=LLMUsage(0, 0, 0),
+                    text="",
+                    tool_calls=[ToolCall(id="w2", name="workspace_run", arguments={})],
+                )
+            return LLMResult(usage=LLMUsage(0, 0, 0), text="done")
+
+    continuation = _Continuation(
+        history=[LLMMessage(role="user", content="go")],
+        executed=[],
+        pending_calls=[ToolCall(id="w1", name=pending, arguments={"path": "a.py"})],
+        approval=_UserAuth(
+            attempt_id="a1",
+            tool=pending,
+            page_id="p1",
+            url="https://example.test/",
+            title="login",
+            window_ready_monotonic=0.0,
+            session_id="s1",
+        ),
+        text="",
+        iteration=1,
+        max_iterations=3,
+        tools=fresh_catalog,
+        config=None,
+        hidden_tools=dict(stored),
+    )
+    return _Loop(max_iterations=3).run(
+        brain=_Brain(),
+        gateway=_Gateway(registry, run_policy=policy),
+        messages=[],
+        tools=fresh_catalog,
+        continuation=continuation,
+        hidden_tools=fresh,
+    )
+
+
+def test_a_resumed_batch_without_its_snapshot_stays_generic() -> None:
+    """No stored reason: do not explain the batch with a later state."""
+    result = _resume_over_hidden_batch(
+        stored={},
+        fresh={
+            "workspace_run": (
+                "sandbox_execution_unavailable",
+                "Среда деградировала после выдачи списка.",
+                False,
+            )
+        },
+    )
+
+    refusal = result.tool_calls[0].result
+    assert refusal.ok is False
+    assert "MODEL_TOOL_NOT_EXPOSED" in (refusal.error or "")
+    assert "деградировала" not in (refusal.error or "")
+    assert refusal.meta is None or "reason_code" not in refusal.meta
+
+
+def test_a_resumed_batch_answers_from_its_own_snapshot() -> None:
+    result = _resume_over_hidden_batch(
+        stored={
+            "workspace_run": (
+                "sandbox_execution_unverified",
+                "Проба при выдаче этого списка не дала ответа.",
+                False,
+            )
+        },
+        fresh={
+            "workspace_run": (
+                "sandbox_execution_unavailable",
+                "Среда деградировала после выдачи списка.",
+                False,
+            )
+        },
+    )
+
+    refusal = result.tool_calls[0].result
+    assert refusal.ok is False
+    assert refusal.meta["reason_code"] == "sandbox_execution_unverified"
+    assert "не дала ответа" in (refusal.error or "")
+
+
+def test_the_next_model_request_after_resume_uses_the_fresh_reasons() -> None:
+    result = _resume_over_hidden_batch(
+        stored={},
+        fresh={
+            "workspace_run": (
+                "sandbox_execution_unavailable",
+                "Среда недоступна на момент нового запроса.",
+                False,
+            )
+        },
+        pending="net_lookup",
+        second_call=True,
+    )
+
+    assert len(result.tool_calls) == 2
+    assert result.tool_calls[0].result.ok is True
+    fresh_refusal = result.tool_calls[-1].result
+    assert fresh_refusal.ok is False
+    assert fresh_refusal.meta["reason_code"] == "sandbox_execution_unavailable"
+    assert "на момент нового запроса" in (fresh_refusal.error or "")
+
+
 def test_real_pool_answers_the_retained_question_from_its_slots(tmp_path: Path) -> None:
     """Codex P1: the blocked check is the pool's own scan, not a lambda.
 
