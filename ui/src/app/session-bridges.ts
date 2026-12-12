@@ -36,4 +36,5 @@ export type SessionTransportBridge = {
     options: { applyDisplay: boolean; applyRuntime?: boolean },
   ) => { lane: MessageLane };
   clearConversationState: () => void;
+  abandonInitialLoad: () => void;
 };

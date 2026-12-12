@@ -64,6 +64,7 @@ const renderRepositoryActions = () => {
     applyLoadedConversation: vi.fn(),
     applySessionPayload: vi.fn(() => ({ lane: 'chat' as const })),
     clearConversationState: vi.fn(),
+    abandonInitialLoad: vi.fn(),
   };
   return renderHook(() =>
     useRepositoryActions({

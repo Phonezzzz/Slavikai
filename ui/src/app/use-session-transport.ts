@@ -329,6 +329,16 @@ export function useSessionTransport({
       });
   };
 
+  const abandonInitialLoad = () => {
+    // Initial load failed: close its snapshot boundary so later resync
+    // snapshots are not merged against a load that will never land.
+    if (initialLoadBoundaryRef.current !== null) {
+      endSnapshotLoad(initialLoadBoundaryRef.current);
+      initialLoadBoundaryRef.current = null;
+    }
+    recoveredMessagesRef.current = null;
+  };
+
   const clearConversationState = () => {
     bufferedMessageEventsRef.current = [];
     recoveredMessagesRef.current = null;
@@ -1003,6 +1013,7 @@ export function useSessionTransport({
       applyLoadedConversation,
       applySessionPayload,
       clearConversationState,
+      abandonInitialLoad,
     },
   };
 }

@@ -727,6 +727,7 @@ export function useSessionRuntimeController({
       if (!reconcileGuardRef.current.isCurrent(generation)) {
         return;
       }
+      transportRef.current?.abandonInitialLoad();
       const message = error instanceof Error ? error.message : 'Failed to load selected chat.';
       onStatusMessage(message);
     }
@@ -801,6 +802,7 @@ export function useSessionRuntimeController({
       if (!reconcileGuardRef.current.isCurrent(generation)) {
         return;
       }
+      transportRef.current?.abandonInitialLoad();
       const message = error instanceof Error ? error.message : 'Failed to create chat.';
       onStatusMessage(message);
     }
@@ -857,6 +859,7 @@ export function useSessionRuntimeController({
 
       onStatusMessage(null);
     } catch (error) {
+      transportRef.current?.abandonInitialLoad();
       const message = error instanceof Error ? error.message : 'Failed to delete chat.';
       onStatusMessage(message);
     } finally {

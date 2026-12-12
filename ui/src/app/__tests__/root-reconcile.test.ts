@@ -154,6 +154,7 @@ const createHarness = (restore: 'bootstrap' | 'create' | null = null, initialSta
     applyLoadedConversation: vi.fn(),
     applySessionPayload: vi.fn(() => ({ lane: 'chat' as const })),
     clearConversationState: vi.fn(),
+    abandonInitialLoad: vi.fn(),
   };
   const transportRef: MutableRefObject<SessionTransportBridge | null> = {
     current: transport,
