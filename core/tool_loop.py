@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -119,7 +120,48 @@ class ToolLoopContinuation:
     hidden_tools: dict[str, tuple[str, str, bool]] = field(default_factory=dict)
 
 
+_LOGGER = logging.getLogger("SlavikAI.ToolLoop")
+
 _UNAVAILABLE_REASONS = frozenset({"sandbox_execution_unavailable", "workspace_unavailable"})
+
+
+@dataclass(frozen=True)
+class GenerationRequestView:
+    """One provider request as the loop sends it (Muse-2 read-only seam).
+
+    ``messages`` and ``tools`` are copies: a hook may change them without
+    changing the request, and there is no way to change the run through this
+    view. ``tools`` is ``None`` when the iteration sends no list.
+    """
+
+    iteration: int
+    stream: bool
+    messages: tuple[LLMMessage, ...]
+    tools: tuple[ToolSpec, ...] | None = None
+
+
+def _notify_generation_request(
+    callback: Callable[[GenerationRequestView], None] | None,
+    *,
+    iteration: int,
+    stream: bool,
+    messages: Sequence[LLMMessage],
+    tools: Sequence[ToolSpec] | None,
+) -> None:
+    """Hand the iteration request to the observer; a hook fault changes nothing."""
+    if callback is None:
+        return
+    try:
+        callback(
+            GenerationRequestView(
+                iteration=iteration,
+                stream=stream,
+                messages=tuple(deepcopy(list(messages))),
+                tools=None if tools is None else tuple(deepcopy(list(tools))),
+            )
+        )
+    except Exception:  # noqa: BLE001 - the hook only observes
+        _LOGGER.warning("generation_request_hook_failed", exc_info=True)
 
 
 def _availability_lost(result: ToolResult) -> bool:
@@ -183,6 +225,7 @@ class AgentToolLoop:
         prompt_budget_chars: int | None = None,
         tool_specs_provider: Callable[[], list[ToolSpec] | ToolListSnapshot] | None = None,
         hidden_tools: Mapping[str, tuple[str, str, bool]] | None = None,
+        on_generation_request: Callable[[GenerationRequestView], None] | None = None,
     ) -> AgentToolLoopResult:
         """Run the loop.
 
@@ -300,6 +343,13 @@ class AgentToolLoop:
                                 budget_chars=prompt_budget_chars,
                             ),
                         )
+                    _notify_generation_request(
+                        on_generation_request,
+                        iteration=iteration,
+                        stream=False,
+                        messages=history,
+                        tools=tools,
+                    )
                     if model_usage is not None:
                         model_usage = model_usage.start_call()
                     if isinstance(brain, Brain):
@@ -594,6 +644,7 @@ class AgentToolLoop:
         on_before_generate: Callable[[PromptBudgetSample], None] | None = None,
         prompt_budget_chars: int | None = None,
         hidden_tools: Mapping[str, tuple[str, str, bool]] | None = None,
+        on_generation_request: Callable[[GenerationRequestView], None] | None = None,
     ) -> Generator[StreamEvent, None, AgentToolLoopResult]:
         hidden_tools = {**(hidden_tools or {})}
         history = list(messages)
@@ -641,6 +692,13 @@ class AgentToolLoop:
                         budget_chars=prompt_budget_chars,
                     ),
                 )
+            _notify_generation_request(
+                on_generation_request,
+                iteration=iteration,
+                stream=True,
+                messages=history,
+                tools=stream_tools,
+            )
             try:
                 if cancellation_token is None:
                     provider_events = brain.generate_stream_events(
