@@ -96,9 +96,8 @@ def test_registered_workspace_run_through_gateway_follows_the_engine(
     tmp_path: Path,
 ) -> None:
     """success -> real helper loss refusal -> success after a fresh pool."""
-    profile = _qualified_state()
+    profile, pool = _state_helper().qualify_run_with_pool()
     limits = WorkspaceLimits(1024, 65536, 50, 8)
-    pool = RootlessStagePool.open(profile, _staging_limits())
     parent = tmp_path / "managed"
     parent.mkdir(mode=0o700)
     workspace = ManagedWorkspace.create(parent, principal_id="e2e")

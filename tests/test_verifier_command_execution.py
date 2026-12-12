@@ -30,7 +30,6 @@ from core.rootless_podman import (
     PreparedCommandContainer,
     RootlessPodmanProfile,
 )
-from core.rootless_staging import RootlessStagePool, StagingLimits
 from core.workspace_python_execution import (
     RootlessCommandExecutor,
     RootlessPythonExecutor,
@@ -1022,9 +1021,8 @@ def _run_profile():
     reason="qualified verifier E2E needs a real rootless Podman state (opt-in)",
 )
 def test_qualified_command_executor_verifies_fixture_makefile(tmp_path):
-    profile = _run_profile()
+    profile, pool = qualified_e2e_state.qualify_run_with_pool()
     assert profile.command_revision is not None
-    pool = RootlessStagePool.open(profile, StagingLimits(16 * 1024 * 1024, 1024, 2))
     try:
         parent = tmp_path / "managed"
         parent.mkdir(mode=0o700)

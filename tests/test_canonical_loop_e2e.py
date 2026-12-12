@@ -50,7 +50,7 @@ from core.managed_workspace import ManagedWorkspace, WorkspaceAccess, WorkspaceL
 from core.mwv.models import StopReasonCode, VerificationStatus
 from core.response_preferences import ResponsePreferences
 from core.rootless_podman import RootlessPodmanProfile
-from core.rootless_staging import RootlessStagePool, StagingLimits
+from core.rootless_staging import RootlessStagePool
 from core.run_outcome import (
     Disposition,
     PostconditionCheck,
@@ -68,7 +68,6 @@ from llm.types import LLMResult, LLMUsage, ToolCall
 from shared.auto_models import AutoRunStatus
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from tests import qualified_e2e_state
-from tests.test_verifier_command_execution import _run_profile
 from tools.tool_registry import ToolRegistry
 from tools.workspace_tools import ReadFileTool, WriteFileTool, workspace_root_context
 
@@ -462,8 +461,7 @@ def test_e2e_preset_run_with_canonical_verifier_is_done(tmp_path, monkeypatch) -
     _check_result_file() is deliberately NOT called here: it would
     prove nothing about the runner.
     """
-    profile = _run_profile()
-    pool = RootlessStagePool.open(profile, StagingLimits(16 * 1024 * 1024, 1024, 2))
+    profile, pool = qualified_e2e_state.qualify_run_with_pool()
     try:
         workspace, registry = _build_verified_e2e(tmp_path)
         monkeypatch.chdir(workspace.root)
@@ -539,8 +537,7 @@ def test_e2e_preset_run_with_failing_canonical_verifier_is_failed_verifier(
     with FAILED_VERIFIER instead of completing. A canned-PASSED
     verifier double would pass this.
     """
-    profile = _run_profile()
-    pool = RootlessStagePool.open(profile, StagingLimits(16 * 1024 * 1024, 1024, 2))
+    profile, pool = qualified_e2e_state.qualify_run_with_pool()
     try:
         workspace, registry = _build_verified_e2e(tmp_path)
         monkeypatch.chdir(workspace.root)

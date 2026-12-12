@@ -112,6 +112,28 @@ def qualify_run(base: Path | None = None, *, run_id: str | None = None) -> Rootl
         raise
 
 
+STAGING_LIMITS = (16 * 1024 * 1024, 1024, 2)
+
+
+def qualify_run_with_pool(
+    base: Path | None = None, *, run_id: str | None = None
+) -> tuple[RootlessPodmanProfile, object]:
+    """A qualified run root plus its staging pool, or nothing at all.
+
+    A refused pool must not leave the run root on disk (DOT P2 on #330), so
+    this owns the root until the caller has both parts.
+    """
+    from core.rootless_staging import RootlessStagePool, StagingLimits
+
+    profile = qualify_run(base, run_id=run_id)
+    try:
+        pool = RootlessStagePool.open(profile, StagingLimits(*STAGING_LIMITS))
+    except BaseException:
+        release_run(profile.state_root)
+        raise
+    return profile, pool
+
+
 def cleanup_run_containers(root: Path) -> list[str]:
     """Remove this run's containers only; the root is private to the run."""
     argv = _run_argv(root)
@@ -139,11 +161,18 @@ def release_run(root: Path) -> None:
     """Drop this run's engine state; no other root is touched."""
     try:
         cleanup_run_containers(root)
-        shutil.rmtree(root)
-    except OSError:
-        # Restrictive modes inside image layers can need the user namespace.
-        subprocess.run(
-            _run_argv(root) + ["unshare", "rm", "-rf", "--", str(root)],
-            check=False,
-            timeout=300,
-        )
+    finally:
+        try:
+            shutil.rmtree(root)
+        except OSError:
+            # Restrictive modes inside image layers need the user namespace.
+            # A partially removed store cannot host the call, so fall back to
+            # the plain engine invocation and then to the run's own store.
+            attempts = (
+                ["/usr/bin/podman", "unshare", "rm", "-rf", "--", str(root)],
+                _run_argv(root) + ["unshare", "rm", "-rf", "--", str(root)],
+            )
+            for argv in attempts:
+                if not root.exists():
+                    return
+                subprocess.run(argv, check=False, timeout=300, capture_output=True)
