@@ -101,9 +101,12 @@ class SkillCandidateWriter:
             if _file_datetime(path) < cutoff:
                 _archive_candidate(path, archive_dir)
         candidates = sorted(self._candidates_dir.glob("*.md"), key=_file_mtime)
-        if len(candidates) <= self._max_candidates:
+        # Cleanup runs before the incoming write, so keep one slot free:
+        # otherwise the directory settles at max_candidates + 1.
+        keep = self._max_candidates - 1
+        if len(candidates) <= keep:
             return
-        overflow = len(candidates) - self._max_candidates
+        overflow = len(candidates) - keep
         for path in candidates[:overflow]:
             _archive_candidate(path, archive_dir)
 
@@ -115,13 +118,19 @@ class SkillCandidateWriter:
         for path in self._candidates_dir.glob("*.md"):
             if _read_fingerprint(path) != fingerprint:
                 continue
-            if (now - _file_datetime(path)).total_seconds() < self._cooldown_seconds:
-                self._recent_fingerprints[fingerprint] = now
+            file_time = _file_datetime(path)
+            if (now - file_time).total_seconds() < self._cooldown_seconds:
+                # Anchor to the file time: recording `now` would extend
+                # the cooldown on every check and block the candidate
+                # for as long as it keeps being suggested.
+                self._recent_fingerprints[fingerprint] = file_time
                 return True
         return False
 
 
 def sanitize_text(text: str, *, max_length: int = _MAX_TEXT_LENGTH) -> str:
+    if max_length < 0:
+        raise ValueError("max_length must be >= 0")
     cleaned = _URL_RE.sub("[redacted_url]", text)
     cleaned = _EMAIL_RE.sub("[redacted_email]", cleaned)
     cleaned = _LONG_NUMBER_RE.sub("[redacted_number]", cleaned)
@@ -132,6 +141,8 @@ def sanitize_text(text: str, *, max_length: int = _MAX_TEXT_LENGTH) -> str:
 
 
 def suggest_patterns(text: str, *, limit: int = 3) -> list[str]:
+    if limit <= 0:
+        return []
     tokens = re.findall(r"[A-Za-z0-9_-]{3,}", text.lower())
     filtered = [token for token in tokens if token not in _STOPWORDS]
     seen: list[str] = []
