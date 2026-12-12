@@ -226,14 +226,35 @@ export function useSessionTransport({
   const toolStreamActivityRef = useRef<ToolActivity[]>([]);
   const closedStreamIdsRef = useRef<string[]>([]);
   const currentStreamIdRef = useRef<string | null>(null);
-  // SSE message events are buffered so a snapshot that predates them
-  // (initial conversation load, send response, resync reload) cannot
-  // overwrite a final that already arrived live: buffered events are
-  // re-applied after every snapshot replacement, then cleared.
+  // SSE message events arriving while a snapshot load is in flight are
+  // buffered with a sequence number. Each load registers the sequence
+  // boundary at its fetch start; applying its snapshot re-applies only
+  // events after that boundary, so a fresh snapshot is never polluted by
+  // events it already reflects (e.g. an append whose removal was missed
+  // and recovered by the snapshot itself).
   type BufferedMessageEvent =
-    | { kind: 'append'; message: ChatMessage }
-    | { kind: 'removed'; messageIds: Set<string> };
+    | { seq: number; kind: 'append'; message: ChatMessage }
+    | { seq: number; kind: 'removed'; messageIds: Set<string> };
   const bufferedMessageEventsRef = useRef<BufferedMessageEvent[]>([]);
+  const messageEventSeqRef = useRef(0);
+  const activeSnapshotBoundariesRef = useRef<number[]>([]);
+  const initialLoadBoundaryRef = useRef<number | null>(null);
+  const beginSnapshotLoad = (): number => {
+    const boundary = messageEventSeqRef.current;
+    activeSnapshotBoundariesRef.current.push(boundary);
+    return boundary;
+  };
+  const endSnapshotLoad = (boundary: number) => {
+    const active = activeSnapshotBoundariesRef.current;
+    const index = active.indexOf(boundary);
+    if (index >= 0) {
+      active.splice(index, 1);
+    }
+    const retainAfter = active.length > 0 ? Math.min(...active) : messageEventSeqRef.current;
+    bufferedMessageEventsRef.current = bufferedMessageEventsRef.current.filter(
+      (event) => event.seq > retainAfter,
+    );
+  };
   const applyAppendedMessage = (appended: ChatMessage) => {
     setChatMessages((prev) => appendMessageIfAbsent(prev, appended));
     if (appended.role === 'user') {
@@ -262,22 +283,31 @@ export function useSessionTransport({
       return next;
     });
   };
-  const recordMessageEvent = (event: BufferedMessageEvent) => {
+  const recordMessageEvent = (
+    event:
+      | { kind: 'append'; message: ChatMessage }
+      | { kind: 'removed'; messageIds: Set<string> },
+  ) => {
+    if (activeSnapshotBoundariesRef.current.length === 0) {
+      return;
+    }
+    messageEventSeqRef.current += 1;
     const buffer = bufferedMessageEventsRef.current;
-    buffer.push(event);
+    buffer.push({ ...event, seq: messageEventSeqRef.current } as BufferedMessageEvent);
     if (buffer.length > 512) {
       buffer.splice(0, buffer.length - 512);
     }
   };
-  const applyBufferedMessageEvents = () => {
-    const buffered = bufferedMessageEventsRef.current.splice(0);
-    buffered.forEach((bufferedEvent) => {
-      if (bufferedEvent.kind === 'append') {
-        applyAppendedMessage(bufferedEvent.message);
-      } else {
-        applyRemovedMessages(bufferedEvent.messageIds);
-      }
-    });
+  const applyBufferedMessageEvents = (boundary = 0) => {
+    bufferedMessageEventsRef.current
+      .filter((event) => event.seq > boundary)
+      .forEach((bufferedEvent) => {
+        if (bufferedEvent.kind === 'append') {
+          applyAppendedMessage(bufferedEvent.message);
+        } else {
+          applyRemovedMessages(bufferedEvent.messageIds);
+        }
+      });
   };
 
   const clearConversationState = () => {
@@ -316,12 +346,17 @@ export function useSessionTransport({
       });
       return next;
     });
-    applyBufferedMessageEvents();
+    const boundary = initialLoadBoundaryRef.current;
+    applyBufferedMessageEvents(boundary ?? 0);
+    if (boundary !== null) {
+      initialLoadBoundaryRef.current = null;
+      endSnapshotLoad(boundary);
+    }
   };
 
   const applySessionPayload = (
     payload: unknown,
-    options: { applyDisplay: boolean; applyRuntime?: boolean },
+    options: { applyDisplay: boolean; applyRuntime?: boolean; snapshotBoundary?: number },
   ): { lane: MessageLane } => {
     const body = payload as {
       messages?: unknown;
@@ -393,7 +428,7 @@ export function useSessionTransport({
     });
 
     if (parsedChatMessagesState !== null) {
-      applyBufferedMessageEvents();
+      applyBufferedMessageEvents(options.snapshotBoundary ?? 0);
     }
     if (options.applyDisplay) {
       const displayDecision = parseDisplayDecision(body.display);
@@ -417,11 +452,13 @@ export function useSessionTransport({
     }
     const activeSessionId = selectedConversation;
     let cancelled = false;
+    initialLoadBoundaryRef.current = beginSnapshotLoad();
     let messagesRefreshChain: Promise<void> = Promise.resolve();
     const refreshMessagesSnapshot = (): Promise<void> => {
       // Serialize snapshot reloads so an older response cannot land after
       // a newer one.
       messagesRefreshChain = messagesRefreshChain.catch(() => undefined).then(async () => {
+        const boundary = beginSnapshotLoad();
         try {
         // Resync must recover a missed final, not only workflow state:
         // reload the persisted messages for this session.
@@ -449,15 +486,10 @@ export function useSessionTransport({
         const session = (sessionPayload as { session?: { messages?: unknown } }).session;
         applySessionPayload(
           { messages: session?.messages },
-          { applyDisplay: false, applyRuntime: false },
+          { applyDisplay: false, applyRuntime: false, snapshotBoundary: boundary },
         );
         } finally {
-          // A cancelled (previous-session) reload must not clear the
-          // buffer: it may already hold events of the new session. The
-          // effect cleanup owns discarding the old session buffer.
-          if (!cancelled) {
-            applyBufferedMessageEvents();
-          }
+          endSnapshotLoad(boundary);
         }
       });
       return messagesRefreshChain;
@@ -712,6 +744,10 @@ export function useSessionTransport({
     };
     return () => {
       cancelled = true;
+      if (initialLoadBoundaryRef.current !== null) {
+        endSnapshotLoad(initialLoadBoundaryRef.current);
+        initialLoadBoundaryRef.current = null;
+      }
       bufferedMessageEventsRef.current = [];
       chatEventSource.close();
       setChatStreamingState(null);
@@ -738,6 +774,7 @@ export function useSessionTransport({
       attachments: normalizedAttachments.length > 0 ? normalizedAttachments : undefined,
       web_search: payload.webSearch === true ? true : undefined,
     });
+    const snapshotBoundary = beginSnapshotLoad();
     try {
       const pendingSend = await prepareClientSend(
         selectedConversation, JSON.stringify([requestBody, payload.regenerateLast === true, payload.regenerationTargetId]),
@@ -762,7 +799,7 @@ export function useSessionTransport({
           );
         }
         markClientSendRegenerated(selectedConversation, pendingSend.key);
-        applySessionPayload(deletePayload, { applyDisplay: false });
+        applySessionPayload(deletePayload, { applyDisplay: false, snapshotBoundary });
       }
       const response = await fetch('/ui/api/chat/send', {
         method: 'POST',
@@ -795,7 +832,7 @@ export function useSessionTransport({
       setPendingUserMessage(null);
       setPendingSessionId(null);
       setChatStreamingState(null);
-      applySessionPayload(responsePayload, { applyDisplay: true });
+      applySessionPayload(responsePayload, { applyDisplay: true, snapshotBoundary });
       setToolStreamActivity([]);
       toolStreamActivityRef.current = [];
       await loadSessions();
@@ -815,6 +852,7 @@ export function useSessionTransport({
       onStatusMessage(message);
       return false;
     } finally {
+      endSnapshotLoad(snapshotBoundary);
       setPendingUserMessage(null);
       setPendingSessionId(null);
       setChatStreamingState(null);

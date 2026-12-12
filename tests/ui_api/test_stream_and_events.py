@@ -2559,3 +2559,41 @@ def test_ui_hub_append_cancelled_during_persist_still_publishes() -> None:
         assert _queued_types(queue).count("message.append") == 1
 
     asyncio.run(run())
+
+
+def test_ui_hub_coalescing_never_jumps_over_intermediate_events() -> None:
+    async def run() -> None:
+        hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        session_id = "coalesce-cursor-session"
+        queue = await hub.subscribe(session_id)
+
+        def delta(text: str, event_id: str) -> dict:
+            return {
+                "id": event_id,
+                "type": "chat.stream.delta",
+                "payload": {
+                    "session_id": session_id,
+                    "stream_id": "s-1",
+                    "delta": text,
+                    "mode": "append",
+                    "lane": "chat",
+                },
+            }
+
+        await hub.publish(session_id, delta("A", "delta-a"))
+        await hub.publish(
+            session_id,
+            {
+                "id": "tool-done",
+                "type": "chat.tool.completed",
+                "payload": {"session_id": session_id, "call_id": "c-1"},
+            },
+        )
+        await hub.publish(session_id, delta("B", "delta-b"))
+        queued = list(queue._queue)
+        # B must not merge into A ahead of the tool event with B's id:
+        # reconnecting after B would skip the tool event in replay.
+        assert [item["id"] for item in queued] == ["tool-done", "delta-b"]
+        assert queued[-1]["payload"]["delta"] == "B"
+
+    asyncio.run(run())

@@ -2290,24 +2290,23 @@ class UIHub:
         event: dict[str, JSONValue],
     ) -> bool:
         queue_items_raw = getattr(queue, "_queue", None)
-        if not isinstance(queue_items_raw, deque):
+        if not isinstance(queue_items_raw, deque) or not queue_items_raw:
             return False
         queue_items = cast(deque[dict[str, JSONValue]], queue_items_raw)
-        for idx in range(len(queue_items) - 1, -1, -1):
-            candidate = queue_items[idx]
-            if not isinstance(candidate, dict):
-                continue
-            if self._is_must_deliver_event(candidate):
-                # Terminal barrier: a delta queued before done/error/append
-                # must not absorb a delta produced after it; merging across
-                # the barrier would resurrect progress past the final.
-                return False
-            merged = self._merge_delta_event(candidate, event)
-            if merged is None:
-                continue
-            queue_items[idx] = merged
-            return True
-        return False
+        # Only merge into the last queued event. Merging across queued
+        # intermediate events would move the merged delta's (newest) id
+        # ahead of them in queue order: a reconnect with Last-Event-ID at
+        # the merged id would then skip those intermediates in replay.
+        # The terminal-barrier rule is subsumed: a must-deliver event at
+        # the tail is not a mergeable delta.
+        candidate = queue_items[-1]
+        if not isinstance(candidate, dict):
+            return False
+        merged = self._merge_delta_event(candidate, event)
+        if merged is None:
+            return False
+        queue_items[-1] = merged
+        return True
 
     def _merge_delta_event(
         self,
