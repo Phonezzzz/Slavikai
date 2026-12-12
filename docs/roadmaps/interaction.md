@@ -86,10 +86,19 @@ GUI, OS-level FS isolation самого демона, authority для scoped di
 
 ### E06 — modes, policy и UI
 
-**Факт.** Не реализовано. Объём: убрать runtime-разделение режимов после coverage parity,
-`Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как target,
-UI-словарь без архитектурных названий, отображение цели, intent, target, действия, approval,
-effects, verification, процессов, состояния browser/bridge, STOP и финала.
+**Факт.** Interaction-сторона презентации и словаря реализована: контракт переходов
+отдаёт производное представление режима как intent/target
+(ask→discuss/chat, plan→plan/chat, act→execute_plan/chat, auto→agent/chat,
+desktop→computer/computer), UI берёт среду из серверной презентации с fallback на
+старом payload, пользовательские сообщения переходов и статус агента — человеческие
+русские без архитектурных названий (тест-гард на токены). Runtime mode остаётся
+авторитетом; диспатч по mode не тронут. Seam-требование к Execution —
+`docs/refinement/interaction-e06-modes-seam.md`.
+
+**Осталось.** Убрать runtime-разделение режимов после coverage parity,
+`Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
+ортогональный target — Execution seam. Также открыты отображение цели, действия,
+approval, effects, verification, процессов, состояния browser/bridge, STOP и финала.
 
 **Владение.** Владелец — Interaction. Удаление runtime-концептов Act/Auto затрагивает ядро:
 исполнитель seam — Execution, контрактный ревьюер — Execution/TD.

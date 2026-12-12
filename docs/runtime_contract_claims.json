@@ -830,6 +830,19 @@
       "summary": "Interaction-side result delivery: terminal SSE events (message.append, messages.removed, chat.stream.done/error, decision.packet) are must-deliver under subscriber queue overflow (progress/snapshots are evicted first, otherwise the subscriber is marked out of sync and resync reloads messages and workflow); message append is idempotent by message_id; replay precedes fresh status/workflow snapshots and replay/live duplicates are suppressed by event id; delta coalescing does not merge across a terminal barrier and carries the newest event id; decision clear publishes an explicit cleared packet; the client applies message.append/messages.removed with dedup and suppresses progress from closed streams. NOT proven: end-to-end replay of the terminal outcome from RunState - the stable delivery ID (task_run_id+attempt+outcome revision) and the read-only K-7 RunState projection are an Execution seam that does not exist yet, so replay is bounded by the UIHub event buffer and the persisted message snapshot. Artifact identity/version/retention is also not covered."
     },
     {
+      "id": "ui.mode_presentation",
+      "scope": "ui",
+      "status": "partial",
+      "owner": "ui",
+      "version": 1,
+      "source": "docs/refinement/interaction-e06-modes-seam.md",
+      "verified_by": [
+        "tests/test_mode_transitions.py",
+        "ui/src/app/__tests__/composer-modes.test.tsx"
+      ],
+      "summary": "Mode transitions contract carries a derived intent/target presentation of the current runtime mode (ask=discuss/chat, plan=plan/chat, act=execute_plan/chat, auto=agent/chat, desktop=computer/computer) additively alongside current_mode/targets with unchanged machine reason_code values; the UI parses presentation additively with a mode-derived fallback for old payloads and takes the composer environment from the server presentation; user-facing transition messages and agent status messages use human Russian vocabulary without architectural mode names (guarded by test). NOT proven: runtime mode remains the authoritative dispatch key - removing runtime mode separation, Plan as workflow+approval artifact, Auto as policy/budget preset and Desktop as an orthogonal target are an Execution seam that does not exist yet; presentation does not change runtime semantics."
+    },
+    {
       "id": "config.model_web_search_roundtrip",
       "scope": "runtime",
       "status": "implemented",

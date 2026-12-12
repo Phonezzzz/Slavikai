@@ -165,7 +165,7 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
         if not confirm:
             return error_response(
                 status=409,
-                message="Для перехода plan->act нужен confirm=true.",
+                message="Для перехода к выполнению плана нужно подтверждение (confirm=true).",
                 error_type="invalid_request_error",
                 code="mode_confirm_required",
             )

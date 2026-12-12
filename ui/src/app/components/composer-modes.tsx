@@ -13,7 +13,7 @@ export function ComposerModes({ sessionId, mode, transitions, busy, decision = n
   const decisionBlocking = decision?.blocking === true
     && (decision.status === 'pending' || decision.status === 'executing');
   const disabled = !sessionId || busy || decisionBlocking || !transitions;
-  const environment = mode === 'desktop' ? 'computer' : 'chat';
+  const environment = transitions?.presentation.target ?? (mode === 'desktop' ? 'computer' : 'chat');
   const reason = (target: SessionMode) => transitions?.targets[target]?.message
     ?? transitions?.targets[target]?.reasonCode ?? undefined;
   return <div className="mb-2 flex flex-wrap items-center gap-2" aria-label="Способ работы">

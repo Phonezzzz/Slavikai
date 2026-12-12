@@ -6,6 +6,24 @@ import { extractErrorMessage, extractSessionIdFromPayload, parseUiDecision } fro
 import { saveLastSessionId } from './session-storage';
 import type { UiDecision } from './types';
 
+// Human labels for known agent (auto) run statuses; unknown statuses are
+// shown as-is rather than invented.
+const AGENT_STATUS_LABELS: Record<string, string> = {
+  idle: 'ожидание',
+  running: 'выполняется',
+  planning: 'планирование',
+  coding: 'написание кода',
+  merging: 'слияние изменений',
+  verifying: 'проверка результата',
+  waiting_approval: 'ожидает подтверждения',
+  completed: 'завершено',
+  failed_conflict: 'ошибка: конфликт изменений',
+  failed_verifier: 'ошибка: проверка не пройдена',
+  failed_worker: 'ошибка исполнителя',
+  failed_internal: 'внутренняя ошибка',
+  cancelled: 'отменено',
+};
+
 export type GitDecisionOutcome = {
   kind: 'success' | 'rejected' | 'failed';
   message: string;
@@ -175,13 +193,13 @@ export function useRepositoryActions({
         if (outputRaw && outputRaw.trim()) {
           onStatusMessage(outputRaw.trim());
         } else if (statusRaw) {
-          onStatusMessage(`Auto run: ${statusRaw}`);
+          onStatusMessage(`Агент: ${AGENT_STATUS_LABELS[statusRaw] ?? statusRaw}`);
         } else {
-          onStatusMessage('Auto run resumed.');
+          onStatusMessage('Работа агента продолжена.');
         }
       } else {
         onStatusMessage(
-          typeof payload.error === 'string' && payload.error.trim() ? payload.error : 'Auto run failed.',
+          typeof payload.error === 'string' && payload.error.trim() ? payload.error : 'Работа агента завершилась с ошибкой.',
         );
       }
       return;

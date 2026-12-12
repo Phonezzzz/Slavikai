@@ -62,3 +62,25 @@ it.each(['pending', 'executing', 'resolved'] as const)('honours a blocking %s de
     decision={decision} onChangeMode={vi.fn()} />);
   expect((screen.getByRole('button', { name: 'Агент' }) as HTMLButtonElement).disabled).toBe(status !== 'resolved');
 });
+
+it('takes the environment from the server presentation, not the raw mode', () => {
+  const rules = transitions('ask');
+  rules.presentation = { intent: 'computer', target: 'computer' };
+  render(<ComposerModes sessionId="C" mode="ask" transitions={rules} busy={false} onChangeMode={vi.fn()} />);
+  expect((screen.getByRole('combobox', { name: 'Рабочая среда' }) as HTMLSelectElement).value).toBe('computer');
+  expect((screen.getByRole('button', { name: 'План' }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it('parses presentation additively and falls back for old payloads', () => {
+  const targets = Object.fromEntries(SESSION_MODE_VALUES.map((value) => [value, {
+    allowed: true, reason_code: null, requires_confirm: false, message: null,
+  }]));
+  expect(parseModeTransitions({ current_mode: 'desktop', targets })?.presentation)
+    .toEqual({ intent: 'computer', target: 'computer' });
+  expect(parseModeTransitions({
+    current_mode: 'auto', presentation: { intent: 'agent', target: 'chat' }, targets,
+  })?.presentation).toEqual({ intent: 'agent', target: 'chat' });
+  expect(parseModeTransitions({
+    current_mode: 'plan', presentation: { intent: 'bogus', target: 'mars' }, targets,
+  })?.presentation).toEqual({ intent: 'plan', target: 'chat' });
+});

@@ -241,7 +241,7 @@ async def handle_ui_plan_approve(request: web.Request) -> web.Response:
     if mode != "plan":
         return error_response(
             status=409,
-            message="Approve доступен только в plan-режиме.",
+            message="Утвердить план можно только в режиме «План».",
             error_type="invalid_request_error",
             code="mode_not_plan",
         )
@@ -532,7 +532,7 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
     if plan.get("status") != "approved":
         return error_response(
             status=409,
-            message="Сначала approve план.",
+            message="Сначала утвердите план.",
             error_type="invalid_request_error",
             code="plan_not_approved",
         )
@@ -559,7 +559,7 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
                 message=(
                     act_message
                     if isinstance(act_message, str) and act_message.strip()
-                    else "Переход в act сейчас недоступен."
+                    else "Переход к выполнению плана сейчас недоступен."
                 ),
                 error_type="invalid_request_error",
                 code=act_reason if isinstance(act_reason, str) else "mode_transition_not_allowed",
@@ -617,7 +617,7 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             return decision_error
         response_payload: dict[str, JSONValue] = {
             "error": {
-                "message": "Switch to Act required before execution.",
+                "message": "Сначала перейдите к выполнению плана.",
                 "type": "invalid_request_error",
                 "code": "switch_to_act_required",
                 "trace_id": None,
@@ -649,7 +649,7 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
     if mode != "act":
         return error_response(
             status=409,
-            message="Выполнение возможно только в act-режиме.",
+            message="Выполнение возможно только в режиме «Выполнение плана».",
             error_type="invalid_request_error",
             code="mode_not_act",
         )
@@ -762,14 +762,14 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         if start_error == "plan_not_approved":
             return error_response(
                 status=409,
-                message="Сначала approve план.",
+                message="Сначала утвердите план.",
                 error_type="invalid_request_error",
                 code="plan_not_approved",
             )
         if start_error == "mode_mismatch":
             return error_response(
                 status=409,
-                message="Выполнение возможно только в act-режиме.",
+                message="Выполнение возможно только в режиме «Выполнение плана».",
                 error_type="invalid_request_error",
                 code="mode_not_act",
             )

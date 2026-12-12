@@ -86,3 +86,49 @@ def test_mode_transitions_mark_same_mode_as_already_active() -> None:
 
     assert contract["targets"]["plan"]["allowed"] is False
     assert contract["targets"]["plan"]["reason_code"] == "already_active"
+
+
+def test_mode_transitions_presentation_maps_every_mode() -> None:
+    expected = {
+        "ask": {"intent": "discuss", "target": "chat"},
+        "plan": {"intent": "plan", "target": "chat"},
+        "act": {"intent": "execute_plan", "target": "chat"},
+        "auto": {"intent": "agent", "target": "chat"},
+        "desktop": {"intent": "computer", "target": "computer"},
+    }
+    for mode, presentation in expected.items():
+        contract = build_mode_transitions(
+            current_mode=mode,
+            active_plan=None,
+            active_task=None,
+            auto_state=None,
+        )
+        assert contract["current_mode"] == mode
+        assert contract["presentation"] == presentation
+
+
+def test_mode_transitions_messages_use_human_vocabulary() -> None:
+    forbidden = ("act", "auto", "desktop", "workflow", "approved", "auto-run", "plan-")
+    scenarios = [
+        # (current_mode, active_plan, active_task, auto_state)
+        ("ask", None, None, None),
+        ("plan", {"status": "draft"}, None, None),
+        ("plan", {"status": "approved"}, {"status": "running"}, None),
+        ("act", None, {"status": "running"}, None),
+        ("auto", None, None, {"status": "planning"}),
+        ("desktop", None, None, None),
+    ]
+    for current_mode, active_plan, active_task, auto_state in scenarios:
+        contract = build_mode_transitions(
+            current_mode=current_mode,
+            active_plan=active_plan,
+            active_task=active_task,
+            auto_state=auto_state,
+        )
+        for target in contract["targets"].values():
+            message = target["message"]
+            if message is None:
+                continue
+            lowered = message.lower()
+            for token in forbidden:
+                assert token not in lowered, (current_mode, message)

@@ -6,6 +6,19 @@ from typing import Literal
 from shared.models import JSONValue
 
 SessionMode = Literal["ask", "plan", "act", "auto", "desktop"]
+ModeIntent = Literal["discuss", "plan", "execute_plan", "agent", "computer"]
+ModeTarget = Literal["chat", "computer"]
+
+# Derived presentation of the runtime mode (E06): the runtime mode stays
+# authoritative; intent/target are an additive, read-only projection for UI.
+_PRESENTATION: dict[SessionMode, tuple[ModeIntent, ModeTarget]] = {
+    "ask": ("discuss", "chat"),
+    "plan": ("plan", "chat"),
+    "act": ("execute_plan", "chat"),
+    "auto": ("agent", "chat"),
+    "desktop": ("computer", "computer"),
+}
+
 ReasonCode = Literal[
     "already_active",
     "mode_transition_not_allowed",
@@ -47,17 +60,20 @@ def _message_for(
     if reason_code == "already_active":
         return "Режим уже активен."
     if reason_code == "plan_not_approved":
-        return "Нужен approved план для перехода в act."
+        return "Сначала утвердите план, затем можно перейти к его выполнению."
     if reason_code == "auto_run_active":
-        return "Нельзя выйти из auto: auto-run ещё активен."
+        return "Нельзя выйти из режима «Агент»: работа агента ещё продолжается."
     if target_mode == "act":
-        return "В act можно перейти только из plan-режима."
+        return "К выполнению плана можно перейти только из режима «План»."
     if target_mode == "auto":
-        return "Нельзя перейти в auto при активном plan/act workflow."
+        return "Нельзя перейти в режим «Агент», пока план или его выполнение активны."
     if target_mode == "desktop":
-        return "Нельзя перейти в Desktop при активном plan/act/auto workflow."
+        return (
+            "Нельзя перейти в среду «Этот компьютер», пока активны план, "
+            "его выполнение или работа агента."
+        )
     if current_mode == "auto" and target_mode == "plan":
-        return "Переход auto->plan запрещён до завершения auto-run."
+        return "Нельзя перейти из режима «Агент» в режим «План», пока работа агента не завершена."
     return "Переход между режимами сейчас недоступен."
 
 
@@ -197,4 +213,9 @@ def build_mode_transitions(
             targets[target_mode] = _target_payload(allowed=True)
             continue
 
-    return {"current_mode": mode, "targets": targets}
+    intent, target = _PRESENTATION[mode]
+    return {
+        "current_mode": mode,
+        "presentation": {"intent": intent, "target": target},
+        "targets": targets,
+    }

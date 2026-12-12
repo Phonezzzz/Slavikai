@@ -8,6 +8,7 @@ import type {
   FolderSummary,
   MessageLane,
   MessageRuntimeMeta,
+  ModePresentation,
   ModeTransitionReasonCode,
   ModeTransitionsContract,
   MwvReportUi,
@@ -593,11 +594,37 @@ const isModeTransitionReasonCode = (value: unknown): value is ModeTransitionReas
   || value === 'plan_not_approved'
   || value === 'auto_run_active';
 
+const MODE_PRESENTATION_FALLBACK: Record<SessionMode, ModePresentation> = {
+  ask: { intent: 'discuss', target: 'chat' },
+  plan: { intent: 'plan', target: 'chat' },
+  act: { intent: 'execute_plan', target: 'chat' },
+  auto: { intent: 'agent', target: 'chat' },
+  desktop: { intent: 'computer', target: 'computer' },
+};
+
+// Server presentation is authoritative when present; an old payload without
+// it (or with unknown values) falls back to the mode-derived projection.
+const parseModePresentation = (value: unknown, mode: SessionMode): ModePresentation => {
+  if (value && typeof value === 'object') {
+    const candidate = value as { intent?: unknown; target?: unknown };
+    const intent = candidate.intent;
+    const target = candidate.target;
+    if (
+      (intent === 'discuss' || intent === 'plan' || intent === 'execute_plan'
+        || intent === 'agent' || intent === 'computer')
+      && (target === 'chat' || target === 'computer')
+    ) {
+      return { intent, target };
+    }
+  }
+  return MODE_PRESENTATION_FALLBACK[mode];
+};
+
 export const parseModeTransitions = (value: unknown): ModeTransitionsContract | null => {
   if (!value || typeof value !== 'object') {
     return null;
   }
-  const candidate = value as { current_mode?: unknown; targets?: unknown };
+  const candidate = value as { current_mode?: unknown; presentation?: unknown; targets?: unknown };
   const currentMode = parseSessionMode(candidate.current_mode);
   if (!candidate.targets || typeof candidate.targets !== 'object') {
     return null;
@@ -628,6 +655,7 @@ export const parseModeTransitions = (value: unknown): ModeTransitionsContract | 
   }
   return {
     currentMode,
+    presentation: parseModePresentation(candidate.presentation, currentMode),
     targets: parsedTargets,
   };
 };

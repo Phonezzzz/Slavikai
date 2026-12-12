@@ -142,8 +142,17 @@ export type ModeTransitionTarget = {
   message: string | null;
 };
 
+export type ModeIntent = 'discuss' | 'plan' | 'execute_plan' | 'agent' | 'computer';
+export type ModeTarget = 'chat' | 'computer';
+
+export type ModePresentation = {
+  intent: ModeIntent;
+  target: ModeTarget;
+};
+
 export type ModeTransitionsContract = {
   currentMode: SessionMode;
+  presentation: ModePresentation;
   targets: Record<SessionMode, ModeTransitionTarget>;
 };
 
