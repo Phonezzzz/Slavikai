@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 
@@ -23,10 +24,24 @@ _MULTI_SPACE = re.compile(r"\s+")
 _LOGGER = logging.getLogger("SlavikAI.ClaimExtractor")
 
 
+#: Bounds for LLM-produced claim fields. Extraction output feeds rating and
+#: (after approve) curated memory, so an unbounded summary/value or a
+#: non-slug stable_key from the model must not reach the aggregator.
+MAX_LLM_SUMMARY_CHARS = 500
+MAX_LLM_VALUE_JSON_CHARS = 4000
+MAX_LLM_VALUE_DEPTH = 8
+_DEFAULT_LLM_CONFIDENCE = 0.75
+_MAX_LLM_CONFIDENCE = 0.9
+
+
 @dataclass(frozen=True)
 class ExtractorConfig:
     enable_llm_enrichment: bool = False
     llm_max_claims_per_call: int = 6
+
+    def __post_init__(self) -> None:
+        if self.llm_max_claims_per_call < 0:
+            raise ValueError("llm_max_claims_per_call must be >= 0")
 
 
 class ClaimExtractor:
@@ -158,7 +173,13 @@ class ClaimExtractor:
         for item in parsed:
             if not isinstance(item, dict):
                 continue
-            claim = _claim_from_llm_item(item, payload=payload)
+            try:
+                claim = _claim_from_llm_item(item, payload=payload)
+            except ValueError as exc:
+                # One malformed model item must not lose the rest of the
+                # extraction (or the deterministic claims merged later).
+                _LOGGER.warning("llm_claim_item_invalid: %s", exc)
+                continue
             if claim is not None:
                 claims.append(claim)
         return claims
@@ -261,9 +282,13 @@ def _normalize_text(value: str) -> str:
 
 
 def _dedupe_claims(claims: list[Claim]) -> list[Claim]:
+    # First claim per stable_key wins: deterministic claims are merged
+    # before LLM enrichment, and within one LLM answer the first mention
+    # is the model's primary claim. Last-wins would let a repeated key
+    # silently replace value/confidence with a later restatement.
     deduped: dict[str, Claim] = {}
     for claim in claims:
-        deduped[claim.stable_key] = claim
+        deduped.setdefault(claim.stable_key, claim)
     return list(deduped.values())
 
 
@@ -316,12 +341,20 @@ def _claim_from_llm_item(
     if not summary_text:
         return None
 
+    if len(summary_text) > MAX_LLM_SUMMARY_CHARS:
+        return None
+    if len(json.dumps(value_json, ensure_ascii=False)) > MAX_LLM_VALUE_JSON_CHARS:
+        return None
+
     raw_stable_key = item.get("stable_key")
-    stable_key = raw_stable_key.strip() if isinstance(raw_stable_key, str) else ""
-    if not stable_key:
-        stable_key = _normalize_stable_key(claim_type, summary_text)
-    elif not stable_key.startswith(f"{claim_type.value}:"):
-        stable_key = _normalize_stable_key(claim_type, stable_key)
+    stable_key_hint = raw_stable_key.strip() if isinstance(raw_stable_key, str) else ""
+    prefix = f"{claim_type.value}:"
+    if stable_key_hint.startswith(prefix):
+        stable_key_hint = stable_key_hint[len(prefix) :]
+    # Always slug-normalize: a model-supplied key with spaces, uppercase or
+    # punctuation would otherwise become a distinct atom identity that
+    # deterministic extraction can never reproduce or conflict with.
+    stable_key = _normalize_stable_key(claim_type, stable_key_hint or summary_text)
 
     confidence = _parse_llm_confidence(item.get("confidence"))
     return _build_claim(
@@ -337,19 +370,26 @@ def _claim_from_llm_item(
 
 def _parse_llm_confidence(raw: object) -> float:
     if isinstance(raw, bool):
-        return 0.75
-    if isinstance(raw, int | float):
-        return min(0.9, max(0.0, float(raw)))
-    return 0.75
+        return _DEFAULT_LLM_CONFIDENCE
+    if isinstance(raw, int | float) and math.isfinite(raw):
+        return min(_MAX_LLM_CONFIDENCE, max(0.0, float(raw)))
+    # Missing, non-numeric or non-finite (JSON NaN/Infinity, which
+    # json.loads accepts) confidence is unknown, not a crash in Claim
+    # validation and not maximal confidence.
+    return _DEFAULT_LLM_CONFIDENCE
 
 
-def _json_value_or_none(value: object) -> JSONValue | None:
+def _json_value_or_none(value: object, *, depth: int = 0) -> JSONValue | None:
+    if depth > MAX_LLM_VALUE_DEPTH:
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if value is None or isinstance(value, str | bytes | int | float | bool):
         return value
     if isinstance(value, list | tuple):
         items: list[JSONValue] = []
         for item in value:
-            parsed = _json_value_or_none(item)
+            parsed = _json_value_or_none(item, depth=depth + 1)
             if parsed is None and item is not None:
                 return None
             items.append(parsed)
@@ -359,7 +399,7 @@ def _json_value_or_none(value: object) -> JSONValue | None:
         for key, item in value.items():
             if not isinstance(key, str):
                 return None
-            parsed = _json_value_or_none(item)
+            parsed = _json_value_or_none(item, depth=depth + 1)
             if parsed is None and item is not None:
                 return None
             obj[key] = parsed

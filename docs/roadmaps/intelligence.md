@@ -113,6 +113,12 @@ stale/unknown явными фактами, обязательное содерж
 - учёт `fresh = max(0, input − cacheRead)`;
 - checkpoint/resume семантика при сжатии;
 - extraction → rating → promotion как отдельный путь, а не побочный эффект сжатия;
+  Slice 15 укрепил выход extraction перед rating/promotion: LLM-claims всегда
+  slug-нормализуют stable_key, NaN/Infinity confidence не роняет extraction,
+  summary/value ограничены по размеру и глубине, дубли stable_key — first-wins
+  (детерминированные claims не перекрываются повторным LLM-упоминанием),
+  один битый LLM-item не теряет остальные. Promotion authority по-прежнему
+  `B-2026-09-24-02`, автозаписи в curated memory нет;
 - постепенная интеграция, а не одномоментная замена истории.
 
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):

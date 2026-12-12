@@ -119,3 +119,63 @@ def test_claim_extractor_invalid_llm_json_keeps_deterministic_fallback() -> None
 
     assert [claim.stable_key for claim in claims] == ["fact:my_laptop_hostname_is_alpha"]
     assert brain.calls == 1
+
+
+def _llm_extractor(text: str) -> ClaimExtractor:
+    return ClaimExtractor(
+        ExtractorConfig(enable_llm_enrichment=True),
+        brain=JsonBrain(text),
+    )
+
+
+def test_llm_nan_confidence_does_not_crash_extraction() -> None:
+    extractor = _llm_extractor(
+        '[{"claim_type":"ENVIRONMENT","stable_key":"environment:editor",'
+        '"value_json":{"value":"neovim"},"summary_text":"editor","confidence":NaN}]'
+    )
+    claims = extractor.extract(_payload("remember i use neovim"))
+    editor = [c for c in claims if c.stable_key == "environment:editor"]
+    assert len(editor) == 1
+    assert editor[0].confidence == 0.75
+
+
+def test_llm_stable_key_is_slug_normalized() -> None:
+    extractor = _llm_extractor(
+        '[{"claim_type":"ENVIRONMENT","stable_key":"environment:My Editor!!",'
+        '"value_json":{"value":"neovim"},"summary_text":"editor","confidence":0.8}]'
+    )
+    claims = extractor.extract(_payload("remember i use neovim"))
+    assert "environment:my_editor" in {claim.stable_key for claim in claims}
+
+
+def test_llm_oversized_summary_and_value_are_rejected() -> None:
+    long_summary = "x" * 501
+    extractor = _llm_extractor(
+        '[{"claim_type":"FACT","stable_key":"fact:a","value_json":{"text":"a"},'
+        f'"summary_text":"{long_summary}","confidence":0.8}},'
+        '{"claim_type":"FACT","stable_key":"fact:b",'
+        f'"value_json":{{"text":"{"y" * 4001}"}},"summary_text":"b","confidence":0.8}}]'
+    )
+    claims = extractor.extract(_payload("remember something"))
+    # Only the deterministic fallback survives; both LLM items are rejected.
+    assert [claim.stable_key for claim in claims] == ["fact:something"]
+
+
+def test_llm_duplicate_stable_key_first_wins() -> None:
+    extractor = _llm_extractor(
+        '[{"claim_type":"ENVIRONMENT","stable_key":"environment:editor",'
+        '"value_json":{"value":"neovim"},"summary_text":"editor","confidence":0.8},'
+        '{"claim_type":"ENVIRONMENT","stable_key":"environment:editor",'
+        '"value_json":{"value":"emacs"},"summary_text":"editor","confidence":0.9}]'
+    )
+    claims = extractor.extract(_payload("remember i use neovim"))
+    editor = [c for c in claims if c.stable_key == "environment:editor"]
+    assert len(editor) == 1
+    assert editor[0].value_json == {"value": "neovim"}
+
+
+def test_extractor_config_rejects_negative_llm_cap() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="llm_max_claims_per_call"):
+        ExtractorConfig(llm_max_claims_per_call=-1)
