@@ -97,3 +97,32 @@ def test_sample_requires_route_identity() -> None:
         UsageSample("", "m", None)
     with pytest.raises(ValueError):
         UsageSample("p", " ", None)
+
+
+def test_mixed_semantics_cache_counters_are_not_summed() -> None:
+    """Регрессия Codex P2 PR #341: cache разных shape'ов не складывается."""
+    other = LLMUsage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        cache_read_tokens=50,
+        cache_write_tokens=5,
+        cache_accounting=None,
+    )
+    report = aggregate_usage(
+        [
+            UsageSample("openrouter", "m", _usage(100, 10, cache_read=50)),
+            UsageSample("openrouter", "m", other),
+        ]
+    )
+    route = report.routes[0]
+    assert route.cache_read_tokens is None
+    assert route.cache_write_tokens is None
+
+
+def test_cache_read_above_prompt_gives_no_ratio() -> None:
+    """Регрессия Codex P2 PR #341: ratio не публикуется вне [0, 1]."""
+    report = aggregate_usage([UsageSample("deepseek", "chat", _usage(100, 10, cache_read=150))])
+    route = report.routes[0]
+    assert route.cache_hit_ratio is None
+    assert route.fresh_prompt_tokens == 0

@@ -105,6 +105,7 @@ def aggregate_usage(samples: Iterable[UsageSample]) -> UsageReport:
         unknown_calls = len(route_samples) - len(reported)
 
         semantics = {usage.cache_accounting for usage in reported}
+        mixed_semantics = len(semantics) > 1
         accounting: CacheAccounting | None = semantics.pop() if len(semantics) == 1 else None
         if not reported:
             accounting = None
@@ -112,7 +113,9 @@ def aggregate_usage(samples: Iterable[UsageSample]) -> UsageReport:
         # Итоги маршрута известны, только если reported usage есть у
         # каждого вызова: частичная сумма при unknown-вызовах занижала
         # бы расход маршрута.
-        if unknown_calls:
+        if unknown_calls or mixed_semantics:
+            # Смешанная семантика учёта: cache-счётчики разных shape'ов
+            # складывать нельзя (как sum_reported_usage Slice 3).
             cache_read = None
             cache_write = None
             fresh = None
@@ -126,7 +129,8 @@ def aggregate_usage(samples: Iterable[UsageSample]) -> UsageReport:
         if (
             accounting == "subset_of_prompt"
             and cache_read is not None
-            and prompt_total > 0
+            and 0 < prompt_total
+            and cache_read <= prompt_total
             and unknown_calls == 0
         ):
             ratio = cache_read / prompt_total
