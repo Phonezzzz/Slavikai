@@ -100,3 +100,16 @@ it('ignores stale chat permissions when the mode already switched to computer', 
   expect((screen.getByRole('combobox', { name: 'Рабочая среда' }) as HTMLSelectElement).value).toBe('computer');
   expect((screen.getByRole('combobox', { name: 'Рабочая среда' }) as HTMLSelectElement).disabled).toBe(true);
 });
+
+it('recovers controls when the fresh mode+transitions snapshot arrives', () => {
+  const change = vi.fn(async () => {});
+  const { rerender } = render(<ComposerModes sessionId="C" mode="desktop" transitions={transitions('ask')} busy={false} onChangeMode={change} />);
+  expect((screen.getByRole('combobox', { name: 'Рабочая среда' }) as HTMLSelectElement).disabled).toBe(true);
+  // session.workflow now delivers mode and matching transitions together.
+  rerender(<ComposerModes sessionId="C" mode="desktop" transitions={transitions('desktop')} busy={false} onChangeMode={change} />);
+  const select = screen.getByRole('combobox', { name: 'Рабочая среда' }) as HTMLSelectElement;
+  expect(select.disabled).toBe(false);
+  expect(select.value).toBe('computer');
+  fireEvent.change(select, { target: { value: 'chat' } });
+  expect(change.mock.calls).toEqual([['ask']]);
+});
