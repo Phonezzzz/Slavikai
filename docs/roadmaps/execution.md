@@ -45,9 +45,14 @@ process consumers не квалифицированы; узкий verifier бе�
   общем health; тесты по трём finding'ам DOT P2 (retained, две последовательные паузы,
   восстановленный batch).
 
+**Проверка публикации и dispatch, не приёмка вызова.** `tests/test_tool_qualification_integration.py`
+доказывает на одном управляемом backend'е: успешный вызов → потеря health даёт точный
+`reason_code` с `execution_started=False` без обращения к backend'у → успешный вызов после
+восстановления; отдельно — что один staging-факт делает недоступным и command-verifier.
+Это проверка механизма, а не E2E-приёмка на реальном engine.
+
 **Остаток.** E2E-приёмка на реальном engine (opt-in, требует квалифицированной среды) и
-generic process backend — зависит от E04-T03/TD. Health-контракт tool-пути и
-command-verifier'а закреплён тестом `tests/test_tool_qualification_integration.py`.
+generic process backend — зависит от E04-T03/TD.
 
 **Пакет.** `docs/refinement/E04-T04.md`.
 

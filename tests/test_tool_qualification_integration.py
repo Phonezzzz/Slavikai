@@ -107,6 +107,12 @@ def test_one_agent_follows_healthy_lost_restored(tmp_path: Path) -> None:
 
     assert "workspace_run" in _published(agent)
 
+    # 1. Healthy: the call runs through the same backend object.
+    first = _call_workspace_run(backend, tmp_path)
+    assert first.ok is True, first.error
+    assert len(backend.executed) == 1
+
+    # 2. Lost: the list hides it and the same call is refused before a process.
     backend.health = ToolAvailability.UNAVAILABLE
     published = _published(agent)
     assert "workspace_run" not in published
@@ -119,13 +125,14 @@ def test_one_agent_follows_healthy_lost_restored(tmp_path: Path) -> None:
     assert refused.ok is False
     assert refused.meta["reason_code"] == SandboxExecutionReason.UNAVAILABLE.value
     assert refused.meta["execution_started"] is False
-    assert backend.executed == []
+    assert len(backend.executed) == 1, "a refused call must not reach the backend"
 
+    # 3. Restored: published again and the same call runs.
     backend.health = ToolAvailability.AVAILABLE
     assert "workspace_run" in _published(agent)
-    ran = _call_workspace_run(backend, tmp_path)
-    assert ran.ok is True, ran.error
-    assert backend.executed != []
+    again = _call_workspace_run(backend, tmp_path)
+    assert again.ok is True, again.error
+    assert len(backend.executed) == 2
 
 
 def test_a_dead_staging_helper_hides_the_tool_and_the_verifier_refuses(
