@@ -51,7 +51,7 @@ from llm.cancellation import cancellation_requested
 from llm.types import ModelConfig, ToolSpec
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from tools.postcondition_readers import make_user_postcondition_reader
-from tools.tool_registry import ToolRegistry
+from tools.tool_registry import ToolListSnapshot, ToolRegistry
 
 _T = TypeVar("_T")
 
@@ -564,8 +564,17 @@ class DesktopRuntime:
             snapshot = snapshot_method(policy=gateway.run_policy)
             tool_specs_raw = snapshot.specs
             hidden_tools = dict(snapshot.hidden)
+
+            # The auto path re-reads the list when a call proves the backend is
+            # gone; the desktop path does the same, so the next model request
+            # gets fresh reasons instead of the ones from run start (DOT on
+            # #343). One pass still means one probe.
+            def tool_specs_provider() -> ToolListSnapshot:
+                snapshot_result: ToolListSnapshot = snapshot_method(policy=gateway.run_policy)
+                return snapshot_result
         else:
             tool_specs_raw = list_specs(policy=gateway.run_policy)
+            tool_specs_provider = None  # type: ignore[assignment]
         tool_specs: list[ToolSpec] = [item for item in tool_specs_raw if isinstance(item, ToolSpec)]
 
         gate_errors: list[str] = []
@@ -602,6 +611,7 @@ class DesktopRuntime:
                 final_gate=_final_gate,
                 continuation=continuation,
                 hidden_tools=hidden_tools,
+                tool_specs_provider=tool_specs_provider,
             )
         except (ApprovalRequired, UserAuthRequired) as exc:
             if exc.continuation is None:

@@ -643,7 +643,73 @@ def test_the_desktop_path_reports_the_same_hidden_reason_as_the_auto_path(
     assert refusal.meta["reason_code"] == "sandbox_execution_unavailable"
     assert refusal.meta["execution_started"] is False
     assert "TOOL_UNAVAILABLE" in (refusal.error or "")
-    assert len(probes) == 1
+    # One probe for the start list and one for the list re-read after the call
+    # proved the backend is gone: one reading per pass, never two.
+    assert len(probes) == 2
+
+
+def test_a_run_lost_mid_flight_explains_the_next_request_with_a_fresh_reason(
+    tmp_path: Path,
+) -> None:
+    """DOT on #343: the desktop run must not carry the start reasons forever."""
+    from shared.tool_availability import ToolAvailability
+
+    health = {"state": ToolAvailability.AVAILABLE}
+    probes: list[str] = []
+
+    def probe() -> ToolAvailability:
+        probes.append("probe")
+        return health["state"]
+
+    registry = _desktop_registry(tmp_path)
+    registry.register(
+        "desktop_hidden",
+        lambda _request: ToolResult.success({}),
+        capability="read",
+        execution_targets={"desktop"},
+        availability=probe,
+        unavailable_detail=lambda availability: (
+            "sandbox_execution_unavailable",
+            f"Проба при выдаче списка: {availability.value}.",
+            False,
+        ),
+    )
+
+    def lose_backend(_request: ToolRequest) -> ToolResult:
+        health["state"] = ToolAvailability.UNAVAILABLE
+        return ToolResult.failure(
+            "isolated execution is unavailable",
+            meta={"reason_code": "sandbox_execution_unavailable", "execution_started": False},
+        )
+
+    registry.register(
+        "desktop_probe",
+        lose_backend,
+        capability="read",
+        execution_targets={"desktop"},
+    )
+
+    brain = ScriptedBrain(
+        [
+            LLMResult(text="probe", tool_calls=[ToolCall("p1", "desktop_probe", {})]),
+            LLMResult(text="call", tool_calls=[ToolCall("h1", "desktop_hidden", {})]),
+            LLMResult(text="completed"),
+        ]
+    )
+    runtime = DesktopRuntime(DesktopParent(brain, registry))
+    outcome = runtime.run(
+        "Lose the backend mid-run",
+        postcondition_reader=DesktopPostconditionReader(_t02_security(tmp_path)),
+    )
+
+    refusal = outcome.loop_result.tool_calls[-1].result
+    assert refusal.ok is False
+    assert "TOOL_UNAVAILABLE" in (refusal.error or "")
+    assert refusal.meta["reason_code"] == "sandbox_execution_unavailable"
+    assert "при выдаче списка" in (refusal.error or "")
+    # One reading per pass: the start list, the re-read after the proven loss,
+    # and the re-read requested by the typed refusal itself.
+    assert len(probes) == 3
 
 
 def test_the_desktop_path_names_the_user_setting_as_the_reason(tmp_path: Path) -> None:

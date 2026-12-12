@@ -191,6 +191,7 @@ class AgentToolLoop:
         """
         reasons = dict(hidden_tools or {})
         batch_reasons: dict[str, tuple[str, str, bool]] = {}
+        refreshed_allowed: set[str] | None = None
         if capture_binding is not None and not isinstance(capture_binding, CaptureBinding):
             raise ToolCaptureFault("workspace_capture_binding_invalid")
         if (
@@ -258,6 +259,11 @@ class AgentToolLoop:
             )
             if expired is not None:
                 return expired
+            if refreshed_allowed is not None:
+                # The list re-read after a proven loss governs the next model
+                # request; the batch that proved it already used the old one.
+                allowed_tool_names = refreshed_allowed
+                refreshed_allowed = None
             resuming = continuation is not None and iteration == first_iteration
             dispatch_guard = current_guard
             if resuming and continuation is not None and continuation.dispatch_guard is not None:
@@ -503,10 +509,12 @@ class AgentToolLoop:
                 if tool_specs_provider is not None and _availability_lost(tool_result):
                     # E04-T04: a proven runtime loss re-qualifies the list for
                     # the next model request instead of advertising a tool that
-                    # just refused to execute. The allowlist stays as it was for
-                    # the batch the model already emitted: the remaining calls
-                    # of this response were generated against it and stay
-                    # fail-closed at the gateway and in the handler.
+                    # just refused to execute. The batch the model already
+                    # emitted keeps its allowlist: its remaining calls stay
+                    # fail-closed at the gateway and in the handler. The fresh
+                    # allowlist takes over at the next model request, so a tool
+                    # that is gone now answers with its typed reason instead of
+                    # reaching the handler.
                     refreshed = tool_specs_provider()
                     if isinstance(refreshed, ToolListSnapshot):
                         tools = refreshed.specs
@@ -514,6 +522,7 @@ class AgentToolLoop:
                     else:
                         tools = refreshed
                         reasons = {}
+                    refreshed_allowed = {tool.name for tool in tools}
                 history.append(
                     LLMMessage(
                         role="tool",
