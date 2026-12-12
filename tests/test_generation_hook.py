@@ -184,24 +184,38 @@ def test_the_hook_sees_the_adapter_input_not_the_provider_body(streaming: bool) 
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_mutating_the_view_does_not_change_the_request(streaming: bool) -> None:
+    """The view holds copies, including the nested mutable parts."""
     registry = _registry()
     brain = (
         _StreamBrain([LLMResult(text="done")])
         if streaming
         else _SyncBrain([LLMResult(text="done")])
     )
+    history = [
+        LLMMessage(role="user", content="go"),
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=[{"id": "call-1", "name": "lookup", "arguments": {"q": "x"}}],
+        ),
+    ]
+    reached = {"message": False, "schema": False}
 
     def mutate(view: GenerationRequestView) -> None:
-        view.messages[0].content = "hijacked"
-        if view.tools:
-            view.tools[0].parameters_schema["injected"] = True
-            view.tools[0].name = "hijacked"
+        # ``LLMMessage`` is frozen, so the nested list is the mutable part a
+        # caller can reach; a shallow copy would leak this change.
+        view.messages[1].tool_calls[0]["id"] = "hijacked"
+        reached["message"] = view.messages[1].tool_calls[0]["id"] == "hijacked"
+        assert view.tools is not None
+        # ``ToolSpec`` is frozen too; its schema dict is the reachable part.
+        view.tools[0].parameters_schema["injected"] = True
+        reached["schema"] = "injected" in view.tools[0].parameters_schema
 
     loop = AgentToolLoop(max_iterations=2)
     kwargs = {
         "brain": brain,
         "gateway": ToolGateway(registry),
-        "messages": [LLMMessage(role="user", content="go")],
+        "messages": history,
         "tools": _tools(registry),
         "on_generation_request": mutate,
     }
@@ -210,8 +224,13 @@ def test_mutating_the_view_does_not_change_the_request(streaming: bool) -> None:
     else:
         loop.run(**kwargs)
 
+    # The hook really changed its copies; that is what makes the check below
+    # meaningful.
+    assert reached == {"message": True, "schema": True}
+
     provider_messages, provider_tools = brain.seen[0]
-    assert [message.content for message in provider_messages] == ["go"]
+    assert provider_messages[1].tool_calls[0]["id"] == "call-1"
+    assert provider_messages[0].content == "go"
     assert provider_tools is not None
     assert provider_tools[0].name == "lookup"
     assert "injected" not in provider_tools[0].parameters_schema
