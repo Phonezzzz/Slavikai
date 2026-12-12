@@ -2378,9 +2378,13 @@ class RunCodeTool:
         timeout: int = RUN_CODE_DEFAULT_TIMEOUT_SECONDS,
         *,
         backend: ComputerBackend | None = None,
+        principal_id: str | None = None,
     ) -> None:
         self.timeout = timeout
         self.backend = backend
+        # The principal whose retained stage would block this run. It comes from
+        # the caller, like the scoped binding: the model cannot set it.
+        self.principal_id = principal_id
 
     def handle(self, request: ToolRequest) -> ToolResult:
         not_started: dict[str, JSONValue] = {"execution_started": False}
@@ -2412,12 +2416,31 @@ class RunCodeTool:
                 # proven environment loss. A failed probe is UNKNOWN: no
                 # execution, no loss signal. A healthy backend without a
                 # scoped binding is a caller/policy fact.
-                from core.computer_backend import python_execution_availability
+                #
+                # The probe and the principal-stage question come from one
+                # reading (DOT P2 on #342): a busy stage is not a lost
+                # environment, and asking the pool again here would explain
+                # this refusal with a different moment than the probe's.
+                from core.computer_backend import python_execution_reading
 
-                availability = python_execution_availability(self.backend)
-                if availability is ToolAvailability.UNAVAILABLE:
+                reading = python_execution_reading(self.backend, principal_id=self.principal_id)
+                if reading.principal_stage_busy:
+                    # A retained stage refuses the next run of the same
+                    # principal, so a healthy environment does not make this
+                    # call executable; the operator must reconcile that stage.
+                    return ToolResult.failure(
+                        "Запуск заблокирован: у principal уже есть активный или удержанный "
+                        "stage; требуется проверка среды перед новым запуском.",
+                        meta={
+                            "reason_code": "workspace_principal_stage_busy",
+                            "execution_started": False,
+                            "execution_review_required": True,
+                        },
+                    )
+                if reading.availability is ToolAvailability.UNAVAILABLE:
+                    # The stage is free, so the environment itself is the fact.
                     return sandbox_execution_failure()
-                if availability is not ToolAvailability.AVAILABLE:
+                if reading.availability is not ToolAvailability.AVAILABLE:
                     return ToolResult.failure(
                         "Состояние изолированной среды не подтверждено.",
                         meta={

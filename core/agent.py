@@ -693,7 +693,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         )
         register_tool(
             "workspace_run",
-            RunCodeTool(backend=self._python_backend),
+            RunCodeTool(backend=self._python_backend, principal_id=self.user_id),
             enabled=self.tools_enabled.get("workspace_run", True),
             capability="exec",
             risk_classes=["execute"],

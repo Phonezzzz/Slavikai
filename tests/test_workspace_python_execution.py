@@ -1662,3 +1662,108 @@ def test_the_refusal_names_the_stage_that_blocks_the_principal() -> None:
     assert isinstance(refusal, WorkspacePrincipalStageBusy)
     assert refusal.reason_code == "workspace_principal_stage_busy"
     assert blocking in str(refusal)
+
+
+def _run_code_backend(tmp_path, *, stage: dict, reads: list[str], unknown: bool = False):
+    """A real container backend whose stage answer is counted."""
+    from types import SimpleNamespace
+
+    from core.container_computer_backend import ContainerComputerBackend
+    from core.rootless_podman import QUALIFIED_PYTHON_IMAGE
+
+    profile = SimpleNamespace()
+
+    class _Pool:
+        def principal_blocked(self, principal_id: str) -> bool:
+            del principal_id
+            reads.append("stage")
+            return stage["blocked"]
+
+    def _is_available() -> bool:
+        if unknown:
+            raise RuntimeError("probe cannot answer")
+        return True
+
+    executor = SimpleNamespace(
+        profile=profile,
+        workspace=SimpleNamespace(root=tmp_path),
+        is_available=_is_available,
+        staging_pool=SimpleNamespace(
+            profile=profile,
+            check_current=lambda: None,
+            principal_blocked=_Pool().principal_blocked,
+        ),
+        execute_python=lambda *_a, **_k: None,
+    )
+    return ContainerComputerBackend(
+        image=QUALIFIED_PYTHON_IMAGE,
+        project_root=tmp_path,
+        runtime="podman",
+        python_executor=executor,
+    )
+
+
+def _run_code_workspace(tmp_path):
+    from tools.workspace_tools import workspace_root_context
+
+    workspace_dir = tmp_path / "project"
+    (workspace_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (workspace_dir / "scripts" / "run.py").write_text("print('x')\n", encoding="utf-8")
+    return workspace_root_context(workspace_dir)
+
+
+def test_a_busy_stage_is_not_reported_as_a_lost_environment(tmp_path):
+    """DOT P2 on #342: a healthy backend with a retained stage says so."""
+    from shared.models import ToolRequest
+    from tools.workspace_tools import RunCodeTool
+
+    reads: list[str] = []
+    stage = {"blocked": True}
+    backend = _run_code_backend(tmp_path, stage=stage, reads=reads)
+
+    with _run_code_workspace(tmp_path):
+        result = RunCodeTool(backend=backend, principal_id="alice").handle(  # type: ignore[arg-type]
+            ToolRequest(name="workspace_run", args={"path": "scripts/run.py"})
+        )
+
+    assert result.ok is False
+    assert result.meta["reason_code"] == "workspace_principal_stage_busy"
+    assert result.meta["execution_started"] is False
+    assert result.meta["execution_review_required"] is True
+    assert reads == ["stage"], "one stage reading for the refusal"
+
+
+def test_a_healthy_free_backend_still_asks_for_the_binding(tmp_path):
+    """The binding refusal keeps its own code when nothing blocks the stage."""
+    from shared.models import ToolRequest
+    from tools.workspace_tools import RunCodeTool
+
+    reads: list[str] = []
+    backend = _run_code_backend(tmp_path, stage={"blocked": False}, reads=reads)
+
+    with _run_code_workspace(tmp_path):
+        result = RunCodeTool(backend=backend, principal_id="alice").handle(  # type: ignore[arg-type]
+            ToolRequest(name="workspace_run", args={"path": "scripts/run.py"})
+        )
+
+    assert result.ok is False
+    assert result.meta["reason_code"] == "workspace_binding_required"
+    assert result.meta["execution_started"] is False
+    assert reads == ["stage"]
+
+
+def test_an_unverified_probe_keeps_its_own_code(tmp_path):
+    from shared.models import ToolRequest
+    from tools.workspace_tools import RunCodeTool
+
+    reads: list[str] = []
+    backend = _run_code_backend(tmp_path, stage={"blocked": True}, reads=reads, unknown=True)
+
+    with _run_code_workspace(tmp_path):
+        result = RunCodeTool(backend=backend, principal_id="alice").handle(  # type: ignore[arg-type]
+            ToolRequest(name="workspace_run", args={"path": "scripts/run.py"})
+        )
+
+    assert result.ok is False
+    assert result.meta["reason_code"] == "sandbox_execution_unverified"
+    assert result.meta["execution_started"] is False
