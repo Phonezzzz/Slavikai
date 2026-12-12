@@ -4,6 +4,7 @@ import {
   MAX_CLOSED_STREAM_IDS,
   appendMessageIfAbsent,
   isClosedStream,
+  mergeRecoveredMessages,
   rememberClosedStream,
   removeMessagesById,
 } from '../use-session-transport';
@@ -42,6 +43,16 @@ describe('result delivery helpers', () => {
     expect(isClosedStream(closed, 'stream-2')).toBe(false);
     closed = rememberClosedStream(closed, 'stream-1');
     expect(closed).toEqual(['stream-1']);
+  });
+
+  it('merges resync-recovered messages into a stale initial snapshot', () => {
+    const initial = [message('m-1')];
+    const recovered = [message('m-1'), message('m-2')];
+    expect(mergeRecoveredMessages(initial, recovered).map((m) => m.message_id))
+      .toEqual(['m-1', 'm-2']);
+    expect(mergeRecoveredMessages(initial, null)).toBe(initial);
+    expect(mergeRecoveredMessages([], recovered).map((m) => m.message_id))
+      .toEqual(['m-1', 'm-2']);
   });
 
   it('bounds the closed-stream set', () => {

@@ -1627,6 +1627,7 @@ class UIHub:
         normalized_message = _normalize_message_payload(message)
         normalized_message["lane"] = _normalize_message_lane(lane)
         event: dict[str, JSONValue] | None = None
+        trimmed_events: list[dict[str, JSONValue]] = []
         cancelled = False
         subscribers: list[_SubscriberState] = []
         async with self._lock:
@@ -1656,10 +1657,17 @@ class UIHub:
                 raise MessageHistoryConflictError("Accepted history changed")
             previous_messages = state.messages
             state.messages = [*previous_messages, normalized_message]
+            trimmed_ids_by_lane: dict[str, list[JSONValue]] = {}
             if (
                 self._max_messages_per_session > 0
                 and len(state.messages) > self._max_messages_per_session
             ):
+                trimmed = state.messages[: -self._max_messages_per_session]
+                for message in trimmed:
+                    message_id = message.get("message_id")
+                    if isinstance(message_id, str):
+                        trimmed_lane = _normalize_message_lane(message.get("lane"))
+                        trimmed_ids_by_lane.setdefault(trimmed_lane, []).append(message_id)
                 state.messages = state.messages[-self._max_messages_per_session :]
             history = self._messages_for_lane(state.messages, lane=lane)
             state.updated_at = _utc_iso_now()
@@ -1684,9 +1692,26 @@ class UIHub:
                 },
             )
             self._append_event_record_locked(state, event)
+            # Retention trimming is a removal subscribers must observe
+            # (grouped by each trimmed message's own lane so lane-filtered
+            # streams see it), or observing tabs grow history the server
+            # no longer has.
+            for trimmed_lane, trimmed_ids in trimmed_ids_by_lane.items():
+                trimmed_event = self._build_event(
+                    "messages.removed",
+                    {
+                        "session_id": session_id,
+                        "lane": trimmed_lane,
+                        "message_ids": trimmed_ids,
+                    },
+                )
+                self._append_event_record_locked(state, trimmed_event)
+                trimmed_events.append(trimmed_event)
         if event is None:
             return dict(normalized_message), history
         self._publish_to_subscribers(subscribers, event)
+        for trimmed_event in trimmed_events:
+            self._publish_to_subscribers(subscribers, trimmed_event)
         if cancelled:
             # The message is persisted and published; only now propagate
             # the cancellation so subscribers are not left without the

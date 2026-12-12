@@ -102,6 +102,20 @@ export const rememberClosedStream = (
   return next.length > limit ? next.slice(next.length - limit) : next;
 };
 
+export const mergeRecoveredMessages = (
+  snapshot: ChatMessage[],
+  recovered: ChatMessage[] | null,
+): ChatMessage[] => (
+  recovered
+    ? [
+      ...snapshot,
+      ...recovered.filter(
+        (message) => !snapshot.some((item) => item.message_id === message.message_id),
+      ),
+    ]
+    : snapshot
+);
+
 export const isClosedStream = (
   closedStreamIds: readonly string[],
   streamId: string,
@@ -239,6 +253,10 @@ export function useSessionTransport({
   const messageEventSeqRef = useRef(0);
   const activeSnapshotBoundariesRef = useRef<number[]>([]);
   const initialLoadBoundaryRef = useRef<number | null>(null);
+  // Messages from a snapshot applied while the initial load is still in
+  // flight (e.g. resync recovery): merged into the initial snapshot,
+  // which may predate them.
+  const recoveredMessagesRef = useRef<ChatMessage[] | null>(null);
   const beginSnapshotLoad = (): number => {
     const boundary = messageEventSeqRef.current;
     activeSnapshotBoundariesRef.current.push(boundary);
@@ -312,6 +330,7 @@ export function useSessionTransport({
 
   const clearConversationState = () => {
     bufferedMessageEventsRef.current = [];
+    recoveredMessagesRef.current = null;
     setChatMessages([]);
     setMessageRuntimeMetaById({});
     setSessionFiles([]);
@@ -330,7 +349,10 @@ export function useSessionTransport({
     files: string[];
     artifacts: SessionArtifactRecord[];
   }) => {
-    setChatMessages(snapshot.chatMessages);
+    const recovered = recoveredMessagesRef.current;
+    recoveredMessagesRef.current = null;
+    const mergedMessages = mergeRecoveredMessages(snapshot.chatMessages, recovered);
+    setChatMessages(mergedMessages);
     setSessionFiles(snapshot.files);
     setSessionArtifacts(snapshot.artifacts);
     setStreamingContentByArtifactId({});
@@ -339,7 +361,7 @@ export function useSessionTransport({
     setChatStreamingState(null);
     setMessageRuntimeMetaById(() => {
       const next: Record<string, MessageRuntimeMeta> = {};
-      snapshot.chatMessages.forEach((message) => {
+      mergedMessages.forEach((message) => {
         if (message.role === 'assistant' || message.role === 'user') {
           next[message.message_id] = toMessageRuntimeMeta(message, 'chat', null);
         }
@@ -378,6 +400,9 @@ export function useSessionTransport({
 
     if (parsedChatMessagesState !== null) {
       setChatMessages(parsedChatMessagesState);
+      if (initialLoadBoundaryRef.current !== null) {
+        recoveredMessagesRef.current = parsedChatMessagesState;
+      }
     }
     if (body.files !== undefined) {
       setSessionFiles(parseSessionFiles(body.files));
@@ -760,6 +785,7 @@ export function useSessionTransport({
         initialLoadBoundaryRef.current = null;
       }
       bufferedMessageEventsRef.current = [];
+      recoveredMessagesRef.current = null;
       chatEventSource.close();
       setChatStreamingState(null);
     };

@@ -2597,3 +2597,32 @@ def test_ui_hub_coalescing_never_jumps_over_intermediate_events() -> None:
         assert queued[-1]["payload"]["delta"] == "B"
 
     asyncio.run(run())
+
+
+def test_ui_hub_append_trim_publishes_removed_for_trimmed_ids() -> None:
+    async def run() -> None:
+        hub = UIHub(max_messages_per_session=2)
+        session_id = "append-trim-session"
+        queue = await hub.subscribe(session_id)
+        for index in range(3):
+            await hub.append_message(
+                session_id,
+                hub.create_message(
+                    role="assistant",
+                    content=f"m{index}",
+                    lane="chat",
+                    message_id=f"trim-{index}",
+                ),
+                lane="chat",
+            )
+        stored = await hub.get_messages(session_id, lane="chat")
+        assert [item["message_id"] for item in stored] == ["trim-1", "trim-2"]
+        events = list(queue._queue)
+        removed = [item for item in events if item.get("type") == "messages.removed"]
+        assert len(removed) == 1
+        payload = removed[0].get("payload")
+        assert isinstance(payload, dict)
+        assert payload.get("lane") == "chat"
+        assert payload.get("message_ids") == ["trim-0"]
+
+    asyncio.run(run())
