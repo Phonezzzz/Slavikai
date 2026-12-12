@@ -97,11 +97,19 @@ def _pull_pinned_images(root: Path) -> None:
 
 
 def qualify_run(base: Path | None = None, *, run_id: str | None = None) -> RootlessPodmanProfile:
-    """Create and qualify a fresh per-run state root with the pinned images."""
+    """Create and qualify a fresh per-run state root with the pinned images.
+
+    A failed pull or a refused profile leaves no root behind: the caller only
+    gets a profile together with a root it can release (DOT P2 on #330).
+    """
     base = base or base_root()
     root = run_state_root(base, run_id=run_id)
-    _pull_pinned_images(root)
-    return RootlessPodmanProfile.qualify(root)
+    try:
+        _pull_pinned_images(root)
+        return RootlessPodmanProfile.qualify(root)
+    except BaseException:
+        release_run(root)
+        raise
 
 
 def cleanup_run_containers(root: Path) -> list[str]:

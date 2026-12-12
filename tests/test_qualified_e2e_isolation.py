@@ -11,6 +11,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from tests import qualified_e2e_state
 
 
@@ -79,3 +81,24 @@ def test_cleanup_of_one_run_leaves_another_run_alone(tmp_path: Path, monkeypatch
     # Run A's state is gone; run B and its live container are untouched.
     assert not first.exists()
     assert foreign.read_text() == "alive"
+
+
+def test_a_failed_run_setup_leaves_no_state_root(tmp_path: Path, monkeypatch) -> None:
+    """A refused profile must not leave a multi-gigabyte root behind."""
+    shared = _fake_shared(tmp_path)
+    (tmp_path / "shared" / "runs").mkdir()
+
+    def fail_pull(root: Path) -> None:
+        raise RuntimeError("pull refused")
+
+    monkeypatch.setattr(qualified_e2e_state, "_pull_pinned_images", fail_pull)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b""),
+    )
+
+    with pytest.raises(RuntimeError, match="pull refused"):
+        qualified_e2e_state.qualify_run(shared, run_id="run-broken")
+
+    assert list((shared / "runs").iterdir()) == []
