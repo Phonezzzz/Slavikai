@@ -399,7 +399,7 @@ export function useSessionTransport({
     const refreshMessagesSnapshot = (): Promise<void> => {
       // Serialize snapshot reloads so an older response cannot land after
       // a newer one.
-      messagesRefreshChain = messagesRefreshChain.then(async () => {
+      messagesRefreshChain = messagesRefreshChain.catch(() => undefined).then(async () => {
         messagesSnapshotInFlight = true;
         try {
         // Resync must recover a missed final, not only workflow state:
@@ -416,7 +416,12 @@ export function useSessionTransport({
         if (!sessionResponse.ok || cancelled) {
           return;
         }
-        const sessionPayload: unknown = await sessionResponse.json();
+        let sessionPayload: unknown;
+        try {
+          sessionPayload = await sessionResponse.json();
+        } catch {
+          return;
+        }
         if (cancelled) {
           return;
         }
@@ -640,6 +645,14 @@ export function useSessionTransport({
         return;
       }
       if (envelope.type === 'session.resync_required') {
+        if (currentStreamIdRef.current) {
+          closedStreamIdsRef.current = rememberClosedStream(
+            closedStreamIdsRef.current,
+            currentStreamIdRef.current,
+          );
+          currentStreamIdRef.current = null;
+          setChatStreamingState(null);
+        }
         void refreshWorkflowSnapshot();
         void refreshMessagesSnapshot();
         return;
