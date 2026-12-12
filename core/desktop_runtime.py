@@ -555,7 +555,17 @@ class DesktopRuntime:
                 loop_result=empty,
                 canonical_outcome=self._derive_canonical_outcome(empty, None, ()),
             )
-        tool_specs_raw = list_specs(policy=gateway.run_policy)
+        # E04-T04: the desktop path reports the same reasons as the auto path.
+        # One pass gives the list and why every other tool is missing, so the
+        # refusal here is typed too and health is probed once (DOT P2 on #338).
+        snapshot_method = getattr(registry, "list_tool_specs_snapshot", None)
+        hidden_tools: dict[str, tuple[str, str, bool]] = {}
+        if callable(snapshot_method):
+            snapshot = snapshot_method(policy=gateway.run_policy)
+            tool_specs_raw = snapshot.specs
+            hidden_tools = dict(snapshot.hidden)
+        else:
+            tool_specs_raw = list_specs(policy=gateway.run_policy)
         tool_specs: list[ToolSpec] = [item for item in tool_specs_raw if isinstance(item, ToolSpec)]
 
         gate_errors: list[str] = []
@@ -591,6 +601,7 @@ class DesktopRuntime:
                 cancellation_token=cancellation_token,
                 final_gate=_final_gate,
                 continuation=continuation,
+                hidden_tools=hidden_tools,
             )
         except (ApprovalRequired, UserAuthRequired) as exc:
             if exc.continuation is None:

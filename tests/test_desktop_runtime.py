@@ -601,6 +601,79 @@ def test_failed_attempt_can_be_corrected_and_verified(tmp_path: Path) -> None:
     assert outcome.verification.ok
 
 
+def test_the_desktop_path_reports_the_same_hidden_reason_as_the_auto_path(
+    tmp_path: Path,
+) -> None:
+    """E04-T04: a refusal on the desktop path is typed, not generic."""
+    from shared.tool_availability import ToolAvailability
+
+    probes: list[str] = []
+
+    def probe() -> ToolAvailability:
+        probes.append("probe")
+        return ToolAvailability.UNAVAILABLE
+
+    registry = _desktop_registry(tmp_path)
+    registry.register(
+        "desktop_hidden",
+        lambda _request: ToolResult.success({}),
+        capability="read",
+        execution_targets={"desktop"},
+        availability=probe,
+        unavailable_detail=lambda availability: (
+            "sandbox_execution_unavailable",
+            f"Проба при выдаче списка: {availability.value}.",
+            False,
+        ),
+    )
+    brain = ScriptedBrain(
+        [
+            LLMResult(text="call", tool_calls=[ToolCall("hidden-1", "desktop_hidden", {})]),
+            LLMResult(text="completed"),
+        ]
+    )
+    runtime = DesktopRuntime(DesktopParent(brain, registry))
+    outcome = runtime.run(
+        "Try a hidden tool",
+        postcondition_reader=DesktopPostconditionReader(_t02_security(tmp_path)),
+    )
+
+    refusal = outcome.loop_result.tool_calls[0].result
+    assert refusal.ok is False
+    assert refusal.meta["reason_code"] == "sandbox_execution_unavailable"
+    assert refusal.meta["execution_started"] is False
+    assert "TOOL_UNAVAILABLE" in (refusal.error or "")
+    assert len(probes) == 1
+
+
+def test_the_desktop_path_names_the_user_setting_as_the_reason(tmp_path: Path) -> None:
+    """A disabled tool is a setting, not a broken environment."""
+    registry = _desktop_registry(tmp_path)
+    registry.register(
+        "desktop_off",
+        lambda _request: ToolResult.success({}),
+        enabled=False,
+        capability="read",
+        execution_targets={"desktop"},
+    )
+    brain = ScriptedBrain(
+        [
+            LLMResult(text="call", tool_calls=[ToolCall("off-1", "desktop_off", {})]),
+            LLMResult(text="completed"),
+        ]
+    )
+    runtime = DesktopRuntime(DesktopParent(brain, registry))
+    outcome = runtime.run(
+        "Try a disabled tool",
+        postcondition_reader=DesktopPostconditionReader(_t02_security(tmp_path)),
+    )
+
+    refusal = outcome.loop_result.tool_calls[0].result
+    assert refusal.ok is False
+    assert refusal.meta["reason_code"] == "tool_disabled_by_user"
+    assert "недоступн" not in (refusal.error or "")
+
+
 def test_execution_target_isolation_between_chat_agent_and_desktop(tmp_path: Path) -> None:
     """E01-T03: target isolation is between run policies, not global state.
 
