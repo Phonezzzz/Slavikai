@@ -643,9 +643,9 @@ def test_the_desktop_path_reports_the_same_hidden_reason_as_the_auto_path(
     assert refusal.meta["reason_code"] == "sandbox_execution_unavailable"
     assert refusal.meta["execution_started"] is False
     assert "TOOL_UNAVAILABLE" in (refusal.error or "")
-    # One probe for the start list and one for the list re-read after the call
-    # proved the backend is gone: one reading per pass, never two.
-    assert len(probes) == 2
+    # The refusal came from the snapshot, so it is no new proof of a loss: the
+    # catalog is not re-read and the run keeps its start reading.
+    assert len(probes) == 1
 
 
 def test_a_run_lost_mid_flight_explains_the_next_request_with_a_fresh_reason(
@@ -707,9 +707,9 @@ def test_a_run_lost_mid_flight_explains_the_next_request_with_a_fresh_reason(
     assert "TOOL_UNAVAILABLE" in (refusal.error or "")
     assert refusal.meta["reason_code"] == "sandbox_execution_unavailable"
     assert "при выдаче списка" in (refusal.error or "")
-    # One reading per pass: the start list, the re-read after the proven loss,
-    # and the re-read requested by the typed refusal itself.
-    assert len(probes) == 3
+    # One reading per pass: the start list, then the re-read after the proven
+    # loss. The refusal itself is answered from the snapshot and adds none.
+    assert len(probes) == 2
 
 
 def test_the_desktop_path_names_the_user_setting_as_the_reason(tmp_path: Path) -> None:

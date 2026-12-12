@@ -131,6 +131,11 @@ def _availability_lost(result: ToolResult) -> bool:
     proven loss and must not shrink the list.
     """
     meta = result.meta or {}
+    if meta.get("source") == "tool_list_snapshot":
+        # A refusal answered from the list snapshot is not a new proof: the
+        # backend was never called, so re-reading the catalog would only spend
+        # another probe on the same state (DOT P2 on #345).
+        return False
     return (
         meta.get("reason_code") in _UNAVAILABLE_REASONS and meta.get("execution_started") is False
     )
@@ -1030,6 +1035,9 @@ def _dispatch_model_tool_call(
                     "reason_code": reason_code,
                     "execution_started": False,
                     "execution_review_required": review_required,
+                    # This answer comes from the list, not from a call: it is
+                    # no proof that the backend changed (DOT P2 on #345).
+                    "source": "tool_list_snapshot",
                 },
             )
         return ToolResult.failure(

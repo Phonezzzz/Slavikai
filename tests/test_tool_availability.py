@@ -1163,6 +1163,36 @@ def test_a_new_pause_keeps_the_reasons_of_its_own_batch() -> None:
     assert "деградировала" not in (refusal.error or "")
 
 
+def test_a_snapshot_refusal_is_not_a_new_proof_of_loss() -> None:
+    """DOT P2 on #345: an answer from the list never re-reads the catalog."""
+    from core.tool_loop import _availability_lost
+
+    refusal = ToolResult.failure(
+        "TOOL_UNAVAILABLE: hidden.",
+        meta={
+            "policy_reason": "model_tool_not_exposed",
+            "reason_code": "sandbox_execution_unavailable",
+            "execution_started": False,
+            "execution_review_required": False,
+            "source": "tool_list_snapshot",
+        },
+    )
+
+    assert _availability_lost(refusal) is False
+    assert (
+        _availability_lost(
+            ToolResult.failure(
+                "unavailable",
+                meta={
+                    "reason_code": "sandbox_execution_unavailable",
+                    "execution_started": False,
+                },
+            )
+        )
+        is True
+    )
+
+
 def test_a_resumed_batch_without_its_snapshot_stays_generic() -> None:
     """No stored reason: do not explain the batch with a later state."""
     result = _resume_over_hidden_batch(
