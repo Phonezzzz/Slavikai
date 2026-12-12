@@ -7,6 +7,7 @@ import {
   mergeRecoveredMessages,
   rememberClosedStream,
   removeMessagesById,
+  takeDeferredReconciliation,
 } from '../use-session-transport';
 import type { ChatMessage } from '../types';
 
@@ -53,6 +54,20 @@ describe('result delivery helpers', () => {
     expect(mergeRecoveredMessages(initial, null)).toBe(initial);
     expect(mergeRecoveredMessages([], recovered).map((m) => m.message_id))
       .toEqual(['m-1', 'm-2']);
+  });
+
+  it('queues deferred reconciliation once even if the GET fails', () => {
+    const recoveredRef = { current: [message('m-1')] as ChatMessage[] | null };
+    // Overlapping load still active: not yet.
+    expect(takeDeferredReconciliation(recoveredRef, 1, false)).toBe(false);
+    // Last overlapping load ended: queue once and consume the marker.
+    expect(takeDeferredReconciliation(recoveredRef, 0, false)).toBe(true);
+    expect(recoveredRef.current).toBeNull();
+    // The reconciliation GET itself fails and ends: no re-queue.
+    expect(takeDeferredReconciliation(recoveredRef, 0, false)).toBe(false);
+    // Initial load pending: never queue from a load end.
+    const pendingRef = { current: [message('m-1')] as ChatMessage[] | null };
+    expect(takeDeferredReconciliation(pendingRef, 0, true)).toBe(false);
   });
 
   it('bounds the closed-stream set', () => {

@@ -116,6 +116,21 @@ export const mergeRecoveredMessages = (
     : snapshot
 );
 
+// Deferred reconciliation after overlapping loads: queue exactly once.
+// Consuming the recovered marker here means a failing reconciliation GET
+// cannot re-queue itself through the same load-end path.
+export const takeDeferredReconciliation = (
+  recoveredRef: { current: ChatMessage[] | null },
+  activeLoadCount: number,
+  initialLoadPending: boolean,
+): boolean => {
+  if (activeLoadCount !== 0 || recoveredRef.current === null || initialLoadPending) {
+    return false;
+  }
+  recoveredRef.current = null;
+  return true;
+};
+
 export const isClosedStream = (
   closedStreamIds: readonly string[],
   streamId: string,
@@ -273,13 +288,13 @@ export function useSessionTransport({
     bufferedMessageEventsRef.current = bufferedMessageEventsRef.current.filter(
       (event) => event.seq > retainAfter,
     );
-    if (active.length === 0 && recoveredMessagesRef.current !== null
-      && initialLoadBoundaryRef.current === null) {
+    if (takeDeferredReconciliation(
+      recoveredMessagesRef,
+      active.length,
+      initialLoadBoundaryRef.current !== null,
+    )) {
       // The last overlapping load ended without applying a snapshot
       // (error path): run the deferred reconciliation reload now.
-      // Consume the marker so a failing reconciliation cannot re-queue
-      // itself through this same finally path.
-      recoveredMessagesRef.current = null;
       void refreshMessagesRef.current?.();
     }
   };
