@@ -976,6 +976,20 @@ def _dispatch_model_tool_call(
     capture_binding: CaptureBinding | None = None,
 ) -> ToolResult:
     if tool_call.name not in allowed_tool_names:
+        hidden = gateway.registry.hidden_reason(tool_call.name)
+        if hidden is not None:
+            # E04-T04: a tool that exists but is hidden says why, with the same
+            # shape as any other pre-launch refusal, instead of looking like an
+            # unknown tool.
+            reason_code, message = hidden
+            return ToolResult.failure(
+                f"TOOL_UNAVAILABLE: инструмент '{tool_call.name}' скрыт. {message}",
+                meta={
+                    "policy_reason": "model_tool_not_exposed",
+                    "reason_code": reason_code,
+                    "execution_started": False,
+                },
+            )
         return ToolResult.failure(
             f"MODEL_TOOL_NOT_EXPOSED: tool '{tool_call.name}' was not provided to the model.",
             meta={"policy_reason": "model_tool_not_exposed"},

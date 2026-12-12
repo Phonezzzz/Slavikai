@@ -16,5 +16,9 @@ async def handle_health(request: web.Request) -> web.Response:
             "version": VERSION,
             "build_sha": build_sha(),
             "ui_built": (dist_path / "index.html").is_file(),
+            # E04-T04: why isolated execution is missing, as a typed fact.
+            "workspace_execution": request.app.get(
+                "workspace_execution_startup", {"state": "not_configured"}
+            ),
         }
     )

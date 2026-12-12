@@ -204,6 +204,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         ):
             raise ValueError("workspace execution binding mismatch")
         self._workspace_executor = workspace_executor
+        # E04-T04: remembered only to tell a degraded environment from one that
+        # was never qualified.
+        self._workspace_run_was_available = False
         self._workspace_access = workspace_access
         self._workspace_pool = workspace_pool
         self._chatgpt_plan = chatgpt_plan
@@ -455,7 +458,34 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         regains its qualified profile changes the published list at the next
         run start instead of serving a stale claim.
         """
-        return python_execution_availability(self._python_backend, principal_id=self.user_id)
+        availability = python_execution_availability(
+            self._python_backend, principal_id=self.user_id
+        )
+        if availability is ToolAvailability.AVAILABLE:
+            self._workspace_run_was_available = True
+        return availability
+
+    def _workspace_run_hidden_note(self) -> str:
+        """Why ``workspace_run`` is hidden, for the caller who asks for it.
+
+        Distinguishes an environment that never qualified from one that
+        degraded after the run started (E04-T04).
+        """
+        if self._python_backend is None:
+            return (
+                "Изолированное исполнение не выдано этому агенту: квалифицированный backend "
+                "отсутствует. Нужна проверка конфигурации rootless-среды."
+            )
+        if self._workspace_run_was_available:
+            return (
+                "Среда изолированного исполнения деградировала после начала работы: проба "
+                "перестала подтверждать запуск. Автоматическое восстановление не выполняется, "
+                "нужна проверка среды."
+            )
+        return (
+            "Среда изолированного исполнения не подтверждена: проба не дала доступного "
+            "ответа. Запуск не выполнялся; нужна проверка квалификации окружения."
+        )
 
     def _register_tools(self) -> None:
         def register_tool(
@@ -468,6 +498,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             execution_targets: set[str] | None = None,
             model_exposed: bool = True,
             availability: Callable[[], ToolAvailability] | None = None,
+            availability_note: Callable[[], str] | None = None,
         ) -> None:
             metadata = get_tool_metadata(name)
             # No explicit capability: the tool spec is the authority
@@ -488,6 +519,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                 execution_targets=execution_targets,
                 model_exposed=model_exposed,
                 availability=availability,
+                availability_note=availability_note,
             )
 
         register_tool(
@@ -610,6 +642,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             # E04-T04: the model sees this tool only while the qualified
             # backend proves it can run a script.
             availability=self._workspace_run_availability,
+            availability_note=self._workspace_run_hidden_note,
         )
         register_tool(
             "workspace_terminal_run",

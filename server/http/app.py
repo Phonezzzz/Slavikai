@@ -195,15 +195,40 @@ def create_app(
         if slot_bytes is None or slot_inodes is None or slots is None:
             raise ValueError("Explicit staging kernel limits required")
         staging_limits = StagingLimits(slot_bytes, slot_inodes, slots)
+        # E04-T04: the refusal is a typed fact, not only a log line. The step
+        # says what failed, so the user and the operator see why the tool is
+        # missing instead of a silently absent capability.
+        workspace_startup: dict[str, object] = {"state": "available"}
         try:
             if computer_config.container_image != QUALIFIED_PYTHON_IMAGE:
                 raise WorkspaceUnavailable("Container image must use the qualified immutable ID")
             workspace_profile = RootlessPodmanProfile.qualify(state_root)
-            staging_pool = RootlessStagePool.open(workspace_profile, staging_limits)
         except (WorkspaceUnavailable, OSError) as exc:
             workspace_profile = None
+            workspace_startup = {
+                "state": "unavailable",
+                "step": "profile_qualification",
+                "reason_code": "sandbox_execution_unavailable",
+                "message": str(exc),
+            }
             # Недоступен именно процессный backend; host fallback отсутствует.
             logger.warning("Rootless workspace execution unavailable: %s", exc)
+        if workspace_profile is not None:
+            try:
+                staging_pool = RootlessStagePool.open(workspace_profile, staging_limits)
+            except (WorkspaceUnavailable, OSError) as exc:
+                workspace_profile = None
+                staging_pool = None
+                workspace_startup = {
+                    "state": "unavailable",
+                    "step": "staging_pool_open",
+                    "reason_code": "sandbox_execution_unavailable",
+                    "message": str(exc),
+                }
+                logger.warning("Rootless staging pool unavailable: %s", exc)
+    else:
+        workspace_startup = {"state": "not_configured"}
+    app["workspace_execution_startup"] = workspace_startup
 
     def _workspace_root_policy(principal_id: str, selected: str | None) -> str | None:
         if workspace_pool is None:
