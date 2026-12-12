@@ -68,6 +68,7 @@ class ResumeValidation:
     missing_required: tuple[str, ...]
     orphan_tool_indices: tuple[int, ...]
     dangling_call_ids: tuple[str, ...]
+    invalid_call_indices: tuple[int, ...]
     system_message_count: int
     system_limit_exceeded: bool
     ok: bool
@@ -80,7 +81,7 @@ class ResumeValidation:
 
 def _tool_pair_issues(
     messages: Sequence[LLMMessage],
-) -> tuple[tuple[int, ...], tuple[str, ...]]:
+) -> tuple[tuple[int, ...], tuple[str, ...], tuple[int, ...]]:
     """Orphan tool-сообщения и dangling вызовы в порядке истории.
 
     Результаты валидны только непрерывным блоком непосредственно после
@@ -92,6 +93,7 @@ def _tool_pair_issues(
     pending: dict[str, int] = {}
     dangling: set[str] = set()
     orphans: list[int] = []
+    invalid_calls: list[int] = []
 
     def close_block() -> None:
         dangling.update(pending)
@@ -101,10 +103,13 @@ def _tool_pair_issues(
         if message.role == "assistant" and message.tool_calls:
             close_block()
             for call in message.tool_calls:
-                if isinstance(call, dict):
-                    call_id = call.get("id")
-                    if isinstance(call_id, str) and call_id:
-                        pending[call_id] = pending.get(call_id, 0) + 1
+                call_id = call.get("id") if isinstance(call, dict) else None
+                if isinstance(call_id, str) and call_id:
+                    pending[call_id] = pending.get(call_id, 0) + 1
+                else:
+                    # Вызов без непустого id нельзя сопоставить
+                    # результату: явный дефект, а не пропуск проверки.
+                    invalid_calls.append(index)
         elif message.role == "tool":
             call_id = message.tool_call_id
             if call_id is not None and pending.get(call_id, 0) > 0:
@@ -116,7 +121,7 @@ def _tool_pair_issues(
         else:
             close_block()
     close_block()
-    return tuple(orphans), tuple(sorted(dangling))
+    return tuple(orphans), tuple(sorted(dangling)), tuple(invalid_calls)
 
 
 def validate_resume(
@@ -160,11 +165,13 @@ def validate_resume(
     contents = {message.content for message in messages}
     missing = tuple(text for text in required_contents if text not in contents)
 
-    orphans, dangling = _tool_pair_issues(messages)
+    orphans, dangling, invalid_calls = _tool_pair_issues(messages)
     system_count = sum(1 for message in messages if message.role == "system")
     system_exceeded = max_system_messages is not None and system_count > max_system_messages
 
-    ok = not (stale or unknown or missing or orphans or dangling or system_exceeded)
+    ok = not (
+        stale or unknown or missing or orphans or dangling or invalid_calls or system_exceeded
+    )
     return ResumeValidation(
         version=CONTEXT_RESUME_VERSION,
         checkpoint=checkpoint,
@@ -174,6 +181,7 @@ def validate_resume(
         missing_required=missing,
         orphan_tool_indices=orphans,
         dangling_call_ids=dangling,
+        invalid_call_indices=invalid_calls,
         system_message_count=system_count,
         system_limit_exceeded=system_exceeded,
         ok=ok,

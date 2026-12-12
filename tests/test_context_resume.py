@@ -155,3 +155,16 @@ def test_tool_result_outside_contiguous_block_is_not_ok() -> None:
     assert not result.ok
     assert result.dangling_call_ids == ("c1",)
     assert result.orphan_tool_indices == (2,)
+
+
+def test_tool_call_without_id_is_invalid() -> None:
+    """Регрессия Codex P2 PR #339: вызов без id нельзя сопоставить результату."""
+    for tool_calls in (
+        [{"type": "function", "function": {"name": "read", "arguments": "{}"}}],
+        [{"id": "", "type": "function", "function": {"name": "read"}}],
+        [{"id": 42, "type": "function", "function": {"name": "read"}}],
+    ):
+        messages = [LLMMessage(role="assistant", content="", tool_calls=tool_calls)]
+        result = validate_resume(_payload(messages))
+        assert not result.ok
+        assert result.invalid_call_indices == (0,)
