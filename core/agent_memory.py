@@ -562,13 +562,31 @@ class AgentMemoryMixin:
         atoms = self._canonical_store.list_pinned(limit=limit)
         return [self._atom_to_payload(atom) for atom in atoms]
 
+    def _sync_atom_best_effort(self, atom: CanonicalAtom) -> str:
+        """Sync derived vector; indexing failure must not fail the
+        canonical operation that already committed (pin/unpin/resolve).
+        Returns index_status for tracing: complete or partial."""
+        try:
+            if self._atom_embedding_index.sync_atom(atom):
+                return "complete"
+        except Exception:  # noqa: BLE001
+            self.logger.exception("Memory vector sync failed for %s", atom.stable_key)
+        return "partial"
+
     def pin_memory_atom(self, stable_key: str) -> dict[str, JSONValue] | None:
         if not self._canonical_store.set_pinned(stable_key, True):
             return None
         atom = self._canonical_store.get_by_stable_key(stable_key)
         if atom is None:
             return None
-        self.tracer.log("memory_atom_pinned", stable_key, {"stable_key": stable_key})
+        # set_pinned bumps revision; keep vector meta revision in sync or
+        # retrieval ranking would treat the row as stale (Slice 16).
+        index_status = self._sync_atom_best_effort(atom)
+        self.tracer.log(
+            "memory_atom_pinned",
+            stable_key,
+            {"stable_key": stable_key, "index_status": index_status},
+        )
         return self._atom_to_payload(atom)
 
     def unpin_memory_atom(self, stable_key: str) -> dict[str, JSONValue] | None:
@@ -577,7 +595,12 @@ class AgentMemoryMixin:
         atom = self._canonical_store.get_by_stable_key(stable_key)
         if atom is None:
             return None
-        self.tracer.log("memory_atom_unpinned", stable_key, {"stable_key": stable_key})
+        index_status = self._sync_atom_best_effort(atom)
+        self.tracer.log(
+            "memory_atom_unpinned",
+            stable_key,
+            {"stable_key": stable_key, "index_status": index_status},
+        )
         return self._atom_to_payload(atom)
 
     def close_session_context(self) -> None:
@@ -614,11 +637,15 @@ class AgentMemoryMixin:
         )
         if atom is None:
             return None
-        self._atom_embedding_index.sync_atom(atom)
+        index_status = self._sync_atom_best_effort(atom)
         self.tracer.log(
             "memory_conflict_resolved",
             stable_key,
-            {"action": action, "status": atom.status.value},
+            {
+                "action": action,
+                "status": atom.status.value,
+                "index_status": index_status,
+            },
         )
         return self._atom_to_payload(atom)
 

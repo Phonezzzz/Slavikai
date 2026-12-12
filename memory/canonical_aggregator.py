@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import datetime
 
 from memory.canonical_atom_store import CanonicalAtomStore
 from shared.canonical_atom_models import AtomStatus, CanonicalAtom, Claim, utc_now_iso
@@ -18,14 +19,28 @@ class CanonicalAggregator:
     def upsert_claims(self, claims: list[Claim]) -> list[CanonicalAtom]:
         with self._store.transaction():
             pending: dict[str, CanonicalAtom] = {}
+            unchanged: dict[str, CanonicalAtom] = {}
             order: list[str] = []
             for claim in claims:
+                if claim.stable_key in unchanged:
+                    continue
                 existing = pending.get(claim.stable_key)
                 if existing is None:
                     existing = self._store.get_by_stable_key(claim.stable_key)
                     order.append(claim.stable_key)
+                    if existing is not None and existing.status is AtomStatus.DEPRECATED:
+                        # No write at all: even a revision bump would
+                        # invalidate the atom's vector meta for no change.
+                        unchanged[claim.stable_key] = existing
+                        continue
                 pending[claim.stable_key] = self._merge_claim(existing, claim)
-            return self._store.upsert_many([pending[stable_key] for stable_key in order])
+            written = {
+                atom.stable_key: atom
+                for atom in self._store.upsert_many(
+                    [pending[key] for key in order if key in pending]
+                )
+            }
+            return [unchanged.get(key) or written[key] for key in order]
 
     @staticmethod
     def _merge_claim(existing: CanonicalAtom | None, claim: Claim) -> CanonicalAtom:
@@ -43,6 +58,30 @@ class CanonicalAggregator:
                 summary_text=claim.summary_text,
             )
 
+        if existing.status is AtomStatus.DEPRECATED:
+            # Deprecation is an explicit resolution; automatic claims must
+            # not grow support/confidence on it or flip it to conflict.
+            # Resurrection stays an explicit resolve/promotion decision.
+            return existing
+
+        if existing.claim_type is not claim.claim_type:
+            # Same stable_key, different claim type: not support for the
+            # existing atom even if values happen to be equal. Surface as
+            # a conflict for explicit resolution, keep existing identity.
+            return CanonicalAtom(
+                revision=existing.revision,
+                atom_id=existing.atom_id,
+                stable_key=existing.stable_key,
+                claim_type=existing.claim_type,
+                value_json=existing.value_json,
+                confidence=max(0.0, min(existing.confidence, claim.confidence) - 0.15),
+                support_count=existing.support_count,
+                contradict_count=existing.contradict_count + 1,
+                last_seen_at=_latest(existing.last_seen_at, claim.created_at),
+                status=AtomStatus.CONFLICT,
+                summary_text=_deterministic_summary(existing.stable_key, existing.value_json),
+            )
+
         if _values_equal(existing.value_json, claim.value_json):
             boosted_confidence = min(1.0, max(existing.confidence, claim.confidence) + 0.03)
             next_status = (
@@ -57,7 +96,7 @@ class CanonicalAggregator:
                 confidence=boosted_confidence,
                 support_count=existing.support_count + 1,
                 contradict_count=existing.contradict_count,
-                last_seen_at=claim.created_at,
+                last_seen_at=_latest(existing.last_seen_at, claim.created_at),
                 status=next_status,
                 summary_text=_deterministic_summary(existing.stable_key, existing.value_json),
             )
@@ -72,7 +111,7 @@ class CanonicalAggregator:
             confidence=downgraded_confidence,
             support_count=existing.support_count,
             contradict_count=existing.contradict_count + 1,
-            last_seen_at=claim.created_at,
+            last_seen_at=_latest(existing.last_seen_at, claim.created_at),
             status=AtomStatus.CONFLICT,
             summary_text=_deterministic_summary(existing.stable_key, existing.value_json),
         )
@@ -134,3 +173,9 @@ def _deterministic_summary(stable_key: str, value_json: object) -> str:
 
 def touch_last_seen_iso() -> str:
     return utc_now_iso()
+
+
+def _latest(left: str, right: str) -> str:
+    """Monotonic last_seen: an out-of-order older claim must not move
+    recency backwards (retrieval filters and ranks by it)."""
+    return left if datetime.fromisoformat(left) >= datetime.fromisoformat(right) else right

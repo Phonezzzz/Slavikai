@@ -73,3 +73,54 @@ def test_aggregator_resolve_conflict(tmp_path) -> None:
     assert resolved is not None
     assert resolved.status is AtomStatus.ACTIVE
     assert resolved.value_json == {"value": "concise"}
+
+
+def test_aggregator_type_mismatch_is_conflict_not_support(tmp_path) -> None:
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    aggregator = CanonicalAggregator(store)
+    aggregator.upsert_claim(_claim(value="short", created_at=utc_now_iso()))
+
+    mismatched = Claim(
+        claim_type=ClaimType.FACT,
+        stable_key="preference:response_length",
+        value_json={"value": "short"},
+        confidence=0.7,
+        summary_text="fact with same key and value",
+        is_explicit=True,
+        source_kind="chat.user_input",
+        source_id="s-1",
+        created_at=utc_now_iso(),
+    )
+    result = aggregator.upsert_claim(mismatched)
+
+    assert result.status is AtomStatus.CONFLICT
+    assert result.claim_type is ClaimType.PREFERENCE
+    assert result.support_count == 1
+    assert result.contradict_count == 1
+
+
+def test_aggregator_last_seen_is_monotonic(tmp_path) -> None:
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    aggregator = CanonicalAggregator(store)
+    aggregator.upsert_claim(_claim(value="short", created_at="2026-01-02T00:00:00+00:00"))
+
+    result = aggregator.upsert_claim(_claim(value="short", created_at="2026-01-01T00:00:00+00:00"))
+
+    assert result.last_seen_at == "2026-01-02T00:00:00+00:00"
+    assert result.support_count == 2
+
+
+def test_aggregator_does_not_mutate_deprecated_atom(tmp_path) -> None:
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    aggregator = CanonicalAggregator(store)
+    aggregator.upsert_claim(_claim(value="short", created_at=utc_now_iso()))
+    deprecated = store.resolve_conflict(
+        stable_key="preference:response_length", resolution=AtomStatus.DEPRECATED
+    )
+
+    result = aggregator.upsert_claim(_claim(value="short", created_at=utc_now_iso()))
+
+    assert result.status is AtomStatus.DEPRECATED
+    assert result.revision == deprecated.revision
+    assert result.support_count == deprecated.support_count
+    assert result.confidence == deprecated.confidence
