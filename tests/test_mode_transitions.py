@@ -132,3 +132,33 @@ def test_mode_transitions_messages_use_human_vocabulary() -> None:
             lowered = message.lower()
             for token in forbidden:
                 assert token not in lowered, (current_mode, message)
+
+
+def test_workflow_payload_carries_matching_mode_transitions() -> None:
+    """A mode change in another tab must deliver mode + transitions together."""
+    import asyncio
+
+    from server.ui_hub import UIHub
+
+    async def scenario() -> None:
+        hub = UIHub()
+        payload = await hub.set_session_workflow("S", mode="desktop")
+        assert payload["mode"] == "desktop"
+        transitions = payload["mode_transitions"]
+        assert transitions["current_mode"] == "desktop"
+        assert transitions["presentation"] == {"intent": "computer", "target": "computer"}
+        assert transitions["targets"]["ask"]["allowed"] is True
+
+        event = await hub.get_session_workflow_event("S")
+        event_payload = event["payload"]
+        assert event_payload["mode"] == "desktop"
+        assert event_payload["mode_transitions"]["current_mode"] == "desktop"
+
+        payload = await hub.set_session_workflow("S", mode="ask")
+        assert payload["mode_transitions"]["current_mode"] == "ask"
+        assert payload["mode_transitions"]["presentation"] == {
+            "intent": "discuss",
+            "target": "chat",
+        }
+
+    asyncio.run(scenario())

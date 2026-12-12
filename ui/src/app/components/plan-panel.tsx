@@ -25,7 +25,10 @@ export function PlanPanel({ mode, plan, task, modeTransitions, busy, cancelling,
   const [goal, setGoal] = useState('');
   const running = plan?.status === 'running' || task?.status === 'running';
   const disabled = busy || blocked || running;
-  const canExecute = plan?.status === 'approved' && (mode === 'act' || modeTransitions?.targets.act.allowed === true);
+  // Ignore a stale transitions snapshot whose currentMode no longer
+  // matches the session mode (mode changed in another tab).
+  const freshTransitions = modeTransitions && modeTransitions.currentMode === mode ? modeTransitions : null;
+  const canExecute = plan?.status === 'approved' && (mode === 'act' || freshTransitions?.targets.act.allowed === true);
   const lists = plan ? [
     ['Входит в задачу', plan.scope_in], ['Вне задачи', plan.scope_out], ['Допущения', plan.assumptions],
     ['Нужны данные', plan.inputs_needed], ['Условия завершения', plan.exit_criteria],
@@ -58,7 +61,7 @@ export function PlanPanel({ mode, plan, task, modeTransitions, busy, cancelling,
     </form> : null}
     <div className="mt-3 flex flex-wrap gap-2">
       {plan?.status === 'draft' && mode === 'plan' ? <button type="button" className={buttonClass} disabled={disabled} onClick={() => { void onApprove(plan); }}>Согласовать план</button> : null}
-      {plan?.status === 'approved' ? <button type="button" className={buttonClass} title={modeTransitions?.targets.act.message ?? undefined}
+      {plan?.status === 'approved' ? <button type="button" className={buttonClass} title={freshTransitions?.targets.act.message ?? undefined}
         disabled={disabled || !canExecute} onClick={() => { void onExecute(plan); }}>Выполнить план</button> : null}
       {running ? <button type="button" className={buttonClass} disabled={cancelling} onClick={() => { void onCancel(); }}>{cancelling ? 'Останавливаем…' : 'Остановить план'}</button> : null}
     </div>

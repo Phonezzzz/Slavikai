@@ -12,6 +12,7 @@ from typing import Literal, TypedDict, cast
 
 from core.computer_activity_log import build_computer_activity_summary
 from core.decision.session_end import is_session_end_decision
+from server.http.common.mode_transitions import build_mode_transitions
 from server.ui_session_storage import (
     InMemoryUISessionStorage,
     PersistedFolder,
@@ -323,6 +324,35 @@ class _FolderState:
     name: str
     created_at: str = field(default_factory=_utc_iso_now)
     updated_at: str = field(default_factory=_utc_iso_now)
+
+
+def _workflow_payload(
+    session_id: str,
+    *,
+    mode: str,
+    active_plan: dict[str, JSONValue] | None,
+    active_task: dict[str, JSONValue] | None,
+    auto_state: dict[str, JSONValue] | None,
+) -> dict[str, JSONValue]:
+    """Session workflow snapshot with its mode transitions contract.
+
+    mode and mode_transitions travel together in every session.workflow
+    payload: a tab that learns a new mode from another tab must receive
+    the matching transitions in the same event, never a stale contract.
+    """
+    return {
+        "session_id": session_id,
+        "mode": mode,
+        "active_plan": dict(active_plan) if active_plan is not None else None,
+        "active_task": dict(active_task) if active_task is not None else None,
+        "auto_state": dict(auto_state) if auto_state is not None else None,
+        "mode_transitions": build_mode_transitions(
+            current_mode=mode,
+            active_plan=active_plan,
+            active_task=active_task,
+            auto_state=auto_state,
+        ),
+    }
 
 
 class UIHub:
@@ -1291,13 +1321,13 @@ class UIHub:
     async def get_session_workflow_event(self, session_id: str) -> dict[str, JSONValue]:
         async with self._lock:
             state = self._sessions.get(session_id) or _SessionState()
-            payload: dict[str, JSONValue] = {
-                "session_id": session_id,
-                "mode": state.mode,
-                "active_plan": (dict(state.active_plan) if state.active_plan is not None else None),
-                "active_task": (dict(state.active_task) if state.active_task is not None else None),
-                "auto_state": (dict(state.auto_state) if state.auto_state is not None else None),
-            }
+            payload: dict[str, JSONValue] = _workflow_payload(
+                session_id,
+                mode=state.mode,
+                active_plan=state.active_plan,
+                active_task=state.active_task,
+                auto_state=state.auto_state,
+            )
         return self._build_event("session.workflow", payload)
 
     async def get_events_since(
@@ -1410,47 +1440,35 @@ class UIHub:
                     state.updated_at = _utc_iso_now()
                     await self._persist_session_locked(session_id)
                     self._prune_sessions_locked(keep_session_id=session_id)
-                    payload = {
-                        "session_id": session_id,
-                        "mode": state.mode,
-                        "active_plan": (
-                            dict(state.active_plan) if state.active_plan is not None else None
-                        ),
-                        "active_task": (
-                            dict(state.active_task) if state.active_task is not None else None
-                        ),
-                        "auto_state": (
-                            dict(state.auto_state) if state.auto_state is not None else None
-                        ),
-                    }
+                    payload = _workflow_payload(
+                        session_id,
+                        mode=state.mode,
+                        active_plan=state.active_plan,
+                        active_task=state.active_task,
+                        auto_state=state.auto_state,
+                    )
                     subscribers = list(state.subscribers.values())
                     event = self._build_event("session.workflow", payload)
                     self._append_event_record_locked(state, event)
                     succeeded = True
                 else:
-                    payload = {
-                        "session_id": session_id,
-                        "mode": state.mode,
-                        "active_plan": (
-                            dict(state.active_plan) if state.active_plan is not None else None
-                        ),
-                        "active_task": (
-                            dict(state.active_task) if state.active_task is not None else None
-                        ),
-                        "auto_state": (
-                            dict(state.auto_state) if state.auto_state is not None else None
-                        ),
-                    }
+                    payload = _workflow_payload(
+                        session_id,
+                        mode=state.mode,
+                        active_plan=state.active_plan,
+                        active_task=state.active_task,
+                        auto_state=state.auto_state,
+                    )
         if event is not None:
             self._publish_to_subscribers(subscribers, event)
         if payload is None:
-            payload = {
-                "session_id": session_id,
-                "mode": "ask",
-                "active_plan": None,
-                "active_task": None,
-                "auto_state": None,
-            }
+            payload = _workflow_payload(
+                session_id,
+                mode="ask",
+                active_plan=None,
+                active_task=None,
+                auto_state=None,
+            )
         return succeeded, payload, reason
 
     async def approve_plan_if_current(
@@ -1480,13 +1498,13 @@ class UIHub:
             except Exception:
                 self._sessions[session_id] = previous
                 raise
-            payload: dict[str, JSONValue] = {
-                "session_id": session_id,
-                "mode": next_state.mode,
-                "active_plan": next_state.active_plan,
-                "active_task": next_state.active_task,
-                "auto_state": next_state.auto_state,
-            }
+            payload: dict[str, JSONValue] = _workflow_payload(
+                session_id,
+                mode=next_state.mode,
+                active_plan=next_state.active_plan,
+                active_task=next_state.active_task,
+                auto_state=next_state.auto_state,
+            )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
             try:
@@ -1554,13 +1572,13 @@ class UIHub:
                 self._sessions[session_id] = previous
                 raise
             self._prune_sessions_locked(keep_session_id=session_id)
-            payload: dict[str, JSONValue] = {
-                "session_id": session_id,
-                "mode": next_state.mode,
-                "active_plan": next_state.active_plan,
-                "active_task": next_state.active_task,
-                "auto_state": next_state.auto_state,
-            }
+            payload: dict[str, JSONValue] = _workflow_payload(
+                session_id,
+                mode=next_state.mode,
+                active_plan=next_state.active_plan,
+                active_task=next_state.active_task,
+                auto_state=next_state.auto_state,
+            )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
             try:
@@ -1608,13 +1626,13 @@ class UIHub:
                 if state.auto_state != next_auto_state:
                     state.auto_state = next_auto_state
                     changed = True
-            payload: dict[str, JSONValue] = {
-                "session_id": session_id,
-                "mode": state.mode,
-                "active_plan": (dict(state.active_plan) if state.active_plan is not None else None),
-                "active_task": (dict(state.active_task) if state.active_task is not None else None),
-                "auto_state": (dict(state.auto_state) if state.auto_state is not None else None),
-            }
+            payload: dict[str, JSONValue] = _workflow_payload(
+                session_id,
+                mode=state.mode,
+                active_plan=state.active_plan,
+                active_task=state.active_task,
+                auto_state=state.auto_state,
+            )
             if not changed:
                 subscribers: list[_SubscriberState] = []
                 event: dict[str, JSONValue] | None = None
@@ -1908,13 +1926,13 @@ class UIHub:
                 ),
                 self._build_event(
                     "session.workflow",
-                    {
-                        "session_id": session_id,
-                        "mode": next_state.mode,
-                        "active_plan": active_plan,
-                        "active_task": active_task,
-                        "auto_state": next_state.auto_state,
-                    },
+                    _workflow_payload(
+                        session_id,
+                        mode=next_state.mode,
+                        active_plan=active_plan,
+                        active_task=active_task,
+                        auto_state=next_state.auto_state,
+                    ),
                 ),
             ]
             self._sessions[session_id] = next_state

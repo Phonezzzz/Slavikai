@@ -49,3 +49,16 @@ it('blocks approval and execution during a pending decision', () => {
   const p = props(); render(<PlanPanel {...p} blocked plan={{ ...plan, status: 'approved' }} />);
   fireEvent.click(screen.getByRole('button', { name: 'Выполнить план' })); expect(p.onExecute).not.toHaveBeenCalled();
 });
+
+it('does not execute from a stale transitions snapshot after a mode change elsewhere', () => {
+  const p = props();
+  const approved = { ...plan, status: 'approved' as const, plan_revision: 2 };
+  const stale = parseModeTransitions({ current_mode: 'plan', targets: Object.fromEntries(SESSION_MODE_VALUES.map(mode => [mode, {
+    allowed: mode === 'act', requires_confirm: mode === 'act', reason_code: null, message: null,
+  }])) });
+  render(<PlanPanel {...p} mode="ask" plan={approved} modeTransitions={stale} />);
+  const button = screen.getByRole('button', { name: 'Выполнить план' }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  fireEvent.click(button);
+  expect(p.onExecute).not.toHaveBeenCalled();
+});
