@@ -62,6 +62,19 @@ class ToolDescriptor:
     unavailable_detail: Callable[[], tuple[str, str, bool] | None] | None = None
 
 
+@dataclass(frozen=True)
+class ToolListSnapshot:
+    """The model's tool list together with why every other tool is missing.
+
+    Listing and dispatch must agree, so the reason is captured in the same pass
+    that produced the list (DOT P2 on #338): a refusal never re-probes health and
+    never reports a policy filter as a broken environment.
+    """
+
+    specs: list[ToolSpec]
+    hidden: dict[str, tuple[str, str, bool]]
+
+
 CallEffect = Literal["read_only", "state_changing", "unknown"]
 
 
@@ -282,16 +295,7 @@ class ToolRegistry:
             self._logger.warning("tool_availability_probe_failed", extra={"tool": descriptor.name})
             return False
 
-    def hidden_reason(self, name: str) -> tuple[str, str, bool] | None:
-        """Why a registered tool is hidden: (reason_code, message, review_required).
-
-        ``None`` means the tool is unknown here or is published: the caller
-        keeps its own answer. A hidden tool must not look like a tool that was
-        never registered (E04-T04).
-        """
-        descriptor = self._tools.get(name)
-        if descriptor is None or self._published(descriptor):
-            return None
+    def _hidden_detail(self, descriptor: ToolDescriptor) -> tuple[str, str, bool]:
         if descriptor.unavailable_detail is not None:
             try:
                 detail = descriptor.unavailable_detail()
@@ -299,17 +303,58 @@ class ToolRegistry:
                 detail = None
             if detail is not None:
                 return detail
-        try:
-            availability = descriptor.availability() if descriptor.availability else None
-        except Exception:  # noqa: BLE001 - a failed probe proves nothing
-            availability = ToolAvailability.UNKNOWN
-        reason_code = (
-            "sandbox_execution_unavailable"
-            if availability is ToolAvailability.UNAVAILABLE
-            else "sandbox_execution_unverified"
+        return (
+            "sandbox_execution_unavailable",
+            "Изолированное исполнение недоступно: проба среды не подтвердила запуск.",
+            False,
         )
-        message = "Изолированное исполнение недоступно: проба среды не подтвердила запуск."
-        return reason_code, message, False
+
+    def list_tool_specs_snapshot(self, *, policy: RunPolicy | None = None) -> ToolListSnapshot:
+        """The published list and the reason of every tool left out of it.
+
+        One pass: the same probe result that hides a tool is the one reported
+        if the model asks for it (DOT P2 on #338).
+        """
+        specs: list[ToolSpec] = []
+        hidden: dict[str, tuple[str, str, bool]] = {}
+        target = policy.execution_target if policy is not None else "sandbox"
+        for descriptor in self._tools.values():
+            if not descriptor.enabled:
+                hidden[descriptor.name] = (
+                    "tool_disabled_by_user",
+                    "Инструмент отключён пользователем для этого запуска.",
+                    False,
+                )
+                continue
+            if not descriptor.model_exposed or target not in descriptor.execution_targets:
+                hidden[descriptor.name] = (
+                    "model_tool_not_exposed",
+                    "Инструмент не входит в набор для этого режима и цели исполнения.",
+                    False,
+                )
+                continue
+            if (
+                policy is not None
+                and self._mode_policy_error(descriptor.name, descriptor.capability, policy=policy)
+                is not None
+            ):
+                hidden[descriptor.name] = (
+                    "model_tool_not_exposed",
+                    "Инструмент не разрешён политикой этого запуска.",
+                    False,
+                )
+                continue
+            if not self._published(descriptor):
+                hidden[descriptor.name] = self._hidden_detail(descriptor)
+                continue
+            specs.append(
+                ToolSpec(
+                    name=descriptor.name,
+                    description=descriptor.description,
+                    parameters_schema=dict(descriptor.parameters_schema),
+                )
+            )
+        return ToolListSnapshot(specs=specs, hidden=hidden)
 
     def list_tool_specs(self, *, policy: RunPolicy | None = None) -> list[ToolSpec]:
         """Tools the model may see in this run.
@@ -329,43 +374,12 @@ class ToolRegistry:
         is planning, not execution; the plan guard enforces the steps
         at execution time.
         """
-        if policy is not None:
-            target = policy.execution_target
-            if target not in ("sandbox", "desktop"):
-                self._logger.warning("tool_list_unknown_target", extra={"target": str(target)})
-                return []
-            return [
-                ToolSpec(
-                    name=descriptor.name,
-                    description=descriptor.description,
-                    parameters_schema=dict(descriptor.parameters_schema),
-                )
-                for descriptor in self._tools.values()
-                if (
-                    descriptor.enabled
-                    and descriptor.model_exposed
-                    and target in descriptor.execution_targets
-                    and self._mode_policy_error(
-                        descriptor.name, descriptor.capability, policy=policy
-                    )
-                    is None
-                    and self._published(descriptor)
-                )
-            ]
-        return [
-            ToolSpec(
-                name=descriptor.name,
-                description=descriptor.description,
-                parameters_schema=dict(descriptor.parameters_schema),
+        if policy is not None and policy.execution_target not in ("sandbox", "desktop"):
+            self._logger.warning(
+                "tool_list_unknown_target", extra={"target": str(policy.execution_target)}
             )
-            for descriptor in self._tools.values()
-            if (
-                descriptor.enabled
-                and descriptor.model_exposed
-                and "sandbox" in descriptor.execution_targets
-                and self._published(descriptor)
-            )
-        ]
+            return []
+        return self.list_tool_specs_snapshot(policy=policy).specs
 
     def call(
         self,

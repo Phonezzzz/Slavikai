@@ -746,7 +746,8 @@ class AutoPresetRunner:
                         pinned=frame.policy_sha256,
                         current=current_policy.sha256,
                     )
-            tool_specs = self.parent.tool_registry.list_tool_specs(policy=gateway.run_policy)
+            snapshot = self.parent.tool_registry.list_tool_specs_snapshot(policy=gateway.run_policy)
+            tool_specs = snapshot.specs
             system_prompt = AUTO_V1_SYSTEM_PROMPT
             if skill_resolution is not None:
                 system_prompt = f"{system_prompt}\n\n{skill_resolution.system_instruction()}"
@@ -790,8 +791,9 @@ class AutoPresetRunner:
                 # E04-T04: a proven runtime loss mid-run re-reads the list
                 # instead of advertising a tool that just refused.
                 tool_specs_provider=lambda: (
-                    self.parent.tool_registry.list_tool_specs(policy=gateway.run_policy)
+                    self.parent.tool_registry.list_tool_specs_snapshot(policy=gateway.run_policy)
                 ),
+                hidden_tools=snapshot.hidden,
             )
             state["execution_metrics"] = {
                 "tool_calls_used": len(loop_result.tool_calls),

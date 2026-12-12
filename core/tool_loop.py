@@ -4,7 +4,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -24,6 +24,7 @@ from llm.stream_model import (
 from llm.types import LLMResult, LLMUsage, ModelConfig, ToolCall, ToolSpec
 from shared.models import JSONValue, LLMMessage, ToolRequest, ToolResult
 from shared.tool_capture import CaptureBinding, ToolCaptureContext, ToolCaptureFault
+from tools.tool_registry import ToolListSnapshot
 
 
 @dataclass(frozen=True)
@@ -170,15 +171,20 @@ class AgentToolLoop:
         capture_binding: CaptureBinding | None = None,
         on_before_generate: Callable[[PromptBudgetSample], None] | None = None,
         prompt_budget_chars: int | None = None,
-        tool_specs_provider: Callable[[], list[ToolSpec]] | None = None,
+        tool_specs_provider: Callable[[], list[ToolSpec] | ToolListSnapshot] | None = None,
+        hidden_tools: Mapping[str, tuple[str, str, bool]] | None = None,
     ) -> AgentToolLoopResult:
         """Run the loop.
 
         ``tool_specs_provider`` (E04-T04) re-reads the published list when a
         call proves the backend is unavailable: the run then stops advertising
-        a capability that just refused. Without it the list is the snapshot the
-        caller passed, and nothing changes.
+        a capability that just refused. It may return a ``ToolListSnapshot``,
+        which then also carries the reason of every hidden tool, so a refusal
+        never re-probes health and can never report a policy filter as a broken
+        environment (DOT P2 on #338). Without it the list is the snapshot the
+        caller passed, and a refusal stays generic.
         """
+        reasons = dict(hidden_tools or {})
         if capture_binding is not None and not isinstance(capture_binding, CaptureBinding):
             raise ToolCaptureFault("workspace_capture_binding_invalid")
         if (
@@ -427,6 +433,7 @@ class AgentToolLoop:
                             tool_call=tool_call,
                             allowed_tool_names=allowed_tool_names,
                             capture_binding=capture_binding,
+                            hidden_tools=reasons,
                         )
                 except (ApprovalRequired, UserAuthRequired) as exc:
                     exc.continuation = deepcopy(
@@ -486,7 +493,13 @@ class AgentToolLoop:
                     # the batch the model already emitted: the remaining calls
                     # of this response were generated against it and stay
                     # fail-closed at the gateway and in the handler.
-                    tools = tool_specs_provider()
+                    refreshed = tool_specs_provider()
+                    if isinstance(refreshed, ToolListSnapshot):
+                        tools = refreshed.specs
+                        reasons = dict(refreshed.hidden)
+                    else:
+                        tools = refreshed
+                        reasons = {}
                 history.append(
                     LLMMessage(
                         role="tool",
@@ -552,7 +565,9 @@ class AgentToolLoop:
         final_gate: Callable[[Sequence[ExecutedToolCall]], str | None] | None = None,
         on_before_generate: Callable[[PromptBudgetSample], None] | None = None,
         prompt_budget_chars: int | None = None,
+        hidden_tools: Mapping[str, tuple[str, str, bool]] | None = None,
     ) -> Generator[StreamEvent, None, AgentToolLoopResult]:
+        hidden_tools = {**(hidden_tools or {})}
         history = list(messages)
         executed: list[ExecutedToolCall] = []
         visible_text = ""
@@ -806,6 +821,7 @@ class AgentToolLoop:
                             gateway=gateway,
                             tool_call=tool_call,
                             allowed_tool_names=allowed_tool_names,
+                            hidden_tools=hidden_tools,
                         )
                 except UserAuthRequired:
                     yield Error(
@@ -974,9 +990,10 @@ def _dispatch_model_tool_call(
     tool_call: ToolCall,
     allowed_tool_names: set[str],
     capture_binding: CaptureBinding | None = None,
+    hidden_tools: Mapping[str, tuple[str, str, bool]] | None = None,
 ) -> ToolResult:
     if tool_call.name not in allowed_tool_names:
-        hidden = gateway.registry.hidden_reason(tool_call.name)
+        hidden = (hidden_tools or {}).get(tool_call.name)
         if hidden is not None:
             # E04-T04: a tool that exists but is hidden says why, with the same
             # shape as any other pre-launch refusal, instead of looking like an

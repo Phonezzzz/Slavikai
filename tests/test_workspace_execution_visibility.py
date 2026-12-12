@@ -64,11 +64,9 @@ def _hidden_registry(
 
 def test_a_hidden_tool_names_its_reason_and_message() -> None:
     registry = _hidden_registry("Среда изолированного исполнения деградировала.")
-    reason_code, message, review_required = registry.hidden_reason("workspace_run") or (
-        "",
-        "",
-        False,
-    )
+    reason_code, message, review_required = registry.list_tool_specs_snapshot().hidden[
+        "workspace_run"
+    ]
     assert reason_code == "sandbox_execution_unavailable"
     assert "деградировала" in message
     assert review_required is False
@@ -81,11 +79,9 @@ def test_a_blocked_principal_keeps_its_own_reason_over_the_probe() -> None:
         reason_code="workspace_principal_stage_busy",
         review_required=True,
     )
-    reason_code, message, review_required = registry.hidden_reason("workspace_run") or (
-        "",
-        "",
-        False,
-    )
+    reason_code, message, review_required = registry.list_tool_specs_snapshot().hidden[
+        "workspace_run"
+    ]
     assert reason_code == "workspace_principal_stage_busy"
     assert review_required is True
     assert "удержанный stage" in message
@@ -94,8 +90,73 @@ def test_a_blocked_principal_keeps_its_own_reason_over_the_probe() -> None:
 def test_a_published_tool_has_no_hidden_reason() -> None:
     registry = ToolRegistry()
     registry.register("workspace_run", _ok, availability=lambda: ToolAvailability.AVAILABLE)
-    assert registry.hidden_reason("workspace_run") is None
-    assert registry.hidden_reason("unknown_tool") is None
+    snapshot = registry.list_tool_specs_snapshot()
+    assert [spec.name for spec in snapshot.specs] == ["workspace_run"]
+    assert "workspace_run" not in snapshot.hidden
+    assert "unknown_tool" not in snapshot.hidden
+
+
+def test_a_policy_hidden_tool_is_not_reported_as_a_broken_environment() -> None:
+    """Policy and health are separate facts (DOT P2 on #338)."""
+    from core.run_contract import RunPolicy
+
+    registry = _hidden_registry("Среда изолированного исполнения недоступна.")
+    registry.register(
+        "workspace_write",
+        _ok,
+        capability="write",
+        availability=lambda: ToolAvailability.UNAVAILABLE,
+    )
+    snapshot = registry.list_tool_specs_snapshot(
+        policy=RunPolicy(mode="ask", execution_target="sandbox")
+    )
+
+    reason_code, message, review_required = snapshot.hidden["workspace_write"]
+    assert reason_code == "model_tool_not_exposed"
+    assert "политик" in message
+    assert "недоступна" not in message
+    assert review_required is False
+
+    health = _hidden_registry("Проба не подтвердила запуск.").list_tool_specs_snapshot()
+    assert health.hidden["workspace_run"][0] == "sandbox_execution_unavailable"
+
+
+def test_the_refusal_uses_the_list_snapshot_and_not_a_fresh_probe() -> None:
+    """A second probe could disagree with the list the model saw."""
+    from core.tool_gateway import ToolGateway
+    from core.tool_loop import _dispatch_model_tool_call
+
+    probes: list[str] = []
+
+    def _probe() -> ToolAvailability:
+        probes.append("probe")
+        return ToolAvailability.UNAVAILABLE if len(probes) == 1 else ToolAvailability.UNKNOWN
+
+    registry = ToolRegistry()
+    registry.register(
+        "workspace_run",
+        _ok,
+        availability=_probe,
+        unavailable_detail=lambda: (
+            "sandbox_execution_unavailable",
+            "Проба при выдаче списка не подтвердила запуск.",
+            False,
+        ),
+    )
+    # The first probe answered the list; a later probe would now say UNKNOWN,
+    # but the refusal must not probe again.
+    snapshot = registry.list_tool_specs_snapshot()
+
+    result = _dispatch_model_tool_call(
+        gateway=ToolGateway(registry=registry),
+        tool_call=ToolCall("call-1", "workspace_run", {"path": "scripts/run.py"}),
+        allowed_tool_names=set(),
+        hidden_tools=snapshot.hidden,
+    )
+
+    assert result.ok is False
+    assert result.meta["reason_code"] == "sandbox_execution_unavailable"
+    assert len(probes) == 1
 
 
 def test_a_call_to_a_hidden_tool_is_not_reported_as_an_unknown_tool() -> None:
@@ -108,6 +169,7 @@ def test_a_call_to_a_hidden_tool_is_not_reported_as_an_unknown_tool() -> None:
         gateway=gateway,
         tool_call=ToolCall("call-1", "workspace_run", {"path": "scripts/run.py"}),
         allowed_tool_names=set(),
+        hidden_tools=registry.list_tool_specs_snapshot().hidden,
     )
 
     assert result.ok is False
