@@ -2012,8 +2012,9 @@ def test_click_at_visual_only_is_unverified_without_effect(
     # pixels, so the result is honestly UNVERIFIED with no effect and
     # a fresh post-click screenshot for the caller to compare.
     # E03-T10 slice C2 (PD-002): the click proceeds only with the
-    # explicit scope (allow_unverified_password_status=true) — the
-    # password status of the point is unverifiable without a tree.
+    # caller assertion (allow_unverified_password_status=true) —
+    # the password status of the point is unverifiable without a
+    # tree. The assertion is not a scoped authorization.
     fake.tree_nodes = _tree_nodes(visual_only=True)
     meta = _screenshot(scoped_service, full_screen=True)
     result = _call(
@@ -8255,9 +8256,11 @@ def test_click_at_visual_only_without_pd002_scope_refused(
 ) -> None:
     # E03-T10 slice C2 (PD-002): with NO tree the password status of
     # the point is unverifiable — the visual-only click no longer
-    # proceeds silently (the old F1/PD-002 boundary). Without the
-    # explicit scope it is refused with a typed error before any
-    # dispatch; the backend sees no click_at call.
+    # proceeds silently (the old F1/PD-002 boundary). By default it
+    # is refused with a typed error before any dispatch; the backend
+    # sees no click_at call. The allow_unverified_password_status
+    # parameter is a caller assertion, not a scoped authorization —
+    # no trusted grant seam exists and no production caller sets it.
     fake.tree_nodes = _tree_nodes(visual_only=True)
     fake.tree_truncated = True
     meta = _screenshot(scoped_service, full_screen=True)
@@ -8275,7 +8278,7 @@ def test_click_at_visual_only_without_pd002_scope_refused(
 def test_click_at_visual_only_scope_param_must_be_bool(
     scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
 ) -> None:
-    # The PD-002 scope is a strict boolean: a non-bool value is
+    # The caller assertion is a strict boolean: a non-bool value is
     # rejected as invalid params, never coerced.
     fake.tree_nodes = _tree_nodes(visual_only=True)
     meta = _screenshot(scoped_service, full_screen=True)
@@ -8293,6 +8296,124 @@ def test_click_at_visual_only_scope_param_must_be_bool(
         )
         == "invalid_params"
     )
+
+
+def test_click_at_visual_only_assertion_does_not_bypass_overlap(
+    scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Negative control for the exact exclusion scope of
+    # allow_unverified_password_status: the caller assertion bypasses
+    # ONLY the password-status refusal. An overlapping window covering
+    # the point still refuses the click before dispatch.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    # Screenshot (100,100) at scale 0.5 maps to screen (200,200); the
+    # added window covers that point on the same workspace.
+    fake.windows = [
+        _window(),
+        _window(
+            window_id=2,
+            app_id="org.gnome.Calculator",
+            title="Calculator",
+            bounds={"x": 100, "y": 100, "width": 500, "height": 400},
+            focused=False,
+            pid=2345,
+        ),
+    ]
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 100,
+                "y": 100,
+                "allow_unverified_password_status": True,
+            },
+        )
+        == "overlapping_window"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_visual_only_assertion_does_not_bypass_elevation(
+    scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Negative control: the caller assertion does not bypass the
+    # elevation hard deny in _pre_dispatch (PD-002 keeps known
+    # password/elevation targets hard-deny).
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.windows = [_window(app_id="org.gnome.Shell")]
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 100,
+                "y": 100,
+                "allow_unverified_password_status": True,
+            },
+        )
+        == "elevation_denied"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_visual_only_assertion_does_not_bypass_geometry(
+    scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Negative control: the caller assertion does not bypass the
+    # target/geometry binding — a window that moved after the
+    # screenshot still refuses the click as stale.
+    fake.tree_nodes = _tree_nodes(visual_only=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.windows = [_window(bounds={"x": 10, "y": 0, "width": 2560, "height": 1440})]
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 100,
+                "y": 100,
+                "allow_unverified_password_status": True,
+            },
+        )
+        == "stale_screenshot"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_assertion_ignored_with_tree_password_hard_deny(
+    scoped_service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # Negative control: with a tree the password check runs on the
+    # point node and the caller assertion is ignored — a known
+    # password field stays hard-deny even with the flag set.
+    fake.tree_nodes = _tree_nodes(password_focused=True)
+    meta = _screenshot(scoped_service, full_screen=True)
+    # The password node covers (100..500, 100..140) screen; screenshot
+    # (150,60) at scale 0.5 maps to screen (300,120) — inside it.
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {
+                "window_id": 1,
+                "screenshot_id": meta["screenshot_id"],
+                "x": 150,
+                "y": 60,
+                "allow_unverified_password_status": True,
+            },
+        )
+        == "password_field"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
 
 
 def test_click_at_visual_only_post_click_store_failure_stays_unverified(
@@ -10923,7 +11044,7 @@ def test_click_at_visual_only_unscoped_tree_still_clicks(
     # Boundary of the tree_not_scoped refusal: with NO content tree
     # there is no tree-based check to be wrong, so tree_not_scoped
     # does not apply — but the visual-only click still needs the
-    # PD-002 scope (E03-T10 slice C2), granted here, because the
+    # caller assertion (E03-T10 slice C2), passed here, because the
     # password status of the point is unverifiable without a tree.
     fake.tree_nodes = _tree_nodes(visual_only=True)
     fake.tree_scoped = False

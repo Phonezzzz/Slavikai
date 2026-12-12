@@ -39,23 +39,32 @@ upstream-first session-split и explicit close; C2 — fail-closed для нед
 S — STOP/TTL; R — гонки `cul_mcp`.
 
 **Слито.** O — observe: PR #314, `main` `44a5d4d2` (claim `runtime.desktop.observe` +
-negative controls). C2 — fail-closed для недоступных гарантий: PR #321, `main` `b8be0b44`
-(visual-only `click_at` без PD-002 scope; claim `runtime.desktop.control`). R — гонки
+negative controls). C2 — отказ visual-only `click_at` по умолчанию: PR #321, `main`
+`b8be0b44` (без дерева парольный статус точки непроверяем — typed отказ
+`password_status_unverified`; claim `runtime.desktop.control`). Scoped-авторизация
+PD-002 не реализована: `allow_unverified_password_status` — boolean вызывающего, а не
+grant; доверенного grant-seam нет, production-вызывающего у флага нет. R — гонки
 `cul_mcp`: PR #312, `main` `8f656bc1` (generation-identity reader/stderr, a11y probe,
-bool `window_id`). Осталось: C1 (blocked — upstream CUL session-split) и S (blocked —
-решение TD по TTL).
+bool `window_id`). Осталось: C1 (blocked — upstream CUL session-split), S (STOP/TTL
+wiring; семантика — Execution) и scoped-авторизация PD-002.
 
 **Открытые блокеры.** Не объявлять сделанным:
 
 - после TTL повторный STOP отдаёт `stopped: true` при возможно живом CUL
   (`host_bridge/desktop.py:2399–2428`) — security-critical;
-- session-split в коде отсутствует (C1 — blocked, upstream CUL session-split); fail-closed
-  для недоступных гарантий закрыт срезом C2 (PR #321, `main` `b8be0b44`);
+- session-split в коде отсутствует (C1 — blocked, upstream CUL session-split);
+- scoped-авторизация PD-002 отсутствует: visual-only `click_at` отказывает по умолчанию
+  (C2, PR #321), но boolean вызывающего не является grant — при production-wiring флаг
+  должен быть привязан к доверенному approval, а не устанавливаться моделью; Gate 2
+  открыт;
 - pixel isolation не доказана — Gate 3 открыт;
 - A14 live не выполнен — Gate 4 открыт.
 
-TTL для неподтверждённого kill и idle backend — запрос к TD (issue #225, комментарий
-`7500761541`); решение не принято.
+TTL для неподтверждённого kill и idle backend — решён TD 2026-12-12 (вариант B: 600 s
+idle/re-probe retention — не доказательство смерти; без доказательства typed
+unconfirmed, `stopped: false`; terminal fence и unresolved kill — durable, bounded
+capacity с fail-closed). Семантика — Execution, wiring — Interaction (срез S);
+реализация не выполнена.
 
 **Приёмка.** Каждый срез O/C1/C2/S/R принят по своему критерию на своём merge SHA; семантика
 STOP не зависит от наличия profiles; `desktop.health` доступен; регрессионные тесты на
@@ -120,10 +129,11 @@ Browser profile/lease — принятый контракт K-6. Регресс�
 
 Порядок — намеренный, не очередь.
 
-1. E03-T10: слиты срезы O / C2 / R (PR #314 / #321 / #312); открыты C1 / S и вопрос TTL —
-   самый старый блокер; закрыть до расширения Desktop. Остаток: недоказанная изоляция
-   кадра (Gate 3), живой A14 (Gate 4), ложный `stopped: true` после TTL, отсутствие
-   session-split (C1); TTL — открытый вопрос к TD (issue #225, комментарий `7500761541`).
+1. E03-T10: слиты срезы O / C2 / R (PR #314 / #321 / #312); открыты C1, S и
+   scoped-авторизация PD-002 — самый старый блокер; закрыть до расширения Desktop.
+   Остаток: недоказанная изоляция кадра (Gate 3), живой A14 (Gate 4), ложный
+   `stopped: true` после TTL, отсутствие session-split (C1); TTL решён TD 2026-12-12
+   (вариант B), wiring среза S не выполнен.
 2. Доставка результатов — пользовательская ценность без зависимости от E03.
 3. Identity/principal проверки — до допуска members.
 4. E06 после coverage parity по режимам; E03-T11 — после T10 либо offline по Q4.
@@ -138,7 +148,7 @@ Seam'ы, которые нужны другим двигателям:
 
 | Вопрос | Владелец |
 |---|---|
-| TTL для неподтверждённого kill и idle backend | TD (запрос 7500761541) |
+| Scoped-авторизация PD-002 (grant-seam для visual-only click) | TD/Owner |
 | Политика публикации кадра и capture scope | Owner (Gate 3) |
 | Судьба `server/http_api.py` shim | TD (вход: E08) |
 | Расширение состава членов закрытой группы | Owner, после principal-проверок |

@@ -298,21 +298,19 @@ _LIST_WINDOW_APP_ID_CHARS: Final[int] = 64
 _LIST_WINDOW_WM_CLASS_CHARS: Final[int] = 64
 BACKEND_IDLE_TTL_S: Final[float] = 600.0
 BACKEND_IDLE_GRACE_S: Final[float] = 180.0
-# Doctor readiness flags split by family (Codex #213 wave 2, P2
-# 4764782022 — the daemon gates observe and control separately; see
-# cul_mcp._DOCTOR_READY_FLAGS for the full "ready" set). Observe needs
-# only the tree/window machinery; control additionally needs the input
-# path. can_capture_screenshots is in neither set (doctor never
-# screenshots; it reports "unverified", which is not a blocker).
+# Doctor readiness flags for the observe family (Codex #213 wave 2,
+# P2 4764782022 — the daemon gates observe and control separately).
+# Observe needs only the tree/window machinery. Control readiness is
+# NOT a flag subset: is_control_available is the full doctor
+# readiness (cul_mcp._DOCTOR_READY_FLAGS, all six flags, plus
+# blockers and the Wayland session check) — never weaker than
+# is_available. can_capture_screenshots is in neither set (doctor
+# never screenshots; it reports "unverified", which is not a
+# blocker).
 OBSERVE_READY_FLAGS: Final[tuple[str, ...]] = (
     "can_register_mcp_tools",
     "can_build_accessibility_tree",
     "can_query_windows",
-)
-CONTROL_READY_FLAGS: Final[tuple[str, ...]] = (
-    "can_focus_apps",
-    "can_focus_windows",
-    "can_send_development_input",
 )
 
 # AT-SPI role that marks a password field (verified: atspi_tree.rs,
@@ -4875,11 +4873,16 @@ class HostDesktopService:
 
         E03-T10 slice C2 (PD-002): with no accessibility tree the
         password status of the point is unverifiable, so the click is
-        refused with ``password_status_unverified`` unless the caller
-        explicitly passes ``allow_unverified_password_status=true``
-        (the PD-002 scope — the caller accepts the residual risk that
-        the point may be a password field). With a tree the password
-        check runs on the point node and the scope is ignored.
+        refused with ``password_status_unverified`` by default. The
+        ``allow_unverified_password_status=true`` parameter is a
+        caller-supplied assertion of the PD-002 residual risk (the
+        point may be a password field), NOT a scoped authorization:
+        no trusted grant seam binds it to an approval, principal or
+        run, and no production caller sets it. PD-002 (Owner decision,
+        PR #213 comment 7490302299) permits screenshot-bound
+        visual-only click with authorization preserved; the scoped
+        authorization mechanism is not implemented. With a tree the
+        password check runs on the point node and the flag is ignored.
         """
         _check_params(
             params,
@@ -5040,7 +5043,7 @@ class HostDesktopService:
             # reads the same possibly-truncated tree as focused input —
             # a password node in the dropped tail is invisible to
             # _node_at_point. Refuse before dispatch; the no-tree
-            # case is refused below without the PD-002 scope
+            # case is refused below without the caller assertion
             # (E03-T10 slice C2).
             _require_complete_tree(pre_state, "click_at")
             if _is_password_node(pre_point_node):
@@ -5054,18 +5057,21 @@ class HostDesktopService:
             # status of the point is unverifiable — the service cannot
             # prove the click does not land in a password field. The
             # old F1/PD-002 boundary let the visual-only click proceed
-            # silently; it now refuses with a typed error unless the
-            # caller explicitly grants the PD-002 scope
-            # (allow_unverified_password_status=true). Elevation is
-            # still denied upstream in _pre_dispatch; this refusal is
-            # about the password status only. No dispatch, no
-            # indicator check, no side effect.
+            # silently; it now refuses with a typed error by default.
+            # allow_unverified_password_status=true is a caller
+            # assertion of the residual risk, not a scoped
+            # authorization — no trusted grant seam exists and no
+            # production caller sets it. The flag bypasses ONLY this
+            # refusal: elevation is still denied upstream in
+            # _pre_dispatch, and allowlist, overlap, geometry binding
+            # and indicator checks above/below still apply. No
+            # dispatch, no indicator check, no side effect.
             raise DesktopError(
                 "password_status_unverified",
                 f"point ({screen_x},{screen_y}) has no accessibility tree, so its "
                 "password status cannot be verified; visual-only click_at refuses "
-                "without the PD-002 scope (pass allow_unverified_password_status=true "
-                "to click with unverified password status)",
+                "by default (allow_unverified_password_status=true is a caller "
+                "assertion of the PD-002 residual risk, not a scoped authorization)",
             )
         pre_caret = pre_point_node.caret_offset if pre_point_node is not None else None
         pre_focused = _focused_node(pre_state["nodes"])  # type: ignore[arg-type]
