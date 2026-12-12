@@ -4,7 +4,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from core.computer_backend import ComputerBackend  # noqa: F401 (re-exported for type checks)
+from core.computer_backend import (
+    ComputerBackend,  # noqa: F401 (re-exported for type checks)
+    PythonAvailabilityReading,
+)
 from core.rootless_podman import QUALIFIED_PYTHON_IMAGE
 from core.tool_gateway import ToolGateway
 from core.workspace_python_execution import (
@@ -93,26 +96,41 @@ class ContainerComputerBackend:
         ``UNKNOWN`` is reserved for a probe that cannot answer: a check raising
         anything untyped proves nothing about the environment.
         """
+        return self.python_availability_reading(principal_id=principal_id).availability
+
+    def python_availability_reading(
+        self, *, principal_id: str | None = None
+    ) -> PythonAvailabilityReading:
+        """The probe and the stage fact in one pass (DOT P2 on #342).
+
+        The stage question is asked here, once, and its answer travels with the
+        availability it belongs to, so the reason for hiding the tool and the
+        decision to hide it describe the same observation.
+        """
         if not self._python_execution_qualified():
-            return ToolAvailability.UNAVAILABLE
+            return PythonAvailabilityReading(availability=ToolAvailability.UNAVAILABLE)
         executor = self.python_executor
         assert executor is not None  # justified by the qualification above
         try:
             if not executor.is_available():
-                return ToolAvailability.UNAVAILABLE
+                return PythonAvailabilityReading(availability=ToolAvailability.UNAVAILABLE)
             if not self._staging_ready(executor):
-                return ToolAvailability.UNAVAILABLE
+                return PythonAvailabilityReading(availability=ToolAvailability.UNAVAILABLE)
             if principal_id is not None:
                 pool = executor.staging_pool
                 assert pool is not None  # justified by _staging_ready
                 if pool.principal_blocked(principal_id):
                     # A retained stage refuses this principal on the next run
                     # (``prepare``), so a green helper does not make the tool
-                    # available to it (E04-T04, DOT P2).
-                    return ToolAvailability.UNAVAILABLE
+                    # available to it (E04-T04, DOT P2). The reason keeps its
+                    # own code: a busy stage is not a lost environment.
+                    return PythonAvailabilityReading(
+                        availability=ToolAvailability.UNAVAILABLE,
+                        principal_stage_busy=True,
+                    )
         except Exception:  # noqa: BLE001 - a failed probe is not availability
-            return ToolAvailability.UNKNOWN
-        return ToolAvailability.AVAILABLE
+            return PythonAvailabilityReading(availability=ToolAvailability.UNKNOWN)
+        return PythonAvailabilityReading(availability=ToolAvailability.AVAILABLE)
 
     def execute_python(
         self,

@@ -11,6 +11,28 @@ from shared.tool_capture import ToolCaptureContext
 from shared.workspace_binding import WorkspaceBinding
 
 
+@dataclass(frozen=True)
+class PythonAvailabilityReading:
+    """One reading of the run backend (E04-T04).
+
+    The probe result and the principal-stage fact come from the same pass, so a
+    reason built from it never describes a different moment than the decision
+    it explains (DOT P2 on #342).
+    """
+
+    availability: ToolAvailability
+    principal_stage_busy: bool = False
+
+
+@runtime_checkable
+class PythonAvailabilityReadingProbe(Protocol):
+    """Backend that answers the probe and the stage question in one pass."""
+
+    def python_availability_reading(
+        self, *, principal_id: str | None = None
+    ) -> PythonAvailabilityReading: ...
+
+
 @runtime_checkable
 class PythonAvailabilityProbe(Protocol):
     """Backend that can answer whether Python execution is available now.
@@ -40,6 +62,26 @@ def python_execution_availability(
         return backend.python_availability(principal_id=principal_id)
     except Exception:  # noqa: BLE001 - a failed probe proves nothing (E04-T04)
         return ToolAvailability.UNKNOWN
+
+
+def python_execution_reading(
+    backend: ComputerBackend | None, *, principal_id: str | None = None
+) -> PythonAvailabilityReading:
+    """The probe and the stage fact, read once from the backend.
+
+    A backend that cannot answer the stage question reports no stage fact: the
+    reason then stays about the probe only instead of inventing one.
+    """
+    if backend is None:
+        return PythonAvailabilityReading(availability=ToolAvailability.UNAVAILABLE)
+    if isinstance(backend, PythonAvailabilityReadingProbe):
+        try:
+            return backend.python_availability_reading(principal_id=principal_id)
+        except Exception:  # noqa: BLE001 - a failed probe proves nothing (E04-T04)
+            return PythonAvailabilityReading(availability=ToolAvailability.UNKNOWN)
+    return PythonAvailabilityReading(
+        availability=python_execution_availability(backend, principal_id=principal_id)
+    )
 
 
 @runtime_checkable
@@ -90,8 +132,13 @@ class LocalComputerBackend:
 
     def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
         """This backend never runs a script, so it never publishes the tool."""
+        return self.python_availability_reading(principal_id=principal_id).availability
+
+    def python_availability_reading(
+        self, *, principal_id: str | None = None
+    ) -> PythonAvailabilityReading:
         del principal_id
-        return ToolAvailability.UNAVAILABLE
+        return PythonAvailabilityReading(availability=ToolAvailability.UNAVAILABLE)
 
     def execute_python(
         self,

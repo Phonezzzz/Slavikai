@@ -23,7 +23,7 @@ from core.computer_activity_log import ComputerActivityLog
 from core.computer_backend import (
     ComputerBackend,
     LocalComputerBackend,
-    python_execution_availability,
+    python_execution_reading,
 )
 from core.container_computer_backend import ContainerComputerBackend
 from core.decision.handler import DecisionHandler
@@ -480,19 +480,17 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         return observation.availability
 
     def _observe_workspace_run(self) -> _WorkspaceRunObservation:
-        """The probe and the stage question, read once for one listing pass."""
-        availability = python_execution_availability(
-            self._python_backend, principal_id=self.user_id
+        """The probe and the stage question, read once for one listing pass.
+
+        The backend answers both in one reading (``python_execution_reading``);
+        asking the pool again here would be a second look at a state that may
+        have changed (DOT P2 on #342).
+        """
+        reading = python_execution_reading(self._python_backend, principal_id=self.user_id)
+        return _WorkspaceRunObservation(
+            availability=reading.availability,
+            stage_blocked=reading.principal_stage_busy,
         )
-        blocked = False
-        executor = getattr(self._python_backend, "python_executor", None)
-        pool = getattr(executor, "staging_pool", None)
-        if pool is not None:
-            try:
-                blocked = bool(pool.principal_blocked(self.user_id))
-            except Exception:  # noqa: BLE001 - the note is best effort
-                blocked = False
-        return _WorkspaceRunObservation(availability=availability, stage_blocked=blocked)
 
     def _workspace_run_hidden_detail(
         self, availability: ToolAvailability

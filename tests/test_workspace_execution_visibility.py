@@ -229,25 +229,51 @@ def test_unknown_after_available_is_not_a_proven_loss(tmp_path: Path) -> None:
     assert "не потеряна" not in detail[1]
 
 
-def test_the_agent_reports_a_blocked_principal_as_its_own_case(tmp_path: Path) -> None:
-    class _BlockedPool:
+def _stage_backend(tmp_path: Path, *, stage: dict[str, bool], reads: list[str]) -> object:
+    """A real container backend whose stage answer is counted."""
+    from types import SimpleNamespace
+
+    from core.container_computer_backend import ContainerComputerBackend
+    from core.rootless_podman import QUALIFIED_PYTHON_IMAGE
+
+    profile = SimpleNamespace()
+
+    class _Pool:
         def principal_blocked(self, principal_id: str) -> bool:
             del principal_id
-            return True
+            reads.append("stage")
+            return stage["blocked"]
 
-    class _Backend:
-        python_executor = type("E", (), {"staging_pool": _BlockedPool()})()
+    executor = SimpleNamespace(
+        profile=profile,
+        workspace=SimpleNamespace(root=tmp_path),
+        is_available=lambda: True,
+        staging_pool=SimpleNamespace(
+            profile=profile,
+            check_current=lambda: None,
+            principal_blocked=_Pool().principal_blocked,
+        ),
+        execute_python=lambda *_a, **_k: None,
+    )
+    return ContainerComputerBackend(
+        image=QUALIFIED_PYTHON_IMAGE,
+        project_root=tmp_path,
+        runtime="podman",
+        python_executor=executor,
+    )
 
-        def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
-            del principal_id
-            return ToolAvailability.UNAVAILABLE
 
+def test_the_agent_reports_a_blocked_principal_as_its_own_case(tmp_path: Path) -> None:
+    reads: list[str] = []
+    backend = _stage_backend(tmp_path, stage={"blocked": True}, reads=reads)
     agent = _agent(tmp_path)
-    agent._python_backend = _Backend()  # type: ignore[assignment]
-    # The stage answer belongs to the probe pass: read both in one pass.
+    agent._python_backend = backend  # type: ignore[assignment]
+
     observed = agent._workspace_run_availability()
     detail = agent._workspace_run_hidden_detail(observed)
 
+    assert reads == ["stage"], "one stage reading per pass"
+    assert observed is ToolAvailability.UNAVAILABLE
     assert detail is not None
     assert detail[0] == "workspace_principal_stage_busy"
     assert detail[2] is True
@@ -256,34 +282,21 @@ def test_the_agent_reports_a_blocked_principal_as_its_own_case(tmp_path: Path) -
 
 
 def test_the_stage_and_the_probe_are_read_once_per_pass(tmp_path: Path) -> None:
-    """DOT on #338: one reading of one state per listing pass."""
+    """DOT on #342: the backend reads the stage once and the reason uses it."""
     reads: list[str] = []
     stage = {"blocked": False}
-
-    class _Pool:
-        def principal_blocked(self, principal_id: str) -> bool:
-            del principal_id
-            reads.append("stage")
-            return stage["blocked"]
-
-    class _Backend:
-        python_executor = type("E", (), {"staging_pool": _Pool()})()
-
-        def python_availability(self, *, principal_id: str | None = None) -> ToolAvailability:
-            del principal_id
-            return ToolAvailability.UNAVAILABLE
-
+    backend = _stage_backend(tmp_path, stage=stage, reads=reads)
     agent = _agent(tmp_path)
-    agent._python_backend = _Backend()  # type: ignore[assignment]
+    agent._python_backend = backend  # type: ignore[assignment]
+
     observed = agent._workspace_run_availability()
     # The stage becomes busy after the probe: the pass must not change its mind.
     stage["blocked"] = True
     detail = agent._workspace_run_hidden_detail(observed)
 
     assert reads == ["stage"]
-    assert detail is not None
-    assert detail[0] == "sandbox_execution_unavailable"
-    assert "stage" not in detail[1]
+    assert observed is ToolAvailability.AVAILABLE
+    assert detail is None
 
 
 def test_the_reason_comes_from_the_probe_that_hid_the_tool(tmp_path: Path) -> None:
