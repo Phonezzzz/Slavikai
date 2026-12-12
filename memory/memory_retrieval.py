@@ -123,6 +123,12 @@ def rank_atoms(
         atom = key_to_atom.get(result.path)
         if atom is None or atom.stable_key in seen:
             continue
+        if not _vector_matches_atom(result.meta or {}, atom):
+            # Stale derived row (built from an older atom revision, or a
+            # different atom): its similarity says nothing about the
+            # current atom, so it must not promote it in ranking. The
+            # atom still appears via deterministic fallback below.
+            continue
         ranked.append(atom)
         seen.add(atom.stable_key)
         if len(ranked) >= top_k:
@@ -136,6 +142,19 @@ def rank_atoms(
         if len(ranked) >= top_k:
             break
     return ranked
+
+
+def _vector_matches_atom(meta: dict[str, JSONValue], atom: CanonicalAtom) -> bool:
+    meta_key = meta.get("stable_key")
+    if meta_key is not None and meta_key != atom.stable_key:
+        return False
+    meta_revision = meta.get("revision")
+    # Rows published before revision entered vector meta have none; they
+    # are accepted until rebuilt. A present-but-different revision is
+    # positive evidence the row is stale.
+    if meta_revision is not None and meta_revision != atom.revision:
+        return False
+    return True
 
 
 def atom_provenance(atom: CanonicalAtom) -> dict[str, JSONValue]:

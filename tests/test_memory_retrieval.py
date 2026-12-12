@@ -136,3 +136,60 @@ def test_retrieval_logs_vector_failure_and_keeps_deterministic_fallback(
     first = items_raw[0]
     assert isinstance(first, dict)
     assert first.get("stable_key") == "preference:response_length"
+
+
+def test_rank_atoms_skips_stale_vector_revision(tmp_path) -> None:
+    from memory.memory_retrieval import rank_atoms
+    from shared.canonical_atom_models import CanonicalAtom
+    from shared.models import VectorSearchResult
+
+    def _atom(key: str, revision: str) -> CanonicalAtom:
+        return CanonicalAtom(
+            atom_id=f"atom-{key}",
+            stable_key=key,
+            claim_type=ClaimType.PREFERENCE,
+            value_json={"value": key},
+            confidence=0.9,
+            support_count=1,
+            contradict_count=0,
+            last_seen_at="2026-01-02T00:00:00+00:00",
+            status=AtomStatus.ACTIVE,
+            summary_text=key,
+            revision=revision,
+        )
+
+    stale = _atom("preference:stale", "rev-new")
+    fresh = _atom("preference:fresh", "rev-1")
+
+    class FakeVectorIndex:
+        def search(self, *args, **kwargs):
+            del args, kwargs
+            return [
+                VectorSearchResult(
+                    path="preference:stale",
+                    snippet="stale",
+                    score=0.99,
+                    meta={"stable_key": "preference:stale", "revision": "rev-old"},
+                ),
+                VectorSearchResult(
+                    path="preference:fresh",
+                    snippet="fresh",
+                    score=0.5,
+                    meta={"stable_key": "preference:fresh", "revision": "rev-1"},
+                ),
+            ]
+
+    ranked = rank_atoms(
+        "query",
+        [stale, fresh],
+        vector_index=FakeVectorIndex(),  # type: ignore[arg-type]
+        namespace="atoms",
+        top_k=2,
+        allow_vector_runtime_init=False,
+    )
+
+    # Fresh semantic hit first; stale atom only via deterministic fallback.
+    assert [atom.stable_key for atom in ranked] == [
+        "preference:fresh",
+        "preference:stale",
+    ]

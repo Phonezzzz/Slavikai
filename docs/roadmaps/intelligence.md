@@ -40,6 +40,11 @@ merge SHA — только в GitHub.
    meta revision/empty embedding/разная размерность), digest по фактическим строкам —
    удаление namespace и rebuild с детерминированной моделью воспроизводят тот же digest.
    Meta строки вектора теперь несёт `atom_id`+`revision` атома, из которого построена.
+   Slice 16: aggregator не считает claim другого типа поддержкой по тому же
+   stable_key (conflict, не support), `last_seen_at` монотонен, deprecated-атом
+   автоматическими claims не мутирует (включая revision); retrieval ranking
+   пропускает semantic-хиты, чья meta revision не совпадает с текущей ревизией
+   атома (stale derived row не продвигает атом, fallback сохраняет его в выдаче).
    Граница: вызывающий обязан передать полный набор атомов; сведение хранилищ и promotion
    по-прежнему решения TD/Owner, live embedding provider не проверялся.
 4. Провенанс: retrieval объясним ссылкой на источник и ревизию; правка curated memory не меняет
