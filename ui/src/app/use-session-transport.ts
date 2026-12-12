@@ -277,6 +277,9 @@ export function useSessionTransport({
       && initialLoadBoundaryRef.current === null) {
       // The last overlapping load ended without applying a snapshot
       // (error path): run the deferred reconciliation reload now.
+      // Consume the marker so a failing reconciliation cannot re-queue
+      // itself through this same finally path.
+      recoveredMessagesRef.current = null;
       void refreshMessagesRef.current?.();
     }
   };
