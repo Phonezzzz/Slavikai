@@ -2402,8 +2402,20 @@ class RunCodeTool:
         except (OSError, RuntimeError, ValueError) as exc:
             return ToolResult.failure(f"Ошибка запуска: {exc}", meta=not_started)
         try:
-            if self.backend is None or request.workspace_binding is None:
+            if self.backend is None:
                 return sandbox_execution_failure()
+            if request.workspace_binding is None:
+                # A missing scoped binding is a caller/policy fact, not a
+                # broken environment: reporting "sandbox unavailable" here
+                # both mislabels the refusal and re-qualifies the run as if
+                # the backend were lost (E04-T04).
+                return ToolResult.failure(
+                    "Запуск требует scoped workspace binding.",
+                    meta={
+                        "reason_code": "workspace_binding_required",
+                        "execution_started": False,
+                    },
+                )
             budget = request.workspace_file_budget
             try:
                 outcome = self.backend.execute_python(

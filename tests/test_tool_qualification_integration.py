@@ -174,3 +174,43 @@ def test_a_dead_staging_helper_hides_the_tool_and_the_verifier_refuses(
     assert command.is_available() is False
     assert python_execution_availability(python_backend) is ToolAvailability.UNAVAILABLE
     assert python_execution_availability(None) is ToolAvailability.UNAVAILABLE
+
+
+def test_a_call_without_a_binding_is_not_reported_as_an_unavailable_sandbox(
+    tmp_path: Path,
+) -> None:
+    """A caller-side gap is not an environment loss.
+
+    Reporting `sandbox_execution_unavailable` for a missing scoped binding
+    claims the backend is broken and re-qualifies the running list as lost.
+    """
+    from tools.workspace_tools import RunCodeTool, workspace_root_context
+
+    workspace_dir = tmp_path / "project"
+    (workspace_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (workspace_dir / "scripts" / "run.py").write_text("print('x')\n", encoding="utf-8")
+    backend = _HealthBackend(tmp_path)
+
+    with workspace_root_context(workspace_dir):
+        result = RunCodeTool(backend=backend).handle(  # type: ignore[arg-type]
+            ToolRequest(name="workspace_run", args={"path": "scripts/run.py"})
+        )
+
+    assert result.ok is False
+    assert result.meta["reason_code"] == "workspace_binding_required"
+    assert result.meta["execution_started"] is False
+    assert backend.executed == []
+
+
+def test_the_missing_binding_refusal_is_not_a_proven_availability_loss() -> None:
+    from core.tool_loop import _availability_lost
+
+    assert (
+        _availability_lost(
+            ToolResult.failure(
+                "x",
+                meta={"reason_code": "workspace_binding_required", "execution_started": False},
+            )
+        )
+        is False
+    )
