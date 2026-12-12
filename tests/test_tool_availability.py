@@ -733,6 +733,7 @@ class _PausingGateway:
     def __init__(
         self,
         *,
+        registry: ToolRegistry | None = None,
         paused: dict[str, int] | None = None,
         results: dict[str, ToolResult] | None = None,
         policy: RunPolicy | None = None,
@@ -740,6 +741,9 @@ class _PausingGateway:
         from core.approval_policy import ApprovalPrompt, ApprovalRequest
 
         self.run_policy = policy
+        # Non-paused calls go through the real handler, so a handler that
+        # flips its own health really narrows the next listing.
+        self._registry = registry
         self.dispatched: list[str] = []
         self._paused = dict(paused or {})
         self._results = results or {}
@@ -766,7 +770,12 @@ class _PausingGateway:
         if remaining:
             self._paused[request.name] = remaining - 1
             raise self._approval(request.name)
-        return self._results.get(request.name, ToolResult.success({"output": request.name}))
+        if request.name in self._results:
+            return self._results[request.name]
+        descriptor = self._registry.get_descriptor(request.name) if self._registry else None
+        if descriptor is not None:
+            return descriptor.handler(request)
+        return ToolResult.success({"output": request.name})
 
     def call_approved_once(self, request: ToolRequest, _pause: object) -> ToolResult:
         self.dispatched.append(request.name + ":approved")
@@ -810,7 +819,7 @@ def test_two_pauses_in_one_batch_keep_the_original_catalog() -> None:
             parameters_schema={"type": "object"},
         )
     policy = RunPolicy(mode="auto", execution_target="sandbox")
-    gateway = _PausingGateway(paused={"gate1": 1, "gate2": 1}, policy=policy)
+    gateway = _PausingGateway(registry=registry, paused={"gate1": 1, "gate2": 1}, policy=policy)
     batch = [
         ToolCall(id="exec", name="exec_tool", arguments={"path": "a.py"}),
         ToolCall(id="g1", name="gate1", arguments={}),
@@ -839,10 +848,12 @@ def test_two_pauses_in_one_batch_keep_the_original_catalog() -> None:
 
     provider = lambda: registry.list_tool_specs(policy=policy)  # noqa: E731
     loop = AgentToolLoop(max_iterations=3)
+    # One brain across the three entries: only the first request emits the batch.
+    brain = _Brain()
 
     with pytest.raises(ApprovalRequired) as first:
         loop.run(
-            brain=_Brain(),
+            brain=brain,
             gateway=gateway,
             messages=[LLMMessage(role="user", content="go")],
             tools=provider(),
@@ -855,9 +866,13 @@ def test_two_pauses_in_one_batch_keep_the_original_catalog() -> None:
         "tail",
     }
 
+    # The listing really narrowed before the second pause: the mechanism under
+    # test is a difference between the batch catalog and the fresh one.
+    assert "exec_tool" not in {spec.name for spec in provider()}
+
     with pytest.raises(ApprovalRequired) as second:
         loop.run(
-            brain=_Brain(),
+            brain=brain,
             gateway=gateway,
             messages=[],
             tools=provider(),
@@ -872,7 +887,7 @@ def test_two_pauses_in_one_batch_keep_the_original_catalog() -> None:
     }
 
     result = loop.run(
-        brain=_Brain(),
+        brain=brain,
         gateway=gateway,
         messages=[],
         tools=provider(),
