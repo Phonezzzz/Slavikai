@@ -1132,7 +1132,7 @@ def test_ui_hub_subscriber_queue_is_bounded_and_coalesces_deltas() -> None:
     asyncio.run(run())
 
 
-def test_ui_hub_overflow_control_event_marks_resync_when_queue_has_only_control() -> None:
+def test_ui_hub_overflow_terminal_event_evicts_snapshot_instead_of_resync() -> None:
     async def run() -> None:
         hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
         session_id = "control-overflow-session"
@@ -1163,17 +1163,10 @@ def test_ui_hub_overflow_control_event_marks_resync_when_queue_has_only_control(
             },
         )
 
-        # Освобождаем место и триггерим следующую публикацию, чтобы pending resync был доставлен.
-        _ = await queue.get()
-        await hub.publish(
-            session_id,
-            {
-                "type": "agent.activity",
-                "payload": {"session_id": session_id, "phase": "heartbeat"},
-            },
-        )
+        # The terminal decision packet is delivered by evicting a superseded
+        # snapshot (status), so no resync is needed and nothing is lost.
         queued_types = [item.get("type") for item in list(queue._queue) if isinstance(item, dict)]
-        assert "session.resync_required" in queued_types
+        assert queued_types == ["session.workflow", "decision.packet"]
 
     asyncio.run(run())
 
@@ -1262,8 +1255,11 @@ def test_ui_events_stream_replays_buffer_by_last_event_id() -> None:
                 timeout=5,
             )
             assert reconnect.status == 200
-            _ = await _read_first_sse_event(reconnect)
-            replay_batch = await _read_sse_events(reconnect, max_events=8)
+            # Replay precedes the fresh status/workflow snapshots so stale
+            # buffered state cannot overwrite them.
+            first_replay_event = await _read_first_sse_event(reconnect)
+            assert first_replay_event.get("type") == "agent.activity"
+            replay_batch = [first_replay_event] + await _read_sse_events(reconnect, max_events=8)
             replay_phases = []
             for event in replay_batch:
                 if event.get("type") != "agent.activity":
@@ -1273,8 +1269,9 @@ def test_ui_events_stream_replays_buffer_by_last_event_id() -> None:
                     phase = payload.get("phase")
                     if isinstance(phase, str):
                         replay_phases.append(phase)
-            assert "two" in replay_phases
-            assert "three" in replay_phases
+            assert replay_phases == ["two", "three"]
+            replay_types = [event.get("type") for event in replay_batch]
+            assert replay_types.index("status") > replay_types.index("agent.activity")
             reconnect.close()
         finally:
             await client.close()
@@ -1297,8 +1294,9 @@ def test_ui_events_stream_stale_last_event_id_emits_resync_required() -> None:
                 timeout=5,
             )
             assert stream_resp.status == 200
-            _ = await _read_first_sse_event(stream_resp)
-            events = await _read_sse_events(stream_resp, max_events=8)
+            first_event = await _read_first_sse_event(stream_resp)
+            assert first_event.get("type") == "session.resync_required"
+            events = [first_event] + await _read_sse_events(stream_resp, max_events=8)
             resync_events = [
                 event
                 for event in events
@@ -2106,3 +2104,307 @@ def test_http_stream_retains_request_local_observation(tmp_path, monkeypatch, to
             await client.close()
 
     asyncio.run(run())
+
+
+def _queued_types(queue) -> list[object]:
+    return [item.get("type") for item in list(queue._queue) if isinstance(item, dict)]
+
+
+def test_ui_hub_overflow_never_loses_message_append_silently() -> None:
+    async def run() -> None:
+        hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        session_id = "append-overflow-session"
+        queue = await hub.subscribe(session_id)
+        await hub.publish(
+            session_id,
+            {
+                "type": "chat.stream.delta",
+                "payload": {
+                    "session_id": session_id,
+                    "stream_id": "s-1",
+                    "delta": "A",
+                    "lane": "chat",
+                },
+            },
+        )
+        await hub.publish(
+            session_id,
+            {"type": "auto.progress", "payload": {"session_id": session_id, "auto_state": {}}},
+        )
+        message = hub.create_message(
+            role="assistant", content="final", lane="chat", message_id="final-1"
+        )
+        await hub.append_message(session_id, message, lane="chat")
+        queued = list(queue._queue)
+        appends = [item for item in queued if item.get("type") == "message.append"]
+        assert len(appends) == 1
+        payload = appends[0].get("payload")
+        assert isinstance(payload, dict)
+        # Lane is on the payload so the SSE lane filter can see it.
+        assert payload.get("lane") == "chat"
+
+        # Queue full of terminal events: the next terminal cannot be queued
+        # without evicting one, so delivery fails loudly via resync.
+        hub2 = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        queue2 = await hub2.subscribe(session_id)
+        await hub2.publish(
+            session_id,
+            {"type": "chat.stream.done", "payload": {"session_id": session_id, "stream_id": "s-1"}},
+        )
+        await hub2.publish(
+            session_id,
+            {"type": "message.append", "payload": {"session_id": session_id, "lane": "chat"}},
+        )
+        await hub2.publish(
+            session_id,
+            {"type": "messages.removed", "payload": {"session_id": session_id, "lane": "chat"}},
+        )
+        assert _queued_types(queue2) == ["chat.stream.done", "message.append"]
+        _ = await queue2.get()
+        await hub2.flush_pending_resync(session_id, queue2)
+        assert "session.resync_required" in _queued_types(queue2)
+
+    asyncio.run(run())
+
+
+def test_ui_hub_control_event_does_not_evict_terminal_final() -> None:
+    async def run() -> None:
+        hub = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        session_id = "control-vs-final-session"
+        queue = await hub.subscribe(session_id)
+        await hub.publish(
+            session_id,
+            {"type": "message.append", "payload": {"session_id": session_id, "lane": "chat"}},
+        )
+        await hub.publish(
+            session_id,
+            {
+                "type": "chat.stream.delta",
+                "payload": {
+                    "session_id": session_id,
+                    "stream_id": "s-1",
+                    "delta": "A",
+                    "lane": "chat",
+                },
+            },
+        )
+        await hub.publish(
+            session_id,
+            {"type": "status", "payload": {"session_id": session_id, "state": "ok", "ok": True}},
+        )
+        assert _queued_types(queue) == ["message.append", "status"]
+
+        # With only terminal events queued, a snapshot control event yields
+        # to resync instead of evicting the final.
+        hub2 = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        queue2 = await hub2.subscribe(session_id)
+        await hub2.publish(
+            session_id,
+            {"type": "message.append", "payload": {"session_id": session_id, "lane": "chat"}},
+        )
+        await hub2.publish(
+            session_id,
+            {"type": "chat.stream.done", "payload": {"session_id": session_id, "stream_id": "s-1"}},
+        )
+        await hub2.publish(
+            session_id,
+            {"type": "status", "payload": {"session_id": session_id, "state": "ok", "ok": True}},
+        )
+        assert _queued_types(queue2) == ["message.append", "chat.stream.done"]
+        _ = await queue2.get()
+        await hub2.flush_pending_resync(session_id, queue2)
+        assert "session.resync_required" in _queued_types(queue2)
+
+    asyncio.run(run())
+
+
+def test_ui_hub_append_message_is_idempotent_by_message_id() -> None:
+    async def run() -> None:
+        from server.ui_hub import MessageHistoryConflictError
+
+        hub = UIHub()
+        session_id = "idempotent-append-session"
+        queue = await hub.subscribe(session_id)
+        message = hub.create_message(
+            role="assistant", content="final", lane="chat", message_id="dup-1"
+        )
+        first = await hub.append_message(session_id, message, lane="chat")
+        second = await hub.append_message(session_id, dict(message), lane="chat")
+        assert second["message_id"] == first["message_id"]
+        stored = await hub.get_messages(session_id, lane="chat")
+        assert [item["message_id"] for item in stored] == ["dup-1"]
+        assert _queued_types(queue).count("message.append") == 1
+
+        # A retry of append_message_with_history with the original expected
+        # history is idempotent, while a new message against a stale
+        # expected history still conflicts.
+        retry_history = await hub.append_message_with_history(
+            session_id, dict(message), lane="chat", expected_history=[]
+        )
+        assert [item["message_id"] for item in retry_history] == ["dup-1"]
+        other = hub.create_message(role="user", content="next", lane="chat", message_id="other-1")
+        with pytest.raises(MessageHistoryConflictError):
+            await hub.append_message_with_history(
+                session_id, other, lane="chat", expected_history=[]
+            )
+
+    asyncio.run(run())
+
+
+def test_ui_hub_coalescing_does_not_merge_across_terminal_barrier() -> None:
+    async def run() -> None:
+        hub = UIHub(subscriber_queue_maxsize=3, subscriber_drop_policy="coalesce_deltas")
+        session_id = "coalesce-barrier-session"
+        queue = await hub.subscribe(session_id)
+
+        def delta(text: str) -> dict:
+            return {
+                "type": "chat.stream.delta",
+                "payload": {
+                    "session_id": session_id,
+                    "stream_id": "s-1",
+                    "delta": text,
+                    "mode": "append",
+                    "lane": "chat",
+                },
+            }
+
+        # Only a pre-barrier delta is queued: the post-done delta must not
+        # merge into it across done.
+        hub0 = UIHub(subscriber_queue_maxsize=2, subscriber_drop_policy="coalesce_deltas")
+        queue0 = await hub0.subscribe(session_id)
+        await hub0.publish(session_id, delta("A"))
+        await hub0.publish(
+            session_id,
+            {"type": "chat.stream.done", "payload": {"session_id": session_id, "stream_id": "s-1"}},
+        )
+        await hub0.publish(session_id, delta("B"))
+        queued0 = list(queue0._queue)
+        deltas0 = [
+            item["payload"]["delta"] for item in queued0 if item.get("type") == "chat.stream.delta"
+        ]
+        assert deltas0 == ["B"]
+        assert _queued_types(queue0) == ["chat.stream.done", "chat.stream.delta"]
+
+        await hub.publish(session_id, delta("A"))
+        await hub.publish(
+            session_id,
+            {"type": "chat.stream.done", "payload": {"session_id": session_id, "stream_id": "s-1"}},
+        )
+        await hub.publish(session_id, delta("B"))
+        # Queue is full; a further delta must not merge into the pre-done
+        # delta across the barrier (it evicts the oldest delta instead).
+        await hub.publish(session_id, delta("C"))
+        queued = list(queue._queue)
+        deltas = [
+            item["payload"]["delta"] for item in queued if item.get("type") == "chat.stream.delta"
+        ]
+        assert "AC" not in deltas
+        assert "BC" in deltas or "C" in deltas
+        assert "chat.stream.done" in _queued_types(queue)
+
+        # Merged delta carries the newest event id, so replay after the
+        # merged event does not re-deliver its second half.
+        hub2 = UIHub(subscriber_queue_maxsize=1, subscriber_drop_policy="coalesce_deltas")
+        queue2 = await hub2.subscribe(session_id)
+        await hub2.publish(session_id, {**delta("A"), "id": "delta-a"})
+        await hub2.publish(session_id, {**delta("B"), "id": "delta-b"})
+        merged = list(queue2._queue)
+        assert len(merged) == 1
+        assert merged[0]["payload"]["delta"] == "AB"
+        assert merged[0]["id"] == "delta-b"
+
+    asyncio.run(run())
+
+
+def test_ui_hub_decision_clear_publishes_cleared_packet() -> None:
+    async def run() -> None:
+        hub = UIHub()
+        session_id = "decision-clear-session"
+        queue = await hub.subscribe(session_id)
+        await hub.set_session_decision(session_id, {"id": "d-1", "status": "pending"})
+        await hub.set_session_decision(session_id, None)
+        events = list(queue._queue)
+        packets = [item for item in events if item.get("type") == "decision.packet"]
+        assert len(packets) == 2
+        cleared_payload = packets[-1].get("payload")
+        assert isinstance(cleared_payload, dict)
+        assert cleared_payload.get("decision") is None
+        assert cleared_payload.get("cleared") is True
+        # Clearing again is a no-op and publishes nothing new.
+        await hub.set_session_decision(session_id, None)
+        assert _queued_types(queue).count("decision.packet") == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.behavior
+def test_ui_events_stream_replay_live_race_delivers_event_once() -> None:
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            status_resp = await client.get("/ui/api/status")
+            session_id = (await status_resp.json()).get("session_id")
+            assert isinstance(session_id, str)
+            hub: UIHub = client.server.app["ui_hub"]
+            await hub.publish(
+                session_id,
+                {
+                    "id": "anchor-1",
+                    "type": "agent.activity",
+                    "payload": {"session_id": session_id, "phase": "anchor"},
+                },
+            )
+            original_get_events_since = hub.get_events_since
+
+            async def racing_get_events_since(sid, *, last_event_id):
+                # Published after subscribe, before the replay read: the
+                # event lands in both the replay and the live queue.
+                await hub.publish(
+                    sid,
+                    {
+                        "id": "raced-1",
+                        "type": "agent.activity",
+                        "payload": {"session_id": sid, "phase": "raced"},
+                    },
+                )
+                return await original_get_events_since(sid, last_event_id=last_event_id)
+
+            hub.get_events_since = racing_get_events_since  # type: ignore[method-assign]
+            stream_resp = await client.get(
+                f"/ui/api/chat/events/{session_id}",
+                headers={"Last-Event-ID": "anchor-1"},
+                timeout=5,
+            )
+            assert stream_resp.status == 200
+            events = await _read_sse_events(stream_resp, max_events=6)
+            raced = [
+                event
+                for event in events
+                if isinstance(event.get("payload"), dict)
+                and event["payload"].get("phase") == "raced"
+            ]
+            assert len(raced) == 1
+            types = [event.get("type") for event in events]
+            assert types[:3] == ["agent.activity", "status", "session.workflow"]
+            stream_resp.close()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_message_append_lane_payload_matches_lane_filter() -> None:
+    from server.http.handlers.events import _event_matches_lane
+
+    workspace_event = {
+        "type": "message.append",
+        "payload": {"session_id": "s", "lane": "workspace", "message": {"lane": "workspace"}},
+    }
+    chat_event = {
+        "type": "message.append",
+        "payload": {"session_id": "s", "lane": "chat", "message": {"lane": "chat"}},
+    }
+    assert _event_matches_lane(workspace_event, "chat") is False
+    assert _event_matches_lane(chat_event, "chat") is True
+    assert _event_matches_lane(workspace_event, None) is True

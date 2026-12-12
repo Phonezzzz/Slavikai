@@ -71,6 +71,42 @@ export type SessionTransportResult = {
 
 const toOutputArtifactUiId = (artifactId: string): string => `output-${artifactId}`;
 
+// Result-delivery helpers (pure, unit-tested): a final message delivered over
+// SSE must be applied exactly once, and progress from a closed stream must
+// never resurrect a transient stream after its final.
+export const MAX_CLOSED_STREAM_IDS = 128;
+
+export const appendMessageIfAbsent = (
+  messages: ChatMessage[],
+  message: ChatMessage,
+): ChatMessage[] => (
+  messages.some((item) => item.message_id === message.message_id)
+    ? messages
+    : [...messages, message]
+);
+
+export const removeMessagesById = (
+  messages: ChatMessage[],
+  messageIds: ReadonlySet<string>,
+): ChatMessage[] => messages.filter((item) => !messageIds.has(item.message_id));
+
+export const rememberClosedStream = (
+  closedStreamIds: readonly string[],
+  streamId: string,
+  limit: number = MAX_CLOSED_STREAM_IDS,
+): string[] => {
+  if (!streamId || closedStreamIds.includes(streamId)) {
+    return [...closedStreamIds];
+  }
+  const next = [...closedStreamIds, streamId];
+  return next.length > limit ? next.slice(next.length - limit) : next;
+};
+
+export const isClosedStream = (
+  closedStreamIds: readonly string[],
+  streamId: string,
+): boolean => closedStreamIds.includes(streamId);
+
 const normalizeComposerAttachments = (
   attachments: CanvasComposerAttachment[],
 ): ChatAttachment[] => {
@@ -188,6 +224,8 @@ export function useSessionTransport({
   const [chatStreamingState, setChatStreamingState] = useState<ChatStreamState | null>(null);
   const [toolStreamActivity, setToolStreamActivity] = useState<ToolActivity[]>([]);
   const toolStreamActivityRef = useRef<ToolActivity[]>([]);
+  const closedStreamIdsRef = useRef<string[]>([]);
+  const currentStreamIdRef = useRef<string | null>(null);
 
   const clearConversationState = () => {
     setChatMessages([]);
@@ -320,6 +358,32 @@ export function useSessionTransport({
       return;
     }
     const activeSessionId = selectedConversation;
+    let cancelled = false;
+    const refreshMessagesSnapshot = async () => {
+      // Resync must recover a missed final, not only workflow state:
+      // reload the persisted messages for this session.
+      let sessionResponse: Response;
+      try {
+        sessionResponse = await fetch(
+          `/ui/api/sessions/${encodeURIComponent(activeSessionId)}`,
+          { headers: { [sessionHeader]: activeSessionId } },
+        );
+      } catch {
+        return;
+      }
+      if (!sessionResponse.ok || cancelled) {
+        return;
+      }
+      const sessionPayload: unknown = await sessionResponse.json();
+      if (cancelled) {
+        return;
+      }
+      const session = (sessionPayload as { session?: { messages?: unknown } }).session;
+      applySessionPayload(
+        { messages: session?.messages },
+        { applyDisplay: false, applyRuntime: false },
+      );
+    };
     const refreshWorkflowSnapshot = async () => {
       const stateResponse = await fetch('/ui/api/state', {
         headers: {
@@ -327,7 +391,7 @@ export function useSessionTransport({
         },
       });
       const statePayload: unknown = await stateResponse.json();
-      if (!stateResponse.ok) {
+      if (!stateResponse.ok || cancelled) {
         return;
       }
       onRuntimePayload({
@@ -365,17 +429,64 @@ export function useSessionTransport({
         call_id?: unknown;
         name?: unknown;
         result?: unknown;
+        message?: unknown;
+        message_ids?: unknown;
       };
       const lane: MessageLane = payload.lane === 'workspace' ? 'workspace' : 'chat';
       if (lane === 'workspace') {
         return;
       }
+      if (envelope.type === 'message.append') {
+        const appended = parseMessages([payload.message])[0];
+        if (!appended || appended.lane === 'workspace') {
+          return;
+        }
+        setChatMessages((prev) => appendMessageIfAbsent(prev, appended));
+        if (appended.role === 'user') {
+          // The persisted user message replaces this tab's optimistic
+          // pending copy instead of duplicating it during generation.
+          setPendingUserMessage((prev) => (
+            prev && prev.content === appended.content ? null : prev
+          ));
+        }
+        setMessageRuntimeMetaById((prev) => (
+          prev[appended.message_id]
+            ? prev
+            : {
+              ...prev,
+              [appended.message_id]: toMessageRuntimeMeta(appended, 'chat', null),
+            }
+        ));
+        return;
+      }
+      if (envelope.type === 'messages.removed') {
+        const messageIds = new Set(
+          Array.isArray(payload.message_ids)
+            ? payload.message_ids.filter(
+              (item): item is string => typeof item === 'string' && item.length > 0,
+            )
+            : [],
+        );
+        if (messageIds.size === 0) {
+          return;
+        }
+        setChatMessages((prev) => removeMessagesById(prev, messageIds));
+        setMessageRuntimeMetaById((prev) => {
+          const next = { ...prev };
+          messageIds.forEach((messageId) => {
+            delete next[messageId];
+          });
+          return next;
+        });
+        return;
+      }
       if (envelope.type === 'chat.stream.start') {
         const streamId =
           typeof payload.stream_id === 'string' ? payload.stream_id.trim() : '';
-        if (!streamId) {
+        if (!streamId || isClosedStream(closedStreamIdsRef.current, streamId)) {
           return;
         }
+        currentStreamIdRef.current = streamId;
         setChatStreamingState({ streamId, content: '' });
         return;
       }
@@ -384,9 +495,11 @@ export function useSessionTransport({
           typeof payload.stream_id === 'string' ? payload.stream_id.trim() : '';
         const delta = typeof payload.delta === 'string' ? payload.delta : '';
         const mode = payload.mode === 'replace' ? 'replace' : 'append';
-        if (!streamId || !delta) {
+        if (!streamId || !delta || isClosedStream(closedStreamIdsRef.current, streamId)) {
+          // Stale progress after done/error must not resurrect the stream.
           return;
         }
+        currentStreamIdRef.current = streamId;
         setChatStreamingState((prev) => {
           if (!prev || prev.streamId !== streamId) {
             return { streamId, content: delta };
@@ -395,8 +508,22 @@ export function useSessionTransport({
         });
         return;
       }
-      if (envelope.type === 'chat.stream.done') {
-        setChatStreamingState(null);
+      if (envelope.type === 'chat.stream.done' || envelope.type === 'chat.stream.error') {
+        const streamId =
+          typeof payload.stream_id === 'string' ? payload.stream_id.trim() : '';
+        const closedStreamId = streamId || currentStreamIdRef.current || '';
+        if (closedStreamId) {
+          closedStreamIdsRef.current = rememberClosedStream(
+            closedStreamIdsRef.current,
+            closedStreamId,
+          );
+        }
+        // Only the stream this terminal belongs to is cleared; a done for
+        // another (older) stream must not wipe the live one.
+        if (!streamId || currentStreamIdRef.current === streamId) {
+          currentStreamIdRef.current = null;
+          setChatStreamingState(null);
+        }
         return;
       }
       if (envelope.type === 'chat.tool.started') {
@@ -474,6 +601,7 @@ export function useSessionTransport({
       }
       if (envelope.type === 'session.resync_required') {
         void refreshWorkflowSnapshot();
+        void refreshMessagesSnapshot();
         return;
       }
       const artifactId = typeof payload.artifact_id === 'string' ? payload.artifact_id.trim() : '';
@@ -517,6 +645,7 @@ export function useSessionTransport({
       );
     };
     return () => {
+      cancelled = true;
       chatEventSource.close();
       setChatStreamingState(null);
     };

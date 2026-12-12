@@ -1,0 +1,56 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  MAX_CLOSED_STREAM_IDS,
+  appendMessageIfAbsent,
+  isClosedStream,
+  rememberClosedStream,
+  removeMessagesById,
+} from '../use-session-transport';
+import type { ChatMessage } from '../types';
+
+const message = (messageId: string, content = 'final'): ChatMessage => ({
+  message_id: messageId,
+  role: 'assistant',
+  lane: 'chat',
+  content,
+  created_at: '2026-12-12T00:00:00Z',
+  trace_id: null,
+  parent_user_message_id: null,
+  attachments: [],
+});
+
+describe('result delivery helpers', () => {
+  it('applies message.append exactly once per message_id', () => {
+    const first = appendMessageIfAbsent([], message('m-1'));
+    const duplicate = appendMessageIfAbsent(first, message('m-1', 'duplicate'));
+    expect(duplicate).toBe(first);
+    expect(duplicate).toHaveLength(1);
+    expect(duplicate[0].content).toBe('final');
+    expect(appendMessageIfAbsent(first, message('m-2'))).toHaveLength(2);
+  });
+
+  it('removes messages by id for messages.removed', () => {
+    const messages = [message('m-1'), message('m-2'), message('m-3')];
+    expect(removeMessagesById(messages, new Set(['m-1', 'm-3'])).map((m) => m.message_id))
+      .toEqual(['m-2']);
+  });
+
+  it('suppresses stale progress from a closed stream', () => {
+    let closed = rememberClosedStream([], 'stream-1');
+    expect(isClosedStream(closed, 'stream-1')).toBe(true);
+    expect(isClosedStream(closed, 'stream-2')).toBe(false);
+    closed = rememberClosedStream(closed, 'stream-1');
+    expect(closed).toEqual(['stream-1']);
+  });
+
+  it('bounds the closed-stream set', () => {
+    let closed: string[] = [];
+    for (let index = 0; index < MAX_CLOSED_STREAM_IDS + 10; index += 1) {
+      closed = rememberClosedStream(closed, `stream-${index}`);
+    }
+    expect(closed).toHaveLength(MAX_CLOSED_STREAM_IDS);
+    expect(isClosedStream(closed, 'stream-0')).toBe(false);
+    expect(isClosedStream(closed, `stream-${MAX_CLOSED_STREAM_IDS + 9}`)).toBe(true);
+  });
+});

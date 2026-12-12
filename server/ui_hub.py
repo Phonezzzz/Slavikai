@@ -101,6 +101,24 @@ _MESSAGE_ROLES = {"user", "assistant", "system"}
 _MESSAGE_LANES = {"chat", "workspace"}
 _DELTA_EVENT_TYPES = {"chat.stream.delta", "canvas.stream.delta"}
 _CONTROL_EVENT_TYPES = {"decision.packet", "session.workflow", "status"}
+# Terminal delivery events: losing one silently would lose the final result
+# (or its removal / decision state) for a subscriber. They are must-deliver:
+# overflow evicts progress first and, when delivery is impossible, marks the
+# subscriber out of sync so a resync reload recovers the persisted state
+# instead of the event vanishing. A queued terminal event is never evicted
+# by another event.
+_TERMINAL_EVENT_TYPES = {
+    "message.append",
+    "messages.removed",
+    "chat.stream.done",
+    "chat.stream.error",
+    "decision.packet",
+}
+_MUST_DELIVER_EVENT_TYPES = _CONTROL_EVENT_TYPES | _TERMINAL_EVENT_TYPES
+# Snapshot control events are superseded by a resync reload (workflow/state
+# is re-read), so they may be evicted to make room for a terminal event or
+# for the resync signal itself. decision.packet is terminal, not a snapshot.
+_SNAPSHOT_EVENT_TYPES = {"status", "session.workflow"}
 
 
 def _normalize_message_lane(value: object, *, default: MessageLane = "chat") -> MessageLane:
@@ -1610,6 +1628,21 @@ class UIHub:
             if state is None:
                 state = _SessionState()
                 self._sessions[session_id] = state
+            existing_message = next(
+                (
+                    message
+                    for message in state.messages
+                    if message.get("message_id") == normalized_message["message_id"]
+                ),
+                None,
+            )
+            if existing_message is not None:
+                # Idempotent append: a repeated message_id returns the stored
+                # message and publishes no second event, so memory and the
+                # persisted snapshot cannot diverge into two copies. This
+                # also makes an append_message_with_history retry safe: the
+                # returned history already contains the message exactly once.
+                return dict(existing_message), self._messages_for_lane(state.messages, lane=lane)
             if (
                 expected_history is not None
                 and self._messages_for_lane(state.messages, lane=lane) != expected_history
@@ -1628,7 +1661,11 @@ class UIHub:
             subscribers = list(state.subscribers.values())
             event = self._build_event(
                 "message.append",
-                {"session_id": session_id, "message": dict(normalized_message)},
+                {
+                    "session_id": session_id,
+                    "lane": _normalize_message_lane(lane),
+                    "message": dict(normalized_message),
+                },
             )
             self._append_event_record_locked(state, event)
         if event is None:
@@ -1768,7 +1805,12 @@ class UIHub:
             )
             events = [
                 self._build_event(
-                    "decision.packet", {"session_id": session_id, "decision": decision}
+                    "decision.packet",
+                    {
+                        "session_id": session_id,
+                        "decision": decision,
+                        "cleared": decision is None,
+                    },
                 ),
                 self._build_event(
                     "session.workflow",
@@ -1806,6 +1848,7 @@ class UIHub:
         decision: dict[str, JSONValue] | None,
     ) -> None:
         event: dict[str, JSONValue] | None = None
+        decision_payload: dict[str, JSONValue] | None = None
         subscribers: list[_SubscriberState] = []
         async with self._lock:
             state = self._sessions.get(session_id)
@@ -1825,23 +1868,37 @@ class UIHub:
             if state.decision_packet is None:
                 state.last_decision_id = None
                 self._schedule_decision_expiry(session_id, None)
-                return
-            decision_id = state.decision_packet.get("id")
-            if isinstance(decision_id, str):
-                state.last_decision_id = decision_id
+                # Clearing is a state change other tabs must observe: publish
+                # an explicit cleared packet instead of leaving subscribers
+                # with a stale pending decision.
+                subscribers = list(state.subscribers.values())
+                event = self._build_event(
+                    "decision.packet",
+                    {"session_id": session_id, "decision": None, "cleared": True},
+                )
+                self._append_event_record_locked(state, event)
             else:
-                state.last_decision_id = None
-            subscribers = list(state.subscribers.values())
-            decision_payload = dict(state.decision_packet)
-            event = self._build_event(
-                "decision.packet",
-                {"session_id": session_id, "decision": decision_payload},
-            )
-            self._append_event_record_locked(state, event)
+                decision_id = state.decision_packet.get("id")
+                if isinstance(decision_id, str):
+                    state.last_decision_id = decision_id
+                else:
+                    state.last_decision_id = None
+                subscribers = list(state.subscribers.values())
+                decision_payload = dict(state.decision_packet)
+                event = self._build_event(
+                    "decision.packet",
+                    {
+                        "session_id": session_id,
+                        "decision": decision_payload,
+                        "cleared": False,
+                    },
+                )
+                self._append_event_record_locked(state, event)
         if event is None:
             return
         self._publish_to_subscribers(subscribers, event)
-        self._schedule_decision_expiry(session_id, decision_payload)
+        if decision_payload is not None:
+            self._schedule_decision_expiry(session_id, decision_payload)
 
     async def transition_session_decision(
         self,
@@ -1888,7 +1945,11 @@ class UIHub:
             decision_payload = dict(candidate)
             event = self._build_event(
                 "decision.packet",
-                {"session_id": session_id, "decision": decision_payload},
+                {
+                    "session_id": session_id,
+                    "decision": decision_payload,
+                    "cleared": False,
+                },
             )
             self._append_event_record_locked(state, event)
         if event is None:
@@ -2101,24 +2162,55 @@ class UIHub:
                     return
                 except asyncio.QueueFull:
                     pass
-        if not self._is_control_event(event):
+        if not self._is_must_deliver_event(event):
+            # Progress/activity may be dropped under overflow; the final
+            # state still arrives via a must-deliver event or a resync.
             return
-        if self._evict_oldest_non_control_event(queue):
+        # Must-deliver: evict droppable progress first, then superseded
+        # snapshot control events. Queued terminal events are never evicted.
+        if self._evict_oldest_droppable_event(queue) or self._evict_oldest_snapshot_event(queue):
             try:
                 queue.put_nowait(event)
                 return
             except asyncio.QueueFull:
                 pass
+        # Delivery is impossible without dropping a terminal event: fail
+        # loudly via resync instead of losing the event silently. The
+        # persisted message/workflow state is reloaded by the client.
         self._mark_subscriber_out_of_sync(subscriber, reason="control_overflow")
         self._flush_pending_resync(subscriber)
+
+    async def flush_pending_resync(
+        self,
+        session_id: str,
+        queue: asyncio.Queue[dict[str, JSONValue]],
+    ) -> None:
+        """Deliver a pending resync signal once queue space frees up.
+
+        The SSE loop calls this after draining an event: when overflow left
+        the queue full of terminal events, the resync could not be queued
+        then, and no later publish is guaranteed to flush it.
+        """
+        async with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None:
+                return
+            subscriber = state.subscribers.get(queue)
+            if subscriber is None:
+                return
+            self._flush_pending_resync(subscriber)
 
     def _is_delta_event(self, event: dict[str, JSONValue]) -> bool:
         event_type = event.get("type")
         return isinstance(event_type, str) and event_type in _DELTA_EVENT_TYPES
 
-    def _is_control_event(self, event: dict[str, JSONValue]) -> bool:
+    def _is_must_deliver_event(self, event: dict[str, JSONValue]) -> bool:
         event_type = event.get("type")
-        return isinstance(event_type, str) and event_type in _CONTROL_EVENT_TYPES
+        return isinstance(event_type, str) and event_type in _MUST_DELIVER_EVENT_TYPES
+
+    def _is_terminal_event(self, event: dict[str, JSONValue]) -> bool:
+        event_type = event.get("type")
+        return isinstance(event_type, str) and event_type in _TERMINAL_EVENT_TYPES
 
     def _coalesce_delta_event(
         self,
@@ -2133,6 +2225,11 @@ class UIHub:
             candidate = queue_items[idx]
             if not isinstance(candidate, dict):
                 continue
+            if self._is_must_deliver_event(candidate):
+                # Terminal barrier: a delta queued before done/error/append
+                # must not absorb a delta produced after it; merging across
+                # the barrier would resurrect progress past the final.
+                return False
             merged = self._merge_delta_event(candidate, event)
             if merged is None:
                 continue
@@ -2181,8 +2278,12 @@ class UIHub:
             merged_payload = dict(queued_payload)
             merged_payload["delta"] = merged_delta
             merged_payload["mode"] = merged_mode
+            # Carry the newest event id: replay resumes after the merged
+            # delta instead of re-delivering its second half as a duplicate.
             return {
                 **queued_event,
+                "id": incoming_event.get("id", queued_event.get("id")),
+                "ts": incoming_event.get("ts", queued_event.get("ts")),
                 "payload": merged_payload,
             }
         if queued_type == "canvas.stream.delta":
@@ -2194,8 +2295,12 @@ class UIHub:
             queued_delta = queued_delta_raw if isinstance(queued_delta_raw, str) else ""
             merged_payload = dict(queued_payload)
             merged_payload["delta"] = f"{queued_delta}{incoming_delta}"
+            # Carry the newest event id: replay resumes after the merged
+            # delta instead of re-delivering its second half as a duplicate.
             return {
                 **queued_event,
+                "id": incoming_event.get("id", queued_event.get("id")),
+                "ts": incoming_event.get("ts", queued_event.get("ts")),
                 "payload": merged_payload,
             }
         return None
@@ -2211,7 +2316,8 @@ class UIHub:
                 return True
         return False
 
-    def _evict_oldest_non_control_event(self, queue: asyncio.Queue[dict[str, JSONValue]]) -> bool:
+    def _evict_oldest_droppable_event(self, queue: asyncio.Queue[dict[str, JSONValue]]) -> bool:
+        """Evict the oldest non-must-deliver event (progress/activity)."""
         queue_items_raw = getattr(queue, "_queue", None)
         if not isinstance(queue_items_raw, deque):
             return False
@@ -2220,7 +2326,23 @@ class UIHub:
             if not isinstance(candidate, dict):
                 del queue_items[idx]
                 return True
-            if not self._is_control_event(candidate):
+            if not self._is_must_deliver_event(candidate):
+                del queue_items[idx]
+                return True
+        return False
+
+    def _evict_oldest_snapshot_event(self, queue: asyncio.Queue[dict[str, JSONValue]]) -> bool:
+        """Evict the oldest superseded snapshot (status/workflow).
+
+        Snapshots are re-read on resync/reconnect, unlike terminal events,
+        which are never evicted.
+        """
+        queue_items_raw = getattr(queue, "_queue", None)
+        if not isinstance(queue_items_raw, deque):
+            return False
+        queue_items = cast(deque[dict[str, JSONValue]], queue_items_raw)
+        for idx, candidate in enumerate(queue_items):
+            if isinstance(candidate, dict) and candidate.get("type") in _SNAPSHOT_EVENT_TYPES:
                 del queue_items[idx]
                 return True
         return False
@@ -2259,7 +2381,12 @@ class UIHub:
         try:
             queue.put_nowait(event)
         except asyncio.QueueFull:
-            if not self._evict_oldest_non_control_event(queue):
+            if not (
+                self._evict_oldest_droppable_event(queue)
+                or self._evict_oldest_snapshot_event(queue)
+            ):
+                # Queue holds only terminal events; keep the resync pending
+                # until the consumer drains space (flush_pending_resync).
                 return
             try:
                 queue.put_nowait(event)

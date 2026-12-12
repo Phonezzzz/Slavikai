@@ -816,6 +816,19 @@
       "summary": "Owned session security GET/POST expose saved-config revision and ETag from one captured snapshot. POST requires exact If-Match (428 missing, 400 malformed, 409 conflict), validates the full payload and existing root/YOLO guards under the scoped execution lock, then performs one persisted UIHub CAS. UI captures the selected-session revision; conflict requires a fresh read and another explicit save, with no automatic retry. Installation defaults, grants and running policy snapshots remain separate."
     },
     {
+      "id": "ui.result_delivery",
+      "scope": "ui",
+      "status": "partial",
+      "owner": "ui",
+      "version": 1,
+      "source": "docs/refinement/interaction-result-delivery-seam.md",
+      "verified_by": [
+        "tests/ui_api/test_stream_and_events.py",
+        "ui/src/app/__tests__/session-transport-delivery.test.ts"
+      ],
+      "summary": "Interaction-side result delivery: terminal SSE events (message.append, messages.removed, chat.stream.done/error, decision.packet) are must-deliver under subscriber queue overflow (progress/snapshots are evicted first, otherwise the subscriber is marked out of sync and resync reloads messages and workflow); message append is idempotent by message_id; replay precedes fresh status/workflow snapshots and replay/live duplicates are suppressed by event id; delta coalescing does not merge across a terminal barrier and carries the newest event id; decision clear publishes an explicit cleared packet; the client applies message.append/messages.removed with dedup and suppresses progress from closed streams. NOT proven: end-to-end replay of the terminal outcome from RunState - the stable delivery ID (task_run_id+attempt+outcome revision) and the read-only K-7 RunState projection are an Execution seam that does not exist yet, so replay is bounded by the UIHub event buffer and the persisted message snapshot. Artifact identity/version/retention is also not covered."
+    },
+    {
       "id": "config.model_web_search_roundtrip",
       "scope": "runtime",
       "status": "implemented",

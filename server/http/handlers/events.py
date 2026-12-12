@@ -68,17 +68,20 @@ async def _handle_ui_events_stream(
         },
     )
     await response.prepare(request)
-    initial_status_event = await hub.get_session_status_event(session_id)
-    if _event_matches_lane(initial_status_event, lane):
-        await response.write(_encode_sse_event(initial_status_event))
-    initial_workflow_event = await hub.get_session_workflow_event(session_id)
-    if _event_matches_lane(initial_workflow_event, lane):
-        await response.write(_encode_sse_event(initial_workflow_event))
+    # Replay before the fresh snapshots: buffered events predate the
+    # snapshot, so writing the snapshot first would let stale replayed
+    # status/workflow overwrite it. Events published between subscribe and
+    # the replay read land in both the replay and the live queue; their ids
+    # are remembered so the live loop does not deliver them twice.
     replay_events, stale_last_event_id = await hub.get_events_since(
         session_id,
         last_event_id=last_event_id,
     )
+    replayed_event_ids: set[str] = set()
     for replay_event in replay_events:
+        replay_id = replay_event.get("id")
+        if isinstance(replay_id, str) and replay_id:
+            replayed_event_ids.add(replay_id)
         if _event_matches_lane(replay_event, lane):
             await response.write(_encode_sse_event(replay_event))
     if stale_last_event_id and last_event_id is not None:
@@ -88,11 +91,23 @@ async def _handle_ui_events_stream(
             resync_only=True,
         )
         await response.write(_encode_sse_event(resync_event))
+    initial_status_event = await hub.get_session_status_event(session_id)
+    if _event_matches_lane(initial_status_event, lane):
+        await response.write(_encode_sse_event(initial_status_event))
+    initial_workflow_event = await hub.get_session_workflow_event(session_id)
+    if _event_matches_lane(initial_workflow_event, lane):
+        await response.write(_encode_sse_event(initial_workflow_event))
 
     try:
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=20)
+                # Draining freed queue space: a resync that overflow could
+                # not queue behind terminal events can be delivered now.
+                await hub.flush_pending_resync(session_id, queue)
+                event_id = event.get("id")
+                if isinstance(event_id, str) and event_id in replayed_event_ids:
+                    continue
                 if _event_matches_lane(event, lane):
                     await response.write(_encode_sse_event(event))
             except asyncio.TimeoutError:  # noqa: UP041

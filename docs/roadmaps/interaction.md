@@ -96,13 +96,27 @@ effects, verification, процессов, состояния browser/bridge, ST
 
 ### Доставка результатов
 
-**Факт.** UIHub ведёт bounded event buffer и resync; SQLite сохраняет snapshot и delta с
-устойчивой `seq`. Нужны: семантический progress/wait/final, стабильный delivery ID, replay
-принятого терминала без дубликата и подавление устаревшего progress; identity/version/retention
-системных артефактов.
+**Факт.** Interaction-сторона контракта доставки реализована: must-deliver класс
+терминальных событий (`message.append`, `messages.removed`, `chat.stream.done/error`,
+`decision.packet`) не теряется молча при overflow — вытесняется progress/snapshot либо
+подписчик уходит в resync с перезагрузкой сообщений и workflow; append идемпотентен по
+`message_id`; replay раньше свежих snapshot и без дублей на границе replay→live;
+coalescing delta не мержит через терминальный барьер; клиент применяет
+`message.append`/`messages.removed` с дедупом и подавляет progress закрытого stream;
+clear decision публикуется явным cleared-пакетом. UIHub ведёт bounded event buffer
+(512 событий / 10 минут); SQLite сохраняет snapshot и delta с устойчивой `seq`.
+Seam-требование к Execution — `docs/refinement/interaction-result-delivery-seam.md`.
+
+**Осталось.** Стабильный delivery ID (`task_run_id`+attempt+outcome revision) и
+read-only RunState projection по K-7 — Execution seam: без них replay терминала
+строится из event buffer и snapshot сообщений, а не из сохранённого состояния Run.
+Также открыты семантический progress/wait/final поверх projection и
+identity/version/retention системных артефактов.
 
 **Приёмка.** Повторное подключение не создаёт дубликат финального сообщения; устаревший
-progress не перекрывает финал; терминальное состояние воспроизводимо из сохранённого состояния.
+progress не перекрывает финал; терминальное состояние воспроизводимо из сохранённого
+состояния. Первые два пункта доказаны тестами Interaction-среза; третий — после
+Execution projection.
 
 ### Identity и principal isolation
 
