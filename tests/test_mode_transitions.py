@@ -239,3 +239,69 @@ def test_auto_progress_updates_stored_auto_state_for_snapshots() -> None:
         assert workflow["auto_state_revision"] == 2
 
     asyncio.run(scenario())
+
+
+def test_terminal_auto_progress_publishes_workflow_transitions() -> None:
+    """Terminal progress must not suppress the workflow publication.
+
+    Recording terminal progress in the hub makes a later
+    set_session_workflow with the same state a no-change, so the
+    derived transitions have to travel with the progress itself or
+    tabs restored during the run keep Desktop/leaving Auto disabled.
+    """
+    import asyncio
+
+    from server.ui_hub import UIHub
+
+    async def scenario() -> None:
+        hub = UIHub()
+        await hub.set_session_workflow("S", mode="auto")
+        queue = await hub.subscribe("S")
+
+        def progress(status: str) -> dict:
+            return {
+                "type": "auto.progress",
+                "payload": {
+                    "session_id": "S",
+                    "auto_state": {
+                        "run_id": "run-1",
+                        "status": status,
+                        "goal": "goal",
+                        "started_at": "2026-12-13T00:00:00+00:00",
+                        "updated_at": "2026-12-13T00:01:00+00:00",
+                    },
+                },
+            }
+
+        await hub.publish("S", progress("running"))
+        running_events = [queue.get_nowait() for _ in range(queue.qsize())]
+        assert [event["type"] for event in running_events] == ["auto.progress"]
+
+        await hub.publish("S", progress("completed"))
+        terminal_events = [queue.get_nowait() for _ in range(queue.qsize())]
+        assert [event["type"] for event in terminal_events] == [
+            "auto.progress",
+            "session.workflow",
+        ]
+        workflow_payload = terminal_events[1]["payload"]
+        assert workflow_payload["auto_state"]["status"] == "completed"
+        assert workflow_payload["auto_state_revision"] == 2
+        transitions = workflow_payload["mode_transitions"]
+        assert transitions["targets"]["desktop"]["allowed"] is True
+        assert transitions["targets"]["ask"]["allowed"] is True
+
+        # The completing setter now sees the same state and publishes
+        # nothing further; subscribers already have the pair above.
+        await hub.set_session_workflow(
+            "S",
+            auto_state={
+                "run_id": "run-1",
+                "status": "completed",
+                "goal": "goal",
+                "started_at": "2026-12-13T00:00:00+00:00",
+                "updated_at": "2026-12-13T00:01:00+00:00",
+            },
+        )
+        assert queue.qsize() == 0
+
+    asyncio.run(scenario())

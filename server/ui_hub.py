@@ -21,7 +21,7 @@ from server.ui_session_storage import (
     legacy_session_from_domain_records,
     split_persisted_session_domains,
 )
-from shared.auto_models import normalize_auto_state
+from shared.auto_models import AUTO_RUN_TERMINAL_STATUSES, normalize_auto_state
 from shared.models import JSONValue
 from shared.session_domain import (
     ChatThread,
@@ -1889,18 +1889,18 @@ class UIHub:
 
     async def publish(self, session_id: str, event: dict[str, JSONValue]) -> None:
         subscribers: list[_SubscriberState] = []
+        events: list[dict[str, JSONValue]] = []
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
                 return
+            terminal_progress = False
             if event.get("type") == "auto.progress":
                 # Snapshot endpoints derive mode_transitions from the
                 # stored auto_state. Progress that only reaches live
                 # subscribers would leave resync/initial snapshots
                 # permitting Desktop and leaving Auto during an active
                 # run, so record it as the session's auto_state too.
-                # No workflow event or persist: this is the same fact
-                # the progress event already delivers.
                 payload = event.get("payload")
                 if isinstance(payload, dict):
                     progress_state = normalize_auto_state(payload.get("auto_state"))
@@ -1908,11 +1908,40 @@ class UIHub:
                         if state.auto_state != progress_state:
                             state.auto_state = progress_state
                             state.auto_state_revision += 1
+                            terminal_progress = (
+                                progress_state.get("status")
+                                in AUTO_RUN_TERMINAL_STATUSES
+                            )
                         payload["auto_state_revision"] = state.auto_state_revision
             hydrated = self._ensure_event_fields(event)
             self._append_event_record_locked(state, hydrated)
+            events.append(hydrated)
+            if terminal_progress:
+                # auto.progress alone does not carry mode_transitions,
+                # and a later set_session_workflow with the same
+                # terminal state sees no change and publishes nothing:
+                # tabs that restored during the run would keep Desktop
+                # and leaving Auto disabled after completion. Publish
+                # the derived workflow pair with the terminal progress
+                # itself, and persist the terminal state it records.
+                state.updated_at = _utc_iso_now()
+                await self._persist_session_locked(session_id)
+                workflow_event = self._build_event(
+                    "session.workflow",
+                    _workflow_payload(
+                        session_id,
+                        mode=state.mode,
+                        active_plan=state.active_plan,
+                        active_task=state.active_task,
+                        auto_state=state.auto_state,
+                        auto_state_revision=state.auto_state_revision,
+                    ),
+                )
+                self._append_event_record_locked(state, workflow_event)
+                events.append(workflow_event)
             subscribers = list(state.subscribers.values())
-        self._publish_to_subscribers(subscribers, hydrated)
+        for published in events:
+            self._publish_to_subscribers(subscribers, published)
 
     async def set_session_workflow_and_decision(
         self,
