@@ -1929,6 +1929,35 @@ class HostDesktopService:
         spawned: DesktopBackend | None = None
         published: DesktopBackend | None = None
         spawn_reserved = False
+        # DOT P1 2026-12-13 (#358): the pending-spawn count is
+        # settled exactly once, in the same lock hold that either
+        # publishes the backend or registers it as stopping. Settling
+        # first and registering later (the finally _stop_one) left a
+        # window where a concurrent stop_run saw pending=0 and no
+        # stopping entry and answered None / stopped: true while the
+        # unpublished tree's kill was still unconfirmed.
+        pending_settled = False
+        pending_discarded = False
+
+        def settle_unpublished_locked(*, pending_already_discarded: bool = False) -> None:
+            """Register ``spawned`` as stopping and settle pending.
+
+            Caller holds the lock; the finally _stop_one performs
+            the kill (registration is idempotent by identity).
+            Phase 3 discards the pending count before its re-checks
+            (expiry semantics below) and passes
+            ``pending_already_discarded`` — registration still
+            lands in the same lock hold, so no observer can see
+            the spawn as neither pending nor stopping.
+            """
+            nonlocal pending_settled, pending_discarded
+            assert spawned is not None
+            self._register_stopping_locked(run_key, spawned)
+            if not pending_already_discarded:
+                self._discard_pending(run_key)
+                pending_discarded = True
+            pending_settled = True
+
         eviction_attempted = False
         reprobed_own = False
         reprobed_transient = False
@@ -2076,7 +2105,7 @@ class HostDesktopService:
             # where shutdown() can reach it; check + register atomic.
             with self._lock:
                 if self._closed:
-                    self._discard_pending(run_key)
+                    settle_unpublished_locked()
                     raise DesktopError(
                         "desktop_unavailable",
                         "desktop service is shut down; no new backend is started",
@@ -2086,25 +2115,42 @@ class HostDesktopService:
                 spawned.spawn(for_read=not for_control, token=token)
             except Exception:
                 with self._lock:
-                    self._discard_pending(run_key)
+                    settle_unpublished_locked()
                 raise
             # Phase 3 — publish under the lock, re-checking the
             # stopped/unconfirmed state (a STOP may have landed while
             # we spawned).
             with self._lock:
+                # DOT P1 2026-12-13 (#358): every branch settles the
+                # pending count in THIS hold, together with the
+                # stopping registration (refusals, duplicate) or the
+                # publish — a concurrent stop_run can never observe
+                # the spawn as neither pending, published nor
+                # stopping while its kill is unconfirmed. The
+                # discard itself stays FIRST, before the stopped
+                # re-check: the pending count holds the stopped
+                # mark against the expiry prune, and an expired
+                # mark must stop refusing once the spawn settles
+                # (documented expiry semantics) — the registration
+                # below is in the same hold, so the order is
+                # invisible outside it.
                 self._discard_pending(run_key)
+                pending_discarded = True
                 if self._closed:
+                    settle_unpublished_locked(pending_already_discarded=True)
                     raise DesktopError(
                         "desktop_unavailable",
                         "desktop service is shut down; no new backend is started",
                     )
                 if for_control and self._is_run_stopped_locked(run_key):
+                    settle_unpublished_locked(pending_already_discarded=True)
                     raise DesktopError(
                         "run_stopped",
                         f"run {run_id!r} is stopped; no further desktop input is accepted",
                     )
                 entry = self._stopping_backends.get(run_key)
                 if for_control and entry is not None and entry.backends:
+                    settle_unpublished_locked(pending_already_discarded=True)
                     raise DesktopError(
                         "desktop_stop_unconfirmed",
                         f"run {run_id!r}: the previous desktop backend "
@@ -2114,14 +2160,31 @@ class HostDesktopService:
                 existing = self._backends.get(run_key)
                 if existing is not None:
                     # A concurrent spawn published first: keep the winner.
+                    settle_unpublished_locked(pending_already_discarded=True)
                     self._backend_last_used[run_key] = time.monotonic()
                     published = existing
                     return existing
                 self._backends[run_key] = spawned
+                pending_settled = True
                 self._backend_last_used[run_key] = time.monotonic()
                 published = spawned
                 return spawned
         finally:
+            if spawn_reserved and not pending_settled:
+                # DOT P1 2026-12-13 (#358): the factory raised (no
+                # backend exists — settling the pending count is
+                # the whole cleanup; before this it leaked, wedging
+                # stop_run unconfirmed and holding a cap slot
+                # forever), or an unexpected path bypassed the
+                # settle sites above. Pending stayed in place until
+                # here, so stop_run read the spawn as unconfirmed
+                # throughout; register + settle atomically now,
+                # before the kill below.
+                with self._lock:
+                    if spawned is not None and spawned is not published:
+                        self._register_stopping_locked(run_key, spawned)
+                    if not pending_discarded:
+                        self._discard_pending(run_key)
             if spawned is not None and spawned is not published:
                 # Our fresh backend lost the publish race, the run was
                 # stopped/unconfirmed while we spawned, or spawn
@@ -2750,6 +2813,11 @@ class HostDesktopService:
         # check), never by this probe.
         cached: dict[str, object] = {}
         backend: DesktopBackend | None = None
+        # DOT P1 2026-12-13 (#358): whether _stop_one already ran
+        # for this probe backend (closed-after-spawn, doctor-leg
+        # finally) — the except path stops a partially started tree
+        # exactly once, never twice.
+        backend_stop_attempted = False
         try:
             backend = self._backend_factory()
             # Codex #213 wave 9, P2 4784432284: refuse a probe that
@@ -2773,6 +2841,7 @@ class HostDesktopService:
                     if closed_after_spawn and self._doctor_backend is backend:
                         self._doctor_backend = None
                 if closed_after_spawn:
+                    backend_stop_attempted = True
                     self._stop_one(_DOCTOR_RESERVATION_KEY, backend)
                     with self._lock:
                         return self._refuse_doctor_probe_locked()
@@ -2805,8 +2874,18 @@ class HostDesktopService:
                 # Slice S: an unconfirmed transient kill is retained
                 # under the reservation key (counting against the
                 # cap), never orphaned.
+                backend_stop_attempted = True
                 self._stop_one(_DOCTOR_RESERVATION_KEY, backend)
         except Exception as exc:  # noqa: BLE001 - availability is a bool
+            if backend is not None and not backend_stop_attempted:
+                # DOT P1 2026-12-13 (#358): spawn() raised mid-start
+                # (or the probe failed before the doctor leg) — the
+                # partially started tree never passed _stop_one and
+                # was orphaned while the cap reservation was
+                # released below. Stop it now; an unconfirmed kill
+                # is retained under the reservation key.
+                backend_stop_attempted = True
+                self._stop_one(_DOCTOR_RESERVATION_KEY, backend)
             cached = {"error": str(exc)}
         with self._lock:
             self._release_doctor_reservation_locked()

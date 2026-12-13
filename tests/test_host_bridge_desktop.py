@@ -28,7 +28,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -39,6 +39,7 @@ from host_bridge import client
 from host_bridge.cul_mcp import CulMcpBackend
 from host_bridge.daemon import HostBridgeDaemon
 from host_bridge.desktop import (
+    _DOCTOR_RESERVATION_KEY,
     _GC_STARTUP_SCAN_LIMIT,
     _LIST_WINDOW_APP_ID_CHARS,
     _LIST_WINDOW_TITLE_CHARS,
@@ -3644,6 +3645,64 @@ def _blocking_spawn(
     monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
 
 
+def _gate_first_stop_one(
+    service: HostDesktopService, *, reached: threading.Event, release: threading.Event
+) -> None:
+    """Pause the first _stop_one call before it registers its backend.
+
+    Models a scheduler pause in the pending->stopping handoff window
+    (DOT P1 2026-12-13, #358): _backend_for has released the lock
+    after settling the pending spawn, but the finally _stop_one has
+    not yet registered the unpublished backend as stopping. Later
+    _stop_one calls (a concurrent stop_run re-probing) pass through.
+    """
+    orig_stop_one = service._stop_one
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def gated_stop_one(run_key: tuple[str | None, str | None], backend: FakeBackend) -> bool:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+            first = calls == 1
+        if first:
+            reached.set()
+            release.wait(timeout=10.0)
+        return orig_stop_one(run_key, backend)
+
+    service._stop_one = gated_stop_one  # type: ignore[method-assign]
+
+
+def _blocking_first_stop(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    is_target: Callable[[FakeBackend], bool],
+    started: threading.Event,
+    release: threading.Event,
+) -> None:
+    """The target backend's first stop() blocks until released.
+
+    The return value is the fake's stop_confirmed (tests set it
+    False: the kill ran but death is unconfirmed).
+    """
+    orig_stop = FakeBackend.stop
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def blocking_stop(self: FakeBackend) -> bool:
+        nonlocal calls
+        if is_target(self):
+            with calls_lock:
+                calls += 1
+                first = calls == 1
+            if first:
+                started.set()
+                release.wait(timeout=10.0)
+        return orig_stop(self)
+
+    monkeypatch.setattr(FakeBackend, "stop", blocking_stop)
+
+
 def test_stop_run_unconfirmed_kill_does_not_claim_stopped(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
@@ -3957,6 +4016,346 @@ def test_backend_spawn_does_not_block_stop_run(
     # The spawn settled and its backend was stopped confirmed: a
     # repeat STOP now finds nothing alive or launching.
     assert service.stop_run("owner", "run-9") is None
+
+
+def test_pending_handoff_run_stopped_stop_run_not_none(
+    config: DesktopConfig,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # DOT P1 2026-12-13 (#358): Phase 3 settled the pending spawn
+    # under the lock but registered the unpublished backend as
+    # stopping only later, in the finally _stop_one. A stop_run
+    # landing in that window saw pending=0 and no entry and answered
+    # None (read by the daemon as stopped: true) while the spawned
+    # tree's kill was still unconfirmed. The handoff must be atomic:
+    # pending is settled in the same lock hold that registers the
+    # backend as stopping (or publishes it).
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    fake.stop_confirmed = False
+    spawn_started = threading.Event()
+    spawn_release = threading.Event()
+    gap_reached = threading.Event()
+    gap_release = threading.Event()
+    stop_started = threading.Event()
+    stop_release = threading.Event()
+    _blocking_spawn(monkeypatch, started=spawn_started, release=spawn_release, timeout=10.0)
+    _gate_first_stop_one(service, reached=gap_reached, release=gap_release)
+    _blocking_first_stop(
+        monkeypatch,
+        is_target=lambda backend: backend is fake,
+        started=stop_started,
+        release=stop_release,
+    )
+    outcome: dict[str, object] = {}
+    stop_outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["backend"] = service._backend_for("owner", "run-9", for_control=True)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    def run_stop() -> None:
+        stop_outcome["result"] = service.stop_run("owner", "run-9")
+
+    fetch_thread = threading.Thread(target=run, daemon=True)
+    stop_thread = threading.Thread(target=run_stop, daemon=True)
+    try:
+        fetch_thread.start()
+        assert spawn_started.wait(timeout=10.0)
+        # STOP lands mid-spawn: pending spawn, unconfirmed settlement.
+        assert service.stop_run("owner", "run-9") == {
+            "run_id": "run-9",
+            "desktop": {"stopped": False, "unconfirmed": True},
+        }
+        spawn_release.set()
+        # The fetch refused the fresh backend (run_stopped) and is
+        # paused in the handoff window before its finally stop.
+        assert gap_reached.wait(timeout=10.0)
+        stop_thread.start()
+        deadline = time.monotonic() + 2.0
+        while stop_thread.is_alive() and not stop_started.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert stop_started.is_set(), (
+            "concurrent stop_run returned "
+            f"{stop_outcome.get('result')!r} while the unpublished "
+            "backend's kill was unconfirmed"
+        )
+        assert stop_thread.is_alive()
+        stop_release.set()
+        stop_thread.join(timeout=10.0)
+        assert not stop_thread.is_alive()
+        assert stop_outcome["result"] == {
+            "run_id": "run-9",
+            "desktop": {"stopped": False, "unconfirmed": True},
+        }
+        gap_release.set()
+        fetch_thread.join(timeout=10.0)
+        assert not fetch_thread.is_alive()
+        error = outcome.get("error")
+        assert isinstance(error, DesktopError)
+        assert error.code == "run_stopped"
+        # The unconfirmed tree stays retained for a repeat STOP.
+        entry = service._stopping_backends.get(("owner", "run-9"))
+        assert entry is not None and fake in entry.backends
+        assert ("owner", "run-9") not in service._pending_spawns
+    finally:
+        spawn_release.set()
+        stop_release.set()
+        gap_release.set()
+        fetch_thread.join(timeout=10.0)
+        stop_thread.join(timeout=10.0)
+
+
+def test_pending_handoff_duplicate_stop_run_not_stopped(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, wayland: None
+) -> None:
+    # DOT P1 2026-12-13 (#358), duplicate path: the losing spawn
+    # settled its pending count in Phase 3 but registered as
+    # stopping only in the finally _stop_one, so a stop_run in that
+    # window confirmed the winner and answered stopped: true while
+    # the loser's tree was still possibly alive.
+    created: list[FakeBackend] = []
+    spawn_started = [threading.Event(), threading.Event()]
+    spawn_release = [threading.Event(), threading.Event()]
+    gap_reached = threading.Event()
+    gap_release = threading.Event()
+    stop_started = threading.Event()
+    stop_release = threading.Event()
+    orig_spawn = FakeBackend.spawn
+
+    def blocking_spawn(
+        self: FakeBackend, *, for_read: bool = False, token: CancelToken | None = None
+    ) -> None:
+        index = created.index(self)
+        spawn_started[index].set()
+        spawn_release[index].wait(timeout=10.0)
+        orig_spawn(self, for_read=for_read, token=token)
+
+    monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
+
+    def factory() -> FakeBackend:
+        backend = FakeBackend()
+        created.append(backend)
+        return backend
+
+    service = HostDesktopService(config, backend_factory=factory, effect_emitter=EffectEmitter())
+    _gate_first_stop_one(service, reached=gap_reached, release=gap_release)
+    _blocking_first_stop(
+        monkeypatch,
+        is_target=lambda backend: len(created) > 1 and backend is created[1],
+        started=stop_started,
+        release=stop_release,
+    )
+    outcomes: list[dict[str, object]] = [{}, {}]
+    stop_outcome: dict[str, object] = {}
+
+    def run(i: int) -> None:
+        try:
+            outcomes[i]["backend"] = service._backend_for("owner", "run-9", for_control=True)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcomes[i]["error"] = exc
+
+    def run_stop() -> None:
+        stop_outcome["result"] = service.stop_run("owner", "run-9")
+
+    threads = [threading.Thread(target=run, args=(i,), daemon=True) for i in range(2)]
+    stop_thread = threading.Thread(target=run_stop, daemon=True)
+    try:
+        threads[0].start()
+        assert spawn_started[0].wait(timeout=10.0)
+        threads[1].start()
+        assert spawn_started[1].wait(timeout=10.0)
+        winner, loser = created[0], created[1]
+        loser.stop_confirmed = False
+        # The first spawn publishes; the second loses the race.
+        spawn_release[0].set()
+        threads[0].join(timeout=10.0)
+        assert not threads[0].is_alive()
+        assert outcomes[0].get("backend") is winner
+        spawn_release[1].set()
+        # The loser returned the winner and is paused in the handoff
+        # window before its finally stop.
+        assert gap_reached.wait(timeout=10.0)
+        stop_thread.start()
+        deadline = time.monotonic() + 2.0
+        while stop_thread.is_alive() and not stop_started.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert stop_started.is_set(), (
+            "concurrent stop_run returned "
+            f"{stop_outcome.get('result')!r} while the duplicate "
+            "backend's kill was unconfirmed"
+        )
+        assert stop_thread.is_alive()
+        stop_release.set()
+        stop_thread.join(timeout=10.0)
+        assert not stop_thread.is_alive()
+        assert stop_outcome["result"] == {
+            "run_id": "run-9",
+            "desktop": {"stopped": False, "unconfirmed": True},
+        }
+        gap_release.set()
+        threads[1].join(timeout=10.0)
+        assert not threads[1].is_alive()
+        assert outcomes[1].get("backend") is winner
+        # Winner confirmed and dropped; loser retained unconfirmed.
+        entry = service._stopping_backends.get(("owner", "run-9"))
+        assert entry is not None and entry.backends == [loser]
+        assert ("owner", "run-9") not in service._pending_spawns
+    finally:
+        for event in spawn_release:
+            event.set()
+        stop_release.set()
+        gap_release.set()
+        for thread in threads:
+            thread.join(timeout=10.0)
+        stop_thread.join(timeout=10.0)
+
+
+def test_pending_handoff_spawn_exception_stop_run_not_none(
+    config: DesktopConfig,
+    fake: FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    wayland: None,
+) -> None:
+    # DOT P1 2026-12-13 (#358), spawn-exception path: the pending
+    # count was settled in the except handler but the partially
+    # started backend registered as stopping only in the finally
+    # _stop_one — the same None window as the Phase 3 paths.
+    service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    fake.stop_confirmed = False
+    gap_reached = threading.Event()
+    gap_release = threading.Event()
+    stop_started = threading.Event()
+    stop_release = threading.Event()
+
+    def failing_spawn(
+        self: FakeBackend, *, for_read: bool = False, token: CancelToken | None = None
+    ) -> None:
+        raise DesktopError("desktop_unavailable", "spawn blew up mid-start")
+
+    monkeypatch.setattr(FakeBackend, "spawn", failing_spawn)
+    _gate_first_stop_one(service, reached=gap_reached, release=gap_release)
+    _blocking_first_stop(
+        monkeypatch,
+        is_target=lambda backend: backend is fake,
+        started=stop_started,
+        release=stop_release,
+    )
+    outcome: dict[str, object] = {}
+    stop_outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["backend"] = service._backend_for("owner", "run-9", for_control=True)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    def run_stop() -> None:
+        stop_outcome["result"] = service.stop_run("owner", "run-9")
+
+    fetch_thread = threading.Thread(target=run, daemon=True)
+    stop_thread = threading.Thread(target=run_stop, daemon=True)
+    try:
+        fetch_thread.start()
+        assert gap_reached.wait(timeout=10.0)
+        stop_thread.start()
+        deadline = time.monotonic() + 2.0
+        while stop_thread.is_alive() and not stop_started.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert stop_started.is_set(), (
+            "concurrent stop_run returned "
+            f"{stop_outcome.get('result')!r} while the partially "
+            "started backend's kill was unconfirmed"
+        )
+        stop_release.set()
+        stop_thread.join(timeout=10.0)
+        assert not stop_thread.is_alive()
+        assert stop_outcome["result"] == {
+            "run_id": "run-9",
+            "desktop": {"stopped": False, "unconfirmed": True},
+        }
+        gap_release.set()
+        fetch_thread.join(timeout=10.0)
+        assert not fetch_thread.is_alive()
+        error = outcome.get("error")
+        assert isinstance(error, DesktopError)
+        assert error.code == "desktop_unavailable"
+        entry = service._stopping_backends.get(("owner", "run-9"))
+        assert entry is not None and fake in entry.backends
+        assert ("owner", "run-9") not in service._pending_spawns
+    finally:
+        stop_release.set()
+        gap_release.set()
+        fetch_thread.join(timeout=10.0)
+        stop_thread.join(timeout=10.0)
+
+
+def test_backend_factory_raise_settles_pending(config: DesktopConfig, wayland: None) -> None:
+    # DOT P1 2026-12-13 (#358), same class: a factory raise left
+    # the pending-spawn count in place forever — stop_run stayed
+    # unconfirmed and the cap slot leaked. No backend exists, so
+    # settling the pending count is the whole cleanup.
+    def failing_factory() -> FakeBackend:
+        raise RuntimeError("factory blew up")
+
+    service = HostDesktopService(
+        config, backend_factory=failing_factory, effect_emitter=EffectEmitter()
+    )
+    with pytest.raises(RuntimeError, match="factory blew up"):
+        service._backend_for("owner", "run-9", for_control=True)
+    assert ("owner", "run-9") not in service._pending_spawns
+    assert service.stop_run("owner", "run-9") is None
+
+
+def test_doctor_spawn_raise_stops_partial_backend(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT P1 2026-12-13 (#358), doctor leg of the same class: a
+    # spawn() raise skipped _stop_one entirely, orphaning the
+    # partially started tree while the cap reservation was
+    # released at the end of the probe.
+    fake.stop_confirmed = False
+
+    def failing_spawn(
+        self: FakeBackend, *, for_read: bool = False, token: CancelToken | None = None
+    ) -> None:
+        raise DesktopError("desktop_unavailable", "spawn blew up mid-start")
+
+    monkeypatch.setattr(FakeBackend, "spawn", failing_spawn)
+    available, doctor = service._doctor_cached(force=True)
+    assert available is False
+    assert "error" in doctor
+    assert fake.stop_calls == 1
+    entry = service._stopping_backends.get(_DOCTOR_RESERVATION_KEY)
+    assert entry is not None and fake in entry.backends
+    assert _DOCTOR_RESERVATION_KEY not in service._pending_spawns
+
+
+def test_doctor_leg_raise_stops_backend_exactly_once(
+    service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Guard for the doctor spawn-raise fix: a doctor() raise already
+    # stops the backend in the leg's finally — the except path must
+    # not stop it a second time.
+    fake.stop_confirmed = False
+
+    def failing_doctor(self: FakeBackend, *, token: CancelToken | None = None) -> dict[str, object]:
+        raise RuntimeError("doctor blew up")
+
+    monkeypatch.setattr(FakeBackend, "doctor", failing_doctor)
+    available, doctor = service._doctor_cached(force=True)
+    assert available is False
+    assert "error" in doctor
+    assert fake.stop_calls == 1
+    entry = service._stopping_backends.get(_DOCTOR_RESERVATION_KEY)
+    assert entry is not None and fake in entry.backends
 
 
 def test_concurrent_same_run_spawn_publishes_one_backend(
