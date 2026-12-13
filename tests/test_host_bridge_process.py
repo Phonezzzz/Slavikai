@@ -232,6 +232,17 @@ class FakeSpawner:
         self.signal_calls: list[tuple[str, int]] = []
         self.kill_calls: list[str] = []
 
+    @staticmethod
+    def _kill_leader(handle: SpawnHandle) -> None:
+        # The fake declares the tree gone (empty procs, final status,
+        # destroyed scope); the leader must actually be dead when it
+        # says so. A bare kill() leaves the sleep leader unreaped
+        # under single-core/CI scheduling, and leader_done() then
+        # contradicts the scripted final state.
+        if handle.popen is not None and handle.popen.poll() is None:
+            handle.popen.kill()
+            handle.popen.wait(timeout=5.0)
+
     def _status(self, run_dir: Path, state: str, **extra: object) -> dict[str, object]:
         status: dict[str, object] = {
             "version": 1,
@@ -290,8 +301,7 @@ class FakeSpawner:
         unit = self.units.get(handle.unit_name)
         if unit is not None:
             unit["procs"] = []
-        if handle.popen is not None and handle.popen.poll() is None:
-            handle.popen.kill()
+        self._kill_leader(handle)
         exit_code = 0 if self.finish_state == "exited" else None
         exit_signal = None if self.finish_state == "exited" else 15
         # The real helper publishes the final status with the true
@@ -331,9 +341,7 @@ class FakeSpawner:
     def destroy_scope_checked(self, unit_name: str, timeout_s: float = 5.0) -> bool:
         unit = self.units.pop(unit_name, None)
         if unit is not None:
-            handle = unit["handle"]
-            if handle.popen is not None and handle.popen.poll() is None:
-                handle.popen.kill()
+            self._kill_leader(unit["handle"])
         return True
 
     def cgroup_empty(self, handle: SpawnHandle) -> bool:
@@ -356,8 +364,7 @@ class FakeSpawner:
         unit = self.units.get(handle.unit_name)
         if unit is not None:
             unit["procs"] = []
-        if handle.popen is not None and handle.popen.poll() is None:
-            handle.popen.kill()
+        self._kill_leader(handle)
         (handle.run_dir / "stdout").write_bytes(stdout)
         (handle.run_dir / "stderr").write_bytes(stderr)
         (handle.run_dir / "status.json").write_text(
