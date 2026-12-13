@@ -1,9 +1,42 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 
 from llm.cancellation import cancel_generation
+
+
+class GenerationRunBinding:
+    """Desktop run identity captured FOR ONE chat generation.
+
+    #362 review P1: the Agent's ``_active_desktop_run_id`` is mutable
+    and belongs to whatever run currently executes, so reading it at
+    cancel time can target a newer generation's run (or a desktop
+    run left over from an earlier turn). This holder is created with
+    the generation, written once by the run that generation started,
+    and read only by that generation's cancel — first binding wins,
+    later writes never replace it.
+    """
+
+    __slots__ = ("_lock", "_run_id")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._run_id: str | None = None
+
+    def bind(self, run_id: str | None) -> None:
+        """Record the run identity once; a repeat bind is a no-op."""
+        if not isinstance(run_id, str) or not run_id:
+            return
+        with self._lock:
+            if self._run_id is None:
+                self._run_id = run_id
+
+    @property
+    def run_id(self) -> str | None:
+        with self._lock:
+            return self._run_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -12,6 +45,8 @@ class ActiveChatGeneration:
     stream_id: str
     token: asyncio.Event
     finished: asyncio.Event
+    #: STOP target of this generation only (never the Agent's field).
+    run_binding: GenerationRunBinding = field(default_factory=GenerationRunBinding)
 
 
 @dataclass(frozen=True, slots=True)

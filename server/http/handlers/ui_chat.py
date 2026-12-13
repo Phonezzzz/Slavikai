@@ -44,8 +44,7 @@ from server.http.common.idempotency import (
 )
 from server.http.common.responses import error_response, json_response
 from server.http.common.run_stop import (
-    REASON_LOOKUP_FAILED,
-    REASON_NO_RUN,
+    REASON_NO_BOUND_RUN,
     REASON_NOT_CONFIGURED,
     RunStopCaller,
     RunStopOutcome,
@@ -857,6 +856,13 @@ async def _handle_ui_send_impl(
                 error_type="invalid_request_error",
                 code="chat_generation_in_progress",
             )
+
+        # #362 review P1: the run writes its desktop identity into THIS
+        # generation's binding the moment it mints the id, so a cancel
+        # never has to read the Agent's mutable field.
+        attach_run_sink = getattr(agent, "attach_generation_run_sink", None)
+        if callable(attach_run_sink):
+            attach_run_sink(active_generation.run_binding)
 
         await hub.set_session_status(session_id, "busy")
         status_opened = True
@@ -1949,6 +1955,9 @@ async def _handle_ui_send_impl(
                 await hub.set_session_status(session_id, "ok")
         finally:
             if active_generation is not None:
+                detach_run_sink = getattr(agent, "detach_generation_run_sink", None)
+                if callable(detach_run_sink):
+                    detach_run_sink()
                 await cancellation_registry.finish(active_generation)
 
 
@@ -2000,36 +2009,27 @@ async def handle_ui_chat_send(request: web.Request) -> web.Response:
 
 async def _cancel_run_stop(
     request: web.Request,
-    session_id: str,
+    generation: ActiveChatGeneration,
 ) -> RunStopOutcome:
-    """STOP the cancelled run's host processes; report the settlement.
+    """STOP the cancelled generation's host processes; report settlement.
 
     #358 seam item 4 (K-10): the daemon answers ``host.process.stop``
     with a typed settlement (``desktop.stopped`` / ``unconfirmed``), but
     the server had no caller, so that result never reached the cancel
-    API. The run identity is the Agent's trusted desktop run context
-    (the same one approvals use), never a client-supplied id.
+    API.
 
-    Nothing is claimed when nothing ran: without a bridge socket or a
-    desktop run identity the outcome is ``attempted: False`` with the
-    reason, not a stopped run. A failed lookup never breaks the cancel.
+    #362 review P1: the STOP target is the binding saved on THIS
+    generation when its run minted the identity. The Agent's mutable
+    field is never read here — by cancel time a newer generation may
+    already own it. No saved binding means no STOP: ``attempted:
+    False`` with a reason, never a substituted id.
     """
     caller: RunStopCaller | None = request.app.get("run_stop_caller")
     if caller is None:
         return not_attempted(None, REASON_NOT_CONFIGURED)
-    try:
-        provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
-        agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
-    except Exception as exc:  # noqa: BLE001 - cancel must not fail on the lookup
-        logger.warning(
-            "Run STOP lookup failed during chat cancellation: %s",
-            exc,
-            extra={"session_id": session_id},
-        )
-        return not_attempted(None, REASON_LOOKUP_FAILED)
-    run_id = getattr(agent, "active_desktop_run_id", None) if agent is not None else None
+    run_id = generation.run_binding.run_id
     if not isinstance(run_id, str) or not run_id:
-        return not_attempted(None, REASON_NO_RUN)
+        return not_attempted(None, REASON_NO_BOUND_RUN)
     outcome = await caller.stop(
         principal_id=_request_principal_id(request),
         run_id=run_id,
@@ -2038,7 +2038,7 @@ async def _cancel_run_stop(
         logger.warning(
             "Run STOP is unconfirmed during chat cancellation: %s",
             outcome.reason,
-            extra={"session_id": session_id, "run_id": run_id},
+            extra={"session_id": generation.session_id, "run_id": run_id},
         )
     return outcome
 
@@ -2131,7 +2131,7 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     # fact. Their typed settlement rides beside ``cancelled`` so an
     # unconfirmed kill is visible to the caller instead of being
     # replaced by an unconditional success.
-    run_stop = await _cancel_run_stop(request, resolved_session_id)
+    run_stop = await _cancel_run_stop(request, result.generation)
     response = json_response(
         {
             "session_id": resolved_session_id,

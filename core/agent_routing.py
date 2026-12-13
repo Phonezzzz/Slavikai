@@ -110,6 +110,9 @@ class AgentRoutingMixin:
         main_config: ModelConfig | None
         _last_skill_match: SkillMatch | None
         _active_desktop_run_id: str | None
+
+        def _bind_generation_run(self, run_id: str | None) -> None: ...
+
         desktop_runtime: DesktopRuntime
         last_plan_summary: str | None
         last_execution_summary: str | None
@@ -833,6 +836,9 @@ class AgentRoutingMixin:
         # получает свежую identity; editing-грант прошлого run не
         # наследуется. Пауза переносит её через PendingChatApproval.
         self._active_desktop_run_id = uuid.uuid4().hex
+        # #362 review P1: publish the identity into the generation's
+        # own binding at mint time; cancel never reads the field above.
+        self._bind_generation_run(self._active_desktop_run_id)
         outcome = self.desktop_runtime.run(
             goal, messages=messages, cancellation_token=cancellation_token
         )

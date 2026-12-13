@@ -172,6 +172,9 @@ class AgentToolsMixin:
         logger: logging.Logger
         _pending_chat_approval: PendingChatApproval | None
         _active_desktop_run_id: str | None
+
+        def _bind_generation_run(self, run_id: str | None) -> None: ...
+
         brain: Brain
         tracer: Tracer
         decision_handler: DecisionHandler
@@ -706,6 +709,10 @@ class AgentToolsMixin:
         # E02-T09: resume того же run сохраняет его identity — editing-
         # грант этого run продолжает действовать после перевалидации.
         self._active_desktop_run_id = pending.desktop_run_id
+        # #362 review P1: a resumed run keeps its identity and binds the
+        # generation that owns it (first binding wins, so a no-op when
+        # the original run already bound it).
+        self._bind_generation_run(pending.desktop_run_id)
         runtime_result: RuntimeResult | None = None
         try:
             if pending.mode == "auto":

@@ -401,6 +401,25 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self._workspace_diff_baselines: dict[str, str] = {}
         self._workspace_diffs: dict[str, WorkspaceDiffEntry] = {}
         self._computer_log = ComputerActivityLog()
+        self._generation_run_sink: object | None = None
+
+    def attach_generation_run_sink(self, sink: object) -> None:
+        """Route this run's desktop identity into the caller's binding.
+
+        #362 review P1: the server owns one binding per chat
+        generation; the run writes its identity there at the moment
+        the identity is minted, so a later cancel reads that saved
+        value instead of this Agent's mutable field.
+        """
+        self._generation_run_sink = sink
+
+    def detach_generation_run_sink(self) -> None:
+        self._generation_run_sink = None
+
+    def _bind_generation_run(self, run_id: str | None) -> None:
+        bind = getattr(self._generation_run_sink, "bind", None)
+        if callable(bind):
+            bind(run_id)
 
     @property
     def active_desktop_run_id(self) -> str | None:

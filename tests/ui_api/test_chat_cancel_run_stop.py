@@ -7,9 +7,10 @@ from host_bridge.client import BridgeClientError
 from host_bridge.protocol import CAPABILITY_PROCESS_STOP
 from server.bridge_client import BridgeCallResult
 from server.http.common.auth import _principal_id_from_token
+from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.run_stop import (
     REASON_MALFORMED,
-    REASON_NO_RUN,
+    REASON_NO_BOUND_RUN,
     REASON_NOT_CONFIGURED,
     REASON_REFUSED,
     REASON_SETTLED,
@@ -119,8 +120,9 @@ def test_run_stop_caller_keeps_daemon_unconfirmed_typed() -> None:
 
 
 def test_run_stop_caller_lost_answer_is_unknown_not_settled() -> None:
+    # #362 review P2: only the machine code leaves the process.
     async def run() -> None:
-        bridge = _FakeBridge(error=BridgeClientError("request_timeout", "no answer"))
+        bridge = _FakeBridge(error=BridgeClientError("request_timeout", "secret detail: no answer"))
         caller = RunStopCaller(bridge)
 
         outcome = await caller.stop(principal_id="owner", run_id=DESKTOP_RUN_ID)
@@ -129,7 +131,8 @@ def test_run_stop_caller_lost_answer_is_unknown_not_settled() -> None:
         assert outcome.settled is False
         assert outcome.unconfirmed is True
         assert outcome.reason == REASON_UNKNOWN
-        assert outcome.error is not None and "request_timeout" in outcome.error
+        assert outcome.error == "request_timeout"
+        assert "secret detail" not in outcome.error
 
     asyncio.run(run())
 
@@ -145,6 +148,7 @@ def test_run_stop_caller_refusal_is_not_settled() -> None:
         assert outcome.settled is False
         assert outcome.unconfirmed is True
         assert outcome.reason == REASON_REFUSED
+        assert outcome.error == "unknown_capability"
 
     asyncio.run(run())
 
@@ -158,15 +162,16 @@ def test_run_stop_caller_without_run_id_sends_nothing() -> None:
 
         assert outcome.attempted is False
         assert outcome.settled is False
-        assert outcome.reason == REASON_NO_RUN
+        assert outcome.reason == REASON_NO_BOUND_RUN
         assert bridge.calls == []
 
     asyncio.run(run())
 
 
 def test_run_stop_caller_missing_socket_is_unknown() -> None:
+    # #362 review P2: transport text stays in the log, never in the answer.
     async def run() -> None:
-        bridge = _FakeBridge(error=FileNotFoundError("host-bridge.sock"))
+        bridge = _FakeBridge(error=FileNotFoundError("/run/user/1000/host-bridge.sock"))
         caller = RunStopCaller(bridge)
 
         outcome = await caller.stop(principal_id="owner", run_id=DESKTOP_RUN_ID)
@@ -175,18 +180,63 @@ def test_run_stop_caller_missing_socket_is_unknown() -> None:
         assert outcome.settled is False
         assert outcome.unconfirmed is True
         assert outcome.reason == REASON_UNKNOWN
+        assert outcome.error == "transport"
+        assert "host-bridge.sock" not in (outcome.error or "")
 
     asyncio.run(run())
 
 
-def test_run_stop_caller_rejects_result_without_desktop_block() -> None:
-    def check() -> None:
-        outcome = interpret_stop_result(DESKTOP_RUN_ID, {"run_id": DESKTOP_RUN_ID})
-        assert outcome.settled is False
-        assert outcome.unconfirmed is True
-        assert outcome.reason == REASON_MALFORMED
+def test_stop_result_missing_unconfirmed_flag_is_malformed() -> None:
+    # #362 review P2: an absent flag is not "false".
+    outcome = interpret_stop_result(
+        DESKTOP_RUN_ID,
+        {"run_id": DESKTOP_RUN_ID, "desktop": {"stopped": True, "unconfirmed": False}},
+    )
+    assert outcome.settled is False
+    assert outcome.unconfirmed is True
+    assert outcome.reason == REASON_MALFORMED
 
-    check()
+
+def test_stop_result_missing_desktop_unconfirmed_is_malformed() -> None:
+    outcome = interpret_stop_result(
+        DESKTOP_RUN_ID,
+        {"run_id": DESKTOP_RUN_ID, "unconfirmed": False, "desktop": {"stopped": True}},
+    )
+    assert outcome.settled is False
+    assert outcome.reason == REASON_MALFORMED
+
+
+def test_stop_result_with_other_run_id_is_malformed() -> None:
+    # The answer must be about the run that was stopped.
+    outcome = interpret_stop_result(
+        DESKTOP_RUN_ID, _stop_result(stopped=True, unconfirmed=False) | {"run_id": "other-run"}
+    )
+    assert outcome.settled is False
+    assert outcome.unconfirmed is True
+    assert outcome.reason == REASON_MALFORMED
+
+
+def test_stop_result_with_non_bool_flags_is_malformed() -> None:
+    for patch in (
+        {"unconfirmed": "false"},
+        {"desktop": {"stopped": "true", "unconfirmed": False}},
+        {"desktop": {"stopped": True, "unconfirmed": None}},
+    ):
+        outcome = interpret_stop_result(
+            DESKTOP_RUN_ID,
+            _stop_result(stopped=True, unconfirmed=False) | patch,
+        )
+        assert outcome.settled is False, patch
+        assert outcome.reason == REASON_MALFORMED, patch
+
+
+def test_stop_result_without_desktop_block_is_malformed() -> None:
+    outcome = interpret_stop_result(
+        DESKTOP_RUN_ID, {"run_id": DESKTOP_RUN_ID, "unconfirmed": False}
+    )
+    assert outcome.settled is False
+    assert outcome.unconfirmed is True
+    assert outcome.reason == REASON_MALFORMED
 
 
 class _RecordingCaller:
@@ -204,15 +254,35 @@ class _RecordingCaller:
         return self.outcomes[0]
 
 
+class _BindingDesktopAgent(_CancellableStreamingAgent):
+    """Binds a desktop run id at run start, then lets it go stale.
+
+    Mirrors the real Agent: the identity is minted and published into
+    the generation's binding synchronously before the run streams, and
+    the Agent's own mutable field may afterwards belong to a newer
+    generation (#362 review P1).
+    """
+
+    def __init__(self, run_ids: list[str]) -> None:
+        super().__init__()
+        self.run_ids = list(run_ids)
+
+    def respond_stream(self, messages, cancellation_token=None):  # noqa: ANN001,ANN201
+        run_id = self.run_ids.pop(0)
+        self._active_desktop_run_id = run_id
+        self.bind_generation_run(run_id)
+        # A later generation may own the Agent's field by cancel time.
+        self._active_desktop_run_id = "newer-generation-run"
+        yield from super().respond_stream(messages, cancellation_token)
+
+
 async def _cancelled_payload(
     client: TestClient,
     *,
-    agent: _CancellableStreamingAgent,
+    agent,  # noqa: ANN001
     caller,  # noqa: ANN001
-    desktop_run_id: str | None = DESKTOP_RUN_ID,
 ):  # noqa: ANN201
     session_id, send_task = await _start_cancellable_send(client, agent)
-    agent._active_desktop_run_id = desktop_run_id
     client.server.app["run_stop_caller"] = caller
     response = await client.post(
         "/ui/api/chat/cancel",
@@ -227,7 +297,7 @@ async def _cancelled_payload(
 def test_chat_cancel_response_carries_unconfirmed_stop() -> None:
     # #358 seam item 4: the typed unconfirmed result reaches the API.
     async def run() -> None:
-        agent = _CancellableStreamingAgent()
+        agent = _BindingDesktopAgent([DESKTOP_RUN_ID])
         caller = _RecordingCaller(
             [interpret_stop_result(DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True))]
         )
@@ -251,7 +321,7 @@ def test_chat_cancel_response_carries_unconfirmed_stop() -> None:
 
 def test_chat_cancel_response_carries_confirmed_stop() -> None:
     async def run() -> None:
-        agent = _CancellableStreamingAgent()
+        agent = _BindingDesktopAgent([DESKTOP_RUN_ID])
         caller = _RecordingCaller(
             [interpret_stop_result(DESKTOP_RUN_ID, _stop_result(stopped=True, unconfirmed=False))]
         )
@@ -271,7 +341,59 @@ def test_chat_cancel_response_carries_confirmed_stop() -> None:
     asyncio.run(run())
 
 
-def test_chat_cancel_without_desktop_run_reports_not_attempted() -> None:
+def test_cancel_uses_bound_run_id_not_the_agent_field() -> None:
+    # #362 review P1: the STOP target is the binding saved for this
+    # generation; the Agent's field already belongs to a newer run.
+    async def run() -> None:
+        agent = _BindingDesktopAgent(["generation-run-A"])
+        confirmed = {
+            "run_id": "generation-run-A",
+            "unconfirmed": False,
+            "desktop": {"stopped": True, "unconfirmed": False},
+        }
+        caller = _RecordingCaller([interpret_stop_result("generation-run-A", confirmed)])
+        client = await _create_client(agent)
+        try:
+            status, payload = await _cancelled_payload(client, agent=agent, caller=caller)
+            assert status == 200
+            assert payload["run_stop"]["run_id"] == "generation-run-A"
+            assert caller.calls == [(_principal_id_from_token(TEST_API_TOKEN), "generation-run-A")]
+            assert agent._active_desktop_run_id == "newer-generation-run"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_generation_binding_is_per_generation_and_first_wins() -> None:
+    # A new generation never inherits the old binding, and a later
+    # write never replaces the identity saved at run start.
+    async def run() -> None:
+        registry = ChatCancellationRegistry()
+        first = await registry.start(session_id="s", stream_id="stream-1")
+        assert first.run_binding.run_id is None
+        first.run_binding.bind("run-A")
+        first.run_binding.bind("run-B")
+        assert first.run_binding.run_id == "run-A"
+        await registry.finish(first)
+
+        second = await registry.start(session_id="s", stream_id="stream-2")
+        assert second.run_binding.run_id is None
+        second.run_binding.bind("run-B")
+        assert second.run_binding.run_id == "run-B"
+        assert first.run_binding.run_id == "run-A"
+
+        cancelled = await registry.request_cancel("s")
+        assert cancelled is not None
+        assert cancelled.generation is second
+        assert cancelled.generation.run_binding.run_id == "run-B"
+        await registry.finish(second)
+
+    asyncio.run(run())
+
+
+def test_chat_cancel_without_bound_run_reports_not_attempted() -> None:
+    # No saved binding (no desktop run for this generation) -> no STOP.
     async def run() -> None:
         agent = _CancellableStreamingAgent()
         expected = interpret_stop_result(
@@ -280,16 +402,14 @@ def test_chat_cancel_without_desktop_run_reports_not_attempted() -> None:
         caller = _RecordingCaller([expected])
         client = await _create_client(agent)
         try:
-            status, payload = await _cancelled_payload(
-                client, agent=agent, caller=caller, desktop_run_id=None
-            )
+            status, payload = await _cancelled_payload(client, agent=agent, caller=caller)
             assert status == 200
             assert payload["cancelled"] is True
             run_stop = payload["run_stop"]
             assert run_stop["attempted"] is False
             assert run_stop["settled"] is False
             assert run_stop["unconfirmed"] is False
-            assert run_stop["reason"] == REASON_NO_RUN
+            assert run_stop["reason"] == REASON_NO_BOUND_RUN
             assert caller.calls == []
         finally:
             await client.close()
@@ -299,7 +419,7 @@ def test_chat_cancel_without_desktop_run_reports_not_attempted() -> None:
 
 def test_chat_cancel_without_bridge_reports_not_configured() -> None:
     async def run() -> None:
-        agent = _CancellableStreamingAgent()
+        agent = _BindingDesktopAgent([DESKTOP_RUN_ID])
         client = await _create_client(agent)
         try:
             status, payload = await _cancelled_payload(client, agent=agent, caller=None)
@@ -319,7 +439,7 @@ def test_repeat_cancel_reprobes_retained_unconfirmed_stop() -> None:
     # Slice S retention: a repeat cancel re-probes the same run and may
     # confirm the kill; the idempotent 200 answer is unchanged.
     async def run() -> None:
-        agent = _CancellableStreamingAgent()
+        agent = _BindingDesktopAgent([DESKTOP_RUN_ID])
         caller = _RecordingCaller(
             [
                 interpret_stop_result(
@@ -358,7 +478,7 @@ def test_repeat_cancel_reprobes_retained_unconfirmed_stop() -> None:
 
 def test_cancel_outcome_helpers_are_consistent() -> None:
     # A not-attempted outcome never claims a stop or an unconfirmed kill.
-    payload = not_attempted(None, REASON_NO_RUN).to_payload()
+    payload = not_attempted(None, REASON_NO_BOUND_RUN).to_payload()
     assert payload["attempted"] is False
     assert payload["settled"] is False
     assert payload["unconfirmed"] is False

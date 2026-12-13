@@ -103,11 +103,20 @@ class DummyAgent:
         _managed_parent.mkdir(mode=0o700)
         self._managed_workspace = ManagedWorkspace.create(_managed_parent, principal_id="local")
         self._active_desktop_run_id: str | None = None
+        self._generation_run_sink: object | None = None
 
-    @property
-    def active_desktop_run_id(self) -> str | None:
-        """Mirror Agent.active_desktop_run_id for server-side STOP tests."""
-        return self._active_desktop_run_id
+    def attach_generation_run_sink(self, sink: object) -> None:
+        """Mirror Agent.attach_generation_run_sink for STOP binding tests."""
+        self._generation_run_sink = sink
+
+    def detach_generation_run_sink(self) -> None:
+        self._generation_run_sink = None
+
+    def bind_generation_run(self, run_id: str | None) -> None:
+        """Mirror Agent._bind_generation_run: write the run into the binding."""
+        bind = getattr(self._generation_run_sink, "bind", None)
+        if callable(bind):
+            bind(run_id)
 
     def set_runtime_state(
         self, *, mode, active_plan=None, active_task=None, auto_state=None, enforce_plan_guard=False

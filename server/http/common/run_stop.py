@@ -28,6 +28,7 @@ mutation (E03-T08) and a lost answer is recorded as ``unknown``.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import cast
 
@@ -36,14 +37,19 @@ from host_bridge.protocol import CAPABILITY_PROCESS_STOP
 from server.bridge_client import BridgeClient
 from shared.models import JSONValue
 
+logger = logging.getLogger("SlavikAI.HttpAPI")
+
 REASON_SETTLED = "settled"
 REASON_UNCONFIRMED = "unconfirmed_stop"
 REASON_REFUSED = "stop_refused"
 REASON_UNKNOWN = "unknown_outcome"
 REASON_MALFORMED = "malformed_result"
-REASON_NO_RUN = "no_active_run"
+REASON_NO_BOUND_RUN = "no_bound_run"
 REASON_NOT_CONFIGURED = "bridge_not_configured"
-REASON_LOOKUP_FAILED = "run_lookup_failed"
+
+# Machine-only transport error code: the exception text stays in the
+# server log (review P2), never in an API response.
+ERROR_TRANSPORT = "transport"
 
 # Lost-answer codes from ``host_bridge.client``: the daemon may or may
 # not have stopped the tree, so the outcome is unknown, never settled.
@@ -98,10 +104,13 @@ def interpret_stop_result(
 ) -> RunStopOutcome:
     """Read the daemon's typed STOP result without inventing success.
 
-    ``desktop`` is copied verbatim so a client sees exactly what the
-    daemon said (``stopped: False`` + ``unconfirmed: True`` included).
-    A result without a well-formed ``desktop`` block cannot prove a
-    confirmed settlement: it is ``malformed_result`` and unconfirmed.
+    Review P2: a settlement is claimed ONLY when the answer carries
+    every required field with its exact type — the echo of the
+    requested ``run_id``, a boolean top-level ``unconfirmed`` and a
+    ``desktop`` block with boolean ``stopped`` and ``unconfirmed``.
+    An older/unknown answer shape, a missing flag or a different run
+    is ``malformed_result`` (unconfirmed), never a confirmed stop.
+    The ``desktop`` block is copied verbatim for the caller.
     """
     desktop_raw = result.get("desktop")
     desktop = (
@@ -109,30 +118,40 @@ def interpret_stop_result(
         if isinstance(desktop_raw, dict)
         else None
     )
-    if desktop is None or not isinstance(desktop.get("stopped"), bool):
-        return RunStopOutcome(
-            run_id=run_id,
-            attempted=True,
-            settled=False,
-            unconfirmed=True,
-            reason=REASON_MALFORMED,
-            desktop=desktop,
-            effect_seq=effect_seq,
-            effect_outcome=effect_outcome,
+    settled = False
+    well_formed = _well_formed_stop_result(run_id, result, desktop_raw)
+    if well_formed:
+        assert isinstance(desktop_raw, dict)
+        settled = (
+            desktop_raw.get("stopped") is True
+            and result.get("unconfirmed") is False
+            and desktop_raw.get("unconfirmed") is False
         )
-    stopped = desktop.get("stopped") is True
-    unconfirmed_flag = result.get("unconfirmed") is True or desktop.get("unconfirmed") is True
-    settled = stopped and not unconfirmed_flag
     return RunStopOutcome(
         run_id=run_id,
         attempted=True,
         settled=settled,
         unconfirmed=not settled,
-        reason=REASON_SETTLED if settled else REASON_UNCONFIRMED,
+        reason=(
+            REASON_SETTLED if settled else (REASON_UNCONFIRMED if well_formed else REASON_MALFORMED)
+        ),
         desktop=desktop,
         effect_seq=effect_seq,
         effect_outcome=effect_outcome,
     )
+
+
+def _well_formed_stop_result(run_id: str, result: dict[str, object], desktop: object) -> bool:
+    """Every required STOP field present, typed and bound to this run."""
+    returned_run = result.get("run_id")
+    if not isinstance(returned_run, str) or returned_run != run_id:
+        return False
+    top_unconfirmed = result.get("unconfirmed")
+    if not isinstance(top_unconfirmed, bool):
+        return False
+    if not isinstance(desktop, dict):
+        return False
+    return isinstance(desktop.get("stopped"), bool) and isinstance(desktop.get("unconfirmed"), bool)
 
 
 class RunStopCaller:
@@ -144,7 +163,7 @@ class RunStopCaller:
     async def stop(self, *, principal_id: str | None, run_id: str | None) -> RunStopOutcome:
         """Stop the run's host processes; never raises."""
         if not isinstance(run_id, str) or not run_id:
-            return not_attempted(None, REASON_NO_RUN)
+            return not_attempted(None, REASON_NO_BOUND_RUN)
         try:
             call = await self._bridge.acall(
                 CAPABILITY_PROCESS_STOP,
@@ -153,24 +172,32 @@ class RunStopCaller:
                 params={"run_id": run_id},
             )
         except BridgeClientError as exc:
+            # Review P2: the machine code travels, the text stays here.
+            logger.warning(
+                "Host bridge STOP failed for run %s: %s (%s)",
+                run_id,
+                exc.code,
+                exc,
+            )
             return RunStopOutcome(
                 run_id=run_id,
                 attempted=True,
                 settled=False,
                 unconfirmed=True,
                 reason=REASON_UNKNOWN if exc.code in _UNKNOWN_OUTCOME_CODES else REASON_REFUSED,
-                error=f"{exc.code}: {exc}",
+                error=exc.code,
             )
         except OSError as exc:
             # The socket is missing or unreachable: nothing was sent,
             # and nothing is known about the tree — unconfirmed.
+            logger.warning("Host bridge STOP transport failure for run %s: %s", run_id, exc)
             return RunStopOutcome(
                 run_id=run_id,
                 attempted=True,
                 settled=False,
                 unconfirmed=True,
                 reason=REASON_UNKNOWN,
-                error=f"transport: {exc}",
+                error=ERROR_TRANSPORT,
             )
         return interpret_stop_result(
             run_id,
