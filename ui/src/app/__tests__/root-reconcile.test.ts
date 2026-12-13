@@ -823,3 +823,133 @@ it('reconciles a closed save for the selected session and ignores a different sa
   expect(reload.mock.calls).toHaveLength(count);
   expect(h.result.current.sessionSecuritySummary.yoloActive).toBe(false);
 });
+
+// E06 resync: mode and mode_transitions are one snapshot. A tab that lost
+// the session.workflow event (mode changed in another tab) must restore
+// its mode switches from the resync GET alone, and a late resync response
+// must not overwrite a fresher pair delivered by SSE meanwhile.
+describe('mode snapshot resync', () => {
+  const transitionsFor = (currentMode: string, allowedTarget: string) => ({
+    current_mode: currentMode,
+    targets: Object.fromEntries(['ask', 'plan', 'act', 'auto', 'desktop'].map((mode) => [
+      mode, { allowed: mode === allowedTarget, requires_confirm: false },
+    ])),
+  });
+
+  const connectTransportWithEvents = (h: ReturnType<typeof createHarness>) => {
+    const sources: { onmessage: ((event: { data: string }) => void) | null }[] = [];
+    vi.stubGlobal('EventSource', class {
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() { sources.push(this); }
+      close() {}
+    });
+    const transport = renderHook(() => useSessionTransport({
+      sessionHeader: 'X-Test', selectedConversation: h.result.current.selectedConversation,
+      forceCanvasNext: false, consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
+      onStatusMessage: vi.fn(), onStreamWarning: vi.fn(),
+      onRuntimePayload: (payload) => h.result.current.applyRuntimePayload(payload),
+      onOpenStreamedArtifact: vi.fn(), setArtifactViewerArtifactId: vi.fn(), loadSessions: async () => [],
+    }), { wrapper: browserWrapper });
+    h.transportRef.current = transport.result.current.bridge;
+    const emit = (type: string, payload: unknown) => {
+      act(() => { sources[0]?.onmessage?.({ data: JSON.stringify({ type, payload }) }); });
+    };
+    return { transport, emit };
+  };
+
+  it('restores mode switches from the resync state snapshot without another SSE event', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    // This tab still shows ask; the mode changed to plan in another tab
+    // and its session.workflow event was lost.
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'ask', mode_transitions: transitionsFor('ask', 'plan'),
+    }));
+    expect(h.result.current.modeTransitions?.currentMode).toBe('ask');
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    await act(async () => {
+      state.resolve(jsonResponse({
+        mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+        pending_decision: null, mode_transitions: transitionsFor('plan', 'act'),
+      }));
+      await state.promise;
+    });
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.targets.act.allowed).toBe(true);
+  });
+
+  it('does not let a late resync response overwrite a fresher SSE workflow pair', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'ask', mode_transitions: transitionsFor('ask', 'plan'),
+    }));
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    // Fresher pair arrives over SSE while the resync GET is in flight.
+    emit('session.workflow', {
+      mode: 'act', active_plan: null, active_task: null, auto_state: null,
+      mode_transitions: transitionsFor('act', 'ask'),
+    });
+    expect(h.result.current.sessionMode).toBe('act');
+    expect(h.result.current.modeTransitions?.currentMode).toBe('act');
+    await act(async () => {
+      state.resolve(jsonResponse({
+        mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+        pending_decision: null, mode_transitions: transitionsFor('plan', 'act'),
+      }));
+      await state.promise;
+    });
+    expect(h.result.current.sessionMode).toBe('act');
+    expect(h.result.current.modeTransitions?.currentMode).toBe('act');
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(true);
+  });
+
+  it('forwards mode_transitions from a decision.packet workflow', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'ask', mode_transitions: transitionsFor('ask', 'plan'),
+    }));
+    emit('decision.packet', {
+      decision: null,
+      workflow: {
+        mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+        mode_transitions: transitionsFor('plan', 'act'),
+      },
+    });
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.targets.act.allowed).toBe(true);
+  });
+
+  it('applies mode_transitions from the initial state snapshot', async () => {
+    const initial = deferred<Response>();
+    const h = createHarness(null, initial);
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .some(([url]) => url === '/ui/api/state')).toBe(true));
+    await act(async () => {
+      initial.resolve(jsonResponse({
+        mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+        pending_decision: null, mode_transitions: transitionsFor('plan', 'act'),
+      }));
+      await initial.promise;
+    });
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.targets.act.allowed).toBe(true);
+  });
+});

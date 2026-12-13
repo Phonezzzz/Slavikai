@@ -1052,12 +1052,16 @@ export function useSessionRuntimeController({
           active_plan?: unknown;
           active_task?: unknown;
           auto_state?: unknown;
+          mode_transitions?: unknown;
           pending_decision?: unknown;
         };
         setSessionMode(parseSessionMode(snapshot.mode));
         setActivePlan(parsePlanEnvelope(snapshot.active_plan));
         setActiveTask(parseTaskExecution(snapshot.active_task));
         setAutoState(parseAutoState(snapshot.auto_state));
+        // Absence clears to null: never keep the previous session's
+        // transitions next to this session's mode.
+        setModeTransitions(parseModeTransitions(snapshot.mode_transitions));
         applyDecision(parseUiDecision(snapshot.pending_decision));
         setDecisionError(null);
       } catch {

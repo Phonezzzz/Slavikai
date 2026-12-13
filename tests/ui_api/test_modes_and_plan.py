@@ -105,6 +105,17 @@ def test_ui_state_and_mode_transitions() -> None:
             assert state_payload.get("active_plan") is None
             assert state_payload.get("active_task") is None
             assert state_payload.get("auto_state") is None
+            # Resync snapshot: state/status carry the transitions for the
+            # same mode they report, so a client that lost the SSE event
+            # restores its mode switches from this response alone.
+            state_transitions = state_payload.get("mode_transitions")
+            assert isinstance(state_transitions, dict)
+            assert state_transitions.get("current_mode") == state_payload.get("mode")
+            _assert_mode_target(state_payload, "plan", allowed=True, reason_code=None)
+            status_transitions = status_payload.get("mode_transitions")
+            assert isinstance(status_transitions, dict)
+            assert status_transitions.get("current_mode") == status_payload.get("mode")
+            _assert_mode_target(status_payload, "plan", allowed=True, reason_code=None)
 
             session_resp = await client.get(
                 f"/ui/api/sessions/{session_id}",
@@ -158,6 +169,35 @@ def test_ui_state_and_mode_transitions() -> None:
                 allowed=False,
                 reason_code="plan_not_approved",
             )
+
+            # After a mode change in another tab, the resync snapshot
+            # reports the new mode with its matching transitions.
+            resync_resp = await client.get(
+                "/ui/api/state",
+                headers={"X-Slavik-Session": session_id},
+            )
+            assert resync_resp.status == 200
+            resync_payload = await resync_resp.json()
+            assert resync_payload.get("mode") == "plan"
+            resync_transitions = resync_payload.get("mode_transitions")
+            assert isinstance(resync_transitions, dict)
+            assert resync_transitions.get("current_mode") == "plan"
+            _assert_mode_target(
+                resync_payload,
+                "act",
+                allowed=False,
+                reason_code="plan_not_approved",
+            )
+            resync_status_resp = await client.get(
+                "/ui/api/status",
+                headers={"X-Slavik-Session": session_id},
+            )
+            assert resync_status_resp.status == 200
+            resync_status_payload = await resync_status_resp.json()
+            assert resync_status_payload.get("mode") == "plan"
+            resync_status_transitions = resync_status_payload.get("mode_transitions")
+            assert isinstance(resync_status_transitions, dict)
+            assert resync_status_transitions.get("current_mode") == "plan"
 
             to_act = await client.post(
                 "/ui/api/mode",

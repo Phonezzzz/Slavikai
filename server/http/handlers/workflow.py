@@ -46,6 +46,10 @@ async def handle_ui_status(request: web.Request) -> web.Response:
         session_id=session_id,
     )
     selected_model = await hub.get_session_model(session_id)
+    mode = _normalize_mode_value(workflow.get("mode"), default="ask")
+    active_plan = _normalize_plan_payload(workflow.get("active_plan"))
+    active_task = _normalize_task_payload(workflow.get("active_task"))
+    auto_state = _normalize_auto_state(workflow.get("auto_state"))
     response = json_response(
         {
             "ok": True,
@@ -55,10 +59,18 @@ async def handle_ui_status(request: web.Request) -> web.Response:
             "workspace_root": str(workspace_root),
             "policy": policy,
             "tools_state": effective_tools,
-            "mode": _normalize_mode_value(workflow.get("mode"), default="ask"),
-            "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
-            "active_task": _normalize_task_payload(workflow.get("active_task")),
-            "auto_state": _normalize_auto_state(workflow.get("auto_state")),
+            "mode": mode,
+            "active_plan": active_plan,
+            "active_task": active_task,
+            "auto_state": auto_state,
+            # Resync snapshot: mode and its transitions travel together,
+            # built from the same normalized values as the payload.
+            "mode_transitions": build_mode_transitions(
+                current_mode=mode,
+                active_plan=active_plan,
+                active_task=active_task,
+                auto_state=auto_state,
+            ),
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -77,13 +89,27 @@ async def handle_ui_state(request: web.Request) -> web.Response:
         await hub.get_session_decision(session_id),
         session_id=session_id,
     )
+    mode = _normalize_mode_value(workflow.get("mode"), default="ask")
+    active_plan = _normalize_plan_payload(workflow.get("active_plan"))
+    active_task = _normalize_task_payload(workflow.get("active_task"))
+    auto_state = _normalize_auto_state(workflow.get("auto_state"))
     payload: dict[str, JSONValue] = {
         "ok": True,
         "session_id": session_id,
-        "mode": _normalize_mode_value(workflow.get("mode"), default="ask"),
-        "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
-        "active_task": _normalize_task_payload(workflow.get("active_task")),
-        "auto_state": _normalize_auto_state(workflow.get("auto_state")),
+        "mode": mode,
+        "active_plan": active_plan,
+        "active_task": active_task,
+        "auto_state": auto_state,
+        # Resync snapshot: mode and its transitions travel together,
+        # built from the same normalized values as the payload, so a
+        # client recovering from a lost SSE event restores the mode
+        # switches from this response alone.
+        "mode_transitions": build_mode_transitions(
+            current_mode=mode,
+            active_plan=active_plan,
+            active_task=active_task,
+            auto_state=auto_state,
+        ),
         "decision": decision,
         "pending_decision": decision,
     }

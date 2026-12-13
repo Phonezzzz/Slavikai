@@ -599,14 +599,25 @@ export function useSessionTransport({
       return messagesRefreshChain;
     };
     refreshMessagesRef.current = refreshMessagesSnapshot;
+    // A workflow SSE event that lands while the resync GET is in flight is
+    // fresher than that GET's snapshot: the late response must not
+    // overwrite the mode/mode_transitions pair the event just delivered.
+    // Overlapping resyncs likewise apply only the latest fetch.
+    let workflowEventVersion = 0;
+    let workflowResyncVersion = 0;
     const refreshWorkflowSnapshot = async () => {
+      const eventVersion = workflowEventVersion;
+      workflowResyncVersion += 1;
+      const resyncVersion = workflowResyncVersion;
       const stateResponse = await fetch('/ui/api/state', {
         headers: {
           [sessionHeader]: activeSessionId,
         },
       });
       const statePayload: unknown = await stateResponse.json();
-      if (!stateResponse.ok || cancelled) {
+      if (!stateResponse.ok || cancelled
+        || eventVersion !== workflowEventVersion
+        || resyncVersion !== workflowResyncVersion) {
         return;
       }
       onRuntimePayload({
@@ -614,6 +625,7 @@ export function useSessionTransport({
         active_plan: (statePayload as { active_plan?: unknown }).active_plan,
         active_task: (statePayload as { active_task?: unknown }).active_task,
         auto_state: (statePayload as { auto_state?: unknown }).auto_state,
+        mode_transitions: (statePayload as { mode_transitions?: unknown }).mode_transitions ?? null,
         decision: (statePayload as { pending_decision?: unknown }).pending_decision,
       });
     };
@@ -768,6 +780,7 @@ export function useSessionTransport({
         return;
       }
       if (envelope.type === 'decision.packet') {
+        workflowEventVersion += 1;
         onRuntimePayload({
           decision: payload.decision,
           mode: payload.workflow && typeof payload.workflow === 'object' ? (payload.workflow as { mode?: unknown }).mode : undefined,
@@ -783,14 +796,20 @@ export function useSessionTransport({
             payload.workflow && typeof payload.workflow === 'object'
               ? (payload.workflow as { auto_state?: unknown }).auto_state
               : undefined,
+          mode_transitions:
+            payload.workflow && typeof payload.workflow === 'object'
+              ? (payload.workflow as { mode_transitions?: unknown }).mode_transitions ?? null
+              : undefined,
         });
         return;
       }
       if (envelope.type === 'session.workflow') {
+        workflowEventVersion += 1;
         onRuntimePayload(payload);
         return;
       }
       if (envelope.type === 'auto.progress') {
+        workflowEventVersion += 1;
         onRuntimePayload({ auto_state: payload.auto_state });
         return;
       }
