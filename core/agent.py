@@ -402,6 +402,18 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self._workspace_diffs: dict[str, WorkspaceDiffEntry] = {}
         self._computer_log = ComputerActivityLog()
 
+    @property
+    def active_desktop_run_id(self) -> str | None:
+        """Identity of the desktop run this Agent is executing, if any.
+
+        Read-only trusted server context (#358 seam item 4): the same
+        identity the ToolGateway approval context and the approval
+        pause/resume carry, so a server-side STOP targets the run's
+        own host processes rather than a model-supplied id. ``None``
+        when the current run did not open a desktop run.
+        """
+        return self._active_desktop_run_id
+
     def _review_answer(self, answer: str) -> str:
         return answer
 

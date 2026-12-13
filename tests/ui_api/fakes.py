@@ -102,6 +102,12 @@ class DummyAgent:
         _managed_parent = Path(self._managed_tmp.name) / "managed"
         _managed_parent.mkdir(mode=0o700)
         self._managed_workspace = ManagedWorkspace.create(_managed_parent, principal_id="local")
+        self._active_desktop_run_id: str | None = None
+
+    @property
+    def active_desktop_run_id(self) -> str | None:
+        """Mirror Agent.active_desktop_run_id for server-side STOP tests."""
+        return self._active_desktop_run_id
 
     def set_runtime_state(
         self, *, mode, active_plan=None, active_task=None, auto_state=None, enforce_plan_guard=False

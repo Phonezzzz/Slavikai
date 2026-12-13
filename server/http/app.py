@@ -25,6 +25,7 @@ from config.http_server_config import (
     resolve_http_server_config,
 )
 from config.model_store import load_model_configs
+from core.bridge_effect_recorder import BridgeEffectRecorder
 from core.bridge_effect_store import BridgeEffectStore
 from core.desktop_policy import DesktopPolicyStore
 from core.desktop_runtime import DesktopRunCoordinator
@@ -39,10 +40,12 @@ from core.rootless_podman import QUALIFIED_PYTHON_IMAGE, RootlessPodmanProfile
 from core.rootless_staging import RootlessStagePool, StagingLimits
 from core.task_run_storage import TaskRunStore, open_task_run_server
 from core.workspace_python_execution import RootlessPythonExecutor
+from host_bridge.daemon import BridgeConfigError, resolve_socket_path
 from llm.chatgpt_plan import ChatGPTPlan
 from llm.types import ModelConfig
 from server import http_api as api
 from server.agent_provider import AgentScope, ScopedAgentProvider
+from server.bridge_client import BridgeClient
 from server.embedding_download import EmbeddingDownloadManager
 from server.http.common.auth import _legacy_owner_principal_aliases, _owner_principal_id
 from server.http.common.chat_cancellation import ChatCancellationRegistry
@@ -52,6 +55,7 @@ from server.http.common.request_identity import (
     CloudflareAccessJWTVerifier,
     CloudflareAccessVerifier,
 )
+from server.http.common.run_stop import RunStopCaller
 from server.http.common.runtime_contract import AgentProtocol, SessionApprovalStore
 from server.http.common.runtime_model_state import (
     RuntimeModelResolver,
@@ -121,6 +125,24 @@ async def _close_embedding_downloads(app: web.Application) -> None:
 async def _close_agent_provider(app: web.Application) -> None:
     provider = cast(ScopedAgentProvider[AgentProtocol], app["agent_provider"])
     await provider.close()
+
+
+def _build_run_stop_caller(app: web.Application) -> RunStopCaller | None:
+    """Server-side ``host.process.stop`` caller (#358 seam item 4).
+
+    None when the bridge has no configured socket (no XDG_RUNTIME_DIR):
+    no STOP is then attempted, and the cancel response reports
+    ``bridge_not_configured`` instead of claiming a stopped run. The
+    socket path comes from the same rule the daemon uses; a missing or
+    invalid value disables the caller only, never the server.
+    """
+    try:
+        socket_path = resolve_socket_path()
+    except BridgeConfigError:
+        logger.debug("Host bridge socket is not configured; run STOP is disabled")
+        return None
+    store = cast(BridgeEffectStore, app["bridge_effect_store"])
+    return RunStopCaller(BridgeClient(socket_path, BridgeEffectRecorder(store)))
 
 
 def create_app(
@@ -435,6 +457,7 @@ def create_app(
         api.PROJECT_ROOT / ".run" / "bridge_effects.db"
     )
     app["chat_cancellation_registry"] = ChatCancellationRegistry()
+    app["run_stop_caller"] = _build_run_stop_caller(app)
     app["plan_cancellation_registry"] = PlanCancellationRegistry()
     app["terminal_manager"] = TerminalTool()
     app["embedding_download_manager"] = EmbeddingDownloadManager()

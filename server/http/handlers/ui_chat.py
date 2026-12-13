@@ -43,6 +43,14 @@ from server.http.common.idempotency import (
     normalize_idempotency_key,
 )
 from server.http.common.responses import error_response, json_response
+from server.http.common.run_stop import (
+    REASON_LOOKUP_FAILED,
+    REASON_NO_RUN,
+    REASON_NOT_CONFIGURED,
+    RunStopCaller,
+    RunStopOutcome,
+    not_attempted,
+)
 from server.http.common.runtime_contract import (
     AgentProtocol,
     RuntimeModelResolverProtocol,
@@ -1990,6 +1998,51 @@ async def handle_ui_chat_send(request: web.Request) -> web.Response:
     return await _handle_ui_send_impl(request, payload=payload, lane="chat")
 
 
+async def _cancel_run_stop(
+    request: web.Request,
+    session_id: str,
+) -> RunStopOutcome:
+    """STOP the cancelled run's host processes; report the settlement.
+
+    #358 seam item 4 (K-10): the daemon answers ``host.process.stop``
+    with a typed settlement (``desktop.stopped`` / ``unconfirmed``), but
+    the server had no caller, so that result never reached the cancel
+    API. The run identity is the Agent's trusted desktop run context
+    (the same one approvals use), never a client-supplied id.
+
+    Nothing is claimed when nothing ran: without a bridge socket or a
+    desktop run identity the outcome is ``attempted: False`` with the
+    reason, not a stopped run. A failed lookup never breaks the cancel.
+    """
+    caller: RunStopCaller | None = request.app.get("run_stop_caller")
+    if caller is None:
+        return not_attempted(None, REASON_NOT_CONFIGURED)
+    try:
+        provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
+        agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
+    except Exception as exc:  # noqa: BLE001 - cancel must not fail on the lookup
+        logger.warning(
+            "Run STOP lookup failed during chat cancellation: %s",
+            exc,
+            extra={"session_id": session_id},
+        )
+        return not_attempted(None, REASON_LOOKUP_FAILED)
+    run_id = getattr(agent, "active_desktop_run_id", None) if agent is not None else None
+    if not isinstance(run_id, str) or not run_id:
+        return not_attempted(None, REASON_NO_RUN)
+    outcome = await caller.stop(
+        principal_id=_request_principal_id(request),
+        run_id=run_id,
+    )
+    if outcome.unconfirmed:
+        logger.warning(
+            "Run STOP is unconfirmed during chat cancellation: %s",
+            outcome.reason,
+            extra={"session_id": session_id, "run_id": run_id},
+        )
+    return outcome
+
+
 async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     resolved_session_id, session_error = await _resolve_ui_session_id_for_principal(
@@ -2074,11 +2127,17 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
             code="chat_cancellation_timeout",
         )
 
+    # The generation is settled; the run's host processes are a separate
+    # fact. Their typed settlement rides beside ``cancelled`` so an
+    # unconfirmed kill is visible to the caller instead of being
+    # replaced by an unconditional success.
+    run_stop = await _cancel_run_stop(request, resolved_session_id)
     response = json_response(
         {
             "session_id": resolved_session_id,
             "stream_id": result.generation.stream_id,
             "cancelled": True,
+            "run_stop": run_stop.to_payload(),
         }
     )
     response.headers[UI_SESSION_HEADER] = resolved_session_id
