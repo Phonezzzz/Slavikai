@@ -936,6 +936,12 @@ describe('mode snapshot resync', () => {
       auto_state: { run_id: 'run-fresh', status: 'coding', goal: 'goal', started_at: '', updated_at: '' },
     });
     expect(h.result.current.autoState?.run_id).toBe('run-fresh');
+    // Transitions are derived from auto_state server-side, so the GET
+    // that predates the progress is not a consistent snapshot: the
+    // resync refetches instead of mixing fresh auto_state with the
+    // older transitions.
+    const consistent = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', consistent);
     await act(async () => {
       state.resolve(jsonResponse({
         mode: 'plan', active_plan: null, active_task: null, auto_state: null,
@@ -943,11 +949,104 @@ describe('mode snapshot resync', () => {
       }));
       await state.promise;
     });
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(2));
+    await act(async () => {
+      consistent.resolve(jsonResponse({
+        mode: 'plan', active_plan: null, active_task: null,
+        auto_state: { run_id: 'run-fresh', status: 'coding', goal: 'goal', started_at: '', updated_at: '' },
+        pending_decision: null, mode_transitions: transitionsFor('plan', 'act'),
+      }));
+      await consistent.promise;
+    });
     expect(h.result.current.sessionMode).toBe('plan');
     expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
     expect(h.result.current.modeTransitions?.targets.act.allowed).toBe(true);
     // The fresher progress auto_state survives the older snapshot field.
     expect(h.result.current.autoState?.run_id).toBe('run-fresh');
+  });
+
+  it('does not apply stale transition permissions after auto becomes active during the resync GET', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'auto', mode_transitions: transitionsFor('auto', 'ask'),
+    }));
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    // The auto run becomes active while the GET is in flight; the GET
+    // snapshot still allows Desktop and leaving Auto. Mode name alone
+    // matching must not make those stale permissions usable.
+    emit('auto.progress', {
+      auto_state: { run_id: 'run-active', status: 'coding', goal: 'goal', started_at: '', updated_at: '' },
+    });
+    const consistent = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', consistent);
+    await act(async () => {
+      state.resolve(jsonResponse({
+        mode: 'auto', active_plan: null, active_task: null, auto_state: null,
+        pending_decision: null, mode_transitions: transitionsFor('auto', 'desktop'),
+      }));
+      await state.promise;
+    });
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(2));
+    // Stale permissions were not applied while refetching.
+    expect(h.result.current.modeTransitions?.targets.desktop.allowed).toBe(false);
+    await act(async () => {
+      consistent.resolve(jsonResponse({
+        mode: 'auto', active_plan: null, active_task: null,
+        auto_state: { run_id: 'run-active', status: 'coding', goal: 'goal', started_at: '', updated_at: '' },
+        pending_decision: null, mode_transitions: transitionsFor('auto', 'act'),
+      }));
+      await consistent.promise;
+    });
+    expect(h.result.current.sessionMode).toBe('auto');
+    expect(h.result.current.modeTransitions?.targets.desktop.allowed).toBe(false);
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(false);
+    expect(h.result.current.autoState?.run_id).toBe('run-active');
+  });
+
+  it('holds transitions back when auto progress lands during every resync attempt', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'auto', mode_transitions: transitionsFor('auto', 'desktop'),
+    }));
+    let pending = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', pending);
+    emit('session.resync_required', {});
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await waitFor(() => expect(h.fetchMock.mock.calls
+        .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(attempt + 1));
+      emit('auto.progress', {
+        auto_state: {
+          run_id: `run-${attempt}`, status: 'coding', goal: 'goal', started_at: '', updated_at: '',
+        },
+      });
+      const next = deferred<Response>();
+      h.workflowRequests.set('C:/ui/api/state', next);
+      const current = pending;
+      pending = next;
+      await act(async () => {
+        current.resolve(jsonResponse({
+          mode: 'auto', active_plan: null, active_task: null, auto_state: null,
+          pending_decision: null, mode_transitions: transitionsFor('auto', 'desktop'),
+        }));
+        await current.promise;
+      });
+    }
+    // Mode is restored, but no consistent transitions snapshot was
+    // obtained: switches stay disabled instead of using stale
+    // permissions, and the freshest auto_state is preserved.
+    expect(h.result.current.sessionMode).toBe('auto');
+    expect(h.result.current.modeTransitions).toBeNull();
+    expect(h.result.current.autoState?.run_id).toBe('run-2');
   });
 
   it('restores the mode pair when a decision-only packet lands during the resync GET', async () => {

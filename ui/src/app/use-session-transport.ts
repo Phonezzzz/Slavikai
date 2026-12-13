@@ -605,43 +605,59 @@ export function useSessionTransport({
     // delivered. Partial events (auto.progress carries only auto_state;
     // a decision.packet without workflow carries only the decision) are
     // fresher for their own field only: they must not cancel restoring
-    // the pair after a missed workflow event, so the snapshot applies
-    // with just those fields held back. Overlapping resyncs likewise
-    // apply only the latest fetch.
+    // the pair after a missed workflow event. But mode_transitions are
+    // derived from auto_state server-side (Desktop and leaving Auto are
+    // denied while an auto run is active), so transitions from a GET
+    // that predates a fresher auto.progress are not a consistent
+    // snapshot with the auto_state this tab now holds, even when the
+    // mode name still matches: refetch for a consistent snapshot, and
+    // if auto progress keeps landing, apply the mode with transitions
+    // held back (switches stay disabled) rather than stale permissions.
+    // A fresher decision is simply held back. Overlapping resyncs
+    // likewise apply only the latest fetch.
     let workflowSnapshotVersion = 0;
     let autoStateVersion = 0;
     let decisionVersion = 0;
     let workflowResyncVersion = 0;
     const refreshWorkflowSnapshot = async () => {
-      const capturedSnapshotVersion = workflowSnapshotVersion;
-      const capturedAutoStateVersion = autoStateVersion;
-      const capturedDecisionVersion = decisionVersion;
       workflowResyncVersion += 1;
       const resyncVersion = workflowResyncVersion;
-      const stateResponse = await fetch('/ui/api/state', {
-        headers: {
-          [sessionHeader]: activeSessionId,
-        },
-      });
-      const statePayload: unknown = await stateResponse.json();
-      if (!stateResponse.ok || cancelled
-        || capturedSnapshotVersion !== workflowSnapshotVersion
-        || resyncVersion !== workflowResyncVersion) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const capturedSnapshotVersion = workflowSnapshotVersion;
+        const capturedAutoStateVersion = autoStateVersion;
+        const capturedDecisionVersion = decisionVersion;
+        const stateResponse = await fetch('/ui/api/state', {
+          headers: {
+            [sessionHeader]: activeSessionId,
+          },
+        });
+        const statePayload: unknown = await stateResponse.json();
+        if (!stateResponse.ok || cancelled
+          || capturedSnapshotVersion !== workflowSnapshotVersion
+          || resyncVersion !== workflowResyncVersion) {
+          return;
+        }
+        const autoStateFresher = capturedAutoStateVersion !== autoStateVersion;
+        if (autoStateFresher && attempt < 2) {
+          continue;
+        }
+        const runtimePayload: Record<string, unknown> = {
+          mode: (statePayload as { mode?: unknown }).mode,
+          active_plan: (statePayload as { active_plan?: unknown }).active_plan,
+          active_task: (statePayload as { active_task?: unknown }).active_task,
+          mode_transitions: autoStateFresher
+            ? null
+            : (statePayload as { mode_transitions?: unknown }).mode_transitions ?? null,
+        };
+        if (!autoStateFresher) {
+          runtimePayload.auto_state = (statePayload as { auto_state?: unknown }).auto_state;
+        }
+        if (capturedDecisionVersion === decisionVersion) {
+          runtimePayload.decision = (statePayload as { pending_decision?: unknown }).pending_decision;
+        }
+        onRuntimePayload(runtimePayload);
         return;
       }
-      const runtimePayload: Record<string, unknown> = {
-        mode: (statePayload as { mode?: unknown }).mode,
-        active_plan: (statePayload as { active_plan?: unknown }).active_plan,
-        active_task: (statePayload as { active_task?: unknown }).active_task,
-        mode_transitions: (statePayload as { mode_transitions?: unknown }).mode_transitions ?? null,
-      };
-      if (capturedAutoStateVersion === autoStateVersion) {
-        runtimePayload.auto_state = (statePayload as { auto_state?: unknown }).auto_state;
-      }
-      if (capturedDecisionVersion === decisionVersion) {
-        runtimePayload.decision = (statePayload as { pending_decision?: unknown }).pending_decision;
-      }
-      onRuntimePayload(runtimePayload);
     };
     setChatStreamingState(null);
     const handleEventMessage = (event: MessageEvent<string>) => {
