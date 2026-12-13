@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -10,9 +11,12 @@ from aiohttp import web
 
 from server.http.common.auth import _request_identity, _require_owner
 from server.http.common.responses import error_response, json_response
+from server.observability import log_event
 from server.version import VERSION, build_sha
 
-_WORKSPACE_STATES = frozenset({"available", "unavailable", "not_configured"})
+logger = logging.getLogger("SlavikAI.HttpAPI")
+
+_WORKSPACE_STATES = frozenset({"available", "unavailable", "not_configured", "unknown"})
 _CODE_PATTERN = re.compile(r"^[a-z0-9_]{1,64}$")
 _SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
@@ -55,6 +59,19 @@ def _public_build_sha() -> str | None:
 _PROBE_TIMEOUT_SECONDS = 50.0
 
 
+def _log_probe_unknown(reason_code: str, *, exc_info: bool = False) -> None:
+    log_event(
+        logger,
+        logging.WARNING,
+        "diagnostics.probe_unknown",
+        "Current workspace readiness probe did not produce a fact",
+        component="workspace_execution",
+        state="unknown",
+        reason_code=reason_code,
+        exc_info=exc_info,
+    )
+
+
 async def _current_workspace_execution(request: web.Request) -> dict[str, str]:
     """Run the app-registered current-readiness probe, fail-closed.
 
@@ -67,17 +84,30 @@ async def _current_workspace_execution(request: web.Request) -> dict[str, str]:
     """
     probe = request.app.get("workspace_execution_probe")
     if not callable(probe):
+        _log_probe_unknown("probe_unavailable")
         return {"state": "unknown", "scope": "current", "reason_code": "probe_unavailable"}
+    # Single-flight before the executor: concurrent diagnostics
+    # requests share one in-flight probe task instead of each
+    # occupying a worker thread waiting on the probe lock (DOT P2
+    # 2026-12-14). Waiters bound their own wait; a timed-out waiter
+    # reports unknown and does not publish the unfinished result.
+    task = request.app.get("_workspace_execution_probe_task")
+    if not isinstance(task, asyncio.Task) or task.done():
+        task = asyncio.ensure_future(asyncio.to_thread(cast("Callable[[], object]", probe)))
+        request.app["_workspace_execution_probe_task"] = task
     try:
         result = await asyncio.wait_for(
-            asyncio.to_thread(cast("Callable[[], object]", probe)),
+            asyncio.shield(task),
             timeout=_PROBE_TIMEOUT_SECONDS,
         )
     except TimeoutError:
+        _log_probe_unknown("probe_timeout")
         return {"state": "unknown", "scope": "current", "reason_code": "probe_timeout"}
     except Exception:  # noqa: BLE001 - diagnostics must fail closed, not 500
+        _log_probe_unknown("probe_failed", exc_info=True)
         return {"state": "unknown", "scope": "current", "reason_code": "probe_failed"}
     if not isinstance(result, dict):
+        _log_probe_unknown("probe_failed")
         return {"state": "unknown", "scope": "current", "reason_code": "probe_failed"}
     return _public_workspace_execution(result, scope="current")
 

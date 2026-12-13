@@ -224,6 +224,20 @@ member получает 403). Workspace-компонента перепрове�
 упавший/таймаутнувший probe — `unknown`, не молчаливый ok. Наружу — только стабильные
 коды, без путей, сообщений, principal id и email; `Cache-Control: no-store`.
 
+**Третий срез.** Структурированный log-контракт Interaction-поверхностей
+(`server/observability.py`): JSON-lines, стабильные зарегистрированные
+event-коды, allowlist структурированных полей (`component`, `state`,
+`reason_code` — machine-коды; `run_id`/`session_id` — opaque корреляция
+работы, не principal identity; `principal_id` в allowlist сознательно нет),
+всё прочее из `extra=` дропается, исключения дают только `exc_type`.
+Legacy free-text записи честно помечаются `event=legacy`, незарегистрированный
+код — `event=unknown`; сообщение санитизируется от очевидных секретов,
+email и абсолютных путей (страховочная граница для legacy, не гарантия).
+Formatter ставится при старте сервера в одной точке; внешняя конфигурация
+логирования не перебивается. Мигрированы auth-отказы, diagnostics probe,
+startup-факты workspace/UI/env. Метрик по-прежнему нет; legacy UI и shim
+остаются открытыми. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт , а не доказанную недоступность.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

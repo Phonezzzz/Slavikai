@@ -17,6 +17,7 @@ from server.http.common.request_identity import (
     RequestIdentity,
 )
 from server.http.common.responses import error_response
+from server.observability import log_event
 from server.ui_hub import SessionCapacityError
 from shared.identity import normalize_email, principal_id_for_email
 
@@ -164,16 +165,25 @@ async def _resolve_ui_request_identity(
         verifier: CloudflareAccessVerifier = request.app["cloudflare_access_verifier"]
         try:
             claims = await verifier.verify(token)
-        except CloudflareAccessTokenError as exc:
-            logging.getLogger("SlavikAI.HttpAPI").warning(
+        except CloudflareAccessTokenError:
+            log_event(
+                logging.getLogger("SlavikAI.HttpAPI"),
+                logging.WARNING,
+                "auth.assertion_rejected",
                 "Cloudflare Access assertion rejected",
-                extra={"reason": str(exc), "remote": request.remote},
+                component="auth",
+                reason_code="assertion_rejected",
             )
             return None
-        except Exception as exc:  # noqa: BLE001
-            logging.getLogger("SlavikAI.HttpAPI").error(
+        except Exception:  # noqa: BLE001
+            log_event(
+                logging.getLogger("SlavikAI.HttpAPI"),
+                logging.ERROR,
+                "auth.verification_failed",
                 "Cloudflare Access verification failed closed",
-                extra={"error": str(exc), "remote": request.remote},
+                component="auth",
+                reason_code="verification_failed",
+                exc_info=True,
             )
             return None
         owner_email = normalize_email(auth_config.owner_email)
@@ -241,35 +251,22 @@ async def auth_gate_middleware(
         request["principal_id"] = identity.principal_id
         return await handler(request)
     if request.path == "/ui/api/settings":
+        # E08 log contract: stable codes only. The settings snapshot,
+        # request path and remote address stay out of the log stream.
         logger_raw = request.app.get("http_api_logger")
         logger = (
             logger_raw
             if isinstance(logger_raw, logging.Logger)
             else logging.getLogger("SlavikAI.HttpAPI")
         )
-        snapshot_builder = request.app.get("settings_snapshot_builder")
-        if callable(snapshot_builder):
-            try:
-                snapshot = snapshot_builder()
-                logger.warning(
-                    "Unauthorized settings access denied",
-                    extra={
-                        "reason": "unauthorized",
-                        "path": request.path,
-                        "remote": request.remote,
-                        "settings_snapshot": snapshot,
-                    },
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Unauthorized settings access denied (snapshot unavailable)",
-                    extra={
-                        "reason": "unauthorized",
-                        "path": request.path,
-                        "remote": request.remote,
-                        "settings_snapshot_error": str(exc),
-                    },
-                )
+        log_event(
+            logger,
+            logging.WARNING,
+            "auth.access_denied",
+            "Unauthorized settings access denied",
+            component="auth",
+            reason_code="unauthorized",
+        )
     return error_response(
         status=401,
         message="Unauthorized.",

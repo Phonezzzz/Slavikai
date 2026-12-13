@@ -57,6 +57,7 @@ from server.http.common.runtime_model_state import (
     RuntimeModelResolver,
     build_runtime_model_state_from_persisted,
 )
+from server.observability import install_structured_logging, log_event
 from server.preferences_store import PreferencesStore
 from server.principal_storage import principal_storage_paths
 from server.ui_hub import UIHub
@@ -88,9 +89,9 @@ def _load_project_dotenv() -> None:
     env_path = project_root / ".env"
     loaded = _load_dotenv(env_path, override=False)
     if loaded:
-        logger.info("Loaded environment from %s", env_path)
+        log_event(logger, logging.INFO, "server.env_loaded", "Loaded environment from .env")
     else:
-        logger.debug("No .env file loaded from %s", env_path)
+        log_event(logger, logging.DEBUG, "server.env_missing", "No .env file loaded")
 
 
 async def _close_terminal_manager(app: web.Application) -> None:
@@ -206,21 +207,31 @@ def create_app(
             if computer_config.container_image != QUALIFIED_PYTHON_IMAGE:
                 raise WorkspaceUnavailable("Container image must use the qualified immutable ID")
             workspace_profile = RootlessPodmanProfile.qualify(state_root)
-        except (WorkspaceUnavailable, OSError) as exc:
+        except (WorkspaceUnavailable, OSError):
             workspace_profile = None
-            # Only stable facts leave the process: /healthz is unauthenticated,
-            # so the raw exception text stays in the operator log (DOT P2).
+            # Only stable facts leave the process: /healthz is unauthenticated
+            # and the E08 log contract records exc_type only, never raw
+            # exception text (DOT P2).
             workspace_startup = {
                 "state": "unavailable",
                 "step": "profile_qualification",
                 "reason_code": "sandbox_execution_unavailable",
             }
             # Недоступен именно процессный backend; host fallback отсутствует.
-            logger.warning("Rootless workspace execution unavailable: %s", exc)
+            log_event(
+                logger,
+                logging.WARNING,
+                "workspace.execution_unavailable",
+                "Rootless workspace execution unavailable",
+                component="workspace_execution",
+                state="unavailable",
+                reason_code="sandbox_execution_unavailable",
+                exc_info=True,
+            )
         if workspace_profile is not None:
             try:
                 staging_pool = RootlessStagePool.open(workspace_profile, staging_limits)
-            except (WorkspaceUnavailable, OSError) as exc:
+            except (WorkspaceUnavailable, OSError):
                 workspace_profile = None
                 staging_pool = None
                 workspace_startup = {
@@ -228,7 +239,16 @@ def create_app(
                     "step": "staging_pool_open",
                     "reason_code": "sandbox_execution_unavailable",
                 }
-                logger.warning("Rootless staging pool unavailable: %s", exc)
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "workspace.execution_unavailable",
+                    "Rootless staging pool unavailable",
+                    component="workspace_execution",
+                    state="unavailable",
+                    reason_code="sandbox_execution_unavailable",
+                    exc_info=True,
+                )
     else:
         workspace_startup = {"state": "not_configured"}
     app["workspace_execution_startup"] = workspace_startup
@@ -261,6 +281,16 @@ def create_app(
             _probe_cache_result = result
             return dict(result)
 
+    def _probe_timed_out(exc: BaseException) -> bool:
+        seen: set[int] = set()
+        current: BaseException | None = exc
+        while current is not None and id(current) not in seen:
+            if isinstance(current, subprocess.TimeoutExpired):
+                return True
+            seen.add(id(current))
+            current = current.__cause__ or current.__context__
+        return False
+
     def _run_workspace_execution_probe() -> dict[str, str]:
         if _probe_state_root is None:
             return {"state": "not_configured"}
@@ -272,7 +302,17 @@ def create_app(
             }
         try:
             RootlessPodmanProfile.qualify(_probe_state_root)
-        except (WorkspaceUnavailable, OSError, subprocess.SubprocessError):
+        except (WorkspaceUnavailable, OSError, subprocess.SubprocessError) as exc:
+            # A qualification timeout is absence of evidence, not
+            # proven unavailability (DOT P2 2026-12-14): qualify()
+            # folds subprocess timeouts into WorkspaceUnavailable, so
+            # inspect the cause chain.
+            if _probe_timed_out(exc):
+                return {
+                    "state": "unknown",
+                    "step": "profile_qualification",
+                    "reason_code": "probe_timeout",
+                }
             return {
                 "state": "unavailable",
                 "step": "profile_qualification",
@@ -286,7 +326,13 @@ def create_app(
             }
         try:
             _probe_staging_pool.check_current()
-        except (WorkspaceUnavailable, OSError, subprocess.SubprocessError):
+        except (WorkspaceUnavailable, OSError, subprocess.SubprocessError) as exc:
+            if _probe_timed_out(exc):
+                return {
+                    "state": "unknown",
+                    "step": "staging_pool_check",
+                    "reason_code": "probe_timeout",
+                }
             return {
                 "state": "unavailable",
                 "step": "staging_pool_check",
@@ -474,11 +520,19 @@ def create_app(
     if assets_path.exists():
         app.router.add_static("/ui/assets/", assets_path)
     else:
-        logger.warning("UI assets directory missing at %s; skipping static assets.", assets_path)
+        log_event(
+            logger,
+            logging.WARNING,
+            "ui.assets_missing",
+            "UI assets directory missing; skipping static assets",
+            component="ui",
+            state="unavailable",
+        )
     return app
 
 
 def run_server(config: HttpServerConfig) -> None:
+    install_structured_logging()
     _load_project_dotenv()
     auth_config = ensure_http_auth_boot_config()
     path = api.PROJECT_ROOT / ".run" / "task_runs.db"
@@ -505,6 +559,8 @@ def run_server(config: HttpServerConfig) -> None:
 
 
 def main() -> None:
+    install_structured_logging()
+    log_event(logger, logging.INFO, "server.starting", "Starting SlavikAI HTTP server")
     _load_project_dotenv()
     config = resolve_http_server_config()
     run_server(config)

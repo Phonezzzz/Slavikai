@@ -289,3 +289,58 @@ def test_diagnostics_route_local_bypass_forbidden(monkeypatch) -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_diagnostics_concurrent_requests_share_one_probe(tmp_path: Path) -> None:
+    """DOT P2 2026-12-14: waiters must not each occupy an executor thread."""
+    import threading
+    import time
+
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def probe() -> dict[str, str]:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        time.sleep(0.2)
+        return {"state": "available"}
+
+    dist = tmp_path / "dist"
+    dist.mkdir(exist_ok=True)
+    (dist / "index.html").write_text("<html></html>", encoding="utf-8")
+    app: dict[str, object] = {
+        "ui_dist_path": dist,
+        "workspace_execution_startup": {"state": "available"},
+        "workspace_execution_probe": probe,
+    }
+
+    async def run() -> list[int]:
+        responses = await asyncio.gather(
+            *(
+                handle_ui_diagnostics(
+                    cast(web.Request, _Request(app, _identity("owner", "cookie")))
+                )
+                for _ in range(5)
+            )
+        )
+        return [response.status for response in responses]
+
+    assert asyncio.run(run()) == [200] * 5
+    assert calls == 1
+
+
+def test_diagnostics_probe_unknown_timeout_passthrough(tmp_path: Path) -> None:
+    _, payload, _ = _diagnostics(
+        tmp_path,
+        identity=_identity("owner", "cookie"),
+        probe=lambda: {
+            "state": "unknown",
+            "step": "profile_qualification",
+            "reason_code": "probe_timeout",
+        },
+    )
+    current = payload["workspace_execution"]["current"]
+    assert current["state"] == "unknown"
+    assert current["reason_code"] == "probe_timeout"
+    assert payload["status"] == "degraded"

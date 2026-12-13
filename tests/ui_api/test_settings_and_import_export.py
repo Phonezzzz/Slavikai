@@ -17,18 +17,18 @@ async def _save_preferences(client, payload):
     )
 
 
-def test_ui_settings_unauthorized_logs_snapshot(monkeypatch) -> None:
+def test_ui_settings_unauthorized_logs_structured_denial(monkeypatch) -> None:
     records: list[dict[str, object]] = []
 
-    def _capture_warning(message: str, *args, **kwargs) -> None:
-        del args
+    def _capture_log(level: int, message: str, *args, **kwargs) -> None:
+        del level, args
         extra = kwargs.get("extra")
         if isinstance(extra, dict):
             records.append(dict(extra))
         else:
             records.append({"message": message})
 
-    monkeypatch.setattr("server.http_api.logger.warning", _capture_warning)
+    monkeypatch.setattr("server.http_api.logger.log", _capture_log)
 
     async def run() -> None:
         app = create_app(
@@ -54,8 +54,16 @@ def test_ui_settings_unauthorized_logs_snapshot(monkeypatch) -> None:
             await client.close()
 
     asyncio.run(run())
+    # E08 log contract: stable codes only, no settings snapshot,
+    # path or remote address in the log record.
     assert records
-    assert any("settings_snapshot" in item or "settings_snapshot_error" in item for item in records)
+    assert any(
+        item.get("event") == "auth.access_denied" and item.get("reason_code") == "unauthorized"
+        for item in records
+    )
+    assert not any(
+        "settings_snapshot" in item or "path" in item or "remote" in item for item in records
+    )
 
 
 def test_ui_settings_endpoint() -> None:
