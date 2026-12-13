@@ -1878,6 +1878,19 @@ class UIHub:
             state = self._sessions.get(session_id)
             if state is None:
                 return
+            if event.get("type") == "auto.progress":
+                # Snapshot endpoints derive mode_transitions from the
+                # stored auto_state. Progress that only reaches live
+                # subscribers would leave resync/initial snapshots
+                # permitting Desktop and leaving Auto during an active
+                # run, so record it as the session's auto_state too.
+                # No workflow event or persist: this is the same fact
+                # the progress event already delivers.
+                payload = event.get("payload")
+                if isinstance(payload, dict):
+                    progress_state = normalize_auto_state(payload.get("auto_state"))
+                    if progress_state is not None:
+                        state.auto_state = progress_state
             hydrated = self._ensure_event_fields(event)
             self._append_event_record_locked(state, hydrated)
             subscribers = list(state.subscribers.values())

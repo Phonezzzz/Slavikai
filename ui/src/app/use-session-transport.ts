@@ -599,26 +599,50 @@ export function useSessionTransport({
       return messagesRefreshChain;
     };
     refreshMessagesRef.current = refreshMessagesSnapshot;
-    // A full workflow SSE event that lands while the resync GET is in
-    // flight is fresher than that GET's snapshot: the late response must
-    // not overwrite the mode/mode_transitions pair the event just
-    // delivered. Partial events (auto.progress carries only auto_state;
-    // a decision.packet without workflow carries only the decision) are
-    // fresher for their own field only: they must not cancel restoring
-    // the pair after a missed workflow event. But mode_transitions are
-    // derived from auto_state server-side (Desktop and leaving Auto are
-    // denied while an auto run is active), so transitions from a GET
-    // that predates a fresher auto.progress are not a consistent
-    // snapshot with the auto_state this tab now holds, even when the
-    // mode name still matches: refetch for a consistent snapshot, and
-    // if auto progress keeps landing, apply the mode with transitions
-    // held back (switches stay disabled) rather than stale permissions.
-    // A fresher decision is simply held back. Overlapping resyncs
-    // likewise apply only the latest fetch.
+    // Each part of the resync snapshot has its own freshness. A full
+    // workflow SSE event that lands while the GET is in flight is
+    // fresher for mode/active_plan/active_task/auto_state/transitions:
+    // the late response must not overwrite that pair. But
+    // session.workflow carries no decision, so the GET's
+    // pending_decision still restores a lost approval (or its
+    // clearing) unless a fresher decision.packet landed meanwhile.
+    // Partial events (auto.progress carries only auto_state; a
+    // decision.packet without workflow carries only the decision) are
+    // fresher for their own field only and must not cancel restoring
+    // the rest. mode_transitions are derived from auto_state
+    // server-side (Desktop and leaving Auto are denied while an auto
+    // run is active), so transitions that permit those while this tab
+    // has observed an active auto run are not a consistent snapshot,
+    // even when the mode name matches: refetch for a consistent
+    // snapshot, and if none arrives, apply the mode with transitions
+    // held back (switches stay disabled) rather than stale
+    // permissions. Overlapping resyncs apply only the latest fetch.
     let workflowSnapshotVersion = 0;
     let autoStateVersion = 0;
     let decisionVersion = 0;
     let workflowResyncVersion = 0;
+    let observedAutoState: unknown = null;
+    const observedAutoRunActive = () => {
+      const status = (observedAutoState as { status?: unknown } | null)?.status;
+      return typeof status === 'string' && [
+        'running', 'planning', 'coding', 'merging', 'verifying', 'waiting_approval',
+      ].includes(status);
+    };
+    const transitionsPermitWhileAutoActive = (statePayload: unknown) => {
+      if (!observedAutoRunActive()) {
+        return false;
+      }
+      const targets = (statePayload as {
+        mode_transitions?: { targets?: Record<string, { allowed?: unknown }> };
+      }).mode_transitions?.targets;
+      if (!targets) {
+        return false;
+      }
+      const mode = (statePayload as { mode?: unknown }).mode;
+      return targets.desktop?.allowed === true
+        || (mode === 'auto'
+          && (targets.ask?.allowed === true || targets.plan?.allowed === true));
+    };
     const refreshWorkflowSnapshot = async () => {
       workflowResyncVersion += 1;
       const resyncVersion = workflowResyncVersion;
@@ -633,23 +657,34 @@ export function useSessionTransport({
         });
         const statePayload: unknown = await stateResponse.json();
         if (!stateResponse.ok || cancelled
-          || capturedSnapshotVersion !== workflowSnapshotVersion
           || resyncVersion !== workflowResyncVersion) {
           return;
         }
+        if (capturedSnapshotVersion !== workflowSnapshotVersion) {
+          // Fresher workflow pair already applied; only the decision,
+          // which session.workflow does not carry, is still restored
+          // from this GET.
+          if (capturedDecisionVersion === decisionVersion) {
+            onRuntimePayload({
+              decision: (statePayload as { pending_decision?: unknown }).pending_decision,
+            });
+          }
+          return;
+        }
         const autoStateFresher = capturedAutoStateVersion !== autoStateVersion;
-        if (autoStateFresher && attempt < 2) {
+        const transitionsUnsafe = transitionsPermitWhileAutoActive(statePayload);
+        if ((autoStateFresher || transitionsUnsafe) && attempt < 2) {
           continue;
         }
         const runtimePayload: Record<string, unknown> = {
           mode: (statePayload as { mode?: unknown }).mode,
           active_plan: (statePayload as { active_plan?: unknown }).active_plan,
           active_task: (statePayload as { active_task?: unknown }).active_task,
-          mode_transitions: autoStateFresher
+          mode_transitions: transitionsUnsafe
             ? null
             : (statePayload as { mode_transitions?: unknown }).mode_transitions ?? null,
         };
-        if (!autoStateFresher) {
+        if (!autoStateFresher && !transitionsUnsafe) {
           runtimePayload.auto_state = (statePayload as { auto_state?: unknown }).auto_state;
         }
         if (capturedDecisionVersion === decisionVersion) {
@@ -813,6 +848,7 @@ export function useSessionTransport({
         decisionVersion += 1;
         if (payload.workflow && typeof payload.workflow === 'object') {
           workflowSnapshotVersion += 1;
+          observedAutoState = (payload.workflow as { auto_state?: unknown }).auto_state ?? null;
         }
         onRuntimePayload({
           decision: payload.decision,
@@ -838,11 +874,13 @@ export function useSessionTransport({
       }
       if (envelope.type === 'session.workflow') {
         workflowSnapshotVersion += 1;
+        observedAutoState = payload.auto_state ?? null;
         onRuntimePayload(payload);
         return;
       }
       if (envelope.type === 'auto.progress') {
         autoStateVersion += 1;
+        observedAutoState = payload.auto_state ?? null;
         onRuntimePayload({ auto_state: payload.auto_state });
         return;
       }

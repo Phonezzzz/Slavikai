@@ -1084,6 +1084,73 @@ describe('mode snapshot resync', () => {
     expect(h.result.current.pendingDecision?.id).toBe('fresh-decision');
   });
 
+  it('restores the decision from the resync GET when a fresher workflow lands during it', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'ask', mode_transitions: transitionsFor('ask', 'plan'),
+    }));
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    // Reconnect delivers resync_required, then the initial
+    // session.workflow, while the GET is in flight. session.workflow
+    // carries no decision, so discarding the whole GET would lose the
+    // pending approval this resync exists to restore.
+    emit('session.workflow', {
+      mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+      mode_transitions: transitionsFor('plan', 'act'),
+    });
+    await act(async () => {
+      state.resolve(jsonResponse({
+        mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+        pending_decision: {
+          id: 'restored-decision', kind: 'approval', status: 'pending',
+          reason: 'plan', summary: 'restored', created_at: '', updated_at: '',
+        },
+        mode_transitions: transitionsFor('ask', 'plan'),
+      }));
+      await state.promise;
+    });
+    // Fresher workflow pair survives; decision is restored from the GET.
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
+    expect(h.result.current.pendingDecision?.id).toBe('restored-decision');
+  });
+
+  it('holds transitions back when the snapshot permits Desktop during an observed active auto run', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'auto', mode_transitions: transitionsFor('auto', 'ask'),
+    }));
+    // Active run observed before the resync; no progress lands during
+    // the GET, but the snapshot still carries the pre-run auto_state
+    // and permissions that allow Desktop and leaving Auto.
+    emit('auto.progress', {
+      auto_state: { run_id: 'run-active', status: 'running', goal: 'goal', started_at: '', updated_at: '' },
+    });
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    await act(async () => {
+      state.resolve(jsonResponse({
+        mode: 'auto', active_plan: null, active_task: null, auto_state: null,
+        pending_decision: null, mode_transitions: transitionsFor('auto', 'desktop'),
+      }));
+      await state.promise;
+    });
+    await waitFor(() => expect(h.result.current.modeTransitions).toBeNull());
+    expect(h.result.current.sessionMode).toBe('auto');
+    expect(h.result.current.autoState?.run_id).toBe('run-active');
+  });
+
   it('forwards mode_transitions from a decision.packet workflow', async () => {
     const h = createHarness();
     await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));

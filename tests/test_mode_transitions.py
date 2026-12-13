@@ -162,3 +162,61 @@ def test_workflow_payload_carries_matching_mode_transitions() -> None:
         }
 
     asyncio.run(scenario())
+
+
+def test_mode_transitions_block_desktop_and_exit_while_auto_running() -> None:
+    # "running" is the only non-terminal phase the preset emits.
+    contract = build_mode_transitions(
+        current_mode="auto",
+        active_plan=None,
+        active_task=None,
+        auto_state={"status": "running"},
+    )
+
+    assert contract["targets"]["desktop"]["allowed"] is False
+    assert contract["targets"]["ask"]["allowed"] is False
+    assert contract["targets"]["ask"]["reason_code"] == "auto_run_active"
+    assert contract["targets"]["plan"]["allowed"] is False
+
+
+def test_auto_progress_updates_stored_auto_state_for_snapshots() -> None:
+    """Progress must reach snapshot readers, not only live subscribers.
+
+    Resync/initial snapshots derive mode_transitions from the stored
+    auto_state; if progress never updates it, a snapshot taken during
+    an active run permits Desktop and leaving Auto.
+    """
+    import asyncio
+
+    from server.ui_hub import UIHub
+
+    async def scenario() -> None:
+        hub = UIHub()
+        await hub.set_session_workflow("S", mode="auto")
+        await hub.publish(
+            "S",
+            {
+                "type": "auto.progress",
+                "payload": {
+                    "session_id": "S",
+                    "auto_state": {
+                        "run_id": "run-1",
+                        "status": "running",
+                        "goal": "goal",
+                        "started_at": "",
+                        "updated_at": "",
+                    },
+                },
+            },
+        )
+
+        workflow = await hub.get_session_workflow("S")
+        assert workflow["auto_state"]["run_id"] == "run-1"
+        assert workflow["auto_state"]["status"] == "running"
+
+        event = await hub.get_session_workflow_event("S")
+        transitions = event["payload"]["mode_transitions"]
+        assert transitions["targets"]["desktop"]["allowed"] is False
+        assert transitions["targets"]["ask"]["allowed"] is False
+
+    asyncio.run(scenario())

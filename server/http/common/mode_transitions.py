@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Literal
 
+from shared.auto_models import AUTO_RUN_ACTIVE_STATUSES
 from shared.models import JSONValue
 
 SessionMode = Literal["ask", "plan", "act", "auto", "desktop"]
@@ -27,12 +28,14 @@ ReasonCode = Literal[
 ]
 
 
-_AUTO_ACTIVE_STATUSES = {
+# Canonical active statuses (running/verifying/waiting_approval) plus the
+# legacy in-flight phases older states may still carry. "running" is the
+# only non-terminal phase the preset emits, so omitting it would permit
+# Desktop and leaving Auto during a live run.
+_AUTO_ACTIVE_STATUSES = AUTO_RUN_ACTIVE_STATUSES | {
     "planning",
     "coding",
     "merging",
-    "verifying",
-    "waiting_approval",
 }
 
 
