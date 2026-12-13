@@ -22,12 +22,17 @@ def _public_workspace_execution(startup: object) -> dict[str, str]:
     unrecognized startup fact is reported as ``unknown`` rather than
     silently treated as healthy.
     """
+    # scope=startup is explicit: this is the fact recorded when the
+    # process started, not a live probe of the workspace backend.
+    # Current readiness is not claimed here; a later backend loss is
+    # not visible in /healthz until an authenticated diagnostics
+    # surface exists (no expensive probe per public request).
     if not isinstance(startup, dict):
-        return {"state": "not_configured"}
+        return {"state": "not_configured", "scope": "startup"}
     state = startup.get("state")
     if not isinstance(state, str) or state not in _WORKSPACE_STATES:
-        return {"state": "unknown"}
-    public = {"state": state}
+        return {"state": "unknown", "scope": "startup"}
+    public = {"state": state, "scope": "startup"}
     for key in ("step", "reason_code"):
         value = startup.get(key)
         if isinstance(value, str) and _CODE_PATTERN.match(value):
@@ -52,7 +57,11 @@ async def handle_health(request: web.Request) -> web.Response:
     otherwise (UI not built, isolated workspace execution unavailable
     or its startup fact unrecognized). ``not_configured`` workspace
     execution is a legitimate deployment choice, not a failure.
-    Consumers that gate a deployment (smoke check) read ``status``.
+    The workspace component is a startup qualification only
+    (``workspace_execution.scope == "startup"``): /healthz does not
+    re-probe the backend, so ``status=ok`` does not claim current
+    workspace readiness. Consumers that gate a deployment (smoke
+    check) read ``status`` with that scope in mind.
     """
     dist_path: Path = request.app["ui_dist_path"]
     ui_built = (dist_path / "index.html").is_file()

@@ -36,6 +36,7 @@ def test_health_ok_when_ui_built_and_workspace_available(tmp_path: Path) -> None
     assert payload["status"] == "ok"
     assert payload["ui_built"] is True
     assert payload["checks"] == {"ui": "ok", "workspace_execution": "available"}
+    assert payload["workspace_execution"] == {"state": "available", "scope": "startup"}
     assert cache == "no-store"
 
 
@@ -48,7 +49,7 @@ def test_health_ok_when_workspace_not_configured(tmp_path: Path) -> None:
 def test_health_ok_when_startup_fact_absent(tmp_path: Path) -> None:
     _, payload, _ = _health(tmp_path, ui_built=True, startup=None)
     assert payload["status"] == "ok"
-    assert payload["workspace_execution"] == {"state": "not_configured"}
+    assert payload["workspace_execution"] == {"state": "not_configured", "scope": "startup"}
 
 
 def test_health_degraded_when_ui_not_built_but_still_live(tmp_path: Path) -> None:
@@ -73,6 +74,7 @@ def test_health_degraded_when_workspace_unavailable(tmp_path: Path) -> None:
     assert payload["status"] == "degraded"
     assert payload["workspace_execution"] == {
         "state": "unavailable",
+        "scope": "startup",
         "step": "profile_qualification",
         "reason_code": "sandbox_execution_unavailable",
     }
@@ -89,7 +91,7 @@ def test_health_never_publishes_free_form_startup_text(tmp_path: Path) -> None:
             "message": "raw exception text",
         },
     )
-    assert payload["workspace_execution"] == {"state": "unavailable"}
+    assert payload["workspace_execution"] == {"state": "unavailable", "scope": "startup"}
     assert "secret" not in json.dumps(payload)
     assert "boom" not in json.dumps(payload)
 
@@ -97,7 +99,7 @@ def test_health_never_publishes_free_form_startup_text(tmp_path: Path) -> None:
 def test_health_unknown_startup_state_is_degraded_not_ok(tmp_path: Path) -> None:
     _, payload, _ = _health(tmp_path, ui_built=True, startup={"state": "mystery"})
     assert payload["status"] == "degraded"
-    assert payload["workspace_execution"] == {"state": "unknown"}
+    assert payload["workspace_execution"] == {"state": "unknown", "scope": "startup"}
     assert payload["checks"]["workspace_execution"] == "unknown"
 
 

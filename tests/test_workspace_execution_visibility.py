@@ -360,6 +360,7 @@ def test_health_reports_a_startup_refusal_with_its_step() -> None:
     )
     assert body["workspace_execution"] == {
         "state": "unavailable",
+        "scope": "startup",
         "step": "staging_pool_open",
         "reason_code": "sandbox_execution_unavailable",
     }
@@ -393,4 +394,4 @@ def test_health_says_when_execution_is_not_configured() -> None:
     import asyncio
 
     body = asyncio.run(_health_body(_health_app()))
-    assert body["workspace_execution"] == {"state": "not_configured"}
+    assert body["workspace_execution"] == {"state": "not_configured", "scope": "startup"}

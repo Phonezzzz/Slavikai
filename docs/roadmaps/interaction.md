@@ -210,7 +210,7 @@ lane — один principal на токен (api и admin — разные princ
 обслуживает запросы (startup wait loops не ломаются); payload `status` — `ok` только
 когда UI собран и изолированное workspace-исполнение доступно либо легитимно
 `not_configured`, иначе `degraded` (нет UI, workspace unavailable, нераспознанный
-startup-факт — `unknown`, а не молчаливый ok); `checks` отдаёт состояние компонентов;
+startup-факт — `unknown`, а не молчаливый ok); `checks` отдаёт состояние компонентов; workspace-компонента — только стартовая квалификация (`workspace_execution.scope=startup` в payload), текущая готовность backend не заявляется и на публичный запрос не перепроверяется;
 наружу — только стабильные коды (enum state, machine-code step/reason_code, hex-only
 `build_sha`), `Cache-Control: no-store`. Claim `deployment.health_readiness` (partial):
 version/build_sha остаются публичными для operator smoke, аутентифицированной детальной
