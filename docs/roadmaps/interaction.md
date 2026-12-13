@@ -236,7 +236,7 @@ email и абсолютных путей (страховочная границ�
 Formatter ставится при старте сервера в одной точке; внешняя конфигурация
 логирования не перебивается. Мигрированы auth-отказы, diagnostics probe,
 startup-факты workspace/UI/env. Метрик по-прежнему нет; legacy UI и shim
-остаются открытыми. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт , а не доказанную недоступность.
+остаются открытыми. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт unknown/probe_timeout, а не доказанную недоступность.
 
 ### Поддержание E02
 
