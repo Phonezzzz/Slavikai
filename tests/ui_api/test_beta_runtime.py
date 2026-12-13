@@ -18,9 +18,17 @@ def test_health_endpoint_reports_version_and_ui_state() -> None:
             response = await client.get("/healthz")
             assert response.status == 200
             payload = await response.json()
-            assert payload.get("status") == "ok"
             assert isinstance(payload.get("version"), str)
             assert isinstance(payload.get("ui_built"), bool)
+            # Honest readiness: ok only when the UI is built and no
+            # configured component is unavailable; liveness stays 200.
+            if payload.get("ui_built"):
+                assert payload.get("status") in {"ok", "degraded"}
+            else:
+                assert payload.get("status") == "degraded"
+            assert payload.get("checks", {}).get("ui") == (
+                "ok" if payload.get("ui_built") else "unavailable"
+            )
         finally:
             await client.close()
 

@@ -1108,6 +1108,19 @@
         "tests/ui_api/test_chat_cancellation.py"
       ],
       "summary": "STOP/TTL wiring (slice S, TD 2026-12-12 variant B): the 600 s stopped-run mark TTL is idle/re-probe retention, not proof of death. An unconfirmed desktop kill and its mark are retained past the TTL until a repeat STOP re-probes the tree to confirmed death; expiry, idle reap and LRU eviction never yield stopped: true and never re-admit the stopped run. Stop results are typed stopped: false + unconfirmed: true (desktop), all_final + unconfirmed (process: a non-final record and its mark survive the TTL), and desktop_stopped/desktop_unconfirmed/unconfirmed in the daemon host.process.stop result and effect. Retained unconfirmed backends count against MAX_LIVE_BACKENDS, so retention is bounded by fail-closed admission (too_many_backends) instead of evicting a live risk; control for a run whose previous kill is unconfirmed refuses typed desktop_stop_unconfirmed; a STOP landing while a spawn of the run is still pending answers unconfirmed until the spawn settles. STOP is scoped (principal_id, run_id) and idempotent; chat cancel is idempotent after settlement. Partial: the retention is in-memory only — a durable terminal fence / unresolved-kill record across daemon/server restart, typed run-level STOP settlement, the ToolGateway dispatch fence and UI propagation of desktop_stopped are the Execution seam (docs/refinement/interaction-stop-ttl-seam.md) and are NOT claimed here."
+    },
+    {
+      "id": "deployment.health_readiness",
+      "scope": "deployment",
+      "status": "partial",
+      "owner": "interaction",
+      "version": 1,
+      "source": "docs/roadmaps/interaction.md",
+      "verified_by": [
+        "tests/test_health_readiness.py",
+        "server/http/handlers/health.py"
+      ],
+      "summary": "E08 first slice: unauthenticated /healthz is liveness (HTTP 200 while the process serves) plus honest readiness - payload status is ok only when the UI is built and isolated workspace execution is available or legitimately not_configured, degraded when the UI is missing, workspace execution is unavailable, or its startup fact is unrecognized; checks expose per-component state; only stable codes leave the process (known state enum, machine-code step/reason_code, hex-only build_sha), Cache-Control no-store. Partial: version/build_sha remain public by design for operator smoke checks, no authenticated detailed diagnostics surface yet, deployment/observability beyond health (metrics, log contract, legacy UI removal, shim fate) stays open."
     }
   ]
 }

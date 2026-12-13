@@ -164,7 +164,7 @@ sudo systemctl status slavikai
 
 - `make check` проходит локально.
 - UI собран (`make ui-build`), `ui/dist` актуален.
-- `curl /healthz` возвращает `status=ok` и `ui_built=true`.
+- `curl /healthz` возвращает `status=ok` и `ui_built=true` (`status=degraded` — UI не собран либо изолированное workspace-исполнение недоступно; смотри `checks`).
 - Целевая модель видна в списке моделей выбранного провайдера в UI.
 - Для выбранного провайдера выставлен корректный API key.
 - Cloudflare Access email OTP открывает UI, а Bearer smoke-check проходит только для `/v1/*`.

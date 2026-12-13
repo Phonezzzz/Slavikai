@@ -206,6 +206,16 @@ lane — один principal на токен (api и admin — разные princ
 удаление legacy UI (есть `make check-no-legacy-ui`), судьба shim `server/http_api.py`.
 Удаление идёт к владельцу удаляемой подсистемы; «lane cleanup» чужого кода не существует.
 
+**Первый срез.** Честная readiness в `/healthz`: HTTP 200 — liveness, пока процесс
+обслуживает запросы (startup wait loops не ломаются); payload `status` — `ok` только
+когда UI собран и изолированное workspace-исполнение доступно либо легитимно
+`not_configured`, иначе `degraded` (нет UI, workspace unavailable, нераспознанный
+startup-факт — `unknown`, а не молчаливый ok); `checks` отдаёт состояние компонентов;
+наружу — только стабильные коды (enum state, machine-code step/reason_code, hex-only
+`build_sha`), `Cache-Control: no-store`. Claim `deployment.health_readiness` (partial):
+version/build_sha остаются публичными для operator smoke, аутентифицированной детальной
+диагностики, метрик и log-контракта пока нет.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
