@@ -4338,6 +4338,278 @@ def test_doctor_spawn_raise_stops_partial_backend(
     assert _DOCTOR_RESERVATION_KEY not in service._pending_spawns
 
 
+def test_repeat_stop_joining_inflight_stop_with_pending_spawn_not_stopped(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, wayland: None
+) -> None:
+    # Review 6318485458 P2 (#358): the join branch of stop_run
+    # answered stopped: True when the in-flight STOP confirmed and
+    # unregistered the entry during done.wait() — without checking
+    # _pending_spawns. A read spawn of the same run reserved in that
+    # window can still publish a live backend after the STOP, so the
+    # joined answer must be unconfirmed while the spawn is pending.
+    # On unfixed code the second STOP answers stopped: True.
+    service, created = _distinct_service(config)
+    _call(service, "host.desktop.list_windows", {}, run_id="run-1")
+    first_backend = created[0]
+    stop_started = threading.Event()
+    stop_release = threading.Event()
+    _blocking_first_stop(
+        monkeypatch,
+        is_target=lambda backend: backend is first_backend,
+        started=stop_started,
+        release=stop_release,
+    )
+    spawn_started = threading.Event()
+    spawn_release = threading.Event()
+    orig_spawn = FakeBackend.spawn
+
+    def blocking_spawn(
+        self: FakeBackend, *, for_read: bool = False, token: CancelToken | None = None
+    ) -> None:
+        if len(created) > 1 and self is created[1]:
+            spawn_started.set()
+            spawn_release.wait(timeout=10.0)
+        orig_spawn(self, for_read=for_read, token=token)
+
+    monkeypatch.setattr(FakeBackend, "spawn", blocking_spawn)
+    first: list[dict[str, object] | None] = []
+    second: list[dict[str, object] | None] = []
+    fetch_outcome: dict[str, object] = {}
+    t1 = threading.Thread(target=lambda: first.append(service.stop_run("owner", "run-1")))
+    t2 = threading.Thread(target=lambda: second.append(service.stop_run("owner", "run-1")))
+
+    def fetch_read() -> None:
+        try:
+            fetch_outcome["backend"] = service._backend_for("owner", "run-1", for_control=False)
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            fetch_outcome["error"] = exc
+
+    fetch_thread = threading.Thread(target=fetch_read, daemon=True)
+    try:
+        t1.start()
+        assert stop_started.wait(timeout=10.0)
+        # A read spawn of the same run reserves while the first STOP
+        # is in flight (reads stay allowed on a stopped run).
+        fetch_thread.start()
+        assert spawn_started.wait(timeout=10.0)
+        assert service._pending_spawns.get(("owner", "run-1"), 0) == 1
+        # The repeat STOP joins the in-flight kill: signal when it
+        # reaches entry.done.wait() so the release below is ordered.
+        entry = service._stopping_backends[("owner", "run-1")]
+        join_reached = threading.Event()
+        orig_wait = entry.done.wait
+
+        def signalling_wait(timeout: float | None = None) -> bool:
+            join_reached.set()
+            return orig_wait(timeout)
+
+        entry.done.wait = signalling_wait  # type: ignore[method-assign]
+        t2.start()
+        assert join_reached.wait(timeout=10.0)
+        # The first STOP confirms and unregisters the entry while the
+        # read spawn is still pending.
+        stop_release.set()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not t1.is_alive() and not t2.is_alive()
+        # The first STOP also answers unconfirmed: the read spawn
+        # reserved while its kill ran, so its settlement is open.
+        assert first == [{"run_id": "run-1", "desktop": {"stopped": False, "unconfirmed": True}}]
+        assert second == [
+            {"run_id": "run-1", "desktop": {"stopped": False, "unconfirmed": True}}
+        ], "joined STOP claimed stopped while a read spawn was still pending"
+        # The pending spawn settles and publishes a live read backend;
+        # a further STOP stops it and only then confirms.
+        spawn_release.set()
+        fetch_thread.join(timeout=10.0)
+        assert not fetch_thread.is_alive()
+        assert fetch_outcome.get("backend") is created[1]
+        assert service.stop_run("owner", "run-1") == {
+            "run_id": "run-1",
+            "desktop": {"stopped": True, "unconfirmed": False},
+        }
+    finally:
+        stop_release.set()
+        spawn_release.set()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        fetch_thread.join(timeout=10.0)
+
+
+def test_stop_run_spawn_publishing_during_kill_not_stopped(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, wayland: None
+) -> None:
+    # Same P2 class, main path: the pending-spawn snapshot is taken
+    # at STOP entry, so a read spawn reserved AND published while
+    # the kill runs was invisible to the final verdict — stop_run
+    # answered stopped: True with a live backend in _backends. The
+    # verdict must re-check pending spawns and live backends under
+    # the lock at decision time.
+    service, created = _distinct_service(config)
+    _call(service, "host.desktop.list_windows", {}, run_id="run-1")
+    first_backend = created[0]
+    stop_started = threading.Event()
+    stop_release = threading.Event()
+    _blocking_first_stop(
+        monkeypatch,
+        is_target=lambda backend: backend is first_backend,
+        started=stop_started,
+        release=stop_release,
+    )
+    first: list[dict[str, object] | None] = []
+    t1 = threading.Thread(target=lambda: first.append(service.stop_run("owner", "run-1")))
+    try:
+        t1.start()
+        assert stop_started.wait(timeout=10.0)
+        # The read spawn reserves and publishes while the kill runs.
+        read_backend = service._backend_for("owner", "run-1", for_control=False)
+        assert read_backend is created[1]
+        stop_release.set()
+        t1.join(timeout=10.0)
+        assert not t1.is_alive()
+        assert first == [{"run_id": "run-1", "desktop": {"stopped": False, "unconfirmed": True}}], (
+            "STOP claimed stopped while a read backend published during the kill"
+        )
+        assert service.stop_run("owner", "run-1") == {
+            "run_id": "run-1",
+            "desktop": {"stopped": True, "unconfirmed": False},
+        }
+    finally:
+        stop_release.set()
+        t1.join(timeout=10.0)
+
+
+def test_stop_run_with_live_backend_joins_inflight_retained_stop(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, wayland: None
+) -> None:
+    # Review 6318485458 P3-1 (#358): with a live backend present,
+    # stop_run's targets included a retained backend whose stop()
+    # was already in flight, so two threads called stop() on the
+    # same object concurrently. _stop_one must join the in-flight
+    # stop of the same backend (and re-probe sequentially if it
+    # finished unconfirmed), never overlap it.
+    service, created = _distinct_service(config)
+    _call(service, "host.desktop.list_windows", {}, run_id="run-1")
+    retained = created[0]
+    retained.stop_confirmed = False
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": False, "unconfirmed": True},
+    }
+    # A read backend publishes beside the retained unconfirmed kill.
+    live = service._backend_for("owner", "run-1", for_control=False)
+    assert live is created[1]
+    concurrency = {"current": 0, "peak": 0}
+    concurrency_lock = threading.Lock()
+    reprobe_started = threading.Event()
+    reprobe_release = threading.Event()
+    orig_stop = FakeBackend.stop
+
+    def tracking_stop(self: FakeBackend) -> bool:
+        if self is retained:
+            with concurrency_lock:
+                concurrency["current"] += 1
+                concurrency["peak"] = max(concurrency["peak"], concurrency["current"])
+            reprobe_started.set()
+            reprobe_release.wait(timeout=10.0)
+            with concurrency_lock:
+                concurrency["current"] -= 1
+        return orig_stop(self)
+
+    monkeypatch.setattr(FakeBackend, "stop", tracking_stop)
+    # Thread A re-probes the retained backend (blocks inside stop()).
+    reprobe_result: list[bool] = []
+    ta = threading.Thread(
+        target=lambda: reprobe_result.append(service._stop_one(("owner", "run-1"), retained))
+    )
+    stop_result: list[dict[str, object] | None] = []
+    tb = threading.Thread(target=lambda: stop_result.append(service.stop_run("owner", "run-1")))
+    try:
+        ta.start()
+        assert reprobe_started.wait(timeout=10.0)
+        # STOP pops the live backend; its targets include the
+        # retained backend whose stop() is in flight.
+        tb.start()
+        tb.join(timeout=1.0)
+        assert not stop_result, "STOP answered while the retained stop was in flight"
+        assert concurrency["peak"] == 1, "two threads called stop() on the same backend"
+        # The retained tree dies: the in-flight re-probe confirms,
+        # the joined STOP then confirms the live backend too.
+        retained.stop_confirmed = True
+        reprobe_release.set()
+        ta.join(timeout=10.0)
+        tb.join(timeout=10.0)
+        assert not ta.is_alive() and not tb.is_alive()
+        assert reprobe_result == [True]
+        assert stop_result == [
+            {"run_id": "run-1", "desktop": {"stopped": True, "unconfirmed": False}}
+        ]
+        assert concurrency["peak"] == 1
+    finally:
+        reprobe_release.set()
+        ta.join(timeout=10.0)
+        tb.join(timeout=10.0)
+
+
+def test_stop_one_confirmed_backend_not_reregistered(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, wayland: None
+) -> None:
+    # Review 6318485458 P3-2 (#358): _stop_one registered the
+    # backend before stop(), so a stale caller whose backend a
+    # parallel _stop_one had already confirmed and unregistered
+    # re-registered the dead backend; if the repeat stop() raised,
+    # the dead backend stayed retained forever. A confirmed backend
+    # must not be re-registered or re-stopped.
+    service, created = _distinct_service(config)
+    _call(service, "host.desktop.list_windows", {}, run_id="run-1")
+    backend = created[0]
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": True, "unconfirmed": False},
+    }
+    assert backend.stop_calls == 1
+
+    def raising_stop(self: FakeBackend) -> bool:
+        raise RuntimeError("stop blew up on a dead backend")
+
+    monkeypatch.setattr(FakeBackend, "stop", raising_stop)
+    # The stale caller still holds the confirmed backend.
+    assert service._stop_one(("owner", "run-1"), backend) is True
+    assert ("owner", "run-1") not in service._stopping_backends
+
+
+def test_doctor_cached_fresh_cache_does_not_reprobe_transient_stop(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Review 6318485458 P3-3 (#358): _doctor_cached re-probed
+    # retained transient stops BEFORE the fresh-cache fast path, so
+    # every cached health answer could pay a full kill (~8 s). The
+    # re-probe exists to free a cap slot before admission refuses;
+    # with a fresh cache (and below the cap) it must not run.
+    fake.stop_confirmed = False
+    service._doctor_cached(force=True)
+    entry = service._stopping_backends.get(_DOCTOR_RESERVATION_KEY)
+    assert entry is not None and fake in entry.backends
+    assert fake.stop_calls == 1
+    # The tree has died since; a fresh-cache answer must still not
+    # pay the re-probe.
+    fake.stop_confirmed = True
+    service._doctor_cached(force=False)
+    assert fake.stop_calls == 1, "fresh-cache doctor answer re-probed a retained stop"
+    assert _DOCTOR_RESERVATION_KEY in service._stopping_backends
+    # Below the cap the re-probe is not needed for admission either.
+    service._reprobe_transient_stops()
+    assert fake.stop_calls == 1
+    # At the cap it runs and frees the slot.
+    service._pending_spawns[("cap", "filler")] = MAX_LIVE_BACKENDS
+    try:
+        service._reprobe_transient_stops()
+    finally:
+        service._pending_spawns.pop(("cap", "filler"), None)
+    assert fake.stop_calls == 2
+    assert _DOCTOR_RESERVATION_KEY not in service._stopping_backends
+
+
 def test_doctor_leg_raise_stops_backend_exactly_once(
     service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:

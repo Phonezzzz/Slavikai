@@ -70,6 +70,7 @@ import threading
 import time
 import typing
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1590,6 +1591,13 @@ class _StoppingBackend:
         self.done = threading.Event()
         self.done.set()
         self.in_flight = 0
+        # id()s of backends whose stop() is in flight right now
+        # (review 6318485458 P3-1): a second _stop_one for the same
+        # backend joins that stop instead of calling stop() on the
+        # same object concurrently. The entry holds a strong ref to
+        # every backend in ``backends``, so the id is stable while
+        # it is in this set.
+        self.stopping: set[int] = set()
 
     @property
     def stopped(self) -> bool:
@@ -1768,6 +1776,16 @@ class HostDesktopService:
         # entries count against MAX_LIVE_BACKENDS (bounded capacity,
         # fail-closed admission).
         self._stopping_backends: dict[tuple[str | None, str | None], _StoppingBackend] = {}
+        # id(backend) -> weakref for backends whose kill is CONFIRMED
+        # (review 6318485458 P3-2): a stale _stop_one caller holding
+        # an already-confirmed backend must not re-register the dead
+        # backend (a raising repeat stop() would retain it forever).
+        # The weakref drops the record with the object, so a recycled
+        # id can never alias a fresh backend; the identity re-check
+        # in _stop_confirmed_locked is the second guard. A spawn of
+        # the same object clears the record (the real backend is
+        # terminal after stop, but the service never assumes it).
+        self._confirmed_stop_ids: dict[int, weakref.ref[DesktopBackend]] = {}
         # Cancelled-but-possibly-sent calls (U7 rev.2): the daemon
         # answers request_timeout and closes the connection before the
         # best-effort re-observe finishes, so the observed state is
@@ -1833,6 +1851,55 @@ class HostDesktopService:
             entry.backends.append(backend)
         return entry
 
+    def _stop_confirmed_locked(self, backend: DesktopBackend) -> bool:
+        """True when ``backend``'s kill was already confirmed.
+
+        Caller holds the lock. The record is keyed by id() but
+        verified by identity through the weakref, so a recycled id
+        of a dead backend never aliases a fresh one.
+        """
+        ref = self._confirmed_stop_ids.get(id(backend))
+        return ref is not None and ref() is backend
+
+    def _mark_stop_confirmed_locked(self, backend: DesktopBackend) -> None:
+        """Record ``backend``'s confirmed kill; caller holds the lock."""
+        backend_id = id(backend)
+
+        def forget(_ref: weakref.ref[DesktopBackend], bid: int = backend_id) -> None:
+            self._confirmed_stop_ids.pop(bid, None)
+
+        try:
+            self._confirmed_stop_ids[backend_id] = weakref.ref(backend, forget)
+        except TypeError:
+            # A backend that cannot be weak-referenced gets no
+            # record: _stop_one then re-probes it like before
+            # (fail-closed, never a skipped kill).
+            pass
+
+    def _forget_stop_confirmed_locked(self, backend: DesktopBackend) -> None:
+        """Drop the confirmed record before (re)spawning ``backend``.
+
+        Caller holds the lock. Spawn sites call this so a backend
+        object that starts a new tree is never treated as already
+        confirmed dead by a later _stop_one.
+        """
+        if self._stop_confirmed_locked(backend):
+            self._confirmed_stop_ids.pop(id(backend), None)
+
+    def _drop_stopping_entry_locked(
+        self, run_key: tuple[str | None, str | None], entry: _StoppingBackend
+    ) -> None:
+        """Unregister an emptied stopping entry; caller holds the lock.
+
+        Refreshes the stopped mark by a full retention TTL from the
+        confirmation — confirmation after the original expiry must
+        not instantly re-admit the stopped run.
+        """
+        if not entry.backends and self._stopping_backends.get(run_key) is entry:
+            del self._stopping_backends[run_key]
+            if run_key in self._stopped_runs:
+                self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
+
     def _stop_one(self, run_key: tuple[str | None, str | None], backend: DesktopBackend) -> bool:
         """Stop (or re-probe) one backend; retain it while unconfirmed.
 
@@ -1844,11 +1911,35 @@ class HostDesktopService:
         a full retention TTL from the confirmation — confirmation
         after the original expiry must not instantly re-admit the
         stopped run.
+
+        One stop() per backend at a time (review 6318485458 P3-1):
+        a caller that finds the same backend's stop already in
+        flight joins it, then re-checks — confirmed means done,
+        still retained means it re-probes sequentially itself. A
+        backend whose kill a parallel caller already confirmed is
+        never re-registered (P3-2): the confirmed record answers
+        True without another stop() that could raise and retain a
+        dead backend forever.
         """
-        with self._lock:
-            entry = self._register_stopping_locked(run_key, backend)
-            entry.in_flight += 1
-            entry.done.clear()
+        while True:
+            with self._lock:
+                if self._stop_confirmed_locked(backend):
+                    # Drop a stale registration a racing stop_run
+                    # may have made before this check.
+                    stale = self._stopping_backends.get(run_key)
+                    if stale is not None and any(b is backend for b in stale.backends):
+                        stale.backends = [b for b in stale.backends if b is not backend]
+                        if stale.in_flight <= 0:
+                            self._drop_stopping_entry_locked(run_key, stale)
+                    return True
+                entry = self._register_stopping_locked(run_key, backend)
+                if id(backend) not in entry.stopping:
+                    entry.stopping.add(id(backend))
+                    entry.in_flight += 1
+                    entry.done.clear()
+                    break
+                wait_entry = entry
+            wait_entry.done.wait()
         confirmed = False
         try:
             confirmed = backend.stop() is True
@@ -1857,15 +1948,14 @@ class HostDesktopService:
         finally:
             with self._lock:
                 if confirmed:
+                    self._mark_stop_confirmed_locked(backend)
                     entry.backends = [b for b in entry.backends if b is not backend]
+                entry.stopping.discard(id(backend))
                 entry.in_flight -= 1
                 if entry.in_flight <= 0:
                     entry.in_flight = 0
                     entry.done.set()
-                if not entry.backends and self._stopping_backends.get(run_key) is entry:
-                    del self._stopping_backends[run_key]
-                    if run_key in self._stopped_runs:
-                        self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
+                self._drop_stopping_entry_locked(run_key, entry)
         return confirmed
 
     def _reprobe_transient_stops(self) -> None:
@@ -1875,8 +1965,16 @@ class HostDesktopService:
         admission paths call this before refusing on the cap: a tree
         that died since frees its slot, a still-live one keeps it
         (fail-closed). The cul re-probe is read-only and bounded.
+
+        Budget (review 6318485458 P3-3): each re-probe is a full
+        kill (up to ~8 s), so it runs only under cap pressure —
+        below MAX_LIVE_BACKENDS no admission needs the slot — and
+        stops as soon as the load drops below the cap. Callers on
+        a cached/fast path therefore never pay it.
         """
         with self._lock:
+            if self._closed or self._backend_load_locked() < MAX_LIVE_BACKENDS:
+                return
             targets = [
                 (key, backend)
                 for key in (
@@ -1889,6 +1987,9 @@ class HostDesktopService:
                 )
             ]
         for key, backend in targets:
+            with self._lock:
+                if self._backend_load_locked() < MAX_LIVE_BACKENDS:
+                    return
             self._stop_one(key, backend)
 
     def _backend_for(
@@ -2111,12 +2212,23 @@ class HostDesktopService:
                         "desktop service is shut down; no new backend is started",
                     )
                 self._pre_spawn_backends.add(spawned)
+                self._forget_stop_confirmed_locked(spawned)
             try:
                 spawned.spawn(for_read=not for_control, token=token)
             except Exception:
                 with self._lock:
+                    # A shutdown stop may have confirmed the
+                    # pre-spawn backend while spawn ran; the
+                    # partially started tree still needs its own
+                    # _stop_one below, not the stale record.
+                    self._forget_stop_confirmed_locked(spawned)
                     settle_unpublished_locked()
                 raise
+            with self._lock:
+                # Same staleness on the success path: a confirmed
+                # record from a stop that landed mid-spawn predates
+                # this tree generation.
+                self._forget_stop_confirmed_locked(spawned)
             # Phase 3 — publish under the lock, re-checking the
             # stopped/unconfirmed state (a STOP may have landed while
             # we spawned).
@@ -2343,18 +2455,32 @@ class HostDesktopService:
                 return None
             targets = list(entry.backends)
             join_inflight = backend is None and entry.in_flight > 0
-        if join_inflight:
+        while join_inflight:
             # Greptile #213 (STOP/shutdown race): a STOP is already in
             # flight for this run — join it instead of reporting
             # success while CUL is still alive, then re-probe below
             # if it finished unconfirmed.
             entry.done.wait()
             with self._lock:
-                if self._stopping_backends.get(run_key) is not entry:
+                current = self._stopping_backends.get(run_key)
+                if current is None:
+                    # The joined STOP confirmed every retained tree.
+                    # Review 6318485458 P2: that alone is not
+                    # stopped — a spawn reserved while we waited
+                    # may still publish a live read backend, and
+                    # one may already have published. Re-check
+                    # both under the lock before claiming stopped.
+                    settled = (
+                        self._pending_spawns.get(run_key, 0) == 0
+                        and run_key not in self._backends
+                        and not pending_spawn
+                    )
                     return {
                         "run_id": run_id,
-                        "desktop": {"stopped": True, "unconfirmed": False},
+                        "desktop": {"stopped": settled, "unconfirmed": not settled},
                     }
+                entry = current
+                join_inflight = entry.in_flight > 0
                 targets = list(entry.backends)
         # Stop/re-probe every retained tree of the run (a read backend
         # spawned after an earlier unconfirmed STOP is a second tree):
@@ -2362,10 +2488,18 @@ class HostDesktopService:
         results = [self._stop_one(run_key, target) for target in targets]
         with self._lock:
             retained = run_key in self._stopping_backends
+            # Review 6318485458 P2 (same class, main path): the
+            # pending-spawn snapshot above predates the kill — a
+            # read spawn reserved and/or published while the kill
+            # ran must also block the stopped claim.
+            pending_now = self._pending_spawns.get(run_key, 0) > 0
+            live_now = run_key in self._backends
         # A spawn pending at STOP time may still publish a read
         # backend after the retained trees confirm: settlement is
         # unconfirmed until a repeat STOP sees it settled.
-        stopped = all(results) and not retained and not pending_spawn
+        stopped = (
+            all(results) and not retained and not pending_spawn and not pending_now and not live_now
+        )
         return {
             "run_id": run_id,
             "desktop": {"stopped": stopped, "unconfirmed": not stopped},
@@ -2735,9 +2869,21 @@ class HostDesktopService:
             if request_token is None
             else max(0.0, min(DOCTOR_PROBE_TIMEOUT_S, request_token.remaining_s))
         )
+        # Fast path first (review 6318485458 P3-3): a fresh cached
+        # result needs no probe and must not pay a transient-stop
+        # re-probe (a full kill, up to ~8 s) before answering.
+        with self._lock:
+            if (
+                not force
+                and self._doctor_cache is not None
+                and time.monotonic() - self._doctor_cache_at < DOCTOR_CACHE_TTL_S
+            ):
+                return self._doctor_from_cache()
         # Slice S: a retained unconfirmed doctor kill holds a cap
         # slot; re-probe it before admission so a tree that died
         # since frees the slot instead of wedging probes to shutdown.
+        # The re-probe itself is cap-gated (P3-3 budget): below
+        # MAX_LIVE_BACKENDS it is a no-op.
         self._reprobe_transient_stops()
         # Fast path (under the lock): a fresh cached result needs no probe.
         # The probe itself runs OUTSIDE the lock (Codex #213 wave 3,
@@ -2829,9 +2975,16 @@ class HostDesktopService:
                 if self._closed:
                     return self._refuse_doctor_probe_locked()
                 self._doctor_backend = backend
+                self._forget_stop_confirmed_locked(backend)
                 self._reserve_spawn_locked()
+            spawn_raised = True
             try:
                 backend.spawn(for_read=True, token=request_token)
+                spawn_raised = False
+                with self._lock:
+                    # A confirmed record from a stop that landed
+                    # mid-spawn predates this tree generation.
+                    self._forget_stop_confirmed_locked(backend)
                 # The spawn ran after the check: a shutdown may have landed
                 # between them (stop() on the unspawned backend is a no-op,
                 # and spawn() after stop() restarts) — re-check before the
@@ -2855,6 +3008,8 @@ class HostDesktopService:
                 # every path (spawn raised, closed after spawn,
                 # normal) and after the stop above.
                 with self._lock:
+                    if spawn_raised:
+                        self._forget_stop_confirmed_locked(backend)
                     self._release_spawn_locked()
             try:
                 # Cap the doctor leg at the request deadline left
@@ -3236,9 +3391,16 @@ class HostDesktopService:
                 if self._closed:
                     return closed_record
                 self._recovery_backends.add(backend)
+                self._forget_stop_confirmed_locked(backend)
                 self._reserve_spawn_locked()
+            spawn_raised = True
             try:
                 backend.spawn(for_read=True, token=token)
+                spawn_raised = False
+                with self._lock:
+                    # A confirmed record from a stop that landed
+                    # mid-spawn predates this tree generation.
+                    self._forget_stop_confirmed_locked(backend)
                 # The spawn ran after the check: a shutdown may have landed
                 # between them (stop() on the unspawned backend is a no-op,
                 # and spawn() after stop() restarts) — re-check before the
@@ -3260,6 +3422,8 @@ class HostDesktopService:
                 # (spawn raised, closed after spawn, normal) and
                 # after the stop above.
                 with self._lock:
+                    if spawn_raised:
+                        self._forget_stop_confirmed_locked(backend)
                     self._release_spawn_locked()
             state = backend.get_app_state(app_id=app_id, window_id=window_id, token=token)
             state_window = state.get("window")

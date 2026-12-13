@@ -19,6 +19,21 @@
   недостижим (None только при отсутствии live backend и retained entry).
 - Chat cancel: идемпотентен после settlement (bounded retention).
 
+## Остаток внутри Interaction (назван прямо, review 6318485458)
+
+- **Retained-запись неподтверждённого kill не имеет пути очистки, кроме
+  подтверждённого re-probe и рестарта daemon.** Если дерево никогда не
+  подтвердит смерть (например, процесс в uninterruptible sleep или
+  re-probe вечно бросает), запись и её слот `MAX_LIVE_BACKENDS` удерживаются
+  бессрочно: TTL её не снимает (вариант B), eviction её не вытесняет
+  (fail-closed), фонового re-probe по таймеру нет — re-probe происходит
+  только по повторному STOP того же run, при shutdown и, для transient
+  doctor/recovery/pre-spawn записей, под давлением cap при admission.
+  Достаточно много таких записей исчерпывают cap и блокируют новые spawn
+  до рестарта. Это осознанная цена fail-closed retention в in-memory
+  срезе; durable fence с bounded capacity и политикой исчерпания —
+  пункт 1 ниже (Execution).
+
 ## Что нужно от Execution (семантика, не реализовано)
 
 1. **Durable terminal fence + unresolved kill.** In-memory retention среза S
