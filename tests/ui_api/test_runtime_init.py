@@ -62,6 +62,9 @@ def test_ui_runtime_init_resets_workflow_to_ask() -> None:
             assert init_payload.get("active_plan") is None
             assert init_payload.get("active_task") is None
             assert init_payload.get("auto_state") is None
+            transitions = init_payload.get("mode_transitions")
+            assert isinstance(transitions, dict)
+            assert transitions.get("current_mode") == init_payload.get("mode")
             reset = init_payload.get("reset")
             assert isinstance(reset, dict)
             assert reset.get("workflow_reset") is True

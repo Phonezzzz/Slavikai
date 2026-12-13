@@ -408,6 +408,12 @@ async def handle_ui_runtime_init(request: web.Request) -> web.Response:
             "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
             "active_task": _normalize_task_payload(workflow.get("active_task")),
             "auto_state": _normalize_auto_state(workflow.get("auto_state")),
+            "mode_transitions": build_mode_transitions(
+                current_mode=_normalize_mode_value(workflow.get("mode"), default="ask"),
+                active_plan=_normalize_plan_payload(workflow.get("active_plan")),
+                active_task=_normalize_task_payload(workflow.get("active_task")),
+                auto_state=_normalize_auto_state(workflow.get("auto_state")),
+            ),
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
