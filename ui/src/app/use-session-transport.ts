@@ -599,14 +599,23 @@ export function useSessionTransport({
       return messagesRefreshChain;
     };
     refreshMessagesRef.current = refreshMessagesSnapshot;
-    // A workflow SSE event that lands while the resync GET is in flight is
-    // fresher than that GET's snapshot: the late response must not
-    // overwrite the mode/mode_transitions pair the event just delivered.
-    // Overlapping resyncs likewise apply only the latest fetch.
-    let workflowEventVersion = 0;
+    // A full workflow SSE event that lands while the resync GET is in
+    // flight is fresher than that GET's snapshot: the late response must
+    // not overwrite the mode/mode_transitions pair the event just
+    // delivered. Partial events (auto.progress carries only auto_state;
+    // a decision.packet without workflow carries only the decision) are
+    // fresher for their own field only: they must not cancel restoring
+    // the pair after a missed workflow event, so the snapshot applies
+    // with just those fields held back. Overlapping resyncs likewise
+    // apply only the latest fetch.
+    let workflowSnapshotVersion = 0;
+    let autoStateVersion = 0;
+    let decisionVersion = 0;
     let workflowResyncVersion = 0;
     const refreshWorkflowSnapshot = async () => {
-      const eventVersion = workflowEventVersion;
+      const capturedSnapshotVersion = workflowSnapshotVersion;
+      const capturedAutoStateVersion = autoStateVersion;
+      const capturedDecisionVersion = decisionVersion;
       workflowResyncVersion += 1;
       const resyncVersion = workflowResyncVersion;
       const stateResponse = await fetch('/ui/api/state', {
@@ -616,18 +625,23 @@ export function useSessionTransport({
       });
       const statePayload: unknown = await stateResponse.json();
       if (!stateResponse.ok || cancelled
-        || eventVersion !== workflowEventVersion
+        || capturedSnapshotVersion !== workflowSnapshotVersion
         || resyncVersion !== workflowResyncVersion) {
         return;
       }
-      onRuntimePayload({
+      const runtimePayload: Record<string, unknown> = {
         mode: (statePayload as { mode?: unknown }).mode,
         active_plan: (statePayload as { active_plan?: unknown }).active_plan,
         active_task: (statePayload as { active_task?: unknown }).active_task,
-        auto_state: (statePayload as { auto_state?: unknown }).auto_state,
         mode_transitions: (statePayload as { mode_transitions?: unknown }).mode_transitions ?? null,
-        decision: (statePayload as { pending_decision?: unknown }).pending_decision,
-      });
+      };
+      if (capturedAutoStateVersion === autoStateVersion) {
+        runtimePayload.auto_state = (statePayload as { auto_state?: unknown }).auto_state;
+      }
+      if (capturedDecisionVersion === decisionVersion) {
+        runtimePayload.decision = (statePayload as { pending_decision?: unknown }).pending_decision;
+      }
+      onRuntimePayload(runtimePayload);
     };
     setChatStreamingState(null);
     const handleEventMessage = (event: MessageEvent<string>) => {
@@ -780,7 +794,10 @@ export function useSessionTransport({
         return;
       }
       if (envelope.type === 'decision.packet') {
-        workflowEventVersion += 1;
+        decisionVersion += 1;
+        if (payload.workflow && typeof payload.workflow === 'object') {
+          workflowSnapshotVersion += 1;
+        }
         onRuntimePayload({
           decision: payload.decision,
           mode: payload.workflow && typeof payload.workflow === 'object' ? (payload.workflow as { mode?: unknown }).mode : undefined,
@@ -804,12 +821,12 @@ export function useSessionTransport({
         return;
       }
       if (envelope.type === 'session.workflow') {
-        workflowEventVersion += 1;
+        workflowSnapshotVersion += 1;
         onRuntimePayload(payload);
         return;
       }
       if (envelope.type === 'auto.progress') {
-        workflowEventVersion += 1;
+        autoStateVersion += 1;
         onRuntimePayload({ auto_state: payload.auto_state });
         return;
       }

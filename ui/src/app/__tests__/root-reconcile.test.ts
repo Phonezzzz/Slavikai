@@ -917,6 +917,74 @@ describe('mode snapshot resync', () => {
     expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(true);
   });
 
+  it('restores the mode pair when auto.progress lands during the resync GET', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    // Missed session.workflow: this tab still shows ask with ask switches.
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'ask', mode_transitions: transitionsFor('ask', 'plan'),
+    }));
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    // Partial progress carries only auto_state; it must not cancel the
+    // snapshot that restores the mode/mode_transitions pair.
+    emit('auto.progress', {
+      auto_state: { run_id: 'run-fresh', status: 'coding', goal: 'goal', started_at: '', updated_at: '' },
+    });
+    expect(h.result.current.autoState?.run_id).toBe('run-fresh');
+    await act(async () => {
+      state.resolve(jsonResponse({
+        mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+        pending_decision: null, mode_transitions: transitionsFor('plan', 'act'),
+      }));
+      await state.promise;
+    });
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.targets.act.allowed).toBe(true);
+    // The fresher progress auto_state survives the older snapshot field.
+    expect(h.result.current.autoState?.run_id).toBe('run-fresh');
+  });
+
+  it('restores the mode pair when a decision-only packet lands during the resync GET', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'ask', mode_transitions: transitionsFor('ask', 'plan'),
+    }));
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    // Server decision.packet payloads carry only the decision; the pair
+    // restoration must still apply, without clobbering that decision.
+    emit('decision.packet', {
+      decision: {
+        id: 'fresh-decision', kind: 'approval', status: 'pending',
+        reason: 'plan', summary: 'fresh', created_at: '', updated_at: '',
+      },
+      cleared: false,
+    });
+    expect(h.result.current.pendingDecision?.id).toBe('fresh-decision');
+    await act(async () => {
+      state.resolve(jsonResponse({
+        mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+        pending_decision: null, mode_transitions: transitionsFor('plan', 'act'),
+      }));
+      await state.promise;
+    });
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.targets.act.allowed).toBe(true);
+    expect(h.result.current.pendingDecision?.id).toBe('fresh-decision');
+  });
+
   it('forwards mode_transitions from a decision.packet workflow', async () => {
     const h = createHarness();
     await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
