@@ -1806,7 +1806,11 @@ def test_call_observes_desktop_unavailable_when_reader_trips_queue_budget(
     # _call skips them) until the reader trips the total budget and kills
     # the tree; _call then fails closed. The child waits for the request
     # on stdin first, so _call is inside its wait loop before any line
-    # arrives (no start-up race).
+    # arrives (no start-up race). The flood must outrun _call draining:
+    # consumed lines release their queued bytes, so a trickle the caller
+    # keeps up with never trips the budget and the call ends at its
+    # deadline instead (deterministic under single-core/CI scheduling
+    # with only a handful of lines).
     monkeypatch.setattr("host_bridge.cul_mcp._MAX_QUEUE_BYTES", 100)
     backend = CulMcpBackend(config)
     proc = subprocess.Popen(
@@ -1815,7 +1819,7 @@ def test_call_observes_desktop_unavailable_when_reader_trips_queue_budget(
             "-c",
             "import sys, time\n"
             "sys.stdin.readline()\n"
-            "for _ in range(20):\n"
+            "for _ in range(2000):\n"
             '    sys.stdout.write(\'{"jsonrpc": "2.0", "id": 999, "result": {}}\\n\')\n'
             "    sys.stdout.flush()\n"
             "time.sleep(30)\n",
