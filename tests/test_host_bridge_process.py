@@ -2232,6 +2232,11 @@ def test_late_spawn_handle_is_destroyed_not_adopted(
         assert record.state == "spawn_failed"
         assert spawner.kill_calls == [_unit_name(svc, process_id)]
         handle = spawner.units[_unit_name(svc, process_id)]["handle"]
+        deadline = time.monotonic() + 2.0
+        while (
+            handle.popen is not None and handle.popen.poll() is None and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
         assert handle.popen is None or handle.popen.poll() is not None
         # No resurrection: the record stays spawn_failed.
         time.sleep(0.5)
