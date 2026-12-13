@@ -1956,8 +1956,7 @@ class UIHub:
                             state.auto_state = progress_state
                             state.auto_state_revision += 1
                             terminal_progress = (
-                                progress_state.get("status")
-                                in AUTO_RUN_TERMINAL_STATUSES
+                                progress_state.get("status") in AUTO_RUN_TERMINAL_STATUSES
                             )
                         payload["auto_state_revision"] = state.auto_state_revision
             hydrated = self._ensure_event_fields(event)
