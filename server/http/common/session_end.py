@@ -15,7 +15,7 @@ from server.http.common.chat_cancellation import (
     ChatGenerationAlreadyActive,
 )
 from server.http.common.chat_payload import _ui_messages_to_llm
-from server.http.common.mode_transitions import _auto_run_active
+from server.http.common.mode_transitions import auto_run_active
 from server.http.common.runtime_contract import (
     AgentProtocol,
     _agent_lock_for_request,
@@ -37,7 +37,7 @@ async def _busy(request: web.Request, session_id: str) -> bool:
     workflow = await request.app["ui_hub"].get_session_workflow(session_id)
     auto = workflow.get("auto_state")
     task = workflow.get("active_task")
-    return _auto_run_active(auto if isinstance(auto, dict) else None) or (
+    return auto_run_active(auto if isinstance(auto, dict) else None) or (
         isinstance(task, dict) and task.get("status") in {"running", "queued", "waiting_approval"}
     )
 

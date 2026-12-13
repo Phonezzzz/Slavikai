@@ -21,7 +21,7 @@ from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common import ui_settings
 from server.http.common.auth import _require_owner
 from server.http.common.chat_cancellation import ChatCancellationRegistry
-from server.http.common.mode_transitions import _auto_run_active, build_mode_transitions
+from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.http.common.model_config_snapshot import build_model_config_snapshot
 from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.responses import error_response, json_response
@@ -599,7 +599,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
                 and decision.get("blocking") is True
                 and decision.get("status") in {"pending", "executing"}
             )
-            or _auto_run_active(auto if isinstance(auto, dict) else None)
+            or auto_run_active(auto if isinstance(auto, dict) else None)
             or (
                 isinstance(task, dict)
                 and task.get("status") in {"running", "queued", "waiting_approval"}

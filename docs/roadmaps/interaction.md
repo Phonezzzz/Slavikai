@@ -126,6 +126,13 @@ desktop→computer/computer), UI берёт среду из серверной �
 авторитетом; диспатч по mode не тронут. Seam-требование к Execution —
 `docs/refinement/interaction-e06-modes-seam.md`.
 
+Живая согласованность пары mode/transitions: resync/state/status/runtime-init
+восстанавливают пару одним снимком с раздельной свежестью частей; записанный
+`auto.progress`, меняющий производный признак активности Auto (старт прогона, а не
+только завершение/terminal), публикует `session.workflow` в том же шаге — уже
+открытая вторая вкладка закрывает Desktop и выход из Auto при старте без
+reload/resync; тики active→active workflow не публикуют (DOT P2 2026-12-13).
+
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
 ортогональный target — Execution seam. Также открыты отображение цели, действия,

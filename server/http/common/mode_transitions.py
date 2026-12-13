@@ -80,7 +80,7 @@ def _message_for(
     return "Переход между режимами сейчас недоступен."
 
 
-def _auto_run_active(auto_state: Mapping[str, JSONValue] | None) -> bool:
+def auto_run_active(auto_state: Mapping[str, JSONValue] | None) -> bool:
     if auto_state is None:
         return False
     status_raw = auto_state.get("status")
@@ -107,7 +107,7 @@ def build_mode_transitions(
     auto_state: Mapping[str, JSONValue] | None,
 ) -> dict[str, JSONValue]:
     mode = _normalize_mode(current_mode)
-    auto_run_active = _auto_run_active(auto_state)
+    run_active = auto_run_active(auto_state)
     has_active_workflow = active_plan is not None or active_task is not None
     plan_status_raw = active_plan.get("status") if active_plan is not None else None
     plan_is_approved = isinstance(plan_status_raw, str) and plan_status_raw == "approved"
@@ -171,7 +171,7 @@ def build_mode_transitions(
             targets[target_mode] = _target_payload(allowed=True)
             continue
         if target_mode == "desktop":
-            if auto_run_active or (mode in {"plan", "act"} and has_active_workflow):
+            if run_active or (mode in {"plan", "act"} and has_active_workflow):
                 reason_code = "mode_transition_not_allowed"
                 targets[target_mode] = _target_payload(
                     allowed=False,
@@ -186,7 +186,7 @@ def build_mode_transitions(
             targets[target_mode] = _target_payload(allowed=True)
             continue
         if target_mode == "ask":
-            if mode == "auto" and auto_run_active:
+            if mode == "auto" and run_active:
                 reason_code = "auto_run_active"
                 targets[target_mode] = _target_payload(
                     allowed=False,
@@ -201,7 +201,7 @@ def build_mode_transitions(
             targets[target_mode] = _target_payload(allowed=True)
             continue
         if target_mode == "plan":
-            if mode == "auto" and auto_run_active:
+            if mode == "auto" and run_active:
                 reason_code = "mode_transition_not_allowed"
                 targets[target_mode] = _target_payload(
                     allowed=False,

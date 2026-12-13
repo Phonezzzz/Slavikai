@@ -275,7 +275,15 @@ def test_terminal_auto_progress_publishes_workflow_transitions() -> None:
 
         await hub.publish("S", progress("running"))
         running_events = [queue.get_nowait() for _ in range(queue.qsize())]
-        assert [event["type"] for event in running_events] == ["auto.progress"]
+        # Run start flips the derived active flag, so the workflow
+        # pair travels with the first progress too.
+        assert [event["type"] for event in running_events] == [
+            "auto.progress",
+            "session.workflow",
+        ]
+        start_transitions = running_events[1]["payload"]["mode_transitions"]
+        assert start_transitions["targets"]["desktop"]["allowed"] is False
+        assert start_transitions["targets"]["ask"]["allowed"] is False
 
         await hub.publish("S", progress("completed"))
         terminal_events = [queue.get_nowait() for _ in range(queue.qsize())]
@@ -303,6 +311,86 @@ def test_terminal_auto_progress_publishes_workflow_transitions() -> None:
             },
         )
         assert queue.qsize() == 0
+
+    asyncio.run(scenario())
+
+
+def test_auto_start_progress_publishes_workflow_once_per_active_flip() -> None:
+    """A second tab must see Desktop/leaving Auto close at run start.
+
+    auto.progress alone only updates auto_state on clients; without
+    the workflow pair at the inactive->active flip, an already open
+    tab keeps stale mode_transitions until reload/resync. Ticks that
+    keep the run active publish no workflow.
+    """
+    import asyncio
+
+    from server.ui_hub import UIHub
+
+    async def scenario() -> None:
+        hub = UIHub()
+        await hub.set_session_workflow("S", mode="auto")
+        queue = await hub.subscribe("S")
+
+        def progress(status: str, updated_at: str, run_id: str = "run-1") -> dict:
+            return {
+                "type": "auto.progress",
+                "payload": {
+                    "session_id": "S",
+                    "auto_state": {
+                        "run_id": run_id,
+                        "status": status,
+                        "goal": "goal",
+                        "started_at": "2026-12-13T00:00:00+00:00",
+                        "updated_at": updated_at,
+                    },
+                },
+            }
+
+        def drain() -> list[dict]:
+            return [queue.get_nowait() for _ in range(queue.qsize())]
+
+        await hub.publish("S", progress("running", "2026-12-13T00:01:00+00:00"))
+        events = drain()
+        assert [event["type"] for event in events] == [
+            "auto.progress",
+            "session.workflow",
+        ]
+        payload = events[1]["payload"]
+        assert payload["mode"] == "auto"
+        assert payload["auto_state"]["status"] == "running"
+        assert payload["mode_transitions"]["targets"]["desktop"]["allowed"] is False
+        assert payload["mode_transitions"]["targets"]["ask"]["allowed"] is False
+        assert payload["mode_transitions"]["targets"]["plan"]["allowed"] is False
+
+        # Active -> active ticks (including legacy in-flight phases
+        # the transitions derivation counts as active) publish no
+        # workflow pair.
+        await hub.publish("S", progress("verifying", "2026-12-13T00:02:00+00:00"))
+        assert [event["type"] for event in drain()] == ["auto.progress"]
+        await hub.publish("S", progress("coding", "2026-12-13T00:03:00+00:00"))
+        assert [event["type"] for event in drain()] == ["auto.progress"]
+
+        # Finish flips back and reopens the targets in the same pair.
+        await hub.publish("S", progress("completed", "2026-12-13T00:04:00+00:00"))
+        events = drain()
+        assert [event["type"] for event in events] == [
+            "auto.progress",
+            "session.workflow",
+        ]
+        transitions = events[1]["payload"]["mode_transitions"]
+        assert transitions["targets"]["desktop"]["allowed"] is True
+        assert transitions["targets"]["ask"]["allowed"] is True
+
+        # A new run starting from the terminal state flips again.
+        await hub.publish("S", progress("running", "2026-12-13T00:05:00+00:00", run_id="run-2"))
+        events = drain()
+        assert [event["type"] for event in events] == [
+            "auto.progress",
+            "session.workflow",
+        ]
+        transitions = events[1]["payload"]["mode_transitions"]
+        assert transitions["targets"]["desktop"]["allowed"] is False
 
     asyncio.run(scenario())
 

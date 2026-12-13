@@ -12,7 +12,7 @@ from typing import Literal, TypedDict, cast
 
 from core.computer_activity_log import build_computer_activity_summary
 from core.decision.session_end import is_session_end_decision
-from server.http.common.mode_transitions import build_mode_transitions
+from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.ui_session_storage import (
     InMemoryUISessionStorage,
     PersistedFolder,
@@ -1930,7 +1930,7 @@ class UIHub:
             state = self._sessions.get(session_id)
             if state is None:
                 return
-            terminal_progress = False
+            publish_workflow = False
             if event.get("type") == "auto.progress":
                 # Snapshot endpoints derive mode_transitions from the
                 # stored auto_state. Progress that only reaches live
@@ -1953,23 +1953,36 @@ class UIHub:
                                 else progress_state
                             )
                         elif state.auto_state != progress_state:
+                            was_active = auto_run_active(state.auto_state)
                             state.auto_state = progress_state
                             state.auto_state_revision += 1
-                            terminal_progress = (
-                                progress_state.get("status") in AUTO_RUN_TERMINAL_STATUSES
+                            # The derived mode_transitions depend on
+                            # whether an Auto run is active, so a flip
+                            # of that flag (run start as well as
+                            # finish) must publish the workflow pair:
+                            # auto.progress alone only updates
+                            # auto_state on clients, and a second tab
+                            # would keep Desktop / leaving Auto
+                            # visually available during the run (or
+                            # disabled after it). Ticks that keep the
+                            # flag publish no workflow.
+                            publish_workflow = (
+                                was_active != auto_run_active(progress_state)
+                                or progress_state.get("status") in AUTO_RUN_TERMINAL_STATUSES
                             )
                         payload["auto_state_revision"] = state.auto_state_revision
             hydrated = self._ensure_event_fields(event)
             self._append_event_record_locked(state, hydrated)
             events.append(hydrated)
-            if terminal_progress:
+            if publish_workflow:
                 # auto.progress alone does not carry mode_transitions,
                 # and a later set_session_workflow with the same
-                # terminal state sees no change and publishes nothing:
-                # tabs that restored during the run would keep Desktop
-                # and leaving Auto disabled after completion. Publish
-                # the derived workflow pair with the terminal progress
-                # itself, and persist the terminal state it records.
+                # recorded state sees no change and publishes nothing:
+                # tabs that restored during the run would keep stale
+                # transitions. Publish the derived workflow pair with
+                # the progress that flipped the active flag (or
+                # recorded a terminal state), and persist the state
+                # it records.
                 state.updated_at = _utc_iso_now()
                 await self._persist_session_locked(session_id)
                 workflow_event = self._build_event(
