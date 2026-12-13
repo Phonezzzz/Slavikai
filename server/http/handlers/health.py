@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import re
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 from aiohttp import web
 
-from server.http.common.responses import json_response
+from server.http.common.auth import _request_identity, _require_owner
+from server.http.common.responses import error_response, json_response
 from server.version import VERSION, build_sha
 
 _WORKSPACE_STATES = frozenset({"available", "unavailable", "not_configured"})
@@ -13,7 +17,7 @@ _CODE_PATTERN = re.compile(r"^[a-z0-9_]{1,64}$")
 _SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
-def _public_workspace_execution(startup: object) -> dict[str, str]:
+def _public_workspace_execution(startup: object, *, scope: str = "startup") -> dict[str, str]:
     """The public view of the startup fact: stable codes only.
 
     /healthz needs no application auth, so nothing free-form leaves the
@@ -25,14 +29,14 @@ def _public_workspace_execution(startup: object) -> dict[str, str]:
     # scope=startup is explicit: this is the fact recorded when the
     # process started, not a live probe of the workspace backend.
     # Current readiness is not claimed here; a later backend loss is
-    # not visible in /healthz until an authenticated diagnostics
-    # surface exists (no expensive probe per public request).
+    # not visible in /healthz (no expensive probe per public
+    # request) - the owner diagnostics surface probes current state.
     if not isinstance(startup, dict):
-        return {"state": "not_configured", "scope": "startup"}
+        return {"state": "not_configured", "scope": scope}
     state = startup.get("state")
     if not isinstance(state, str) or state not in _WORKSPACE_STATES:
-        return {"state": "unknown", "scope": "startup"}
-    public = {"state": state, "scope": "startup"}
+        return {"state": "unknown", "scope": scope}
+    public = {"state": state, "scope": scope}
     for key in ("step", "reason_code"):
         value = startup.get(key)
         if isinstance(value, str) and _CODE_PATTERN.match(value):
@@ -46,6 +50,36 @@ def _public_build_sha() -> str | None:
     if raw is not None and _SHA_PATTERN.match(raw):
         return raw
     return None
+
+
+_PROBE_TIMEOUT_SECONDS = 50.0
+
+
+async def _current_workspace_execution(request: web.Request) -> dict[str, str]:
+    """Run the app-registered current-readiness probe, fail-closed.
+
+    The probe re-qualifies the workspace backend at request time; it
+    is registered by app construction (``workspace_execution_probe``)
+    because only construction knows the configured state root,
+    profile and staging pool. Absent probe, probe failure and probe
+    timeout all report ``unknown`` with a stable reason code; raw
+    exception text never leaves the process.
+    """
+    probe = request.app.get("workspace_execution_probe")
+    if not callable(probe):
+        return {"state": "unknown", "scope": "current", "reason_code": "probe_unavailable"}
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(cast("Callable[[], object]", probe)),
+            timeout=_PROBE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        return {"state": "unknown", "scope": "current", "reason_code": "probe_timeout"}
+    except Exception:  # noqa: BLE001 - diagnostics must fail closed, not 500
+        return {"state": "unknown", "scope": "current", "reason_code": "probe_failed"}
+    if not isinstance(result, dict):
+        return {"state": "unknown", "scope": "current", "reason_code": "probe_failed"}
+    return _public_workspace_execution(result, scope="current")
 
 
 async def handle_health(request: web.Request) -> web.Response:
@@ -78,6 +112,63 @@ async def handle_health(request: web.Request) -> web.Response:
                 "workspace_execution": workspace["state"],
             },
             "workspace_execution": workspace,
+        }
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def handle_ui_diagnostics(request: web.Request) -> web.Response:
+    """Authenticated detailed diagnostics: current workspace readiness.
+
+    Owner-only and verified-identity-only: the local bypass is not a
+    verified identity, so it does not unlock this surface even though
+    it carries the owner role elsewhere. Unlike /healthz, the
+    workspace component here is probed at request time
+    (``scope == "current"``) alongside the startup fact, so a backend
+    lost after startup is visible. Only stable codes leave the
+    process: no paths, messages, argv, env, principal ids or emails.
+    A probe that is absent, fails or times out is ``unknown``, never
+    a silent ok.
+    """
+    identity = _request_identity(request)
+    if identity is None:
+        return error_response(
+            status=401,
+            message="Unauthorized.",
+            error_type="invalid_request_error",
+            code="unauthorized",
+        )
+    owner_error = _require_owner(request)
+    if owner_error is not None:
+        return owner_error
+    if identity.auth_method == "local":
+        return error_response(
+            status=403,
+            message="Verified identity required.",
+            error_type="invalid_request_error",
+            code="verified_identity_required",
+        )
+    dist_path: Path = request.app["ui_dist_path"]
+    ui_built = (dist_path / "index.html").is_file()
+    startup = _public_workspace_execution(request.app.get("workspace_execution_startup"))
+    current = await _current_workspace_execution(request)
+    degraded = not ui_built or current["state"] in {"unavailable", "unknown"}
+    response = json_response(
+        {
+            "status": "degraded" if degraded else "ok",
+            "version": VERSION,
+            "build_sha": _public_build_sha(),
+            "ui_built": ui_built,
+            "checks": {
+                "ui": "ok" if ui_built else "unavailable",
+                "workspace_execution": current["state"],
+            },
+            "workspace_execution": {
+                "startup": startup,
+                "current": current,
+            },
+            "auth": {"role": identity.role, "method": identity.auth_method},
         }
     )
     response.headers["Cache-Control"] = "no-store"

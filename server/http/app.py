@@ -4,6 +4,9 @@ import asyncio
 import importlib
 import logging
 import os
+import subprocess
+import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -229,6 +232,69 @@ def create_app(
     else:
         workspace_startup = {"state": "not_configured"}
     app["workspace_execution_startup"] = workspace_startup
+
+    # E08 authenticated diagnostics: current workspace readiness probe.
+    # /healthz reports only the startup fact; this probe re-qualifies
+    # the backend at request time for the owner-only diagnostics
+    # surface. Single-flight with a short cache so repeated requests
+    # cannot stampede the engine; only stable codes are returned.
+    _probe_lock = threading.Lock()
+    _probe_cache_at = 0.0
+    _probe_cache_result: dict[str, str] | None = None
+    _probe_state_root = (
+        Path(computer_config.rootless_state_root)
+        if computer_config.rootless_state_root is not None
+        else None
+    )
+    _probe_image_ok = computer_config.container_image == QUALIFIED_PYTHON_IMAGE
+    _probe_staging_pool = staging_pool
+
+    def _workspace_execution_probe() -> dict[str, str]:
+        nonlocal _probe_cache_at, _probe_cache_result
+        if _probe_state_root is None:
+            return {"state": "not_configured"}
+        with _probe_lock:
+            if _probe_cache_result is not None and time.monotonic() - _probe_cache_at < 10.0:
+                return dict(_probe_cache_result)
+            result = _run_workspace_execution_probe()
+            _probe_cache_at = time.monotonic()
+            _probe_cache_result = result
+            return dict(result)
+
+    def _run_workspace_execution_probe() -> dict[str, str]:
+        if _probe_state_root is None:
+            return {"state": "not_configured"}
+        if not _probe_image_ok:
+            return {
+                "state": "unavailable",
+                "step": "profile_qualification",
+                "reason_code": "sandbox_execution_unavailable",
+            }
+        try:
+            RootlessPodmanProfile.qualify(_probe_state_root)
+        except (WorkspaceUnavailable, OSError, subprocess.SubprocessError):
+            return {
+                "state": "unavailable",
+                "step": "profile_qualification",
+                "reason_code": "sandbox_execution_unavailable",
+            }
+        if _probe_staging_pool is None:
+            return {
+                "state": "unavailable",
+                "step": "staging_pool_open",
+                "reason_code": "sandbox_execution_unavailable",
+            }
+        try:
+            _probe_staging_pool.check_current()
+        except (WorkspaceUnavailable, OSError, subprocess.SubprocessError):
+            return {
+                "state": "unavailable",
+                "step": "staging_pool_check",
+                "reason_code": "sandbox_execution_unavailable",
+            }
+        return {"state": "available"}
+
+    app["workspace_execution_probe"] = _workspace_execution_probe
 
     def _workspace_root_policy(principal_id: str, selected: str | None) -> str | None:
         if workspace_pool is None:

@@ -213,8 +213,16 @@ lane — один principal на токен (api и admin — разные princ
 startup-факт — `unknown`, а не молчаливый ok); `checks` отдаёт состояние компонентов; workspace-компонента — только стартовая квалификация (`workspace_execution.scope=startup` в payload), текущая готовность backend не заявляется и на публичный запрос не перепроверяется;
 наружу — только стабильные коды (enum state, machine-code step/reason_code, hex-only
 `build_sha`), `Cache-Control: no-store`. Claim `deployment.health_readiness` (partial):
-version/build_sha остаются публичными для operator smoke, аутентифицированной детальной
-диагностики, метрик и log-контракта пока нет.
+version/build_sha остаются публичными для operator smoke; метрик и log-контракта пока нет.
+
+**Второй срез.** Аутентифицированная детальная диагностика `GET /ui/api/diagnostics`:
+только owner с проверенной identity (Cloudflare Access или browser cookie; local bypass —
+не проверенная identity и поверхность не открывает, Bearer automation lane не подходит,
+member получает 403). Workspace-компонента перепроверяется на запрос (`scope=current`:
+повторная квалификация профиля + `check_current` staging pool, single-flight и короткий
+кэш) рядом со стартовым фактом, поэтому потеря backend после старта видна; отсутствующий/
+упавший/таймаутнувший probe — `unknown`, не молчаливый ok. Наружу — только стабильные
+коды, без путей, сообщений, principal id и email; `Cache-Control: no-store`.
 
 ### Поддержание E02
 
