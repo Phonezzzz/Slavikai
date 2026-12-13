@@ -3937,7 +3937,13 @@ def test_backend_spawn_does_not_block_stop_run(
     stopped = service.stop_run("owner", "run-9")
     elapsed = time.monotonic() - started_t
     assert elapsed < 2.0
-    assert stopped is None  # no backend published yet
+    # DOT P1 2026-12-13 (#358): a pending spawn is an unconfirmed
+    # settlement — STOP must not answer None (the daemon reads None
+    # as stopped: true) while the launch has not settled.
+    assert stopped == {
+        "run_id": "run-9",
+        "desktop": {"stopped": False, "unconfirmed": True},
+    }
     release.set()
     thread.join(timeout=10.0)
     assert not thread.is_alive()
@@ -3948,6 +3954,9 @@ def test_backend_spawn_does_not_block_stop_run(
     assert error.code == "run_stopped"
     assert fake.stopped is True
     assert fake.spawn_count == 1
+    # The spawn settled and its backend was stopped confirmed: a
+    # repeat STOP now finds nothing alive or launching.
+    assert service.stop_run("owner", "run-9") is None
 
 
 def test_concurrent_same_run_spawn_publishes_one_backend(

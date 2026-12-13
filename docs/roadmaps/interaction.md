@@ -75,7 +75,7 @@ daemon effect `desktop_unconfirmed`). Retained unconfirmed считаются в
 victim останавливается до admission, неподтверждённый victim держит слот, control
 того же run отказывает typed `desktop_stop_unconfirmed`. Тот же класс закрыт в
 `_mark_run_stopped`, unpublished-spawn, doctor/recovery transient и shutdown.
-Process: non-final запись и mark переживают TTL (доказано тестом), typed
+STOP при pending spawn того же run — unconfirmed до settlement (DOT P1 по #358). Process: non-final запись и mark переживают TTL (доказано тестом), typed
 `unconfirmed` добавлен. Chat cancel идемпотентен после settlement (bounded
 retention в registry). Claim — `runtime.desktop.stop_ttl` (partial).
 

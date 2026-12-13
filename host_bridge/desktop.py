@@ -2246,8 +2246,13 @@ class HostDesktopService:
         stopped-run mark (the admission point that blocks new
         commands) is set unconditionally on every STOP, scoped to
         ``(principal_id, run_id)``, whether or not the kill is
-        confirmed. ``None`` means no live backend and no retained
-        unconfirmed kill — nothing known alive to stop.
+        confirmed. ``None`` means no live backend, no retained
+        unconfirmed kill and no pending spawn of this run — nothing
+        known alive or still launching to stop. A pending spawn is
+        an unconfirmed settlement (DOT P1 2026-12-13 on #358): the
+        mark refuses its control publish, but until the spawn
+        settles (and its backend is stopped/confirmed) STOP must not
+        claim stopped — the daemon would read ``None`` as success.
         """
         run_key = (principal_id, run_id)
         with self._lock:
@@ -2264,8 +2269,14 @@ class HostDesktopService:
             self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
             if backend is not None:
                 self._register_stopping_locked(run_key, backend)
+            pending_spawn = self._pending_spawns.get(run_key, 0) > 0
             entry = self._stopping_backends.get(run_key)
             if entry is None:
+                if pending_spawn:
+                    return {
+                        "run_id": run_id,
+                        "desktop": {"stopped": False, "unconfirmed": True},
+                    }
                 return None
             targets = list(entry.backends)
             join_inflight = backend is None and entry.in_flight > 0
@@ -2288,7 +2299,10 @@ class HostDesktopService:
         results = [self._stop_one(run_key, target) for target in targets]
         with self._lock:
             retained = run_key in self._stopping_backends
-        stopped = all(results) and not retained
+        # A spawn pending at STOP time may still publish a read
+        # backend after the retained trees confirm: settlement is
+        # unconfirmed until a repeat STOP sees it settled.
+        stopped = all(results) and not retained and not pending_spawn
         return {
             "run_id": run_id,
             "desktop": {"stopped": stopped, "unconfirmed": not stopped},
