@@ -1236,6 +1236,15 @@ describe('mode snapshot resync', () => {
     });
     await waitFor(() => expect(h.result.current.modeTransitions).toBeNull());
     expect(h.result.current.autoState?.run_id).toBe('run-1');
+    // Deferred reconciliation is bounded per episode: after three
+    // deferred attempts the GET series stops instead of polling
+    // forever against a snapshot that never reconciles.
+    const stateFetches = () => h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length;
+    await waitFor(() => expect(stateFetches()).toBeGreaterThan(10), { timeout: 6000 });
+    const settled = stateFetches();
+    await new Promise((resolve) => { setTimeout(resolve, 1600); });
+    expect(stateFetches()).toBe(settled);
     emit('session.workflow', {
       mode: 'auto', active_plan: null, active_task: null,
       auto_state: { run_id: 'run-1', status: 'running', goal: 'goal', started_at: '', updated_at: '' },
@@ -1243,7 +1252,7 @@ describe('mode snapshot resync', () => {
       mode_transitions: transitionsFor('auto', 'act'),
     });
     expect(h.result.current.modeTransitions?.targets.desktop.allowed).toBe(false);
-  });
+  }, 15000);
 
   it('forwards mode_transitions from a decision.packet workflow', async () => {
     const h = createHarness();

@@ -666,16 +666,26 @@ export function useSessionTransport({
     // switches disabled until another event or a reload. A fresh
     // workflow pair or a newer resync cancels it; no parallel GETs.
     let deferredResyncTimer: ReturnType<typeof setTimeout> | null = null;
+    // Bounded per resync episode: a snapshot that never reconciles
+    // must not turn into an endless GET series. A fresh workflow
+    // pair, an explicit resync, or a consistent snapshot starts a
+    // new episode.
+    let deferredResyncAttempts = 0;
     const cancelDeferredResync = () => {
       if (deferredResyncTimer !== null) {
         clearTimeout(deferredResyncTimer);
         deferredResyncTimer = null;
       }
     };
+    const resetDeferredResync = () => {
+      cancelDeferredResync();
+      deferredResyncAttempts = 0;
+    };
     const scheduleDeferredResync = () => {
-      if (cancelled || deferredResyncTimer !== null) {
+      if (cancelled || deferredResyncTimer !== null || deferredResyncAttempts >= 3) {
         return;
       }
+      deferredResyncAttempts += 1;
       deferredResyncTimer = setTimeout(() => {
         deferredResyncTimer = null;
         if (!cancelled) {
@@ -738,6 +748,8 @@ export function useSessionTransport({
         onRuntimePayload(runtimePayload);
         if (transitionsUnsafe) {
           scheduleDeferredResync();
+        } else {
+          deferredResyncAttempts = 0;
         }
         return;
       }
@@ -897,7 +909,7 @@ export function useSessionTransport({
         decisionVersion += 1;
         if (payload.workflow && typeof payload.workflow === 'object') {
           workflowSnapshotVersion += 1;
-          cancelDeferredResync();
+          resetDeferredResync();
           recordObservedAuto(
             (payload.workflow as { auto_state?: unknown }).auto_state,
             (payload.workflow as { auto_state_revision?: unknown }).auto_state_revision,
@@ -927,7 +939,7 @@ export function useSessionTransport({
       }
       if (envelope.type === 'session.workflow') {
         workflowSnapshotVersion += 1;
-        cancelDeferredResync();
+        resetDeferredResync();
         recordObservedAuto(payload.auto_state, payload.auto_state_revision);
         onRuntimePayload(payload);
         return;
@@ -947,6 +959,7 @@ export function useSessionTransport({
           currentStreamIdRef.current = null;
           setChatStreamingState(null);
         }
+        deferredResyncAttempts = 0;
         void refreshWorkflowSnapshot();
         void refreshMessagesSnapshot();
         return;
