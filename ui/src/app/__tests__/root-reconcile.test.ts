@@ -1178,6 +1178,73 @@ describe('mode snapshot resync', () => {
     expect(h.result.current.modeTransitions?.targets.desktop.allowed).toBe(false);
   });
 
+  it('accepts a snapshot with a newer auto revision after a missed completion', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'auto', mode_transitions: transitionsFor('auto', 'ask'),
+    }));
+    emit('auto.progress', {
+      auto_state: { run_id: 'run-1', status: 'running', goal: 'goal', started_at: '', updated_at: '' },
+      auto_state_revision: 5,
+    });
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    // This tab missed the completion event; the snapshot revision
+    // proves it postdates the observed progress, so its permissions
+    // unblock the switches instead of being held back forever.
+    await act(async () => {
+      state.resolve(jsonResponse({
+        mode: 'auto', active_plan: null, active_task: null,
+        auto_state: { run_id: 'run-1', status: 'completed', goal: 'goal', started_at: '', updated_at: '' },
+        auto_state_revision: 6,
+        pending_decision: null, mode_transitions: transitionsFor('auto', 'desktop'),
+      }));
+      await state.promise;
+    });
+    expect(h.result.current.modeTransitions?.targets.desktop.allowed).toBe(true);
+    expect(h.result.current.autoState?.status).toBe('completed');
+  });
+
+  it('rejects a snapshot whose auto revision predates observed progress', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { emit } = connectTransportWithEvents(h);
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'auto', mode_transitions: transitionsFor('auto', 'ask'),
+    }));
+    emit('auto.progress', {
+      auto_state: { run_id: 'run-1', status: 'running', goal: 'goal', started_at: '', updated_at: '' },
+      auto_state_revision: 5,
+    });
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    await act(async () => {
+      state.resolve(jsonResponse({
+        mode: 'auto', active_plan: null, active_task: null, auto_state: null,
+        auto_state_revision: 4,
+        pending_decision: null, mode_transitions: transitionsFor('auto', 'desktop'),
+      }));
+      await state.promise;
+    });
+    await waitFor(() => expect(h.result.current.modeTransitions).toBeNull());
+    expect(h.result.current.autoState?.run_id).toBe('run-1');
+    emit('session.workflow', {
+      mode: 'auto', active_plan: null, active_task: null,
+      auto_state: { run_id: 'run-1', status: 'running', goal: 'goal', started_at: '', updated_at: '' },
+      auto_state_revision: 5,
+      mode_transitions: transitionsFor('auto', 'act'),
+    });
+    expect(h.result.current.modeTransitions?.targets.desktop.allowed).toBe(false);
+  });
+
   it('forwards mode_transitions from a decision.packet workflow', async () => {
     const h = createHarness();
     await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));

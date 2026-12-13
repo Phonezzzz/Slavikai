@@ -313,6 +313,11 @@ class _SessionState:
     active_plan: dict[str, JSONValue] | None = None
     active_task: dict[str, JSONValue] | None = None
     auto_state: dict[str, JSONValue] | None = None
+    # Comparable version of auto_state: bumped on every recorded change
+    # so a resync client can tell a snapshot that postdates the auto
+    # progress it observed (missed completion) from a late snapshot
+    # that predates it (stale permissions).
+    auto_state_revision: int = 0
     computer_events: list[dict[str, JSONValue]] = field(default_factory=list)
     created_at: str = field(default_factory=_utc_iso_now)
     updated_at: str = field(default_factory=_utc_iso_now)
@@ -333,6 +338,7 @@ def _workflow_payload(
     active_plan: dict[str, JSONValue] | None,
     active_task: dict[str, JSONValue] | None,
     auto_state: dict[str, JSONValue] | None,
+    auto_state_revision: int = 0,
 ) -> dict[str, JSONValue]:
     """Session workflow snapshot with its mode transitions contract.
 
@@ -346,6 +352,7 @@ def _workflow_payload(
         "active_plan": dict(active_plan) if active_plan is not None else None,
         "active_task": dict(active_task) if active_task is not None else None,
         "auto_state": dict(auto_state) if auto_state is not None else None,
+        "auto_state_revision": auto_state_revision,
         "mode_transitions": build_mode_transitions(
             current_mode=mode,
             active_plan=active_plan,
@@ -1327,6 +1334,7 @@ class UIHub:
                 active_plan=state.active_plan,
                 active_task=state.active_task,
                 auto_state=state.auto_state,
+                auto_state_revision=state.auto_state_revision,
             )
         return self._build_event("session.workflow", payload)
 
@@ -1369,6 +1377,7 @@ class UIHub:
                 "active_plan": dict(state.active_plan) if state.active_plan is not None else None,
                 "active_task": dict(state.active_task) if state.active_task is not None else None,
                 "auto_state": dict(state.auto_state) if state.auto_state is not None else None,
+                "auto_state_revision": state.auto_state_revision,
             }
 
     async def start_plan_task_if_possible(
@@ -1446,6 +1455,7 @@ class UIHub:
                         active_plan=state.active_plan,
                         active_task=state.active_task,
                         auto_state=state.auto_state,
+                        auto_state_revision=state.auto_state_revision,
                     )
                     subscribers = list(state.subscribers.values())
                     event = self._build_event("session.workflow", payload)
@@ -1458,6 +1468,7 @@ class UIHub:
                         active_plan=state.active_plan,
                         active_task=state.active_task,
                         auto_state=state.auto_state,
+                        auto_state_revision=state.auto_state_revision,
                     )
         if event is not None:
             self._publish_to_subscribers(subscribers, event)
@@ -1504,6 +1515,7 @@ class UIHub:
                 active_plan=next_state.active_plan,
                 active_task=next_state.active_task,
                 auto_state=next_state.auto_state,
+                auto_state_revision=next_state.auto_state_revision,
             )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
@@ -1578,6 +1590,7 @@ class UIHub:
                 active_plan=next_state.active_plan,
                 active_task=next_state.active_task,
                 auto_state=next_state.auto_state,
+                auto_state_revision=next_state.auto_state_revision,
             )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
@@ -1625,6 +1638,7 @@ class UIHub:
                 next_auto_state = normalize_auto_state(auto_state)
                 if state.auto_state != next_auto_state:
                     state.auto_state = next_auto_state
+                    state.auto_state_revision += 1
                     changed = True
             payload: dict[str, JSONValue] = _workflow_payload(
                 session_id,
@@ -1632,6 +1646,7 @@ class UIHub:
                 active_plan=state.active_plan,
                 active_task=state.active_task,
                 auto_state=state.auto_state,
+                auto_state_revision=state.auto_state_revision,
             )
             if not changed:
                 subscribers: list[_SubscriberState] = []
@@ -1890,7 +1905,10 @@ class UIHub:
                 if isinstance(payload, dict):
                     progress_state = normalize_auto_state(payload.get("auto_state"))
                     if progress_state is not None:
-                        state.auto_state = progress_state
+                        if state.auto_state != progress_state:
+                            state.auto_state = progress_state
+                            state.auto_state_revision += 1
+                        payload["auto_state_revision"] = state.auto_state_revision
             hydrated = self._ensure_event_fields(event)
             self._append_event_record_locked(state, hydrated)
             subscribers = list(state.subscribers.values())
@@ -1945,6 +1963,7 @@ class UIHub:
                         active_plan=active_plan,
                         active_task=active_task,
                         auto_state=next_state.auto_state,
+                        auto_state_revision=next_state.auto_state_revision,
                     ),
                 ),
             ]

@@ -622,6 +622,17 @@ export function useSessionTransport({
     let decisionVersion = 0;
     let workflowResyncVersion = 0;
     let observedAutoState: unknown = null;
+    // Comparable server version of the observed auto_state. A snapshot
+    // whose revision is at least the observed one postdates that
+    // progress (e.g. this tab missed the run completing) and may
+    // unblock the switches; a lower revision is a late snapshot that
+    // predates fresher progress and must not cancel it. Without
+    // revisions (older payloads) fall back to the active check.
+    let observedAutoRevision: number | null = null;
+    const recordObservedAuto = (autoState: unknown, revision: unknown) => {
+      observedAutoState = autoState ?? null;
+      observedAutoRevision = typeof revision === 'number' ? revision : null;
+    };
     const observedAutoRunActive = () => {
       const status = (observedAutoState as { status?: unknown } | null)?.status;
       return typeof status === 'string' && [
@@ -629,6 +640,12 @@ export function useSessionTransport({
       ].includes(status);
     };
     const transitionsPermitWhileAutoActive = (statePayload: unknown) => {
+      const snapshotRevision = (statePayload as {
+        auto_state_revision?: unknown;
+      }).auto_state_revision;
+      if (typeof snapshotRevision === 'number' && observedAutoRevision !== null) {
+        return snapshotRevision < observedAutoRevision;
+      }
       if (!observedAutoRunActive()) {
         return false;
       }
@@ -710,6 +727,10 @@ export function useSessionTransport({
         };
         if (!autoStateFresher && !transitionsUnsafe) {
           runtimePayload.auto_state = (statePayload as { auto_state?: unknown }).auto_state;
+          recordObservedAuto(
+            runtimePayload.auto_state,
+            (statePayload as { auto_state_revision?: unknown }).auto_state_revision,
+          );
         }
         if (capturedDecisionVersion === decisionVersion) {
           runtimePayload.decision = (statePayload as { pending_decision?: unknown }).pending_decision;
@@ -745,6 +766,7 @@ export function useSessionTransport({
         decision?: unknown;
         workflow?: unknown;
         auto_state?: unknown;
+        auto_state_revision?: unknown;
         call_id?: unknown;
         name?: unknown;
         result?: unknown;
@@ -876,7 +898,10 @@ export function useSessionTransport({
         if (payload.workflow && typeof payload.workflow === 'object') {
           workflowSnapshotVersion += 1;
           cancelDeferredResync();
-          observedAutoState = (payload.workflow as { auto_state?: unknown }).auto_state ?? null;
+          recordObservedAuto(
+            (payload.workflow as { auto_state?: unknown }).auto_state,
+            (payload.workflow as { auto_state_revision?: unknown }).auto_state_revision,
+          );
         }
         onRuntimePayload({
           decision: payload.decision,
@@ -903,13 +928,13 @@ export function useSessionTransport({
       if (envelope.type === 'session.workflow') {
         workflowSnapshotVersion += 1;
         cancelDeferredResync();
-        observedAutoState = payload.auto_state ?? null;
+        recordObservedAuto(payload.auto_state, payload.auto_state_revision);
         onRuntimePayload(payload);
         return;
       }
       if (envelope.type === 'auto.progress') {
         autoStateVersion += 1;
-        observedAutoState = payload.auto_state ?? null;
+        recordObservedAuto(payload.auto_state, payload.auto_state_revision);
         onRuntimePayload({ auto_state: payload.auto_state });
         return;
       }

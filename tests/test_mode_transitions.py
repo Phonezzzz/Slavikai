@@ -213,10 +213,29 @@ def test_auto_progress_updates_stored_auto_state_for_snapshots() -> None:
         workflow = await hub.get_session_workflow("S")
         assert workflow["auto_state"]["run_id"] == "run-1"
         assert workflow["auto_state"]["status"] == "running"
+        # Comparable version: progress bumped the revision, and both
+        # snapshot shapes carry it for resync freshness checks.
+        assert workflow["auto_state_revision"] == 1
 
         event = await hub.get_session_workflow_event("S")
+        assert event["payload"]["auto_state_revision"] == 1
         transitions = event["payload"]["mode_transitions"]
         assert transitions["targets"]["desktop"]["allowed"] is False
         assert transitions["targets"]["ask"]["allowed"] is False
+
+        # A later recorded completion bumps it again, so a client that
+        # missed the completion can accept the fresher snapshot.
+        await hub.set_session_workflow(
+            "S",
+            auto_state={
+                "run_id": "run-1",
+                "status": "completed",
+                "goal": "goal",
+                "started_at": "",
+                "updated_at": "",
+            },
+        )
+        workflow = await hub.get_session_workflow("S")
+        assert workflow["auto_state_revision"] == 2
 
     asyncio.run(scenario())
