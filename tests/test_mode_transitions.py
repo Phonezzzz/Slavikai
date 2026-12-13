@@ -305,3 +305,74 @@ def test_terminal_auto_progress_publishes_workflow_transitions() -> None:
         assert queue.qsize() == 0
 
     asyncio.run(scenario())
+
+
+def test_historical_progress_does_not_roll_back_final_auto_state() -> None:
+    """Accumulated progress after the final state stays historical.
+
+    The non-stream path records the final auto_state, then publishes
+    accumulated progress; an older progress must not roll the
+    snapshot back or earn an authoritative revision.
+    """
+    import asyncio
+
+    from server.ui_hub import UIHub
+
+    async def scenario() -> None:
+        hub = UIHub()
+        await hub.set_session_workflow("S", mode="auto")
+        final = {
+            "run_id": "run-1",
+            "status": "completed",
+            "goal": "goal",
+            "started_at": "2026-12-13T00:00:00+00:00",
+            "updated_at": "2026-12-13T00:05:00+00:00",
+        }
+        await hub.set_session_workflow("S", auto_state=final)
+        before = await hub.get_session_workflow("S")
+        assert before["auto_state_revision"] == 1
+        queue = await hub.subscribe("S")
+
+        await hub.publish(
+            "S",
+            {
+                "type": "auto.progress",
+                "payload": {
+                    "session_id": "S",
+                    "auto_state": {
+                        "run_id": "run-1",
+                        "status": "running",
+                        "goal": "goal",
+                        "started_at": "2026-12-13T00:00:00+00:00",
+                        "updated_at": "2026-12-13T00:01:00+00:00",
+                    },
+                },
+            },
+        )
+
+        after = await hub.get_session_workflow("S")
+        assert after["auto_state"]["status"] == "completed"
+        assert after["auto_state_revision"] == 1
+        events = [queue.get_nowait() for _ in range(queue.qsize())]
+        assert [event["type"] for event in events] == ["auto.progress"]
+        # Subscribers are not rolled back either, and the historical
+        # progress carries the authoritative revision, not a new one.
+        assert events[0]["payload"]["auto_state"]["status"] == "completed"
+        assert events[0]["payload"]["auto_state_revision"] == 1
+
+        # A stale setter likewise cannot roll the final state back.
+        await hub.set_session_workflow(
+            "S",
+            auto_state={
+                "run_id": "run-1",
+                "status": "running",
+                "goal": "goal",
+                "started_at": "2026-12-13T00:00:00+00:00",
+                "updated_at": "2026-12-13T00:02:00+00:00",
+            },
+        )
+        after = await hub.get_session_workflow("S")
+        assert after["auto_state"]["status"] == "completed"
+        assert after["auto_state_revision"] == 1
+
+    asyncio.run(scenario())

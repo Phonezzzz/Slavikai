@@ -362,6 +362,38 @@ def _workflow_payload(
     }
 
 
+def _auto_state_is_historical(
+    stored: dict[str, JSONValue] | None,
+    candidate: dict[str, JSONValue],
+) -> bool:
+    """True when candidate predates the stored auto_state.
+
+    Accumulated progress can be published after the final state was
+    already recorded (non-stream path); such historical progress must
+    not roll the snapshot back or earn a fresh revision. A terminal
+    stored state for the same run also outranks any active candidate,
+    and a strictly newer updated_at outranks an older candidate
+    across runs.
+    """
+    if stored is None:
+        return False
+    if stored.get("run_id") == candidate.get("run_id"):
+        if (
+            stored.get("status") in AUTO_RUN_TERMINAL_STATUSES
+            and candidate.get("status") not in AUTO_RUN_TERMINAL_STATUSES
+        ):
+            return True
+    stored_updated = stored.get("updated_at")
+    candidate_updated = candidate.get("updated_at")
+    return (
+        isinstance(stored_updated, str)
+        and isinstance(candidate_updated, str)
+        and bool(stored_updated)
+        and bool(candidate_updated)
+        and candidate_updated < stored_updated
+    )
+
+
 class UIHub:
     def __init__(
         self,
@@ -1636,6 +1668,10 @@ class UIHub:
                     changed = True
             if auto_state is not _UNSET:
                 next_auto_state = normalize_auto_state(auto_state)
+                if next_auto_state is not None and _auto_state_is_historical(
+                    state.auto_state, next_auto_state
+                ):
+                    next_auto_state = state.auto_state
                 if state.auto_state != next_auto_state:
                     state.auto_state = next_auto_state
                     state.auto_state_revision += 1
@@ -1905,7 +1941,18 @@ class UIHub:
                 if isinstance(payload, dict):
                     progress_state = normalize_auto_state(payload.get("auto_state"))
                     if progress_state is not None:
-                        if state.auto_state != progress_state:
+                        if _auto_state_is_historical(state.auto_state, progress_state):
+                            # Historical progress published after a
+                            # fresher state was recorded: keep the
+                            # snapshot and revision authoritative, and
+                            # deliver the stored state instead of
+                            # rolling subscribers back.
+                            payload["auto_state"] = (
+                                dict(state.auto_state)
+                                if state.auto_state is not None
+                                else progress_state
+                            )
+                        elif state.auto_state != progress_state:
                             state.auto_state = progress_state
                             state.auto_state_revision += 1
                             terminal_progress = (
