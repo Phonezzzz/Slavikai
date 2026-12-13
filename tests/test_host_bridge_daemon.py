@@ -1349,9 +1349,21 @@ def test_capabilities_listing_passes_request_token_to_availability(
 
 
 class _BlockingDesktop(_FakeDesktop):
-    """A desktop service whose handle waits for the request token to
-    be cancelled — the stand-in for a handler wedged in a check-free
-    zone (finding B's blocked stdin write, which never returns)."""
+    """A desktop service whose handle stays wedged until the test
+    releases it — the stand-in for a handler wedged in a check-free
+    zone (finding B's blocked stdin write, which never returns).
+
+    The hold is an Event the test releases in finally, NOT the token
+    deadline: a fake that returns success as soon as the token
+    expires races the daemon's join/is_alive check at the deadline
+    boundary, and under CI scheduling the worker can win that race
+    and answer success instead of request_timeout (DOT [FINDING]
+    2026-12-13 15:37 on #358 — six quality jobs, DID NOT RAISE).
+    """
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.release = threading.Event()
 
     def handle(
         self,
@@ -1368,8 +1380,7 @@ class _BlockingDesktop(_FakeDesktop):
         # The blocking call runs on the run backend with this token —
         # the backstop links the stop to it (residual of wave 15 F4).
         self.blocked_token = token
-        while not token.cancelled:
-            time.sleep(0.05)
+        self.release.wait(timeout=10.0)
         return dict(self.handle_result)
 
 
@@ -1392,10 +1403,13 @@ def test_desktop_timeout_stops_stuck_run(tmp_path: Path) -> None:
         desktop_service=desktop,  # type: ignore[arg-type]
         capability_deadlines={"host.desktop.click": 0.5},
     )
-    with pytest.raises(RequestTimeoutError):
-        daemon._dispatch_with_deadline(
-            _request("host.desktop.click", principal_id="owner", run_id="run-1")
-        )
+    try:
+        with pytest.raises(RequestTimeoutError):
+            daemon._dispatch_with_deadline(
+                _request("host.desktop.click", principal_id="owner", run_id="run-1")
+            )
+    finally:
+        desktop.release.set()
     assert desktop.stop_calls == [("owner", "run-1")]
 
 
@@ -1419,8 +1433,11 @@ def test_non_desktop_timeout_does_not_stop_run(tmp_path: Path) -> None:
         desktop_service=desktop,  # type: ignore[arg-type]
         capability_deadlines={"host.fs.read": 0.5},
     )
-    with pytest.raises(RequestTimeoutError):
-        daemon._dispatch_with_deadline(_request("host.fs.read"))
+    try:
+        with pytest.raises(RequestTimeoutError):
+            daemon._dispatch_with_deadline(_request("host.fs.read"))
+    finally:
+        parked.set()
     assert desktop.stop_calls == []
 
 
@@ -1441,10 +1458,13 @@ def test_health_timeout_does_not_stop_run(tmp_path: Path) -> None:
         desktop_service=desktop,  # type: ignore[arg-type]
         capability_deadlines={"host.desktop.health": 0.5},
     )
-    with pytest.raises(RequestTimeoutError):
-        daemon._dispatch_with_deadline(
-            _request("host.desktop.health", principal_id="owner", run_id="run-1")
-        )
+    try:
+        with pytest.raises(RequestTimeoutError):
+            daemon._dispatch_with_deadline(
+                _request("host.desktop.health", principal_id="owner", run_id="run-1")
+            )
+    finally:
+        desktop.release.set()
     assert desktop.stop_calls == []
     assert desktop.stop_stuck_calls == []
 
