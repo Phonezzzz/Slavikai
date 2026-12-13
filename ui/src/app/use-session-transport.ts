@@ -643,7 +643,31 @@ export function useSessionTransport({
         || (mode === 'auto'
           && (targets.ask?.allowed === true || targets.plan?.allowed === true));
     };
+    // One deferred, cancellable reconciliation per session: when a
+    // resync ends fail-closed (transitions held back), retry once
+    // progress has had a chance to quiet down instead of leaving the
+    // switches disabled until another event or a reload. A fresh
+    // workflow pair or a newer resync cancels it; no parallel GETs.
+    let deferredResyncTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancelDeferredResync = () => {
+      if (deferredResyncTimer !== null) {
+        clearTimeout(deferredResyncTimer);
+        deferredResyncTimer = null;
+      }
+    };
+    const scheduleDeferredResync = () => {
+      if (cancelled || deferredResyncTimer !== null) {
+        return;
+      }
+      deferredResyncTimer = setTimeout(() => {
+        deferredResyncTimer = null;
+        if (!cancelled) {
+          void refreshWorkflowSnapshot();
+        }
+      }, 1000);
+    };
     const refreshWorkflowSnapshot = async () => {
+      cancelDeferredResync();
       workflowResyncVersion += 1;
       const resyncVersion = workflowResyncVersion;
       for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -691,6 +715,9 @@ export function useSessionTransport({
           runtimePayload.decision = (statePayload as { pending_decision?: unknown }).pending_decision;
         }
         onRuntimePayload(runtimePayload);
+        if (transitionsUnsafe) {
+          scheduleDeferredResync();
+        }
         return;
       }
     };
@@ -848,6 +875,7 @@ export function useSessionTransport({
         decisionVersion += 1;
         if (payload.workflow && typeof payload.workflow === 'object') {
           workflowSnapshotVersion += 1;
+          cancelDeferredResync();
           observedAutoState = (payload.workflow as { auto_state?: unknown }).auto_state ?? null;
         }
         onRuntimePayload({
@@ -874,6 +902,7 @@ export function useSessionTransport({
       }
       if (envelope.type === 'session.workflow') {
         workflowSnapshotVersion += 1;
+        cancelDeferredResync();
         observedAutoState = payload.auto_state ?? null;
         onRuntimePayload(payload);
         return;
@@ -939,6 +968,7 @@ export function useSessionTransport({
     };
     return () => {
       cancelled = true;
+      cancelDeferredResync();
       if (initialLoadBoundaryRef.current !== null) {
         endSnapshotLoad(initialLoadBoundaryRef.current);
         initialLoadBoundaryRef.current = null;

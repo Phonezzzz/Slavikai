@@ -1047,6 +1047,26 @@ describe('mode snapshot resync', () => {
     expect(h.result.current.sessionMode).toBe('auto');
     expect(h.result.current.modeTransitions).toBeNull();
     expect(h.result.current.autoState?.run_id).toBe('run-2');
+    // One deferred reconciliation recovers a consistent snapshot after
+    // progress quiets down, without a reload or another SSE event.
+    const consistent = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', consistent);
+    const fetchesBefore = h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length;
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length)
+      .toBeGreaterThan(fetchesBefore), { timeout: 4000 });
+    await act(async () => {
+      consistent.resolve(jsonResponse({
+        mode: 'auto', active_plan: null, active_task: null,
+        auto_state: { run_id: 'run-2', status: 'coding', goal: 'goal', started_at: '', updated_at: '' },
+        pending_decision: null, mode_transitions: transitionsFor('auto', 'act'),
+      }));
+      await consistent.promise;
+    });
+    expect(h.result.current.modeTransitions?.currentMode).toBe('auto');
+    expect(h.result.current.modeTransitions?.targets.desktop.allowed).toBe(false);
+    expect(h.result.current.autoState?.run_id).toBe('run-2');
   });
 
   it('restores the mode pair when a decision-only packet lands during the resync GET', async () => {
@@ -1149,6 +1169,13 @@ describe('mode snapshot resync', () => {
     await waitFor(() => expect(h.result.current.modeTransitions).toBeNull());
     expect(h.result.current.sessionMode).toBe('auto');
     expect(h.result.current.autoState?.run_id).toBe('run-active');
+    // Fresh workflow pair cancels the deferred reconciliation.
+    emit('session.workflow', {
+      mode: 'auto', active_plan: null, active_task: null,
+      auto_state: { run_id: 'run-active', status: 'running', goal: 'goal', started_at: '', updated_at: '' },
+      mode_transitions: transitionsFor('auto', 'act'),
+    });
+    expect(h.result.current.modeTransitions?.targets.desktop.allowed).toBe(false);
   });
 
   it('forwards mode_transitions from a decision.packet workflow', async () => {
