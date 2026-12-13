@@ -2349,7 +2349,12 @@ def test_stop_unknown_run_is_empty_success(service: HostProcessService) -> None:
     duplicate)."""
     result = _stop(service, "run-never-existed", principal_id="p1")
     effect = result.pop("effect")
-    assert result == {"run_id": "run-never-existed", "processes": [], "all_final": True}
+    assert result == {
+        "run_id": "run-never-existed",
+        "processes": [],
+        "all_final": True,
+        "unconfirmed": False,
+    }
     assert effect["kind"] == "process.stop"
     assert effect["run_id"] == "run-never-existed"
     assert effect["processes"] == []
@@ -2966,6 +2971,54 @@ def test_stopped_run_mark_expires(
         service, "sleep", "req-mark-expired", principal_id="p1", run_id="run-A", args=["5"]
     )
     assert ok["state"] == "running"
+
+
+def test_unconfirmed_stop_mark_retained_past_ttl(
+    fs_service: HostFsService,
+    registry: RootsRegistry,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slice S: a non-final (unconfirmed) kill keeps its record and
+    its stopped mark past the mark TTL — expiry never manufactures
+    all_final: true and never re-admits the run. The typed
+    unconfirmed rides beside all_final in result and effect; a
+    repeat STOP re-probes the same record."""
+    monkeypatch.setattr(process_module, "STOP_WAIT_MAX_S", 0.05)
+    monkeypatch.setattr(process_module, "STOPPED_RUN_MARK_TTL_S", 0.3)
+    monkeypatch.setattr(process_module, "KILL_GRACE_S", 60.0)
+    spawner = FakeSpawner()
+    # The tree ignores SIGTERM: the kill stays unconfirmed (the
+    # reaper's kill_all is parked past the test by the grace patch).
+    spawner.signal_tree = lambda handle, sig, *, timeout_s=5.0: None  # type: ignore[method-assign]
+    svc = _service_with_spawner(fs_service, registry, tmp_path, spawner)
+    try:
+        result = _run_bound(
+            svc, "sleep", "req-stop-unconfirmed", principal_id="p1", run_id="run-A", args=["5"]
+        )
+        process_id = result["process_id"]
+        stopped = _stop(svc, "run-A", principal_id="p1")
+        assert stopped["all_final"] is False
+        assert stopped["unconfirmed"] is True
+        effect = stopped["effect"]
+        assert isinstance(effect, dict)
+        assert effect["unconfirmed"] is True
+        # Past the mark TTL the run is still refused: the non-final
+        # record pins the mark.
+        time.sleep(0.5)
+        with pytest.raises(ProcessError) as excinfo:
+            _run_bound(
+                svc, "sleep", "req-after-expiry", principal_id="p1", run_id="run-A", args=["5"]
+            )
+        assert excinfo.value.code == "run_stopped"
+        assert ("p1", "run-A") in svc._stopped_runs
+        # Repeat STOP re-probes the same record, still unconfirmed.
+        retry = _stop(svc, "run-A", principal_id="p1", request_id="stop-retry")
+        assert retry["all_final"] is False
+        assert retry["unconfirmed"] is True
+        assert [entry["process_id"] for entry in retry["processes"]] == [process_id]
+    finally:
+        svc.shutdown()
 
 
 def test_reap_orphans_removes_stale_scopes_and_run_dirs(

@@ -3497,7 +3497,7 @@ def test_stop_run_kills_backend_and_blocks_further_input(
     _call(service, "host.desktop.list_windows", {})
     assert fake.spawn_count >= 1
     stopped = service.stop_run("owner", "run-1")
-    assert stopped == {"run_id": "run-1", "desktop": {"stopped": True}}
+    assert stopped == {"run_id": "run-1", "desktop": {"stopped": True, "unconfirmed": False}}
     assert fake.stopped is True
     assert service.stop_run("owner", "run-1") is None
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
@@ -3576,8 +3576,8 @@ def test_repeat_stop_run_joins_inflight_stop(
         release.set()
     t1.join(timeout=5.0)
     t2.join(timeout=5.0)
-    assert first == [{"run_id": "run-1", "desktop": {"stopped": True}}]
-    assert second == [{"run_id": "run-1", "desktop": {"stopped": True}}]
+    assert first == [{"run_id": "run-1", "desktop": {"stopped": True, "unconfirmed": False}}]
+    assert second == [{"run_id": "run-1", "desktop": {"stopped": True, "unconfirmed": False}}]
     assert len(calls) == 1
     assert fake.stopped is True
 
@@ -3652,12 +3652,12 @@ def test_stop_run_unconfirmed_kill_does_not_claim_stopped(
     # the tree alive. stop_run must not report stopped: True for an
     # unconfirmed kill, while the stopped-run mark (blocking new
     # commands) still lands. On unfixed code this fails: stop_run
-    # returned {"stopped": True} for any normally-returning stop().
+    # returned {"stopped": True, "unconfirmed": False} for any normally-returning stop().
     _call(service, "host.desktop.list_windows", {})
     assert fake.spawn_count >= 1
     fake.stop_confirmed = False
     stopped = service.stop_run("owner", "run-1")
-    assert stopped == {"run_id": "run-1", "desktop": {"stopped": False}}
+    assert stopped == {"run_id": "run-1", "desktop": {"stopped": False, "unconfirmed": True}}
     assert fake.stop_calls == 1
     assert fake.stopped is True
     # The mark still blocks new commands: a control call is refused.
@@ -3686,14 +3686,14 @@ def test_repeat_stop_run_reprobes_unconfirmed_kill(
     fake.stop_confirmed = False
     assert service.stop_run("owner", "run-1") == {
         "run_id": "run-1",
-        "desktop": {"stopped": False},
+        "desktop": {"stopped": False, "unconfirmed": True},
     }
     assert fake.stop_calls == 1
     # The tree dies between the two STOPs; the repeat re-probes.
     fake.stop_confirmed = True
     assert service.stop_run("owner", "run-1") == {
         "run_id": "run-1",
-        "desktop": {"stopped": True},
+        "desktop": {"stopped": True, "unconfirmed": False},
     }
     assert fake.stop_calls == 2
     # A further STOP finds no backend and no unconfirmed entry: the
@@ -3712,7 +3712,7 @@ def test_shutdown_reprobes_unconfirmed_stop(service: HostDesktopService, fake: F
     fake.stop_confirmed = False
     assert service.stop_run("owner", "run-1") == {
         "run_id": "run-1",
-        "desktop": {"stopped": False},
+        "desktop": {"stopped": False, "unconfirmed": True},
     }
     assert fake.stop_calls == 1
     fake.stop_confirmed = True
@@ -3721,20 +3721,22 @@ def test_shutdown_reprobes_unconfirmed_stop(service: HostDesktopService, fake: F
     assert fake.stopped is True
 
 
-def test_unconfirmed_stop_entry_pruned_with_expired_mark(
+def test_unconfirmed_stop_entry_retained_past_expired_mark(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
-    # DOT [FINDING] P1 2026-12-07 21:21 (bounded retention): an
-    # unconfirmed kill's entry lives only as long as its stopped-run
-    # mark — it must not pin the mark (and itself) forever. Once the
-    # mark expires with no live backend, the entry is pruned with it.
-    # On unfixed code the entry was always popped in the finally, so
-    # this test fails at the first assert.
+    # STOP/TTL slice S (DOT P1 2026-12-13, TD variant B): REWRITTEN
+    # from test_unconfirmed_stop_entry_pruned_with_expired_mark, which
+    # encoded the defect — the unconfirmed entry was pruned with the
+    # expired mark, after which a repeat STOP answered the vacuous
+    # stopped: true and the run could spawn again. Expiry is
+    # retention, not proof of death: the entry and the mark survive
+    # it, a repeat STOP re-probes and stays unconfirmed, and new
+    # control input stays refused.
     _call(service, "host.desktop.list_windows", {})
     fake.stop_confirmed = False
     assert service.stop_run("owner", "run-1") == {
         "run_id": "run-1",
-        "desktop": {"stopped": False},
+        "desktop": {"stopped": False, "unconfirmed": True},
     }
     run_key = ("owner", "run-1")
     assert run_key in service._stopping_backends
@@ -3742,8 +3744,165 @@ def test_unconfirmed_stop_entry_pruned_with_expired_mark(
     # for another run (stop_run prunes first, under the lock).
     service._stopped_runs[run_key] = time.monotonic() - 1.0
     assert service.stop_run("owner", "run-2") is None
+    assert run_key in service._stopping_backends
+    assert run_key in service._stopped_runs
+    # The ban on new actions for the same run survives expiry.
+    with pytest.raises(DesktopError) as excinfo:
+        service._backend_for("owner", "run-1", for_control=True)
+    assert excinfo.value.code == "run_stopped"
+    # A repeat STOP after expiry re-probes; still unconfirmed, never
+    # the vacuous stopped: true.
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": False, "unconfirmed": True},
+    }
+    # Once the tree dies, the repeat STOP confirms and unregisters;
+    # the mark is refreshed by a full retention TTL from the
+    # confirmation, so confirmation past the original expiry does
+    # not instantly re-admit the stopped run.
+    fake.stop_confirmed = True
+    service._stopped_runs[run_key] = time.monotonic() - 1.0
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": True, "unconfirmed": False},
+    }
     assert run_key not in service._stopping_backends
-    assert run_key not in service._stopped_runs
+    assert service._stopped_runs[run_key] > time.monotonic() + 590.0
+
+
+def _distinct_service(
+    config: DesktopConfig,
+) -> tuple[HostDesktopService, list[FakeBackend]]:
+    created: list[FakeBackend] = []
+
+    def factory() -> FakeBackend:
+        backend = FakeBackend()
+        created.append(backend)
+        return backend
+
+    service = HostDesktopService(config, backend_factory=factory, effect_emitter=EffectEmitter())
+    return service, created
+
+
+def test_retained_unconfirmed_stops_bound_capacity_fail_closed(
+    config: DesktopConfig, wayland: None
+) -> None:
+    # Slice S bounded capacity: retained unconfirmed kills hold their
+    # MAX_LIVE_BACKENDS slots. At the cap, a new spawn is refused
+    # fail-closed (too_many_backends) instead of evicting a live
+    # risk; confirming one retained kill frees exactly one slot.
+    service, created = _distinct_service(config)
+    for i in range(MAX_LIVE_BACKENDS):
+        _call(service, "host.desktop.list_windows", {}, run_id=f"run-{i}")
+    for backend in created:
+        backend.stop_confirmed = False
+    for i in range(MAX_LIVE_BACKENDS):
+        stopped = service.stop_run("owner", f"run-{i}")
+        assert stopped is not None
+        assert stopped["desktop"] == {"stopped": False, "unconfirmed": True}
+    assert service._unconfirmed_stop_count() == MAX_LIVE_BACKENDS
+    assert (
+        _call_error(service, "host.desktop.list_windows", {}, run_id="run-new")
+        == "too_many_backends"
+    )
+    # Age every mark past expiry: retention must not free a slot.
+    for i in range(MAX_LIVE_BACKENDS):
+        service._stopped_runs[("owner", f"run-{i}")] = time.monotonic() - 1.0
+    assert (
+        _call_error(service, "host.desktop.list_windows", {}, run_id="run-new")
+        == "too_many_backends"
+    )
+    created[0].stop_confirmed = True
+    assert service.stop_run("owner", "run-0") == {
+        "run_id": "run-0",
+        "desktop": {"stopped": True, "unconfirmed": False},
+    }
+    _call(service, "host.desktop.list_windows", {}, run_id="run-new")
+    assert ("owner", "run-new") in service._backends
+
+
+def test_lru_eviction_unconfirmed_kill_retained_and_refuses_spawn(
+    config: DesktopConfig, wayland: None
+) -> None:
+    # Slice S: LRU eviction is not proof of death. When the evicted
+    # backend's kill is unconfirmed, it is retained, keeps its cap
+    # slot, and the spawn that eviction would have funded is refused
+    # fail-closed; the evicted run itself refuses new control input
+    # typed (desktop_stop_unconfirmed) until the tree confirms dead.
+    service, created = _distinct_service(config)
+    for i in range(MAX_LIVE_BACKENDS):
+        _call(service, "host.desktop.list_windows", {}, run_id=f"run-{i}")
+    now = time.monotonic()
+    for i in range(MAX_LIVE_BACKENDS):
+        service._backend_last_used[("owner", f"run-{i}")] = now - (
+            BACKEND_IDLE_TTL_S - i * 10 - 100
+        )
+    created[0].stop_confirmed = False
+    assert (
+        _call_error(service, "host.desktop.list_windows", {}, run_id="run-16")
+        == "too_many_backends"
+    )
+    assert ("owner", "run-0") in service._stopping_backends
+    assert ("owner", "run-16") not in service._backends
+    with pytest.raises(DesktopError) as excinfo:
+        service._backend_for("owner", "run-0", for_control=True)
+    assert excinfo.value.code == "desktop_stop_unconfirmed"
+    # The tree dies: the next control fetch re-probes, confirms, and
+    # spawns fresh.
+    created[0].stop_confirmed = True
+    backend = service._backend_for("owner", "run-0", for_control=True)
+    assert backend is created[-1]
+    assert ("owner", "run-0") not in service._stopping_backends
+
+
+def test_stop_run_scoped_to_principal(config: DesktopConfig, wayland: None) -> None:
+    # Slice S: STOP is scoped (principal_id, run_id) — another
+    # principal's STOP neither kills nor unblocks the owner's run,
+    # and the owner's unconfirmed kill stays retained under the
+    # owner's key only.
+    service, created = _distinct_service(config)
+    _call(service, "host.desktop.list_windows", {}, run_id="run-1")
+    created[0].stop_confirmed = False
+    # Foreign principal: no backend under that key, mark lands there.
+    assert service.stop_run("mallory", "run-1") is None
+    assert created[0].stop_calls == 0
+    assert ("owner", "run-1") in service._backends
+    # Owner STOP: unconfirmed, retained under the owner key.
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": False, "unconfirmed": True},
+    }
+    # Foreign repeat STOP does not re-probe or confirm the owner's kill.
+    created[0].stop_confirmed = True
+    assert service.stop_run("mallory", "run-1") is None
+    assert ("owner", "run-1") in service._stopping_backends
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": True, "unconfirmed": False},
+    }
+
+
+def test_mark_run_stopped_unconfirmed_kill_retained(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Slice S sweep: the internal _mark_run_stopped path (unverified
+    # window change) discarded the kill outcome — the same
+    # vacuous-stopped class as the TTL prune. An unconfirmed internal
+    # kill is retained and a repeat STOP re-probes it.
+    _call(service, "host.desktop.list_windows", {})
+    fake.stop_confirmed = False
+    service._mark_run_stopped("owner", "run-1")
+    assert ("owner", "run-1") in service._stopping_backends
+    service._stopped_runs[("owner", "run-1")] = time.monotonic() - 1.0
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": False, "unconfirmed": True},
+    }
+    fake.stop_confirmed = True
+    assert service.stop_run("owner", "run-1") == {
+        "run_id": "run-1",
+        "desktop": {"stopped": True, "unconfirmed": False},
+    }
 
 
 def test_backend_spawn_does_not_block_stop_run(
@@ -4894,7 +5053,7 @@ def test_daemon_process_stop_also_stops_desktop(daemon_bridge: Path, fake: FakeB
         daemon_bridge, "host.process.stop", run_id="run-9", params={"run_id": "run-9"}
     )
     assert stopped["run_id"] == "run-9"
-    assert stopped["desktop"] == {"stopped": True}
+    assert stopped["desktop"] == {"stopped": True, "unconfirmed": False}
     effect = stopped["effect"]
     assert isinstance(effect, dict)
     assert effect["kind"] == "process.stop"

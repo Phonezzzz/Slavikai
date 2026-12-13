@@ -765,12 +765,15 @@ class HostBridgeDaemon:
                     "run_id": target_run_id,
                     "processes": [],
                     "all_final": True,
+                    "unconfirmed": False,
                     "desktop_stopped": True,
+                    "desktop_unconfirmed": False,
                 },
             )
             projected_result: dict[str, object] = {
                 "run_id": target_run_id,
-                "desktop": {"stopped": True},
+                "unconfirmed": False,
+                "desktop": {"stopped": True, "unconfirmed": False},
                 "effect": projection,
             }
             if not self._effect_emitter.frame_fits(projected_result, request.request_id):
@@ -781,13 +784,19 @@ class HostBridgeDaemon:
                 )
             desktop_stop = self._desktop_service.stop_run(request.principal_id, target_run_id)
             if desktop_stop is None:
-                # No live backend — but stop_run still set the stopped
-                # mark before returning None, so the STOP is real: the
-                # run can no longer dispatch desktop input. The
-                # prepared projection already budgets the effect, so
-                # return it finalized instead of discarding the STOP
-                # as an unknown capability (Codex #213 wave 5, P1
-                # 4780801576).
+                # No live backend and no retained unconfirmed kill —
+                # but stop_run still set the stopped mark before
+                # returning None, so the STOP is real: the run can no
+                # longer dispatch desktop input. Slice S: None is
+                # only reachable when nothing is known alive (an
+                # unconfirmed kill is retained past the TTL and
+                # re-probed, never pruned into this vacuous answer),
+                # so stopped: True / unconfirmed: False is a
+                # confirmed statement here, not an expiry artifact.
+                # The prepared projection already budgets the effect,
+                # so return it finalized instead of discarding the
+                # STOP as an unknown capability (Codex #213 wave 5,
+                # P1 4780801576).
                 result = dict(projected_result)
                 result["effect"] = self._effect_emitter.finalize(projection)
                 return result
@@ -802,8 +811,18 @@ class HostBridgeDaemon:
             result = dict(desktop_stop)
             desktop = desktop_stop.get("desktop")
             stopped = isinstance(desktop, dict) and desktop.get("stopped") is True
+            # Typed unconfirmed (slice S): anything but a confirmed
+            # stop is unconfirmed, in the result and in the effect.
+            unconfirmed = not stopped
+            result["desktop"] = {"stopped": stopped, "unconfirmed": unconfirmed}
+            result["unconfirmed"] = unconfirmed
             result["effect"] = self._effect_emitter.finalize(
-                projection, fields={"desktop_stopped": stopped}
+                projection,
+                fields={
+                    "unconfirmed": unconfirmed,
+                    "desktop_stopped": stopped,
+                    "desktop_unconfirmed": unconfirmed,
+                },
             )
             return result
         if not self._process_service.is_available():
@@ -832,33 +851,52 @@ class HostBridgeDaemon:
                 # do not hardcode it — an unconfirmed desktop kill
                 # is stopped: False (the run is still blocked from
                 # dispatching input by the mark, but the CUL tree
-                # may be alive).
+                # may be alive). Slice S: typed unconfirmed rides
+                # beside it, and the top-level unconfirmed is the
+                # OR of the process and desktop outcomes.
                 desktop = desktop_stop.get("desktop")
                 stopped = isinstance(desktop, dict) and desktop.get("stopped") is True
-                result["desktop"] = {"stopped": stopped}
+                desktop_unconfirmed = not stopped
+                result["desktop"] = {
+                    "stopped": stopped,
+                    "unconfirmed": desktop_unconfirmed,
+                }
+                result["unconfirmed"] = result.get("unconfirmed") is True or desktop_unconfirmed
                 effect = result.get("effect")
                 if isinstance(effect, dict):
                     # The finalized effect already reserved far
-                    # more frame budget than this flag needs
+                    # more frame budget than these flags need
                     # (the process.stop projection budgets 64
                     # placeholder process entries), so annotating
                     # it cannot overflow the response frame.
                     effect["desktop_stopped"] = stopped
+                    effect["desktop_unconfirmed"] = desktop_unconfirmed
+                    effect["unconfirmed"] = result["unconfirmed"]
             else:
                 # Gemini #213 (daemon.py:848): a missing desktop
                 # annotation here is not "nothing to report" — the
                 # no-profiles branch answers the same situation with
                 # stopped: True, so this branch must annotate too.
                 # A clean None means stop_run found no live backend
-                # (the mark is set, the tree is dead); a raised
+                # and no retained unconfirmed kill (slice S: an
+                # unconfirmed kill is retained past the TTL, so None
+                # cannot be an expiry artifact; the mark is set and
+                # nothing is known alive); a raised
                 # stop_run leaves the kill unconfirmed, so stopped
                 # is False — the confirmed-death rule (DOT [FINDING]
                 # P1 2026-12-07 21:21) holds in both branches alike.
                 stopped = not stop_failed
-                result["desktop"] = {"stopped": stopped}
+                desktop_unconfirmed = not stopped
+                result["desktop"] = {
+                    "stopped": stopped,
+                    "unconfirmed": desktop_unconfirmed,
+                }
+                result["unconfirmed"] = result.get("unconfirmed") is True or desktop_unconfirmed
                 effect = result.get("effect")
                 if isinstance(effect, dict):
                     effect["desktop_stopped"] = stopped
+                    effect["desktop_unconfirmed"] = desktop_unconfirmed
+                    effect["unconfirmed"] = result["unconfirmed"]
         return result
 
     def _dispatch(self, request: BridgeRequest, token: CancelToken) -> dict[str, object]:

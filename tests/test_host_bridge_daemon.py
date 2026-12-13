@@ -909,7 +909,7 @@ def test_process_stop_no_profiles_desktop_stop_without_live_backend_carries_effe
     desktop = _FakeDesktop(live=False)
     daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
     result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
-    assert result["desktop"] == {"stopped": True}
+    assert result["desktop"] == {"stopped": True, "unconfirmed": False}
     assert desktop.stop_calls == [("owner", "run-1")]
     effect = result.get("effect")
     assert isinstance(effect, dict)
@@ -924,7 +924,7 @@ def test_process_stop_no_profiles_desktop_stop_carries_effect(tmp_path: Path) ->
     desktop = _FakeDesktop(live=True)
     daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
     result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
-    assert result["desktop"] == {"stopped": True}
+    assert result["desktop"] == {"stopped": True, "unconfirmed": False}
     assert desktop.stop_calls == [("owner", "run-1")]
     effect = result.get("effect")
     assert isinstance(effect, dict)
@@ -969,7 +969,7 @@ def test_process_stop_happy_path_stops_desktop_after_process_effect(
     desktop.calls = order
     result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
     assert order == ["process:host.process.stop", "desktop:stop_run"]
-    assert result["desktop"] == {"stopped": True}
+    assert result["desktop"] == {"stopped": True, "unconfirmed": False}
     effect = result.get("effect")
     assert isinstance(effect, dict)
     assert validate_effect_shape(effect) is None
@@ -988,12 +988,15 @@ def test_process_stop_no_profiles_unconfirmed_desktop_stop(tmp_path: Path) -> No
     desktop = _FakeDesktop(live=True, stop_stopped=False)
     daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
     result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
-    assert result["desktop"] == {"stopped": False}
+    assert result["desktop"] == {"stopped": False, "unconfirmed": True}
+    assert result["unconfirmed"] is True
     effect = result.get("effect")
     assert isinstance(effect, dict)
     assert validate_effect_shape(effect) is None
     assert effect["kind"] == "process.stop"
     assert effect.get("desktop_stopped") is False
+    assert effect.get("desktop_unconfirmed") is True
+    assert effect.get("unconfirmed") is True
 
 
 def test_process_stop_profiles_unconfirmed_desktop_stop(tmp_path: Path) -> None:
@@ -1004,12 +1007,15 @@ def test_process_stop_profiles_unconfirmed_desktop_stop(tmp_path: Path) -> None:
     desktop = _FakeDesktop(live=True, stop_stopped=False)
     daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
     result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
-    assert result["desktop"] == {"stopped": False}
+    assert result["desktop"] == {"stopped": False, "unconfirmed": True}
+    assert result["unconfirmed"] is True
     effect = result.get("effect")
     assert isinstance(effect, dict)
     assert validate_effect_shape(effect) is None
     assert effect["kind"] == "process.stop"
     assert effect.get("desktop_stopped") is False
+    assert effect.get("desktop_unconfirmed") is True
+    assert effect.get("unconfirmed") is True
 
 
 def test_process_stop_profiles_desktop_stop_without_live_backend_carries_effect(
@@ -1025,7 +1031,7 @@ def test_process_stop_profiles_desktop_stop_without_live_backend_carries_effect(
     desktop = _FakeDesktop(live=False)
     daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
     result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
-    assert result["desktop"] == {"stopped": True}
+    assert result["desktop"] == {"stopped": True, "unconfirmed": False}
     assert desktop.stop_calls == [("owner", "run-1")]
     effect = result.get("effect")
     assert isinstance(effect, dict)
@@ -1046,13 +1052,15 @@ def test_process_stop_profiles_desktop_stop_raising_reports_unconfirmed(
     desktop = _FakeDesktop(live=True, stop_error=RuntimeError("cul doctor died"))
     daemon = _stop_daemon(tmp_path, process=process, desktop=desktop)
     result = _dispatch(daemon, _request("host.process.stop", params={"run_id": "run-1"}))
-    assert result["desktop"] == {"stopped": False}
+    assert result["desktop"] == {"stopped": False, "unconfirmed": True}
     assert desktop.stop_calls == [("owner", "run-1")]
     effect = result.get("effect")
     assert isinstance(effect, dict)
     assert validate_effect_shape(effect) is None
     assert effect["kind"] == "process.stop"
     assert effect.get("desktop_stopped") is False
+    assert effect.get("desktop_unconfirmed") is True
+    assert effect.get("unconfirmed") is True
 
 
 def test_process_stop_no_profiles_no_desktop_service_is_unknown(

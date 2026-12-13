@@ -1,0 +1,55 @@
+# Seam: STOP/TTL — Interaction wiring -> Execution semantics
+
+**Контракт:** K-12 (Unified STOP). **Решение:** TD 2026-12-12, вариант B
+(600 s — idle/re-probe retention, не доказательство смерти).
+**Срез:** S, ветка `pr-interaction-stop-ttl-wiring`, база `60ad202d`.
+
+## Что Interaction закрыл (wiring, in-memory)
+
+- Desktop: неподтверждённый kill и stopped-mark удерживаются past TTL до
+  подтверждённого re-probe повторным STOP; expiry/eviction/reap не дают
+  `stopped: true` и не разрешают spawn остановленного run; результат typed
+  `stopped: false` + `unconfirmed: true`; retained unconfirmed считаются в
+  `MAX_LIVE_BACKENDS` (bounded capacity, fail-closed admission вместо
+  вытеснения живого риска); scope `(principal_id, run_id)`.
+- Process: non-final запись и mark переживают TTL; typed `unconfirmed`
+  рядом с `all_final`.
+- Daemon: `desktop_stopped`/`desktop_unconfirmed`/`unconfirmed` в результате
+  и effect обеих веток `host.process.stop`; vacuous `stopped: true` по expiry
+  недостижим (None только при отсутствии live backend и retained entry).
+- Chat cancel: идемпотентен после settlement (bounded retention).
+
+## Что нужно от Execution (семантика, не реализовано)
+
+1. **Durable terminal fence + unresolved kill.** In-memory retention среза S
+   не переживает рестарт daemon/server: после рестарта неподтверждённый kill
+   снова unknown, а не unconfirmed. Нужна durable запись
+   `(principal_id, run_id, target, state=unconfirmed|confirmed, evidence)`
+   (кандидат-хранилище — `TaskRunStore`/`run_state_*`, форма — Execution),
+   восстанавливаемая при старте: unconfirmed после рестарта остаётся
+   unconfirmed, запрет нового dispatch сохраняется, re-probe возможен.
+   Bounded capacity и fail-closed при переполнении — часть контракта.
+2. **Typed settlement run-STOP.** Единый результат STOP уровня Run:
+   `settled | unconfirmed` с per-target исходами (process/desktop/browser),
+   идемпотентный повторный STOP, outcome только из подтверждённого
+   settlement, не из TTL/таймаута/отсутствия записи.
+3. **Dispatch-fence ToolGateway.** Запрет нового dispatch после STOP до
+   cancel target на уровне ToolGateway (все инструменты, не только
+   desktop/process), scoped `(principal_id, run_id)`; Interaction target
+   adapters уже отказывают по своим mark/entry, но общего fence нет.
+4. **Server-side вызывающий `host.process.stop`** и проброс
+   `desktop_stopped`/`unconfirmed` в UI (K-10): сейчас вызывающего нет,
+   typed поля несут результат и effect, UI их не видит.
+5. **Plan cancel / decision-ветка chat cancel:** подтверждение settlement
+   вместо `cancelled: true` без него; идемпотентность повторного cancel
+   decision-ветки.
+
+## Acceptance для закрытия seam
+
+- Рестарт daemon/server при unconfirmed kill: повторный STOP отвечает
+  unconfirmed (не stopped), новый dispatch того же run отказывает typed.
+- Повторный STOP идемпотентен на уровне Run; чужой principal не
+  останавливает и не подтверждает чужой run.
+- Capacity durable fence bounded, переполнение — fail-closed отказ, не
+  вытеснение живого риска.
+- UI показывает unconfirmed как отдельное состояние, не как stopped.

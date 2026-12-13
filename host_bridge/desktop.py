@@ -227,7 +227,12 @@ REOBSERVE_BUDGET_S: Final[float] = 90.0
 REOBSERVE_POLL_S: Final[float] = 2.0
 # STOP kill discipline (T06): SIGTERM, then SIGKILL after this long.
 CUL_STOP_WAIT_S: Final[float] = 4.0
-# Stopped-run marks expire (same discipline as the process service).
+# Stopped-run mark retention (TD decision 2026-12-12, variant B):
+# 600 s is idle/re-probe retention, NOT proof of death. A mark whose
+# kill is CONFIRMED (or that never had a backend) expires after this
+# retention; a mark with an UNCONFIRMED kill is retained past it
+# until a re-probe confirms the tree dead — expiry alone never
+# yields stopped: true and never re-admits the run.
 STOPPED_RUN_MARK_TTL_S: Final[float] = 600.0
 # Doctor availability cache: a doctor run is a subprocess spawn; the
 # cached result is refreshed by health() and by probe().
@@ -271,6 +276,10 @@ _DOCTOR_RESERVATION_KEY: Final[tuple[str | None, str | None]] = ("__doctor_probe
 # slot, _record_cancelled_call spawned one CUL process per cancelled
 # call past the cap.
 _RECOVERY_RESERVATION_KEY: Final[tuple[str | None, str | None]] = ("__recovery_observe__", None)
+# Registry key for pre-spawn backends stopped by shutdown() before
+# they were ever published to a run (STOP/TTL slice S): an unconfirmed
+# kill is retained under this key like any other, never orphaned.
+_PRE_SPAWN_STOP_KEY: Final[tuple[str | None, str | None]] = ("__pre_spawn__", None)
 # Live-backend bound (Codex #213 wave 1, P1 4764730628): one CUL
 # process per live run, reaped after BACKEND_IDLE_TTL_S of inactivity
 # (a finished run backend goes idle and is reaped — this IS the
@@ -278,7 +287,10 @@ _RECOVERY_RESERVATION_KEY: Final[tuple[str | None, str | None]] = ("__recovery_o
 # (too_many_backends) and unreachable in single-user practice (16 runs
 # active within the grace). The grace exceeds CUL longest single
 # in-flight wait (the 120 s portal REQUEST_TIMEOUT), so an evicted
-# backend cannot be mid-consent-wait.
+# backend cannot be mid-consent-wait. Slice S: retained
+# in-flight/unconfirmed kills count against the same cap — a
+# possibly-live tree holds its slot until death is confirmed, so
+# retention is bounded without evicting a live risk.
 MAX_LIVE_BACKENDS: Final[int] = 16
 
 # list_windows bound (Codex #213 wave 3, P2 4765426228): the response must
@@ -1553,23 +1565,35 @@ def _bounded_str_page(
 
 
 class _StoppingBackend:
-    """One backend whose STOP is in flight (Greptile #213: STOP/shutdown race).
+    """Backends of one run whose kill is in flight or unconfirmed.
 
-    ``backend`` is the backend being stopped; ``done`` is set when its
-    stop() returns (or raises); ``stopped`` is True only when the kill
-    is CONFIRMED — the backend reported the process tree dead (DOT
-    [FINDING] P1 2026-12-07 21:21: a normal return of stop() is not
-    proof, the bounded kill can time out with the tree alive). A
-    repeat STOP joins ``done`` and re-probes an unconfirmed kill; a
-    confirmed kill unregisters the entry, an unconfirmed one keeps it
-    (bounded by the stopped-mark TTL) so shutdown() can re-probe it
-    instead of orphaning a possibly-live process.
+    ``backends`` holds every backend of the run whose tree death is
+    not yet CONFIRMED (a live read backend can be spawned after an
+    unconfirmed STOP, so one run can accumulate several); ``done``
+    is set while no stop() call for this entry is in flight;
+    ``stopped`` is True only when every kill is confirmed — the
+    backend reported the process tree dead (DOT [FINDING] P1
+    2026-12-07 21:21: a normal return of stop() is not proof, the
+    bounded kill can time out with the tree alive). A repeat STOP
+    joins ``done`` and re-probes an unconfirmed kill; a confirmed
+    kill unregisters that backend, an unconfirmed one keeps it
+    retained PAST the stopped-mark TTL (TD 2026-12-12 variant B:
+    600 s is retention, not proof of death) so a repeat STOP or
+    shutdown() can re-probe it instead of orphaning a possibly-live
+    process. Retained backends count against MAX_LIVE_BACKENDS, so
+    retention is bounded by fail-closed admission, never by
+    evicting a live risk.
     """
 
     def __init__(self, backend: DesktopBackend) -> None:
-        self.backend = backend
+        self.backends: list[DesktopBackend] = [backend]
         self.done = threading.Event()
-        self.stopped = False
+        self.done.set()
+        self.in_flight = 0
+
+    @property
+    def stopped(self) -> bool:
+        return not self.backends
 
 
 class _RunTxLockEntry:
@@ -1736,14 +1760,13 @@ class HostDesktopService:
         # of their own — they are already registered (_doctor_backend
         # / _recovery_backends) before spawning.
         self._pre_spawn_backends: set[DesktopBackend] = set()
-        # In-flight STOPs (Greptile #213: STOP/shutdown race):
-        # stop_run() popped the backend from _backends before
-        # backend.stop() returned, so a repeat STOP saw None and
-        # reported success while CUL was still alive, and shutdown()
-        # missed the backend entirely. A stopping backend stays
+        # In-flight/unconfirmed STOPs (Greptile #213: STOP/shutdown
+        # race; slice S): a backend popped from _backends stays
         # registered here — run_key -> _StoppingBackend — until its
-        # stop completes; a repeat STOP joins it and shutdown()
-        # waits for it.
+        # kill is CONFIRMED, past the stopped-mark TTL; a repeat STOP
+        # joins/re-probes it and shutdown() waits for it. Retained
+        # entries count against MAX_LIVE_BACKENDS (bounded capacity,
+        # fail-closed admission).
         self._stopping_backends: dict[tuple[str | None, str | None], _StoppingBackend] = {}
         # Cancelled-but-possibly-sent calls (U7 rev.2): the daemon
         # answers request_timeout and closes the connection before the
@@ -1772,6 +1795,102 @@ class HostDesktopService:
     def bind_effect_emitter(self, emitter: EffectEmitter | None) -> None:
         self._effect_emitter = emitter
 
+    # -- retained unconfirmed stops (STOP/TTL slice S) ------------------
+
+    def _backend_load_locked(self) -> int:
+        """Backends counting against MAX_LIVE_BACKENDS; caller holds the lock.
+
+        Live backends + pending spawn reservations + retained
+        in-flight/unconfirmed kills. A retained unconfirmed backend
+        is a possibly-live CUL tree, so it holds its slot until a
+        re-probe confirms death: admission fails closed
+        (too_many_backends) instead of evicting the live risk or
+        letting retention grow past the cap (TD 2026-12-12 variant
+        B, bounded capacity).
+        """
+        return (
+            len(self._backends)
+            + sum(self._pending_spawns.values())
+            + sum(len(entry.backends) for entry in self._stopping_backends.values())
+        )
+
+    def _register_stopping_locked(
+        self, run_key: tuple[str | None, str | None], backend: DesktopBackend
+    ) -> _StoppingBackend:
+        """Track ``backend`` as stopping/unconfirmed for ``run_key``.
+
+        Caller holds the lock. Registration happens BEFORE the lock
+        is released for stop(), so a concurrent STOP/shutdown/admission
+        always sees the possibly-live tree. Merges into the run's
+        existing entry (a read backend spawned after an unconfirmed
+        STOP is a second tree of the same run, not a replacement).
+        """
+        entry = self._stopping_backends.get(run_key)
+        if entry is None:
+            entry = _StoppingBackend(backend)
+            self._stopping_backends[run_key] = entry
+        elif all(existing is not backend for existing in entry.backends):
+            entry.backends.append(backend)
+        return entry
+
+    def _stop_one(self, run_key: tuple[str | None, str | None], backend: DesktopBackend) -> bool:
+        """Stop (or re-probe) one backend; retain it while unconfirmed.
+
+        True only when the tree death is CONFIRMED. A raise from
+        stop() is an unconfirmed kill, never a success and never
+        propagated as one: the backend stays registered so a repeat
+        STOP/shutdown re-probes it. When the last retained backend
+        of a stopped run confirms, the stopped mark is refreshed by
+        a full retention TTL from the confirmation — confirmation
+        after the original expiry must not instantly re-admit the
+        stopped run.
+        """
+        with self._lock:
+            entry = self._register_stopping_locked(run_key, backend)
+            entry.in_flight += 1
+            entry.done.clear()
+        confirmed = False
+        try:
+            confirmed = backend.stop() is True
+        except Exception:  # noqa: BLE001 - a failed stop is unconfirmed
+            confirmed = False
+        finally:
+            with self._lock:
+                if confirmed:
+                    entry.backends = [b for b in entry.backends if b is not backend]
+                entry.in_flight -= 1
+                if entry.in_flight <= 0:
+                    entry.in_flight = 0
+                    entry.done.set()
+                if not entry.backends and self._stopping_backends.get(run_key) is entry:
+                    del self._stopping_backends[run_key]
+                    if run_key in self._stopped_runs:
+                        self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
+        return confirmed
+
+    def _reprobe_transient_stops(self) -> None:
+        """Re-probe retained doctor/recovery/pre-spawn kills (slice S).
+
+        Transient entries have no run STOP to re-probe them, so
+        admission paths call this before refusing on the cap: a tree
+        that died since frees its slot, a still-live one keeps it
+        (fail-closed). The cul re-probe is read-only and bounded.
+        """
+        with self._lock:
+            targets = [
+                (key, backend)
+                for key in (
+                    _DOCTOR_RESERVATION_KEY,
+                    _RECOVERY_RESERVATION_KEY,
+                    _PRE_SPAWN_STOP_KEY,
+                )
+                for backend in (
+                    self._stopping_backends[key].backends if key in self._stopping_backends else []
+                )
+            ]
+        for key, backend in targets:
+            self._stop_one(key, backend)
+
     def _backend_for(
         self,
         principal_id: str | None,
@@ -1783,164 +1902,178 @@ class HostDesktopService:
         """The run's CUL backend; spawn a fresh process on first use.
 
         A stopped run never gets a new backend FOR CONTROL (Codex #213
-        wave 2, P1 4764782001). The spawn itself runs OUTSIDE the lock
-        (Codex #213 wave 3, P1 4765426205): holding it during spawn (up
-        to 30 s) blocked stop_run/_mark_run_stopped and made the 5 s
-        host.process.stop time out. The protocol is reserve → spawn →
-        publish: the slot is reserved under the lock (the stopped check
-        and the live-backend cap count reservations), the process is
-        spawned with no lock held, and at publish the stopped state is
-        re-checked atomically — a STOP that landed mid-spawn refuses
-        the fresh backend instead of publishing it. The spawn carries
-        the request's CancelToken (Codex #213 wave 13, P2 4791390036):
-        a spawn used to wait a fresh 30 s beside the request deadline,
-        so a request whose deadline already fired still forked a CUL
-        process and handshook while the daemon had answered
-        request_timeout — the token is passed through from every
-        call site that has one, and spawn() refuses a cancelled
-        token before the exec. A concurrent spawn
-        for the same run publishes exactly one backend; the duplicate
-        is stopped. Read paths (observe/list_windows/screenshot) keep
-        working on a stopped run — they can only read, and the
-        coordinator reads the final state through them; control is gated
-        separately by _pre_dispatch's stopped check before any backend use.
-        Live backends are bounded
-        (Codex #213 wave 1, P1 4764730628): idle backends are reaped,
-        and the LRU idle backend is evicted past the cap. Reaped backends
-        are stopped after the lock is released (same discipline as
-        stop_run/shutdown: never stop a subprocess while holding it).
+        wave 2, P1 4764782001), and neither does a run whose previous
+        backend kill is still UNCONFIRMED (STOP/TTL slice S: expiry,
+        idle reap and LRU eviction are retention, not proof of death —
+        the fetch re-probes the retained tree once and refuses typed
+        ``desktop_stop_unconfirmed`` while it may still be alive).
+        Reads keep working on a stopped/unconfirmed run (final-state
+        observation). The spawn itself runs OUTSIDE the lock (Codex
+        #213 wave 3, P1 4765426205): reserve -> spawn -> publish, with
+        the stopped/unconfirmed state re-checked atomically at publish
+        — a STOP that landed mid-spawn refuses the fresh backend
+        instead of publishing it. The spawn carries the request's
+        CancelToken (wave 13, P2 4791390036). A concurrent spawn for
+        the same run publishes exactly one backend; the duplicate is
+        stopped (and retained while its kill is unconfirmed).
+
+        Live backends are bounded (wave 1, P1 4764730628): idle
+        backends are reaped and the LRU idle backend is evicted past
+        the cap. Victims are stopped BEFORE the admission decision
+        that their slot would fund (never while holding the lock):
+        a confirmed victim frees its slot, an unconfirmed one keeps
+        it as a retained entry and admission fails closed with
+        too_many_backends instead of evicting the live risk.
         """
         run_key = (principal_id, run_id)
-        victims: list[DesktopBackend] = []
         spawned: DesktopBackend | None = None
         published: DesktopBackend | None = None
         spawn_reserved = False
+        eviction_attempted = False
+        reprobed_own = False
+        reprobed_transient = False
         try:
-            # Phase 1 — reserve the slot under the lock (fast; no spawn).
-            with self._lock:
-                # Codex #213 wave 6, P2 4781425017: the control gate
-                # lives HERE, at the fetch, not only at spawn. Read
-                # fetches spawn through the read env (no Wayland
-                # refusal — AT-SPI reads work from SSH), so a live
-                # read-spawned backend for this run exists in a
-                # non-Wayland session; a control fetch must never be
-                # handed it. Refuse before the existing-backend return
-                # and before any spawn — desktop_unavailable, the same
-                # code the gated spawn used to raise.
-                if for_control and os.environ.get("XDG_SESSION_TYPE") != "wayland":
-                    raise DesktopError(
-                        "desktop_unavailable",
-                        "desktop.control is unavailable: the daemon is not in a "
-                        f"Wayland session (XDG_SESSION_TYPE="
-                        f"{os.environ.get('XDG_SESSION_TYPE')!r}); "
-                        "run the daemon as a service to offer desktop control",
-                    )
-                # Codex #213 wave 5, P1 4780801540: a closed service
-                # publishes no new backend — a spawn racing shutdown
-                # must not hand a live backend to a caller after the
-                # service was closed.
-                if self._closed:
-                    raise DesktopError(
-                        "desktop_unavailable",
-                        "desktop service is shut down; no new backend is started",
-                    )
-                backend = self._backends.get(run_key)
-                if backend is not None:
-                    # Codex #213 wave 4, P1 4780436823: a read-spawn that
-                    # publishes AFTER the stop mark leaves a live backend
-                    # here (the read publish path has no stopped re-check
-                    # by design). The early return handed it to a control
-                    # fetch without any stopped check — input could be
-                    # sent after a completed STOP. A control fetch refuses
-                    # a stopped run even when a backend already exists;
-                    # reads keep working on it (final-state observation).
+            # Phase 1 — admission under the lock, stopping reap/evict
+            # victims outside it and re-checking (each iteration
+            # removes at least one backend from _backends, evicts at
+            # most once, and re-probes the run's own retained entry at
+            # most once, so the loop is bounded).
+            while True:
+                victims: list[tuple[tuple[str | None, str | None], DesktopBackend]] = []
+                with self._lock:
+                    # Codex #213 wave 6, P2 4781425017: the control
+                    # gate lives HERE, at the fetch — a live
+                    # read-spawned backend must never be handed to a
+                    # control fetch in a non-Wayland session.
+                    if for_control and os.environ.get("XDG_SESSION_TYPE") != "wayland":
+                        raise DesktopError(
+                            "desktop_unavailable",
+                            "desktop.control is unavailable: the daemon is not in a "
+                            f"Wayland session (XDG_SESSION_TYPE="
+                            f"{os.environ.get('XDG_SESSION_TYPE')!r}); "
+                            "run the daemon as a service to offer desktop control",
+                        )
+                    # Codex #213 wave 5, P1 4780801540: a closed
+                    # service publishes no new backend.
+                    if self._closed:
+                        raise DesktopError(
+                            "desktop_unavailable",
+                            "desktop service is shut down; no new backend is started",
+                        )
+                    # Wave 4, P1 4780436823 + slice S: a control fetch
+                    # refuses a stopped run even when a backend exists
+                    # (a read publish after the mark), and the mark
+                    # does not expire while its kill is unconfirmed.
                     if for_control and self._is_run_stopped_locked(run_key):
                         raise DesktopError(
                             "run_stopped",
                             f"run {run_id!r} is stopped; no further desktop input is accepted",
                         )
-                    # Codex #213 wave 12, P2 4790338042: a cached backend
-                    # whose CUL tree was killed (a read timeout in
-                    # _call()) is terminal — spawn() refuses it and
-                    # _ensure_live() answers run_stopped for every call
-                    # — but the object stayed in _backends, wedging every
-                    # later read of the run AND refreshing
-                    # _backend_last_used on each refused fetch, so idle
-                    # reap / LRU eviction never fired. Drop it (and its
-                    # last-used entry) and fall through to the spawn
-                    # path: reads always get a fresh backend; control
-                    # only when the run is not stopped (the check above
-                    # and the Phase-3 publish re-check still refuse a
-                    # stopped run first). Race note: a backend can die
-                    # between this check and the call (an in-flight
-                    # _call timing out on another thread for the same
-                    # run) — the check closes the steady-state wedge,
-                    # not the concurrent case; the next fetch drops it.
-                    if backend.stopped:
-                        del self._backends[run_key]
-                        self._backend_last_used.pop(run_key, None)
-                        # DOT [FINDING] 2026-12-03 22:05 (P1): dropping
-                        # the last run-bound resource of a stopped run
-                        # without refreshing its STOP-mark breaks the
-                        # retention deadline the reap/evict paths keep
-                        # (wave 10, P1 4786068858) — if the replacement
-                        # spawn fails, the mark would expire on its
-                        # original deadline and stop blocking input.
-                        # Same rule, under the same lock: refresh the
-                        # EXISTING mark by a full TTL, at drop time (so
-                        # the ban survives even a failed replacement).
-                        # Only an existing mark — a stopped backend of a
-                        # run that was never stopped creates none (a
-                        # read timeout must not ban a live run).
-                        if run_key in self._stopped_runs:
-                            self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
+                    entry = self._stopping_backends.get(run_key)
+                    if for_control and entry is not None and entry.backends:
+                        # The run is not marked stopped (idle reap /
+                        # LRU eviction / internal kill), but a previous
+                        # tree may still be alive: re-probe it once,
+                        # then refuse typed while unconfirmed — new
+                        # input is never dispatched beside a
+                        # possibly-live tree of the same run.
+                        if reprobed_own:
+                            raise DesktopError(
+                                "desktop_stop_unconfirmed",
+                                f"run {run_id!r}: the previous desktop backend "
+                                "stop is unconfirmed; no further desktop input "
+                                "is accepted until its death is confirmed",
+                            )
+                        reprobed_own = True
+                        victims = [(run_key, backend) for backend in entry.backends]
                     else:
-                        self._backend_last_used[run_key] = time.monotonic()
-                        return backend
-                if for_control and self._is_run_stopped_locked(run_key):
-                    raise DesktopError(
-                        "run_stopped",
-                        f"run {run_id!r} is stopped; no further desktop input is accepted",
-                    )
-                victims.extend(self._reap_idle_backends_locked())
-                pending = sum(self._pending_spawns.values())
-                if len(self._backends) + pending >= MAX_LIVE_BACKENDS:
-                    victim = self._evict_lru_backend_locked()
-                    if victim is not None:
-                        victims.append(victim)
-                if len(self._backends) + pending >= MAX_LIVE_BACKENDS:
-                    raise DesktopError(
-                        "too_many_backends",
-                        f"too many live desktop backends ({MAX_LIVE_BACKENDS}); "
-                        "wait for a run to finish and retry",
-                    )
-                self._pending_spawns[run_key] = self._pending_spawns.get(run_key, 0) + 1
-                # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown
-                # recovery): the spawn reservation for shutdown() —
-                # released in the finally below, only after the
-                # unpublished backend is stopped, so shutdown()
-                # returns only once no process from this spawn can
-                # survive.
-                self._reserve_spawn_locked()
-                spawn_reserved = True
-            # Phase 2 — spawn OUTSIDE the lock (up to 30 s); stop_run and
-            # _mark_run_stopped stay unblocked while this runs. Read
-            # fetches spawn through the read env (Codex #213 wave 6,
-            # P2 4781425017 — no Wayland refusal for AT-SPI reads);
-            # control fetches spawn gated (the fetch-time check above
-            # already refused a non-Wayland session, so the gated spawn
-            # is defense-in-depth here, not the only gate).
+                        backend = self._backends.get(run_key)
+                        if backend is not None and not backend.stopped:
+                            self._backend_last_used[run_key] = time.monotonic()
+                            return backend
+                        if backend is not None:
+                            # Wave 12, P2 4790338042: a cached backend
+                            # whose tree was killed internally (a read
+                            # timeout in _call) is terminal — drop it
+                            # and fall through to a fresh spawn. Slice
+                            # S: the internal kill's outcome was never
+                            # recorded, so re-probe/retain it like any
+                            # other victim instead of orphaning a
+                            # possibly-live tree. DOT 2026-12-03 22:05:
+                            # dropping the last run-bound resource of a
+                            # stopped run refreshes its mark by a full
+                            # TTL (existing marks only).
+                            del self._backends[run_key]
+                            self._backend_last_used.pop(run_key, None)
+                            if run_key in self._stopped_runs:
+                                self._stopped_runs[run_key] = (
+                                    time.monotonic() + STOPPED_RUN_MARK_TTL_S
+                                )
+                            self._register_stopping_locked(run_key, backend)
+                            victims = [(run_key, backend)]
+                        else:
+                            victims = self._reap_idle_backends_locked()
+                            if (
+                                not victims
+                                and not reprobed_transient
+                                and self._backend_load_locked() >= MAX_LIVE_BACKENDS
+                                and any(
+                                    key in self._stopping_backends
+                                    for key in (
+                                        _DOCTOR_RESERVATION_KEY,
+                                        _RECOVERY_RESERVATION_KEY,
+                                        _PRE_SPAWN_STOP_KEY,
+                                    )
+                                )
+                            ):
+                                # Retained transient kills have no run
+                                # STOP: re-probe them before evicting
+                                # or refusing (slice S).
+                                reprobed_transient = True
+                                victims = [
+                                    (key, backend)
+                                    for key in (
+                                        _DOCTOR_RESERVATION_KEY,
+                                        _RECOVERY_RESERVATION_KEY,
+                                        _PRE_SPAWN_STOP_KEY,
+                                    )
+                                    for backend in (
+                                        self._stopping_backends[key].backends
+                                        if key in self._stopping_backends
+                                        else []
+                                    )
+                                ]
+                            if (
+                                not victims
+                                and self._backend_load_locked() >= MAX_LIVE_BACKENDS
+                                and not eviction_attempted
+                            ):
+                                eviction_attempted = True
+                                evicted = self._evict_lru_backend_locked()
+                                if evicted is not None:
+                                    victims.append(evicted)
+                            if not victims:
+                                if self._backend_load_locked() >= MAX_LIVE_BACKENDS:
+                                    raise DesktopError(
+                                        "too_many_backends",
+                                        f"too many live desktop backends ({MAX_LIVE_BACKENDS}); "
+                                        "wait for a run to finish and retry",
+                                    )
+                                self._pending_spawns[run_key] = (
+                                    self._pending_spawns.get(run_key, 0) + 1
+                                )
+                                # DOT 2026-12-03 16:51: the spawn
+                                # reservation for shutdown().
+                                self._reserve_spawn_locked()
+                                spawn_reserved = True
+                                break
+                for victim_key, victim in victims:
+                    self._stop_one(victim_key, victim)
+            # Phase 2 — spawn OUTSIDE the lock (up to 30 s); stop_run
+            # and _mark_run_stopped stay unblocked while this runs.
             spawned = self._backend_factory()
-            # DOT [FINDING] 2026-12-03 17:22 (P2, shutdown recovery):
-            # register the pre-spawn backend where shutdown() can
-            # reach it — the reserve above only counts the spawn, it
-            # names no backend. Check + register are atomic under the
-            # lock (same shape as the doctor/recovery paths): a
-            # shutdown that landed between the factory call and this
-            # check refuses the spawn here instead, so no process can
-            # start after shutdown() returns; a shutdown that lands
-            # after the registration stops the backend from the set,
-            # and spawn() refuses a stopped backend before exec.
+            # DOT 2026-12-03 17:22: register the pre-spawn backend
+            # where shutdown() can reach it; check + register atomic.
             with self._lock:
                 if self._closed:
                     self._discard_pending(run_key)
@@ -1955,15 +2088,11 @@ class HostDesktopService:
                 with self._lock:
                     self._discard_pending(run_key)
                 raise
-            # Phase 3 — publish under the lock, re-checking the stopped
-            # state (a STOP may have landed while we spawned).
+            # Phase 3 — publish under the lock, re-checking the
+            # stopped/unconfirmed state (a STOP may have landed while
+            # we spawned).
             with self._lock:
                 self._discard_pending(run_key)
-                # Codex #213 wave 5, P1 4780801540: re-check the
-                # closed flag atomically with the publish — a shutdown
-                # that landed while we spawned must refuse the
-                # publish (the finally below stops the spawned
-                # backend, so it never serves a caller).
                 if self._closed:
                     raise DesktopError(
                         "desktop_unavailable",
@@ -1973,6 +2102,14 @@ class HostDesktopService:
                     raise DesktopError(
                         "run_stopped",
                         f"run {run_id!r} is stopped; no further desktop input is accepted",
+                    )
+                entry = self._stopping_backends.get(run_key)
+                if for_control and entry is not None and entry.backends:
+                    raise DesktopError(
+                        "desktop_stop_unconfirmed",
+                        f"run {run_id!r}: the previous desktop backend "
+                        "stop is unconfirmed; no further desktop input "
+                        "is accepted until its death is confirmed",
                     )
                 existing = self._backends.get(run_key)
                 if existing is not None:
@@ -1985,28 +2122,16 @@ class HostDesktopService:
                 published = spawned
                 return spawned
         finally:
-            for victim in victims:
-                try:
-                    victim.stop()
-                except Exception:  # noqa: BLE001 - reap must not break the caller
-                    pass
             if spawned is not None and spawned is not published:
-                # Our fresh backend lost the publish race (a concurrent
-                # spawn won) or the run was stopped while we spawned —
-                # stop it; it must never serve this run. Also covers a
-                # spawn that raised mid-way (a partially-started process
-                # must not leak).
-                try:
-                    spawned.stop()
-                except Exception:  # noqa: BLE001 - same discipline as victims
-                    pass
+                # Our fresh backend lost the publish race, the run was
+                # stopped/unconfirmed while we spawned, or spawn
+                # raised mid-way — stop it; it must never serve this
+                # run, and an unconfirmed kill is retained, not
+                # orphaned (slice S).
+                self._stop_one(run_key, spawned)
             if spawn_reserved:
                 # Settle the reservation only after the unpublished
-                # backend above is stopped: shutdown() waiting on it
-                # returns only once this spawn cannot leave a live
-                # process behind. On the published path there is no
-                # stop — the backend is in _backends and shutdown()
-                # takes it from there.
+                # backend above is stopped (DOT 2026-12-03 16:51).
                 with self._lock:
                     if spawned is not None:
                         self._pre_spawn_backends.discard(spawned)
@@ -2041,16 +2166,23 @@ class HostDesktopService:
         if self._spawns_inflight == 0:
             self._spawns_settled.set()
 
-    def _reap_idle_backends_locked(self) -> list[DesktopBackend]:
-        """Pop backends idle longer than BACKEND_IDLE_TTL_S; caller holds the lock."""
+    def _reap_idle_backends_locked(
+        self,
+    ) -> list[tuple[tuple[str | None, str | None], DesktopBackend]]:
+        """Pop backends idle longer than BACKEND_IDLE_TTL_S; caller holds the lock.
+
+        Victims are registered as stopping before the lock is
+        released and stopped by the caller outside it: idle expiry
+        is retention, not proof of death (slice S), so an
+        unconfirmed reap kill is retained and keeps its cap slot.
+        """
         now = time.monotonic()
-        victims: list[DesktopBackend] = []
+        victims: list[tuple[tuple[str | None, str | None], DesktopBackend]] = []
         for run_key, backend in list(self._backends.items()):
             last_used = self._backend_last_used.get(run_key, 0.0)
             if now - last_used > BACKEND_IDLE_TTL_S:
                 del self._backends[run_key]
                 self._backend_last_used.pop(run_key, None)
-                victims.append(backend)
                 # Codex #213 wave 10, P1 4786068858: the reap removes
                 # the last run-bound resource of a stopped run — the
                 # mark must outlive it by a full TTL (process-service
@@ -2058,15 +2190,25 @@ class HostDesktopService:
                 # would spawn a fresh backend for the stopped run.
                 if run_key in self._stopped_runs:
                     self._stopped_runs[run_key] = now + STOPPED_RUN_MARK_TTL_S
+                self._register_stopping_locked(run_key, backend)
+                victims.append((run_key, backend))
         return victims
 
-    def _evict_lru_backend_locked(self) -> DesktopBackend | None:
+    def _evict_lru_backend_locked(
+        self,
+    ) -> tuple[tuple[str | None, str | None], DesktopBackend] | None:
         """Pop the least-recently-used backend idle past the grace; caller holds the lock.
 
         The grace (180 s) exceeds CUL longest single in-flight wait
         (the 120 s portal REQUEST_TIMEOUT), so an evicted backend
         cannot be mid-consent-wait. None = nothing qualifies; the
-        caller then fails closed with too_many_backends.
+        caller then fails closed with too_many_backends. The victim
+        is registered as stopping before the lock is released and
+        stopped by the caller BEFORE the admission its slot would
+        fund: eviction is not proof of death (slice S), so an
+        unconfirmed eviction kill is retained, keeps its cap slot,
+        and the new spawn is refused instead of evicting the live
+        risk.
         """
         now = time.monotonic()
         oldest_key: tuple[str | None, str | None] | None = None
@@ -2087,88 +2229,70 @@ class HostDesktopService:
         # admit a fresh backend for the stopped run.
         if oldest_key in self._stopped_runs:
             self._stopped_runs[oldest_key] = now + STOPPED_RUN_MARK_TTL_S
-        return backend
+        assert backend is not None
+        self._register_stopping_locked(oldest_key, backend)
+        return oldest_key, backend
 
     def stop_run(self, principal_id: str | None, run_id: str | None) -> dict[str, object] | None:
         """Kill the run's CUL process tree (STOP semantics: "nothing more
         is sent"). Mirrors the process service's stop result shape:
         ``stopped`` is True only when the tree's death is CONFIRMED
         (like the process service's ``all_final``) — never merely
-        because the kill attempt returned. The stopped-run mark (the
-        admission point that blocks new commands) is set unconditionally
-        on every STOP, whether or not the kill is confirmed."""
+        because the kill attempt returned, and never because a
+        retention TTL expired (TD 2026-12-12 variant B). An
+        unconfirmed kill answers the typed ``stopped: False`` +
+        ``unconfirmed: True`` and stays retained past the mark TTL
+        until a repeat STOP re-probes it to confirmation. The
+        stopped-run mark (the admission point that blocks new
+        commands) is set unconditionally on every STOP, scoped to
+        ``(principal_id, run_id)``, whether or not the kill is
+        confirmed. ``None`` means no live backend and no retained
+        unconfirmed kill — nothing known alive to stop.
+        """
         run_key = (principal_id, run_id)
         with self._lock:
             # Codex #213 wave 11, P2 4787993801: prune first — every
-            # STOP is an admission point, and with unique run IDs no
-            # later control call ever looks an old key up again, so
-            # without a prune the dict grows by one entry per STOP
-            # forever past the TTL.
+            # STOP is an admission point. Slice S: the prune never
+            # drops a mark/entry whose kill is unconfirmed.
             self._prune_stopped_marks_locked(time.monotonic())
             backend = self._backends.pop(run_key, None)
             self._backend_last_used.pop(run_key, None)
-            # Every STOP is an admission point (Codex #213 wave 11,
-            # P2 4787993801): the mark lands even when there is no
-            # live backend — a run with a pending spawn, an already
-            # stopped run, or a never-spawned run still refuses
-            # further control. Do not move this into the branch
-            # below: the prune above drops expired marks, and the
-            # mark must be (re-)set on every STOP call.
+            # Every STOP is an admission point: the mark lands even
+            # when there is no live backend — a run with a pending
+            # spawn, an already stopped run, or a never-spawned run
+            # still refuses further control.
             self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
-            if backend is None:
-                # Greptile #213 (STOP/shutdown race): a STOP may
-                # already be in flight for this run — the first STOP
-                # popped the backend above and is stopping it outside
-                # the lock. Join it below instead of reporting
-                # success while CUL is still alive. A finished but
-                # UNCONFIRMED kill keeps its entry (DOT [FINDING] P1
-                # 2026-12-07 21:21): the repeat STOP re-probes it
-                # below instead of answering the vacuous stopped.
-                stopping = self._stopping_backends.get(run_key)
-                if stopping is None:
-                    return None
-            else:
-                stopping = _StoppingBackend(backend)
-                self._stopping_backends[run_key] = stopping
-        if backend is not None:
-            try:
-                # DOT [FINDING] P1 2026-12-07 21:21: a normal return
-                # of stop() is NOT proof the tree died — the backend
-                # returns False when the bounded kill ran but its
-                # completion is unconfirmed (leader wait timed out /
-                # group still alive). Only a confirmed kill is
-                # reported as stopped: True.
-                stopping.stopped = backend.stop()
-            finally:
-                # A confirmed kill unregisters; an unconfirmed one
-                # keeps its entry so a repeat STOP (or shutdown())
-                # can re-probe the recorded group instead of
-                # orphaning a possibly-live process.
-                if stopping.stopped:
-                    with self._lock:
-                        self._stopping_backends.pop(run_key, None)
-                stopping.done.set()
-            return {"run_id": run_id, "desktop": {"stopped": stopping.stopped}}
-        # Join the in-flight stop (outside the lock: the first STOP
-        # needs the lock in its finally to unregister). The kill is
-        # bounded by the backend (CulMcpBackend.stop: SIGTERM wait +
-        # SIGKILL + joins), so the wait cannot hang past it. Only
-        # report stopped when the kill is confirmed; an unconfirmed
-        # kill is re-probed (the tree may have died since — a pending
-        # SIGKILL taking effect) and reported as stopped: False when
-        # it is still unconfirmed. The mark (set above) still blocks
-        # new commands either way.
-        stopping.done.wait()
-        if not stopping.stopped:
-            try:
-                confirmed = stopping.backend.stop()
-            except Exception:  # noqa: BLE001 - re-probe is best-effort
-                confirmed = False
-            if confirmed:
-                with self._lock:
-                    stopping.stopped = True
-                    self._stopping_backends.pop(run_key, None)
-        return {"run_id": run_id, "desktop": {"stopped": stopping.stopped}}
+            if backend is not None:
+                self._register_stopping_locked(run_key, backend)
+            entry = self._stopping_backends.get(run_key)
+            if entry is None:
+                return None
+            targets = list(entry.backends)
+            join_inflight = backend is None and entry.in_flight > 0
+        if join_inflight:
+            # Greptile #213 (STOP/shutdown race): a STOP is already in
+            # flight for this run — join it instead of reporting
+            # success while CUL is still alive, then re-probe below
+            # if it finished unconfirmed.
+            entry.done.wait()
+            with self._lock:
+                if self._stopping_backends.get(run_key) is not entry:
+                    return {
+                        "run_id": run_id,
+                        "desktop": {"stopped": True, "unconfirmed": False},
+                    }
+                targets = list(entry.backends)
+        # Stop/re-probe every retained tree of the run (a read backend
+        # spawned after an earlier unconfirmed STOP is a second tree):
+        # stopped only when ALL of them confirm.
+        results = [self._stop_one(run_key, target) for target in targets]
+        with self._lock:
+            retained = run_key in self._stopping_backends
+        stopped = all(results) and not retained
+        return {
+            "run_id": run_id,
+            "desktop": {"stopped": stopped, "unconfirmed": not stopped},
+        }
 
     def stop_run_if_backend_stuck(
         self,
@@ -2220,7 +2344,7 @@ class HostDesktopService:
             # instead of publishing after shutdown. (In-flight spawns
             # release their own _pending_spawns reservation in Phase 3.)
             self._closed = True
-            backends = list(self._backends.values())
+            backends = list(self._backends.items())
             self._backends.clear()
             self._backend_last_used.clear()
             # Codex #213 wave 9, P2 4784432284: the doctor probe's
@@ -2245,7 +2369,7 @@ class HostDesktopService:
             # stop_run() but is not stopped yet — take it here so
             # shutdown() waits for its kill instead of returning
             # while CUL is still alive.
-            stopping_backends = list(self._stopping_backends.values())
+            stopping_backends = list(self._stopping_backends.items())
             inflight = self._doctor_inflight
             if inflight is not None:
                 inflight[0].set()
@@ -2255,27 +2379,19 @@ class HostDesktopService:
             # Best-effort; shutdown must not raise.
             screenshots = list(self._screenshots.values())
             self._screenshots.clear()
-        for backend in backends:
-            try:
-                backend.stop()
-            except Exception:  # noqa: BLE001 - shutdown must not raise
-                pass
+        # Slice S: every shutdown stop goes through _stop_one, so an
+        # unconfirmed kill stays registered (and countable in
+        # health()) instead of being silently dropped; _stop_one
+        # never raises, so shutdown still cannot raise here.
+        for run_key, backend in backends:
+            self._stop_one(run_key, backend)
         if doctor_backend is not None:
-            try:
-                doctor_backend.stop()
-            except Exception:  # noqa: BLE001 - shutdown must not raise
-                pass
+            self._stop_one(_DOCTOR_RESERVATION_KEY, doctor_backend)
         for backend in recovery_backends:
-            try:
-                backend.stop()
-            except Exception:  # noqa: BLE001 - shutdown must not raise
-                pass
+            self._stop_one(_RECOVERY_RESERVATION_KEY, backend)
         for backend in pre_spawn_backends:
-            try:
-                backend.stop()
-            except Exception:  # noqa: BLE001 - shutdown must not raise
-                pass
-        for stopping in stopping_backends:
+            self._stop_one(_PRE_SPAWN_STOP_KEY, backend)
+        for stopping_key, stopping in stopping_backends:
             # The first STOP owns the kill; wait for it to finish
             # (bounded by the backend's own stop, ~2 * CUL_STOP_WAIT_S
             # + joins). No lock held: the first STOP needs it in its
@@ -2293,12 +2409,12 @@ class HostDesktopService:
                 # finished but its completion is unconfirmed — re-probe
                 # the recorded group before returning: the tree may
                 # have died since (a pending SIGKILL taking effect).
-                # Best-effort; a still-unconfirmed tree is left
-                # behind (no registry references it after shutdown).
-                try:
-                    stopping.backend.stop()
-                except Exception:  # noqa: BLE001 - shutdown must not raise
-                    pass
+                # A still-unconfirmed tree stays registered in the
+                # closed service (health() counts it); durable
+                # retention across a daemon restart is the Execution
+                # seam, not claimed here.
+                for retained in list(stopping.backends):
+                    self._stop_one(stopping_key, retained)
         # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown recovery),
         # hardened 17:22: stopping the collected set alone cannot
         # guarantee no process starts after this returns — a spawn
@@ -2340,7 +2456,7 @@ class HostDesktopService:
                 _SHUTDOWN_SPAWN_SETTLE_TIMEOUT_S,
             )
             with self._lock:
-                late_backends = list(self._backends.values())
+                late_backends = list(self._backends.items())
                 self._backends.clear()
                 self._backend_last_used.clear()
                 late_doctor = self._doctor_backend
@@ -2349,19 +2465,23 @@ class HostDesktopService:
                 self._recovery_backends.clear()
                 late_pre_spawn = list(self._pre_spawn_backends)
                 self._pre_spawn_backends.clear()
-            late_all: list[DesktopBackend | None] = [
-                *late_backends,
-                late_doctor,
-                *late_recovery,
-                *late_pre_spawn,
-            ]
-            for late_backend in late_all:
-                if late_backend is None:
-                    continue
-                try:
-                    late_backend.stop()
-                except Exception:  # noqa: BLE001 - shutdown must not raise
-                    pass
+            for late_key, late_backend in late_backends:
+                self._stop_one(late_key, late_backend)
+            if late_doctor is not None:
+                self._stop_one(_DOCTOR_RESERVATION_KEY, late_doctor)
+            for late_backend in late_recovery:
+                self._stop_one(_RECOVERY_RESERVATION_KEY, late_backend)
+            for late_backend in late_pre_spawn:
+                self._stop_one(_PRE_SPAWN_STOP_KEY, late_backend)
+        with self._lock:
+            unconfirmed = sum(len(entry.backends) for entry in self._stopping_backends.values())
+        if unconfirmed:
+            logger.warning(
+                "shutdown() returning with %d unconfirmed desktop "
+                "backend kill(s) retained in the closed service; "
+                "their trees may still be alive",
+                unconfirmed,
+            )
         for meta in screenshots:
             self._delete_screenshot_file(meta)
 
@@ -2373,22 +2493,24 @@ class HostDesktopService:
         """Stopped-mark check; caller must hold ``self._lock``.
 
         Codex #213 wave 10, P1 4786068858: the mark is the ONLY control
-        gate for a stopped run, and it expired unconditionally after
-        STOPPED_RUN_MARK_TTL_S — even while a read-created backend for
-        the run still existed (reads keep working on a stopped run by
-        design), so a later control call dispatched input for a stopped
-        run. Mirror the process service (_prune_stopped_marks_locked):
-        the mark is dropped only when no run-bound resource remains —
-        a live backend or a pending spawn for the run keeps it (and the
-        reap/evict/drop paths refresh the expiry when they drop such a
-        backend, so the mark then lives a full TTL after the last
-        resource disappeared).
+        gate for a stopped run. Slice S (TD 2026-12-12 variant B):
+        the 600 s expiry is retention, not proof of death — the mark
+        is dropped only when no run-bound resource remains AND no
+        retained unconfirmed kill exists for the run. While a kill
+        is unconfirmed the mark never expires, so expiry can neither
+        re-admit the run nor manufacture a vacuous stopped: true.
+        Once the kill confirms, _stop_one refreshes the mark by a
+        full TTL from the confirmation.
         """
         expiry = self._stopped_runs.get(run_key)
         if expiry is None:
             return False
         if time.monotonic() > expiry:
-            if run_key in self._backends or run_key in self._pending_spawns:
+            if (
+                run_key in self._backends
+                or run_key in self._pending_spawns
+                or run_key in self._stopping_backends
+            ):
                 return True
             del self._stopped_runs[run_key]
             return False
@@ -2397,44 +2519,44 @@ class HostDesktopService:
     def _prune_stopped_marks_locked(self, now_mono: float) -> None:
         """Drop stopped-run marks that can no longer refuse a control
         call (Codex #213 wave 11, P2 4787993801). Caller must hold
-        ``self._lock``. Mirror of the process service
-        (``_prune_stopped_marks_locked``): a mark is kept while a
-        run-bound resource remains — a live backend or a pending spawn
-        for the run keeps it (same condition as
-        ``_is_run_stopped_locked``) — and once the last resource is
-        gone the mark lives only until its stored expiry, so a STOP of
-        an unknown run (no records at all) does not pin the run
-        forever. Prune on the STORED expiry, not on raw age — the
-        reap/evict paths refresh the expiry by a full TTL when they
-        drop a stopped run's last backend (wave 10, P1 4786068858),
-        and pruning on age would undo that refresh.
+        ``self._lock``. A mark is kept while a run-bound resource
+        remains — a live backend, a pending spawn, or a retained
+        unconfirmed kill (slice S: the entry is NEVER pruned by TTL;
+        only a confirmed re-probe unregisters it, and retention is
+        bounded by the MAX_LIVE_BACKENDS admission cap instead of by
+        evicting the live risk). Once the last resource is gone the
+        mark lives only until its stored expiry, so a STOP of an
+        unknown run (no records at all) does not pin the run forever.
+        Prune on the STORED expiry, not on raw age — the reap/evict/
+        confirm paths refresh the expiry by a full TTL, and pruning
+        on age would undo that refresh.
         """
         for run_key, expiry in list(self._stopped_runs.items()):
             if (
                 run_key not in self._backends
                 and run_key not in self._pending_spawns
+                and run_key not in self._stopping_backends
                 and now_mono > expiry
             ):
                 del self._stopped_runs[run_key]
-                # DOT [FINDING] P1 2026-12-07 21:21: an unconfirmed
-                # kill's entry is bounded by the same mark — the
-                # entry must NOT keep the mark alive (that would pin
-                # both forever, the wave-11 leak), so it is dropped
-                # with the mark. Past this point a repeat STOP answers
-                # the vacuous stopped (no backend, no entry) and a
-                # still-live tree is an orphan no registry references.
-                self._stopping_backends.pop(run_key, None)
 
     def _mark_run_stopped(self, principal_id: str | None, run_id: str | None) -> None:
+        run_key = (principal_id, run_id)
         with self._lock:
             # Codex #213 wave 11, P2 4787993801: same prune as
             # stop_run — this is the other insert site.
             self._prune_stopped_marks_locked(time.monotonic())
-            self._stopped_runs[(principal_id, run_id)] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
-            backend = self._backends.pop((principal_id, run_id), None)
-            self._backend_last_used.pop((principal_id, run_id), None)
+            self._stopped_runs[run_key] = time.monotonic() + STOPPED_RUN_MARK_TTL_S
+            backend = self._backends.pop(run_key, None)
+            self._backend_last_used.pop(run_key, None)
+            if backend is not None:
+                self._register_stopping_locked(run_key, backend)
         if backend is not None:
-            backend.stop()
+            # Slice S: the internal stop's outcome is recorded like
+            # any STOP — an unconfirmed kill is retained for a repeat
+            # STOP/shutdown re-probe instead of being discarded here
+            # (the same vacuous-stopped defect class as the TTL prune).
+            self._stop_one(run_key, backend)
 
     # -- availability --------------------------------------------------
 
@@ -2536,6 +2658,10 @@ class HostDesktopService:
             if request_token is None
             else max(0.0, min(DOCTOR_PROBE_TIMEOUT_S, request_token.remaining_s))
         )
+        # Slice S: a retained unconfirmed doctor kill holds a cap
+        # slot; re-probe it before admission so a tree that died
+        # since frees the slot instead of wedging probes to shutdown.
+        self._reprobe_transient_stops()
         # Fast path (under the lock): a fresh cached result needs no probe.
         # The probe itself runs OUTSIDE the lock (Codex #213 wave 3,
         # P1 4765426205): spawn+doctor take up to 90 s (30 s spawn +
@@ -2570,8 +2696,7 @@ class HostDesktopService:
                 # transient backend (it counts against
                 # MAX_LIVE_BACKENDS) and publish the in-flight event
                 # for waiters.
-                pending = sum(self._pending_spawns.values())
-                if len(self._backends) + pending >= MAX_LIVE_BACKENDS:
+                if self._backend_load_locked() >= MAX_LIVE_BACKENDS:
                     # No room to probe: report the best available
                     # state (stale cache) rather than spawning past
                     # the cap.
@@ -2634,7 +2759,7 @@ class HostDesktopService:
                     if closed_after_spawn and self._doctor_backend is backend:
                         self._doctor_backend = None
                 if closed_after_spawn:
-                    backend.stop()
+                    self._stop_one(_DOCTOR_RESERVATION_KEY, backend)
                     with self._lock:
                         return self._refuse_doctor_probe_locked()
             finally:
@@ -2663,7 +2788,10 @@ class HostDesktopService:
                 )
                 cached = backend.doctor(token=probe_token)
             finally:
-                backend.stop()
+                # Slice S: an unconfirmed transient kill is retained
+                # under the reservation key (counting against the
+                # cap), never orphaned.
+                self._stop_one(_DOCTOR_RESERVATION_KEY, backend)
         except Exception as exc:  # noqa: BLE001 - availability is a bool
             cached = {"error": str(exc)}
         with self._lock:
@@ -2972,6 +3100,8 @@ class HostDesktopService:
         }
         backend: DesktopBackend | None = None
         cap_reserved = False
+        # Slice S: re-probe retained transient kills before admission.
+        self._reprobe_transient_stops()
         try:
             # Codex #213 wave 10, P2 4786068880: no new backend after
             # close — a cancelled call recorded after shutdown() must
@@ -2989,8 +3119,7 @@ class HostDesktopService:
             with self._lock:
                 if self._closed:
                     return closed_record
-                pending = sum(self._pending_spawns.values())
-                if len(self._backends) + pending >= MAX_LIVE_BACKENDS:
+                if self._backend_load_locked() >= MAX_LIVE_BACKENDS:
                     return {
                         "window_id": window_id,
                         "app_id": app_id,
@@ -3026,7 +3155,7 @@ class HostDesktopService:
                     if closed_after_spawn:
                         self._recovery_backends.discard(backend)
                 if closed_after_spawn:
-                    backend.stop()
+                    self._stop_one(_RECOVERY_RESERVATION_KEY, backend)
                     return closed_record
             finally:
                 # DOT [FINDING] 2026-12-03 16:51 (P2, shutdown
@@ -3066,10 +3195,9 @@ class HostDesktopService:
             if backend is not None:
                 with self._lock:
                     self._recovery_backends.discard(backend)
-                try:
-                    backend.stop()
-                except Exception:  # noqa: BLE001 - best-effort cleanup
-                    pass
+                # Slice S: retain an unconfirmed transient kill under
+                # the reservation key instead of orphaning it.
+                self._stop_one(_RECOVERY_RESERVATION_KEY, backend)
             if cap_reserved:
                 # Release the cap slot only after the backend is
                 # stopped: the process must be dead before another
@@ -3079,6 +3207,10 @@ class HostDesktopService:
                 # backend, is the record of the reservation.
                 with self._lock:
                     self._discard_pending(_RECOVERY_RESERVATION_KEY)
+
+    def _unconfirmed_stop_count(self) -> int:
+        with self._lock:
+            return sum(len(entry.backends) for entry in self._stopping_backends.values())
 
     def health(
         self, *, principal_id: str | None = None, token: CancelToken | None = None
@@ -3149,6 +3281,9 @@ class HostDesktopService:
             # spawn is still stopped by the re-sweep, but the
             # completion was not observed inside the bound).
             "shutdown_spawns_settled": self._shutdown_spawns_settled,
+            # Slice S: retained unconfirmed desktop kills (possibly-live
+            # trees) — count only, no run/principal attribution.
+            "unconfirmed_stop_count": self._unconfirmed_stop_count(),
             "unverified_observations": [
                 record
                 for record in self._unverified_observations

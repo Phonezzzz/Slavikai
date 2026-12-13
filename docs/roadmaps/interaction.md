@@ -45,13 +45,13 @@ negative controls). C2 — отказ visual-only `click_at` по умолчан
 PD-002 не реализована: `allow_unverified_password_status` — boolean вызывающего, а не
 grant; доверенного grant-seam нет, production-вызывающего у флага нет. R — гонки
 `cul_mcp`: PR #312, `main` `8f656bc1` (generation-identity reader/stderr, a11y probe,
-bool `window_id`). Осталось: C1 (blocked — upstream CUL session-split), S (STOP/TTL
-wiring; семантика — Execution) и scoped-авторизация PD-002.
+bool `window_id`). S — STOP/TTL wiring: реализован срезом
+`pr-interaction-stop-ttl-wiring` на базе `60ad202d` (см. ниже; merge — по гейтам,
+семантика — Execution). Осталось: C1 (blocked — upstream CUL session-split) и
+scoped-авторизация PD-002.
 
 **Открытые блокеры.** Не объявлять сделанным:
 
-- после TTL повторный STOP отдаёт `stopped: true` при возможно живом CUL
-  (`host_bridge/desktop.py:2399–2428`) — security-critical;
 - session-split в коде отсутствует (C1 — blocked, upstream CUL session-split);
 - scoped-авторизация PD-002 отсутствует: visual-only `click_at` отказывает по умолчанию
   (C2, PR #321), но boolean вызывающего не является grant — при production-wiring флаг
@@ -63,8 +63,31 @@ wiring; семантика — Execution) и scoped-авторизация PD-00
 TTL для неподтверждённого kill и idle backend — решён TD 2026-12-12 (вариант B: 600 s
 idle/re-probe retention — не доказательство смерти; без доказательства typed
 unconfirmed, `stopped: false`; terminal fence и unresolved kill — durable, bounded
-capacity с fail-closed). Семантика — Execution, wiring — Interaction (срез S);
-реализация не выполнена.
+capacity с fail-closed). Семантика — Execution, wiring — Interaction (срез S).
+
+**Срез S (STOP/TTL wiring), реализован на базе `60ad202d`.** Неподтверждённый desktop
+kill и его stopped-mark не прунятся по TTL: entry удерживается до подтверждённого
+re-probe повторным STOP (DOT P1 2026-12-13 закрыт механизмом, не сроком), daemon не
+отдаёт `desktop_stopped: true` без подтверждения, результат типизирован
+`stopped: false` + `unconfirmed: true` (desktop, process `all_final`/`unconfirmed`,
+daemon effect `desktop_unconfirmed`). Retained unconfirmed считаются в
+`MAX_LIVE_BACKENDS`: admission fail-closed (`too_many_backends`), LRU/idle-reap
+victim останавливается до admission, неподтверждённый victim держит слот, control
+того же run отказывает typed `desktop_stop_unconfirmed`. Тот же класс закрыт в
+`_mark_run_stopped`, unpublished-spawn, doctor/recovery transient и shutdown.
+Process: non-final запись и mark переживают TTL (доказано тестом), typed
+`unconfirmed` добавлен. Chat cancel идемпотентен после settlement (bounded
+retention в registry). Claim — `runtime.desktop.stop_ttl` (partial).
+
+**Остаток S.** Durable terminal fence/unresolved kill (включая unconfirmed после
+рестарта daemon/server), typed settlement run-STOP и dispatch-fence ToolGateway —
+Execution seam: [`docs/refinement/interaction-stop-ttl-seam.md`](../refinement/interaction-stop-ttl-seam.md).
+In-memory retention среза S durable НЕ является и не заявляется. Server-side
+вызывающего `host.process.stop` нет, поэтому `desktop_stopped`/`unconfirmed` до UI
+не проброшены — проброс появится с вызывающим, typed результат/effect уже несут
+поля. Decision-ветка chat cancel (`cancelled: true` после синхронного reject
+approval) повторный cancel не идемпотентна (409) — остаток. Plan cancel без
+подтверждения — Execution.
 
 **Приёмка.** Каждый срез O/C1/C2/S/R принят по своему критерию на своём merge SHA; семантика
 STOP не зависит от наличия profiles; `desktop.health` доступен; регрессионные тесты на

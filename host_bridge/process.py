@@ -3018,8 +3018,12 @@ class HostProcessService:
         reaper completes that tree. ``all_final`` is true only
         when every listed process reached a final state within
         the window — a tree that is still dying (or a spawn
-        still in flight) reports ``all_final: false`` and the
-        reaper completes it.
+        still in flight) reports ``all_final: false`` with the
+        typed ``unconfirmed: true`` beside it (slice S), and the
+        reaper completes it. A non-final record is never evicted
+        and keeps the stopped mark past its TTL, so expiry alone
+        can never turn an unconfirmed kill into ``all_final:
+        true``; a repeat STOP re-probes the same records.
         """
         _check_params(params, frozenset({"run_id"}))
         _check_binding(principal_id, None)
@@ -3050,6 +3054,7 @@ class HostProcessService:
                 "run_id": target_run_id,
                 "processes": [stop_process_placeholder() for _ in range(STOP_PROJECTION_ENTRIES)],
                 "all_final": False,
+                "unconfirmed": True,
                 "mark_set": True,
             },
         )
@@ -3057,6 +3062,7 @@ class HostProcessService:
             "run_id": target_run_id,
             "processes": [stop_process_placeholder() for _ in range(STOP_PROJECTION_ENTRIES)],
             "all_final": False,
+            "unconfirmed": True,
             "effect": projection,
         }
         if not self._effect_emitter.frame_fits(projected_result, request_id):
@@ -3158,17 +3164,22 @@ class HostProcessService:
             }
             for record in targets
         ]
+        all_final = all(record.final for record in targets)
         stop_result: dict[str, object] = {
             "run_id": target_run_id,
             "processes": processes,
-            "all_final": all(record.final for record in targets),
+            "all_final": all_final,
+            # Typed unconfirmed (slice S): beside all_final, never
+            # inferred from an expired mark or a swept record.
+            "unconfirmed": not all_final,
         }
         stop_result["effect"] = self._effect_emitter.finalize(
             projection,
             fields={
                 "run_id": target_run_id,
                 "processes": processes,
-                "all_final": stop_result["all_final"],
+                "all_final": all_final,
+                "unconfirmed": not all_final,
                 "mark_set": True,
             },
         )
@@ -3362,10 +3373,14 @@ class HostProcessService:
 
         A mark is kept while a record bound to the run still
         exists — a late retry of that run must still see
-        ``run_stopped``. Once the last record is gone, the mark
-        lives only until STOPPED_RUN_MARK_TTL_S so a STOP of an
-        unknown run (no records at all) does not pin the run
-        forever: after expiry the run may be started again.
+        ``run_stopped``. Records are evicted only once final
+        (_sweep_finished), so an unconfirmed (non-final) kill
+        keeps its record and its mark past the TTL: expiry is
+        retention, not proof of death (slice S). Once the last
+        (final) record is gone, the mark lives only until
+        STOPPED_RUN_MARK_TTL_S so a STOP of an unknown run (no
+        records at all) does not pin the run forever: after that
+        retention expiry the run may be started again.
         """
         live_pairs = {(record.principal_id, record.run_id) for record in self._records.values()}
         for pair, stopped_mono in list(self._stopped_runs.items()):

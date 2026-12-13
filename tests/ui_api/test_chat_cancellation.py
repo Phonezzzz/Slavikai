@@ -105,6 +105,30 @@ def test_chat_cancel_stops_generation() -> None:
     asyncio.run(run())
 
 
+def test_chat_cancel_is_idempotent_after_settlement() -> None:
+    # Slice S: a repeat cancel after the generation settled answers
+    # the same cancelled result (same stream_id) instead of 409.
+    async def run() -> None:
+        agent = _CancellableStreamingAgent()
+        client = await _create_client(agent)
+        try:
+            session_id, send_task = await _start_cancellable_send(client, agent)
+            cancel_response = await _cancel_generation(client, session_id)
+            assert cancel_response.status == 200
+            cancel_payload = await cancel_response.json()
+            send_response = await asyncio.wait_for(send_task, timeout=2)
+            assert send_response.status == 200
+            repeat_response = await _cancel_generation(client, session_id)
+            assert repeat_response.status == 200
+            repeat_payload = await repeat_response.json()
+            assert repeat_payload["cancelled"] is True
+            assert repeat_payload["stream_id"] == cancel_payload["stream_id"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_chat_cancel_cleans_up_resources() -> None:
     async def run() -> None:
         agent = _CancellableStreamingAgent()

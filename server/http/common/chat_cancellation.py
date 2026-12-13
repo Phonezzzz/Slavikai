@@ -24,11 +24,21 @@ class ChatGenerationAlreadyActive(RuntimeError):
     pass
 
 
+# Retained cancelled generations for idempotent repeat cancel
+# (STOP/TTL slice S): bounded, oldest evicted first. A repeat cancel
+# after the generation finished answers the same cancelled result
+# instead of 409, until a new generation starts for the session
+# (then cancel targets the new generation, as before) or the entry
+# is evicted by the bound.
+_MAX_RETAINED_CANCELLED = 128
+
+
 class ChatCancellationRegistry:
     """Хранит ровно одну активную генерацию на UI-сессию."""
 
     def __init__(self) -> None:
         self._active: dict[str, ActiveChatGeneration] = {}
+        self._cancelled: dict[str, ActiveChatGeneration] = {}
         self._lock = asyncio.Lock()
 
     async def start(self, *, session_id: str, stream_id: str) -> ActiveChatGeneration:
@@ -43,14 +53,28 @@ class ChatCancellationRegistry:
             if existing is not None and not existing.finished.is_set():
                 raise ChatGenerationAlreadyActive(session_id)
             self._active[session_id] = generation
+            # A new generation supersedes the retained cancelled one:
+            # a later cancel targets the new generation, never the old.
+            self._cancelled.pop(session_id, None)
         return generation
 
     async def request_cancel(self, session_id: str) -> ChatCancellationResult | None:
         async with self._lock:
             generation = self._active.get(session_id)
             if generation is None or generation.finished.is_set():
-                return None
+                # Idempotent repeat (slice S): a generation whose
+                # cancel was already requested answers the same
+                # result (the handler still waits for ``finished``
+                # settlement) instead of 409. No generation was ever
+                # cancelled for this session -> None, as before.
+                retained = self._cancelled.get(session_id)
+                if retained is None:
+                    return None
+                return ChatCancellationResult(generation=retained, close_errors=())
             generation.token.set()
+            self._cancelled[session_id] = generation
+            while len(self._cancelled) > _MAX_RETAINED_CANCELLED:
+                self._cancelled.pop(next(iter(self._cancelled)))
         close_errors = await asyncio.to_thread(cancel_generation, generation.token)
         return ChatCancellationResult(
             generation=generation,

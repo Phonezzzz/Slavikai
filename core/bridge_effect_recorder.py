@@ -225,6 +225,11 @@ DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES: Final[frozenset[str]] = frozenset(
         # same section is lifecycle housekeeping, not this call's
         # effect.
         "too_many_backends",
+        # _backend_for (STOP/TTL slice S), before spawn/dispatch: the
+        # run's previous backend kill is unconfirmed, so new input is
+        # refused typed instead of dispatched beside a possibly-live
+        # tree. The re-probe before it is lifecycle housekeeping.
+        "desktop_stop_unconfirmed",
         # Deliberately ABSENT: window_not_focused (Codex #213 wave 4,
         # P2 4780436813). Its only control-capability source is the
         # POST-click screenshot in visual-only click_at, AFTER the
