@@ -2,10 +2,12 @@ from __future__ import annotations
 
 # ruff: noqa: F403,F405
 import asyncio
+from pathlib import Path
 
+from core.bridge_effect_recorder import OUTCOME_NO_EFFECT, OUTCOME_UNKNOWN, RecordOutcome
 from host_bridge.client import BridgeClientError
 from host_bridge.protocol import CAPABILITY_PROCESS_STOP
-from server.bridge_client import BridgeCallResult
+from server.bridge_client import BridgeCallResult, RecordedBridgeError
 from server.http.common.auth import _principal_id_from_token
 from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.run_stop import (
@@ -26,6 +28,7 @@ from .test_chat_cancellation import (  # noqa: F401
     _CancellableStreamingAgent,
     _start_cancellable_send,
 )
+from .test_desktop_mode import DesktopApprovalAgent
 
 DESKTOP_RUN_ID = "desktop-run-1"
 
@@ -164,6 +167,53 @@ def test_run_stop_caller_without_run_id_sends_nothing() -> None:
         assert outcome.settled is False
         assert outcome.reason == REASON_NO_BOUND_RUN
         assert bridge.calls == []
+
+    asyncio.run(run())
+
+
+def test_recorded_unknown_error_is_unknown_outcome() -> None:
+    # #362 review P2 (Codex): a daemon internal_error is recorded as
+    # unknown; the answer must not downgrade it to a refusal.
+    async def run() -> None:
+        recorded = RecordedBridgeError(
+            BridgeClientError("internal_error", "dispatch raised"),
+            RecordOutcome(seq=3, outcome=OUTCOME_UNKNOWN),
+        )
+        caller = RunStopCaller(_FakeBridge(error=recorded))
+
+        outcome = await caller.stop(principal_id="owner", run_id=DESKTOP_RUN_ID)
+
+        assert outcome.reason == REASON_UNKNOWN
+        assert outcome.settled is False
+        assert outcome.unconfirmed is True
+        assert outcome.error == "internal_error"
+
+    asyncio.run(run())
+
+
+def test_recorded_no_effect_error_is_refusal() -> None:
+    async def run() -> None:
+        recorded = RecordedBridgeError(
+            BridgeClientError("unknown_capability", "no desktop service"),
+            RecordOutcome(seq=4, outcome=OUTCOME_NO_EFFECT),
+        )
+        caller = RunStopCaller(_FakeBridge(error=recorded))
+
+        outcome = await caller.stop(principal_id="owner", run_id=DESKTOP_RUN_ID)
+
+        assert outcome.reason == REASON_REFUSED
+        assert outcome.settled is False
+
+    asyncio.run(run())
+
+
+def test_plain_internal_error_is_unknown_too() -> None:
+    async def run() -> None:
+        caller = RunStopCaller(_FakeBridge(error=BridgeClientError("internal_error", "boom")))
+
+        outcome = await caller.stop(principal_id="owner", run_id=DESKTOP_RUN_ID)
+
+        assert outcome.reason == REASON_UNKNOWN
 
     asyncio.run(run())
 
@@ -470,6 +520,81 @@ def test_repeat_cancel_reprobes_retained_unconfirmed_stop() -> None:
                 (_principal_id_from_token(TEST_API_TOKEN), DESKTOP_RUN_ID),
                 (_principal_id_from_token(TEST_API_TOKEN), DESKTOP_RUN_ID),
             ]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+class _SinkRecordingDesktopAgent(DesktopApprovalAgent):
+    """Real desktop Agent that records the STOP binding lifecycle."""
+
+    def __init__(self, target: str) -> None:
+        self.attach_calls = 0
+        self.detach_calls = 0
+        self.bound_run_ids: list[str | None] = []
+        super().__init__(target)
+
+    def attach_generation_run_sink(self, sink: object) -> None:
+        self.attach_calls += 1
+        super().attach_generation_run_sink(sink)
+
+    def detach_generation_run_sink(self) -> None:
+        self.detach_calls += 1
+        super().detach_generation_run_sink()
+
+    def _bind_generation_run(self, run_id: str | None) -> None:
+        self.bound_run_ids.append(run_id)
+        super()._bind_generation_run(run_id)
+
+
+def test_desktop_approval_continuation_binds_its_generation(tmp_path: Path, monkeypatch) -> None:
+    # Review #362 P2 (Codex): the continuation is a new generation and
+    # must carry its own binding, or its cancel cannot STOP anything.
+    monkeypatch.chdir(tmp_path)
+    target = str(tmp_path / "Downloads" / "continued.iso")
+    Path(target).parent.mkdir(parents=True, exist_ok=True)
+    Path(target).write_text("sensitive fixture")
+
+    async def run() -> None:
+        agent = _SinkRecordingDesktopAgent(target)
+        client = await _create_client(agent)
+        try:
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            await _select_local_model(client, session_id)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "desktop"})
+            payload = await (
+                await client.post(
+                    "/ui/api/chat/send",
+                    headers=headers,
+                    json={"content": "delete the sensitive file"},
+                )
+            ).json()
+            decision = payload["decision"]
+            assert decision["status"] == "pending"
+            assert agent.attach_calls == 1
+
+            approve = await client.post(
+                "/ui/api/decision/respond",
+                headers=headers,
+                json={
+                    "session_id": session_id,
+                    "decision_id": decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            assert approve.status == 200
+            assert agent.completed == 1
+
+            # send + continuation both bound, with the same paused run id
+            assert agent.attach_calls == 2
+            assert agent.detach_calls == 2
+            assert len(agent.bound_run_ids) >= 2
+            assert agent.bound_run_ids[0] == agent.bound_run_ids[1]
+            assert isinstance(agent.bound_run_ids[1], str) and agent.bound_run_ids[1]
+            # the sink is gone again after the continuation finished
+            assert agent._generation_run_sink is None
         finally:
             await client.close()
 

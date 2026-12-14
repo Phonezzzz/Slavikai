@@ -32,6 +32,7 @@ import logging
 from dataclasses import dataclass
 from typing import cast
 
+from core.bridge_effect_recorder import OUTCOME_NO_EFFECT, OUTCOME_UNKNOWN
 from host_bridge.client import BridgeClientError
 from host_bridge.protocol import CAPABILITY_PROCESS_STOP
 from server.bridge_client import BridgeClient
@@ -53,7 +54,11 @@ ERROR_TRANSPORT = "transport"
 
 # Lost-answer codes from ``host_bridge.client``: the daemon may or may
 # not have stopped the tree, so the outcome is unknown, never settled.
-_UNKNOWN_OUTCOME_CODES = frozenset({"request_timeout", "connection_closed", "malformed_response"})
+# ``internal_error`` is an unexpected dispatch exception, raised after
+# the handler may already have mutated state (host_bridge/daemon.py).
+_UNKNOWN_OUTCOME_CODES = frozenset(
+    {"request_timeout", "connection_closed", "malformed_response", "internal_error"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +159,22 @@ def _well_formed_stop_result(run_id: str, result: dict[str, object], desktop: ob
     return isinstance(desktop.get("stopped"), bool) and isinstance(desktop.get("unconfirmed"), bool)
 
 
+def _failure_reason(exc: BridgeClientError) -> str:
+    """Unknown outcome unless the journal proved no mutation happened.
+
+    Review #362 P2 (Codex): the recorded classification wins over the
+    error code — a daemon ``internal_error`` is raised after an
+    unexpected dispatch exception and is recorded as ``unknown``, so
+    calling it a refusal would understate the risk.
+    """
+    recorded = getattr(exc, "outcome", None)
+    if recorded == OUTCOME_UNKNOWN:
+        return REASON_UNKNOWN
+    if recorded == OUTCOME_NO_EFFECT:
+        return REASON_REFUSED
+    return REASON_UNKNOWN if exc.code in _UNKNOWN_OUTCOME_CODES else REASON_REFUSED
+
+
 class RunStopCaller:
     """Calls ``host.process.stop`` for one ``(principal, run)`` pair."""
 
@@ -184,7 +205,7 @@ class RunStopCaller:
                 attempted=True,
                 settled=False,
                 unconfirmed=True,
-                reason=REASON_UNKNOWN if exc.code in _UNKNOWN_OUTCOME_CODES else REASON_REFUSED,
+                reason=_failure_reason(exc),
                 error=exc.code,
             )
         except OSError as exc:

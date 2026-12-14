@@ -2224,6 +2224,13 @@ async def handle_ui_approval_continue(
         generation = await registry.start(session_id=session_id, stream_id=stream_id)
     except ChatGenerationAlreadyActive:
         return not_started("chat_generation_in_progress")
+    # Review #362 P2 (Codex): a continuation is its own generation. It
+    # needs the same run binding as a normal send — the paused run's
+    # identity is resumed, and the original send already detached its
+    # sink — otherwise cancel answers no_bound_run and never stops it.
+    attach_run_sink = getattr(agent, "attach_generation_run_sink", None)
+    if callable(attach_run_sink):
+        attach_run_sink(generation.run_binding)
     worker: asyncio.Task[AgentResponse] | None = None
     created_rule: DesktopApprovalRule | None = None
     started = False
@@ -2595,4 +2602,7 @@ async def handle_ui_approval_continue(
                 persistent_store.remove_rule(created_rule.rule_id)
             else:
                 await session_store.remove_desktop_rules(scope, {created_rule.rule_id})
+        detach_run_sink = getattr(agent, "detach_generation_run_sink", None)
+        if callable(detach_run_sink):
+            detach_run_sink()
         await registry.finish(generation)
