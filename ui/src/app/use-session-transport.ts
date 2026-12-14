@@ -892,13 +892,36 @@ export function useSessionTransport({
           );
         }
         // Only the stream this terminal belongs to is cleared; a done for
-        // another (older) stream must not wipe the live one.
-        if (!streamId || currentStreamIdRef.current === streamId) {
+        // another (older) stream must not wipe the live one. A tab that
+        // connected mid-generation may never have seen stream.start, so a
+        // terminal with no current stream still settles its tool activity.
+        if (!streamId || currentStreamIdRef.current === streamId
+          || currentStreamIdRef.current === null) {
           currentStreamIdRef.current = null;
           setChatStreamingState(null);
           interruptRunningTools();
         }
         return;
+      }
+      if (envelope.type === 'chat.tool.started' || envelope.type === 'chat.tool.completed') {
+        // Tool events carry stream_id. A tab that connected after
+        // stream.start adopts it here, so the terminal done/error for this
+        // stream settles the tool instead of leaving it running forever
+        // (Codex P2 on #367). Events from a closed stream are stale.
+        const toolStreamId =
+          typeof payload.stream_id === 'string' ? payload.stream_id.trim() : '';
+        if (toolStreamId && isClosedStream(closedStreamIdsRef.current, toolStreamId)) {
+          return;
+        }
+        if (toolStreamId && currentStreamIdRef.current !== toolStreamId) {
+          interruptRunningTools();
+          currentStreamIdRef.current = toolStreamId;
+          setChatStreamingState((prev) => (
+            prev && prev.streamId === toolStreamId
+              ? prev
+              : { streamId: toolStreamId, content: '' }
+          ));
+        }
       }
       if (envelope.type === 'chat.tool.started') {
         const callId = typeof payload.call_id === 'string' ? payload.call_id : '';
