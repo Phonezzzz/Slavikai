@@ -270,12 +270,21 @@ oracle существования; создание сессии по клиен
 глобальные tools, memory/embeddings конфиг, default model, TTS endpoint) — только
 owner (admin Bearer lane сохраняет видимость); member получает личные preferences,
 embeddings status для не-owner редактирует сырой error и install_command, ошибка
-каталога моделей для не-owner санитизирована. Claim
-`identity.principal_isolation` v5, тесты двух principals —
-`tests/test_principal_isolation_gates.py`.
+каталога моделей для не-owner санитизирована (`GET /ui/api/models` и
+`POST /ui/api/session-model`). Без managed workspace pool fallback sandbox root
+теперь per-principal (owner — legacy `sandbox/project`, остальные —
+`sandbox/principals/<hash>/project`): member sandbox-сессия не читает/не пишет/
+не browse'ит owner tree, не выбирает owner root, persisted чужой sandbox root
+заменяется собственным; automation без сессии работает в root своего principal;
+project tool индексирует/ищет только root и vectors DB вызывающего, fs tool
+ограничен sandbox-областью вызывающего. Claim
+`identity.principal_isolation` v6 (partial — остаток ниже не закрыт), тесты двух
+principals — `tests/test_principal_isolation_gates.py`.
 
-**Остаток.** Существующие сессии member с уже установленным yolo/desktop не
-мигрируются молча — решение Owner, если такие существуют. Member с index-профилем
+**Остаток.** Claim остаётся partial. Существующие сессии member с уже
+установленным yolo/desktop не мигрируются молча — решение Owner, если такие
+существуют. Static-agent режим сохраняет legacy roots как отдельная
+поверхность. Member с index-профилем
 может выбрать root вне домашней директории: аудит 2026-12-14 показал, что это
 семантика профиля по построению (index обязан быть вне home, home для index закрыт,
 `workspace_paths.py`), а member сохраняет index намеренно; но комбинация

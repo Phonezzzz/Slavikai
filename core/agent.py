@@ -200,6 +200,8 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         workspace_access: WorkspaceAccess | None = None,
         workspace_pool: ManagedWorkspacePool | None = None,
         chatgpt_plan: ChatGPTPlan | None = None,
+        fallback_workspace_root: Path | str | None = None,
+        fallback_sandbox_root: Path | str | None = None,
     ) -> None:
         if workspace_access is not None and workspace_access.principal_id != user_id:
             raise ValueError("workspace principal mismatch")
@@ -220,6 +222,25 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self._workspace_run_observation: _WorkspaceRunObservation | None = None
         self._workspace_access = workspace_access
         self._workspace_pool = workspace_pool
+        # Per-principal fallback sandbox root bound by the server
+        # factory (owner: legacy sandbox/project; member: its
+        # principals root; managed pool: the managed root). None
+        # keeps legacy shared-root behaviour for direct/local use.
+        self.fallback_workspace_root: Path | None = (
+            Path(fallback_workspace_root).expanduser().resolve()
+            if fallback_workspace_root is not None
+            else None
+        )
+        # Sandbox area for fs/image tools: owner sandbox/, member
+        # sandbox/principals/<hash>/, managed pool the managed root
+        # itself (its parent holds other principals' workspaces).
+        self.fallback_sandbox_root: Path | None = (
+            Path(fallback_sandbox_root).expanduser().resolve()
+            if fallback_sandbox_root is not None
+            else self.fallback_workspace_root.parent
+            if self.fallback_workspace_root is not None
+            else None
+        )
         self._chatgpt_plan = chatgpt_plan
         self._python_backend: ComputerBackend | None = (
             ContainerComputerBackend(
@@ -250,7 +271,11 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self.brain = self._build_brain()
         self.logger = logging.getLogger("SlavikAI.Agent")
         self.tracer = Tracer()
-        self.auto_preset = AutoPresetRunner(self, progress_callback=self._record_auto_progress)
+        self.auto_preset = AutoPresetRunner(
+            self,
+            workspace_root=self.fallback_workspace_root,
+            progress_callback=self._record_auto_progress,
+        )
         self.desktop_execution_control = DesktopExecutionControl()
         self.desktop_runtime = DesktopRuntime(
             self,
@@ -463,7 +488,11 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         elif cfg.mode == "container":
             backend = ContainerComputerBackend(
                 image=cfg.container_image,
-                project_root=WORKSPACE_ROOT,
+                project_root=(
+                    Path(runtime_root)
+                    if (runtime_root := getattr(self, "runtime_workspace_root", None))
+                    else getattr(self, "fallback_workspace_root", None) or WORKSPACE_ROOT
+                ),
                 container_workspace=cfg.container_workspace,
                 runtime=cfg.container_engine,
             )
@@ -613,7 +642,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
 
         register_tool(
             "fs",
-            FilesystemTool(),
+            FilesystemTool(sandbox_root_getter=lambda: self.fallback_sandbox_root),
             enabled=self.tools_enabled.get("fs", False),
             capability="exec",
         )
@@ -633,14 +662,21 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         )
         register_tool(
             "project",
-            ProjectTool(),
+            ProjectTool(
+                workspace_root_getter=lambda: (
+                    Path(self.runtime_workspace_root)
+                    if self.runtime_workspace_root
+                    else self.fallback_workspace_root
+                ),
+                vectors_db_path_getter=lambda: getattr(self, "_vectors_db_path", None),
+            ),
             enabled=self.tools_enabled.get("project", False),
             capability="exec",
             risk_classes=["execute"],
         )
         register_tool(
             "image_analyze",
-            ImageAnalyzeTool(sandbox_root=SANDBOX_ROOT),
+            ImageAnalyzeTool(sandbox_root=self.fallback_sandbox_root or SANDBOX_ROOT),
             enabled=self.tools_enabled.get("image_analyze", False),
             capability="read",
         )

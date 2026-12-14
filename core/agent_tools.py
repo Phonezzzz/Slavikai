@@ -1205,11 +1205,20 @@ class AgentToolsMixin:
         self._workspace_diffs.clear()
         return diffs
 
+    def _diff_workspace_root(self) -> Path:
+        runtime_root = getattr(self, "runtime_workspace_root", None)
+        if isinstance(runtime_root, str) and runtime_root.strip():
+            return Path(runtime_root)
+        fallback_root = getattr(self, "fallback_workspace_root", None)
+        if isinstance(fallback_root, Path):
+            return fallback_root
+        return _workspace_root()
+
     def _normalize_workspace_path(self, raw_path: str) -> Path | None:
         if not raw_path:
             return None
         try:
-            return normalize_sandbox_path(raw_path, _workspace_root())
+            return normalize_sandbox_path(raw_path, self._diff_workspace_root())
         except Exception:  # noqa: BLE001
             return None
 
@@ -1237,7 +1246,7 @@ class AgentToolsMixin:
         before = self._read_workspace_text(path)
         if before is None:
             return None
-        rel_path = str(path.relative_to(_workspace_root()))
+        rel_path = str(path.relative_to(self._diff_workspace_root()))
         self._workspace_diff_baselines.setdefault(rel_path, before)
         return rel_path
 

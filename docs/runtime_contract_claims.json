@@ -36,9 +36,9 @@
     {
       "id": "identity.principal_isolation",
       "scope": "security",
-      "status": "implemented",
+      "status": "partial",
       "owner": "security",
-      "version": 5,
+      "version": 6,
       "source": "docs/SOURCE_OF_TRUTH.md",
       "verified_by": [
         "tests/ui_api/test_auth_and_session.py",
@@ -50,9 +50,11 @@
         "server/principal_storage.py",
         "tests/test_principal_isolation_gates.py",
         "server/http/handlers/settings.py",
-        "server/http/handlers/embeddings.py"
+        "server/http/handlers/embeddings.py",
+        "server/http/common/workspace_paths.py",
+        "tools/project_tool.py"
       ],
-      "summary": "Sessions, mutable Agent runtime state, Memory, vectors and persistent Desktop approvals are principal-scoped; owner retains the legacy data paths. Session import never grants host privileges (yolo downgraded to index, workspace root and trace ids stripped, desktop mode downgraded to ask, plan approvals/task/auto state cleared), the session cap prunes per principal under an instance-wide budget that refuses new sessions instead of evicting another principal's (import capacity is checked before replace), automation trace diagnostics require trace ownership or the admin Bearer, and raising a session to yolo, switching to desktop mode, starting local Ollama and STT are owner-only. Foreign and missing sessions are refused identically (404 session_not_found) on explicit-resource, resolve and automation paths, so probing another principal's session id carries no existence oracle; creating a session by client-supplied id remains distinguishable from refusal by design (named automation sessions and UI continuity). Installation configuration (providers and key presence, policy/yolo state, global tools state, memory/embeddings config, default model, TTS endpoint) is owner-only in settings: members receive only their personal preferences, embeddings status redacts the raw load error and install command for non-owners, and model catalog errors are sanitized for non-owners."
+      "summary": "Sessions, mutable Agent runtime state, Memory, vectors and persistent Desktop approvals are principal-scoped; the owner retains the legacy data paths. Without a managed workspace pool the sandbox fallback root is per-principal (owner: sandbox/project; others: sandbox/principals/<hash>/project): member sandbox sessions cannot read, write, browse or git-diff the owner tree, cannot select the owner root, and a persisted foreign sandbox root is replaced by their own; automation without a session runs in its own principal root; the project tool indexes/searches only the caller's root and vectors DB, and the fs tool is confined to the caller's sandbox area. Session import never grants host privileges (yolo downgraded to index, workspace root and trace ids stripped, desktop mode downgraded to ask, plan approvals/task/auto state cleared), the session cap prunes per principal under an instance-wide budget, automation trace diagnostics require trace ownership or the admin Bearer, and raising a session to yolo, switching to desktop mode, starting local Ollama and STT are owner-only. Foreign and missing sessions are refused identically (404 session_not_found) on explicit-resource, resolve and automation paths; creating a session by client-supplied id remains distinguishable by design. Installation configuration is owner-only in settings, and model catalog errors (GET /ui/api/models and POST /ui/api/session-model) are sanitized for non-owners. Residual, not covered: existing member sessions already holding yolo/desktop are not migrated (Owner decision), member+index profile semantics are unchanged pending an Owner decision, /healthz still reports version/build_sha publicly, the static-agent mode remains a separate surface with legacy roots, and client-supplied session-id creation stays distinguishable by design."
     },
     {
       "id": "runtime.ask.zero_side_effects",

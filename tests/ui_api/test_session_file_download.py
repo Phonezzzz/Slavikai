@@ -29,6 +29,8 @@ MAX_DOWNLOAD_BYTES = 5_000_000
 
 
 class _StubHub:
+    legacy_principal_id = "owner-1"
+
     def __init__(self, files: list[str]) -> None:
         self._files = files
 
@@ -37,6 +39,12 @@ class _StubHub:
 
     async def get_session_access(self, session_id: str, principal_id: str) -> str:
         return "owned"
+
+    async def get_session_principal_id(self, session_id: str) -> str:
+        return "owner-1"
+
+    async def get_workspace_root(self, session_id: str) -> None:
+        return None
 
 
 class _FakeRequest:

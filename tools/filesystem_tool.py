@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
@@ -13,7 +14,7 @@ MAX_WRITE_BYTES: Final[int] = 1_000_000  # ~1 MB
 SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
 
 
-def handle_filesystem(request: ToolRequest) -> ToolResult:
+def handle_filesystem(request: ToolRequest, *, sandbox_root: Path | None = None) -> ToolResult:
     """
     Файловый инструмент с песочницей.
     Поддержка:
@@ -24,10 +25,11 @@ def handle_filesystem(request: ToolRequest) -> ToolResult:
     name = str(request.args.get("op") or request.name)
     args = request.args
     path_value = str(args.get("path", "") or "")
+    root = (sandbox_root or SANDBOX_ROOT).resolve()
 
     try:
         if name == "list":
-            target_dir = normalize_sandbox_path(path_value or ".", SANDBOX_ROOT)
+            target_dir = normalize_sandbox_path(path_value or ".", root)
             if not target_dir.exists():
                 return ToolResult.failure(f"Каталог не найден: {path_value}")
             if not target_dir.is_dir():
@@ -39,7 +41,7 @@ def handle_filesystem(request: ToolRequest) -> ToolResult:
             )
 
         if name == "read":
-            target_file = normalize_sandbox_path(path_value, SANDBOX_ROOT)
+            target_file = normalize_sandbox_path(path_value, root)
             if not target_file.exists() or not target_file.is_file():
                 return ToolResult.failure(f"Файл не найден: {path_value}")
             size = target_file.stat().st_size
@@ -54,7 +56,7 @@ def handle_filesystem(request: ToolRequest) -> ToolResult:
             )
 
         if name == "write":
-            target_file = normalize_sandbox_path(path_value, SANDBOX_ROOT)
+            target_file = normalize_sandbox_path(path_value, root)
             content = str(args.get("content", "") or "")
             if len(content.encode("utf-8")) > MAX_WRITE_BYTES:
                 return ToolResult.failure("Лимит записи превышен (макс 1 МБ).")
@@ -73,7 +75,19 @@ def handle_filesystem(request: ToolRequest) -> ToolResult:
 
 
 class FilesystemTool:
-    """Класс-обёртка для файлового инструмента (Tool.handle совместимый)."""
+    """Класс-обёртка для файлового инструмента (Tool.handle совместимый).
+
+    The root getter binds the tool to the owning Agent's principal
+    sandbox area (owner: sandbox/; member: sandbox/principals/<hash>/);
+    without it the legacy shared sandbox root applies (direct/local
+    use only).
+    """
+
+    def __init__(self, *, sandbox_root_getter: Callable[[], Path | None] | None = None) -> None:
+        self._sandbox_root_getter = sandbox_root_getter
 
     def handle(self, request: ToolRequest) -> ToolResult:  # noqa: D401 - очевидно
-        return handle_filesystem(request)
+        return handle_filesystem(
+            request,
+            sandbox_root=self._sandbox_root_getter() if self._sandbox_root_getter else None,
+        )

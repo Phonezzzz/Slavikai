@@ -543,9 +543,14 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
     else:
         models, fetch_error = await asyncio.to_thread(api._fetch_provider_models, provider)
     if fetch_error and _load_provider_instance(provider) is None:
+        # Raw catalog fetch errors can carry endpoint details of the
+        # installation configuration; a member only needs to know
+        # the catalog is unavailable (same rule as GET /ui/api/models).
+        identity = _request_identity(request)
+        owner = identity is not None and identity.role == "owner"
         return error_response(
             status=502,
-            message=fetch_error,
+            message=fetch_error if owner else "Каталог провайдера недоступен.",
             error_type="provider_error",
             code="provider_models_unavailable",
         )
@@ -1011,7 +1016,12 @@ async def handle_ui_session_file_download(request: web.Request) -> web.Response:
             code="session_file_not_found",
         )
     try:
-        content = _read_workspace_file_bytes(path_raw)
+        # Session files live under the session principal's own
+        # workspace root, not the shared legacy owner root.
+        content = _read_workspace_file_bytes(
+            path_raw,
+            workspace_root=await _workspace_root_for_session(hub, session_id),
+        )
     except FileNotFoundError:
         return error_response(
             status=404,

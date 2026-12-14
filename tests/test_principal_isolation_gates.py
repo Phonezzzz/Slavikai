@@ -19,14 +19,19 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from config.http_server_config import HttpAuthConfig
 from core.tracer import Tracer
+from llm.types import ModelConfig
 from server.http.app import create_app
 from server.http.common.auth import _principal_id_from_token
 from server.http.common.request_identity import VerifiedAccessClaims
+from server.principal_storage import principal_storage_paths, principal_workspace_root
 from server.ui_hub import UIHub
 from server.ui_session_storage import InMemoryUISessionStorage
 from shared.identity import principal_id_for_email
+from shared.models import ToolRequest
 from tests.test_cloudflare_access import StubAccessVerifier
 from tests.ui_api.fakes import DummyAgent
+from tools.workspace_tools import WriteFileTool
+from tools.workspace_tools import get_workspace_root as get_runtime_workspace_root
 
 OWNER = {"Cf-Access-Jwt-Assertion": "owner"}
 MEMBER = {"Cf-Access-Jwt-Assertion": "member"}
@@ -162,7 +167,14 @@ def test_import_sanitizes_host_privileges_for_member_and_owner(monkeypatch, tmp_
 
                 policy = await hub.get_session_policy(session_id)
                 assert policy == {"profile": "index"}
-                assert await hub.get_workspace_root(session_id) is None
+                # Cleared root resolves to the importer's own fallback
+                # root (owner: legacy; member: principals root), never
+                # the imported /home/owner/private-project.
+                effective_root = await hub.get_workspace_root(session_id)
+                assert effective_root is not None
+                assert "private-project" not in effective_root
+                if headers is MEMBER:
+                    assert "principals" in effective_root
                 workflow = await hub.get_session_workflow(session_id)
                 assert workflow["mode"] == "ask"
                 assert workflow["active_task"] is None
@@ -344,6 +356,10 @@ async def _security_post(client, headers, session_id, profile):
 
 
 def test_member_cannot_raise_session_to_yolo(monkeypatch, tmp_path) -> None:
+    legacy_root = tmp_path / "sandbox" / "project"
+    legacy_root.mkdir(parents=True)
+    monkeypatch.setattr("server.http_api.WORKSPACE_ROOT", legacy_root)
+
     async def run() -> None:
         client = await _start(monkeypatch, tmp_path)
         try:
@@ -358,10 +374,15 @@ def test_member_cannot_raise_session_to_yolo(monkeypatch, tmp_path) -> None:
             allowed = await _security_post(client, MEMBER, member_session, "index")
             assert allowed.status == 200
             assert await hub.get_session_policy(member_session) == {"profile": "index"}
-            # Sandbox requires a root inside the sandbox workspace.
-            from server.http_api import WORKSPACE_ROOT
-
-            await hub.set_workspace_root(member_session, str(WORKSPACE_ROOT))
+            # Sandbox requires a root inside the member's own sandbox
+            # workspace (not the owner's legacy root).
+            member_root = principal_workspace_root(
+                principal_id=principal_id_for_email("member@example.com"),
+                owner_principal_id=principal_id_for_email("owner@example.com"),
+                legacy_workspace_root=legacy_root,
+            )
+            member_root.mkdir(parents=True, exist_ok=True)
+            await hub.set_workspace_root(member_session, str(member_root))
             allowed = await _security_post(client, MEMBER, member_session, "sandbox")
             assert allowed.status == 200
             assert await hub.get_session_policy(member_session) == {"profile": "sandbox"}
@@ -686,6 +707,290 @@ def test_member_models_catalog_error_is_sanitized(monkeypatch, tmp_path) -> None
             assert owner.status == 200
             owner_rows = (await owner.json())["providers"]
             assert "internal.example" in owner_rows[0]["error"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+class _RecordingWorkspaceAgent(DummyAgent):
+    """Writes through the real workspace tool under the handler-set root."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.applied_root: str | None = None
+        self.respond_root: str | None = None
+        self.last_chat_interaction_id: str | None = None
+        self.last_decision_packet = None
+        self.last_approval_request = None
+
+    def apply_runtime_workspace_root(self, workspace_root: str | None) -> None:
+        self.applied_root = workspace_root
+        self.runtime_workspace_root = workspace_root
+
+    def call_tool(self, name, args=None, raw_input=None, **kwargs):
+        if name == "workspace_write":
+            return WriteFileTool().handle(ToolRequest(name=name, args=args or {}))
+        return super().call_tool(name, args=args, raw_input=raw_input, **kwargs)
+
+    def respond(self, messages, *, auto_capture=None):
+        self.respond_root = str(get_runtime_workspace_root())
+        self.last_chat_interaction_id = "recording-trace-id"
+        return super().respond(messages, auto_capture=auto_capture)
+
+
+def _legacy_sandbox(monkeypatch, tmp_path: Path) -> Path:
+    legacy_root = tmp_path / "sandbox" / "project"
+    legacy_root.mkdir(parents=True)
+    (legacy_root / "owner-secret.txt").write_text("owner secret", encoding="utf-8")
+    (legacy_root / "owner-only.txt").write_text("owner only", encoding="utf-8")
+    (legacy_root / "owner-dir").mkdir()
+    monkeypatch.setattr("server.http_api.WORKSPACE_ROOT", legacy_root)
+    return legacy_root
+
+
+def _member_root(legacy_root: Path) -> Path:
+    return principal_workspace_root(
+        principal_id=principal_id_for_email("member@example.com"),
+        owner_principal_id=principal_id_for_email("owner@example.com"),
+        legacy_workspace_root=legacy_root,
+    )
+
+
+def test_member_sandbox_workspace_is_isolated_from_owner(monkeypatch, tmp_path) -> None:
+    legacy_root = _legacy_sandbox(monkeypatch, tmp_path)
+    member_root = _member_root(legacy_root)
+    agent = _RecordingWorkspaceAgent()
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path, agent=agent)
+        try:
+            hub = client.app["ui_hub"]
+            owner_session = await hub.create_session(principal_id_for_email("owner@example.com"))
+            member_session = await hub.create_session(principal_id_for_email("member@example.com"))
+            owner_headers = {**OWNER, "X-Slavik-Session": owner_session}
+            member_headers = {**MEMBER, "X-Slavik-Session": member_session}
+
+            # Owner keeps the legacy root; member falls back to its own.
+            owner_root = await client.get("/ui/api/workspace/root", headers=owner_headers)
+            assert (await owner_root.json())["root_path"] == str(legacy_root)
+            member_root_response = await client.get(
+                "/ui/api/workspace/root", headers=member_headers
+            )
+            assert (await member_root_response.json())["root_path"] == str(member_root)
+
+            # Tree/browse/file never expose owner files to the member.
+            tree = await client.get("/ui/api/workspace/tree", headers=member_headers)
+            assert tree.status == 200
+            tree_payload = await tree.json()
+            assert tree_payload["root_path"] == str(member_root)
+            assert "owner-secret" not in json.dumps(tree_payload)
+            browse = await client.get("/ui/api/workspace/browse", headers=member_headers)
+            assert browse.status == 200
+            browse_payload = await browse.json()
+            assert browse_payload["path"] == str(member_root)
+            assert "owner-dir" not in json.dumps(browse_payload["entries"])
+            member_read = await client.get(
+                "/ui/api/workspace/file?path=owner-secret.txt", headers=member_headers
+            )
+            assert member_read.status == 400
+            assert "owner secret" not in await member_read.text()
+            owner_read = await client.get(
+                "/ui/api/workspace/file?path=owner-secret.txt", headers=owner_headers
+            )
+            assert owner_read.status == 200
+            assert (await owner_read.json())["content"] == "owner secret"
+
+            # Member cannot select the owner root; its own root works.
+            select_owner = await client.post(
+                "/ui/api/workspace/root/select",
+                headers=member_headers,
+                json={"root_path": str(legacy_root)},
+            )
+            assert select_owner.status == 400
+            select_own = await client.post(
+                "/ui/api/workspace/root/select",
+                headers=member_headers,
+                json={"root_path": str(member_root)},
+            )
+            assert select_own.status == 200
+
+            # Member write of the same relative path lands in its own
+            # root and leaves the owner file untouched.
+            write = await client.put(
+                "/ui/api/workspace/file",
+                headers=member_headers,
+                json={"path": "owner-secret.txt", "content": "member file"},
+            )
+            assert write.status == 200
+            assert (legacy_root / "owner-secret.txt").read_text(encoding="utf-8") == (
+                "owner secret"
+            )
+            assert (member_root / "owner-secret.txt").read_text(encoding="utf-8") == ("member file")
+
+            # A persisted member root pointing at the owner tree (from
+            # before the separation) is replaced by the member root.
+            await hub.set_workspace_root(member_session, str(legacy_root))
+            assert await hub.get_workspace_root(member_session) == str(member_root)
+            member_read = await client.get(
+                "/ui/api/workspace/file?path=owner-only.txt", headers=member_headers
+            )
+            assert member_read.status == 400
+            assert "owner only" not in await member_read.text()
+            git_diff = await client.get("/ui/api/workspace/git-diff", headers=member_headers)
+            assert (await git_diff.json())["root_path"] == str(member_root)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_automation_without_session_uses_own_workspace_root(monkeypatch, tmp_path) -> None:
+    legacy_root = _legacy_sandbox(monkeypatch, tmp_path)
+    automation_root = principal_workspace_root(
+        principal_id=_principal_id_from_token("api-test-token"),
+        owner_principal_id=principal_id_for_email("owner@example.com"),
+        legacy_workspace_root=legacy_root,
+    )
+    agent = _RecordingWorkspaceAgent()
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path, agent=agent)
+        try:
+            await client.app["runtime_model_state"].set_global_main(
+                ModelConfig(provider="ollama", model="test")
+            )
+            response = await client.post(
+                "/v1/chat/completions",
+                headers=API_BEARER,
+                json={
+                    "model": "slavik",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+            assert response.status == 200
+            assert agent.applied_root == str(automation_root)
+            assert agent.respond_root == str(automation_root)
+            assert automation_root != legacy_root
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_project_tool_uses_caller_root_and_vectors(monkeypatch, tmp_path) -> None:
+    from shared.models import VectorSearchResult
+    from tools.project_tool import ProjectTool, handle_project_request
+
+    legacy_root = _legacy_sandbox(monkeypatch, tmp_path)
+    member_root = _member_root(legacy_root)
+    member_root.mkdir(parents=True, exist_ok=True)
+    (member_root / "member.py").write_text("member code", encoding="utf-8")
+    owner_storage = principal_storage_paths(
+        principal_id=principal_id_for_email("owner@example.com"),
+        owner_principal_id=principal_id_for_email("owner@example.com"),
+        memory_root=tmp_path / "memory",
+    )
+    member_storage = principal_storage_paths(
+        principal_id=principal_id_for_email("member@example.com"),
+        owner_principal_id=principal_id_for_email("owner@example.com"),
+        memory_root=tmp_path / "memory",
+    )
+    indexed_paths: list[str] = []
+
+    class _FakeVectorIndex:
+        def __init__(self, db_path, **_kwargs) -> None:
+            self.db_path = str(db_path)
+
+        def ensure_runtime_ready(self) -> None:
+            return
+
+        def index_text(self, path, content, namespace="default", meta=None) -> None:
+            indexed_paths.append(path)
+
+        def search(self, query, namespace="default", top_k=5):
+            if self.db_path == str(owner_storage.vectors_db):
+                return [
+                    VectorSearchResult(
+                        path=str(legacy_root / "owner-secret.txt"),
+                        snippet="owner secret",
+                        score=0.9,
+                    )
+                ]
+            return []
+
+        def close(self) -> None:
+            return
+
+    monkeypatch.setattr("tools.project_tool.VectorIndex", _FakeVectorIndex)
+    find_request = ToolRequest(name="project", args={"cmd": "find", "args": ["secret"]})
+
+    member_find = handle_project_request(
+        find_request,
+        workspace_root=member_root,
+        vectors_db_path=member_storage.vectors_db,
+    )
+    assert member_find.ok
+    assert member_find.data["matches"] == []
+    assert "owner secret" not in json.dumps(member_find.data)
+
+    owner_find = handle_project_request(
+        find_request,
+        workspace_root=legacy_root,
+        vectors_db_path=owner_storage.vectors_db,
+    )
+    assert owner_find.ok
+    assert len(owner_find.data["matches"]) == 2
+
+    # Index walks only the caller's root.
+    member_index = handle_project_request(
+        ToolRequest(name="project", args={"cmd": "index", "args": ["."]}),
+        workspace_root=member_root,
+        vectors_db_path=member_storage.vectors_db,
+    )
+    assert member_index.ok
+    assert indexed_paths == [str(member_root / "member.py")]
+
+    # The Agent-bound tool resolves root/vectors through its getters.
+    tool = ProjectTool(
+        workspace_root_getter=lambda: member_root,
+        vectors_db_path_getter=lambda: member_storage.vectors_db,
+    )
+    assert tool.handle(find_request).data["matches"] == []
+
+
+def test_member_session_model_error_is_sanitized(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        "server.http_api._fetch_provider_models",
+        lambda provider, **kwargs: (
+            [],
+            "GET https://internal.example/v1/models failed: /home/owner/key",
+        ),
+    )
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path)
+        try:
+            hub = client.app["ui_hub"]
+            member_session = await hub.create_session(principal_id_for_email("member@example.com"))
+            member = await client.post(
+                "/ui/api/session-model",
+                headers={**MEMBER, "X-Slavik-Session": member_session},
+                json={"provider": "deepseek", "model": "deepseek-chat"},
+            )
+            assert member.status == 502
+            member_payload = await member.json()
+            assert member_payload["error"]["message"] == "Каталог провайдера недоступен."
+            assert "internal.example" not in json.dumps(member_payload)
+
+            owner_session = await hub.create_session(principal_id_for_email("owner@example.com"))
+            owner = await client.post(
+                "/ui/api/session-model",
+                headers={**OWNER, "X-Slavik-Session": owner_session},
+                json={"provider": "deepseek", "model": "deepseek-chat"},
+            )
+            assert owner.status == 502
+            assert "internal.example" in (await owner.json())["error"]["message"]
         finally:
             await client.close()
 

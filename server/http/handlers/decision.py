@@ -19,7 +19,7 @@ from core.desktop_policy import (
     RuleSource,
 )
 from server.agent_provider import ScopedAgentProvider
-from server.http.common.auth import _request_principal_id, _require_owner
+from server.http.common.auth import _owner_principal_id, _request_principal_id, _require_owner
 from server.http.common.idempotency import fingerprint_json_payload
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.responses import error_response, json_response
@@ -39,6 +39,7 @@ from server.http.handlers.ui_chat import (
 )
 from server.http_api import (
     MAX_CONTENT_CHARS,
+    PROJECT_ROOT,
     UI_DECISION_RESPONSES,
     _agent_lock_for_request,
     _agent_scope,
@@ -64,6 +65,7 @@ from server.http_api import (
     _plan_mark_step,
     _plan_revision_value,
     _plan_with_status,
+    _principal_workspace_root,
     _resolve_agent,
     _resolve_github_target,
     _resolve_workspace_root_candidate,
@@ -75,6 +77,7 @@ from server.http_api import (
     _utc_now_iso,
     _workspace_root_for_session,
 )
+from server.principal_storage import principal_storage_paths
 from server.ui_hub import workflow_identity_fields
 from shared.models import JSONValue, ToolRequest, ToolResult
 from tools.workspace_tools import set_workspace_root as set_runtime_workspace_root
@@ -693,6 +696,10 @@ async def _complete_ui_decision(
                 target_root = _resolve_workspace_root_candidate(
                     root_raw.strip(),
                     policy_profile=profile,
+                    workspace_root=_principal_workspace_root(
+                        _agent_scope(request, session_id).principal_id,
+                        _owner_principal_id(request.app["auth_config"]),
+                    ),
                 )
             except ValueError as exc:
                 return {
@@ -740,7 +747,12 @@ async def _complete_ui_decision(
                         "error": str(exc),
                         "source_endpoint": source_endpoint,
                     }
-                target_path, relative_target = _resolve_github_target(repo_url)
+                principal_id = _agent_scope(request, session_id).principal_id
+                owner_principal_id = _owner_principal_id(request.app["auth_config"])
+                principal_root = _principal_workspace_root(principal_id, owner_principal_id)
+                target_path, relative_target = _resolve_github_target(
+                    repo_url, workspace_root=principal_root
+                )
                 cloned, clone_result = await _clone_github_repository(
                     repo_url=repo_url,
                     branch=branch,
@@ -749,7 +761,15 @@ async def _complete_ui_decision(
                 if not cloned:
                     response_text = f"GitHub import failed: {clone_result}"
                 else:
-                    indexed, index_result = _index_imported_project(relative_target)
+                    indexed, index_result = _index_imported_project(
+                        relative_target,
+                        workspace_root=principal_root,
+                        vectors_db_path=principal_storage_paths(
+                            principal_id=principal_id,
+                            owner_principal_id=owner_principal_id,
+                            memory_root=PROJECT_ROOT / "memory",
+                        ).vectors_db,
+                    )
                     if indexed:
                         response_text = f"GitHub import completed. {index_result}"
                     else:

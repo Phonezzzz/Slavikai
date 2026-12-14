@@ -83,7 +83,16 @@ def _resolve_owned_root_candidate(
         candidate = pool.resolve_root(principal, Path(path_raw).expanduser())
         if candidate.parent == pool.root.resolve():
             return candidate
-    return _resolve_workspace_root_candidate(path_raw, policy_profile=policy_profile)
+    # Sandbox candidates must stay inside the caller's own fallback
+    # root (owner: legacy sandbox/project; member: its hashed
+    # principals root), not the shared legacy root.
+    principal_root = api._principal_workspace_root(
+        _agent_scope(request, session_id).principal_id,
+        _owner_principal_id(request.app["auth_config"]),
+    )
+    return _resolve_workspace_root_candidate(
+        path_raw, policy_profile=policy_profile, workspace_root=principal_root
+    )
 
 
 async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from typing import Final
 
+from server.principal_storage import principal_workspace_root
 from server.ui_hub import UIHub
 from shared.models import JSONValue
 from shared.sandbox import is_private_runtime_path
@@ -16,13 +17,52 @@ async def workspace_root_for_session(
     hub: UIHub,
     session_id: str,
     fallback_root: Path,
+    principal_id: str | None = None,
+    owner_principal_id: str | None = None,
 ) -> Path:
+    """Effective workspace root for a session.
+
+    ``fallback_root`` is the legacy owner root (``sandbox/project``).
+    A non-owner principal without a managed workspace pool falls back
+    to its own ``sandbox/principals/<hash>/project`` root instead of
+    sharing the owner's files. A stored root inside the sandbox tree
+    but outside the principal's own root (for example a member
+    session persisted before this separation, pointing at the owner
+    root) is likewise replaced by the principal's own root; stored
+    roots outside the sandbox tree keep index/yolo semantics.
+    """
+    resolved_principal = principal_id
+    if resolved_principal is None:
+        resolved_principal = await hub.get_session_principal_id(session_id)
+    resolved_owner = owner_principal_id or hub.legacy_principal_id
+    own_root = fallback_root
+    if resolved_principal:
+        own_root = principal_workspace_root(
+            principal_id=resolved_principal,
+            owner_principal_id=resolved_owner,
+            legacy_workspace_root=fallback_root,
+        )
     stored_root = await hub.get_workspace_root(session_id)
     if isinstance(stored_root, str) and stored_root.strip():
         candidate = Path(stored_root).expanduser().resolve()
         if not is_private_runtime_path(candidate) and candidate.is_dir():
-            return candidate
-    return fallback_root
+            if (
+                resolved_principal
+                and resolved_principal.strip() != resolved_owner.strip()
+                and candidate.is_relative_to(fallback_root.parent.resolve())
+                and not candidate.is_relative_to(own_root.resolve())
+            ):
+                pass  # Foreign sandbox root: fall through to own root.
+            else:
+                return candidate
+    if own_root != fallback_root:
+        try:
+            own_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # Fail closed on the principal's own (missing) root rather
+            # than silently sharing the owner's legacy root.
+            pass
+    return own_root
 
 
 def resolve_workspace_root_candidate(

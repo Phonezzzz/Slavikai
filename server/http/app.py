@@ -64,7 +64,7 @@ from server.http.common.runtime_model_state import (
 )
 from server.observability import install_structured_logging, log_event
 from server.preferences_store import PreferencesStore
-from server.principal_storage import principal_storage_paths
+from server.principal_storage import principal_storage_paths, principal_workspace_root
 from server.ui_hub import UIHub
 from server.ui_session_storage import SQLiteUISessionStorage, UISessionStorage
 from shared.sandbox import CHATGPT_PLAN_STORAGE
@@ -392,11 +392,38 @@ def create_app(
     app["workspace_execution_probe"] = _workspace_execution_probe
 
     def _workspace_root_policy(principal_id: str, selected: str | None) -> str | None:
-        if workspace_pool is None:
+        if workspace_pool is not None:
+            if selected is None and workspace_profile is None:
+                return None
+            return str(
+                workspace_pool.resolve_root(principal_id, Path(selected) if selected else None)
+            )
+        # No managed pool: principals must not share the legacy
+        # sandbox/project root. The owner keeps it; everyone else
+        # falls back to sandbox/principals/<hash>/project, and a
+        # stored root inside the sandbox tree but outside the
+        # principal's own root (e.g. persisted before this
+        # separation) is replaced by the principal's own root.
+        # Roots outside the sandbox tree keep index/yolo semantics.
+        own_root = principal_workspace_root(
+            principal_id=principal_id,
+            owner_principal_id=owner_principal_id,
+            legacy_workspace_root=api.WORKSPACE_ROOT,
+        )
+        if selected is not None and principal_id.strip() == owner_principal_id.strip():
             return selected
-        if selected is None and workspace_profile is None:
-            return None
-        return str(workspace_pool.resolve_root(principal_id, Path(selected) if selected else None))
+        if selected is not None:
+            candidate = Path(selected).expanduser().resolve()
+            sandbox_root = api.WORKSPACE_ROOT.parent.resolve()
+            if not candidate.is_relative_to(sandbox_root) or candidate.is_relative_to(
+                own_root.resolve()
+            ):
+                return selected
+        try:
+            own_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return str(own_root)
 
     app["managed_workspace_pool"] = workspace_pool
 
@@ -415,7 +442,19 @@ def create_app(
                 owner_principal_id=owner_principal_id,
                 memory_root=api.PROJECT_ROOT / "memory",
             )
-            workspace_kwargs: dict[str, object] = {}
+            fallback_root = principal_workspace_root(
+                principal_id=scope.principal_id,
+                owner_principal_id=owner_principal_id,
+                legacy_workspace_root=api.WORKSPACE_ROOT,
+            )
+            try:
+                fallback_root.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            workspace_kwargs: dict[str, object] = {
+                "fallback_workspace_root": fallback_root,
+                "fallback_sandbox_root": fallback_root.parent,
+            }
             if chatgpt_plan is not None and scope.principal_id == owner_principal_id:
                 workspace_kwargs["chatgpt_plan"] = chatgpt_plan
             if workspace_pool is not None:
@@ -426,6 +465,8 @@ def create_app(
                 except (WorkspaceUnavailable, OSError):
                     logger.warning("Managed workspace unavailable for scoped Agent")
                 if owner is not None:
+                    workspace_kwargs["fallback_workspace_root"] = owner.root
+                    workspace_kwargs["fallback_sandbox_root"] = owner.root
                     access = WorkspaceAccess(
                         owner,
                         scope.principal_id,
@@ -516,7 +557,7 @@ def create_app(
     app["ui_hub"] = UIHub(
         storage=resolved_ui_storage,
         default_model_getter=_default_session_model,
-        workspace_root_policy=_workspace_root_policy if workspace_pool is not None else None,
+        workspace_root_policy=_workspace_root_policy,
         legacy_principal_id=owner_principal_id,
         legacy_principal_aliases=_legacy_owner_principal_aliases(),
         on_session_pruned=_on_session_pruned,

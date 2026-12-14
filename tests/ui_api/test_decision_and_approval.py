@@ -565,7 +565,7 @@ def test_ui_decision_respond_project_command_github_import_resumes_clone_and_ind
         parts = args_raw.strip().split()
         return parts[0], parts[1] if len(parts) > 1 else None
 
-    def fake_resolve(repo_url: str) -> tuple[Path, str]:
+    def fake_resolve(repo_url: str, **kwargs: object) -> tuple[Path, str]:
         return target_path, "github/example/repo"
 
     async def fake_clone(
@@ -574,7 +574,7 @@ def test_ui_decision_respond_project_command_github_import_resumes_clone_and_ind
         (target_path / "README.md").write_text("# test\n", encoding="utf-8")
         return True, "ok"
 
-    def fake_index(relative_path: str) -> tuple[bool, str]:
+    def fake_index(relative_path: str, **kwargs: object) -> tuple[bool, str]:
         return True, "Code=1, Docs=1"
 
     monkeypatch.setattr("server.http.handlers.decision._parse_github_import_args", fake_parse)

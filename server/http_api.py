@@ -281,10 +281,26 @@ _provider_settings_payload = _SETTINGS_RUNTIME.provider_settings_payload
 _build_settings_payload = _SETTINGS_RUNTIME.build_settings_payload
 
 
-def _read_workspace_file_bytes(path_raw: str) -> bytes:
+def _principal_workspace_root(principal_id: str, owner_principal_id: str) -> Path:
+    """Per-principal fallback sandbox root (owner: legacy root)."""
+    from server.principal_storage import principal_workspace_root
+
+    root = principal_workspace_root(
+        principal_id=principal_id,
+        owner_principal_id=owner_principal_id,
+        legacy_workspace_root=WORKSPACE_ROOT,
+    )
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return root
+
+
+def _read_workspace_file_bytes(path_raw: str, *, workspace_root: Path | None = None) -> bytes:
     return workspace_runtime._read_workspace_file_bytes(
         path_raw,
-        workspace_root=WORKSPACE_ROOT,
+        workspace_root=workspace_root or WORKSPACE_ROOT,
         max_download_bytes=MAX_DOWNLOAD_BYTES,
     )
 

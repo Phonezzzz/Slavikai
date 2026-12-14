@@ -13,7 +13,7 @@ from aiohttp import web
 from core.response_preferences import ResponsePreferences
 from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, TaskRunStore
 from server.agent_provider import ScopedAgentProvider
-from server.http.common.auth import _request_principal_id
+from server.http.common.auth import _owner_principal_id, _request_principal_id
 from server.http.common.chat_payload import (
     _project_agent_response,
 )
@@ -28,13 +28,13 @@ from server.http.common.runtime_contract import (
 )
 from server.http_api import (
     TOOL_PIPELINE_ENABLED,
-    WORKSPACE_ROOT,
     _agent_lock_for_request,
     _agent_scope,
     _build_effective_tools_state,
     _load_effective_session_security,
     _model_not_selected_response,
     _parse_chat_request,
+    _principal_workspace_root,
     _resolve_provider_api_key,
     _workspace_root_for_session,
 )
@@ -220,7 +220,14 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 if explicit_session_id is None:
                     tools = _build_effective_tools_state(session_override=None)
                     tools["safe_mode"] = True
-                    return (tools, {"profile": "sandbox"}), WORKSPACE_ROOT
+                    # No session: the automation principal still gets
+                    # its own sandbox root, never the owner's legacy
+                    # root (in token mode the automation principal is
+                    # the owner and keeps the legacy root).
+                    return (tools, {"profile": "sandbox"}), _principal_workspace_root(
+                        scope.principal_id,
+                        _owner_principal_id(request.app["auth_config"]),
+                    )
                 return (
                     await _load_effective_session_security(hub=hub, session_id=session_id),
                     await _workspace_root_for_session(hub, session_id),

@@ -713,6 +713,11 @@ class UIHub:
         self._restore_folders()
         self._reconcile_session_folders()
 
+    @property
+    def legacy_principal_id(self) -> str:
+        """Owner principal id sessions are normalized against."""
+        return self._legacy_principal_id
+
     def _new_session_state(self, principal_id: str) -> _SessionState:
         state = _SessionState(principal_id=principal_id)
         selected = self._default_model_getter() if self._default_model_getter else None

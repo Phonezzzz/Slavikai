@@ -41,7 +41,7 @@ def _validate_github_segment(value: str) -> str:
     return normalized
 
 
-def resolve_github_target(repo_url: str) -> tuple[Path, str]:
+def resolve_github_target(repo_url: str, *, workspace_root: Path | None = None) -> tuple[Path, str]:
     parsed = urlparse(repo_url)
     if parsed.scheme not in {"https", "http"}:
         raise ValueError("Поддерживаются только http(s) GitHub URL.")
@@ -53,15 +53,20 @@ def resolve_github_target(repo_url: str) -> tuple[Path, str]:
     owner = _validate_github_segment(path_parts[0])
     repo_name_raw = path_parts[1].removesuffix(".git")
     repo_name = _validate_github_segment(repo_name_raw)
-    GITHUB_ROOT.mkdir(parents=True, exist_ok=True)
-    target_root = GITHUB_ROOT / owner
+    # Clone into the caller's own workspace root (owner: legacy
+    # sandbox/project; member: its principals root), never the
+    # shared legacy tree.
+    root = (workspace_root or SANDBOX_PROJECT_ROOT).resolve()
+    github_root = root / "github"
+    github_root.mkdir(parents=True, exist_ok=True)
+    target_root = github_root / owner
     target_root.mkdir(parents=True, exist_ok=True)
     candidate = target_root / repo_name
     suffix = 1
     while candidate.exists():
         candidate = target_root / f"{repo_name}-{suffix}"
         suffix += 1
-    relative_target = candidate.resolve().relative_to(SANDBOX_PROJECT_ROOT)
+    relative_target = candidate.resolve().relative_to(root)
     return candidate, str(relative_target)
 
 
@@ -105,13 +110,20 @@ async def clone_github_repository(
     return False, SANDBOX_EXECUTION_MESSAGE
 
 
-def index_imported_project(relative_path: str) -> tuple[bool, str]:
+def index_imported_project(
+    relative_path: str,
+    *,
+    workspace_root: Path | None = None,
+    vectors_db_path: Path | None = None,
+) -> tuple[bool, str]:
     try:
         tool_result = handle_project_request(
             ToolRequest(
                 name="project",
                 args={"cmd": "index", "args": [relative_path]},
             ),
+            workspace_root=workspace_root,
+            vectors_db_path=vectors_db_path,
         )
     except Exception as exc:  # noqa: BLE001
         return False, f"project index exception: {exc}"

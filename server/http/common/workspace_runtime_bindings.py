@@ -31,12 +31,16 @@ class WorkspaceRuntimeBindings:
     def _workspace_root(self) -> Path:
         return self.workspace_root_getter()
 
-    async def workspace_root_for_session(self, hub: UIHub, session_id: str) -> Path:
+    async def workspace_root_for_session(
+        self, hub: UIHub, session_id: str, *, principal_id: str | None = None
+    ) -> Path:
         try:
             return await workspace_paths.workspace_root_for_session(
                 hub=hub,
                 session_id=session_id,
                 fallback_root=self._workspace_root(),
+                principal_id=principal_id,
+                owner_principal_id=hub.legacy_principal_id,
             )
         except WorkspaceUnavailable as exc:
             raise web.HTTPConflict(
@@ -51,11 +55,17 @@ class WorkspaceRuntimeBindings:
                 content_type="application/json",
             ) from exc
 
-    def resolve_workspace_root_candidate(self, path_raw: str, *, policy_profile: str) -> Path:
+    def resolve_workspace_root_candidate(
+        self,
+        path_raw: str,
+        *,
+        policy_profile: str,
+        workspace_root: Path | None = None,
+    ) -> Path:
         return workspace_paths.resolve_workspace_root_candidate(
             path_raw,
             policy_profile=policy_profile,
-            workspace_root=self._workspace_root(),
+            workspace_root=workspace_root or self._workspace_root(),
         )
 
     def index_workspace_root(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
@@ -18,38 +19,48 @@ SANDBOX_ROOT: Final[Path] = Path("sandbox/project").resolve()
 SANDBOX_ROOT.mkdir(parents=True, exist_ok=True)
 
 
-def _normalize_path(raw: str) -> Path:
+def _normalize_path(raw: str, root: Path) -> Path:
     try:
-        return normalize_sandbox_path(raw or ".", SANDBOX_ROOT)
+        return normalize_sandbox_path(raw or ".", root)
     except SandboxViolationError as exc:
         raise ValueError("Путь вне sandbox/project запрещён") from exc
 
 
-def _resolve_in_sandbox(path: Path) -> Path:
+def _resolve_in_sandbox(path: Path, root: Path) -> Path:
     resolved = path.resolve()
     try:
-        resolved.relative_to(SANDBOX_ROOT)
+        resolved.relative_to(root)
     except ValueError as exc:
         raise ValueError("Путь вне sandbox/project запрещён") from exc
     return resolved
 
 
-def handle_project_request(request: ToolRequest) -> ToolResult:
+def handle_project_request(
+    request: ToolRequest,
+    *,
+    workspace_root: Path | None = None,
+    vectors_db_path: Path | str | None = None,
+) -> ToolResult:
+    # The caller binds its own workspace root and vectors DB (owner:
+    # legacy sandbox/project + memory/vectors.db; member: its
+    # principals root + principals vectors DB). Defaults keep the
+    # legacy owner paths for direct/local callers only.
+    root = (workspace_root or SANDBOX_ROOT).resolve()
     embeddings = load_ui_embeddings_settings()
     index = VectorIndex(
-        "memory/vectors.db",
+        str(vectors_db_path) if vectors_db_path is not None else "memory/vectors.db",
         provider=embeddings.provider,
         local_model=embeddings.local_model,
         openai_model=embeddings.openai_model,
         openai_api_key=resolve_openai_api_key(),
     )
     try:
-        return _dispatch_project_command(request, index)
+        return _dispatch_project_command(request, index, root)
     finally:
         index.close()
 
 
-def _dispatch_project_command(request: ToolRequest, index: VectorIndex) -> ToolResult:
+def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Path) -> ToolResult:
     cmd = str(request.args.get("cmd") or "").strip()
     args_raw = request.args.get("args") or []
     args = [str(a) for a in args_raw] if isinstance(args_raw, list) else [str(args_raw)]
@@ -60,7 +71,7 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex) -> ToolR
             return ToolResult.failure(str(exc))
         path_str = args[0] if args else "."
         try:
-            base = _normalize_path(path_str)
+            base = _normalize_path(path_str, root)
         except ValueError as exc:
             return ToolResult.failure(str(exc))
         if not base.exists() or not base.is_dir():
@@ -70,24 +81,24 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex) -> ToolR
         indexed_docs = 0
         skipped: list[str] = []
 
-        for root, dirs, files in os.walk(base):
+        for walk_root, dirs, files in os.walk(base):
             try:
-                current_root = _resolve_in_sandbox(Path(root))
+                current_root = _resolve_in_sandbox(Path(walk_root), root)
                 rel_depth = len(current_root.relative_to(base).parts)
             except Exception:
-                skipped.append(f"{root}: путь вне sandbox/project")
+                skipped.append(f"{walk_root}: путь вне sandbox/project")
                 continue
             if rel_depth > MAX_DEPTH:
-                skipped.append(f"{root}: превышена глубина {MAX_DEPTH}")
+                skipped.append(f"{walk_root}: превышена глубина {MAX_DEPTH}")
                 dirs[:] = []
                 continue
             dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
             for filename in files:
                 if not filename.endswith(ALLOWED_EXTENSIONS):
                     continue
-                full_path = Path(root, filename)
+                full_path = Path(walk_root, filename)
                 try:
-                    full_path = _resolve_in_sandbox(full_path)
+                    full_path = _resolve_in_sandbox(full_path, root)
                     if full_path.stat().st_size > MAX_FILE_BYTES:
                         skipped.append(f"{full_path}: файл больше {MAX_FILE_BYTES} байт")
                         continue
@@ -156,7 +167,27 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex) -> ToolR
 
 
 class ProjectTool:
-    """Класс-обёртка для проектного инструмента (Tool.handle совместимый)."""
+    """Класс-обёртка для проектного инструмента (Tool.handle совместимый).
+
+    Root/vectors getters bind the tool to the owning Agent's
+    principal at call time; without them the legacy owner paths
+    apply (direct/local use only).
+    """
+
+    def __init__(
+        self,
+        *,
+        workspace_root_getter: Callable[[], Path | None] | None = None,
+        vectors_db_path_getter: Callable[[], Path | str | None] | None = None,
+    ) -> None:
+        self._workspace_root_getter = workspace_root_getter
+        self._vectors_db_path_getter = vectors_db_path_getter
 
     def handle(self, request: ToolRequest) -> ToolResult:  # noqa: D401 - очевидно
-        return handle_project_request(request)
+        return handle_project_request(
+            request,
+            workspace_root=(self._workspace_root_getter() if self._workspace_root_getter else None),
+            vectors_db_path=(
+                self._vectors_db_path_getter() if self._vectors_db_path_getter else None
+            ),
+        )

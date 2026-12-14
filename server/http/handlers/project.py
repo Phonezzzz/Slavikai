@@ -9,6 +9,7 @@ from aiohttp import web
 from llm.chatgpt_plan import ChatGPTPlanError
 from llm.types import ModelConfig
 from server import http_api as api
+from server.http.common.auth import _owner_principal_id
 from server.http.common.chat_payload import (
     _extract_decision_payload,
     _normalize_trace_id,
@@ -50,6 +51,7 @@ from server.http_api import (
     _set_current_plan_step_status,
     _sync_session_runtime_override,
 )
+from server.principal_storage import principal_storage_paths
 from server.ui_hub import UIHub
 from shared.models import JSONValue
 
@@ -289,8 +291,13 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                     )
                     return response
 
+                principal_id = _agent_scope(request, session_id).principal_id
+                owner_principal_id = _owner_principal_id(request.app["auth_config"])
+                principal_root = api._principal_workspace_root(principal_id, owner_principal_id)
                 try:
-                    target_path, relative_target = api._resolve_github_target(repo_url)
+                    target_path, relative_target = api._resolve_github_target(
+                        repo_url, workspace_root=principal_root
+                    )
                 except ValueError as exc:
                     return error_response(
                         status=400,
@@ -318,7 +325,15 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                         phase="github.index.start",
                         detail=relative_target,
                     )
-                    indexed, index_result = api._index_imported_project(relative_target)
+                    indexed, index_result = api._index_imported_project(
+                        relative_target,
+                        workspace_root=principal_root,
+                        vectors_db_path=principal_storage_paths(
+                            principal_id=principal_id,
+                            owner_principal_id=owner_principal_id,
+                            memory_root=api.PROJECT_ROOT / "memory",
+                        ).vectors_db,
+                    )
                     await _publish_agent_activity(
                         hub,
                         session_id=session_id,

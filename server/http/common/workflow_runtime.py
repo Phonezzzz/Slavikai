@@ -48,9 +48,11 @@ from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.ui_settings import _resolve_provider_api_key
 from server.http.common.workflow_state import plan_hash_payload
+from server.principal_storage import principal_workspace_root
 from shared.models import JSONValue
 from tools.postcondition_readers import make_user_postcondition_reader
 from tools.tool_registry import ToolRegistry
+from tools.workspace_tools import WORKSPACE_ROOT as LEGACY_WORKSPACE_ROOT
 
 WorkflowRuntimeState = tuple[
     str,
@@ -1059,16 +1061,42 @@ async def run_plan_runner(
         _hub: WorkflowHubProtocol,
         _session_id: str,
     ) -> Path:
+        # A persisted packet scope root inside the sandbox tree but
+        # outside this principal's own root (e.g. compiled before
+        # per-principal fallback roots) must not re-grant another
+        # principal's files; roots outside the sandbox tree keep
+        # index/yolo semantics.
+        owner_principal_id = getattr(_hub, "legacy_principal_id", principal_id)
+        own_root = principal_workspace_root(
+            principal_id=principal_id,
+            owner_principal_id=owner_principal_id,
+            legacy_workspace_root=LEGACY_WORKSPACE_ROOT,
+        )
+
+        def _confined(raw: str) -> Path:
+            candidate = Path(raw).expanduser().resolve()
+            if (
+                principal_id.strip() != owner_principal_id.strip()
+                and candidate.is_relative_to(LEGACY_WORKSPACE_ROOT.parent.resolve())
+                and not candidate.is_relative_to(own_root.resolve())
+            ):
+                try:
+                    own_root.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+                return own_root
+            return candidate
+
         scope_root_raw = packet.scope.get("workspace_root")
         if (
             resume_checkpoint_id is None
             and isinstance(scope_root_raw, str)
             and scope_root_raw.strip()
         ):
-            return Path(scope_root_raw)
+            return _confined(scope_root_raw)
         session_root_raw = await _hub.get_workspace_root(_session_id)
         if isinstance(session_root_raw, str) and session_root_raw.strip():
-            return Path(session_root_raw)
+            return _confined(session_root_raw)
         return Path(".").resolve()
 
     registry: PlanCancellationRegistry = app["plan_cancellation_registry"]
