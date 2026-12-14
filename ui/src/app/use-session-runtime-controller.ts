@@ -55,6 +55,10 @@ type WorkflowSnapshot = {
   autoState?: AutoState | null;
   modeTransitions: ModeTransitionsContract | null;
   planCancel?: PlanCancelFact | null;
+  // Not a workflow field: the cancel answer refused because the
+  // shown plan/task was already replaced (nothing was stopped).
+  // The snapshot beside it is the current workflow group.
+  planCancelMismatch?: boolean;
 };
 
 type WorkflowField = keyof WorkflowSnapshot | 'decision';
@@ -277,26 +281,56 @@ const executePlanRemote = async (
 const cancelPlanRemote = async (
   sessionId: string,
   sessionHeader: string,
+  expectedPlanId: string | null,
+  expectedTaskId: string | null,
 ): Promise<WorkflowSnapshot> => {
+  // The request names the plan/task on screen; the server
+  // CAS-checks them against the current workflow before any
+  // signal/fact/cleanup instead of stopping whatever plan is
+  // current now. No shown plan/task keeps the legacy unnamed
+  // request (older flow with nothing on screen to bind).
+  const binding = {
+    ...(expectedPlanId ? { expected_plan_id: expectedPlanId } : {}),
+    ...(expectedTaskId ? { expected_task_id: expectedTaskId } : {}),
+  };
   const response = await fetch('/ui/api/plan/cancel', {
     method: 'POST',
     headers: {
+      ...(Object.keys(binding).length > 0
+        ? { 'Content-Type': 'application/json' }
+        : {}),
       [sessionHeader]: sessionId,
     },
+    ...(Object.keys(binding).length > 0
+      ? { body: JSON.stringify(binding) }
+      : {}),
   });
   const payload: unknown = await response.json();
   if (!response.ok) {
     throw new Error(extractErrorMessage(payload, 'Failed to cancel plan.'));
   }
+  const body = (payload && typeof payload === 'object' && !Array.isArray(payload))
+    ? payload as Record<string, unknown>
+    : {};
+  const mismatch = body.reason_code === 'plan_mismatch';
+  if (mismatch && (body.cancelled !== false
+      || !('mode' in body) || !('active_plan' in body)
+      || !('active_task' in body) || !('plan_cancel' in body)
+      || !('mode_transitions' in body))) {
+    // A mismatch is only as good as its snapshot: without the
+    // whole current workflow group (plan_cancel fact included)
+    // nothing applies in part and no warning is invented or
+    // cleared beside a plan it does not belong to.
+    throw new Error('Failed to cancel plan.');
+  }
   return {
-    mode: parseSessionMode((payload as { mode?: unknown }).mode),
-    activePlan: parsePlanEnvelope((payload as { active_plan?: unknown }).active_plan),
-    activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
+    mode: parseSessionMode(body.mode),
+    activePlan: parsePlanEnvelope(body.active_plan),
+    activeTask: parseTaskExecution(body.active_task),
     ...parseProvidedAutoState(payload),
     ...parseProvidedPlanCancel(payload),
-    modeTransitions: parseModeTransitions(
-      (payload as { mode_transitions?: unknown }).mode_transitions,
-    ),
+    modeTransitions: parseModeTransitions(body.mode_transitions),
+    ...(mismatch ? { planCancelMismatch: true } : {}),
   };
 };
 
@@ -1108,6 +1142,13 @@ export function useSessionRuntimeController({
       if (!current()) return;
       if (canApplyWorkflow(updated, version)) {
         applyWorkflowSnapshot(updated);
+        if (updated.planCancelMismatch) {
+          // The shown plan was already replaced and nothing was
+          // stopped; the applied group is the current plan, so a
+          // repeat cancel names it. The plan_cancel fact in that
+          // group is the server's own -- no warning is invented.
+          onStatusMessage('План на экране уже не актуален; ничего не остановлено.');
+        }
         if ('decision' in updated) {
           observeWorkflow('decision', updated.decision ?? null);
           applyDecision(updated.decision ?? null);
@@ -1142,9 +1183,19 @@ export function useSessionRuntimeController({
   const handlePlanExecute = (plan: PlanEnvelope): Promise<void> => runWorkflowRequest(
     (sessionId) => executePlanRemote(sessionId, sessionHeader, plan), 'Failed to execute plan.',
   );
-  const handlePlanCancel = (): Promise<void> => runWorkflowRequest(
-    (sessionId) => cancelPlanRemote(sessionId, sessionHeader), 'Failed to cancel plan.', true,
-  );
+  const handlePlanCancel = (): Promise<void> => {
+    // Capture the shown plan/task at click time: the binding must
+    // name what the user saw, not whatever a later render shows.
+    const expectedPlanId = activePlan?.plan_id.trim() ? activePlan.plan_id : null;
+    const expectedTaskId = activeTask?.task_id.trim() ? activeTask.task_id : null;
+    return runWorkflowRequest(
+      (sessionId) => cancelPlanRemote(
+        sessionId, sessionHeader, expectedPlanId, expectedTaskId,
+      ),
+      'Failed to cancel plan.',
+      true,
+    );
+  };
 
   const handleDecisionRespond = async (
     choice: DecisionRespondChoice,

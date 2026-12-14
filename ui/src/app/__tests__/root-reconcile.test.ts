@@ -1789,4 +1789,144 @@ describe('workflow snapshot atomicity (E06)', () => {
     expect(h.result.current.activePlan).toBeNull();
     expect(h.result.current.activeTask).toBeNull();
   });
+
+  it('plan cancel names the shown plan/task; mismatch applies the actual group, repeat names the new plan', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    act(() => h.result.current.applyRuntimePayload({
+      ...workflowAt(7, 'running', 'running', 'plan'), plan_cancel: unconfirmedCancel,
+    }));
+    expect(h.result.current.planCancel?.state).toBe('unconfirmed');
+    const cancelCalls = () => h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/plan/cancel');
+    const first = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/plan/cancel', first);
+    let request!: Promise<void>;
+    act(() => { request = h.result.current.handlePlanCancel(); });
+    // The request names exactly what is on screen; the server
+    // CAS-checks it instead of stopping the current plan blindly.
+    expect(cancelCalls()).toHaveLength(1);
+    expect(JSON.parse(String(cancelCalls()[0][1]?.body))).toEqual({
+      expected_plan_id: reviewedPlan.plan_id, expected_task_id: 'task-P',
+    });
+    expect(new Headers(cancelCalls()[0][1]?.headers).get('Content-Type'))
+      .toBe('application/json');
+    // The shown plan was already replaced server-side: nothing was
+    // stopped, and the mismatch snapshot (new plan, its task, its
+    // own plan_cancel fact, transitions) applies as one group --
+    // the old unconfirmed fact does not ride beside the new plan
+    // as an invented warning.
+    await act(async () => {
+      first.resolve(jsonResponse({
+        ok: true, session_id: 'C', cancelled: false,
+        reason_code: 'plan_mismatch',
+        expected_plan_id: reviewedPlan.plan_id, expected_task_id: 'task-P',
+        mode: 'act',
+        active_plan: { ...reviewedPlan, plan_id: 'new-plan', plan_revision: 1, status: 'running' },
+        active_task: {
+          task_id: 'task-Q', plan_id: 'new-plan', plan_hash: reviewedPlan.plan_hash,
+          current_step_id: null, status: 'running', started_at: '', updated_at: '',
+        },
+        auto_state: null, plan_cancel: null,
+        mode_transitions: transitionsFor('act', 'ask'),
+      }));
+      await request;
+    });
+    expect(h.result.current.activePlan?.plan_id).toBe('new-plan');
+    expect(h.result.current.activePlan?.status).toBe('running');
+    expect(h.result.current.activeTask?.task_id).toBe('task-Q');
+    expect(h.result.current.activeTask?.status).toBe('running');
+    expect(h.result.current.planCancel).toBeNull();
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(true);
+    expect(h.result.current.modeError).toBeNull();
+    expect(h.onStatusMessage).toHaveBeenLastCalledWith(
+      'План на экране уже не актуален; ничего не остановлено.',
+    );
+    // A repeat cancel is a fresh decision against the new plan
+    // now on screen, and names it.
+    const second = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/plan/cancel', second);
+    act(() => { request = h.result.current.handlePlanCancel(); });
+    expect(cancelCalls()).toHaveLength(2);
+    expect(JSON.parse(String(cancelCalls()[1][1]?.body))).toEqual({
+      expected_plan_id: 'new-plan', expected_task_id: 'task-Q',
+    });
+    await act(async () => {
+      second.resolve(jsonResponse({
+        ok: true, session_id: 'C', cancelled: true, mode: 'act',
+        active_plan: { ...reviewedPlan, plan_id: 'new-plan', plan_revision: 1, status: 'cancelled' },
+        active_task: {
+          task_id: 'task-Q', plan_id: 'new-plan', plan_hash: reviewedPlan.plan_hash,
+          current_step_id: null, status: 'cancelled', started_at: '', updated_at: '',
+        },
+        auto_state: null,
+        plan_cancel: {
+          attempted: true, settled: true, unconfirmed: false,
+          plan_id: 'new-plan', task_id: 'task-Q', reason_code: null,
+        },
+        mode_transitions: transitionsFor('act', 'ask'),
+      }));
+      await request;
+    });
+    expect(h.result.current.activePlan?.status).toBe('cancelled');
+    expect(h.result.current.activeTask?.status).toBe('cancelled');
+    expect(h.result.current.planCancel?.state).toBe('settled');
+  });
+
+  it('plan cancel without a shown task names only the shown plan', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    act(() => h.result.current.applyRuntimePayload(workflowAt(7, 'running', null, 'plan')));
+    const pending = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/plan/cancel', pending);
+    let request!: Promise<void>;
+    act(() => { request = h.result.current.handlePlanCancel(); });
+    const calls = h.fetchMock.mock.calls.filter(([url]) => url === '/ui/api/plan/cancel');
+    expect(JSON.parse(String(calls[0][1]?.body))).toEqual({
+      expected_plan_id: reviewedPlan.plan_id,
+    });
+    await act(async () => {
+      pending.resolve(jsonResponse({
+        ...workflowAt(7, 'cancelled', null, 'ask'),
+        plan_cancel: {
+          attempted: true, settled: true, unconfirmed: false,
+          plan_id: reviewedPlan.plan_id, task_id: null, reason_code: 'not_running',
+        },
+      }));
+      await request;
+    });
+    expect(h.result.current.activePlan?.status).toBe('cancelled');
+    expect(h.result.current.planCancel?.state).toBe('settled');
+  });
+
+  it('a mismatch answer without the whole workflow group applies nothing', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    act(() => h.result.current.applyRuntimePayload({
+      ...workflowAt(7, 'running', 'running', 'plan'), plan_cancel: unconfirmedCancel,
+    }));
+    const pending = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/plan/cancel', pending);
+    let request!: Promise<void>;
+    act(() => { request = h.result.current.handlePlanCancel(); });
+    await act(async () => {
+      // No plan_cancel / mode_transitions: the snapshot is not a
+      // whole group, so the new plan must not land beside the old
+      // fact and no warning is invented or cleared.
+      pending.resolve(jsonResponse({
+        ok: true, session_id: 'C', cancelled: false,
+        reason_code: 'plan_mismatch', mode: 'act',
+        active_plan: { ...reviewedPlan, plan_id: 'new-plan', plan_revision: 1, status: 'running' },
+        active_task: {
+          task_id: 'task-Q', plan_id: 'new-plan', plan_hash: reviewedPlan.plan_hash,
+          current_step_id: null, status: 'running', started_at: '', updated_at: '',
+        },
+      }));
+      await request;
+    });
+    expect(h.result.current.activePlan?.plan_id).toBe(reviewedPlan.plan_id);
+    expect(h.result.current.activeTask?.task_id).toBe('task-P');
+    expect(h.result.current.planCancel?.state).toBe('unconfirmed');
+    expect(h.result.current.modeError).toBe('Failed to cancel plan.');
+  });
 });

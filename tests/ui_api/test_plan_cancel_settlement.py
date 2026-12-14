@@ -7,6 +7,10 @@ settled; running + delivered + timeout -> unconfirmed, still
 running; running + paused (waiting_approval) -> settled by
 checkpoint discard; running + no execution / mismatch / finished
 without terminal -> unconfirmed, decision/checkpoint preserved.
+Expected-id rows: the shown plan/task replaced before the handler
+snapshot -> typed ``plan_mismatch`` with the current workflow,
+nothing signalled/recorded/cleaned; match settles as before; no id
+keeps the legacy cancel; an unreadable id is a 400.
 Race rows: execute starting after a not-running cancel snapshot ->
 unconfirmed ``execution_started_during_cancel`` naming the appeared
 task (never cancelled/settled ``not_running`` over the live
@@ -43,11 +47,12 @@ def _task(
     status: str,
     task_id: str = "task-1",
     *,
+    plan_id: str = "plan-1",
     execution: dict[str, JSONValue] | None = None,
 ) -> dict[str, JSONValue]:
     task: dict[str, JSONValue] = {
         "task_id": task_id,
-        "plan_id": "plan-1",
+        "plan_id": plan_id,
         "plan_hash": "hash-1",
         "status": status,
         "current_step_id": None,
@@ -66,8 +71,13 @@ async def _session(client) -> tuple[str, object, AgentScope]:
     return session_id, hub, AgentScope(principal_id=principal_id, session_id=session_id)
 
 
-async def _cancel(client, session_id: str) -> dict[str, JSONValue]:
-    response = await client.post("/ui/api/plan/cancel", headers={"X-Slavik-Session": session_id})
+async def _cancel(
+    client, session_id: str, body: dict[str, JSONValue] | None = None
+) -> dict[str, JSONValue]:
+    kwargs: dict[str, object] = {"headers": {"X-Slavik-Session": session_id}}
+    if body is not None:
+        kwargs["json"] = body
+    response = await client.post("/ui/api/plan/cancel", **kwargs)
     assert response.status == 200
     return await response.json()
 
@@ -1385,6 +1395,249 @@ def test_decision_rollback_refusal_answers_mismatch_not_retry(monkeypatch) -> No
             current_decision = await hub.get_session_decision(session_id)
             assert current_decision is not None
             assert current_decision["status"] == "resolved"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_expected_id_mismatch_before_snapshot_cancels_nothing() -> None:
+    # The shown plan/task was replaced before the handler snapshot:
+    # the typed mismatch answers the current workflow and touches
+    # nothing -- no signal to the live execution, no recorded or
+    # overwritten fact, no decision/checkpoint cleanup. A repeat
+    # cancel naming the plan now shown targets that plan.
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, scope = await _session(client)
+
+            # No current plan at all: still a mismatch, not a
+            # legacy cancel of whatever appears next.
+            payload = await _cancel(
+                client, session_id, {"expected_plan_id": "plan-1", "expected_task_id": "task-1"}
+            )
+            assert payload["cancelled"] is False
+            assert payload["reason_code"] == "plan_mismatch"
+            assert payload["expected_plan_id"] == "plan-1"
+            assert payload["expected_task_id"] == "task-1"
+            assert payload["active_plan"] is None
+            assert payload["active_task"] is None
+            assert payload["plan_cancel"] is None
+
+            # Terminal current plan: mismatch precedes the
+            # idempotent terminal answer and keeps its fact.
+            settled_fact = {
+                "attempted": True,
+                "settled": True,
+                "unconfirmed": False,
+                "plan_id": "plan-2",
+                "task_id": "task-2",
+                "reason_code": None,
+            }
+            await hub.set_session_workflow(
+                session_id,
+                mode="act",
+                active_plan=_plan("cancelled", plan_id="plan-2"),
+                active_task=_task("cancelled", task_id="task-2", plan_id="plan-2"),
+                plan_cancel=settled_fact,
+            )
+            before = await hub.get_session_workflow(session_id)
+            payload = await _cancel(client, session_id, {"expected_plan_id": "plan-1"})
+            assert payload["cancelled"] is False
+            assert payload["reason_code"] == "plan_mismatch"
+            assert payload["active_plan"]["plan_id"] == "plan-2"
+            assert payload["plan_cancel"] == settled_fact
+            assert await hub.get_session_workflow(session_id) == before
+
+            # Running replacement plan: plan mismatch, task-only
+            # mismatch and same-plan/different-task mismatch all
+            # refuse before any action.
+            unconfirmed_fact = {
+                "attempted": True,
+                "settled": False,
+                "unconfirmed": True,
+                "plan_id": "plan-2",
+                "task_id": "task-2",
+                "reason_code": "settlement_timeout",
+            }
+            decision = {
+                "id": "decision-2",
+                "status": "pending",
+                "context": {"source_endpoint": "plan.execute_runner"},
+            }
+            await hub.set_session_workflow(
+                session_id,
+                mode="act",
+                active_plan=_plan("running", plan_id="plan-2"),
+                active_task=_task(
+                    "running",
+                    task_id="task-2",
+                    plan_id="plan-2",
+                    execution={"status": "waiting_approval", "checkpoint_id": "cp-2"},
+                ),
+                plan_cancel=unconfirmed_fact,
+            )
+            await hub.set_session_decision(session_id, decision)
+            checkpoints = get_plan_loop_checkpoints(client.server.app)
+            checkpoints._checkpoints["cp-2"] = SimpleNamespace(
+                checkpoint_id="cp-2", session_id=session_id
+            )
+            before = await hub.get_session_workflow(session_id)
+            registry = client.server.app["plan_cancellation_registry"]
+            async with registry.running(scope, "task-2", None) as token:
+                for body in (
+                    {"expected_plan_id": "plan-1", "expected_task_id": "task-1"},
+                    {"expected_task_id": "task-1"},
+                    {"expected_plan_id": "plan-2", "expected_task_id": "task-1"},
+                ):
+                    payload = await _cancel(client, session_id, body)
+                    assert payload["cancelled"] is False
+                    assert payload["reason_code"] == "plan_mismatch"
+                    assert payload["expected_plan_id"] == body.get("expected_plan_id")
+                    assert payload["expected_task_id"] == body.get("expected_task_id")
+                    # The answer is the current workflow group,
+                    # fact included, exactly as recorded.
+                    assert payload["mode"] == "act"
+                    assert payload["active_plan"]["plan_id"] == "plan-2"
+                    assert payload["active_plan"]["status"] == "running"
+                    assert payload["active_task"]["task_id"] == "task-2"
+                    assert payload["active_task"]["status"] == "running"
+                    assert payload["plan_cancel"] == unconfirmed_fact
+                    assert "mode_transitions" in payload
+                    # Nothing was signalled, recorded or cleaned.
+                    assert not token.is_set()
+                    assert await hub.get_session_workflow(session_id) == before
+                    assert await hub.get_session_decision(session_id) == decision
+                    assert checkpoints.peek("cp-2") is not None
+
+            # Repeat against the plan now shown really targets
+            # it: the paused execution settles by checkpoint
+            # discard, naming plan-2 / task-2.
+            payload = await _cancel(
+                client, session_id, {"expected_plan_id": "plan-2", "expected_task_id": "task-2"}
+            )
+            assert payload["cancelled"] is True
+            assert "reason_code" not in payload
+            assert payload["active_plan"]["plan_id"] == "plan-2"
+            assert payload["active_plan"]["status"] == "cancelled"
+            assert payload["plan_cancel"]["plan_id"] == "plan-2"
+            assert payload["plan_cancel"]["task_id"] == "task-2"
+            assert payload["plan_cancel"]["reason_code"] == "execution_paused"
+            assert await hub.get_session_decision(session_id) is None
+            assert checkpoints.peek("cp-2") is None
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_expected_id_match_settles_as_before() -> None:
+    # Match rows of the binding: draft with only the plan named,
+    # and running with plan+task named and a delivered signal --
+    # the settlement table is unchanged under the binding.
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, scope = await _session(client)
+            await hub.set_session_workflow(
+                session_id, mode="plan", active_plan=_plan("draft"), active_task=None
+            )
+            payload = await _cancel(client, session_id, {"expected_plan_id": "plan-1"})
+            assert payload["cancelled"] is True
+            assert "reason_code" not in payload
+            assert payload["active_plan"]["status"] == "cancelled"
+            assert payload["plan_cancel"]["reason_code"] == "not_running"
+
+            await hub.set_session_workflow(
+                session_id,
+                mode="act",
+                active_plan=_plan("running"),
+                active_task=_task("running"),
+            )
+            registry = client.server.app["plan_cancellation_registry"]
+
+            async def runner() -> None:
+                async with registry.running(scope, "task-1", None) as token:
+                    await token.wait()
+                    await hub.set_session_workflow(
+                        session_id,
+                        mode="act",
+                        active_plan=_plan("cancelled"),
+                        active_task=_task("cancelled"),
+                    )
+
+            task = asyncio.create_task(runner())
+            await asyncio.sleep(0.02)
+            payload = await _cancel(
+                client, session_id, {"expected_plan_id": "plan-1", "expected_task_id": "task-1"}
+            )
+            await task
+            assert payload["cancelled"] is True
+            assert payload["plan_cancel"] == {
+                "attempted": True,
+                "settled": True,
+                "unconfirmed": False,
+                "plan_id": "plan-1",
+                "task_id": "task-1",
+                "reason_code": None,
+            }
+
+            # Idempotent repeat naming the same plan/task.
+            payload = await _cancel(
+                client, session_id, {"expected_plan_id": "plan-1", "expected_task_id": "task-1"}
+            )
+            assert payload["cancelled"] is True
+            assert payload["active_plan"]["status"] == "cancelled"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_plan_cancel_legacy_without_ids_and_unreadable_id_refuses() -> None:
+    # No id (absent body or empty object) keeps the legacy
+    # unconditional cancel; a present but unreadable id is a 400
+    # and never degrades into that unconditional cancel.
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, scope = await _session(client)
+            headers = {"X-Slavik-Session": session_id}
+            for body in (None, {}):
+                await hub.set_session_workflow(
+                    session_id, mode="plan", active_plan=_plan("draft"), active_task=None
+                )
+                payload = await _cancel(client, session_id, body)
+                assert payload["cancelled"] is True
+                assert payload["active_plan"]["status"] == "cancelled"
+
+            await hub.set_session_workflow(
+                session_id,
+                mode="act",
+                active_plan=_plan("running", plan_id="plan-2"),
+                active_task=_task("running", task_id="task-2", plan_id="plan-2"),
+            )
+            before = await hub.get_session_workflow(session_id)
+            registry = client.server.app["plan_cancellation_registry"]
+            async with registry.running(scope, "task-2", None) as token:
+                for kwargs in (
+                    {"json": {"expected_plan_id": 42}},
+                    {"json": {"expected_plan_id": "  "}},
+                    {"json": {"expected_plan_id": None}},
+                    {"json": {"expected_task_id": 42}},
+                    {"json": {"expected_plan_id": "plan-2", "expected_task_id": None}},
+                    {"json": ["plan-2"]},
+                    {
+                        "data": "not-json",
+                        "headers": {**headers, "Content-Type": "application/json"},
+                    },
+                ):
+                    kwargs.setdefault("headers", headers)
+                    response = await client.post("/ui/api/plan/cancel", **kwargs)
+                    assert response.status == 400
+                    assert not token.is_set()
+                    assert await hub.get_session_workflow(session_id) == before
         finally:
             await client.close()
 

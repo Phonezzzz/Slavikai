@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from copy import deepcopy
 from typing import cast
@@ -904,21 +905,80 @@ def _plan_cancel_response(
     session_id: str,
     workflow: dict[str, JSONValue],
     cancelled: bool,
+    reason_code: str | None = None,
+    expected_plan_id: str | None = None,
+    expected_task_id: str | None = None,
 ) -> web.Response:
-    response = json_response(
-        {
-            "ok": True,
-            "session_id": session_id,
-            "cancelled": cancelled,
-            "mode": _normalize_mode_value(workflow.get("mode"), default="ask"),
-            "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
-            "active_task": _normalize_task_payload(workflow.get("active_task")),
-            "plan_cancel": workflow.get("plan_cancel"),
-            "mode_transitions": _mode_transitions_payload(workflow),
-        }
-    )
+    payload: dict[str, JSONValue] = {
+        "ok": True,
+        "session_id": session_id,
+        "cancelled": cancelled,
+        "mode": _normalize_mode_value(workflow.get("mode"), default="ask"),
+        "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
+        "active_task": _normalize_task_payload(workflow.get("active_task")),
+        "plan_cancel": workflow.get("plan_cancel"),
+        "mode_transitions": _mode_transitions_payload(workflow),
+    }
+    if reason_code is not None:
+        # Typed refusal (expected-id mismatch): the workflow above
+        # is the current snapshot the caller refreshes from; the
+        # echoed expected ids name what it had shown.
+        payload["reason_code"] = reason_code
+        payload["expected_plan_id"] = expected_plan_id
+        payload["expected_task_id"] = expected_task_id
+    response = json_response(payload)
     response.headers[UI_SESSION_HEADER] = session_id
     return response
+
+
+async def _read_expected_plan_cancel_ids(
+    request: web.Request,
+) -> tuple[str | None, str | None, web.Response | None]:
+    """The plan/task the caller saw, from the optional JSON body.
+
+    Absent body / absent fields is the legacy unnamed cancel
+    (older client). A present but unreadable id refuses
+    fail-closed: degrading it to an unconditional cancel would
+    stop whatever plan happens to be current, which is the exact
+    failure the binding exists to prevent.
+    """
+    raw = await request.text()
+    if not raw.strip():
+        return None, None, None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        return (
+            None,
+            None,
+            error_response(
+                status=400,
+                message="Тело запроса отмены плана должно быть JSON-объектом.",
+                error_type="invalid_request_error",
+                code="invalid_request_error",
+            ),
+        )
+    expected: list[str | None] = []
+    for field in ("expected_plan_id", "expected_task_id"):
+        if field not in payload:
+            expected.append(None)
+            continue
+        value = payload[field]
+        if not isinstance(value, str) or not value.strip():
+            return (
+                None,
+                None,
+                error_response(
+                    status=400,
+                    message=f"{field} должен быть непустой строкой.",
+                    error_type="invalid_request_error",
+                    code="invalid_request_error",
+                ),
+            )
+        expected.append(value.strip())
+    return expected[0], expected[1], None
 
 
 async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
@@ -926,6 +986,18 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
 
     Transition table (plan/task status x signal outcome):
 
+    - expected plan/task id mismatch (the plan/task on screen was
+      replaced before this handler's snapshot): typed 200
+      ``plan_mismatch`` with the current workflow and its
+      ``plan_cancel`` fact; nothing is signalled, recorded or
+      cleaned up, and a repeat cancel names the plan now shown.
+      The comparison is against the same snapshot every later
+      step binds to (signal by task id, fact guard by plan/task
+      ids, settlement re-read and the hub identity CAS), so a
+      replacement after the snapshot cannot be cancelled either.
+      No expected id keeps the legacy unconditional behaviour; an
+      unreadable id is a 400, never a degraded unconditional
+      cancel.
     - terminal plan: idempotent; workflow and any recorded fact are
       returned untouched, nothing is invented or overwritten.
     - draft/approved (no running task): a pure workflow transition;
@@ -982,6 +1054,9 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    expected_plan_id, expected_task_id, body_error = await _read_expected_plan_cancel_ids(request)
+    if body_error is not None:
+        return body_error
     registry: PlanCancellationRegistry = request.app["plan_cancellation_registry"]
     scope = _agent_scope(request, session_id)
     snapshot = await hub.get_session_workflow(session_id)
@@ -989,6 +1064,22 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
     requested_plan_id = requested_plan.get("plan_id") if requested_plan is not None else None
     requested_task = _normalize_task_payload(snapshot.get("active_task"))
     requested_task_id = requested_task.get("task_id") if requested_task is not None else None
+    if (expected_plan_id is not None and expected_plan_id != requested_plan_id) or (
+        expected_task_id is not None and expected_task_id != requested_task_id
+    ):
+        # The plan/task the user saw is not the current one: this
+        # refusal precedes every action -- no signal, no recorded
+        # fact, no decision/checkpoint cleanup -- and answers the
+        # current workflow so the caller refreshes what it shows
+        # instead of stopping a plan it never saw.
+        return _plan_cancel_response(
+            session_id=session_id,
+            workflow=snapshot,
+            cancelled=False,
+            reason_code="plan_mismatch",
+            expected_plan_id=expected_plan_id,
+            expected_task_id=expected_task_id,
+        )
     if not isinstance(requested_plan_id, str) or requested_plan is None:
         return _plan_cancel_response(session_id=session_id, workflow=snapshot, cancelled=False)
     if requested_plan.get("status") in _PLAN_TERMINAL_STATUSES:
