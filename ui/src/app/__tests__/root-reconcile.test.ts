@@ -550,6 +550,18 @@ describe('plan card request ownership', () => {
     expect(transport.result.current.chatMessages[0]?.content).toBe('Result');
   });
 
+  it('clears transport state when the selected chat is deleted (E06)', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const clearsBefore = vi.mocked(h.transport.clearConversationState).mock.calls.length;
+    await act(async () => { await h.result.current.handleDeleteConversation('C'); });
+    expect(h.result.current.selectedConversation).toBe('C');
+    // Session change after delete goes through beginConversationChange,
+    // which owns transport clearing (tool activity must not leak).
+    expect(vi.mocked(h.transport.clearConversationState).mock.calls.length)
+      .toBeGreaterThan(clearsBefore);
+  });
+
   it('clears the previous plan while the selected chat workflow is loading', async () => {
     const h = createHarness();
     await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));

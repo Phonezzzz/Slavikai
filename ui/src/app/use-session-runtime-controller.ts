@@ -310,6 +310,11 @@ export function useSessionRuntimeController({
   const initialStateAbortRef = useRef<AbortController | null>(null);
   const securityRequestRef = useRef<symbol | null>(null);
   const beginConversationChange = () => {
+    // Single owner of session-change clearing: select, create, and both
+    // delete-replacement branches go through here, so tool activity (and
+    // the rest of transport state) from the previous conversation cannot
+    // leak into the next one (Codex P2 on #367).
+    transportRef.current?.clearConversationState();
     setSessionSecuritySummary(DEFAULT_SESSION_SECURITY_SUMMARY);
     securityRequestRef.current = null;
     modelRequestRef.current = null;
@@ -578,7 +583,6 @@ export function useSessionRuntimeController({
     if (activateOnSuccess) {
       generation = beginConversationChange();
       securityRequestRef.current = securityRequest;
-      transportRef.current?.clearConversationState();
     }
     transportRef.current?.applyLoadedConversation({
       chatMessages: parseMessages(session?.messages),
@@ -714,7 +718,6 @@ export function useSessionRuntimeController({
     }
     const generation = beginConversationChange();
     setSelectedConversation(sessionId);
-    transportRef.current?.clearConversationState();
     applyDecision(null);
     setDecisionError(null);
     try {
@@ -855,7 +858,6 @@ export function useSessionRuntimeController({
             saveLastSessionId(browserSubject, created.sessionId);
           } else {
             setSelectedConversation(null);
-            transportRef.current?.clearConversationState();
             setSelectedModel(null);
             saveLastSessionId(browserSubject, null);
           }

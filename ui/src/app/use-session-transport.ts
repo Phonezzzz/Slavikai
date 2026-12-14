@@ -929,18 +929,15 @@ export function useSessionTransport({
         if (!callId) {
           return;
         }
-        setToolStreamActivity((prev) => {
-          const existing = prev.find((a) => a.callId === callId);
-          if (existing) {
-            return prev;
-          }
-          const next: ToolActivity[] = [
-            ...prev,
+        // Update the ref synchronously, not inside a state updater React
+        // may defer: a terminal event in the same batch reads the ref and
+        // must see this call to settle it as unknown (Codex P2 on #367).
+        if (!toolStreamActivityRef.current.some((a) => a.callId === callId)) {
+          replaceToolActivity([
+            ...toolStreamActivityRef.current,
             { callId, toolName, status: 'running', summary: null },
-          ];
-          toolStreamActivityRef.current = next;
-          return next;
-        });
+          ]);
+        }
         return;
       }
       if (envelope.type === 'chat.tool.completed') {
@@ -955,15 +952,11 @@ export function useSessionTransport({
         const ok = result?.ok === true;
         const summary: string = result?.summary ?? result?.error ?? (ok ? 'completed' : 'failed');
         const status: ToolActivity['status'] = ok ? 'success' : 'error';
-        setToolStreamActivity((prev) => {
-          const next = prev.map((a) =>
-            a.callId === callId
-              ? { ...a, status, summary }
-              : a,
-          );
-          toolStreamActivityRef.current = next;
-          return next;
-        });
+        replaceToolActivity(toolStreamActivityRef.current.map((a) =>
+          a.callId === callId
+            ? { ...a, status, summary }
+            : a,
+        ));
         return;
       }
       if (envelope.type === 'chat.tool.arguments.delta') {

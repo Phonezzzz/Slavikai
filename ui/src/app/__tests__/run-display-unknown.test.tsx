@@ -310,4 +310,39 @@ describe('live tool activity during snapshot load (Codex P2 on #367)', () => {
     expect(activity?.[0]?.status).toBe('unknown');
     vi.unstubAllGlobals();
   });
+
+  it('settles a tool when started and done arrive in the same batch', () => {
+    let emit: ((event: MessageEvent<string>) => void) | null = null;
+    vi.stubGlobal('EventSource', class {
+      set onmessage(handler: (event: MessageEvent<string>) => void) { emit = handler; }
+      set onopen(_handler: unknown) {}
+      set onerror(_handler: unknown) {}
+      close() {}
+    });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(BrowserSubjectProvider, { subject: 'a'.repeat(64), children });
+    const hook = renderHook(() => useSessionTransport({
+      sessionHeader: 'X-Test', selectedConversation: 'C', forceCanvasNext: false,
+      consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
+      onStatusMessage: vi.fn(), onStreamWarning: vi.fn(), onRuntimePayload: vi.fn(),
+      onOpenStreamedArtifact: vi.fn(), setArtifactViewerArtifactId: vi.fn(),
+      loadSessions: async () => [],
+    }), { wrapper });
+    // Both events before any render: the terminal handler must see the
+    // started call in the ref, not a deferred state updater queue.
+    act(() => {
+      emit?.({ data: JSON.stringify({
+        type: 'chat.tool.started',
+        payload: { call_id: 'c1', name: 'read_file', stream_id: 's1' },
+      }) } as MessageEvent<string>);
+      emit?.({ data: JSON.stringify({
+        type: 'chat.stream.done',
+        payload: { stream_id: 's1' },
+      }) } as MessageEvent<string>);
+    });
+    const activity = hook.result.current.streamingAssistantCanvasMessage?.toolActivity;
+    expect(activity).toHaveLength(1);
+    expect(activity?.[0]?.status).toBe('unknown');
+    vi.unstubAllGlobals();
+  });
 });
