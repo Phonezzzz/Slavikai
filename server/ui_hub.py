@@ -992,7 +992,8 @@ class UIHub:
             state = self._sessions.get(session_id)
             if state is None:
                 return None
-            return normalize_artifacts(state.artifacts)
+            # Normalized at ingress (append/import/restore); copy only.
+            return [dict(item) for item in state.artifacts]
 
     async def append_session_artifact(
         self,
@@ -1024,7 +1025,7 @@ class UIHub:
                 state = _SessionState()
                 self._sessions[session_id] = state
             previous_artifacts = state.artifacts
-            current = normalize_artifacts(previous_artifacts)
+            current = list(previous_artifacts)
             existing = next(
                 (item for item in current if item["id"] == incoming["id"]),
                 None,
@@ -1258,7 +1259,7 @@ class UIHub:
                         output_text=state.output_text,
                         output_updated_at=state.output_updated_at,
                         files=list(state.files),
-                        artifacts=normalize_artifacts(state.artifacts),
+                        artifacts=[dict(item) for item in state.artifacts],
                         workspace_root=state.workspace_root,
                         policy_profile=state.policy_profile,
                         tools_state=self._normalize_tools_state(state.tools_state),
@@ -1417,7 +1418,7 @@ class UIHub:
                     "updated_at": state.output_updated_at,
                 },
                 "files": list(state.files),
-                "artifacts": normalize_artifacts(state.artifacts),
+                "artifacts": [dict(item) for item in state.artifacts],
                 "decision": decision,
                 "selected_model": selected_model,
                 "title_override": state.title_override,
@@ -3715,7 +3716,7 @@ class UIHub:
             output_text=state.output_text,
             output_updated_at=state.output_updated_at,
             files=list(state.files),
-            artifacts=normalize_artifacts(state.artifacts),
+            artifacts=[dict(item) for item in state.artifacts],
             workspace_root=state.workspace_root,
             policy_profile=state.policy_profile,
             tools_state=self._normalize_tools_state(state.tools_state),
