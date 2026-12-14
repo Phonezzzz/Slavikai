@@ -1254,11 +1254,14 @@ describe('unconfirmed host stop display (E06)', () => {
     vi.unstubAllGlobals();
   });
 
-  // Fix-pass 7 (Codex P2 on #371): the warning is superseded only by
-  // a send that actually starts a generation. Every refusal before
-  // that leaves the server run_stop fact unconfirmed, so the warning
-  // must survive it; a fresher fact (settled/null workflow, a newer
-  // stream, a session change) bars restoring it afterwards.
+  // Fix-pass 7/8 (Codex P2, DOT P2 on #371): a local send never
+  // clears the warning by itself -- no HTTP answer proves a
+  // generation started (/end-session answers 200 with a confirmation
+  // request, an idempotent replay repeats a stored answer, the root
+  // gate answers 202; none claims the run_stop slot). It clears
+  // only on evidence: the claim's workflow reset/settled fact,
+  // observation of the new generation's stream, or a session change.
+  // Every refusal and non-start answer leaves it shown.
   const showWorkflowWarning = (
     emitEvent: (type: string, payload: unknown) => void,
   ) => {
@@ -1305,12 +1308,19 @@ describe('unconfirmed host stop display (E06)', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(localStorage.getItem('slavikai:pending-send:C')).toBeNull();
     expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
-    // The next send really starts a generation and clears it.
+    // The next send answers ok, but no stream or workflow evidence
+    // of a start was observed: the warning stays until the claim's
+    // workflow reset arrives.
     await act(async () => {
       expect(await hook.result.current.handleSendChat({ content: 'another text' } as never))
         .toBe(true);
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: null,
+    });
     expect(hook.result.current.hostStopWarning).toBeNull();
     vi.unstubAllGlobals();
   });
@@ -1365,7 +1375,7 @@ describe('unconfirmed host stop display (E06)', () => {
     vi.unstubAllGlobals();
   });
 
-  it('HTTP refusal, lost connection and the 202 root gate keep the warning; a started generation clears it', async () => {
+  it('HTTP refusal, lost connection, the 202 root gate and a bare ok keep the warning; the new stream clears it', async () => {
     let mode: 'refuse' | 'network' | 'gate' | 'ok' = 'refuse';
     const fetchMock = vi.fn(() => {
       if (mode === 'refuse') {
@@ -1400,13 +1410,18 @@ describe('unconfirmed host stop display (E06)', () => {
     mode = 'gate';
     expect(await send()).toBe(true);
     expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // A bare ok is not evidence of a start either (it may be an
+    // /end-session answer or an idempotent replay): still shown.
     mode = 'ok';
     expect(await send()).toBe(true);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The new generation's stream is the evidence that clears it.
+    emitEvent('chat.stream.start', { stream_id: 's2' });
     expect(hook.result.current.hostStopWarning).toBeNull();
     vi.unstubAllGlobals();
   });
 
-  it('a failure after an ok response does not restore the warning', async () => {
+  it('a failure after an ok response without start evidence keeps the warning', async () => {
     const fetchMock = vi.fn(() => Promise.resolve({
       ok: true, status: 200, headers: { get: () => null },
       json: async () => { throw new Error('bad json'); },
@@ -1417,13 +1432,21 @@ describe('unconfirmed host stop display (E06)', () => {
       expect(await hook.result.current.handleSendChat({ content: 'next' } as never))
         .toBe(false);
     });
-    // The generation ran; only its response body was unreadable.
+    // The response body was unreadable and no stream/workflow start
+    // evidence was observed, so nothing superseded the fact yet;
+    // the claim's workflow reset clears it when it arrives.
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: null,
+    });
     expect(hook.result.current.hostStopWarning).toBeNull();
     vi.unstubAllGlobals();
   });
 
   // The fresher fact lands while the send request is in flight: the
-  // fetch mock applies it before answering with the refusal.
+  // fetch mock applies it before answering with the refusal. The
+  // refusal itself neither clears nor resurrects the warning.
   const refusedSendWithDuringFlight = (
     duringFlight: (t: ReturnType<typeof connectTransport>) => void,
   ) => {
@@ -1549,6 +1572,194 @@ describe('unconfirmed host stop display (E06)', () => {
       },
     });
     expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  // Fix-pass 8 (DOT P2 on #371): ok answers that start no generation
+  // must not erase the warning. /end-session answers 200 with a
+  // confirmation decision and no workflow fact; an idempotent replay
+  // repeats the stored answer. Neither claims the run_stop slot.
+  it('an /end-session 200 confirmation request keeps the warning', async () => {
+    const fetchMock = vi.fn(() => Promise.resolve(jsonResponse({
+      session_id: 'C',
+      decision: { id: 'd1', decision_type: 'end_session', status: 'pending' },
+      messages: [], output: null, lane: 'chat',
+    })));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    showWorkflowWarning(emitEvent);
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat(
+        { content: '/end-session' } as never,
+      )).toBe(true);
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Rejecting the end-session decision starts nothing either; only
+    // a later generation's claim/stream clears the fact.
+    emitEvent('chat.stream.start', { stream_id: 's2' });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('an idempotent replay of a stored ok answer keeps the warning', async () => {
+    // The stored payload of a completed generation, replayed for a
+    // retried key: HTTP 200, messages present, but no new generation
+    // started and no stream/workflow evidence accompanies it.
+    const fetchMock = vi.fn(() => Promise.resolve(jsonResponse({
+      session_id: 'C',
+      messages: [{
+        message_id: 'm1', role: 'assistant', content: 'done', lane: 'chat',
+      }],
+      output: null, lane: 'chat',
+    })));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    showWorkflowWarning(emitEvent);
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat({ content: 'next' } as never))
+        .toBe(true);
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: null,
+    });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('a successful send clears the warning only on stream/workflow evidence during flight', async () => {
+    const t = deferredCancelTransport();
+    showWorkflowWarning(t.emitEvent);
+    const { sendPromise } = await t.startSend();
+    // In flight, nothing observed yet: the warning is still shown.
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The claim's workflow reset is the start evidence.
+    t.emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: null,
+    });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    // Same for the stream alone, with no workflow reset following.
+    showWorkflowWarning(t.emitEvent);
+    const second = await t.startSend();
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    t.emitEvent('chat.stream.start', { stream_id: 's2' });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    await act(async () => {
+      t.sendResolvers[1]?.(jsonResponse({ messages: [] }));
+      await second.sendPromise;
+    });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('an unknown-owner warning clears on the stream of a send dispatched after it', async () => {
+    const t = deferredCancelTransport();
+    // Legacy fact without stream_id in a fresh tab: owner unknown,
+    // no last-seen stream to step from.
+    t.emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: unconfirmedRunStop,
+    });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    const { sendPromise } = await t.startSend();
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // This send's generation stream: started after the stopped one
+    // settled, so it supersedes despite the unknown owner.
+    t.emitEvent('chat.stream.start', { stream_id: 's2' });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('a refused send does not lose the last-seen stream for an unknown-owner warning', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise } = await t.startSend();
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    // Older server: no stream named, owner stays unknown.
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', run_stop: unconfirmedRunStop,
+      }));
+      await cancelPromise;
+    });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    t.emitEvent('chat.stream.done', { stream_id: 's1' });
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    // A bare ok settled the send; the warning and its last-seen
+    // stream survive for the generation-step rule.
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    window.confirm = vi.fn(() => false);
+    const refused = await t.startSend();
+    await act(async () => {
+      t.sendResolvers[1]?.(errorResponse(409, 'generation in progress'));
+      expect(await refused.sendPromise).toBe(false);
+    });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The next generation still clears it in one step.
+    t.emitEvent('chat.stream.start', { stream_id: 's2' });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('a cancel answered not_attempted or absent keeps the previous warning; settled clears it', async () => {
+    const t = deferredCancelTransport();
+    showWorkflowWarning(t.emitEvent);
+    const cancelWith = async (payload: unknown, sendIndex: number) => {
+      const { sendPromise } = await t.startSend();
+      await waitFor(() => expect(
+        t.fetchMock.mock.calls.filter(
+          (call: unknown[]) => call[0] === '/ui/api/chat/send',
+        ),
+      ).toHaveLength(sendIndex + 1));
+      const cancelPromise = t.startCancel();
+      await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+        '/ui/api/chat/cancel', expect.anything(),
+      ));
+      let cancelled = false;
+      await act(async () => {
+        t.resolveCancel(jsonResponse(payload));
+        cancelled = await cancelPromise;
+      });
+      expect(cancelled).toBe(true);
+      await act(async () => {
+        t.sendResolvers[sendIndex]?.(jsonResponse({ messages: [] }));
+        await sendPromise;
+      });
+    };
+    // No bound run: the server attempted no host STOP and left the
+    // previous workflow fact authoritative.
+    await cancelWith({
+      cancelled: true, session_id: 'C', stream_id: null,
+      run_stop: {
+        attempted: false, settled: false, unconfirmed: false,
+        reason: 'no_bound_run', stream_id: null,
+      },
+    }, 0);
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // An older server naming no fact at all claims nothing either.
+    await cancelWith({ cancelled: true, session_id: 'C', stream_id: 's2' }, 1);
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Only an attempted, settled host stop clears it.
+    await cancelWith({
+      cancelled: true, session_id: 'C', stream_id: 's3',
+      run_stop: { ...settledRunStop, stream_id: 's3' },
+    }, 2);
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
     vi.unstubAllGlobals();
   });
 });
