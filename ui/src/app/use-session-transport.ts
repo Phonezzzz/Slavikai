@@ -419,7 +419,11 @@ export function useSessionTransport({
     setPendingUserMessage(null);
     setPendingSessionId(null);
     setChatStreamingState(null);
-    replaceToolActivity([]);
+    // Live tool activity is not cleared here: SSE for this session may
+    // already have delivered chat.tool.started while the snapshot was
+    // loading, and the snapshot does not restore it (Codex P2 on #367).
+    // Clearing happens on session change (clearConversationState), a new
+    // stream, or a new send.
     setMessageRuntimeMetaById(() => {
       const next: Record<string, MessageRuntimeMeta> = {};
       mergedMessages.forEach((message) => {

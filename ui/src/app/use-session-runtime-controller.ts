@@ -578,6 +578,7 @@ export function useSessionRuntimeController({
     if (activateOnSuccess) {
       generation = beginConversationChange();
       securityRequestRef.current = securityRequest;
+      transportRef.current?.clearConversationState();
     }
     transportRef.current?.applyLoadedConversation({
       chatMessages: parseMessages(session?.messages),

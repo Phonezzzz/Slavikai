@@ -1,4 +1,5 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, renderHook, screen } from '@testing-library/react';
+import { createElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ComposerModes } from '../components/composer-modes';
@@ -16,7 +17,8 @@ import {
   parseUiDecision,
 } from '../session-payload';
 import { SESSION_MODE_VALUES } from '../types';
-import { createStreamingAssistantMessage, interruptToolActivity } from '../use-session-transport';
+import { createStreamingAssistantMessage, interruptToolActivity, useSessionTransport } from '../use-session-transport';
+import { BrowserSubjectProvider } from '../browser-subject';
 import { countActiveWorkers, deriveComputerStatus } from '../../features/workspace/computer-status';
 
 afterEach(cleanup);
@@ -231,5 +233,43 @@ describe('tool activity honesty', () => {
     expect(createStreamingAssistantMessage(null, 'chat', settled)).not.toBeNull();
     // ...and interrupting again does not resurrect it as running.
     expect(interruptToolActivity(settled)).toEqual([]);
+  });
+});
+
+describe('live tool activity during snapshot load (Codex P2 on #367)', () => {
+  it('keeps a tool started over SSE when the session snapshot lands', () => {
+    let emit: ((event: MessageEvent<string>) => void) | null = null;
+    vi.stubGlobal('EventSource', class {
+      set onmessage(handler: (event: MessageEvent<string>) => void) { emit = handler; }
+      set onopen(_handler: unknown) {}
+      set onerror(_handler: unknown) {}
+      close() {}
+    });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(BrowserSubjectProvider, { subject: 'a'.repeat(64), children });
+    const hook = renderHook(() => useSessionTransport({
+      sessionHeader: 'X-Test', selectedConversation: 'C', forceCanvasNext: false,
+      consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
+      onStatusMessage: vi.fn(), onStreamWarning: vi.fn(), onRuntimePayload: vi.fn(),
+      onOpenStreamedArtifact: vi.fn(), setArtifactViewerArtifactId: vi.fn(),
+      loadSessions: async () => [],
+    }), { wrapper });
+    act(() => {
+      emit?.({ data: JSON.stringify({
+        type: 'chat.tool.started',
+        payload: { call_id: 'c1', name: 'read_file' },
+      }) } as MessageEvent<string>);
+    });
+    expect(hook.result.current.streamingAssistantCanvasMessage?.toolActivity)
+      .toEqual([{ callId: 'c1', toolName: 'read_file', status: 'running', summary: null }]);
+    act(() => {
+      hook.result.current.bridge.applyLoadedConversation({
+        chatMessages: [], outputContent: null, files: [], artifacts: [],
+      });
+    });
+    // The snapshot does not restore tool activity; it must not erase it.
+    expect(hook.result.current.streamingAssistantCanvasMessage?.toolActivity)
+      .toEqual([{ callId: 'c1', toolName: 'read_file', status: 'running', summary: null }]);
+    vi.unstubAllGlobals();
   });
 });
