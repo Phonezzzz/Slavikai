@@ -585,6 +585,11 @@ export const parseUiDecision = (value: unknown): UiDecision | null => {
   if (typeof candidate.reason !== 'string' || typeof candidate.summary !== 'string') {
     return unreadableUiDecision(value);
   }
+  // The blocking flag decides whether the composer stays locked; a missing or
+  // non-boolean value must not silently become false (DOT P2 on #367).
+  if (typeof candidate.blocking !== 'boolean') {
+    return unreadableUiDecision(value);
+  }
   if (typeof candidate.created_at !== 'string' || typeof candidate.updated_at !== 'string') {
     return unreadableUiDecision(value);
   }
@@ -629,7 +634,7 @@ export const parseUiDecision = (value: unknown): UiDecision | null => {
         ? candidate.decision_type
         : null,
     status: candidate.status,
-    blocking: candidate.blocking === true,
+    blocking: candidate.blocking,
     reason: candidate.reason,
     summary: candidate.summary,
     proposed_action: proposedAction,

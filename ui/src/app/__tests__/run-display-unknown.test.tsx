@@ -81,6 +81,15 @@ describe('honest unknown parsers (E06)', () => {
     expect(unreadable?.unreadable).toBe(true);
     expect(unreadable?.blocking).toBe(true);
     expect(parseUiDecision('garbage')?.status).toBe('unknown');
+    // DOT P2 on #367: missing/non-boolean blocking is unreadable, never a
+    // silent false that unblocks the composer; a real false stays readable.
+    const baseDecision = { id: 'D', kind: 'approval', status: 'pending', reason: 'r', summary: 's', created_at: '', updated_at: '', options: [] };
+    expect(parseUiDecision(baseDecision)?.status).toBe('unknown');
+    expect(parseUiDecision({ ...baseDecision, blocking: 'yes' })?.status).toBe('unknown');
+    const nonBlocking = parseUiDecision({ ...baseDecision, blocking: false });
+    expect(nonBlocking?.status).toBe('pending');
+    expect(nonBlocking?.blocking).toBe(false);
+    expect(getDecisionDisplayState(nonBlocking).isBlocking).toBe(false);
     const state = getDecisionDisplayState(unreadable);
     expect(state.isUnreadable).toBe(true);
     expect(state.isBlocking).toBe(true);
