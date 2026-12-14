@@ -1035,3 +1035,135 @@ def test_hub_run_stop_slot_claim_refuses_superseded_generation() -> None:
         assert (await hub.get_session_workflow("S"))["run_stop"] == fact_b
 
     asyncio.run(run())
+
+
+def _capture_generations(client, monkeypatch) -> list:  # noqa: ANN001,ANN202
+    registry = client.server.app["chat_cancellation_registry"]
+    captured: list = []
+    original_start = registry.start
+
+    async def capturing_start(*, session_id: str, stream_id: str):  # noqa: ANN202
+        generation = await original_start(session_id=session_id, stream_id=stream_id)
+        captured.append(generation)
+        return generation
+
+    monkeypatch.setattr(registry, "start", capturing_start)
+    return captured
+
+
+def _fail_claim(client, monkeypatch):  # noqa: ANN001,ANN202
+    """Make the run-stop claim raise like a SQLite write error would."""
+    hub = client.server.app["ui_hub"]
+    original_claim = hub.claim_run_stop_generation
+
+    async def failing_claim(session_id: str, stream_id: str) -> None:
+        raise RuntimeError("sqlite write failed while clearing run_stop")
+
+    monkeypatch.setattr(hub, "claim_run_stop_generation", failing_claim)
+    return hub, original_claim
+
+
+def test_claim_failure_in_approval_continuation_releases_generation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Codex P2 (#371): the claim ran before the try/finally that
+    # finishes the generation, so a persistence error while clearing
+    # the previous run_stop left the session busy forever — later
+    # sends answered chat_generation_in_progress and cancel never
+    # saw ``finished`` set.
+    monkeypatch.chdir(tmp_path)
+    target = str(tmp_path / "Downloads" / "claim-fails.iso")
+    Path(target).parent.mkdir(parents=True, exist_ok=True)
+    Path(target).write_text("sensitive fixture")
+
+    async def run() -> None:
+        agent = _SinkRecordingDesktopAgent(target)
+        client = await _create_client(agent)
+        try:
+            captured = _capture_generations(client, monkeypatch)
+            registry = client.server.app["chat_cancellation_registry"]
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            await _select_local_model(client, session_id)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "desktop"})
+            payload = await (
+                await client.post(
+                    "/ui/api/chat/send",
+                    headers=headers,
+                    json={"content": "delete the sensitive file"},
+                )
+            ).json()
+            decision = payload["decision"]
+            assert decision["status"] == "pending"
+
+            hub, original_claim = _fail_claim(client, monkeypatch)
+            approve = await client.post(
+                "/ui/api/decision/respond",
+                headers=headers,
+                json={
+                    "session_id": session_id,
+                    "decision_id": decision["id"],
+                    "choice": "approve_once",
+                },
+            )
+            assert approve.status == 500
+            continuation = captured[-1]
+            assert continuation.finished.is_set()
+            assert not await registry.is_active(session_id)
+            assert agent.detach_calls == agent.attach_calls
+            assert agent._generation_run_sink is None
+
+            # The session is usable again: the next send is not
+            # refused as chat_generation_in_progress.
+            monkeypatch.setattr(hub, "claim_run_stop_generation", original_claim)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "ask"})
+            retry = await client.post(
+                "/ui/api/chat/send",
+                headers=headers,
+                json={"content": "hello again"},
+            )
+            assert retry.status == 200
+            assert not await registry.is_active(session_id)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_claim_failure_in_send_releases_generation(monkeypatch) -> None:
+    # Same class on the ordinary send path: a claim failure after
+    # registry.start must still finish the generation.
+    async def run() -> None:
+        agent = DummyAgent()
+        client = await _create_client(agent)
+        try:
+            captured = _capture_generations(client, monkeypatch)
+            registry = client.server.app["chat_cancellation_registry"]
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            await _select_local_model(client, session_id)
+
+            hub, original_claim = _fail_claim(client, monkeypatch)
+            failed = await client.post(
+                "/ui/api/chat/send",
+                headers=headers,
+                json={"content": "hello"},
+            )
+            assert failed.status == 500
+            generation = captured[-1]
+            assert generation.finished.is_set()
+            assert not await registry.is_active(session_id)
+            assert agent._generation_run_sink is None
+
+            monkeypatch.setattr(hub, "claim_run_stop_generation", original_claim)
+            retry = await client.post(
+                "/ui/api/chat/send",
+                headers=headers,
+                json={"content": "hello again"},
+            )
+            assert retry.status == 200
+            assert not await registry.is_active(session_id)
+        finally:
+            await client.close()
+
+    asyncio.run(run())

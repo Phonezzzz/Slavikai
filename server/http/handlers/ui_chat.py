@@ -1963,10 +1963,12 @@ async def _handle_ui_send_impl(
                 await hub.set_session_status(session_id, "ok")
         finally:
             if active_generation is not None:
-                detach_run_sink = getattr(agent, "detach_generation_run_sink", None)
-                if callable(detach_run_sink):
-                    detach_run_sink()
-                await cancellation_registry.finish(active_generation)
+                try:
+                    detach_run_sink = getattr(agent, "detach_generation_run_sink", None)
+                    if callable(detach_run_sink):
+                        detach_run_sink()
+                finally:
+                    await cancellation_registry.finish(active_generation)
 
 
 async def _read_ui_send_payload(request: web.Request) -> dict[str, JSONValue] | web.Response:
@@ -2272,21 +2274,6 @@ async def handle_ui_approval_continue(
         return not_started("chat_generation_in_progress")
     registry: ChatCancellationRegistry = request.app["chat_cancellation_registry"]
     stream_id = uuid.uuid4().hex
-    try:
-        generation = await registry.start(session_id=session_id, stream_id=stream_id)
-    except ChatGenerationAlreadyActive:
-        return not_started("chat_generation_in_progress")
-    # Review #362 P2 (Codex): a continuation is its own generation. It
-    # needs the same run binding as a normal send — the paused run's
-    # identity is resumed, and the original send already detached its
-    # sink — otherwise cancel answers no_bound_run and never stops it.
-    attach_run_sink = getattr(agent, "attach_generation_run_sink", None)
-    if callable(attach_run_sink):
-        attach_run_sink(generation.run_binding)
-    # Same supersede rule as a fresh send: this generation replaces the
-    # previous run-stop settlement in the session workflow and bars a
-    # late settlement of the previous generation from recording.
-    await hub.claim_run_stop_generation(session_id, generation.stream_id)
     worker: asyncio.Task[AgentResponse] | None = None
     created_rule: DesktopApprovalRule | None = None
     started = False
@@ -2294,6 +2281,26 @@ async def handle_ui_approval_continue(
     session_store = request.app["session_store"]
     persistent_store: DesktopPolicyStore = request.app["desktop_policy_store"]
     try:
+        generation = await registry.start(session_id=session_id, stream_id=stream_id)
+    except ChatGenerationAlreadyActive:
+        return not_started("chat_generation_in_progress")
+    # The try opens immediately after start: attach and the run-stop
+    # claim below can both fail (e.g. a SQLite write error while
+    # clearing the previous settlement), and no failure after start
+    # may leave the generation registered — the session would stay
+    # busy forever and cancel would never see ``finished`` set.
+    try:
+        # Review #362 P2 (Codex): a continuation is its own generation. It
+        # needs the same run binding as a normal send — the paused run's
+        # identity is resumed, and the original send already detached its
+        # sink — otherwise cancel answers no_bound_run and never stops it.
+        attach_run_sink = getattr(agent, "attach_generation_run_sink", None)
+        if callable(attach_run_sink):
+            attach_run_sink(generation.run_binding)
+        # Same supersede rule as a fresh send: this generation replaces the
+        # previous run-stop settlement in the session workflow and bars a
+        # late settlement of the previous generation from recording.
+        await hub.claim_run_stop_generation(session_id, generation.stream_id)
         async with lock:
             current_workflow = await hub.get_session_workflow(session_id)
             current_model = await hub.get_session_model(session_id)
@@ -2653,12 +2660,16 @@ async def handle_ui_approval_continue(
                     categories = await session_store.revoke(scope, added_categories)
                     agent.set_session_context(session_id, categories)
     finally:
-        if created_rule is not None and not started:
-            if created_rule.source == "persistent":
-                persistent_store.remove_rule(created_rule.rule_id)
-            else:
-                await session_store.remove_desktop_rules(scope, {created_rule.rule_id})
-        detach_run_sink = getattr(agent, "detach_generation_run_sink", None)
-        if callable(detach_run_sink):
-            detach_run_sink()
-        await registry.finish(generation)
+        try:
+            if created_rule is not None and not started:
+                if created_rule.source == "persistent":
+                    persistent_store.remove_rule(created_rule.rule_id)
+                else:
+                    await session_store.remove_desktop_rules(scope, {created_rule.rule_id})
+        finally:
+            try:
+                detach_run_sink = getattr(agent, "detach_generation_run_sink", None)
+                if callable(detach_run_sink):
+                    detach_run_sink()
+            finally:
+                await registry.finish(generation)
