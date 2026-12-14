@@ -4,7 +4,7 @@
 **Двигатель / worktree:** Interaction / `Slavikai-delivery`, ветка `pr-interaction-result-delivery`
 **Зависимости:** контракт K-7 (RunState/checkpoint) в `docs/team/ENGINES.md`;
 опись существующего RunState — `docs/refinement/execution-runstate-seam.md`
-(предложение Execution, не согласованный интерфейс).
+(контракт принят в §6, реализация проекции остаётся за Execution).
 
 ## 1. Цель и фактическое состояние
 
@@ -44,7 +44,7 @@ overflow очереди подписчика без resync, replay мог про
   (bounded множество закрытых `stream_id`); done/error применяются только к
   своему stream; resync перезагружает и сообщения, и workflow.
 
-## 3. Seam-требование к Execution (ждёт реализации Execution/TD)
+## 3. Seam-требование к Execution (ждёт реализации Execution)
 
 Interaction нужен read-only доступ к терминальному состоянию Run, чтобы
 replay финала строился из сохранённого состояния Run, а не только из
@@ -75,7 +75,7 @@ Interaction:
   (identity/status), без управляющих ручек;
 - bounded history/cursor: ограниченная история переходов с курсором для
   дочитывания, а не вся переписка;
-- opaque revision: маркер свежести снимка (версии/digest вошедших записей;
+- opaque revision: маркер свежести снимка (без выдачи внутренних версий и хешей,
   одного `TaskRun.version` недостаточно — см. опись RunState §4);
 - чтение по запросу (pull): подписка на изменения RunState этим требованием
   не вводится; Interaction читает projection при reconnect/resync.

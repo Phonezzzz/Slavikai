@@ -18,4 +18,4 @@ Manager → Worker → Verifier путь чата удалён: `core/agent_mwv.
 - `outcome_from_mwv` (`core/run_outcome.py`) — чистая деривация
   work+verification, без `MWVRunResult`.
 
-Подробности — в `docs/agent/ROUTING_POLICY.md` и в записи E01-T08 в `ROADMAP.md`.
+Подробности — в `docs/agent/ROUTING_POLICY.md` и в регрессионной проверке `tests/test_legacy_mwv_routing_removed.py`.

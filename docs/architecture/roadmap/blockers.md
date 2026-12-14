@@ -40,20 +40,10 @@
   in ADR-0002, ADR-0010 and ADR-0012; the remaining work is the section 4
   runtime, not another product preference.
 
-## B-2026-09-24-02 — Memory snapshot promotion authority needs reconciliation
+## B-2026-09-24-02 — Memory promotion authority
 
-- **Status:** open; blocks integration of Memory snapshot `f883893` and any
-  runtime path that automatically commits Memory. It does not block the
-  remaining read-only Gate 0 owner review.
-- **Evidence:** snapshot §5.3–5.4 permits automatic acceptance under explicit
-  narrow policy. Current `docs/agent/DevRules.md` §11 forbids runtime Memory
-  auto-updates without explicit approve, and `docs/SOURCE_OF_TRUTH.md` records
-  per-request `confirm`/`edit_and_confirm` as implemented. The exact meaning
-  of prior class-policy approval versus per-record approval is unresolved;
-  see [OQ-MEM-01](../research/open-questions.md).
-- **Resolution:** during section 3 reconcile the Target promotion authority
-  with binding rules, consent and Current State. If the product decision
-  changes the mandatory rule, record it explicitly in canonical docs/ADR;
-  then design and test the corresponding runtime mechanism separately.
-- **Owner:** Memory Architecture with Policy/Approval; product owner only if
-  explicit policy scope is a new product choice.
+**Решено для текущего объёма.** [K-8](../../team/ENGINES.md) и DevRules §11
+требуют явного подтверждения записи (`confirm` или `edit_and_confirm`).
+Snapshot `f883893` не принят как разрешение на автоматическую запись.
+Изменение этой границы потребует решения Owner. Инвентаризация, retrieval,
+проверка provenance и работа над сжатием не заблокированы.

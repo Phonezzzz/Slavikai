@@ -33,15 +33,9 @@
   runtime без явного approve, а `docs/SOURCE_OF_TRUTH.md` описывает текущий
   `confirm`/`edit_and_confirm` для каждого сохранения. Это разные по статусу
   источники; наличие snapshot не меняет current contract.
-- **Недостаёт:** установить, считается ли предварительно утверждённая
-  class/scope/source policy достаточным «явным approve», либо Target сохраняет
-  per-record confirmation. До решения нельзя интегрировать snapshot как
-  разрешение на автоматическую запись или реализовывать такой path.
-- **Владелец:** Memory Architecture, Policy/Approval и владелец продукта при
-  необходимости изменить обязательное правило.
-- **Закрытие:** одно непротиворечивое нормативное правило для promotion,
-  записанное в canonical docs/ADR; Current State и runtime claims остаются
-  отдельными от Target.
+- **Решено в действующем объёме.** Политика класса не заменяет подтверждение
+  записи. См. [B-2026-09-24-02](../roadmap/blockers.md). Изменение этой границы
+  остаётся за Owner.
 
 ## Task / Run Lifecycle Audit — communication boundary
 

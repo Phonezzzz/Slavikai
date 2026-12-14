@@ -1,6 +1,6 @@
 # Architecture — SlavikAI current runtime
 
-Этот документ фиксирует **текущее фактическое устройство** системы после PR-12 текущей серии.
+Здесь описаны действующие пути. Упоминания прежних PR фиксируют этапы развития.
 Иерархия источников истины определена в `docs/SOURCE_OF_TRUTH.md`, статусы claims — в
 `docs/runtime_contract_claims.json`, а обязательные runtime-инварианты и target design — в
 `docs/architecture/ARCH_CANON.md`.
@@ -18,18 +18,13 @@ rootless backend с managed principal workspace; default остаётся unavai
 ## Цель
 
 SlavikAI сейчас работает как server-side agent runtime с Cloudflare Access owner/member
-browser identity и principal isolation. Для local development доступен только явный
+browser identity и разделением ресурсов в пределах claim `identity.principal_isolation`. Для local development доступен только явный
 unauth-local bypass. Mutable Agent/runtime state принадлежит `(principal_id, session_id)`,
 Memory/vector stores принадлежат principal; owner продолжает использовать существующие legacy
 DB paths. После PR-0..PR-14 в коде есть tool-calling contract,
 read-only chat integration через `AgentToolLoop`, auto v1 через `AgentToolLoop`,
 split chat/workspace API paths, debug-only command lane и единый terminal backend.
-После PR-15 runtime tools имеют LLM descriptions/JSON Schema. После PR-16 auto mode
-больше не проходит через `classify_request(...)`. После PR-17 старый auto pipeline
-`planner -> coder pool -> merge -> verifier` удалён из runtime entrypoints. После
-PR-18 MWV/CodingTask worker не извлекает target path из prose и не делает fake
-append-comment edits напрямую; выполнение идёт через explicit `ToolRequest` и
-`ToolGateway`. После PR-20 UI message storage физически разделён на `chat_messages` и
+Вызовы инструментов передаются через структурированный `ToolRequest` и `ToolGateway`. Прежние classifier, MWV worker и auto pipeline удалены из пути чата. После PR-20 UI message storage физически разделён на `chat_messages` и
 `workspace_messages`; старая локальная DB с `ui_messages` destructive reset/recreate.
 После PR-21 HTTP send handler для chat остался единственным (`/ui/api/chat/send`);
 workspace/send endpoint удалён. После PR-23 frontend использует только `handleSendChat`;
@@ -38,15 +33,14 @@ workspace history берётся из session snapshot. После PR-24 memory/
 repeated tool failures больше не создают отдельный `DecisionPacket(tool_fail)`. После
 PR-26 workspace IDE начал декомпозицию: layout/resize state и quick-open index/filter logic
 вынесены из `workspace-ide.tsx` в feature-модули.
-После PR-27 browser UI получил token login с подписанной HttpOnly-cookie, `.env` загружается
+Token login с подписанной cookie — прежний механизм PR-27. Ограничения запуска задаёт `ensure_http_auth_boot_config` в `config/http_server_config.py`. Файл `.env` загружается
 до boot auth validation, Plan строит шаги только через structured `submit_plan` tool call,
-а Auto проверяет native-tools capability до запуска и использует verifier profile
-`tool_outcomes` вне code repository.
-После PR-07..PR-12 (текущей серии) Workspace переименован в **Computer** как UI
+а Auto проверяет native-tools capability до запуска и передаёт результат на проверку по применимому профилю.
+После PR-07..PR-12 соответствующей серии Workspace переименован в **Computer** как UI
 inspector/runtime для текущей chat session. Добавлены `AgentComputerRuntime`, `ComputerBackend`
 Protocol, `LocalComputerBackend` (default) и `ContainerComputerBackend`
 (explicit opt-in, qualified native Python only).
-Текущий runtime также содержит отдельный Desktop execution profile. Он использует общий
+Runtime также содержит отдельный Desktop execution profile. Он использует общий
 conversational endpoint и существующий LLM/tool loop, но публикует host tools только при
 `mode=desktop`; Chat (`ask`) и Agent (`auto`/Act) сохраняют прежние sandbox semantics.
 Часть старого runtime ещё остаётся legacy-обвязкой.
@@ -68,35 +62,22 @@ conversational endpoint и существующий LLM/tool loop, но публ
     `reject` не выполняет запись. Confirm endpoint сейчас доступен только как
     `/ui/api/decision/respond`; OpenAI-compatible `/v1` не имеет Memory-confirm lane и остаётся
     non-writing. Runtime/config toggle `auto_save_dialogue` удалён.
-  - Старые `Planner`/`Executor` удалены как runtime entrypoints; MWV строит
-    `TaskPacket` напрямую, а шаги исполняются explicit gateway tool requests.
+  - Утверждённый план выполняется через `core/plan_execute.py` и ToolGateway.
   - Трассировка: `Tracer` (`logs/trace.log`).
-- **MWV runtime** (`core/mwv/*`)
-  - Цикл `ManagerRuntime -> WorkerRuntime -> VerifierRuntime`.
-  - Worker execution принимает explicit tool requests и исполняет их через `ToolGateway`;
-    prose/regex extraction не является runtime contract.
-  - Успех только при `WorkStatus.SUCCESS` и `VerificationStatus.PASSED`.
-  - Ограниченный retry через `RunContext.max_retries`.
-- **Auto runtime** (`core/auto_runtime.py`)
-  - Новый entry из `AutoAgent.run_outcome()` идёт через `AgentToolLoop -> ToolGateway -> verifier`.
-  - Legacy-контур `planner -> coder pool -> merge -> verifier` больше не имеет
-    runtime entrypoint.
-  - Auto v1 поддерживает паузу `waiting_approval` и resume через повторный tool-loop run после approval.
-  - Auto v1 не использует Python intent classifier: модель либо возвращает native tool calls для
-    действий, либо завершает loop обычным ответом. Непустой response-only результат проходит
-    профиль verifier `response_only`; workspace verifier запускается только после tool actions.
-  - Auto доступен только для provider с `supports_native_tools=True` (`deepseek`, `local`).
-    Несовместимый provider даёт явный stop `native_tools_required`, а не internal error.
-  - В repository с canonical `Makefile` verifier запускает `make check`; в generic workspace
-    профиль `tool_outcomes` проверяет фактические результаты native tool calls.
+- **Проверка результата**. После E01-T08 в `core/mwv/` остаются типы и verifier. Состав и границы описаны в [MWV_FLOW](../agent/MWV_FLOW.md).
+- **Auto** (`core/auto_preset.py`)
+  - `handle_auto_command` → `AutoPresetRunner.run` → `AgentToolLoop` → `ToolGateway` → verifier для применимых действий.
+  - Продолжение поддерживаемой паузы передаётся в resume с сохранённым состоянием. См. [границы Recovery](TASK_RUN_STORAGE_CONTRACT.md).
+  - Допуск зависит от `brain.native_tool_capability().allowed`. При отказе возвращается `native_tools_required`. Наличие провайдера в каталоге не доказывает доступность Auto или процессов.
+  - Разрешение на проверку через процесс зависит от [квалификации backend](SANDBOX_PROCESS_FENCE.md), одного наличия Makefile недостаточно.
 - **LLM слой** (`llm/*`)
-  - Провайдеры: `xai`, `openrouter`, `local`, `inception`, `deepseek`.
+  - Доступные маршруты определяются каталогом, типом доступа и квалификацией конкретной модели.
   - Контракт: `LLMMessage.role` включает `tool`, `LLMResult.tool_calls`,
     `Brain.generate(..., tools=None)`.
-  - Native provider tool calling реализован в primary `local` OpenAI-compatible path.
+  - DeepSeek и квалифицированные OpenAI-compatible маршруты поддерживают native tools.
     `xai`, `openrouter`, `inception` явно отклоняют generic `tools`; xAI web search
     остаётся отдельным provider-native режимом.
-  - `openai` используется только для STT endpoint/ключа в UI-настройках (не chat provider).
+  - OpenAI API key для STT и embeddings не заменяет [подписочный доступ](decisions/ADR-0001-subscription-backed-openai-access.md).
 - **Tools** (`tools/*`)
   - Реестр: `ToolRegistry`.
   - Descriptor: `name`, `description`, `parameters_schema`, capability/risk classes.
@@ -143,11 +124,11 @@ conversational endpoint и существующий LLM/tool loop, но публ
     идёт в отдельный `computer_events` в session state hub.
   - Физическая таблица `ui_messages` больше не является текущей схемой. При обнаружении
     старой local DB с `ui_messages` storage делает destructive reset/recreate schema.
-  - Локальная `.run/ui_sessions.db`, старые sessions/chats/history disposable by default.
+  - Правило об одноразовых данных относится только к [экспериментальной среде разработки](../workflow/dev_workflow.md#данные-локальной-разработки).
   - `lane` может ещё встречаться в runtime/storage как временный legacy marker, но не
     является domain discriminator. `lane="computer"` не существует и не должен появляться.
 
-## Маршрутизация запроса (current legacy runtime)
+## Маршрутизация запроса
 
 1. Сообщение, начинающееся с `/`, идёт в command lane (`handle_tool_command`) и не проходит через MWV.
    - Разрешены только debug-команды `/trace` и `/end-session`. Подробнее — `docs/agent/COMMAND_LANE_POLICY.md`.
@@ -158,7 +139,7 @@ conversational endpoint и существующий LLM/tool loop, но публ
      `AgentToolLoop -> ToolGateway -> verifier` для workspace actions.
    - `runtime_mode=desktop` — тот же `AgentToolLoop -> ToolGateway -> VerifierRuntime`, но
      с desktop-only descriptors и execution target реального host.
-   - `runtime_mode=act|plan` — в legacy runtime используется `classify_request(...)` (`chat` или `mwv`).
+   - Прочие режимы в respond/respond_stream остаются в chat loop согласно [ROUTING_POLICY](../agent/ROUTING_POLICY.md). Отдельно одобренный план выполняется через plan_execute.
 3. Целевой tool path:
    - LLM получает `ToolSpec[]`.
    - LLM возвращает `tool_calls`.
@@ -312,11 +293,7 @@ conversational endpoint и существующий LLM/tool loop, но публ
 
 ## Legacy, который нельзя расширять
 
-- `core/agent_mwv.py`, `core/agent_tools.py` и `core/agent_routing.py` остаются крупной
-  mixin-обвязкой и должны постепенно сжиматься вокруг `AgentToolLoop`/`ToolGateway`, а не
-  получать новые ветки.
-- `classify_request(...)` всё ещё используется в legacy `plan|act` routing; новые
-  tool-capabilities не должны добавляться через keyword router.
+- `core/agent_tools.py` и `core/agent_routing.py` связывают действующие пути. Не возвращать classifier или выбор инструментов по ключевым словам. Регрессия — `tests/test_legacy_mwv_routing_removed.py`.
 - `lane` не должен оставаться domain discriminator. После storage split он допускается
   только как временный runtime/API/frontend legacy marker для audit/deletion.
   `lane="computer"` запрещён — не добавлять.

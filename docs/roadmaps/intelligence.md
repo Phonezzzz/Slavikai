@@ -2,8 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-**Состояние факта:** снимок 2026-12-10, baseline `main` `71a91ede`. Актуальные PR, checks и
-merge SHA — только в GitHub.
+Сверено с `2d66ec9c`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -18,18 +17,20 @@ merge SHA — только в GitHub.
 
 ### E07 — Memory и контекст
 
-**Факт.** Три параллельных SQLite-хранилища памяти не сведены; promotion authority заблокирована
-решением `B-2026-09-24-02`; связь extracted atom с исходной ревизией, основание retrieval и
-инвалидирование уточнены не полностью.
+**Дополнительная приёмка (target).** Восстановить canonical memory и provenance по principal и пересобрать vectors без автоматического внешнего egress.
+
+**Факт.** Три параллельных SQLite-хранилища памяти не сведены. По K-8 требуется явное подтверждение каждой записи.
+Осталось уточнить связь extracted atom с исходной ревизией, основание retrieval и
+инвалидирование.
 
 **Объём.**
 1. Инвентаризация текущих путей чтения и записи памяти (E07-T01-подобная работа): кто пишет,
    кто читает, какая граница владения у каждого хранилища. Выполнено в Slice 1:
    [`intelligence-memory-inventory.md`](intelligence-memory-inventory.md) (база `main` `c0aa657`),
-   модуль замера — `llm/prompt_budget.py`: замер по фактическому телу запроса в chat tool loop
+   модуль замера — `llm/prompt_budget.py`: замер по отдельно собранному телу запроса в chat tool loop
    для диагностики (не основание для admission или compaction), плюс оценочная проба первой
    итерации direct-generate пути в `core/agent_routing.py` (`prompt_budget_probe`, measure-only).
-2. Решение по promotion authority: без явного approve авто-промоушен запрещён (K-8).
+2. Принятое правило promotion authority — без явного approve авто-промоушен запрещён (K-8).
 3. Сведение хранилищ либо явное обоснование, почему их несколько; vector index остаётся
    rebuildable derived.
    Slice 14 дал доказательство воспроизводимости derived vector index:
@@ -46,13 +47,13 @@ merge SHA — только в GitHub.
    пропускает semantic-хиты, чья meta revision не совпадает с текущей ревизией
    атома (stale derived row не продвигает атом, fallback сохраняет его в выдаче).
    Граница: вызывающий обязан передать полный набор атомов; сведение хранилищ и promotion
-   по-прежнему решения TD/Owner, live embedding provider не проверялся.
+   решаются соответственно Intelligence в рамках мандата и Owner, live embedding provider не проверялся.
 4. Провенанс: retrieval объясним ссылкой на источник и ревизию; правка curated memory не меняет
    историю Run. Slice 5 дал provenance рядом с капсулой
    (`memory/memory_retrieval.py`: `atom_provenance`, поле `provenance` в items и
    капсуле; текст капсулы для prompt не изменён). Честная граница: canonical
    store не персистит `source_kind`/`source_id` исходного Claim, поэтому они
-   явно `None`; персистентный source — отдельное решение по схеме/promotion.
+   явно `None`; персистентный source зависит от выбора схемы при соблюдении K-8.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.
@@ -69,7 +70,7 @@ Slice 4 дал working set (`llm/working_set.py`: свежие tool results це
 metadata-stub без выбрасывания сообщений и разрыва tool-пар, preserved set, явный
 over_budget). Seam Execution `on_before_generate` (E07-T01) — observe-only замер;
 подключение compaction/working-set требует transform-seam от Execution и источника
-budget_chars (K-13, TD).
+budget_chars (K-13, Intelligence + Execution).
 Slice 7 дал версионированный формат checkpoint контекста
 (`llm/context_checkpoint.py`: сообщения после compaction/working-set, отчёты
 компакции, provenance-ссылки памяти stable_key+revision из Slice 5, sha256
@@ -78,8 +79,7 @@ digest канонического JSON для целостности форма�
 и невалидных ролях; `responses_items` не сериализуются). Граница: формат не
 подключён к runtime и не является approval — доверие к содержимому не
 повышается; хранилище, RunState и решение о resume остаются за Execution
-(checkpoint seam), источник budget_chars — TD K-13, promotion authority —
-`B-2026-09-24-02`.
+(checkpoint seam), источник budget_chars — K-13 (Intelligence + Execution), запись в память ограничена K-8.
 Slice 8 дал интеграционный чистый pipeline контекста
 (`llm/context_pipeline.py`: история + явный `budget_chars` +
 `preserve_indices` + memory refs/provenance -> compaction ->
@@ -90,16 +90,16 @@ validation -> измерение бюджета и, при previous snapshot,
 подключён к runtime, preserved set и tool-пары переживают обе стадии
 (индексы переводятся в координаты после compaction, пара защищается
 целиком), роли не повышаются, `responses_items` отклоняются до
-compaction, одинаковый вход даёт одинаковый digest. Блокеры прежние:
+compaction, одинаковый вход даёт одинаковый digest. Остаток интеграции —
 transform-seam Execution (seam observe-only), источник `budget_chars`
-TD K-13, promotion authority `B-2026-09-24-02`, cache control не
+K-13 (Intelligence + Execution), cache control не
 включён.
 Slice 9 дал аллокацию полного бюджета prompt assembly
 (`llm/prompt_assembly.py`: явный `total_budget_chars` минус system,
 memory slots, tool schemas, policy и output reserve в chars =
 `history_budget_chars` для pipeline Slice 8; infeasible план — явный
 факт с дефицитом, pipeline не запускается и история не трогается).
-Граница: источник полного бюджета не выдуман (TD K-13), резерв из
+Граница: источник полного бюджета не выдуман (K-13, Intelligence + Execution), резерв из
 токенов в символы не пересчитывается, фиксированные компоненты не
 обрезаются, runtime не подключён (transform-seam Execution).
 Slice 10 дал валидацию восстановления контекста из checkpoint
@@ -122,8 +122,7 @@ stale/unknown явными фактами, обязательное содерж
   slug-нормализуют stable_key, NaN/Infinity confidence не роняет extraction,
   summary/value ограничены по размеру и глубине, дубли stable_key — first-wins
   (детерминированные claims не перекрываются повторным LLM-упоминанием),
-  один битый LLM-item не теряет остальные. Promotion authority по-прежнему
-  `B-2026-09-24-02`, автозаписи в curated memory нет;
+  один битый LLM-item не теряет остальные. По K-8 требуется явное approve, автозаписи в curated memory нет;
 - постепенная интеграция, а не одномоментная замена истории.
 
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
@@ -151,6 +150,8 @@ stale/unknown явными фактами, обязательное содерж
 
 ### Модели, capability и usage
 
+**Дополнительная приёмка (target).** Для каждого маршрута проверить ADR-0007, отмену до и после отправки, запрет повтора unknown и полную агрегацию cache через checkpoint.
+
 **Факт.** Generic provider path есть; subscription route помечен `target` в реестре claims, и
 условный путь присутствует. Нужны live acceptance точного account/route/deployment перед
 повышением claim, общая таблица model capability и usage, видимость различий
@@ -165,13 +166,13 @@ Slice 11 дал агрегацию reported usage по маршрутам provid
 семантика — явные `None`/счётчики, а не частичные суммы, занижающие
 расход маршрута). Граница: чистая агрегация уже reported данных,
 live probe и включение cache control по-прежнему требуют
-разрешённого маршрута Owner/TD.
+разрешённого маршрута Owner.
 Slice 12 дал отчёт configured vs effective capability маршрута
 (`llm/route_capability.py`: запрошенные cache control/pinning против
 фактов Slice 3 — расхождения явными кодами, неизвестный провайдер —
 unknown, а не выдуманная таблица). Граница: cache control и pinning
 не включаются, live acceptance по-прежнему требует разрешённого
-маршрута Owner/TD.
+маршрута Owner.
 
 
 
@@ -181,14 +182,16 @@ unknown, а не выдуманная таблица). Граница: cache con
 
 ### Prompt assembly и бюджет
 
+**Дополнительная приёмка (target).** Считать tools и output reserve до отправки, различать неизвестный бюджет и превышение. Без разрешения не включать live cache control.
+
 **Факт.** Slice 6 дал измерение стабильности cache prefix и конструктор
 stable/volatile (`llm/prefix_stability.py`: общий префикс двух запросов в
 chars, классификация расхождения, детерминированная сериализация tool
 schemas; в runtime не подключено, порядок сборки не изменён). Слоты
-ограничивают отдельные части, но не весь запрос. Замер фактического тела
+ограничивают отдельные части, но не весь запрос. Диагностический замер отдельно собранного тела
 запроса на каждой итерации chat tool loop (DeepSeek, local OpenAI-compatible HTTP) есть; он в
 символах и предназначен для диагностики, а не для admission или compaction. Auto Run не
-покрыт. Принятого бюджета контекста модели (K-13) пока нет, поэтому в production
+покрыт. Проверенное значение лимита маршрута (K-13) пока не подключено, поэтому в production
 `budget_chars`/`over_budget` = `None` и вердикт не выносится.
 
 Slice 17 дал consumer для observer-seam Execution (`on_generation_request`,
@@ -198,14 +201,14 @@ stability против предыдущей итерации Slice 6, over_budge
 заданном бюджете) и bounded агрегат без роста памяти на длинном loop.
 Граница: observe-only, измеряется adapter input, а не provider body (system
 инжекция адаптера и лимиты не видны); wiring в loop — композиция Execution,
-источник бюджета — TD K-13, transform/compaction по-прежнему требует
+источник бюджета — K-13 (Intelligence + Execution), transform/compaction по-прежнему требует
 transform-seam.
 
 **Приёмка.** Замер совпадает с фактически отправленным телом запроса (system, memory slots,
 history, tool schemas, provider-specific поля, резерв ответа) в точке отправки и покрывает
 Auto Run; пока это отдельный evidence, а не свойство текущего среза. При явно заданном бюджете
-превышение фиксируется как факт, а поведение выполнения не меняется, пока TD не примет
-бюджетный контракт и источник лимита контекста модели. Молчаливая обрезка в неизвестном
+превышение фиксируется как факт, а поведение выполнения не меняется, пока не реализованы
+проверка лимита маршрута и преобразование до генерации по K-9/K-13. Молчаливая обрезка в неизвестном
 месте не допускается.
 
 ### Skills
@@ -236,10 +239,13 @@ Slice 18 закрыл lifecycle кандидатов `_candidates`: cap точн
 
 Порядок — намеренный, не очередь.
 
-1. Инвентаризация памяти и решение по promotion authority — без них нельзя менять хранилища.
-2. Seam'ы compaction в tool loop и формат RunState — согласовать с Execution до реализации
-   эпика compression.
-3. Compression — после seam'ов и после бюджетного контракта prompt assembly.
+1. Инвентаризация выполнена. Для выбора схемы использовать её результаты и K-8.
+2. Execution реализует transform до генерации и хранение checkpoint по K-7.
+3. Intelligence подключает чистый pipeline после появления transform и
+   проверенного лимита маршрута по K-9/K-13. До этого observe-only.
+   Нужны проверки сохранения защищённых фактов и tool-пар, отказа при
+   неизвестном бюджете от гарантий допуска и восстановления без повышения прав.
+
 4. Capability/usage и subscription acceptance — независимо, можно параллельно.
 5. Skills — независимо, отдельными срезами.
 
@@ -248,15 +254,14 @@ Slice 18 закрыл lifecycle кандидатов `_candidates`: cap точн
 - `core/agent_memory.py` — владелец Intelligence, композиция `core/agent.py` — Execution;
 - `config/model_store.py` и `config/settings.py` читают все двигатели: изменение сигнатур — по
   согласованию (K-13);
-- security-чувствительная конфигурация (`config/api_keys.py`) — совместно, решение TD.
+- security-чувствительная конфигурация (`config/api_keys.py`) — Intelligence совместно с затронутыми владельцами, границы безопасности определяет Owner.
 
 ## Открытые решения
 
 | Вопрос | Владелец |
 |---|---|
-| Promotion authority памяти (`B-2026-09-24-02`) | TD / Owner |
-| Сводить ли три хранилища памяти в одно | TD после инвентаризации |
-| Целевой бюджет prompt и output reserve | TD вместе с владельцем двигателя |
+| Сводить ли три хранилища памяти в одно | Intelligence после инвентаризации в рамках мандата |
+| Конкретные значения лимитов по маршрутам и резерва ответа в токенах | Intelligence и Execution в пределах выделенных ресурсов |
 | Допуск локальной модели (Ollama) и members | Owner, после проверки роли и middleware |
 
 ## Non-goals

@@ -34,7 +34,7 @@
   срезе; durable fence с bounded capacity и политикой исчерпания —
   пункт 1 ниже (Execution).
 
-## Что нужно от Execution (семантика, не реализовано)
+## Состояние интеграции и оставшиеся гарантии
 
 1. **Durable terminal fence + unresolved kill.** In-memory retention среза S
    не переживает рестарт daemon/server: после рестарта неподтверждённый kill
@@ -52,17 +52,17 @@
    cancel target на уровне ToolGateway (все инструменты, не только
    desktop/process), scoped `(principal_id, run_id)`; Interaction target
    adapters уже отказывают по своим mark/entry, но общего fence нет.
-4. ~~**Server-side вызывающий `host.process.stop`** и проброс
-   `desktop_stopped`/`unconfirmed` в UI (K-10)~~ — закрыто: вызывающий
+4. **Server-side вызывающий `host.process.stop`** и проброс
+   `desktop_stopped`/`unconfirmed` в UI (K-10) — закрыто: вызывающий
    добавлен в #362 (typed `run_stop` в ответе chat cancel, scope
    `host_bridge_processes`), UI-часть закрыта срезом E06
    «UI-отображение unconfirmed-stop»: attempted settlement записывается в
    workflow сессии (SSE/resync/вторая вкладка, персистится), UI показывает
    unconfirmed/unknown как отдельное предупреждение, а не как stopped.
    Локальные Desktop-процессы вне bridge scope в этот факт не входят.
-5. **Plan cancel / decision-ветка chat cancel:** подтверждение settlement
-   вместо `cancelled: true` без него; идемпотентность повторного cancel
-   decision-ветки.
+5. **Plan cancel.** E06 (`dfa5f102`) различает подтверждённое завершение
+   и unconfirmed, связывает отмену с показанным планом и задачей. Отдельно
+   проверить повторную отмену в decision-ветке chat cancel.
 
 ## Acceptance для закрытия seam
 

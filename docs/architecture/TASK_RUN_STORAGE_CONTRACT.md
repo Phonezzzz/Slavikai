@@ -135,9 +135,8 @@ Foreign и missing IDs дают одинаковый unavailable error. Reattach
 Session prune не вызывает удаление task/run DB: session attachment не является lifetime.
 
 DB создаётся mode 0600, новый parent directory — 0700; file symlink отклоняется.
-Existing parent directory должен быть доверенным bootstrap directory. Schema version — 6;
-явно принятые additive upgrades v2→v3 (producer report), v3→v4 (bounded tool capture)
-v4→v5 (workspace publication evidence) и v5→v6 (publication snapshot digest)
+Existing parent directory должен быть доверенным bootstrap directory. Schema version — 7.
+SQLite `PRAGMA user_version` и версия сериализованного RunState различны. В `core/task_run_storage.py` последовательные расширения v2→v3 (producer report), v3→v4 (bounded tool capture), v4→v5 (workspace publication evidence), v5→v6 (publication snapshot digest) и v6→v7 (RunState, проверка `tests/test_run_state_records.py::test_existing_store_upgrades_to_run_state_schema`)
 выполняются транзакционно после проверки исходной shipped schema. Старые IDs/state/history сохраняются; неизвестная/посторонняя
 schema отклоняется. Ни reset, ни backfill результата из prose/logs не выполняются.
 Никакие raw tool payloads или secrets не копируются в events; reason — bounded code.
@@ -244,12 +243,13 @@ qualified byte/HTTP/once/timeout/output-limit/post-effect-store-fault proofs в�
 
 ## Structured Auto outcome — foundation B2a
 
+Последующие разделы foundation фиксируют границы отдельных исторических срезов. Для удалённых MWV-путей действует [MWV_FLOW](../agent/MWV_FLOW.md). Упоминания прежних тестов и планов внутри старых срезов не означают, что эти механизмы доступны в текущем runtime.
+
 `AgentToolsMixin.handle_auto_command` возвращает исходный `AutoRunOutcome` из
-`AutoAgent.run_outcome`: status, stop reason, verifier, next steps и text остаются вместе.
+`AutoPresetRunner.run` (`core/auto_preset.py`), включая status, stop reason, verifier, next steps и text.
 Sync/stream routing явно выбирает `.text` только для существующего ответа/history/stream.
 Отключённый `/auto` не входит в этот runtime; command-lane projection удалена из facade.
-Проверка `tests/test_auto_runtime.py` выполняет настоящий process через registry/gateway,
-передаёт diagnostics в следующий model request и проверяет typed success/failure outcome.
+Актуальные проверки пути Auto и approval — `tests/test_auto_preset.py` и `tests/ui_api/test_auto_native_approval.py`. Они не подменяют квалификацию процесса на реальном backend.
 
 Это **не** terminal authority; ограниченное production admission описано ниже. Store не хранит runtime
 observations. Граница `Agent.respond` / HTTP теперь описана ниже. `resume_auto_run` также пока

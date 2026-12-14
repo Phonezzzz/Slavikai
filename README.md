@@ -7,8 +7,7 @@ SlavikAI — self-hosted AI workspace с browser UI, сессиями, памя�
 
 ## Что уже можно использовать
 
-- Browser UI с Cloudflare Access owner/member auth для production и legacy token login для
-  локального beta-запуска.
+- Browser UI использует Cloudflare Access для owner и members. Для локальной разработки предусмотрен явный unauth-local bypass. Обычный защищённый запуск отвергает token login.
 - DeepSeek, OpenRouter, xAI, Inception и OpenAI-compatible local chat providers.
 - Выбор глобальной chat-модели и API key через `Settings → API Keys`.
 - Local или OpenAI embeddings; local model скачивается через
@@ -87,8 +86,4 @@ make check
 
 ## Статус beta
 
-Beta предназначена для контролируемого self-hosted использования. Cloudflare Access JWT
-проверяется origin-сервером, но полная principal isolation Memory/vector/runtime state ещё не
-завершена. До завершения isolation PR не открывай один instance нескольким внешним
-пользователям. Не выдавай проекту доступ к критичным workspace или production secrets без
-ограничений approvals и OS user.
+Beta предназначена для контролируемого self-hosted использования. Origin проверяет Cloudflare Access JWT. Сессии, состояние агента и хранилища памяти разделены по субъекту в объёме [проверенного механизма](docs/runtime_contract_claims.json) `identity.principal_isolation`. До закрытия [оставшихся проверок](docs/roadmaps/interaction.md) не открывай экземпляр нескольким внешним пользователям. Ограничивай доступ к критичным workspace и секретам через approvals и права пользователя ОС.

@@ -10,7 +10,7 @@
   отдельно от curated memory; vector index — rebuildable derived.
 - **Статус:** Slice 1 (E07-T01) — инвентаризация + проба полного бюджета
   prompt. Документ фиксирует факт, а не предлагает сведение хранилищ:
-  решение «сводить ли три хранилища» — за TD после инвентаризации.
+  решение «сводить ли три хранилища» — за Intelligence в пределах мандата.
 
 ## 0. Физическое расположение и principal-scoping
 
@@ -309,8 +309,8 @@ Writers: Intelligence (W-V1/W-V2, через canonical) + Execution
 - Источника лимита контекста модели по-прежнему нет: `ModelConfig.max_tokens`
   — лимит output-токенов, не бюджет входа; `config/model_store.py` /
   `config/settings.py` context window не содержат; `RunBudget.max_model_tokens`
-  — кумулятивный cap reported токенов за run. Источник `budget_chars` —
-  решение TD по контракту K-13. `output_reserve_tokens` — значение
+  — кумулятивный cap reported токенов за run. По принятому K-13 нужна проверенная capability или конфигурация маршрута.
+  Без неё бюджет неизвестен, допустимо только наблюдение. `output_reserve_tokens` — значение
   `max_tokens` в токенах, без пересчёта в символы.
 - Покрытие: chat-путь для DeepSeek и local OpenAI-compatible HTTP.
   Desktop/plan пути `_build_context_messages` не вызывают; Auto Run

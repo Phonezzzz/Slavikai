@@ -13,12 +13,14 @@
       "scope": "security",
       "status": "legacy",
       "owner": "security",
-      "version": 1,
+      "version": 2,
       "source": "docs/SOURCE_OF_TRUTH.md",
       "verified_by": [
-        "tests/ui_api/test_auth_and_session.py"
+        "tests/ui_api/test_auth_and_session.py",
+        "config/http_server_config.py",
+        "tests/test_http_server_config.py"
       ],
-      "summary": "Current browser auth uses token login and a signed HttpOnly cookie."
+      "summary": "Подписанная cookie и token login сохранены в legacy-пути. Защищённый server boot отклоняет token. Явный unauth-local bypass не подтверждает browser identity."
     },
     {
       "id": "auth.browser.cloudflare_access",
@@ -38,7 +40,7 @@
       "scope": "security",
       "status": "partial",
       "owner": "security",
-      "version": 6,
+      "version": 7,
       "source": "docs/SOURCE_OF_TRUTH.md",
       "verified_by": [
         "tests/ui_api/test_auth_and_session.py",
@@ -52,9 +54,14 @@
         "server/http/handlers/settings.py",
         "server/http/handlers/embeddings.py",
         "server/http/common/workspace_paths.py",
-        "tools/project_tool.py"
+        "tools/project_tool.py",
+        "server/http/handlers/sessions.py",
+        "server/http_api.py",
+        "server/http/handlers/workspace.py",
+        "server/http/common/ui_settings.py",
+        "docs/roadmaps/interaction.md"
       ],
-      "summary": "Sessions, mutable Agent runtime state, Memory, vectors and persistent Desktop approvals are principal-scoped; the owner retains the legacy data paths. Without a managed workspace pool the sandbox fallback root is per-principal (owner: sandbox/project; others: sandbox-principals/<hash>/project, outside the owner sandbox/ tool area): member sandbox sessions cannot read, write, browse or git-diff the owner tree, cannot select the owner root, the owner's ordinary fs tool cannot read or write member files, and a persisted foreign sandbox root (either direction) is replaced by the caller's own root; automation without a session runs in its own principal root; the project tool indexes/searches only the caller's root and vectors DB, and the fs tool is confined to the caller's sandbox area. Session import never grants host privileges (yolo downgraded to index, workspace root and trace ids stripped, desktop mode downgraded to ask, plan approvals/task/auto state cleared), the session cap prunes per principal under an instance-wide budget, automation trace diagnostics require trace ownership or the admin Bearer, and raising a session to yolo, switching to desktop mode, starting local Ollama and STT are owner-only. Foreign and missing sessions are refused identically (404 session_not_found) on explicit-resource, resolve and automation paths; creating a session by client-supplied id remains distinguishable by design. Installation configuration is owner-only in settings, and model catalog errors (GET /ui/api/models and POST /ui/api/session-model) are sanitized for non-owners. Residual, not covered: existing member sessions already holding yolo/desktop are not migrated (Owner decision), member+index profile semantics are unchanged pending an Owner decision, /healthz still reports version/build_sha publicly, the static-agent mode remains a separate surface with legacy roots, and client-supplied session-id creation stays distinguishable by design."
+      "summary": "Sessions, mutable Agent runtime state, Memory, vectors and persistent Desktop approvals are principal-scoped; the owner retains the legacy data paths. Without a managed workspace pool the sandbox fallback root is per-principal (owner: sandbox/project; others: sandbox-principals/<hash>/project, outside the owner sandbox/ tool area): member sandbox sessions cannot read, write, browse or git-diff the owner tree, cannot select the owner root, the owner's ordinary fs tool cannot read or write member files, and a persisted foreign sandbox root (either direction) is replaced by the caller's own root; automation without a session runs in its own principal root; the project tool indexes/searches only the caller's root and vectors DB, and the fs tool is confined to the caller's sandbox area. Session import never grants host privileges (yolo downgraded to index, workspace root and trace ids stripped, desktop mode downgraded to ask, plan approvals/task/auto state cleared), the session cap prunes per principal under an instance-wide budget, automation trace diagnostics require trace ownership or the admin Bearer, and raising a session to yolo, switching to desktop mode, starting local Ollama and STT are owner-only. Foreign and missing sessions are refused identically (404 session_not_found) on explicit-resource, resolve and automation paths; creating a session by client-supplied id remains distinguishable by design. Installation configuration is owner-only in settings, and model catalog errors (GET /ui/api/models and POST /ui/api/session-model) are sanitized for non-owners. Residual, not covered: existing member sessions already holding yolo/desktop are not migrated (Owner decision), member+index profile semantics are unchanged pending an Owner decision, /healthz still reports version/build_sha publicly, the static-agent mode remains a separate surface with legacy roots, and client-supplied session-id creation stays distinguishable by design. Session download root binding after file-list authorization, remaining metadata reads and key delegation (ADR-0007) still require verification."
     },
     {
       "id": "runtime.ask.zero_side_effects",
@@ -184,15 +191,18 @@
       "scope": "runtime",
       "status": "implemented",
       "owner": "runtime",
-      "version": 1,
+      "version": 2,
       "source": "docs/SOURCE_OF_TRUTH.md",
       "verified_by": [
         "tests/test_auto_usage_accounting.py",
         "tests/test_run_expiry.py",
         "tests/test_tool_call_cap.py",
-        "tests/test_auto_native_continuation.py"
+        "tests/test_auto_native_continuation.py",
+        "core/tool_loop.py",
+        "core/auto_preset.py",
+        "llm/usage.py"
       ],
-      "summary": "Sync Auto opts into immutable external Brain.generate usage accounting: started/reported/unknown calls and complete reported sums survive approval continuation and available stop/fault results. Synthetic resume is not another model request; received metadata precedes post-model cancellation/expiry. Numeric Auto-state projection rejects malformed summaries without synthesizing usage. Accounting alone does not stop execution; Auto token admission is a separate policy. Internal HTTP retries, other model consumers, stream aggregation, verifier usage, billing, quota and durable recovery are not covered; existing dispatch/approval/expiry/cap behavior remains."
+      "summary": "Sync Auto opts into immutable external Brain.generate usage accounting: started/reported/unknown calls and reported prompt/completion/total sums survive approval continuation and available stop/fault results. Synthetic resume is not another model request; received metadata precedes post-model cancellation/expiry. Numeric Auto-state projection rejects malformed summaries without synthesizing usage. Accounting alone does not stop execution; Auto token admission is a separate policy. Internal HTTP retries, other model consumers, stream aggregation, verifier usage, billing, quota and durable recovery are not covered; existing dispatch/approval/expiry/cap behavior remains. Cache read/write and accounting semantics are not preserved by the three-counter Auto accumulator."
     },
     {
       "id": "runtime.auto.reported_token_admission",

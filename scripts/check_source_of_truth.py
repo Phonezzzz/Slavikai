@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,10 @@ REQUIRED_CANONICAL_DOCS = (
     "docs/agent/COMMAND_LANE_POLICY.md",
     "docs/agent/ROUTING_POLICY.md",
     "docs/agent/STOP_RESPONSES.md",
+    "docs/team/TEAM.md",
+    "docs/team/ENGINES.md",
+    "docs/team/TRANSITION.md",
+    "docs/runtime_contract_claims.json",
 )
 
 
@@ -40,6 +45,32 @@ def _require_repo_path(raw_path: object, *, field: str) -> None:
     path = Path(path_text)
     _require(not path.is_absolute() and ".." not in path.parts, f"unsafe {field}: {raw_path}")
     _require((ROOT / path).exists(), f"missing {field}: {raw_path}")
+
+
+def _check_canonical_docs(agents_text: str) -> None:
+    canonical = agents_text.partition("## Canonical rules")[2].split("\n## ", 1)[0]
+    for path in REQUIRED_CANONICAL_DOCS:
+        _require(f"`{path}`" in canonical, f"AGENTS.md does not require {path}")
+        _require_repo_path(path, field="canonical document")
+
+    # Проверяем конкретные ссылки текущих слоёв. Архивы и описание удаления MWV
+    # в ROUTING_POLICY не являются перечнями действующих компонентов.
+    for name in (
+        "docs/team/ENGINES.md",
+        "docs/architecture/ARCH_CANON.md",
+        "docs/architecture/Architecture.md",
+    ):
+        body = (ROOT / name).read_text(encoding="utf-8")
+        for path in re.findall(r"`((?:core|server|llm|shared|tools)/[\w./-]+\.py)`", body):
+            _require_repo_path(path, field=name)
+
+    # Проверяется последняя объявленная версия миграций, не корректность SQL.
+    store = (ROOT / "core/task_run_storage.py").read_text(encoding="utf-8")
+    versions = re.findall(r'execute\("PRAGMA user_version = (\d+)"\)', store)
+    _require(bool(versions), "no task run schema migrations found")
+    doc = ROOT / "docs/architecture/TASK_RUN_STORAGE_CONTRACT.md"
+    declared = re.findall(r"Schema version — (\d+)\b", doc.read_text(encoding="utf-8"))
+    _require(declared == [str(max(map(int, versions)))], "task run schema documentation drift")
 
 
 def main() -> None:
@@ -90,8 +121,7 @@ def main() -> None:
             )
 
     agents_text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    for path in REQUIRED_CANONICAL_DOCS:
-        _require(f"`{path}`" in agents_text, f"AGENTS.md does not require {path}")
+    _check_canonical_docs(agents_text)
 
     env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
     _require(

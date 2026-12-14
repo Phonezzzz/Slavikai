@@ -2,9 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Interaction Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §2.
-**Состояние факта:** снимок состояния 2026-12-11; актуальная база `main` `8f656bc1` (коммит от
-2026-12-11); факты ниже привязаны к ней. Прежний снимок `c84c7741` — исторический baseline,
-текущей базой не является.
+**Исторические срезы.** `c84c7741`, затем `8f656bc1` от 2026-12-11. Более поздние изменения указаны в соответствующих разделах. Для текущей проверки сверять origin/main.
 Актуальные PR, checks и merge SHA — только в GitHub.
 
 ## Что уже работает
@@ -19,6 +17,8 @@
 ## Что осталось
 
 ### E03-T10 — hybrid DesktopBackend (PR #213 влит, приёмка не подтверждена)
+
+**Дополнительная приёмка (target).** Привязать отмену к поколению и показать attempted, unconfirmed и подтверждение дерева независимо от окончания генерации.
 
 **Факт (2026-12-10).** PR #213 влит в `main` как `55b0d1b` (2026-12-10 21:20 UTC). Merge не равен
 приёмке: приёмка не подтверждена. Числа прогона ниже указаны по аудиту
@@ -45,10 +45,7 @@ negative controls). C2 — отказ visual-only `click_at` по умолчан
 PD-002 не реализована: `allow_unverified_password_status` — boolean вызывающего, а не
 grant; доверенного grant-seam нет, production-вызывающего у флага нет. R — гонки
 `cul_mcp`: PR #312, `main` `8f656bc1` (generation-identity reader/stderr, a11y probe,
-bool `window_id`). S — STOP/TTL wiring: реализован срезом
-`pr-interaction-stop-ttl-wiring` на базе `60ad202d` (см. ниже; merge — по гейтам,
-семантика — Execution). Осталось: C1 (blocked — upstream CUL session-split) и
-scoped-авторизация PD-002.
+bool `window_id`). В слитом срезе S реализована часть STOP/TTL. См. «Срез S» и «Остаток S» ниже. Сохраняются блокеры C1 (upstream CUL session-split) и scoped-авторизация PD-002.
 
 **Открытые блокеры.** Не объявлять сделанным:
 
@@ -65,7 +62,7 @@ idle/re-probe retention — не доказательство смерти; бе
 unconfirmed, `stopped: false`; terminal fence и unresolved kill — durable, bounded
 capacity с fail-closed). Семантика — Execution, wiring — Interaction (срез S).
 
-**Срез S (STOP/TTL wiring), реализован на базе `60ad202d`.** Неподтверждённый desktop
+**Срез S (STOP/TTL wiring), реализация `6998a6be` на базе `60ad202d`.** Неподтверждённый desktop
 kill и его stopped-mark не прунятся по TTL: entry удерживается до подтверждённого
 re-probe повторным STOP (DOT P1 2026-12-13 закрыт механизмом, не сроком), daemon не
 отдаёт `desktop_stopped: true` без подтверждения, результат типизирован
@@ -82,16 +79,15 @@ retention в registry). Claim — `runtime.desktop.stop_ttl` (partial).
 **Остаток S.** Durable terminal fence/unresolved kill (включая unconfirmed после
 рестарта daemon/server), typed settlement run-STOP и dispatch-fence ToolGateway —
 Execution seam: [`docs/refinement/interaction-stop-ttl-seam.md`](../refinement/interaction-stop-ttl-seam.md).
-In-memory retention среза S durable НЕ является и не заявляется. Server-side
-вызывающего `host.process.stop` нет, поэтому `desktop_stopped`/`unconfirmed` до UI
-не проброшены — проброс появится с вызывающим, typed результат/effect уже несут
-поля. Decision-ветка chat cancel (`cancelled: true` после синхронного reject
-approval) повторный cancel не идемпотентна (409) — остаток. Plan cancel без
-подтверждения — Execution.
+Срез S хранит состояние в памяти. В #362 появился серверный вызов
+`host.process.stop`, E06 доставляет процессный результат в UI и проверяет
+завершение отмены плана (см. E06). Это не доказывает остановку локального
+Desktop или browser. Остаётся проверить идемпотентность повторной отмены
+в ветке decision.
 
-**Приёмка.** Каждый срез O/C1/C2/S/R принят по своему критерию на своём merge SHA; семантика
+**Критерии приёмки.** Каждый срез O/C1/C2/S/R требуется проверить на соответствующем SHA. Семантика
 STOP не зависит от наличия profiles; `desktop.health` доступен; регрессионные тесты на
-механизмы; значение TTL выбрано TD; CI и одно независимое review на точном опубликованном SHA;
+механизмы, проверка поведения после TTL, CI и независимое review точного опубликованного SHA,
 `make git-check`.
 
 **Ограничение.** Live-прогоны Desktop-target — только со свежим согласием Owner. Гейты
@@ -108,7 +104,7 @@ principal и без маркера — типизированный отказ `
 аутентификацией (ADR-0013 §4). Отклонение от формулировки acceptance пакета: недоверенный
 контекст получает записи своего principal (все run'ы), а не только одной пары (principal, run).
 Осталось: server-side adoption потребителя `host.diag.*` (потребителя пока нет), разделение GUI
-(определения в каноне нет — нужно решение TD/Owner), OS-level FS isolation самого демона
+(определения в каноне нет — границы доступа определяет Owner), OS-level FS isolation самого демона
 (Landlock/seccomp сейчас только на дочерних процессах), подтверждённый STOP на реальном target
 (live). Полная E2E-приёмка Desktop-target — после T10. Offline-проверки по Q4 допустимы
 параллельно.
@@ -116,6 +112,8 @@ principal и без маркера — типизированный отказ `
 **Пакет.** `docs/refinement/E03-T11.md`.
 
 ### E06 — modes, policy и UI
+
+**Дополнительная приёмка (target).** Повторно проверить права при dispatch сохранённого режима. Все операции выбранного Workspace используют K-4.
 
 **Факт.** Interaction-сторона презентации и словаря реализована: контракт переходов
 отдаёт производное представление режима как intent/target
@@ -211,16 +209,18 @@ resync восстанавливает живую генерацию и прив�
 
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
-ортогональный target — Execution seam. Также открыты отображение цели, действия,
+ортогональный target — Execution seam. Также открыто полное отображение цели, действия,
 approval, effects, verification, процессов, состояния browser/bridge, STOP и финала.
 По честному отображению Run остаются effects/verification/outcome (K-7) и
 локальные Desktop-процессы вне bridge scope (их cleanup не входит в
 `run_stop` settlement) — этот срез их не закрывает.
 
 **Владение.** Владелец — Interaction. Удаление runtime-концептов Act/Auto затрагивает ядро:
-исполнитель seam — Execution, контрактный ревьюер — Execution/TD.
+исполнитель seam — Execution, контрактный ревьюер — Execution.
 
 ### Доставка результатов
+
+**Дополнительная приёмка (target).** Переподключение к существующему Run с курсором, повтор события и потеря ответа STOP не создают новую работу или второй финал.
 
 **Факт.** Interaction-сторона контракта доставки реализована: must-deliver класс
 терминальных событий (`message.append`, `messages.removed`, `chat.stream.done/error`,
@@ -244,6 +244,8 @@ progress не перекрывает финал; терминальное сос
 Execution projection.
 
 ### Identity и principal isolation
+
+**Дополнительная приёмка (target).** Два principals, одинаковые имена файлов, разные области данных, отзыв delegation, отсутствие утечки в diagnostics и replay.
 
 **Факт.** JWT и Bearer разведены; scoped Agent и lock на principal/session есть; persistent
 Memory разделена по principal. Срез principal isolation закрыл класс «member/automation
@@ -278,7 +280,7 @@ root, обычный fs tool owner не читает/не пишет member фа
 sandbox root в любую сторону заменяется собственным; automation без сессии
 работает в root своего principal; project tool индексирует/ищет только root и
 vectors DB вызывающего, fs tool ограничен sandbox-областью вызывающего. Claim
-`identity.principal_isolation` v6 (partial — остаток ниже не закрыт), тесты двух
+`identity.principal_isolation` (partial — остаток ниже не закрыт), тесты двух
 principals — `tests/test_principal_isolation_gates.py`.
 
 **Остаток.** Claim остаётся partial. Существующие сессии member с уже
@@ -305,6 +307,8 @@ lane — один principal на токен (api и admin — разные princ
 
 ### E08 — deployment, observability и UI-аудиты
 
+**Дополнительная приёмка (target).** Проверить сохранность данных при clean и полное восстановление согласованной копии на пустом экземпляре с отключёнными эффектами.
+
 **Факт.** Часть эксплуатации и UI-чистки принадлежит Interaction: deployment, наблюдаемость,
 удаление legacy UI (есть `make check-no-legacy-ui`), судьба shim `server/http_api.py`.
 Удаление идёт к владельцу удаляемой подсистемы; «lane cleanup» чужого кода не существует.
@@ -316,7 +320,7 @@ lane — один principal на токен (api и admin — разные princ
 startup-факт — `unknown`, а не молчаливый ok); `checks` отдаёт состояние компонентов; workspace-компонента — только стартовая квалификация (`workspace_execution.scope=startup` в payload), текущая готовность backend не заявляется и на публичный запрос не перепроверяется;
 наружу — только стабильные коды (enum state, machine-code step/reason_code, hex-only
 `build_sha`), `Cache-Control: no-store`. Claim `deployment.health_readiness` (partial):
-version/build_sha остаются публичными для operator smoke; метрик и log-контракта пока нет.
+version/build_sha остаются публичными для operator smoke; метрики и log-контракт описаны ниже.
 
 **Второй срез.** Аутентифицированная детальная диагностика `GET /ui/api/diagnostics`:
 только owner с проверенной identity (Cloudflare Access или browser cookie; local bypass —
@@ -364,11 +368,7 @@ Browser profile/lease — принятый контракт K-6. Регресс�
 
 Порядок — намеренный, не очередь.
 
-1. E03-T10: слиты срезы O / C2 / R (PR #314 / #321 / #312); открыты C1, S и
-   scoped-авторизация PD-002 — самый старый блокер; закрыть до расширения Desktop.
-   Остаток: недоказанная изоляция кадра (Gate 3), живой A14 (Gate 4), ложный
-   `stopped: true` после TTL, отсутствие session-split (C1); TTL решён TD 2026-12-12
-   (вариант B), wiring среза S не выполнен.
+1. E03-T10 до расширения Desktop. Состояние O/C1/C2/S/R и PD-002 см. в E03-T10 выше, включая «Остаток S». Для C1 сначала требуется upstream session-split. Сохранить проверки изоляции кадра и живого A14. Частичный STOP/TTL не закрывает сквозную приёмку.
 2. Доставка результатов — пользовательская ценность без зависимости от E03.
 3. Identity/principal проверки — до допуска members.
 4. E06 после coverage parity по режимам; E03-T11 — после T10 либо offline по Q4.
@@ -383,9 +383,9 @@ Seam'ы, которые нужны другим двигателям:
 
 | Вопрос | Владелец |
 |---|---|
-| Scoped-авторизация PD-002 (grant-seam для visual-only click) | TD/Owner |
+| Scoped-авторизация PD-002 (grant-seam для visual-only click) | Owner |
 | Политика публикации кадра и capture scope | Owner (Gate 3) |
-| Судьба `server/http_api.py` shim | TD (вход: E08) |
+| Судьба `server/http_api.py` shim | Interaction (вход: E08) |
 | Расширение состава членов закрытой группы | Owner, после principal-проверок |
 
 ## Non-goals

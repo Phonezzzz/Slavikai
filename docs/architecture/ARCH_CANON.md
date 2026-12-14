@@ -15,7 +15,7 @@
   endpoint (`/ui/api/chat/send`; `/ui/api/workspace/send` удалён), единый `TerminalTool`,
   auto v1 path через `AgentToolLoop -> ToolGateway -> verifier`, complete runtime tool
   descriptors, auto без `classify_request(...)`, удалённый legacy auto pipeline entrypoint,
-  MWV/CodingTask execution через explicit `ToolRequest` + `ToolGateway`, destructive
+  выполнение инструментов через explicit `ToolRequest` + `ToolGateway`, destructive
   physical split UI message storage на `chat_messages` и `workspace_messages`, удалённый
   legacy event stream route, frontend использует только `handleSendChat`,
   memory/policy-feedback surface вынесен из `core/agent.py` в `AgentMemoryMixin`,
@@ -38,12 +38,8 @@
   `ALLOW|ASK|DENY` и lifecycle once/session/persistent approvals.
 - **Public proxy model**: `/v1/models` публикует только `slavik`, а
   `/v1/chat/completions` отклоняет любой другой `model` до Agent/session resolution.
-- **Principal isolation**: Agent runtime state изолирован по `(principal_id, session_id)`;
-  Memory/canonical/vector stores изолированы по principal, а owner сохраняет legacy DB paths.
-- **Current legacy runtime**: крупные `core/agent_mwv.py`, `core/agent_tools.py`,
-  `core/agent_routing.py`, часть `classify_request(...)`, runtime/API/UI `lane` markers
-  и legacy UI endpoints ещё существуют как совместимость и не считаются целевой
-  архитектурой.
+- **Principal isolation**. Scope состояния агента — `(principal_id, session_id)`. Memory и vectors разделяются по principal, owner сохраняет legacy DB paths. Для границ доказательства см. `identity.principal_isolation` и Identity в Interaction.
+- **Маршрутизация**. Действует [ROUTING_POLICY](../agent/ROUTING_POLICY.md). После E01-T08 в `core/mwv/` остаются общие типы и verifier. Legacy UI endpoints и маркеры lane не следует расширять.
 - **`/v1/chat/completions` rollout**: поддерживает `ask` по умолчанию и явный `auto`;
   `plan|act` через `/v1` отклоняются и должны идти через UI workflow.
 - **UI workflow**: endpoints `/ui/api/plan/*` и mode transitions допустимы только если
@@ -318,12 +314,7 @@ observation в TaskRunStore schema4 до lossy view; полный capture/recove
 
 Новые фичи не должны расширять legacy-пути как целевую архитектуру.
 
-Legacy debt после PR-26:
-
-- `core/agent.py` уже сжат до bootstrap/configuration shell; `core/agent_mwv.py`,
-  `core/agent_tools.py`, `core/agent_routing.py` остаются крупными mixin-модулями.
-- `classify_request(...)` ещё участвует в legacy `plan|act` маршрутизации; он не выбирает
-  tools и не является planner. `runtime_mode=auto` больше не проходит через этот classifier.
+- Новые возможности реализуются через `AgentToolLoop` и `ToolGateway`. Не восстанавливать удалённые маршруты чата. Регрессия — `tests/test_legacy_mwv_routing_removed.py`.
 - Storage больше не использует физическую таблицу `ui_messages`; сообщения разделены на
   `chat_messages` и `workspace_messages`. Старые локальные DB с `ui_messages`
   destructive reset/recreate, без migrations/backward compatibility/import-export adapters.
@@ -336,17 +327,8 @@ Legacy debt после PR-26:
   conversational endpoint. Единственный conversational send — `/ui/api/chat/send`.
   `/ui/api/workspace/*` остаётся только для file/operation endpoints (tree, file,
   patch, run, git-diff и т.п.).
-- Primary `local` OpenAI-compatible provider реализует native provider tool calling.
-  `xai`, `openrouter`, `inception` явно отклоняют generic `tools`; xAI web search
-  остаётся отдельным provider-native режимом.
-- Старый auto pipeline `planner -> coder pool -> merge -> verifier` больше не имеет
-  runtime entrypoint; auto-запуски через `AutoAgent.run_outcome()` используют auto v1
-  tool loop.
-- MWV/CodingTask больше не извлекает target path из prose и не применяет fake
-  append-comment change напрямую через Python file writes; worker execution требует
-  explicit gateway tool requests.
-- Старые `Planner`/`Executor` удалены как runtime entrypoints; MWV execution не
-  проходит через отдельный plan/executor wrapper.
+- Допуск Auto проверяет `AutoPresetRunner` в `core/auto_preset.py` через `native_tool_capability` конкретного маршрута. Провайдерский web search сам по себе не даёт generic tools.
+- Старые Planner, Executor и CodingTask worker не являются точками входа. Прямые изменения файлов по извлечённому из прозы пути запрещены.
 - Tool failures после gateway call не создают отдельный `DecisionPacket(tool_fail)`;
   failures остаются observability/candidate сигналом и не должны обходить gateway/approval.
 - `workspace-ide.tsx` остаётся крупным controller-компонентом, но layout/resize state
