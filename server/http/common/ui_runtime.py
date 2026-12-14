@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Final
 
@@ -12,7 +13,7 @@ from core.approval_policy import ALL_CATEGORIES, ApprovalCategory, ApprovalReque
 from core.mwv.models import TaskPacket
 from core.user_auth import UserAuthRequest
 from server.http.common import decision_flow, plan_edit, streaming, workflow_runtime, workflow_state
-from server.ui_hub import UIHub, workflow_identity_fields
+from server.ui_hub import UIHub, workflow_identity_fields, workflow_identity_matches
 from shared.auto_models import normalize_auto_state
 from shared.models import JSONValue
 
@@ -485,34 +486,51 @@ async def _set_current_plan_step_status(
     hub: UIHub,
     session_id: str,
     status: str,
-) -> None:
+    expected_workflow: Mapping[str, JSONValue] | None = None,
+) -> bool:
+    """Project the current step status; False when nothing was written.
+
+    With ``expected_workflow`` the projection is bound to that
+    identity: a workflow that moved on (a task that started after
+    the caller's snapshot) is never marked, even though the fresh
+    read below would happily project onto the new task. Without
+    it the CAS is on the identity just read. Refusal is a no-op --
+    this step status is a projection, not the decision -- but the
+    result is returned so callers that pair it with a CAS decision
+    publication can order and bound the two writes.
+    """
     workflow = await hub.get_session_workflow(session_id)
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     if mode != "act":
-        return
+        return False
     active_plan = _normalize_plan_payload(workflow.get("active_plan"))
     active_task = _normalize_task_payload(workflow.get("active_task"))
     if active_plan is None or active_task is None:
-        return
+        return False
+    if expected_workflow is not None and not workflow_identity_matches(
+        expected_workflow, workflow.get("mode"), active_plan, active_task
+    ):
+        return False
     step_id_raw = active_task.get("current_step_id")
     if not isinstance(step_id_raw, str) or not step_id_raw.strip():
-        return
+        return False
     updated_plan = _plan_mark_step(
         active_plan,
         step_id=step_id_raw.strip(),
         status=status,
     )
-    # CAS on the identity just read: a task that started or a runner
-    # publication that landed between the read and this projection
-    # must not be overwritten with the stale plan/task. Refusal is a
-    # no-op -- this step status is a projection, not the decision.
-    await hub.set_session_workflow_if_current(
+    applied, _current = await hub.set_session_workflow_if_current(
         session_id,
-        expected_workflow=workflow_identity_fields(workflow.get("mode"), active_plan, active_task),
+        expected_workflow=(
+            expected_workflow
+            if expected_workflow is not None
+            else workflow_identity_fields(workflow.get("mode"), active_plan, active_task)
+        ),
         mode="act",
         active_plan=updated_plan,
         active_task=active_task,
     )
+    return applied
 
 
 async def _publish_agent_activity(

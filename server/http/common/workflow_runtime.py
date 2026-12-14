@@ -1359,13 +1359,21 @@ async def run_plan_runner(
                     packet.trace_id,
                     decision_workflow_context_fn("act", plan, task),
                 )
-                await hub.set_session_workflow_and_decision(
+                committed = await hub.set_session_workflow_and_decision(
                     session_id,
                     mode="act",
                     active_plan=plan,
                     active_task=task,
                     decision=ui_decision,
                 )
+                if not committed:
+                    # No expected identity is passed today, so the
+                    # hub cannot refuse; if that ever changes, a
+                    # refused publication must take the same
+                    # failure path as a raised one (checkpoint
+                    # discarded, failed workflow published) instead
+                    # of returning as a published pause.
+                    raise RuntimeError("plan loop approval publication refused")
             except Exception:  # noqa: BLE001
                 loop_checkpoints.take(checkpoint.checkpoint_id)
                 logging.getLogger(__name__).exception("plan loop approval publication failed")

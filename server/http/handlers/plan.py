@@ -817,13 +817,20 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
     snapshot_decision_status = (
         decision_snapshot.get("status") if decision_snapshot is not None else None
     )
-    await hub.clear_session_decision_if_current(
+    cleared = await hub.clear_session_decision_if_current(
         session_id,
         expected_id=snapshot_decision_id if isinstance(snapshot_decision_id, str) else None,
         expected_status=(
             snapshot_decision_status if isinstance(snapshot_decision_status, str) else None
         ),
     )
+    if not cleared:
+        # The snapshot decision was replaced meanwhile (e.g. a
+        # waiting-approval decision published after the snapshot):
+        # preserving it is exactly what the CAS is for. The task
+        # start above is already committed, so the runner must
+        # still launch; nothing here may clear the newer decision.
+        pass
     plan_id_raw = task.get("plan_id")
     task_id_raw = task.get("task_id")
     if isinstance(plan_id_raw, str) and isinstance(task_id_raw, str):
@@ -1007,8 +1014,15 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
             task_id=fact_task_id,
             reason_code=reason_code,
         )
-        await hub.record_plan_cancel(session_id, plan_cancel=fact)
+        recorded = await hub.record_plan_cancel(session_id, plan_cancel=fact)
         updated = await hub.get_session_workflow(session_id)
+        if not recorded:
+            # The workflow moved on to another plan/task: this
+            # unconfirmed fact must not become that execution's
+            # workflow fact. The answer below is the current
+            # workflow with cancelled=False; no cleanup runs over
+            # the state that refused the fact.
+            pass
         return _plan_cancel_response(session_id=session_id, workflow=updated, cancelled=False)
 
     async def settle_under_agent_lock(*, signal_delivered: bool) -> web.Response | str:
@@ -1100,8 +1114,17 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
                         task_id=actual_task_id,
                         reason_code=None,
                     )
-                    await hub.record_plan_cancel(session_id, plan_cancel=fact)
+                    recorded = await hub.record_plan_cancel(session_id, plan_cancel=fact)
                     workflow = await hub.get_session_workflow(session_id)
+                    if not recorded:
+                        # A new plan/task superseded this cancel
+                        # between the terminal re-read and the fact
+                        # write: answer with the current workflow,
+                        # never claim the old plan's cancellation
+                        # over it.
+                        return _plan_cancel_response(
+                            session_id=session_id, workflow=workflow, cancelled=False
+                        )
                 return _plan_cancel_response(
                     session_id=session_id,
                     workflow=workflow,

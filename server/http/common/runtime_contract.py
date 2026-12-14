@@ -476,14 +476,14 @@ async def _set_model_bound_decision(
                     code="plan_state_conflict",
                     details={"workflow": workflow},
                 )
-        if isinstance(decision, dict) and decision.get("blocking") is True:
-            await _set_current_plan_step_status(
-                hub=hub, session_id=session_id, status="waiting_approval"
-            )
         if expected_workflow is not None:
             # Atomic final gate under the hub lock: an execute that
             # commits after the pre-check above still refuses the
-            # stale decision publication.
+            # stale decision publication. The step-status projection
+            # runs only after this commit and bound to the same
+            # identity, so a refused publication leaves no
+            # waiting_approval mark on the execution that replaced
+            # the snapshot.
             published = await hub.set_session_decision_if_workflow_current(
                 session_id, decision, expected_workflow=expected_workflow
             )
@@ -495,7 +495,18 @@ async def _set_model_bound_decision(
                     code="plan_state_conflict",
                     details={"workflow": await hub.get_session_workflow(session_id)},
                 )
+            if isinstance(decision, dict) and decision.get("blocking") is True:
+                await _set_current_plan_step_status(
+                    hub=hub,
+                    session_id=session_id,
+                    status="waiting_approval",
+                    expected_workflow=expected_workflow,
+                )
         else:
+            if isinstance(decision, dict) and decision.get("blocking") is True:
+                await _set_current_plan_step_status(
+                    hub=hub, session_id=session_id, status="waiting_approval"
+                )
             await hub.set_session_decision(session_id, decision)
     return None
 

@@ -1593,7 +1593,11 @@ async def _complete_ui_decision(
                     expected_decision_status="pending",
                     expected_workflow=reject_identity,
                 )
-                # Checkpoint remains resumable if the atomic storage commit fails.
+                # Checkpoint remains resumable unless the CAS commit
+                # landed: on refusal (workflow/decision identity
+                # changed meanwhile) the checkpoint is kept, the
+                # current decision is re-read below, and the shared
+                # ``if not updated`` returns the 409 mismatch.
                 checkpoint_id = resume_payload.get("checkpoint_id")
                 if updated and isinstance(checkpoint_id, str):
                     # Пауза canonical loop (E01-T06) хранится отдельно от MWV.
@@ -1864,12 +1868,20 @@ async def _complete_ui_decision(
         and resume_error_code in validation_error_codes
     ):
         pending = _decision_with_status(executing, status="pending")
-        await hub.transition_session_decision(
+        restored, latest_restored = await hub.transition_session_decision(
             session_id,
             expected_id=decision_id,
             expected_status="executing",
             next_decision=pending,
         )
+        if not restored:
+            # The decision moved on meanwhile (resolved/replaced):
+            # it is not pending again, so do not answer with a
+            # retryable validation error over its current state.
+            return _decision_mismatch_response(
+                expected_id=decision_id,
+                actual_decision=_normalize_ui_decision(latest_restored, session_id=session_id),
+            )
         message_by_code = {
             "resume_payload_missing": "Невозможно продолжить: отсутствует resume_payload.",
             "plan_revision_mismatch": "План изменился, требуется обновление состояния.",

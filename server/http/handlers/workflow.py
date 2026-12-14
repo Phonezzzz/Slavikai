@@ -294,7 +294,7 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
             snapshot_decision_status = (
                 decision_snapshot.get("status") if decision_snapshot is not None else None
             )
-            await hub.clear_session_decision_if_current(
+            cleared = await hub.clear_session_decision_if_current(
                 session_id,
                 expected_id=(
                     snapshot_decision_id if isinstance(snapshot_decision_id, str) else None
@@ -303,6 +303,12 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
                     snapshot_decision_status if isinstance(snapshot_decision_status, str) else None
                 ),
             )
+            if not cleared:
+                # A decision appeared/changed after the snapshot:
+                # preserving it is what the CAS is for. The mode
+                # switch above is already committed; the runtime
+                # re-apply below does not touch the decision.
+                pass
         elif current_mode != "desktop" and next_mode == "desktop":
             await session_store.clear_desktop_rules(_agent_scope(request, session_id))
         if current_mode == "desktop" and next_mode != "desktop":
