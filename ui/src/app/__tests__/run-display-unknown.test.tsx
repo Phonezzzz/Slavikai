@@ -1,4 +1,4 @@
-import { act, cleanup, render, renderHook, screen } from '@testing-library/react';
+import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { createElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -7,6 +7,7 @@ import { DecisionPanel } from '../components/decision-panel';
 import { PlanPanel } from '../components/plan-panel';
 import { getDecisionDisplayState } from '../decision-display';
 import {
+  classifyHostStop,
   formatUpdatedAtLabel,
   parseAutoState,
   parseChatCancelOutcome,
@@ -15,6 +16,7 @@ import {
   parseSessionMode,
   parseTaskExecution,
   parseUiDecision,
+  UNCONFIRMED_HOST_STOP_MESSAGE,
 } from '../session-payload';
 import { SESSION_MODE_VALUES } from '../types';
 import { createStreamingAssistantMessage, interruptToolActivity, useSessionTransport } from '../use-session-transport';
@@ -101,10 +103,36 @@ describe('honest unknown parsers (E06)', () => {
 
   it('only an explicit cancelled:true confirms a chat stop', () => {
     expect(parseChatCancelOutcome({ cancelled: true, stream_id: 's1' }))
-      .toEqual({ kind: 'confirmed', streamId: 's1' });
+      .toEqual({ kind: 'confirmed', streamId: 's1', hostStop: 'absent' });
     expect(parseChatCancelOutcome({ cancelled: false, stream_id: 's1' }).kind).toBe('unconfirmed');
     expect(parseChatCancelOutcome({ stream_id: 's1' }).kind).toBe('unconfirmed');
     expect(parseChatCancelOutcome(null).kind).toBe('unconfirmed');
+  });
+
+  it('classifies the host-stop settlement fail-closed', () => {
+    expect(classifyHostStop(undefined)).toBe('absent');
+    expect(classifyHostStop(null)).toBe('unknown');
+    expect(classifyHostStop('settled')).toBe('unknown');
+    expect(classifyHostStop({})).toBe('unknown');
+    expect(classifyHostStop({ attempted: 'yes' })).toBe('unknown');
+    expect(classifyHostStop({ attempted: false, settled: false, unconfirmed: false }))
+      .toBe('not_attempted');
+    expect(classifyHostStop({ attempted: true, settled: false, unconfirmed: true }))
+      .toBe('unconfirmed');
+    expect(classifyHostStop({ attempted: true, settled: true, unconfirmed: false }))
+      .toBe('settled');
+    // Attempted but neither confirmed nor explicitly unconfirmed:
+    // unknown, never a clean stop.
+    expect(classifyHostStop({ attempted: true, settled: true })).toBe('unknown');
+    expect(classifyHostStop({ attempted: true, settled: false, unconfirmed: false }))
+      .toBe('unknown');
+    expect(classifyHostStop({ attempted: true })).toBe('unknown');
+    // The cancel outcome carries the host fact beside the generation fact.
+    expect(parseChatCancelOutcome({
+      cancelled: true,
+      stream_id: 's1',
+      run_stop: { attempted: true, settled: false, unconfirmed: true },
+    })).toEqual({ kind: 'confirmed', streamId: 's1', hostStop: 'unconfirmed' });
   });
 
   it('formats freshness from updated_at and invents nothing for bad input', () => {
@@ -343,6 +371,158 @@ describe('live tool activity during snapshot load (Codex P2 on #367)', () => {
     const activity = hook.result.current.streamingAssistantCanvasMessage?.toolActivity;
     expect(activity).toHaveLength(1);
     expect(activity?.[0]?.status).toBe('unknown');
+    vi.unstubAllGlobals();
+  });
+});
+
+
+describe('unconfirmed host stop display (E06)', () => {
+  const unconfirmedRunStop = {
+    run_id: 'run-1', covers: 'host_bridge_processes', attempted: true,
+    settled: false, unconfirmed: true, reason: 'unconfirmed_stop',
+    desktop: { stopped: false, unconfirmed: true },
+    error: null, effect_seq: 11, effect_outcome: 'effect',
+  };
+  const settledRunStop = {
+    ...unconfirmedRunStop, settled: true, unconfirmed: false,
+    reason: 'settled', desktop: { stopped: true, unconfirmed: false },
+  };
+
+  const connectTransport = (fetchMock: ReturnType<typeof vi.fn>) => {
+    let emit: ((event: MessageEvent<string>) => void) | null = null;
+    vi.stubGlobal('EventSource', class {
+      set onmessage(handler: (event: MessageEvent<string>) => void) { emit = handler; }
+      set onopen(_handler: unknown) {}
+      set onerror(_handler: unknown) {}
+      close() {}
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    localStorage.clear();
+    let next = 0;
+    vi.stubGlobal('crypto', {
+      randomUUID: () => `request-${++next}`,
+      subtle: { digest: async (_algorithm: string, input: Uint8Array) => input.buffer },
+    });
+    const onStatusMessage = vi.fn();
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(BrowserSubjectProvider, { subject: 'a'.repeat(64), children });
+    const hook = renderHook(() => useSessionTransport({
+      sessionHeader: 'X-Test', selectedConversation: 'C', forceCanvasNext: false,
+      consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
+      onStatusMessage, onStreamWarning: vi.fn(), onRuntimePayload: vi.fn(),
+      onOpenStreamedArtifact: vi.fn(), setArtifactViewerArtifactId: vi.fn(),
+      loadSessions: async () => [],
+    }), { wrapper });
+    const emitEvent = (type: string, payload: unknown) => {
+      act(() => {
+        emit?.({ data: JSON.stringify({ type, payload }) } as MessageEvent<string>);
+      });
+    };
+    return { hook, onStatusMessage, emitEvent };
+  };
+
+  const jsonResponse = (payload: unknown) => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    json: async () => payload,
+  });
+
+  it('cancel with unconfirmed host stop clears sending and warns', async () => {
+    let resolveSend: ((value: unknown) => void) | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/chat/send') {
+        return new Promise((resolve) => { resolveSend = resolve; });
+      }
+      if (url === '/ui/api/chat/cancel') {
+        return Promise.resolve(jsonResponse({
+          cancelled: true, stream_id: 's1', run_stop: unconfirmedRunStop,
+        }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, onStatusMessage } = connectTransport(fetchMock);
+    let sendPromise: Promise<boolean> | null = null;
+    act(() => {
+      sendPromise = hook.result.current.handleSendChat({ content: 'long task' } as never);
+    });
+    await waitFor(() => expect(hook.result.current.sending).toBe(true));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/send', expect.anything(),
+    ));
+    let cancelled = false;
+    await act(async () => {
+      cancelled = await hook.result.current.handleCancelChat();
+    });
+    expect(cancelled).toBe(true);
+    expect(hook.result.current.sending).toBe(false);
+    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The send request settles afterwards; it must neither resurrect
+    // sending nor erase the host-stop warning with a clean status.
+    await act(async () => {
+      resolveSend?.(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    expect(hook.result.current.sending).toBe(false);
+    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    vi.unstubAllGlobals();
+  });
+
+  it('restores the warning from session.workflow and clears it on a settled fact', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    emitEvent('session.workflow', {
+      mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+      run_stop: unconfirmedRunStop,
+    });
+    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // A not-attempted fact claims nothing and does not erase the warning.
+    onStatusMessage.mockClear();
+    emitEvent('session.workflow', {
+      mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+      run_stop: { attempted: false, settled: false, unconfirmed: false },
+    });
+    expect(onStatusMessage).not.toHaveBeenCalled();
+    emitEvent('session.workflow', {
+      mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+      run_stop: settledRunStop,
+    });
+    expect(onStatusMessage).toHaveBeenLastCalledWith(null);
+    vi.unstubAllGlobals();
+  });
+
+  it('settled workflow fact alone shows no warning', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    emitEvent('session.workflow', {
+      mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+      run_stop: settledRunStop,
+    });
+    emitEvent('session.workflow', {
+      mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+      run_stop: null,
+    });
+    expect(onStatusMessage).not.toHaveBeenCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    vi.unstubAllGlobals();
+  });
+
+  it('restores the warning from the resync state snapshot', async () => {
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/state') {
+        return Promise.resolve(jsonResponse({
+          mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+          pending_decision: null, run_stop: unconfirmedRunStop,
+        }));
+      }
+      if (/^\/ui\/api\/sessions\//.test(url)) {
+        return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    emitEvent('session.resync_required', {});
+    await waitFor(() => expect(onStatusMessage)
+      .toHaveBeenCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE));
     vi.unstubAllGlobals();
   });
 });

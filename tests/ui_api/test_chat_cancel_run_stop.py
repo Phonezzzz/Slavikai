@@ -722,3 +722,153 @@ def test_cancel_outcome_helpers_are_consistent() -> None:
     assert payload["settled"] is False
     assert payload["unconfirmed"] is False
     assert payload["desktop"] is None
+
+
+def test_cancel_attempted_unconfirmed_records_workflow_fact() -> None:
+    # E06: the attempted settlement becomes session workflow state, so
+    # resync (/ui/api/state, /ui/api/status) and a second tab restore
+    # the unconfirmed stop instead of a clean one.
+    async def run() -> None:
+        agent = _BindingDesktopAgent([DESKTOP_RUN_ID])
+        caller = _RecordingCaller(
+            [interpret_stop_result(DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True))]
+        )
+        client = await _create_client(agent)
+        try:
+            status, payload = await _cancelled_payload(client, agent=agent, caller=caller)
+            assert status == 200
+            session_id = payload["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            hub = client.server.app["ui_hub"]
+            workflow = await hub.get_session_workflow(session_id)
+            assert workflow["run_stop"] == payload["run_stop"]
+            assert workflow["run_stop"]["unconfirmed"] is True
+            for endpoint in ("/ui/api/state", "/ui/api/status"):
+                snapshot = await (await client.get(endpoint, headers=headers)).json()
+                assert snapshot["run_stop"] == payload["run_stop"], endpoint
+            event = await hub.get_session_workflow_event(session_id)
+            assert event["payload"]["run_stop"] == payload["run_stop"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_cancel_not_attempted_keeps_previous_workflow_fact() -> None:
+    # A not-attempted answer claims nothing and must not erase the
+    # previous attempted settlement from the workflow.
+    async def run() -> None:
+        agent = _CancellableStreamingAgent()
+        caller = _RecordingCaller(
+            [interpret_stop_result(DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True))]
+        )
+        client = await _create_client(agent)
+        try:
+            session_id, send_task = await _start_cancellable_send(client, agent)
+            hub = client.server.app["ui_hub"]
+            seeded = interpret_stop_result(
+                DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True)
+            ).to_payload()
+            await hub.set_session_workflow(session_id, run_stop=seeded)
+            client.server.app["run_stop_caller"] = caller
+            response = await client.post(
+                "/ui/api/chat/cancel",
+                headers={"X-Slavik-Session": session_id},
+            )
+            payload = await response.json()
+            send_response = await asyncio.wait_for(send_task, timeout=2)
+            assert send_response.status == 200
+            assert payload["run_stop"]["attempted"] is False
+            assert payload["run_stop"]["reason"] == REASON_NO_BOUND_RUN
+            workflow = await hub.get_session_workflow(session_id)
+            assert workflow["run_stop"] == seeded
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_decision_cancel_reports_not_attempted_and_keeps_workflow_fact(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Decision branch (pending approval, no generation): typed
+    # not-attempted in the response, previous workflow fact untouched.
+    monkeypatch.chdir(tmp_path)
+    target = str(tmp_path / "Downloads" / "decision.iso")
+    Path(target).parent.mkdir(parents=True, exist_ok=True)
+    Path(target).write_text("sensitive fixture")
+
+    async def run() -> None:
+        agent = DesktopApprovalAgent(target)
+        client = await _create_client(agent)
+        try:
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            await _select_local_model(client, session_id)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "desktop"})
+            payload = await (
+                await client.post(
+                    "/ui/api/chat/send",
+                    headers=headers,
+                    json={"content": "delete the sensitive file"},
+                )
+            ).json()
+            assert payload["decision"]["status"] == "pending"
+            hub = client.server.app["ui_hub"]
+            seeded = interpret_stop_result(
+                DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True)
+            ).to_payload()
+            await hub.set_session_workflow(session_id, run_stop=seeded)
+            response = await client.post("/ui/api/chat/cancel", headers=headers)
+            assert response.status == 200
+            cancel_payload = await response.json()
+            assert cancel_payload["cancelled"] is True
+            assert cancel_payload["stream_id"] is None
+            run_stop = cancel_payload["run_stop"]
+            assert run_stop["attempted"] is False
+            assert run_stop["settled"] is False
+            assert run_stop["unconfirmed"] is False
+            assert run_stop["reason"] == REASON_NO_BOUND_RUN
+            workflow = await hub.get_session_workflow(session_id)
+            assert workflow["run_stop"] == seeded
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_new_send_clears_previous_run_stop_fact() -> None:
+    # A new generation supersedes the previous settlement: the stale
+    # unconfirmed fact is cleared at generation start.
+    async def run() -> None:
+        agent = _CancellableStreamingAgent()
+        client = await _create_client(agent)
+        try:
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            hub = client.server.app["ui_hub"]
+            seeded = interpret_stop_result(
+                DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True)
+            ).to_payload()
+            await hub.set_session_workflow(session_id, run_stop=seeded)
+            await _select_local_model(client, session_id)
+            send_task = asyncio.create_task(
+                client.post(
+                    "/ui/api/chat/send",
+                    json={"content": "write a deliberately long response"},
+                    headers={"X-Slavik-Session": session_id},
+                )
+            )
+            assert await asyncio.to_thread(agent.started.wait, 2)
+            workflow = await hub.get_session_workflow(session_id)
+            assert workflow["run_stop"] is None
+            response = await client.post(
+                "/ui/api/chat/cancel",
+                headers={"X-Slavik-Session": session_id},
+            )
+            assert response.status == 200
+            send_response = await asyncio.wait_for(send_task, timeout=2)
+            assert send_response.status == 200
+        finally:
+            await client.close()
+
+    asyncio.run(run())

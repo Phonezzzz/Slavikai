@@ -563,3 +563,49 @@ def test_v2_heals_dropped_seq_column(tmp_path: Path) -> None:
         "w2",
     ]
     assert [message["seq"] for message in loaded.messages] == [1, 2, 3, 4]
+
+
+def test_run_stop_roundtrip_and_old_db_without_column(tmp_path: Path) -> None:
+    # E06: the host-stop settlement persists with the workflow fields;
+    # a database written before the column existed loads it as None
+    # (additive healing), never as a settled stop.
+    from server.ui_session_storage import PersistedSession
+
+    run_stop = {
+        "run_id": "run-1",
+        "covers": "host_bridge_processes",
+        "attempted": True,
+        "settled": False,
+        "unconfirmed": True,
+        "reason": "unconfirmed_stop",
+        "desktop": {"stopped": False, "unconfirmed": True},
+        "error": None,
+        "effect_seq": 11,
+        "effect_outcome": "effect",
+    }
+    path = tmp_path / "sessions.db"
+    store = SQLiteUISessionStorage(path)
+    store.save_session(
+        PersistedSession(
+            session_id="s1",
+            created_at="2026-12-14T00:00:00",
+            updated_at="2026-12-14T00:00:00",
+            status="ok",
+            decision=None,
+            messages=[],
+            security_revision="a" * 32,
+            run_stop=run_stop,
+        )
+    )
+    loaded = SQLiteUISessionStorage(path).load_sessions()
+    assert len(loaded) == 1
+    assert loaded[0].run_stop == run_stop
+
+    # Simulate a pre-run_stop database: drop the column, keep version.
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE ui_sessions DROP COLUMN run_stop_json")
+        conn.commit()
+    healed = SQLiteUISessionStorage(path).load_sessions()
+    assert len(healed) == 1
+    assert healed[0].run_stop is None
+    assert "run_stop_json" in _table_columns(path, "ui_sessions")

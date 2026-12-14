@@ -52,9 +52,14 @@
    cancel target на уровне ToolGateway (все инструменты, не только
    desktop/process), scoped `(principal_id, run_id)`; Interaction target
    adapters уже отказывают по своим mark/entry, но общего fence нет.
-4. **Server-side вызывающий `host.process.stop`** и проброс
-   `desktop_stopped`/`unconfirmed` в UI (K-10): сейчас вызывающего нет,
-   typed поля несут результат и effect, UI их не видит.
+4. ~~**Server-side вызывающий `host.process.stop`** и проброс
+   `desktop_stopped`/`unconfirmed` в UI (K-10)~~ — закрыто: вызывающий
+   добавлен в #362 (typed `run_stop` в ответе chat cancel, scope
+   `host_bridge_processes`), UI-часть закрыта срезом E06
+   «UI-отображение unconfirmed-stop»: attempted settlement записывается в
+   workflow сессии (SSE/resync/вторая вкладка, персистится), UI показывает
+   unconfirmed/unknown как отдельное предупреждение, а не как stopped.
+   Локальные Desktop-процессы вне bridge scope в этот факт не входят.
 5. **Plan cancel / decision-ветка chat cancel:** подтверждение settlement
    вместо `cancelled: true` без него; идемпотентность повторного cancel
    decision-ветки.
@@ -67,4 +72,5 @@
   останавливает и не подтверждает чужой run.
 - Capacity durable fence bounded, переполнение — fail-closed отказ, не
   вытеснение живого риска.
-- UI показывает unconfirmed как отдельное состояние, не как stopped.
+- UI показывает unconfirmed как отдельное состояние, не как stopped
+  (закрыто срезом E06 для bridge-scope settlement; см. п. 4).

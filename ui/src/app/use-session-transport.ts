@@ -18,6 +18,8 @@ import {
   parseDisplayDecision,
   parseMwvReport,
   parseChatCancelOutcome,
+  classifyHostStop,
+  UNCONFIRMED_HOST_STOP_MESSAGE,
   parseMessages,
   parseSessionArtifacts,
   parseSessionFiles,
@@ -285,6 +287,40 @@ export function useSessionTransport({
   const interruptRunningTools = () => {
     replaceToolActivity(interruptToolActivity(toolStreamActivityRef.current));
   };
+  // Unconfirmed host stop (E06): the generation settled but the host
+  // processes may still be running. The warning is status state owned
+  // here; the version counter lets a resync snapshot that predates a
+  // local cancel/send avoid resurrecting or erasing it.
+  const hostStopWarningRef = useRef(false);
+  const hostStopVersionRef = useRef(0);
+  const showHostStopWarning = () => {
+    hostStopWarningRef.current = true;
+    hostStopVersionRef.current += 1;
+    onStatusMessage(UNCONFIRMED_HOST_STOP_MESSAGE);
+  };
+  const clearHostStopWarning = () => {
+    hostStopVersionRef.current += 1;
+    if (hostStopWarningRef.current) {
+      hostStopWarningRef.current = false;
+      onStatusMessage(null);
+    }
+  };
+  // Workflow-carried run_stop fact (session.workflow SSE, decision
+  // workflow, resync state snapshot): an unconfirmed/unknown attempted
+  // settlement restores the warning (second tab, resync); a settled
+  // fact clears it; absent/not_attempted claim nothing and must not
+  // erase a fresher local warning.
+  const applyWorkflowRunStop = (runStop: unknown) => {
+    if (runStop === null || runStop === undefined) {
+      return;
+    }
+    const hostStop = classifyHostStop(runStop);
+    if (hostStop === 'unconfirmed' || hostStop === 'unknown') {
+      showHostStopWarning();
+    } else if (hostStop === 'settled') {
+      clearHostStopWarning();
+    }
+  };
   const closedStreamIdsRef = useRef<string[]>([]);
   const currentStreamIdRef = useRef<string | null>(null);
   // SSE message events arriving while a snapshot load is in flight are
@@ -409,6 +445,7 @@ export function useSessionTransport({
     setChatStreamingState(null);
     replaceToolActivity([]);
     setCancelling(false);
+    clearHostStopWarning();
   };
 
   const applyLoadedConversation = (snapshot: {
@@ -738,6 +775,7 @@ export function useSessionTransport({
         const capturedSnapshotVersion = workflowSnapshotVersion;
         const capturedAutoStateVersion = autoStateVersion;
         const capturedDecisionVersion = decisionVersion;
+        const capturedHostStopVersion = hostStopVersionRef.current;
         const stateResponse = await fetch('/ui/api/state', {
           headers: {
             [sessionHeader]: activeSessionId,
@@ -782,6 +820,12 @@ export function useSessionTransport({
         if (capturedDecisionVersion === decisionVersion) {
           runtimePayload.decision = (statePayload as { pending_decision?: unknown }).pending_decision;
         }
+        // A local cancel/send during the GET is fresher than this
+        // snapshot for the host-stop warning; the stale-workflow branch
+        // above already skips snapshots overtaken by SSE workflow.
+        if (capturedHostStopVersion === hostStopVersionRef.current) {
+          applyWorkflowRunStop((statePayload as { run_stop?: unknown }).run_stop);
+        }
         onRuntimePayload(runtimePayload);
         if (transitionsUnsafe) {
           scheduleDeferredResync();
@@ -816,6 +860,7 @@ export function useSessionTransport({
         workflow?: unknown;
         auto_state?: unknown;
         auto_state_revision?: unknown;
+        run_stop?: unknown;
         call_id?: unknown;
         name?: unknown;
         result?: unknown;
@@ -971,6 +1016,9 @@ export function useSessionTransport({
             (payload.workflow as { auto_state?: unknown }).auto_state,
             (payload.workflow as { auto_state_revision?: unknown }).auto_state_revision,
           );
+          applyWorkflowRunStop(
+            (payload.workflow as { run_stop?: unknown }).run_stop,
+          );
         }
         onRuntimePayload({
           decision: payload.decision,
@@ -998,6 +1046,7 @@ export function useSessionTransport({
         workflowSnapshotVersion += 1;
         resetDeferredResync();
         recordObservedAuto(payload.auto_state, payload.auto_state_revision);
+        applyWorkflowRunStop(payload.run_stop);
         onRuntimePayload(payload);
         return;
       }
@@ -1086,6 +1135,8 @@ export function useSessionTransport({
     if (!trimmed && normalizedAttachments.length === 0) {
       return false;
     }
+    // A new send supersedes the previous run's host-stop warning.
+    clearHostStopWarning();
     setPendingUserMessage({ content: trimmed, attachments: normalizedAttachments, lane: 'chat' });
     setPendingSessionId(selectedConversation);
     setChatStreamingState(null);
@@ -1163,7 +1214,13 @@ export function useSessionTransport({
       // session change (Codex P2 on #367). Completed calls are dropped.
       interruptRunningTools();
       await loadSessions();
-      onStatusMessage(extractGenerationErrorMessage(responsePayload));
+      // A cancel that landed while this send was in flight may have
+      // raised the unconfirmed host-stop warning; the send's own
+      // success must not erase it with a clean status.
+      onStatusMessage(
+        extractGenerationErrorMessage(responsePayload)
+          ?? (hostStopWarningRef.current ? UNCONFIRMED_HOST_STOP_MESSAGE : null),
+      );
       if (forceCanvasForRequest) {
         consumeForceCanvasNext();
       }
@@ -1216,7 +1273,16 @@ export function useSessionTransport({
       setChatStreamingState(null);
       interruptRunningTools();
       setSending(false);
-      onStatusMessage(null);
+      // The generation is settled; the host processes are a separate
+      // fact. An unconfirmed/unknown host stop stays visible instead
+      // of being replaced by a clean stop.
+      if (outcome.hostStop === 'unconfirmed' || outcome.hostStop === 'unknown') {
+        showHostStopWarning();
+      } else {
+        hostStopWarningRef.current = false;
+        hostStopVersionRef.current += 1;
+        onStatusMessage(null);
+      }
       return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to stop generation.';

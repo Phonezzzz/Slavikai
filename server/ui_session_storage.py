@@ -51,6 +51,7 @@ _V1_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
         "active_plan_json",
         "active_task_json",
         "auto_state_json",
+        "run_stop_json",
     ),
     "ui_folders": ("folder_id", "name", "created_at", "updated_at", "principal_id"),
     "chat_messages": (
@@ -150,6 +151,7 @@ class PersistedSession:
     active_plan: dict[str, JSONValue] | None = None
     active_task: dict[str, JSONValue] | None = None
     auto_state: dict[str, JSONValue] | None = None
+    run_stop: dict[str, JSONValue] | None = None
 
 
 @dataclass(frozen=True)
@@ -188,6 +190,7 @@ class PersistedWorkspaceSessionRecord:
     active_plan: dict[str, JSONValue] | None = None
     active_task: dict[str, JSONValue] | None = None
     auto_state: dict[str, JSONValue] | None = None
+    run_stop: dict[str, JSONValue] | None = None
 
 
 @dataclass(frozen=True)
@@ -249,6 +252,7 @@ def split_persisted_session_domains(session: PersistedSession) -> PersistedSessi
             active_plan=(dict(session.active_plan) if session.active_plan is not None else None),
             active_task=(dict(session.active_task) if session.active_task is not None else None),
             auto_state=(dict(session.auto_state) if session.auto_state is not None else None),
+            run_stop=(dict(session.run_stop) if session.run_stop is not None else None),
         ),
     )
 
@@ -293,6 +297,7 @@ def legacy_session_from_domain_records(records: PersistedSessionDomainRecords) -
         active_plan=(dict(workspace.active_plan) if workspace.active_plan is not None else None),
         active_task=(dict(workspace.active_task) if workspace.active_task is not None else None),
         auto_state=(dict(workspace.auto_state) if workspace.auto_state is not None else None),
+        run_stop=(dict(workspace.run_stop) if workspace.run_stop is not None else None),
     )
 
 
@@ -467,6 +472,7 @@ class InMemoryUISessionStorage:
             active_plan=(dict(session.active_plan) if session.active_plan is not None else None),
             active_task=(dict(session.active_task) if session.active_task is not None else None),
             auto_state=(dict(session.auto_state) if session.auto_state is not None else None),
+            run_stop=(dict(session.run_stop) if session.run_stop is not None else None),
         )
 
     def _clone_folder(self, folder: PersistedFolder) -> PersistedFolder:
@@ -532,7 +538,7 @@ class SQLiteUISessionStorage:
                     , output_text, output_updated_at, files_json, artifacts_json
                     , workspace_root, policy_profile, yolo_armed, yolo_armed_at
                     , tools_state_json, security_revision
-                    , mode, active_plan_json, active_task_json, auto_state_json
+                    , mode, active_plan_json, active_task_json, auto_state_json, run_stop_json
                 FROM ui_sessions
                 """,
             ).fetchall()
@@ -570,6 +576,7 @@ class SQLiteUISessionStorage:
                         active_plan=self._decode_json_object(row["active_plan_json"]),
                         active_task=self._decode_json_object(row["active_task_json"]),
                         auto_state=self._decode_json_object(row["auto_state_json"]),
+                        run_stop=self._decode_json_object(row["run_stop_json"]),
                     ),
                 )
         return sessions
@@ -627,9 +634,10 @@ class SQLiteUISessionStorage:
                     mode,
                     active_plan_json,
                     active_task_json,
-                    auto_state_json
+                    auto_state_json,
+                    run_stop_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id)
                 DO UPDATE SET
                     principal_id=excluded.principal_id,
@@ -654,7 +662,8 @@ class SQLiteUISessionStorage:
                     mode=excluded.mode,
                     active_plan_json=excluded.active_plan_json,
                     active_task_json=excluded.active_task_json,
-                    auto_state_json=excluded.auto_state_json
+                    auto_state_json=excluded.auto_state_json,
+                    run_stop_json=excluded.run_stop_json
                 """,
                 (
                     session.session_id,
@@ -681,6 +690,7 @@ class SQLiteUISessionStorage:
                     self._encode_json_object(session.active_plan),
                     self._encode_json_object(session.active_task),
                     self._encode_json_object(session.auto_state),
+                    self._encode_json_object(session.run_stop),
                 ),
             )
             # MEM-01: delta writes. Only removed messages are deleted, only
@@ -1051,7 +1061,8 @@ class SQLiteUISessionStorage:
                 mode TEXT NOT NULL DEFAULT 'ask',
                 active_plan_json TEXT,
                 active_task_json TEXT,
-                auto_state_json TEXT
+                auto_state_json TEXT,
+                run_stop_json TEXT
             )
             """
         )
@@ -1449,6 +1460,8 @@ class SQLiteUISessionStorage:
             conn.execute("ALTER TABLE ui_sessions ADD COLUMN active_task_json TEXT")
         if "auto_state_json" not in existing:
             conn.execute("ALTER TABLE ui_sessions ADD COLUMN auto_state_json TEXT")
+        if "run_stop_json" not in existing:
+            conn.execute("ALTER TABLE ui_sessions ADD COLUMN run_stop_json TEXT")
 
     def _ensure_folder_columns(self, conn: sqlite3.Connection) -> None:
         existing = {

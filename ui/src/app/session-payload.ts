@@ -96,23 +96,68 @@ export const formatUpdatedAtLabel = (value: unknown): string | null => {
   return `обновлено ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}:${pad(parsed.getSeconds())}`;
 };
 
+export type HostStopState =
+  | 'settled'
+  | 'unconfirmed'
+  | 'not_attempted'
+  | 'unknown'
+  | 'absent';
+
+export const UNCONFIRMED_HOST_STOP_MESSAGE =
+  'Генерация остановлена, но остановка процессов на компьютере не подтверждена: они могут ещё работать.';
+
+// Fail-closed reading of the server's typed host-stop settlement
+// (run_stop). Absent means the payload carries no fact at all (older
+// server); a present but unreadable fact is unknown, never settled.
+// Only attempted + settled:true + unconfirmed:false is a confirmed
+// stop of the host processes; attempted:false claims nothing.
+export const classifyHostStop = (runStop: unknown): HostStopState => {
+  if (runStop === undefined) {
+    return 'absent';
+  }
+  if (!runStop || typeof runStop !== 'object' || Array.isArray(runStop)) {
+    return 'unknown';
+  }
+  const body = runStop as {
+    attempted?: unknown;
+    settled?: unknown;
+    unconfirmed?: unknown;
+  };
+  if (typeof body.attempted !== 'boolean') {
+    return 'unknown';
+  }
+  if (!body.attempted) {
+    return 'not_attempted';
+  }
+  if (body.unconfirmed === true) {
+    return 'unconfirmed';
+  }
+  if (body.settled === true && body.unconfirmed === false) {
+    return 'settled';
+  }
+  return 'unknown';
+};
+
 export type ChatCancelOutcome =
-  | { kind: 'confirmed'; streamId: string | null }
-  | { kind: 'unconfirmed'; streamId: string | null };
+  | { kind: 'confirmed'; streamId: string | null; hostStop: HostStopState }
+  | { kind: 'unconfirmed'; streamId: string | null; hostStop: HostStopState };
 
 // Only an explicit `cancelled: true` confirms the stop. HTTP success with
 // `cancelled: false` (or no confirmation field) means the generation may
-// still be running and must not be presented as stopped.
+// still be running and must not be presented as stopped. The generation
+// settlement and the host-process settlement are separate facts: a
+// confirmed generation stop can still carry an unconfirmed host stop.
 export const parseChatCancelOutcome = (payload: unknown): ChatCancelOutcome => {
   const body = payload && typeof payload === 'object'
-    ? (payload as { cancelled?: unknown; stream_id?: unknown })
+    ? (payload as { cancelled?: unknown; stream_id?: unknown; run_stop?: unknown })
     : {};
   const streamId = typeof body.stream_id === 'string' && body.stream_id.trim()
     ? body.stream_id.trim()
     : null;
+  const hostStop = classifyHostStop(body.run_stop);
   return body.cancelled === true
-    ? { kind: 'confirmed', streamId }
-    : { kind: 'unconfirmed', streamId };
+    ? { kind: 'confirmed', streamId, hostStop }
+    : { kind: 'unconfirmed', streamId, hostStop };
 };
 
 export const compactProviderError = (value: string): string => {

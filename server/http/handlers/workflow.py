@@ -64,6 +64,7 @@ async def handle_ui_status(request: web.Request) -> web.Response:
             "active_task": active_task,
             "auto_state": auto_state,
             "auto_state_revision": workflow.get("auto_state_revision", 0),
+            "run_stop": workflow.get("run_stop"),
             # Resync snapshot: mode and its transitions travel together,
             # built from the same normalized values as the payload.
             "mode_transitions": build_mode_transitions(
@@ -102,6 +103,7 @@ async def handle_ui_state(request: web.Request) -> web.Response:
         "active_task": active_task,
         "auto_state": auto_state,
         "auto_state_revision": workflow.get("auto_state_revision", 0),
+        "run_stop": workflow.get("run_stop"),
         # Resync snapshot: mode and its transitions travel together,
         # built from the same normalized values as the payload, so a
         # client recovering from a lost SSE event restores the mode

@@ -864,6 +864,12 @@ async def _handle_ui_send_impl(
         if callable(attach_run_sink):
             attach_run_sink(active_generation.run_binding)
 
+        # A new generation supersedes the previous run's host-stop
+        # settlement: the unconfirmed-stop warning must not outlive the
+        # run it described. set_session_workflow publishes nothing when
+        # the fact is already absent.
+        await hub.set_session_workflow(session_id, run_stop=None)
+
         await hub.set_session_status(session_id, "busy")
         status_opened = True
         await _publish_agent_activity(
@@ -2105,6 +2111,11 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                                 "session_id": resolved_session_id,
                                 "stream_id": None,
                                 "cancelled": True,
+                                # No generation ran, so no host STOP was
+                                # attempted. The workflow fact is left
+                                # untouched: a previous attempted
+                                # settlement stays authoritative.
+                                "run_stop": not_attempted(None, REASON_NO_BOUND_RUN).to_payload(),
                             }
                         )
                         response.headers[UI_SESSION_HEADER] = resolved_session_id
@@ -2137,6 +2148,11 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     # unconfirmed kill is visible to the caller instead of being
     # replaced by an unconditional success.
     run_stop = await _cancel_run_stop(request, result.generation)
+    if run_stop.attempted:
+        # Record the typed settlement as session workflow state so
+        # resync and a second tab restore it (SSE session.workflow);
+        # a not-attempted answer must not erase a previous fact.
+        await hub.set_session_workflow(resolved_session_id, run_stop=run_stop.to_payload())
     response = json_response(
         {
             "session_id": resolved_session_id,
@@ -2236,6 +2252,9 @@ async def handle_ui_approval_continue(
     attach_run_sink = getattr(agent, "attach_generation_run_sink", None)
     if callable(attach_run_sink):
         attach_run_sink(generation.run_binding)
+    # Same supersede rule as a fresh send: this generation replaces the
+    # previous run-stop settlement in the session workflow.
+    await hub.set_session_workflow(session_id, run_stop=None)
     worker: asyncio.Task[AgentResponse] | None = None
     created_rule: DesktopApprovalRule | None = None
     started = False

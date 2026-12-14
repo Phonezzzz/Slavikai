@@ -318,6 +318,12 @@ class _SessionState:
     # progress it observed (missed completion) from a late snapshot
     # that predates it (stale permissions).
     auto_state_revision: int = 0
+    # Typed settlement of the last attempted host-process STOP for this
+    # session (RunStopOutcome.to_payload()), or None when no STOP was
+    # attempted / a new generation superseded it. Workflow state, not a
+    # transient cancel response: resync and a second tab must restore an
+    # unconfirmed stop instead of presenting the run as cleanly stopped.
+    run_stop: dict[str, JSONValue] | None = None
     computer_events: list[dict[str, JSONValue]] = field(default_factory=list)
     created_at: str = field(default_factory=_utc_iso_now)
     updated_at: str = field(default_factory=_utc_iso_now)
@@ -331,6 +337,25 @@ class _FolderState:
     updated_at: str = field(default_factory=_utc_iso_now)
 
 
+def _copy_run_stop(
+    run_stop: dict[str, JSONValue] | None,
+) -> dict[str, JSONValue] | None:
+    if run_stop is None:
+        return None
+    copied = dict(run_stop)
+    desktop = copied.get("desktop")
+    if isinstance(desktop, dict):
+        copied["desktop"] = dict(desktop)
+    return copied
+
+
+def _normalize_run_stop(value: object) -> dict[str, JSONValue] | None:
+    """Only a dict fact is stored; anything else is no fact (None)."""
+    if not isinstance(value, dict):
+        return None
+    return _copy_run_stop({str(key): item for key, item in value.items()})
+
+
 def _workflow_payload(
     session_id: str,
     *,
@@ -339,6 +364,7 @@ def _workflow_payload(
     active_task: dict[str, JSONValue] | None,
     auto_state: dict[str, JSONValue] | None,
     auto_state_revision: int = 0,
+    run_stop: dict[str, JSONValue] | None = None,
 ) -> dict[str, JSONValue]:
     """Session workflow snapshot with its mode transitions contract.
 
@@ -353,6 +379,7 @@ def _workflow_payload(
         "active_task": dict(active_task) if active_task is not None else None,
         "auto_state": dict(auto_state) if auto_state is not None else None,
         "auto_state_revision": auto_state_revision,
+        "run_stop": _copy_run_stop(run_stop),
         "mode_transitions": build_mode_transitions(
             current_mode=mode,
             active_plan=active_plan,
@@ -928,6 +955,7 @@ class UIHub:
                         auto_state=(
                             dict(state.auto_state) if isinstance(state.auto_state, dict) else None
                         ),
+                        run_stop=_copy_run_stop(state.run_stop),
                     ),
                 )
             items.sort(
@@ -1016,6 +1044,7 @@ class UIHub:
                     active_plan=(dict(item.active_plan) if item.active_plan is not None else None),
                     active_task=(dict(item.active_task) if item.active_task is not None else None),
                     auto_state=normalize_auto_state(item.auto_state),
+                    run_stop=_normalize_run_stop(item.run_stop),
                     created_at=created_at,
                     updated_at=restored_updated_at,
                 )
@@ -1071,6 +1100,7 @@ class UIHub:
                 "active_plan": dict(state.active_plan) if state.active_plan is not None else None,
                 "active_task": dict(state.active_task) if state.active_task is not None else None,
                 "auto_state": dict(state.auto_state) if state.auto_state is not None else None,
+                "run_stop": _copy_run_stop(state.run_stop),
                 "computer_events": list(state.computer_events),
                 "computer_summary": build_computer_activity_summary(state.computer_events),
             }
@@ -1367,6 +1397,7 @@ class UIHub:
                 active_task=state.active_task,
                 auto_state=state.auto_state,
                 auto_state_revision=state.auto_state_revision,
+                run_stop=state.run_stop,
             )
         return self._build_event("session.workflow", payload)
 
@@ -1410,6 +1441,7 @@ class UIHub:
                 "active_task": dict(state.active_task) if state.active_task is not None else None,
                 "auto_state": dict(state.auto_state) if state.auto_state is not None else None,
                 "auto_state_revision": state.auto_state_revision,
+                "run_stop": _copy_run_stop(state.run_stop),
             }
 
     async def start_plan_task_if_possible(
@@ -1438,6 +1470,7 @@ class UIHub:
                     "active_plan": None,
                     "active_task": None,
                     "auto_state": None,
+                    "run_stop": None,
                 }
                 reason = "plan_not_found"
             else:
@@ -1488,6 +1521,7 @@ class UIHub:
                         active_task=state.active_task,
                         auto_state=state.auto_state,
                         auto_state_revision=state.auto_state_revision,
+                        run_stop=state.run_stop,
                     )
                     subscribers = list(state.subscribers.values())
                     event = self._build_event("session.workflow", payload)
@@ -1501,6 +1535,7 @@ class UIHub:
                         active_task=state.active_task,
                         auto_state=state.auto_state,
                         auto_state_revision=state.auto_state_revision,
+                        run_stop=state.run_stop,
                     )
         if event is not None:
             self._publish_to_subscribers(subscribers, event)
@@ -1548,6 +1583,7 @@ class UIHub:
                 active_task=next_state.active_task,
                 auto_state=next_state.auto_state,
                 auto_state_revision=next_state.auto_state_revision,
+                run_stop=next_state.run_stop,
             )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
@@ -1623,6 +1659,7 @@ class UIHub:
                 active_task=next_state.active_task,
                 auto_state=next_state.auto_state,
                 auto_state_revision=next_state.auto_state_revision,
+                run_stop=next_state.run_stop,
             )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
@@ -1644,6 +1681,7 @@ class UIHub:
         active_plan: dict[str, JSONValue] | None | object = _UNSET,
         active_task: dict[str, JSONValue] | None | object = _UNSET,
         auto_state: dict[str, JSONValue] | None | object = _UNSET,
+        run_stop: dict[str, JSONValue] | None | object = _UNSET,
     ) -> dict[str, JSONValue]:
         async with self._lock:
             state = self._sessions.get(session_id)
@@ -1676,6 +1714,11 @@ class UIHub:
                     state.auto_state = next_auto_state
                     state.auto_state_revision += 1
                     changed = True
+            if run_stop is not _UNSET:
+                next_run_stop = _normalize_run_stop(run_stop)
+                if state.run_stop != next_run_stop:
+                    state.run_stop = next_run_stop
+                    changed = True
             payload: dict[str, JSONValue] = _workflow_payload(
                 session_id,
                 mode=state.mode,
@@ -1683,6 +1726,7 @@ class UIHub:
                 active_task=state.active_task,
                 auto_state=state.auto_state,
                 auto_state_revision=state.auto_state_revision,
+                run_stop=state.run_stop,
             )
             if not changed:
                 subscribers: list[_SubscriberState] = []
@@ -1994,6 +2038,7 @@ class UIHub:
                         active_task=state.active_task,
                         auto_state=state.auto_state,
                         auto_state_revision=state.auto_state_revision,
+                        run_stop=state.run_stop,
                     ),
                 )
                 self._append_event_record_locked(state, workflow_event)
@@ -2052,6 +2097,7 @@ class UIHub:
                         active_task=active_task,
                         auto_state=next_state.auto_state,
                         auto_state_revision=next_state.auto_state_revision,
+                        run_stop=next_state.run_stop,
                     ),
                 ),
             ]
@@ -2790,6 +2836,7 @@ class UIHub:
                     dict(restored.active_task) if restored.active_task is not None else None
                 ),
                 auto_state=normalize_auto_state(restored.auto_state),
+                run_stop=_normalize_run_stop(restored.run_stop),
                 created_at=restored.created_at,
                 updated_at=restored.updated_at,
             )
@@ -2893,6 +2940,7 @@ class UIHub:
             active_plan=(dict(state.active_plan) if state.active_plan is not None else None),
             active_task=(dict(state.active_task) if state.active_task is not None else None),
             auto_state=(dict(state.auto_state) if state.auto_state is not None else None),
+            run_stop=_copy_run_stop(state.run_stop),
         )
 
     async def _persist_session_state_locked(

@@ -146,13 +146,26 @@ payload: без явного подтверждения остановка че�
 draft/approved план не показывается активной работой, рядом со статусом —
 свежесть «обновлено HH:MM:SS» из `updated_at`.
 
+Неподтверждённая остановка хост-процессов видна в UI: attempted settlement
+`run_stop` из chat cancel записывается в workflow сессии (SSE
+`session.workflow`, `/ui/api/state`, `/ui/api/status`, персистится в SQLite
+аддитивной колонкой `run_stop_json`, старая БД без колонки читается как
+отсутствие факта) и восстанавливается при resync и во второй вкладке;
+decision-ветка cancel отдаёт typed `attempted: false` и прежний факт не
+затирает; новая генерация факт сбрасывает. UI классифицирует факт
+fail-closed (absent/not_attempted/settled/unconfirmed/unknown): при
+unconfirmed/unknown генерация считается остановленной, но статус прямо
+говорит, что остановка процессов на компьютере не подтверждена. Scope
+факта — только процессы Host Bridge (`covers: host_bridge_processes`).
+
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
 ортогональный target — Execution seam. Также открыты отображение цели, действия,
 approval, effects, verification, процессов, состояния browser/bridge, STOP и финала.
-По честному отображению Run остаются серверные части: plan-cancel settlement и
-проброс desktop_stopped/unconfirmed до UI (seam Execution), active_generation в
-`/ui/api/state`, effects/verification/outcome (K-7) — клиентский срез их не закрывает.
+По честному отображению Run остаются серверные части: plan-cancel settlement,
+active_generation в `/ui/api/state`, effects/verification/outcome (K-7) и
+локальные Desktop-процессы вне bridge scope (их cleanup не входит в
+`run_stop` settlement) — этот срез их не закрывает.
 
 **Владение.** Владелец — Interaction. Удаление runtime-концептов Act/Auto затрагивает ядро:
 исполнитель seam — Execution, контрактный ревьюер — Execution/TD.

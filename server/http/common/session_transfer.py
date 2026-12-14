@@ -217,6 +217,10 @@ def _parse_imported_session(
         # Auto state carries a root_path and approval record for a run
         # that does not exist in this deployment.
         _note("auto_states_cleared")
+    if raw.get("run_stop") is not None:
+        # A host-stop settlement describes processes on the exporting
+        # host; it is not a fact about this deployment.
+        _note("run_stops_cleared")
     return PersistedSession(
         session_id=session_id,
         principal_id=principal_id,
@@ -234,6 +238,7 @@ def _parse_imported_session(
         active_plan=active_plan,
         active_task=None,
         auto_state=None,
+        run_stop=None,
     )
 
 
@@ -297,5 +302,6 @@ def _serialize_persisted_session(
         "auto_state": (
             normalize_auto_state_fn(session.auto_state) if session.auto_state is not None else None
         ),
+        "run_stop": dict(session.run_stop) if session.run_stop is not None else None,
     }
     return payload
