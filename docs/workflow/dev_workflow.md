@@ -70,8 +70,12 @@
    нового HEAD. GitHub auto-merge и встроенную merge queue GitHub не включать. Если
    branch protection отвергает прямой push, `origin/main` изменился или есть blocker —
    **STOP**, сообщить владельцу, не выполнять обходов.
-8. Подтвердить свой merge по двум признакам: точный PR HEAD является предком `origin/main`
-   (`git merge-base --is-ancestor <pr-head> origin/main`) и на GitHub у PR статус `merged`.
+8. Подтвердить свой merge в этой последовательности: сначала статус `merged` на GitHub, затем
+   `git fetch origin` и проверка, что точный PR HEAD является предком свежего `origin/main`
+   (`git merge-base --is-ancestor <pr-head> origin/main`). Fetch здесь обязателен: последний
+   обязательный fetch стоит перед push, поэтому локальный `origin/main` может быть устаревшим,
+   особенно при проверке из другого checkout или после возобновления сессии, и ancestry на
+   старом ref даёт ложный STOP.
    Равенство `git ls-remote origin refs/heads/main` и точного PR HEAD — частный случай, верный
    только сразу после своего push: если после него влит свой PR другой разработчик, `main`
    уходит вперёд, и это не провал merge автора первого PR. `closed` без `merged`, расхождение
