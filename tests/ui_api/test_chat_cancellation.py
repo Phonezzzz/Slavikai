@@ -13,6 +13,11 @@ from llm.local_http_brain import LocalHttpBrain
 from llm.stream_model import Done, TextDelta
 from llm.types import ModelConfig
 from server.agent_provider import AgentScope
+from server.http.common.chat_cancellation import (
+    ChatCancellationMismatch,
+    ChatCancellationRegistry,
+    ChatCancellationResult,
+)
 
 from .fakes import *
 
@@ -272,6 +277,223 @@ def test_custom_provider_cancel_releases_worker_and_reuses_session(monkeypatch, 
             assert upstream.active == 0
             assert all(resolver.closed for resolver in upstream.resolvers)
             assert all(response.closed for response in upstream.responses)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_registry_cancel_cas_on_expected_stream_id() -> None:
+    # DOT P2 (#375): Stop from a restored tab must name the
+    # generation it showed; a changed generation is never the one
+    # stopped. Table: live mismatch / live match / retained repeat
+    # match / retained mismatch / no-id legacy.
+    async def run() -> None:
+        registry = ChatCancellationRegistry()
+        first = await registry.start(session_id="s", stream_id="stream-1")
+        await registry.finish(first)
+        second = await registry.start(session_id="s", stream_id="stream-2")
+
+        # Live mismatch: nothing cancelled, snapshot names stream-2.
+        mismatch = await registry.request_cancel("s", expected_stream_id="stream-1")
+        assert isinstance(mismatch, ChatCancellationMismatch)
+        assert mismatch.active_generation == {
+            "stream_id": "stream-2",
+            "cancelling": False,
+        }
+        assert not second.token.is_set()
+
+        # Live match cancels exactly that generation.
+        matched = await registry.request_cancel("s", expected_stream_id="stream-2")
+        assert isinstance(matched, ChatCancellationResult)
+        assert matched.generation is second
+        assert second.token.is_set()
+        await registry.finish(second)
+
+        # Retained repeat with the same id is the idempotent answer.
+        repeat = await registry.request_cancel("s", expected_stream_id="stream-2")
+        assert isinstance(repeat, ChatCancellationResult)
+        assert repeat.generation is second
+
+        # Mismatch against the retained generation replays nothing.
+        stale = await registry.request_cancel("s", expected_stream_id="stream-1")
+        assert isinstance(stale, ChatCancellationMismatch)
+        assert stale.active_generation is None
+
+        # No id keeps the legacy unconditional/retained behaviour.
+        legacy = await registry.request_cancel("s")
+        assert isinstance(legacy, ChatCancellationResult)
+        assert legacy.generation is second
+
+        # Named generation with nothing live or retained: mismatch,
+        # not None -- the handler must not fall into the decision
+        # branch and cancel something else.
+        empty = ChatCancellationRegistry()
+        named = await empty.request_cancel("s", expected_stream_id="stream-1")
+        assert isinstance(named, ChatCancellationMismatch)
+        assert named.active_generation is None
+        assert await empty.request_cancel("s") is None
+
+    asyncio.run(run())
+
+
+def test_chat_cancel_expected_stream_id_binds_the_stop() -> None:
+    # Handler contract: mismatch is a typed 200 (cancelled:false +
+    # reason_code + active_generation snapshot), the live
+    # generation keeps running, no run_stop fact is recorded;
+    # match cancels; retained repeat match is idempotent;
+    # retained mismatch records/overwrites nothing; no-id repeat
+    # keeps the legacy retained answer.
+    async def run() -> None:
+        agent = _CancellableStreamingAgent()
+        client = await _create_client(agent)
+        try:
+            session_id, send_task = await _start_cancellable_send(client, agent)
+            headers = {"X-Slavik-Session": session_id}
+            state = await client.get("/ui/api/state", headers=headers)
+            active = (await state.json())["active_generation"]
+            stream_id = active["stream_id"]
+            hub = client.server.app["ui_hub"]
+
+            mismatch_response = await client.post(
+                "/ui/api/chat/cancel",
+                headers=headers,
+                json={"expected_stream_id": "stale-stream"},
+            )
+            assert mismatch_response.status == 200
+            mismatch = await mismatch_response.json()
+            assert mismatch["cancelled"] is False
+            assert mismatch["reason_code"] == "generation_mismatch"
+            assert mismatch["expected_stream_id"] == "stale-stream"
+            assert mismatch["stream_id"] is None
+            assert mismatch["active_generation"] == {
+                "stream_id": stream_id,
+                "cancelling": False,
+            }
+            assert "run_stop" not in mismatch
+            # The live generation was not stopped and no fact landed.
+            assert not send_task.done()
+            state = await client.get("/ui/api/state", headers=headers)
+            state_payload = await state.json()
+            assert state_payload["active_generation"]["cancelling"] is False
+            assert state_payload["run_stop"] is None
+
+            match_response = await client.post(
+                "/ui/api/chat/cancel",
+                headers=headers,
+                json={"expected_stream_id": stream_id},
+            )
+            assert match_response.status == 200
+            match = await match_response.json()
+            assert match["cancelled"] is True
+            assert match["stream_id"] == stream_id
+            send_response = await asyncio.wait_for(send_task, timeout=2)
+            assert send_response.status == 200
+            run_stop_before = (await hub.get_session_workflow(session_id))["run_stop"]
+
+            repeat_response = await client.post(
+                "/ui/api/chat/cancel",
+                headers=headers,
+                json={"expected_stream_id": stream_id},
+            )
+            assert repeat_response.status == 200
+            repeat = await repeat_response.json()
+            assert repeat["cancelled"] is True
+            assert repeat["stream_id"] == stream_id
+
+            stale_response = await client.post(
+                "/ui/api/chat/cancel",
+                headers=headers,
+                json={"expected_stream_id": "stale-stream"},
+            )
+            assert stale_response.status == 200
+            stale = await stale_response.json()
+            assert stale["cancelled"] is False
+            assert stale["reason_code"] == "generation_mismatch"
+            assert stale["active_generation"] is None
+            assert "run_stop" not in stale
+            # The retained settlement fact is untouched.
+            assert (await hub.get_session_workflow(session_id))["run_stop"] == run_stop_before
+
+            legacy_response = await _cancel_generation(client, session_id)
+            assert legacy_response.status == 200
+            assert (await legacy_response.json())["cancelled"] is True
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_chat_cancel_mismatch_never_reaches_decision_branch() -> None:
+    # A named-but-gone generation must not reject a pending
+    # decision the user never saw; the unnamed legacy cancel keeps
+    # the decision branch exactly as before.
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            status = await client.get("/ui/api/status")
+            session_id = (await status.json())["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            hub = client.server.app["ui_hub"]
+            await hub.set_session_decision(
+                session_id,
+                {
+                    "id": "pending",
+                    "status": "pending",
+                    "blocking": True,
+                    "context": {
+                        "source_endpoint": "chat.tool_continue",
+                        "resume_payload": {"continuation_id": "test"},
+                    },
+                },
+            )
+            mismatch_response = await client.post(
+                "/ui/api/chat/cancel",
+                headers=headers,
+                json={"expected_stream_id": "stale-stream"},
+            )
+            assert mismatch_response.status == 200
+            mismatch = await mismatch_response.json()
+            assert mismatch["cancelled"] is False
+            assert mismatch["reason_code"] == "generation_mismatch"
+            assert mismatch["active_generation"] is None
+            decision = await hub.get_session_decision(session_id)
+            assert decision is not None and decision["status"] == "pending"
+
+            legacy_response = await client.post("/ui/api/chat/cancel", headers=headers)
+            assert legacy_response.status == 200
+            assert (await legacy_response.json())["cancelled"] is True
+            decision = await hub.get_session_decision(session_id)
+            assert decision is not None and decision["status"] == "rejected"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_chat_cancel_unreadable_expected_stream_id_refuses() -> None:
+    # Fail-closed body parsing: a present but unreadable binding
+    # never degrades to an unconditional cancel of the live
+    # generation.
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            status = await client.get("/ui/api/status")
+            session_id = (await status.json())["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            registry = client.server.app["chat_cancellation_registry"]
+            generation = await registry.start(session_id=session_id, stream_id="stream-live")
+            for kwargs in (
+                {"json": {"expected_stream_id": 42}},
+                {"json": {"expected_stream_id": "  "}},
+                {"json": {"expected_stream_id": None}},
+                {"data": "not-json", "headers": {**headers, "Content-Type": "application/json"}},
+            ):
+                kwargs.setdefault("headers", headers)
+                response = await client.post("/ui/api/chat/cancel", **kwargs)
+                assert response.status == 400
+                assert not generation.token.is_set()
+            await registry.finish(generation)
         finally:
             await client.close()
 

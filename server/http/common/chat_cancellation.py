@@ -55,6 +55,22 @@ class ChatCancellationResult:
     close_errors: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ChatCancellationMismatch:
+    """Expected-generation CAS refusal: nothing was cancelled.
+
+    The caller named the generation it saw (``expected_stream_id``)
+    and the registry holds a different one (or none): the token of
+    the live generation is untouched, no retained result is
+    replayed, and ``active_generation`` is the snapshot fact
+    (``{"stream_id", "cancelling"}`` or None) read under the same
+    lock, so the caller can refresh what it shows instead of
+    stopping a generation the user never saw.
+    """
+
+    active_generation: dict[str, object] | None
+
+
 class ChatGenerationAlreadyActive(RuntimeError):
     pass
 
@@ -93,7 +109,26 @@ class ChatCancellationRegistry:
             self._cancelled.pop(session_id, None)
         return generation
 
-    async def request_cancel(self, session_id: str) -> ChatCancellationResult | None:
+    async def request_cancel(
+        self,
+        session_id: str,
+        expected_stream_id: str | None = None,
+    ) -> ChatCancellationResult | ChatCancellationMismatch | None:
+        """Cancel the session generation, optionally CAS-bound.
+
+        ``expected_stream_id`` is the generation the caller saw:
+        the comparison and the token set happen under the same
+        lock, so a generation that changed between the UI snapshot
+        and this request is never the one stopped. A mismatch
+        cancels nothing -- neither the live generation nor a
+        retained cancelled one is replayed -- and answers the
+        current snapshot for a UI refresh. ``None`` keeps the
+        legacy unconditional behaviour for callers that name no
+        generation (older clients, a send whose stream was not
+        observed yet, and server-side teardown such as a mode
+        switch or a dropped decision request, where stopping
+        whatever runs is the intent).
+        """
         async with self._lock:
             generation = self._active.get(session_id)
             if generation is None or generation.finished.is_set():
@@ -102,10 +137,24 @@ class ChatCancellationRegistry:
                 # result (the handler still waits for ``finished``
                 # settlement) instead of 409. No generation was ever
                 # cancelled for this session -> None, as before.
+                # A named generation that is neither live nor the
+                # retained cancelled one is a mismatch, not a
+                # replay of somebody else's stop.
                 retained = self._cancelled.get(session_id)
+                if expected_stream_id is not None and (
+                    retained is None or retained.stream_id != expected_stream_id
+                ):
+                    return ChatCancellationMismatch(active_generation=None)
                 if retained is None:
                     return None
                 return ChatCancellationResult(generation=retained, close_errors=())
+            if expected_stream_id is not None and generation.stream_id != expected_stream_id:
+                return ChatCancellationMismatch(
+                    active_generation={
+                        "stream_id": generation.stream_id,
+                        "cancelling": generation.token.is_set(),
+                    }
+                )
             generation.token.set()
             self._cancelled[session_id] = generation
             while len(self._cancelled) > _MAX_RETAINED_CANCELLED:

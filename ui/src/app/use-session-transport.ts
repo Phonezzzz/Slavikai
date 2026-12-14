@@ -568,6 +568,58 @@ export function useSessionTransport({
       snapshotAdoptedStreamIdRef.current = null;
     }
   };
+  // Cancel-mismatch snapshot: the server refused to stop the
+  // generation this tab showed because it no longer holds it, and
+  // answered with the generation it does hold. Unlike a resync
+  // snapshot this fact is the direct answer to our request, so it
+  // replaces the shown generation outright: the shown stream is
+  // closed here (its late events must not resurrect it), the
+  // answered generation is adopted as current exactly like a
+  // snapshot adopt, and Stop then names the generation now on
+  // screen. An explicit none clears the derived Stop fact. The
+  // answer carries no run_stop, so no host-stop warning is raised
+  // or cleared by it directly; observing a truly newer stream
+  // supersedes an older warning by the usual stream rules.
+  const applyCancelMismatchSnapshot = (
+    fact: { kind: 'active'; streamId: string; cancelling: boolean }
+      | { kind: 'none' },
+    shownStreamId: string | null,
+  ) => {
+    if (shownStreamId !== null
+      && (fact.kind === 'none' || fact.streamId !== shownStreamId)) {
+      closedStreamIdsRef.current = rememberClosedStream(
+        closedStreamIdsRef.current,
+        shownStreamId,
+      );
+      if (snapshotAdoptedStreamIdRef.current === shownStreamId) {
+        snapshotAdoptedStreamIdRef.current = null;
+      }
+    }
+    if (fact.kind === 'none'
+      || closedStreamIdsRef.current.includes(fact.streamId)) {
+      // No live generation, or the answered one already terminated
+      // here: never resurrect a closed stream as current.
+      activeGenerationRef.current = null;
+      setActiveGeneration(null);
+      if (shownStreamId !== null
+        && currentStreamIdRef.current === shownStreamId) {
+        currentStreamIdRef.current = null;
+        setChatStreamingState(null);
+      }
+      return;
+    }
+    const next = { streamId: fact.streamId, cancelling: fact.cancelling };
+    activeGenerationRef.current = next;
+    setActiveGeneration(next);
+    observeStreamId(fact.streamId);
+    currentStreamIdRef.current = fact.streamId;
+    snapshotAdoptedStreamIdRef.current = fact.streamId;
+    setChatStreamingState((prev) => (
+      prev && prev.streamId === fact.streamId
+        ? prev
+        : { streamId: fact.streamId, content: '' }
+    ));
+  };
   // Ownership counters for deferred completions. A cancel response may
   // only mutate local UI while it still owns it: same conversation
   // (no switch, not even away and back), no newer send from this tab,
@@ -1668,7 +1720,12 @@ export function useSessionTransport({
     // Bind the request to the restored generation even when this
     // tab has no current stream for it (snapshot adopt after a
     // resync closed the local stream): the answer must name that
-    // stream, never a newer one.
+    // stream, never a newer one. The id travels with the request
+    // as expected_stream_id and the server CAS-checks it under
+    // its lock, so a generation that changed after this tab's
+    // snapshot is not the one stopped; the mismatch answer
+    // refreshes the snapshot instead. Only a send whose stream
+    // was not observed yet names nothing (legacy unnamed cancel).
     const cancelStreamId = currentStreamIdRef.current
       ?? activeGenerationRef.current?.streamId
       ?? null;
@@ -1722,7 +1779,13 @@ export function useSessionTransport({
         method: 'POST',
         headers: {
           [sessionHeader]: cancelSessionId,
+          ...(cancelStreamId !== null
+            ? { 'Content-Type': 'application/json' }
+            : {}),
         },
+        ...(cancelStreamId !== null
+          ? { body: JSON.stringify({ expected_stream_id: cancelStreamId }) }
+          : {}),
       });
       const responsePayload: unknown = await response.json();
       if (!response.ok) {
@@ -1738,6 +1801,23 @@ export function useSessionTransport({
       }
       const outcome = parseChatCancelOutcome(responsePayload);
       if (!cancelStillCurrent(outcome.sessionId, outcome.streamId)) {
+        return false;
+      }
+      if (outcome.kind === 'mismatch') {
+        // Nothing was cancelled: the shown generation is gone and
+        // the server answered with the one it actually holds.
+        // Refresh the snapshot/Stop from that fact; no host-stop
+        // warning is invented (the answer claims nothing about
+        // host processes). A repeat Stop now names the generation
+        // on screen.
+        applyCancelMismatchSnapshot(outcome.activeGeneration, cancelStreamId);
+        interruptRunningTools();
+        setSending(false);
+        onStatusMessage(
+          outcome.activeGeneration.kind === 'active'
+            ? 'Показанная генерация уже сменилась; новая не остановлена.'
+            : 'Показанная генерация уже завершилась.',
+        );
         return false;
       }
       if (outcome.kind !== 'confirmed') {

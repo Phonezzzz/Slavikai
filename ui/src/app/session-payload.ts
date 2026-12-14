@@ -259,6 +259,16 @@ export type ChatCancelOutcome =
   | {
     kind: 'unconfirmed'; sessionId: string | null;
     streamId: string | null; hostStop: HostStopState;
+  }
+  | {
+    // The generation on screen was not the server's generation:
+    // nothing was cancelled. activeGeneration is the server's
+    // current snapshot fact for refreshing what is shown; the
+    // answer carries no run_stop, so it claims nothing about
+    // host processes and must not raise or clear a warning.
+    kind: 'mismatch'; sessionId: string | null;
+    streamId: string | null; hostStop: HostStopState;
+    activeGeneration: Extract<ActiveGenerationFact, { kind: 'active' | 'none' }>;
   };
 
 // Only an explicit `cancelled: true` confirms the stop. HTTP success with
@@ -273,6 +283,7 @@ export const parseChatCancelOutcome = (payload: unknown): ChatCancelOutcome => {
     ? (payload as {
       cancelled?: unknown; session_id?: unknown;
       stream_id?: unknown; run_stop?: unknown;
+      reason_code?: unknown; active_generation?: unknown;
     })
     : {};
   const sessionId = typeof body.session_id === 'string' && body.session_id.trim()
@@ -282,9 +293,22 @@ export const parseChatCancelOutcome = (payload: unknown): ChatCancelOutcome => {
     ? body.stream_id.trim()
     : null;
   const hostStop = classifyHostStop(body.run_stop);
-  return body.cancelled === true
-    ? { kind: 'confirmed', sessionId, streamId, hostStop }
-    : { kind: 'unconfirmed', sessionId, streamId, hostStop };
+  if (body.cancelled === true) {
+    return { kind: 'confirmed', sessionId, streamId, hostStop };
+  }
+  // A mismatch is only as good as its snapshot: a generation_mismatch
+  // answer whose active_generation is absent/unreadable claims
+  // nothing refreshable and stays unconfirmed, never an invented
+  // idle or an invented live generation.
+  if (body.cancelled === false && body.reason_code === 'generation_mismatch') {
+    const activeGeneration = parseActiveGeneration(body.active_generation);
+    if (activeGeneration.kind === 'active' || activeGeneration.kind === 'none') {
+      return {
+        kind: 'mismatch', sessionId, streamId, hostStop, activeGeneration,
+      };
+    }
+  }
+  return { kind: 'unconfirmed', sessionId, streamId, hostStop };
 };
 
 export const compactProviderError = (value: string): string => {

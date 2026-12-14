@@ -27,6 +27,7 @@ from server.agent_provider import ScopedAgentProvider
 from server.http.common.auth import _request_principal_id
 from server.http.common.chat_cancellation import (
     ActiveChatGeneration,
+    ChatCancellationMismatch,
     ChatCancellationRegistry,
     ChatGenerationAlreadyActive,
 )
@@ -2058,6 +2059,45 @@ async def _cancel_run_stop(
     return outcome
 
 
+async def _read_expected_stream_id(
+    request: web.Request,
+) -> tuple[str | None, web.Response | None]:
+    """The generation the caller saw, from the optional JSON body.
+
+    Absent body / absent field is the legacy unnamed cancel
+    (older client, or a send whose stream was not observed yet).
+    A present but unreadable ``expected_stream_id`` refuses
+    fail-closed: degrading it to an unconditional cancel would
+    stop whatever generation happens to be live, which is the
+    exact failure the binding exists to prevent.
+    """
+    raw = await request.text()
+    if not raw.strip():
+        return None, None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        return None, error_response(
+            status=400,
+            message="Тело запроса отмены должно быть JSON-объектом.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    if "expected_stream_id" not in payload:
+        return None, None
+    expected = payload["expected_stream_id"]
+    if not isinstance(expected, str) or not expected.strip():
+        return None, error_response(
+            status=400,
+            message="expected_stream_id должен быть непустой строкой.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    return expected.strip(), None
+
+
 async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     resolved_session_id, session_error = await _resolve_ui_session_id_for_principal(
@@ -2068,9 +2108,44 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
         return session_error
     if resolved_session_id is None:
         return _session_forbidden_response()
+    expected_stream_id, body_error = await _read_expected_stream_id(request)
+    if body_error is not None:
+        return body_error
 
     registry: ChatCancellationRegistry = request.app["chat_cancellation_registry"]
-    result = await registry.request_cancel(resolved_session_id)
+    result = await registry.request_cancel(
+        resolved_session_id,
+        expected_stream_id=expected_stream_id,
+    )
+    if isinstance(result, ChatCancellationMismatch):
+        # The generation on screen is not the one the server
+        # holds: nothing was cancelled -- not the live generation,
+        # not a pending decision, and no run_stop fact is recorded
+        # or overwritten. The typed answer carries the current
+        # active_generation snapshot so the tab refreshes what it
+        # shows; a repeat Stop then names the generation now on
+        # screen. No run_stop field: this answer claims nothing
+        # about host processes.
+        snapshot = result.active_generation
+        response = json_response(
+            {
+                "session_id": resolved_session_id,
+                "stream_id": None,
+                "expected_stream_id": expected_stream_id,
+                "cancelled": False,
+                "reason_code": "generation_mismatch",
+                "active_generation": (
+                    {
+                        "stream_id": str(snapshot["stream_id"]),
+                        "cancelling": bool(snapshot["cancelling"]),
+                    }
+                    if snapshot is not None
+                    else None
+                ),
+            }
+        )
+        response.headers[UI_SESSION_HEADER] = resolved_session_id
+        return response
     if result is None:
         decision = await hub.get_session_decision(resolved_session_id)
         if isinstance(decision, dict) and decision.get("status") == "pending":

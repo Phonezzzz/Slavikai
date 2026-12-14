@@ -111,6 +111,29 @@ describe('honest unknown parsers (E06)', () => {
     expect(parseChatCancelOutcome({ cancelled: false, stream_id: 's1' }).kind).toBe('unconfirmed');
     expect(parseChatCancelOutcome({ stream_id: 's1' }).kind).toBe('unconfirmed');
     expect(parseChatCancelOutcome(null).kind).toBe('unconfirmed');
+    // Generation mismatch (DOT P2 on #375): a typed refusal with
+    // the current snapshot, distinct from an unconfirmed stop.
+    expect(parseChatCancelOutcome({
+      cancelled: false, session_id: 'C', stream_id: null,
+      reason_code: 'generation_mismatch',
+      active_generation: { stream_id: 's2', cancelling: false },
+    })).toEqual({
+      kind: 'mismatch', sessionId: 'C', streamId: null, hostStop: 'absent',
+      activeGeneration: { kind: 'active', streamId: 's2', cancelling: false },
+    });
+    expect(parseChatCancelOutcome({
+      cancelled: false, session_id: 'C', stream_id: null,
+      reason_code: 'generation_mismatch', active_generation: null,
+    })).toMatchObject({ kind: 'mismatch', activeGeneration: { kind: 'none' } });
+    // A mismatch without a readable snapshot claims nothing
+    // refreshable and stays unconfirmed, never invented idle.
+    expect(parseChatCancelOutcome({
+      cancelled: false, reason_code: 'generation_mismatch',
+    }).kind).toBe('unconfirmed');
+    expect(parseChatCancelOutcome({
+      cancelled: false, reason_code: 'generation_mismatch',
+      active_generation: { stream_id: 42 },
+    }).kind).toBe('unconfirmed');
   });
 
   it('classifies the host-stop settlement fail-closed', () => {
@@ -2185,7 +2208,11 @@ describe('unconfirmed host stop display (E06)', () => {
     expect(cancelled).toBe(true);
     expect(t.cancelCalls()).toHaveLength(1);
     expect(t.cancelCalls()[0][1]).toMatchObject({
-      method: 'POST', headers: { 'X-Test': 'C' },
+      method: 'POST',
+      headers: { 'X-Test': 'C', 'Content-Type': 'application/json' },
+      // The request names the shown generation; the server
+      // CAS-checks it instead of stopping whatever is live.
+      body: JSON.stringify({ expected_stream_id: 's2' }),
     });
     expect(t.hook.result.current.generationActive).toBe(false);
     expect(t.hook.result.current.canCancelGeneration).toBe(false);
@@ -2481,6 +2508,83 @@ describe('unconfirmed host stop display (E06)', () => {
       .filter((call: unknown[]) => call[0] === '/ui/api/chat/cancel'))
       .toHaveLength(1);
     expect(hook.result.current.generationActive).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
+  it('cancel mismatch adopts the answered generation; repeat Stop names it (DOT P2)', async () => {
+    const state = stateWith({ stream_id: 's1', cancelling: false });
+    const t = resyncTransport(state, [
+      {
+        cancelled: false, session_id: 'C', stream_id: null,
+        expected_stream_id: 's1', reason_code: 'generation_mismatch',
+        active_generation: { stream_id: 's2', cancelling: false },
+      },
+      {
+        cancelled: true, session_id: 'C', stream_id: 's2',
+        run_stop: { ...settledRunStop, stream_id: 's2' },
+      },
+    ]);
+    t.emitEvent('session.resync_required', {});
+    await waitFor(() => expect(t.hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: false }));
+    // The shown generation s1 is gone server-side and s2 runs
+    // instead: the mismatch answer cancels nothing, refreshes the
+    // snapshot/Stop to s2, and invents no host-stop warning.
+    await act(async () => {
+      expect(await t.hook.result.current.handleCancelChat()).toBe(false);
+    });
+    expect(t.cancelCalls()).toHaveLength(1);
+    expect((t.cancelCalls()[0][1] as { body?: string }).body)
+      .toBe(JSON.stringify({ expected_stream_id: 's1' }));
+    expect(t.hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's2', cancelling: false });
+    expect(t.hook.result.current.chatStreamingState?.streamId).toBe('s2');
+    expect(t.hook.result.current.generationActive).toBe(true);
+    expect(t.hook.result.current.canCancelGeneration).toBe(true);
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    expect(t.onStatusMessage).toHaveBeenLastCalledWith(
+      'Показанная генерация уже сменилась; новая не остановлена.',
+    );
+    // A late delta of the shown-but-gone s1 cannot resurrect it.
+    t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'late' });
+    expect(t.hook.result.current.chatStreamingState?.streamId).toBe('s2');
+    // Repeat Stop is a fresh decision against s2 now on screen.
+    await act(async () => {
+      expect(await t.hook.result.current.handleCancelChat()).toBe(true);
+    });
+    expect(t.cancelCalls()).toHaveLength(2);
+    expect((t.cancelCalls()[1][1] as { body?: string }).body)
+      .toBe(JSON.stringify({ expected_stream_id: 's2' }));
+    expect(t.hook.result.current.generationActive).toBe(false);
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('cancel mismatch with no live generation clears Stop without a warning', async () => {
+    const state = stateWith({ stream_id: 's1', cancelling: false });
+    const t = resyncTransport(state, [{
+      cancelled: false, session_id: 'C', stream_id: null,
+      expected_stream_id: 's1', reason_code: 'generation_mismatch',
+      active_generation: null,
+    }]);
+    t.emitEvent('session.resync_required', {});
+    await waitFor(() => expect(t.hook.result.current.canCancelGeneration).toBe(true));
+    await act(async () => {
+      expect(await t.hook.result.current.handleCancelChat()).toBe(false);
+    });
+    expect(t.hook.result.current.activeGeneration).toBeNull();
+    expect(t.hook.result.current.generationActive).toBe(false);
+    expect(t.hook.result.current.canCancelGeneration).toBe(false);
+    expect(t.hook.result.current.chatStreamingState).toBeNull();
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    expect(t.onStatusMessage).toHaveBeenLastCalledWith(
+      'Показанная генерация уже завершилась.',
+    );
+    // Nothing shown, nothing to stop: repeat is a no-op.
+    await act(async () => {
+      expect(await t.hook.result.current.handleCancelChat()).toBe(false);
+    });
+    expect(t.cancelCalls()).toHaveLength(1);
     vi.unstubAllGlobals();
   });
 
