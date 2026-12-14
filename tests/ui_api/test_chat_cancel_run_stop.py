@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # ruff: noqa: F403,F405
 import asyncio
+import threading
 from pathlib import Path
 
 from core.bridge_effect_recorder import OUTCOME_NO_EFFECT, OUTCOME_UNKNOWN, RecordOutcome
@@ -594,6 +595,104 @@ def test_desktop_approval_continuation_binds_its_generation(tmp_path: Path, monk
             assert agent.bound_run_ids[0] == agent.bound_run_ids[1]
             assert isinstance(agent.bound_run_ids[1], str) and agent.bound_run_ids[1]
             # the sink is gone again after the continuation finished
+            assert agent._generation_run_sink is None
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+class _EchoStopCaller:
+    """Answers a confirmed stop for whatever run id it is asked about."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str | None, str | None]] = []
+
+    async def stop(self, *, principal_id: str | None, run_id: str | None):  # noqa: ANN201
+        self.calls.append((principal_id, run_id))
+        return interpret_stop_result(
+            str(run_id),
+            {
+                "run_id": run_id,
+                "unconfirmed": False,
+                "desktop": {"stopped": True, "unconfirmed": False},
+            },
+        )
+
+
+def test_cancel_running_continuation_stops_its_bound_run(tmp_path: Path, monkeypatch) -> None:
+    # DOT P1: cancelling a currently running approved continuation must
+    # call host.process.stop with the run bound to THAT generation — not
+    # answer cancelled + no_bound_run.
+    monkeypatch.chdir(tmp_path)
+    target = str(tmp_path / "Downloads" / "running.iso")
+    Path(target).parent.mkdir(parents=True, exist_ok=True)
+    Path(target).write_text("sensitive fixture")
+
+    async def run() -> None:
+        agent = _SinkRecordingDesktopAgent(target)
+        caller = _EchoStopCaller()
+        client = await _create_client(agent)
+        try:
+            client.server.app["run_stop_caller"] = caller
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            headers = {"X-Slavik-Session": session_id}
+            await _select_local_model(client, session_id)
+            await client.post("/ui/api/mode", headers=headers, json={"mode": "desktop"})
+            payload = await (
+                await client.post(
+                    "/ui/api/chat/send",
+                    headers=headers,
+                    json={"content": "delete the sensitive file"},
+                )
+            ).json()
+            decision = payload["decision"]
+            assert decision["status"] == "pending"
+
+            # Hold the continuation inside the model call so the cancel
+            # lands while it is genuinely running.
+            gate = threading.Event()
+            entered = threading.Event()
+            original_generate = agent.brain.generate
+
+            def slow_generate(messages, config=None, tools=None):  # noqa: ANN001,ANN202
+                entered.set()
+                gate.wait(10)
+                return original_generate(messages, config, tools)
+
+            monkeypatch.setattr(agent.brain, "generate", slow_generate)
+
+            approve_task = asyncio.create_task(
+                client.post(
+                    "/ui/api/decision/respond",
+                    headers=headers,
+                    json={
+                        "session_id": session_id,
+                        "decision_id": decision["id"],
+                        "choice": "approve_once",
+                    },
+                )
+            )
+            assert await asyncio.to_thread(entered.wait, 3)
+
+            cancel_task = asyncio.create_task(client.post("/ui/api/chat/cancel", headers=headers))
+            asyncio.get_running_loop().call_later(0.3, gate.set)
+
+            cancel_response = await asyncio.wait_for(cancel_task, timeout=10)
+            assert cancel_response.status == 200
+            cancel_payload = await cancel_response.json()
+            assert cancel_payload["cancelled"] is True
+            run_stop = cancel_payload["run_stop"]
+            assert run_stop["attempted"] is True
+            assert run_stop["reason"] != REASON_NO_BOUND_RUN
+            assert run_stop["run_id"] == caller.calls[0][1]
+            assert isinstance(run_stop["run_id"], str) and run_stop["run_id"]
+            # The continuation bound the paused run's identity.
+            assert run_stop["run_id"] == agent.bound_run_ids[1]
+
+            approve_response = await asyncio.wait_for(approve_task, timeout=10)
+            assert approve_response.status == 200
+            assert agent.detach_calls == agent.attach_calls
             assert agent._generation_run_sink is None
         finally:
             await client.close()
