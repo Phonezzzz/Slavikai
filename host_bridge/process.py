@@ -1946,7 +1946,29 @@ class HostProcessService:
         # emitter here; a standalone service uses its own.
         self._effect_emitter = effect_emitter if effect_emitter is not None else EffectEmitter()
         self._run_base = runtime_dir / "host-bridge-proc"
-        self._run_base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Qualify the run base (E03-T11): a pre-planted symlink here
+        # would put run dirs (and the orphan sweep's deletions)
+        # inside a directory the daemon never qualified. Refuse it
+        # instead of following; tighten the mode through the fd.
+        try:
+            self._run_base.mkdir(mode=0o700, parents=True, exist_ok=True)
+            run_base_fd = os.open(
+                self._run_base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
+        except OSError as exc:
+            raise BridgeConfigError(
+                f"process run base is unqualified (symlink or not a directory): "
+                f"{self._run_base}: {exc}"
+            ) from exc
+        try:
+            info = os.fstat(run_base_fd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                raise BridgeConfigError(
+                    f"process run base {self._run_base} is not a directory owned by the daemon UID"
+                )
+            os.fchmod(run_base_fd, 0o700)
+        finally:
+            os.close(run_base_fd)
         # Scope namespace (E03-T06 rework 1): scopes this daemon
         # creates — and the orphan sweep destroys — carry the hash
         # of the socket directory, so a second daemon with another

@@ -8,7 +8,12 @@ import sys
 import threading
 import types
 
-from host_bridge.daemon import BridgeConfigError, HostBridgeDaemon, resolve_socket_path
+from host_bridge.daemon import (
+    BridgeConfigError,
+    HostBridgeDaemon,
+    _qualify_socket_dir,
+    resolve_socket_path,
+)
 from host_bridge.desktop import build_desktop_service
 from host_bridge.fs import HostFsService, load_registry
 from host_bridge.process import build_process_service
@@ -17,6 +22,10 @@ from host_bridge.process import build_process_service
 def main() -> int:
     try:
         socket_path = resolve_socket_path()
+        # Qualify the socket directory before building services
+        # that create state inside it (E03-T11): a symlinked socket
+        # directory is refused, never followed.
+        os.close(_qualify_socket_dir(socket_path.parent))
         # Roots config is read once at startup; changing roots requires
         # a daemon restart (no protocol surface for roots, E03-T04).
         registry = load_registry(env=os.environ, socket_dir=socket_path.parent)
@@ -41,12 +50,16 @@ def main() -> int:
         # start (fail-closed).
         print(f"host-bridge: {exc}", file=sys.stderr)
         return 2
-    daemon = HostBridgeDaemon(
-        socket_path,
-        fs_service=fs_service,
-        process_service=process_service,
-        desktop_service=desktop_service,
-    )
+    try:
+        daemon = HostBridgeDaemon(
+            socket_path,
+            fs_service=fs_service,
+            process_service=process_service,
+            desktop_service=desktop_service,
+        )
+    except BridgeConfigError as exc:
+        print(f"host-bridge: {exc}", file=sys.stderr)
+        return 2
     stop = threading.Event()
 
     def _request_stop(signum: int, frame: types.FrameType | None) -> None:

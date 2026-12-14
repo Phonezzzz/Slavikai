@@ -107,7 +107,13 @@ principal и без маркера — типизированный отказ `
 (определения в каноне нет — границы доступа определяет Owner), OS-level FS isolation самого демона
 (Landlock/seccomp сейчас только на дочерних процессах), подтверждённый STOP на реальном target
 (live). Полная E2E-приёмка Desktop-target — после T10. Offline-проверки по Q4 допустимы
-параллельно.
+параллельно. Срез socket-namespace qualification: socket directory, lock file, process run
+base (`host-bridge-proc`) и bound socket квалифицируются до serving — pre-planted symlink,
+non-regular lock и чужой UID отказываются typed `BridgeConfigError`, а не следуются (раньше
+демон chmod'ил цель симлинка socket-dir в 0700 и служил из неё); режимы — через
+квалифицированный fd, socket bind под umask 0177 без chmod по пути; `bridge.*` отвергают
+неизвестные params typed `invalid_params`, как остальные capabilities. Claim
+`runtime.host_bridge.daemon` v34, по-прежнему partial.
 
 **Пакет.** `docs/refinement/E03-T11.md`.
 

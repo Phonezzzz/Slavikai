@@ -116,6 +116,103 @@ def test_start_refuses_to_replace_regular_file(tmp_path: Path) -> None:
         daemon.start()
 
 
+def test_start_refuses_symlinked_socket_directory(tmp_path: Path) -> None:
+    """E03-T11: a pre-planted symlink at the socket directory is
+    refused, never followed — following it would chmod the target
+    to 0700 and serve the socket/lock from an unqualified directory."""
+    target = tmp_path / "victim-dir"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "slavikai").symlink_to(target, target_is_directory=True)
+    # Refused at construction: the default process service would
+    # otherwise mkdir host-bridge-proc inside the symlink target.
+    with pytest.raises(BridgeConfigError, match="unqualified"):
+        HostBridgeDaemon(runtime / "slavikai" / "host-bridge.sock")
+    # The target was not chmodded and nothing was created in it.
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    assert list(target.iterdir()) == []
+
+
+def test_construction_refuses_symlinked_process_run_base(tmp_path: Path) -> None:
+    """E03-T11: host-bridge-proc inside the socket directory is
+    qualified too — a symlink there would put run dirs (and the
+    orphan sweep's deletions) in an unqualified directory."""
+    target = tmp_path / "victim-proc"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    socket_path.parent.mkdir(parents=True)
+    (socket_path.parent / "host-bridge-proc").symlink_to(target, target_is_directory=True)
+    with pytest.raises(BridgeConfigError, match="run base is unqualified"):
+        HostBridgeDaemon(socket_path)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    assert list(target.iterdir()) == []
+
+
+def test_start_refuses_symlinked_lock_file(tmp_path: Path) -> None:
+    """E03-T11: a symlinked lock file is refused instead of flocking
+    (and mode-tightening) its target."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("important", encoding="utf-8")
+    os.chmod(victim, 0o644)
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    socket_path.parent.mkdir(parents=True)
+    (socket_path.parent / "host-bridge.lock").symlink_to(victim)
+    daemon = HostBridgeDaemon(socket_path)
+    with pytest.raises(BridgeConfigError, match="lock file"):
+        daemon.start()
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+    assert victim.read_text(encoding="utf-8") == "important"
+    assert not socket_path.exists()
+
+
+def test_start_refuses_fifo_lock_file(tmp_path: Path) -> None:
+    """E03-T11: a FIFO lock file is refused by fstat, without the
+    open blocking on a writer."""
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    socket_path.parent.mkdir(parents=True)
+    os.mkfifo(socket_path.parent / "host-bridge.lock")
+    daemon = HostBridgeDaemon(socket_path)
+    with pytest.raises(BridgeConfigError, match="not a regular file"):
+        daemon.start()
+    assert not socket_path.exists()
+
+
+def test_start_tightens_existing_dir_and_lock_modes(tmp_path: Path) -> None:
+    """E03-T11: a pre-existing socket directory / lock file owned by
+    the daemon UID is reused, with modes tightened through the
+    qualified fds (0700 / 0600)."""
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    socket_path.parent.mkdir(parents=True)
+    os.chmod(socket_path.parent, 0o777)
+    lock_path = socket_path.parent / "host-bridge.lock"
+    lock_path.write_text("", encoding="utf-8")
+    os.chmod(lock_path, 0o644)
+    daemon = HostBridgeDaemon(socket_path)
+    thread = _start_daemon(daemon)
+    try:
+        assert client.ping(socket_path) == {"pong": True}
+        assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(socket_path.lstat().st_mode) == 0o600
+    finally:
+        daemon.shutdown()
+        thread.join(timeout=2.0)
+
+
+@pytest.mark.parametrize("capability", ["bridge.ping", "bridge.version", "bridge.capabilities"])
+def test_bridge_capabilities_reject_unknown_params(bridge: Path, capability: str) -> None:
+    """E03-T11: bridge.* take no params — unknown fields are a typed
+    invalid_params rejection (like every other capability), never
+    silently ignored as if honoured; the connection stays usable."""
+    with pytest.raises(client.BridgeClientError) as excinfo:
+        client.call(bridge, capability, params={"scope": "all"})
+    assert excinfo.value.code == "invalid_params"
+    assert client.ping(bridge) == {"pong": True}
+
+
 def test_start_replaces_stale_socket_file(tmp_path: Path) -> None:
     socket_path = tmp_path / "slavikai" / "host-bridge.sock"
     socket_path.parent.mkdir(parents=True)

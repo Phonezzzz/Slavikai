@@ -10,7 +10,13 @@ Trust-model points enforced here (ADR-0013):
 - AF_UNIX only, no TCP listener.
 - Socket at ``$XDG_RUNTIME_DIR/slavikai/host-bridge.sock``; the directory
   is mode 0700 and the socket mode 0600, so a world-writable (or
-  group-writable) socket is impossible by construction.
+  group-writable) socket is impossible by construction. The socket
+  directory, the ownership lock file and the bound socket are
+  qualified before serving (E03-T11): a symlinked socket directory
+  or lock file, a non-regular lock file, or an entry owned by
+  another UID is refused instead of followed, and modes are set
+  through the qualified fd (or the bind umask), never by chmod on
+  a path another process could have swapped.
 - No persistent fallback: without ``XDG_RUNTIME_DIR`` the daemon refuses
   to start (fail-closed).
 - Every connection is authenticated with ``SO_PEERCRED`` before any
@@ -50,7 +56,7 @@ from typing import IO, Any, Final
 from host_bridge.desktop import DesktopError, HostDesktopService, build_desktop_service
 from host_bridge.diag import HostDiagService
 from host_bridge.effect import EFFECT_BUILD_FAILED, EFFECT_KINDS, EffectEmitter
-from host_bridge.fs import CancelToken, HostFsService
+from host_bridge.fs import CancelToken, FsError, HostFsService, _check_params
 from host_bridge.process import HostProcessService, ProcessError, build_process_service
 from host_bridge.protocol import (
     BRIDGE_VERSION,
@@ -152,6 +158,80 @@ def read_peer_cred(conn: socket.socket) -> PeerCred:
     return PeerCred(pid=int(values[0]), uid=int(values[1]), gid=int(values[2]))
 
 
+def _qualify_socket_dir(parent: Path) -> int:
+    """Create (if missing) and qualify the socket directory; return its fd.
+
+    The directory is opened ``O_DIRECTORY | O_NOFOLLOW`` and qualified
+    by ``fstat`` (a real directory owned by the daemon UID), and its
+    mode is tightened to 0700 through that fd. A pre-planted symlink
+    is refused instead of followed: following it would chmod the
+    symlink target to 0700 and serve the socket (and the lock, and
+    the run dirs) from a directory the daemon never qualified — the
+    same discipline ``core.browser_lease`` applies to lease files.
+    The caller closes the fd once the lock file is open relative
+    to it.
+    """
+    try:
+        parent.mkdir(parents=True, exist_ok=True, mode=_DIR_MODE)
+    except OSError as exc:
+        raise BridgeConfigError(f"cannot create socket directory {parent}: {exc}") from exc
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise BridgeConfigError(
+            f"socket directory is unqualified (symlink or not a directory): {parent}: {exc}"
+        ) from exc
+    try:
+        info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise BridgeConfigError(
+                f"socket directory {parent} is not a directory owned by the daemon UID"
+            )
+        os.fchmod(dir_fd, _DIR_MODE)
+    except BridgeConfigError:
+        os.close(dir_fd)
+        raise
+    except OSError as exc:
+        os.close(dir_fd)
+        raise BridgeConfigError(f"cannot qualify socket directory {parent}: {exc}") from exc
+    return dir_fd
+
+
+def _open_lock_file(dir_fd: int, lock_path: Path) -> IO[Any]:
+    """Open and qualify the ownership lock file relative to the socket dir.
+
+    ``O_NOFOLLOW | O_NONBLOCK`` relative to the qualified directory
+    fd: a symlinked lock file is refused instead of flocking (and
+    mode-tightening) its target, and a FIFO opens without blocking
+    so ``fstat`` can refuse it. The file must be regular and owned
+    by the daemon UID; its mode is tightened to 0600 through the
+    fd. The caller takes the flock on the returned file.
+    """
+    try:
+        lock_fd = os.open(
+            lock_path.name,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+    except OSError as exc:
+        raise BridgeConfigError(f"cannot open daemon lock file {lock_path}: {exc}") from exc
+    try:
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise BridgeConfigError(
+                f"daemon lock file {lock_path} is not a regular file owned by the daemon UID"
+            )
+        os.fchmod(lock_fd, _SOCKET_MODE)
+    except BridgeConfigError:
+        os.close(lock_fd)
+        raise
+    except OSError as exc:
+        os.close(lock_fd)
+        raise BridgeConfigError(f"cannot qualify daemon lock file {lock_path}: {exc}") from exc
+    return os.fdopen(lock_fd, "w")
+
+
 class HostBridgeDaemon:
     """AF_UNIX daemon serving bridge.* lifecycle + host.fs.* capabilities."""
 
@@ -170,6 +250,13 @@ class HostBridgeDaemon:
         capability_deadlines: Mapping[str, float] | None = None,
     ) -> None:
         self._socket_path = socket_path
+        # Qualify the socket directory before building any service
+        # that creates state inside it (E03-T11): the default
+        # process service mkdirs host-bridge-proc under it in its
+        # constructor, so a symlinked socket directory must be
+        # refused here, not only in start(). start() re-qualifies
+        # (the directory could have been swapped in between).
+        os.close(_qualify_socket_dir(socket_path.parent))
         self._expected_uid = os.getuid() if expected_uid is None else expected_uid
         self._peer_cred_fn = read_peer_cred if peer_cred_fn is None else peer_cred_fn
         self._request_timeout_s = request_timeout_s
@@ -261,13 +348,11 @@ class HostBridgeDaemon:
         # daemon never re-uses a (boot_id, seq) pair.
         self._effect_emitter.note_started()
         parent = self._socket_path.parent
-        try:
-            parent.mkdir(parents=True, exist_ok=True, mode=_DIR_MODE)
-        except OSError as exc:
-            raise BridgeConfigError(f"cannot create socket directory {parent}: {exc}") from exc
-        if not parent.is_dir():
-            raise BridgeConfigError(f"socket directory is not a directory: {parent}")
-        os.chmod(parent, _DIR_MODE)
+        # Qualify the socket directory before anything is created
+        # in it (E03-T11): O_NOFOLLOW + fstat owner check + fchmod
+        # through the fd — a pre-planted symlink is refused, never
+        # followed and chmodded at its target.
+        dir_fd = _qualify_socket_dir(parent)
         # Exclusive ownership (E03-T06, approval condition 1):
         # flock on a lock file in the same directory as the socket,
         # held until shutdown. LOCK_NB fails immediately when
@@ -281,10 +366,9 @@ class HostBridgeDaemon:
         # inode.
         lock_path = parent / "host-bridge.lock"
         try:
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        except OSError as exc:
-            raise BridgeConfigError(f"cannot open daemon lock file {lock_path}: {exc}") from exc
-        lock_file = os.fdopen(lock_fd, "w")
+            lock_file = _open_lock_file(dir_fd, lock_path)
+        finally:
+            os.close(dir_fd)
         try:
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
@@ -296,10 +380,14 @@ class HostBridgeDaemon:
         listener: socket.socket | None = None
         try:
             if self._socket_path.exists() or self._socket_path.is_symlink():
-                mode = self._socket_path.lstat().st_mode
-                if not stat.S_ISSOCK(mode):
+                existing = self._socket_path.lstat()
+                if not stat.S_ISSOCK(existing.st_mode):
                     raise BridgeConfigError(
                         f"refusing to replace non-socket file: {self._socket_path}"
+                    )
+                if existing.st_uid != os.getuid():
+                    raise BridgeConfigError(
+                        f"refusing to replace socket owned by another UID: {self._socket_path}"
                     )
                 if _socket_has_live_listener(self._socket_path):
                     raise BridgeConfigError(
@@ -307,13 +395,25 @@ class HostBridgeDaemon:
                     )
                 self._socket_path.unlink(missing_ok=True)
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            old_umask = os.umask(0o077)
+            # Bind under umask 0177 so the socket file is created
+            # mode 0600 directly: no chmod by path afterwards, which
+            # would follow a symlink swapped in between bind and
+            # chmod and tighten the target instead of the socket.
+            old_umask = os.umask(0o177)
             try:
                 listener.bind(str(self._socket_path))
             finally:
                 os.umask(old_umask)
-            os.chmod(self._socket_path, _SOCKET_MODE)
-            bound = self._socket_path.stat()
+            bound = self._socket_path.lstat()
+            if (
+                not stat.S_ISSOCK(bound.st_mode)
+                or bound.st_uid != os.getuid()
+                or stat.S_IMODE(bound.st_mode) != _SOCKET_MODE
+            ):
+                raise BridgeConfigError(
+                    f"bound socket {self._socket_path} is unqualified "
+                    f"(mode {oct(stat.S_IMODE(bound.st_mode))}, uid {bound.st_uid})"
+                )
             self._socket_identity = (bound.st_dev, bound.st_ino)
             listener.listen(16)
             listener.settimeout(_ACCEPT_TIMEOUT_S)
@@ -322,7 +422,7 @@ class HostBridgeDaemon:
             # path must still be the one this daemon just bound —
             # if another process replaced it between bind and
             # listen, serving would hand out the wrong socket.
-            current = self._socket_path.stat()
+            current = self._socket_path.lstat()
             if (current.st_dev, current.st_ino) != self._socket_identity:
                 raise BridgeConfigError(f"socket {self._socket_path} was replaced during startup")
             # Orphan sweep (E03-T06): kill scopes and run dirs left
@@ -386,7 +486,7 @@ class HostBridgeDaemon:
         self._socket_identity = None
         if identity is not None:
             try:
-                current = self._socket_path.stat()
+                current = self._socket_path.lstat()
             except FileNotFoundError:
                 current = None
             # Unlink only the socket this instance created; if the path now
@@ -943,6 +1043,19 @@ class HostBridgeDaemon:
         return result
 
     def _dispatch(self, request: BridgeRequest, token: CancelToken) -> dict[str, object]:
+        # The bridge.* capabilities take no params (E03-T11): every
+        # other capability rejects unknown params fields through
+        # _check_params, and these three silently ignored them — a
+        # smuggled field (e.g. a scope marker meant for another
+        # capability) must be a deterministic typed rejection, not
+        # a successful answer that looks like it was honoured.
+        if request.capability in (CAPABILITY_PING, CAPABILITY_VERSION, CAPABILITY_CAPABILITIES):
+            try:
+                _check_params(request.params, frozenset())
+            except FsError as exc:
+                raise BridgeProtocolError(
+                    exc.code, str(exc), request_id=request.request_id
+                ) from exc
         if request.capability == CAPABILITY_PING:
             return {"pong": True}
         if request.capability == CAPABILITY_VERSION:
