@@ -930,7 +930,9 @@ class AgentToolsMixin:
         self.runtime_auto_state = dict(auto_state) if isinstance(auto_state, dict) else None
         self.runtime_plan_guard_enabled = bool(enforce_plan_guard)
 
-    def apply_runtime_workspace_root(self, workspace_root: str | None) -> None:
+    def apply_runtime_workspace_root(self, workspace_root: str | Path | None) -> None:
+        if isinstance(workspace_root, Path):
+            workspace_root = str(workspace_root)
         if not isinstance(workspace_root, str) or not workspace_root.strip():
             self.runtime_workspace_root = None
             return
@@ -1206,12 +1208,15 @@ class AgentToolsMixin:
         return diffs
 
     def _diff_workspace_root(self) -> Path:
-        runtime_root = getattr(self, "runtime_workspace_root", None)
-        if isinstance(runtime_root, str) and runtime_root.strip():
-            return Path(runtime_root)
-        fallback_root = getattr(self, "fallback_workspace_root", None)
-        if isinstance(fallback_root, Path):
-            return fallback_root
+        # Both roots accept Path or str: runtime_workspace_root is
+        # declared str, fallback_workspace_root is a Path, and
+        # callers/fakes assign either shape to either attribute.
+        for attr in ("runtime_workspace_root", "fallback_workspace_root"):
+            root = getattr(self, attr, None)
+            if isinstance(root, Path):
+                return root
+            if isinstance(root, str) and root.strip():
+                return Path(root)
         return _workspace_root()
 
     def _normalize_workspace_path(self, raw_path: str) -> Path | None:

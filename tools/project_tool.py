@@ -46,9 +46,16 @@ def handle_project_request(
     # principals root + principals vectors DB). Defaults keep the
     # legacy owner paths for direct/local callers only.
     root = (workspace_root or SANDBOX_ROOT).resolve()
+    # A new principal's workspace/vectors dirs may not exist yet;
+    # create them here instead of failing sqlite open / index walk.
+    if not root.exists():
+        root.mkdir(parents=True, exist_ok=True)
+    db_path = Path(vectors_db_path) if vectors_db_path is not None else Path("memory/vectors.db")
+    if not db_path.parent.exists():
+        db_path.parent.mkdir(parents=True, exist_ok=True)
     embeddings = load_ui_embeddings_settings()
     index = VectorIndex(
-        str(vectors_db_path) if vectors_db_path is not None else "memory/vectors.db",
+        str(db_path),
         provider=embeddings.provider,
         local_model=embeddings.local_model,
         openai_model=embeddings.openai_model,

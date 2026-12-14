@@ -995,3 +995,104 @@ def test_member_session_model_error_is_sanitized(monkeypatch, tmp_path) -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_workspace_owned_root_candidate_uses_owner_principal(monkeypatch, tmp_path) -> None:
+    """Regression: _resolve_owned_root_candidate resolves
+    _owner_principal_id from server.http.common.auth (no NameError)
+    and binds a member candidate to the member root, not legacy."""
+    from types import SimpleNamespace
+
+    from server.http.handlers import workspace as workspace_handlers
+
+    legacy_root = _legacy_sandbox(monkeypatch, tmp_path)
+    member_root = _member_root(legacy_root)
+    member_root.mkdir(parents=True)
+    monkeypatch.setattr(
+        workspace_handlers,
+        "_agent_scope",
+        lambda request, session_id: SimpleNamespace(
+            principal_id=principal_id_for_email("member@example.com")
+        ),
+    )
+    request = SimpleNamespace(
+        app={
+            "auth_config": HttpAuthConfig(
+                api_token="",
+                allow_unauth_local=False,
+                browser_auth_mode="cloudflare",
+                owner_email="owner@example.com",
+            )
+        }
+    )
+
+    candidate = workspace_handlers._resolve_owned_root_candidate(
+        request, "session-1", str(member_root), policy_profile="sandbox"
+    )
+    assert candidate == member_root.resolve()
+    with pytest.raises(ValueError):
+        workspace_handlers._resolve_owned_root_candidate(
+            request, "session-1", str(legacy_root), policy_profile="sandbox"
+        )
+
+
+def test_diff_workspace_root_accepts_path_and_str(tmp_path) -> None:
+    """Regression: runtime/fallback roots accept Path or str shapes."""
+    from core.agent_tools import AgentToolsMixin
+
+    agent = AgentToolsMixin.__new__(AgentToolsMixin)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    fallback_root = tmp_path / "fallback"
+    fallback_root.mkdir()
+
+    agent.runtime_workspace_root = runtime_root  # Path, not str
+    agent.fallback_workspace_root = str(fallback_root)
+    assert agent._diff_workspace_root() == runtime_root
+    assert agent._normalize_workspace_path("a.txt") == runtime_root / "a.txt"
+
+    agent.runtime_workspace_root = None
+    assert agent._diff_workspace_root() == Path(str(fallback_root))
+
+    agent.fallback_workspace_root = fallback_root
+    assert agent._diff_workspace_root() == fallback_root
+
+    agent.apply_runtime_workspace_root(runtime_root)  # Path accepted
+    assert agent.runtime_workspace_root == str(runtime_root.resolve())
+
+
+def test_project_index_new_principal_without_dirs(monkeypatch, tmp_path) -> None:
+    """Regression: project index for a brand-new principal creates the
+    workspace root and vectors DB parent instead of failing to open."""
+    import sqlite3
+
+    from tools.project_tool import handle_project_request
+
+    member_root = tmp_path / "sandbox" / "principals" / "abc" / "project"
+    vectors_db = tmp_path / "memory" / "principals" / "abc" / "vectors.db"
+    assert not member_root.exists()
+    assert not vectors_db.parent.exists()
+
+    class _SqliteVectorIndex:
+        def __init__(self, db_path, **_kwargs) -> None:
+            # Real sqlite open: raises if the parent dir is missing.
+            self.conn = sqlite3.connect(str(db_path))
+
+        def ensure_runtime_ready(self) -> None:
+            return
+
+        def index_text(self, path, content, namespace="default", meta=None) -> None:
+            return
+
+        def close(self) -> None:
+            self.conn.close()
+
+    monkeypatch.setattr("tools.project_tool.VectorIndex", _SqliteVectorIndex)
+    result = handle_project_request(
+        ToolRequest(name="project", args={"cmd": "index", "args": ["."]}),
+        workspace_root=member_root,
+        vectors_db_path=vectors_db,
+    )
+    assert result.ok, result
+    assert member_root.is_dir()
+    assert vectors_db.is_file()
