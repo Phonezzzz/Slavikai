@@ -2023,6 +2023,11 @@ async def _cancel_run_stop(
     field is never read here — by cancel time a newer generation may
     already own it. No saved binding means no STOP: ``attempted:
     False`` with a reason, never a substituted id.
+
+    The settlement is bridge-scoped (``covers: host_bridge_processes``).
+    Locally launched Desktop tools run outside the Host Bridge; their
+    cleanup failure stays a run-level fact of the run's own outcome
+    and must not be read as a confirmed Run stop here.
     """
     caller: RunStopCaller | None = request.app.get("run_stop_caller")
     if caller is None:

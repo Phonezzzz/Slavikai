@@ -48,6 +48,15 @@ REASON_MALFORMED = "malformed_result"
 REASON_NO_BOUND_RUN = "no_bound_run"
 REASON_NOT_CONFIGURED = "bridge_not_configured"
 
+# Review #362 P2 (Codex): a bridge STOP settles only the trees the
+# Host Bridge owns. Production Desktop tools run locally
+# (DesktopLaunchTool/DesktopProcessTool), outside the bridge, and
+# DesktopRuntime reports their cleanup separately
+# (DesktopRunOutcome.cleanup_failure). A bridge-scoped confirmation
+# is therefore never a Run-level one: never announce ``true`` for the
+# whole Run.
+STOP_SCOPE = "host_bridge_processes"
+
 # Machine-only transport error code: the exception text stays in the
 # server log (review P2), never in an API response.
 ERROR_TRANSPORT = "transport"
@@ -63,7 +72,15 @@ _UNKNOWN_OUTCOME_CODES = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class RunStopOutcome:
-    """Typed settlement of one Run STOP, plus the daemon's own fields."""
+    """Typed settlement of the bridge part of one Run STOP.
+
+    ``settled`` is scoped to ``host_bridge_processes``: it says the
+    Host Bridge confirmed every process tree IT owns for this run is
+    gone. It is not proof that the whole Run stopped — locally
+    launched Desktop processes are out of the bridge's sight, and
+    their cleanup is reported by ``DesktopRunOutcome.cleanup_failure``
+    in the run's own response, not here.
+    """
 
     run_id: str | None
     attempted: bool
@@ -78,6 +95,7 @@ class RunStopOutcome:
     def to_payload(self) -> dict[str, JSONValue]:
         return {
             "run_id": self.run_id,
+            "covers": STOP_SCOPE,
             "attempted": self.attempted,
             "settled": self.settled,
             "unconfirmed": self.unconfirmed,
