@@ -1763,6 +1763,21 @@ class UIHub:
             if state is None:
                 state = _SessionState()
                 self._sessions[session_id] = state
+            # Snapshot every field this method may mutate: if the
+            # persist below is refused by storage, memory must not
+            # keep a workflow fact (run_stop and its generation owner
+            # included) that SQLite never stored — resync would show
+            # it now and a restart would resurrect the previous one.
+            previous = (
+                state.mode,
+                state.active_plan,
+                state.active_task,
+                state.auto_state,
+                state.auto_state_revision,
+                state.run_stop,
+                state.run_stop_generation_id,
+                state.updated_at,
+            )
             changed = False
             if mode is not None:
                 normalized_mode = self._normalize_mode(mode)
@@ -1823,7 +1838,32 @@ class UIHub:
                 event: dict[str, JSONValue] | None = None
             else:
                 state.updated_at = _utc_iso_now()
-                await self._persist_session_locked(session_id)
+                try:
+                    cancelled = await self._persist_session_state_locked_uninterruptible(
+                        session_id, state
+                    )
+                except BaseException:
+                    # A confirmed write refusal (the uninterruptible
+                    # funnel re-raises the storage error, including
+                    # when cancellation raced it): restore the
+                    # previous fact and owner, publish nothing.
+                    (
+                        state.mode,
+                        state.active_plan,
+                        state.active_task,
+                        state.auto_state,
+                        state.auto_state_revision,
+                        state.run_stop,
+                        state.run_stop_generation_id,
+                        state.updated_at,
+                    ) = previous
+                    raise
+                if cancelled:
+                    # Cancellation arrived while waiting, but the
+                    # write itself landed: memory and storage already
+                    # agree on the new fact, so it stays installed
+                    # and only the cancellation propagates.
+                    raise asyncio.CancelledError()
                 self._prune_sessions_locked(keep_session_id=session_id)
                 subscribers = list(state.subscribers.values())
                 event = self._build_event("session.workflow", payload)

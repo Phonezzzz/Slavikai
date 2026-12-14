@@ -1167,3 +1167,163 @@ def test_claim_failure_in_send_releases_generation(monkeypatch) -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+class _FailingSaveStorage:
+    """Storage-boundary double: delegates to real SQLite storage but
+    can refuse save_session like a SQLite write error would."""
+
+    def __init__(self, inner) -> None:  # noqa: ANN001
+        self._inner = inner
+        self.fail_saves = False
+
+    def __getattr__(self, name: str):  # noqa: ANN202
+        return getattr(self._inner, name)
+
+    def save_session(self, session, **kwargs) -> None:  # noqa: ANN001
+        if self.fail_saves:
+            raise RuntimeError("sqlite write failed")
+        self._inner.save_session(session, **kwargs)
+
+
+def _sqlite_hub(tmp_path: Path):  # noqa: ANN202
+    from server.ui_hub import UIHub
+    from server.ui_session_storage import SQLiteUISessionStorage
+
+    storage = _FailingSaveStorage(SQLiteUISessionStorage(tmp_path / "ui.sqlite3"))
+    return UIHub(storage=storage), storage
+
+
+async def _reload_run_stop(tmp_path: Path):  # noqa: ANN202
+    from server.ui_hub import UIHub
+    from server.ui_session_storage import SQLiteUISessionStorage
+
+    hub = UIHub(storage=SQLiteUISessionStorage(tmp_path / "ui.sqlite3"))
+    return (await hub.get_session_workflow("S"))["run_stop"]
+
+
+def test_claim_storage_failure_keeps_previous_fact_and_owner(tmp_path: Path) -> None:
+    # DOT P2 (#371, 8acbfea7): freeing the generation is not enough —
+    # if clearing the previous settlement fails at the storage
+    # boundary, memory/resync must keep the previous fact and owner,
+    # matching what a restart reloads from SQLite.
+    async def run() -> None:
+        hub, storage = _sqlite_hub(tmp_path)
+        fact_a = interpret_stop_result(
+            DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True)
+        ).to_payload()
+        await hub.claim_run_stop_generation("S", "stream-a")
+        assert await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
+        queue = await hub.subscribe("S")
+
+        storage.fail_saves = True
+        try:
+            await hub.claim_run_stop_generation("S", "stream-b")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("claim must propagate the storage failure")
+        storage.fail_saves = False
+
+        assert (await hub.get_session_workflow("S"))["run_stop"] == fact_a
+        event = await hub.get_session_workflow_event("S")
+        assert event["payload"]["run_stop"] == fact_a
+        assert queue.empty()
+        persisted = [item for item in storage.load_sessions() if item.session_id == "S"]
+        assert persisted and persisted[0].run_stop == fact_a
+        # A restart reloads the same previous fact, not a cleared one.
+        assert await _reload_run_stop(tmp_path) == fact_a
+
+        # The previous owner still owns the slot; the failed claim's
+        # generation does not.
+        fact_b = interpret_stop_result(
+            "desktop-run-2",
+            {
+                "run_id": "desktop-run-2",
+                "unconfirmed": False,
+                "desktop": {"stopped": True, "unconfirmed": False},
+            },
+        ).to_payload()
+        assert not await hub.record_run_stop("S", generation_id="stream-b", run_stop=fact_b)
+        assert await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_b)
+
+    asyncio.run(run())
+
+
+def test_record_storage_failure_keeps_previous_fact_and_owner(tmp_path: Path) -> None:
+    # Same boundary on the record path: a refused settlement write
+    # must not become the in-memory/resync fact.
+    async def run() -> None:
+        hub, storage = _sqlite_hub(tmp_path)
+        fact_a = interpret_stop_result(
+            DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True)
+        ).to_payload()
+        await hub.claim_run_stop_generation("S", "stream-a")
+        queue = await hub.subscribe("S")
+
+        storage.fail_saves = True
+        try:
+            await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("record must propagate the storage failure")
+        storage.fail_saves = False
+
+        assert (await hub.get_session_workflow("S"))["run_stop"] is None
+        assert queue.empty()
+        persisted = [item for item in storage.load_sessions() if item.session_id == "S"]
+        assert all(item.run_stop is None for item in persisted)
+        assert await _reload_run_stop(tmp_path) is None
+
+        # Owner unchanged: the same generation can record once
+        # storage recovers.
+        assert await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
+        assert (await hub.get_session_workflow("S"))["run_stop"] == fact_a
+
+    asyncio.run(run())
+
+
+def test_claim_cancelled_after_write_landed_keeps_cleared_fact(tmp_path: Path) -> None:
+    # Separate case: cancellation while waiting for a write that
+    # actually lands must NOT roll back — memory and SQLite already
+    # agree the previous fact is cleared and the new owner holds
+    # the slot; only the cancellation propagates.
+    async def run() -> None:
+        hub, storage = _sqlite_hub(tmp_path)
+        fact_a = interpret_stop_result(
+            DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True)
+        ).to_payload()
+        await hub.claim_run_stop_generation("S", "stream-a")
+        assert await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
+
+        entered = threading.Event()
+        release = threading.Event()
+        original_save = storage._inner.save_session
+
+        def slow_save(session, **kwargs) -> None:  # noqa: ANN001
+            original_save(session, **kwargs)  # the write lands first
+            entered.set()
+            release.wait(5)
+
+        storage.save_session = slow_save  # type: ignore[method-assign]
+        claim_task = asyncio.create_task(hub.claim_run_stop_generation("S", "stream-b"))
+        assert await asyncio.to_thread(entered.wait, 2)
+        claim_task.cancel()
+        release.set()
+        try:
+            await claim_task
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("claim must propagate the cancellation")
+
+        assert (await hub.get_session_workflow("S"))["run_stop"] is None
+        persisted = [item for item in storage.load_sessions() if item.session_id == "S"]
+        assert persisted and persisted[0].run_stop is None
+        assert await _reload_run_stop(tmp_path) is None
+        # New owner holds the slot despite the cancellation.
+        assert not await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
+        assert await hub.record_run_stop("S", generation_id="stream-b", run_stop=fact_a)
+
+    asyncio.run(run())
