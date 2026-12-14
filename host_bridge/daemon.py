@@ -695,6 +695,48 @@ class HostBridgeDaemon:
         available = service.is_available()
         return available, available
 
+    def _desktop_readiness_snapshot(self) -> dict[str, object]:
+        """Desktop readiness from the last doctor result (never a probe).
+
+        DOT P2 (#369 family): ``bridge.capabilities`` used to call
+        ``_desktop_availability``, whose readiness read falls through
+        to a real doctor probe when the cache is missing or stale —
+        that reserves a live-backend slot and spawns a transient
+        backend, which a failed stop can leave in the retained
+        registry. A listing must not create the processes it reports
+        on, so it reads the service's last result instead.
+
+        Fail-closed: a service without the snapshot (legacy shape) or
+        a snapshot that raises hides both families — the listing never
+        probes to find out.
+        """
+        unknown: dict[str, object] = {
+            "checked": False,
+            "age_s": None,
+            "observe": False,
+            "control": False,
+        }
+        service = self._desktop_service
+        if service is None:
+            return unknown
+        snapshot_fn = getattr(service, "readiness_snapshot", None)
+        if not callable(snapshot_fn):
+            return unknown
+        try:
+            raw = snapshot_fn()
+        except Exception:  # noqa: BLE001 - a listing never fails open
+            return unknown
+        if not isinstance(raw, dict):
+            return unknown
+        checked = raw.get("checked") is True
+        age = raw.get("age_s")
+        return {
+            "checked": checked,
+            "age_s": age if checked and isinstance(age, (int, float)) else None,
+            "observe": checked and raw.get("observe") is True,
+            "control": checked and raw.get("control") is True,
+        }
+
     def _process_stop(self, request: BridgeRequest, token: CancelToken) -> dict[str, object]:
         """Run-scoped STOP (E03-T10 §4.4) as one accounted operation.
 
@@ -926,6 +968,7 @@ class HostBridgeDaemon:
                 if not self._process_service.has_profiles() and self._desktop_service is not None:
                     keep.add(CAPABILITY_PROCESS_STOP)
                 capabilities = [c for c in capabilities if c not in PROCESS_CAPABILITIES - keep]
+            desktop_readiness: dict[str, object] | None = None
             if self._desktop_service is None:
                 # Desktop capabilities are hidden, not degraded:
                 # when the desktop section is absent, the client
@@ -939,20 +982,36 @@ class HostBridgeDaemon:
                 # and a separately granted sensitive-read grant —
                 # usable. Each family is hidden only when its own
                 # readiness fails.
-                observe_available, control_available = self._desktop_availability(token)
-                if not observe_available:
+                # DOT P2 (#369 family): readiness comes from the LAST
+                # doctor result, never from a probe — a listing must
+                # not spawn a transient backend or re-stop a retained
+                # tree. An unknown answer hides the families
+                # (fail-closed) and says so in ``desktop_readiness``.
+                snapshot = self._desktop_readiness_snapshot()
+                age_raw = snapshot.get("age_s")
+                desktop_readiness = {
+                    "checked": snapshot.get("checked") is True,
+                    "age_s": int(age_raw) if isinstance(age_raw, (int, float)) else None,
+                }
+                if snapshot.get("observe") is not True:
                     capabilities = [
                         c for c in capabilities if c not in DESKTOP_OBSERVE_CAPABILITIES
                     ]
-                if not control_available:
+                if snapshot.get("control") is not True:
                     capabilities = [
                         c for c in capabilities if c not in DESKTOP_CONTROL_CAPABILITIES
                     ]
-            return {
+            result: dict[str, object] = {
                 "capabilities": capabilities,
                 "roots": self._fs_service.roots_description(),
                 "profiles": profiles,
             }
+            if desktop_readiness is not None:
+                # Additive: existing clients read ``capabilities`` only
+                # (host_bridge.client.capabilities), and no field is
+                # renamed or replaced.
+                result["desktop_readiness"] = desktop_readiness
+            return result
         if request.capability in FS_CAPABILITIES:
             return self._fs_service.handle(
                 request,

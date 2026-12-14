@@ -2824,6 +2824,61 @@ class HostDesktopService:
         P2 4790338034) — see is_available."""
         return self.is_available(token=token)
 
+    def readiness_snapshot(self) -> dict[str, object]:
+        """Readiness from the LAST doctor result — never a new probe.
+
+        DOT P2 (#369 family): ``bridge.capabilities`` used to call
+        ``is_observe_available`` / ``is_control_available``, and with
+        no fresh cache those fall through ``_doctor_cached(force=False)``
+        — which re-probes retained transient stops and spawns a
+        transient backend, and that spawn can itself be retained as an
+        unconfirmed stop. Listing capabilities must not create the
+        processes the listing reports on, so the daemon reads this
+        snapshot instead.
+
+        ``checked`` is True only when a doctor result exists AND is
+        younger than ``DOCTOR_CACHE_TTL_S``: an older result is not
+        evidence of CURRENT readiness, so both families read False
+        until something refreshes the cache (``host.desktop.health``,
+        or any real desktop call's pre-handler check). No probe runs
+        here, ``_reprobe_transient_stops`` is not called, and no lock
+        is held into a doctor call.
+        """
+        with self._lock:
+            cached = self._doctor_cache
+            cached_at = self._doctor_cache_at
+        if cached is None:
+            return {"checked": False, "age_s": None, "observe": False, "control": False}
+        age = max(0.0, time.monotonic() - cached_at)
+        if age >= DOCTOR_CACHE_TTL_S:
+            return {"checked": False, "age_s": age, "observe": False, "control": False}
+        doctor = dict(cached)
+        return {
+            "checked": True,
+            "age_s": age,
+            "observe": self._doctor_flags_ready(doctor, OBSERVE_READY_FLAGS),
+            "control": self._doctor_control_ready(doctor),
+        }
+
+    @staticmethod
+    def _doctor_control_ready(doctor: dict[str, object]) -> bool:
+        """Control readiness from a doctor result (fail-closed).
+
+        Shared by ``_doctor_from_cache`` and ``readiness_snapshot`` so
+        the two can never drift: Wayland session, no doctor error, all
+        blockers clear, ready True.
+        """
+        if os.environ.get("XDG_SESSION_TYPE") != "wayland":
+            return False
+        if "error" in doctor:
+            return False
+        readiness = doctor.get("readiness")
+        if not isinstance(readiness, dict):
+            return False
+        if readiness.get("blockers"):
+            return False
+        return bool(readiness.get("ready", False))
+
     @staticmethod
     def _doctor_flags_ready(doctor: dict[str, object], flags: tuple[str, ...]) -> bool:
         if "error" in doctor:
@@ -3068,16 +3123,9 @@ class HostDesktopService:
         if os.environ.get("XDG_SESSION_TYPE") != "wayland":
             cached["session_type"] = os.environ.get("XDG_SESSION_TYPE")
             return False, cached
-        if "error" in cached:
-            return False, cached
-        readiness = cached.get("readiness")
-        if not isinstance(readiness, dict):
-            return False, cached
-        ready = bool(readiness.get("ready", False))
-        blockers = readiness.get("blockers")
-        if blockers:
-            return False, cached
-        return ready, cached
+        # Same fail-closed rule as readiness_snapshot (one helper, so
+        # the cached answer and the non-probing snapshot cannot drift).
+        return self._doctor_control_ready(cached), cached
 
     # -- dispatch ------------------------------------------------------
 

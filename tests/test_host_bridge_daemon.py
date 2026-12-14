@@ -764,6 +764,9 @@ class _FakeDesktop:
         self.control_tokens: list[CancelToken | None] = []
         self.available_tokens: list[CancelToken | None] = []
         self.handle_tokens: list[CancelToken | None] = []
+        # DOT P2 (#369 family): the listing reads this snapshot and
+        # must not touch the readiness probes above.
+        self.snapshot_calls: list[None] = []
 
     def bind_effect_emitter(self, emitter: object) -> None:
         self.emitter = emitter
@@ -788,6 +791,15 @@ class _FakeDesktop:
         if not self._split:
             raise AttributeError("no split readiness")
         return self._control
+
+    def readiness_snapshot(self) -> dict[str, object]:
+        self.snapshot_calls.append(None)
+        return {
+            "checked": True,
+            "age_s": 0.0,
+            "observe": self._observe,
+            "control": self._control,
+        }
 
     def probe(self) -> bool:
         return self.is_available()
@@ -1178,6 +1190,43 @@ def test_process_stop_absent_envelope_run_id_uses_params_target(
     assert effect["run_id"] == "run-2"
 
 
+class _FakeDesktopNoSnapshot(_FakeDesktop):
+    """Old service shape: no readiness snapshot at all."""
+
+    readiness_snapshot = None  # type: ignore[assignment]
+
+
+def test_capabilities_use_the_readiness_snapshot_without_probing(tmp_path: Path) -> None:
+    # DOT P2 (#369 family): the listing must not run the readiness
+    # probes (they fall through to the doctor probe: slot reservation,
+    # transient spawn, possible retained STOP). It reads the snapshot.
+    desktop = _FakeDesktop(observe=True, control=True)
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("bridge.capabilities"))
+    caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
+    assert all(cap in caps for cap in DESKTOP_OBSERVE_CAPABILITIES)
+    assert all(cap in caps for cap in DESKTOP_CONTROL_CAPABILITIES)
+    assert desktop.observe_tokens == []
+    assert desktop.control_tokens == []
+    assert desktop.available_tokens == []
+    assert desktop.snapshot_calls == [None]
+    assert result["desktop_readiness"] == {"checked": True, "age_s": 0}
+
+
+def test_capabilities_hide_desktop_without_a_readiness_snapshot(tmp_path: Path) -> None:
+    # Fail-closed: a service that cannot report the readiness it
+    # already knows hides both families instead of probing for them.
+    desktop = _FakeDesktopNoSnapshot(observe=True, control=True)
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("bridge.capabilities"))
+    caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
+    # Only the registry diagnostic (outside both families) stays.
+    assert [c for c in caps if c.startswith("host.desktop.")] == ["host.desktop.stop_state"]
+    assert result["desktop_readiness"] == {"checked": False, "age_s": None}
+    assert desktop.observe_tokens == []
+    assert desktop.control_tokens == []
+
+
 # --- finding 2 (P2): observe stays visible when only control is down ---
 
 
@@ -1357,16 +1406,20 @@ def test_desktop_availability_receives_request_token(tmp_path: Path) -> None:
 def test_capabilities_listing_passes_request_token_to_availability(
     tmp_path: Path,
 ) -> None:
-    # Same threading on the capabilities-listing site (:716): the token
-    # the caller hands to _dispatch must reach both availability calls.
+    # DOT P2 (#369 family): the listing no longer reaches the
+    # availability calls at all — those fall through to a doctor probe
+    # (spawn + possible retained STOP). The request token therefore
+    # stops at the snapshot read, and the families follow the cached
+    # readiness the fake reports.
     desktop = _FakeDesktop(observe=True, control=True)
     daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
     token = CancelToken(deadline=time.monotonic() + 30.0, request_id="r-cap")
     result = daemon._dispatch(_request("bridge.capabilities"), token)
     caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
     assert any(c.startswith("host.desktop.") for c in caps)
-    assert desktop.observe_tokens == [token]
-    assert desktop.control_tokens == [token]
+    assert desktop.observe_tokens == []
+    assert desktop.control_tokens == []
+    assert desktop.snapshot_calls == [None]
 
 
 # --- Codex #213 wave 14 fix-pass (DOT DEC-W14-D41-001, strict D4-1) ------

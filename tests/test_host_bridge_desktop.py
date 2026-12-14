@@ -48,6 +48,7 @@ from host_bridge.desktop import (
     DEFAULT_ELEVATION_APP_IDS,
     DESKTOP_POLICY_CONTROL,
     DESKTOP_POLICY_OBSERVE,
+    DOCTOR_CACHE_TTL_S,
     DOCTOR_PROBE_TIMEOUT_S,
     MAX_LIST_WINDOWS,
     MAX_LIVE_BACKENDS,
@@ -5660,11 +5661,15 @@ def test_daemon_hides_desktop_when_unconfigured(
 def test_daemon_desktop_health_and_capabilities_via_socket(
     daemon_bridge: Path,
 ) -> None:
+    # DOT P2 (#369 family): the listing reports the LAST doctor result
+    # and never probes, so readiness must be established by a probe-
+    # refreshing call first (here health). The families then show as
+    # before.
+    health = _daemon_call(daemon_bridge, "host.desktop.health")
+    assert health["available"] is True
     caps = _daemon_call(daemon_bridge, "bridge.capabilities")
     assert "host.desktop.health" in caps["capabilities"]  # type: ignore[operator]
     assert "host.desktop.click_at" in caps["capabilities"]  # type: ignore[operator]
-    health = _daemon_call(daemon_bridge, "host.desktop.health")
-    assert health["available"] is True
 
 
 def test_daemon_surfaces_shared_validator_error_as_invalid_params(
@@ -13443,6 +13448,120 @@ def test_click_accepts_complete_tree(service: HostDesktopService, fake: FakeBack
     )
     assert result["ok"] is True
     assert result["verified"] is True
+
+
+def test_readiness_snapshot_without_a_probe_is_unknown_and_cheap(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT P2 (#369 family): the listing reads readiness from the last
+    # doctor result. With no result yet it says "not checked" and hides
+    # the families; the read itself must not spawn or stop anything.
+    assert service.readiness_snapshot() == {
+        "checked": False,
+        "age_s": None,
+        "observe": False,
+        "control": False,
+    }
+    assert fake.spawn_count == 0
+    assert fake.stop_calls == 0
+    assert service._stopping_backends == {}
+
+
+def test_readiness_snapshot_uses_a_fresh_cached_result(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    _call(service, "host.desktop.health", {})
+    spawns = fake.spawn_count
+    stops = fake.stop_calls
+    assert spawns >= 1
+    snapshot = service.readiness_snapshot()
+    assert snapshot["checked"] is True
+    assert isinstance(snapshot["age_s"], float)
+    assert snapshot["observe"] is True
+    assert snapshot["control"] is True
+    # Reading the snapshot is free: no new probe, no stop. (The health
+    # probe above stops its own transient backend — that is the probe,
+    # not the read.)
+    assert fake.spawn_count == spawns
+    assert fake.stop_calls == stops
+
+
+def test_readiness_snapshot_treats_an_expired_result_as_unknown(
+    service: HostDesktopService, fake: FakeBackend, wayland: None
+) -> None:
+    # A stale "ready" is NOT current readiness: past the TTL the
+    # snapshot is unknown, so the listing hides the families.
+    _call(service, "host.desktop.health", {})
+    spawns = fake.spawn_count
+    stops = fake.stop_calls
+    service._doctor_cache_at -= DOCTOR_CACHE_TTL_S + 1.0
+    snapshot = service.readiness_snapshot()
+    assert snapshot["checked"] is False
+    assert isinstance(snapshot["age_s"], float)
+    assert snapshot["age_s"] >= DOCTOR_CACHE_TTL_S
+    assert snapshot["observe"] is False
+    assert snapshot["control"] is False
+    assert fake.spawn_count == spawns
+    assert fake.stop_calls == stops
+
+
+def test_capabilities_listing_runs_no_probe_spawn_or_stop(
+    tmp_path: Path,
+    daemon_registry: RootsRegistry,
+    fake: FakeBackend,
+    config: DesktopConfig,
+    wayland: None,
+) -> None:
+    # DOT P2 (#369 family): bridge.capabilities must not run the doctor
+    # probe, spawn a backend or re-stop a retained tree. Checked by
+    # FACT: spawn/stop counters and the retained registry.
+    socket_path = tmp_path / "slavikai" / "host-bridge.sock"
+    fs_service = HostFsService(daemon_registry, trash_root=tmp_path / "Trash")
+    desktop_service = HostDesktopService(
+        config, backend_factory=lambda: fake, effect_emitter=EffectEmitter()
+    )
+    daemon = HostBridgeDaemon(socket_path, fs_service=fs_service, desktop_service=desktop_service)
+    daemon.start()
+    thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # daemon.start() runs the one eager desktop probe; from here on
+        # the listing must add NOTHING to spawn/stop/registry.
+        spawns = fake.spawn_count
+        stops = fake.stop_calls
+        retained = len(desktop_service._stopping_backends)
+        caps = _daemon_call(socket_path, "bridge.capabilities")
+        assert fake.spawn_count == spawns
+        assert fake.stop_calls == stops
+        assert len(desktop_service._stopping_backends) == retained
+        readiness = caps["desktop_readiness"]
+        assert isinstance(readiness, dict)
+        assert readiness["checked"] is True
+        assert "host.desktop.click_at" in caps["capabilities"]  # type: ignore[operator]
+        # Past the freshness bound the cached answer is not current
+        # readiness: the families hide and still nothing is spawned.
+        desktop_service._doctor_cache_at -= DOCTOR_CACHE_TTL_S + 1.0
+        caps = _daemon_call(socket_path, "bridge.capabilities")
+        assert caps["desktop_readiness"] == {
+            "checked": False,
+            "age_s": caps["desktop_readiness"]["age_s"],  # type: ignore[index]
+        }
+        assert [str(c) for c in caps["capabilities"] if str(c).startswith("host.desktop.")] == [  # type: ignore[union-attr]
+            "host.desktop.stop_state"
+        ]
+        assert fake.spawn_count == spawns
+        assert fake.stop_calls == stops
+        # A probe-refreshing call (health) makes the listing truthful
+        # again; the listing after it still spawns nothing.
+        _daemon_call(socket_path, "host.desktop.health")
+        spawns_after_health = fake.spawn_count
+        caps = _daemon_call(socket_path, "bridge.capabilities")
+        assert "host.desktop.click_at" in caps["capabilities"]  # type: ignore[operator]
+        assert caps["desktop_readiness"]["checked"] is True  # type: ignore[index]
+        assert fake.spawn_count == spawns_after_health
+    finally:
+        daemon.shutdown()
+        thread.join(timeout=2.0)
 
 
 def test_stop_state_reads_registry_without_probe_or_spawn(
