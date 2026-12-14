@@ -743,6 +743,11 @@ def test_cancel_attempted_unconfirmed_records_workflow_fact() -> None:
             workflow = await hub.get_session_workflow(session_id)
             assert workflow["run_stop"] == payload["run_stop"]
             assert workflow["run_stop"]["unconfirmed"] is True
+            # The fact names its generation inside the payload, so a
+            # tab restoring the warning from workflow/resync can bind
+            # it to the stopped stream (Codex P2 on #371).
+            assert payload["run_stop"]["stream_id"] == payload["stream_id"]
+            assert payload["stream_id"]
             for endpoint in ("/ui/api/state", "/ui/api/status"):
                 snapshot = await (await client.get(endpoint, headers=headers)).json()
                 assert snapshot["run_stop"] == payload["run_stop"], endpoint
@@ -929,7 +934,11 @@ async def _late_stop_after_new_generation(outcome) -> None:  # noqa: ANN001
         cancel_payload = await cancel_response.json()
         # A's own answer still carries its settlement.
         assert cancel_payload["cancelled"] is True
-        assert cancel_payload["run_stop"] == outcome.to_payload()
+        assert cancel_payload["stream_id"]
+        assert cancel_payload["run_stop"] == {
+            **outcome.to_payload(),
+            "stream_id": cancel_payload["stream_id"],
+        }
         assert caller.calls == [(_principal_id_from_token(TEST_API_TOKEN), DESKTOP_RUN_ID)]
 
         workflow = await hub.get_session_workflow(session_id)

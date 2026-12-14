@@ -138,6 +138,19 @@ export const classifyHostStop = (runStop: unknown): HostStopState => {
   return 'unknown';
 };
 
+// The generation a run_stop fact belongs to. The server records the
+// stopped stream's id inside the fact so a tab that restores the
+// warning from workflow/resync can bind it to that generation and
+// drop it when a truly newer stream is observed. Facts recorded
+// before the field existed carry no id: null, never invented.
+export const parseRunStopStreamId = (runStop: unknown): string | null => {
+  if (!runStop || typeof runStop !== 'object' || Array.isArray(runStop)) {
+    return null;
+  }
+  const streamId = (runStop as { stream_id?: unknown }).stream_id;
+  return typeof streamId === 'string' && streamId.trim() ? streamId.trim() : null;
+};
+
 export type ChatCancelOutcome =
   | {
     kind: 'confirmed'; sessionId: string | null;

@@ -19,6 +19,7 @@ import {
   parseMwvReport,
   parseChatCancelOutcome,
   classifyHostStop,
+  parseRunStopStreamId,
   UNCONFIRMED_HOST_STOP_MESSAGE,
   parseMessages,
   parseSessionArtifacts,
@@ -290,27 +291,57 @@ export function useSessionTransport({
   const interruptRunningTools = () => {
     replaceToolActivity(interruptToolActivity(toolStreamActivityRef.current));
   };
+  const closedStreamIdsRef = useRef<string[]>([]);
+  const currentStreamIdRef = useRef<string | null>(null);
+  const lastSeenStreamIdRef = useRef<string | null>(null);
   // Unconfirmed host stop (E06): the generation settled but the host
   // processes may still be running. The warning is its own displayed
   // state, separate from the general status message: unrelated
   // operations (rename, settings, bootstrap/select completion) clear
   // only the status message and must not hide this fact. It clears
   // only by the fact's own rules -- a settled/explicit-null workflow
-  // fact, a new send, or a session change. The version counter lets a
+  // fact, a new send, a session change, or observation of a truly
+  // newer stream generation (another tab's send may publish no
+  // workflow reset at all: when the previous fact was still null,
+  // claiming the slot changes nothing server-side, and a plain Ask
+  // may emit no workflow event either). The warning is bound to the
+  // stopped generation's stream id -- from the cancel answer, or
+  // from the run_stop fact itself on workflow/resync restore -- so
+  // the stopped stream's own late events and closed streams never
+  // clear it, while the next stream does. A legacy fact without a
+  // stream id binds to the last stream this tab saw; with neither,
+  // the owner stays unknown and only a stream newer than the last
+  // seen one (a generation-counter step, never the first observation
+  // of this tab's own send) clears it. The version counter lets a
   // resync snapshot that predates a local cancel/send avoid
   // resurrecting or erasing it.
   const [hostStopWarning, setHostStopWarning] = useState<string | null>(null);
   const hostStopWarningRef = useRef(false);
+  const hostStopWarningStreamIdRef = useRef<string | null>(null);
   const hostStopVersionRef = useRef(0);
-  const showHostStopWarning = () => {
-    hostStopWarningRef.current = true;
-    hostStopVersionRef.current += 1;
-    setHostStopWarning(UNCONFIRMED_HOST_STOP_MESSAGE);
-  };
   const clearHostStopWarning = () => {
     hostStopVersionRef.current += 1;
     hostStopWarningRef.current = false;
+    hostStopWarningStreamIdRef.current = null;
     setHostStopWarning(null);
+  };
+  const showHostStopWarning = (streamId: string | null) => {
+    // A different stream is already live: that generation started
+    // after the stopped one settled, so this fact is stale for the
+    // UI on screen and must not reappear beside the new generation.
+    if (streamId !== null && currentStreamIdRef.current !== null
+      && currentStreamIdRef.current !== streamId) {
+      clearHostStopWarning();
+      return;
+    }
+    if (streamId !== null) {
+      hostStopWarningStreamIdRef.current = streamId;
+    } else if (!hostStopWarningRef.current) {
+      hostStopWarningStreamIdRef.current = lastSeenStreamIdRef.current;
+    }
+    hostStopWarningRef.current = true;
+    hostStopVersionRef.current += 1;
+    setHostStopWarning(UNCONFIRMED_HOST_STOP_MESSAGE);
   };
   // Workflow-carried run_stop fact (session.workflow SSE, decision
   // workflow, resync state snapshot): an unconfirmed/unknown attempted
@@ -333,13 +364,11 @@ export function useSessionTransport({
     }
     const hostStop = classifyHostStop(runStop);
     if (hostStop === 'unconfirmed' || hostStop === 'unknown') {
-      showHostStopWarning();
+      showHostStopWarning(parseRunStopStreamId(runStop));
     } else if (hostStop === 'settled') {
       clearHostStopWarning();
     }
   };
-  const closedStreamIdsRef = useRef<string[]>([]);
-  const currentStreamIdRef = useRef<string | null>(null);
   // Ownership counters for deferred completions. A cancel response may
   // only mutate local UI while it still owns it: same conversation
   // (no switch, not even away and back), no newer send from this tab,
@@ -350,7 +379,6 @@ export function useSessionTransport({
   const sendGenerationRef = useRef(0);
   const cancelRequestRef = useRef(0);
   const streamGenerationRef = useRef(0);
-  const lastSeenStreamIdRef = useRef<string | null>(null);
   const observeStreamId = (streamId: string) => {
     // A late terminal/progress event of an already closed stream is
     // not a new generation and must not stale a current cancel.
@@ -358,10 +386,26 @@ export function useSessionTransport({
       || closedStreamIdsRef.current.includes(streamId)) {
       return;
     }
-    if (lastSeenStreamIdRef.current !== null) {
+    const newerThanLastSeen = lastSeenStreamIdRef.current !== null;
+    if (newerThanLastSeen) {
       streamGenerationRef.current += 1;
     }
     lastSeenStreamIdRef.current = streamId;
+    // A truly next stream supersedes the stopped generation's
+    // host-stop warning even when no workflow reset follows it (the
+    // claim published nothing, or the new generation is a plain
+    // Ask). The stopped stream itself and closed streams returned
+    // above; an unknown-owner warning additionally requires the
+    // generation step, so the first observation of this tab's own
+    // send never clears it falsely.
+    if (hostStopWarningRef.current) {
+      const ownerStreamId = hostStopWarningStreamIdRef.current;
+      if (ownerStreamId !== null
+        ? streamId !== ownerStreamId
+        : newerThanLastSeen) {
+        clearHostStopWarning();
+      }
+    }
   };
   // SSE message events arriving while a snapshot load is in flight are
   // buffered with a sequence number. Each load registers the sequence
@@ -1423,7 +1467,7 @@ export function useSessionTransport({
       // fact. An unconfirmed/unknown host stop stays visible instead
       // of being replaced by a clean stop.
       if (outcome.hostStop === 'unconfirmed' || outcome.hostStop === 'unknown') {
-        showHostStopWarning();
+        showHostStopWarning(settledStreamId);
         onStatusMessage(null);
       } else {
         clearHostStopWarning();

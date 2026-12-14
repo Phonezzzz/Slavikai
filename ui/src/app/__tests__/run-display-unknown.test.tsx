@@ -13,6 +13,7 @@ import {
   parseAutoState,
   parseChatCancelOutcome,
   parseModeTransitions,
+  parseRunStopStreamId,
   parsePlanEnvelope,
   parseSessionMode,
   parseTaskExecution,
@@ -137,6 +138,15 @@ describe('honest unknown parsers (E06)', () => {
     })).toEqual({
       kind: 'confirmed', sessionId: 'C', streamId: 's1', hostStop: 'unconfirmed',
     });
+    // The fact names its generation; a legacy fact without the field
+    // (or a garbage one) binds to nothing, never to an invented id.
+    expect(parseRunStopStreamId({ stream_id: 's1' })).toBe('s1');
+    expect(parseRunStopStreamId({ stream_id: '  s1  ' })).toBe('s1');
+    expect(parseRunStopStreamId({})).toBeNull();
+    expect(parseRunStopStreamId({ stream_id: null })).toBeNull();
+    expect(parseRunStopStreamId({ stream_id: 42 })).toBeNull();
+    expect(parseRunStopStreamId(null)).toBeNull();
+    expect(parseRunStopStreamId('s1')).toBeNull();
   });
 
   it('formats freshness from updated_at and invents nothing for bad input', () => {
@@ -1041,6 +1051,205 @@ describe('unconfirmed host stop display (E06)', () => {
     await act(async () => {
       t.sendResolvers[1]?.(jsonResponse({ messages: [] }));
       await secondSend;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  // Codex P2 on #371: generation A's STOP waits on the bridge while
+  // another tab already starts B. The server refuses A's late
+  // settlement as the workflow fact and B's claim publishes no
+  // session.workflow (the fact was still null), so no workflow reset
+  // ever follows. A's cancel answer lands before B's SSE events and
+  // legitimately shows the warning; observing B's stream -- a plain
+  // Ask with no workflow event -- must then drop the stale warning.
+  it('a newer stream from another tab clears the stale warning', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise } = await t.startSend();
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'answer A' });
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    let cancelled = false;
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+        run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      }));
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(true);
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // B starts in another tab; no session.workflow reset follows.
+    t.emitEvent('chat.stream.start', { stream_id: 's2' });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    t.emitEvent('chat.stream.delta', { stream_id: 's2', delta: 'answer B' });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    expect(t.hook.result.current.chatStreamingState)
+      .toEqual({ streamId: 's2', content: 'answer B' });
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('a workflow-restored warning clears when the next stream is observed', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    // Fresh tab: the fact itself names the stopped generation.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The stopped stream's own late terminal is not a newer
+    // generation and must not clear its warning.
+    emitEvent('chat.stream.done', { stream_id: 's1' });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Another tab's plain Ask: stream events only, no workflow reset.
+    emitEvent('chat.stream.start', { stream_id: 's2' });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('a legacy workflow warning without stream_id clears on the next stream', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    // This tab watched generation A finish; the restored fact
+    // predates the stream_id field and binds to the last seen stream.
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    emitEvent('chat.stream.done', { stream_id: 's1' });
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: unconfirmedRunStop,
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('chat.stream.start', { stream_id: 's2' });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('closed and stopped streams never clear the warning', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise } = await t.startSend();
+    // An older stream this tab already saw finish.
+    t.emitEvent('chat.stream.start', { stream_id: 's0' });
+    t.emitEvent('chat.stream.done', { stream_id: 's0' });
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+        run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      }));
+      await cancelPromise;
+    });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Late events of the closed older stream and of the stopped
+    // stream itself are not a newer generation.
+    t.emitEvent('chat.stream.start', { stream_id: 's0' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's0', delta: 'stale' });
+    t.emitEvent('chat.stream.done', { stream_id: 's0' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'late' });
+    t.emitEvent('chat.stream.done', { stream_id: 's1' });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    expect(t.hook.result.current.chatStreamingState).toBeNull();
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('a stale workflow fact does not reappear beside a live newer stream', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    emitEvent('chat.stream.start', { stream_id: 's2' });
+    emitEvent('chat.stream.delta', { stream_id: 's2', delta: 'answer B' });
+    // The previous generation's fact arrives after B is already live.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+    });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    expect(hook.result.current.chatStreamingState)
+      .toEqual({ streamId: 's2', content: 'answer B' });
+    vi.unstubAllGlobals();
+  });
+
+  // Fix-pass 3 semantics for the warning itself: cancel answered
+  // before the current send's first SSE event. That first observation
+  // is the stopped generation, not a newer one -- with the stream id
+  // known from the answer, and with an older server that names none.
+  it('the first stream event of the stopped send does not clear its warning', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise: firstSend } = await t.startSend();
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    t.emitEvent('chat.stream.done', { stream_id: 's1' });
+    await act(async () => {
+      t.sendResolvers[0]?.(jsonResponse({ messages: [] }));
+      await firstSend;
+    });
+    const { sendPromise: secondSend } = await t.startSend();
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's2',
+        run_stop: { ...unconfirmedRunStop, stream_id: 's2' },
+      }));
+      await cancelPromise;
+    });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // B's own first SSE events arrive after its cancel answer.
+    t.emitEvent('chat.stream.start', { stream_id: 's2' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's2', delta: 'answer B' });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // A truly newer generation does clear it.
+    t.emitEvent('chat.stream.start', { stream_id: 's3' });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    await act(async () => {
+      t.sendResolvers[1]?.(jsonResponse({ messages: [] }));
+      await secondSend;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('an unknown-owner warning survives the first observation of the send', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise } = await t.startSend();
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    // Older server: the answer names no stream at all.
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', run_stop: unconfirmedRunStop,
+      }));
+      await cancelPromise;
+    });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // First observation of this send's own stream: not a newer
+    // generation, the warning stays.
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'answer' });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The next generation after it clears the warning.
+    t.emitEvent('chat.stream.done', { stream_id: 's1' });
+    t.emitEvent('chat.stream.start', { stream_id: 's2' });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
     });
     vi.unstubAllGlobals();
   });

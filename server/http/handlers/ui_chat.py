@@ -2117,7 +2117,10 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                                 # attempted. The workflow fact is left
                                 # untouched: a previous attempted
                                 # settlement stays authoritative.
-                                "run_stop": not_attempted(None, REASON_NO_BOUND_RUN).to_payload(),
+                                "run_stop": {
+                                    **not_attempted(None, REASON_NO_BOUND_RUN).to_payload(),
+                                    "stream_id": None,
+                                },
                             }
                         )
                         response.headers[UI_SESSION_HEADER] = resolved_session_id
@@ -2150,6 +2153,14 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     # unconfirmed kill is visible to the caller instead of being
     # replaced by an unconditional success.
     run_stop = await _cancel_run_stop(request, result.generation)
+    # The fact names its generation inside the payload too: a tab
+    # restoring the warning from workflow/resync binds it to this
+    # stream and drops it when a truly newer stream is observed,
+    # even when the newer claim published no workflow reset.
+    run_stop_payload = {
+        **run_stop.to_payload(),
+        "stream_id": result.generation.stream_id,
+    }
     if run_stop.attempted:
         # Record the typed settlement as session workflow state so
         # resync and a second tab restore it (SSE session.workflow);
@@ -2161,7 +2172,7 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
         recorded = await hub.record_run_stop(
             resolved_session_id,
             generation_id=result.generation.stream_id,
-            run_stop=run_stop.to_payload(),
+            run_stop=run_stop_payload,
         )
         if not recorded:
             logger.info(
@@ -2178,7 +2189,7 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
             "session_id": resolved_session_id,
             "stream_id": result.generation.stream_id,
             "cancelled": True,
-            "run_stop": run_stop.to_payload(),
+            "run_stop": run_stop_payload,
         }
     )
     response.headers[UI_SESSION_HEADER] = resolved_session_id

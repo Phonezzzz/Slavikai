@@ -160,6 +160,11 @@ fail-closed (absent/not_attempted/settled/unconfirmed/unknown): при
 unconfirmed/unknown генерация считается остановленной, но статус прямо
 говорит, что остановка процессов на компьютере не подтверждена. Scope
 факта — только процессы Host Bridge (`covers: host_bridge_processes`).
+Факт несёт `stream_id` остановленной генерации, и локальное
+предупреждение привязано к нему: наблюдение действительно следующего
+стрима (в том числе plain Ask из другой вкладки, когда claim не
+опубликовал workflow-сброс) снимает устаревшее предупреждение, а
+поздние события остановленного и закрытых стримов — нет.
 
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
