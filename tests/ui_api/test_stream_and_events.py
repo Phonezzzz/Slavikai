@@ -769,12 +769,14 @@ def test_session_ownership_enforced_for_stream_workspace_decision_delete_files_o
 ) -> None:
     monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", "secondary-principal-token")
 
-    async def assert_forbidden(response) -> None:
-        assert response.status == 403
+    async def assert_not_found(response) -> None:
+        # Anti-oracle: another principal's session is refused exactly
+        # like a missing one (404 session_not_found), never 403.
+        assert response.status == 404
         payload = await response.json()
         error = payload.get("error")
         assert isinstance(error, dict)
-        assert error.get("code") == "session_forbidden"
+        assert error.get("code") == "session_not_found"
 
     async def run() -> None:
         app = create_app(
@@ -811,13 +813,13 @@ def test_session_ownership_enforced_for_stream_workspace_decision_delete_files_o
                 f"/ui/api/chat/events/{session_id}",
                 headers=foreign_headers,
             )
-            await assert_forbidden(stream_resp)
+            await assert_not_found(stream_resp)
 
             workspace_resp = await client.get(
                 "/ui/api/workspace/tree",
                 headers=foreign_headers,
             )
-            await assert_forbidden(workspace_resp)
+            await assert_not_found(workspace_resp)
 
             decision_resp = await client.post(
                 "/ui/api/decision/respond",
@@ -828,37 +830,37 @@ def test_session_ownership_enforced_for_stream_workspace_decision_delete_files_o
                     "choice": "reject",
                 },
             )
-            await assert_forbidden(decision_resp)
+            await assert_not_found(decision_resp)
 
             delete_resp = await client.delete(
                 f"/ui/api/sessions/{session_id}",
                 headers=foreign_payload,
             )
-            await assert_forbidden(delete_resp)
+            await assert_not_found(delete_resp)
 
             files_resp = await client.get(
                 f"/ui/api/sessions/{session_id}/files",
                 headers=foreign_payload,
             )
-            await assert_forbidden(files_resp)
+            await assert_not_found(files_resp)
 
             download_resp = await client.get(
                 f"/ui/api/sessions/{session_id}/files/download?path=main.py",
                 headers=foreign_payload,
             )
-            await assert_forbidden(download_resp)
+            await assert_not_found(download_resp)
 
             output_resp = await client.get(
                 f"/ui/api/sessions/{session_id}/output",
                 headers=foreign_payload,
             )
-            await assert_forbidden(output_resp)
+            await assert_not_found(output_resp)
 
             history_resp = await client.get(
                 f"/ui/api/sessions/{session_id}/history",
                 headers=foreign_payload,
             )
-            await assert_forbidden(history_resp)
+            await assert_not_found(history_resp)
         finally:
             await client.close()
 

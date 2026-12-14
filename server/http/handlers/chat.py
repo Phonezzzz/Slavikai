@@ -157,11 +157,14 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 code="session_capacity_exceeded",
             )
         except PermissionError:
+            # Another principal's session: same explicit refusal as a
+            # missing session on the explicit-resource paths, no
+            # existence oracle between principals.
             return error_response(
-                status=403,
-                message="Session access forbidden.",
+                status=404,
+                message="Session not found.",
                 error_type="invalid_request_error",
-                code="session_forbidden",
+                code="session_not_found",
             )
 
     agent_lock = _agent_lock_for_request(request, explicit_session_id)

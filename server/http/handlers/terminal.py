@@ -11,7 +11,7 @@ from server.http_api import (
     UI_SESSION_HEADER,
     _load_effective_session_security,
     _resolve_ui_session_id_for_principal,
-    _session_forbidden_response,
+    _session_not_found_response,
     _workspace_root_for_session,
 )
 from server.ui_hub import UIHub
@@ -37,7 +37,7 @@ async def _resolve_terminal_session_id(
     if session_error is not None:
         return None, session_error
     if session_id is None:
-        return None, _session_forbidden_response()
+        return None, _session_not_found_response()
     return session_id, None
 
 
@@ -94,7 +94,7 @@ async def handle_ui_terminal_create(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     yolo_error = await _require_terminal_yolo(request, session_id)
     if yolo_error is not None:
         return yolo_error
@@ -138,7 +138,7 @@ async def handle_ui_terminal_get(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     workspace_root = str(await _workspace_root_for_session(request.app["ui_hub"], session_id))
     snapshot = await _terminal_manager(request).get_snapshot(session_id)
     payload: dict[str, JSONValue]
@@ -156,7 +156,7 @@ async def handle_ui_terminal_input(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     yolo_error = await _require_terminal_yolo(request, session_id)
     if yolo_error is not None:
         return yolo_error
@@ -217,7 +217,7 @@ async def handle_ui_terminal_resize(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     yolo_error = await _require_terminal_yolo(request, session_id)
     if yolo_error is not None:
         return yolo_error
@@ -281,7 +281,7 @@ async def handle_ui_terminal_close(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     workspace_root = str(await _workspace_root_for_session(request.app["ui_hub"], session_id))
     try:
         snapshot = await _terminal_manager(request).close(session_id)
@@ -301,7 +301,7 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     manager = _terminal_manager(request)
     snapshot = await manager.get_snapshot(session_id)
     if snapshot is None:

@@ -10,7 +10,7 @@ from server.http.common.responses import error_response
 from server.http_api import (
     UI_SESSION_HEADER,
     _resolve_ui_session_id_for_principal,
-    _session_forbidden_response,
+    _session_not_found_response,
 )
 from server.ui_hub import UIHub
 from shared.models import JSONValue
@@ -49,7 +49,7 @@ async def _handle_ui_events_stream(
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     last_event_id_raw = request.headers.get("Last-Event-ID")
     last_event_id = (
         last_event_id_raw.strip()

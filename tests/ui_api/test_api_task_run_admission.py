@@ -477,7 +477,7 @@ def test_api_implicit_scope_does_not_read_foreign_ui_context(tmp_path, monkeypat
                 json={"model": "slavik", "messages": [{"role": "user", "content": "hi"}]},
             )
             if explicit:
-                assert response.status == 403
+                assert response.status == 404
                 assert agent.brain.calls == 0
             else:
                 assert response.status == 200

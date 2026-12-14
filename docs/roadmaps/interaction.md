@@ -198,15 +198,30 @@ replace; automation trace diagnostics
 а глобальный trace log principal не записывает, поэтому владение automation-трейсом
 недоказуемо по данным и plain api token получает 404 `trace_not_found`; повышение
 сессии до yolo, переход в desktop mode, старт локальной Ollama и STT — owner-only
-(403 `owner_required`), member сохраняет sandbox/index и ask/plan/act/auto. Claim
-`identity.principal_isolation` v4, тесты двух principals —
+(403 `owner_required`), member сохраняет sandbox/index и ask/plan/act/auto. Отказ по
+чужой сессии унифицирован с отсутствующей (`404 session_not_found`) на
+explicit-resource, resolve и automation путях: probing чужого session id не даёт
+oracle существования; создание сессии по клиентскому id по-прежнему отличимо от
+отказа (named automation sessions и UI continuity — семантика создания не менялась).
+Глобальная конфигурация в settings (providers и наличие ключей, policy/yolo,
+глобальные tools, memory/embeddings конфиг, default model, TTS endpoint) — только
+owner (admin Bearer lane сохраняет видимость); member получает личные preferences,
+embeddings status для не-owner редактирует сырой error и install_command, ошибка
+каталога моделей для не-owner санитизирована. Claim
+`identity.principal_isolation` v5, тесты двух principals —
 `tests/test_principal_isolation_gates.py`.
 
 **Остаток.** Существующие сессии member с уже установленным yolo/desktop не
 мигрируются молча — решение Owner, если такие существуют. Member с index-профилем
-по-прежнему может выбрать root вне домашней директории, а глобальная конфигурация
-частично видна member в settings/models/embeddings status. Oracle 403/404 между
-principal не унифицирован. `/healthz` публичен и отдаёт version/build_sha. Automation
+может выбрать root вне домашней директории: аудит 2026-12-14 показал, что это
+семантика профиля по построению (index обязан быть вне home, home для index закрыт,
+`workspace_paths.py`), а member сохраняет index намеренно; но комбинация
+member+index как продуктовое решение в каноне не принята — нужен выбор Owner
+(принять как есть / ограничить member-index managed pool / запретить index member),
+поведение до решения не меняется; index даёт member workspace-write/git по любому
+каталогу вне home, доступному процессу, кроме private runtime paths. Создание
+сессии по клиентскому id отличимо от отказа (см. выше). `/healthz` публичен и
+отдаёт version/build_sha. Automation
 lane — один principal на токен (api и admin — разные principal). Static-agent режим
 остаётся отдельной поверхностью. До расширения состава пользователей нужны проверки
 остальных чтений, delegation и metadata: наличие JWT не решает доступ к фактам

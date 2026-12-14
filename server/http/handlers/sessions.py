@@ -19,7 +19,7 @@ from llm.types import is_chatgpt_plan_provider
 from server import http_api as api
 from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common import ui_settings
-from server.http.common.auth import _require_owner
+from server.http.common.auth import _request_identity, _require_owner
 from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.http.common.model_config_snapshot import build_model_config_snapshot
@@ -58,7 +58,7 @@ from server.http_api import (
     _safe_zip_entry_name,
     _sanitize_download_filename,
     _serialize_persisted_session,
-    _session_forbidden_response,
+    _session_not_found_response,
     _utc_iso,
     _workspace_root_for_session,
 )
@@ -187,6 +187,8 @@ async def handle_ui_chats_import(request: web.Request) -> web.Response:
 
 
 async def handle_ui_models(request: web.Request) -> web.Response:
+    identity = _request_identity(request)
+    owner = identity is not None and identity.role == "owner"
     provider_query = request.query.get("provider", "").strip().lower()
     summary_only = request.query.get("summary", "").strip().lower() in {"1", "true", "yes"}
     strict = request.query.get("strict", "").strip().lower() in {"1", "true", "yes"}
@@ -280,6 +282,11 @@ async def handle_ui_models(request: web.Request) -> web.Response:
             catalog_source = "documented"
         elif (strict or discovery_only or instance is not None) and error_text is None:
             catalog_source = "endpoint"
+        if error_text is not None and not owner:
+            # Raw catalog fetch errors can carry endpoint details of
+            # the installation configuration; a member only needs to
+            # know the catalog is unavailable.
+            error_text = "Каталог провайдера недоступен."
         payload_items.append(
             {
                 "provider": provider,
@@ -493,7 +500,7 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             return origin_error
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
     if session_error is not None or session_id is None:
-        return session_error or _session_forbidden_response()
+        return session_error or _session_not_found_response()
     model_lock = _agent_lock_for_request(request, session_id)
     generations = cast(ChatCancellationRegistry, request.app["chat_cancellation_registry"])
     plans = cast(PlanCancellationRegistry, request.app["plan_cancellation_registry"])

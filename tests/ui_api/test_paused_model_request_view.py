@@ -103,7 +103,7 @@ def test_owned_paused_model_request_is_read_only_and_never_initializes(monkeypat
             }
             assert (
                 await client.get("/ui/api/session/paused-model-request", headers=foreign)
-            ).status == 403
+            ).status == 404
             assert (
                 await client.post("/ui/api/session/paused-model-request", headers=headers, json={})
             ).status == 405

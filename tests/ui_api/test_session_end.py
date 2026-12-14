@@ -271,9 +271,9 @@ def test_end_session_respects_session_ownership_and_decision_binding(tmp_path, m
                 headers={"X-Slavik-Session": foreign},
                 json={"content": "/end-session"},
             )
-            assert forbidden.status == 403
+            assert forbidden.status == 404
             forbidden = await _choose(client, foreign, decision, "confirm")
-            assert forbidden.status == 403
+            assert forbidden.status == 404
             assert (await hub.get_session_decision(sid))["id"] == decision["id"]
             assert brain.calls == syncs == []
             assert agent.short_term

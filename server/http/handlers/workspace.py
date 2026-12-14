@@ -42,7 +42,7 @@ from server.http_api import (
     _normalize_ui_decision,
     _resolve_ui_session_id_for_principal,
     _resolve_workspace_root_candidate,
-    _session_forbidden_response,
+    _session_not_found_response,
     _set_current_plan_step_status,
     _workspace_git_diff,
     _workspace_root_for_session,
@@ -93,7 +93,7 @@ async def handle_ui_workspace_root_select(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     expected_model = await _resolve_runtime_main_for_session(request, session_id)
     workflow = await hub.get_session_workflow(session_id)
     if _normalize_mode_value(workflow.get("mode"), default="ask") == "plan":
@@ -232,7 +232,7 @@ async def handle_ui_workspace_index_run(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     workflow = await hub.get_session_workflow(session_id)
     if _normalize_mode_value(workflow.get("mode"), default="ask") == "plan":
         return error_response(
@@ -280,7 +280,7 @@ async def handle_ui_workspace_git_diff(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     root_path = await _workspace_root_for_session(hub, session_id)
     diff, error = _workspace_git_diff(root_path)
     response = json_response(
@@ -302,7 +302,7 @@ async def handle_ui_workspace_browse(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     path_raw = request.query.get("path", "")
     _, effective_policy = await _load_effective_session_security(hub=hub, session_id=session_id)
     profile = _normalize_policy_profile(effective_policy.get("profile"))
@@ -336,7 +336,7 @@ async def handle_ui_workspace_git_status(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     root_path = await _workspace_root_for_session(hub, session_id)
     result = git_status(root_path)
     response = json_response(
@@ -412,7 +412,7 @@ async def handle_ui_workspace_git_stage(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     payload = await request.json() if request.can_read_body else {}
     paths_raw = payload.get("paths") if isinstance(payload, dict) else None
     all_raw = payload.get("all") if isinstance(payload, dict) else None
@@ -457,7 +457,7 @@ async def handle_ui_workspace_git_unstage(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     payload = await request.json() if request.can_read_body else {}
     paths_raw = payload.get("paths") if isinstance(payload, dict) else None
     all_raw = payload.get("all") if isinstance(payload, dict) else None
@@ -502,7 +502,7 @@ async def handle_ui_workspace_git_commit(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     payload = await request.json() if request.can_read_body else {}
     message = payload.get("message") if isinstance(payload, dict) else ""
     if not isinstance(message, str) or not message.strip():
@@ -540,7 +540,7 @@ async def _resolve_workspace_session(
     if session_error is not None:
         return None, None, set(), session_error
     if session_id is None:
-        return None, None, set(), _session_forbidden_response()
+        return None, None, set(), _session_not_found_response()
     agent = await api._resolve_agent(request, session_id)
     approved_categories = await session_store.get_categories(_agent_scope(request, session_id))
     return agent, session_id, approved_categories, None
@@ -554,7 +554,7 @@ async def _resolve_workspace_session_id(
     if session_error is not None:
         return None, session_error
     if session_id is None:
-        return None, _session_forbidden_response()
+        return None, _session_not_found_response()
     return session_id, None
 
 
@@ -675,7 +675,7 @@ async def handle_ui_workspace_tree(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     path_raw = request.query.get("path")
     recursive_raw = request.query.get("recursive")
     max_depth_raw = request.query.get("max_depth")
@@ -775,7 +775,7 @@ async def handle_ui_workspace_file_get(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     path_raw = request.query.get("path", "")
     path_value = path_raw.strip()
     if not path_value:
@@ -823,7 +823,7 @@ async def handle_ui_workspace_file_put(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
     try:
@@ -939,7 +939,7 @@ async def handle_ui_workspace_file_create(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
     try:
@@ -1024,7 +1024,7 @@ async def handle_ui_workspace_file_rename(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
     try:
@@ -1100,7 +1100,7 @@ async def handle_ui_workspace_file_move(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
     try:
@@ -1176,7 +1176,7 @@ async def handle_ui_workspace_file_delete(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
     payload: dict[str, object] = {}
@@ -1258,7 +1258,7 @@ async def handle_ui_workspace_patch(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
     try:
@@ -1344,7 +1344,7 @@ async def handle_ui_workspace_run(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
     try:
@@ -1420,7 +1420,7 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     if agent is None:
         return api._model_not_selected_response()
     try:
@@ -1504,7 +1504,7 @@ async def handle_ui_workspace_root_get(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     root_path = await _workspace_root_for_session(hub, session_id)
     _, policy = await _load_effective_session_security(hub=hub, session_id=session_id)
     response = json_response(
@@ -1555,10 +1555,10 @@ async def handle_ui_session_security_get(request: web.Request) -> web.Response:
         return session_error
     principal_id = _request_principal_id(request)
     if session_id is None or principal_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     snapshot = await hub.get_session_security_snapshot(session_id, principal_id=principal_id)
     if snapshot is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     workspace_root = await _workspace_root_for_session(hub, session_id)
     return _session_security_response(session_id, snapshot, workspace_root)
 
@@ -1569,7 +1569,7 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     if "If-Match" not in request.headers:
         return error_response(
             status=428,
@@ -1592,7 +1592,7 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
         )
     principal_id = _request_principal_id(request)
     if principal_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     try:
         payload = await request.json()
     except Exception as exc:  # noqa: BLE001
@@ -1772,7 +1772,7 @@ async def handle_ui_session_security_post(request: web.Request) -> web.Response:
                 tools_state=normalized_tools,
             )
         except PermissionError:
-            return _session_forbidden_response()
+            return _session_not_found_response()
         except ValueError:
             return error_response(
                 status=409,

@@ -324,7 +324,7 @@ def test_other_principal_cannot_change_owned_session(monkeypatch, tmp_path):
                 json={"provider": "local", "model": "other"},
                 headers={"Cf-Access-Jwt-Assertion": "member", api.UI_SESSION_HEADER: session},
             )
-            assert response.status == 403
+            assert response.status == 404
             assert await app["runtime_model_resolver"].resolve_main(session) == config
             assert calls == []
         finally:

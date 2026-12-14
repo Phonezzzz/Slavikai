@@ -1,5 +1,6 @@
 """Principal isolation gates: import sanitization, per-principal prune,
-automation trace ownership, and owner-only host privileges.
+automation trace ownership, owner-only host privileges, anti-oracle
+session refusals, and installation-config redaction for members.
 
 Two browser principals (owner/member via stubbed Cloudflare Access) plus
 the automation Bearer lane. Every gate asserts an explicit refusal for
@@ -504,5 +505,188 @@ def test_read_paths_do_not_materialize_missing_session() -> None:
         with pytest.raises(KeyError):
             await hub.subscribe("missing")
         assert hub._sessions == {}
+
+    asyncio.run(run())
+
+
+def test_foreign_session_is_indistinguishable_from_missing(monkeypatch, tmp_path) -> None:
+    """Anti-oracle: probing another principal's session id must give
+    byte-identical refusals to probing a missing id, on the explicit
+    resource paths, the resolve lane, and the automation lane."""
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path)
+        try:
+            hub = client.app["ui_hub"]
+            owner_session = await hub.create_session(principal_id_for_email("owner@example.com"))
+            missing_session = "missing-session-id"
+
+            async def probe(session_id: str) -> list[tuple[int, dict]]:
+                results: list[tuple[int, dict]] = []
+                calls = [
+                    client.get(f"/ui/api/sessions/{session_id}", headers=MEMBER),
+                    client.get(f"/ui/api/sessions/{session_id}/history", headers=MEMBER),
+                    client.get(f"/ui/api/sessions/{session_id}/files", headers=MEMBER),
+                    client.get(f"/ui/api/sessions/{session_id}/runs/recovery", headers=MEMBER),
+                    client.patch(
+                        f"/ui/api/sessions/{session_id}/title",
+                        headers=MEMBER,
+                        json={"title": "hijacked"},
+                    ),
+                    client.delete(f"/ui/api/sessions/{session_id}", headers=MEMBER),
+                ]
+                for call in calls:
+                    response = await call
+                    results.append((response.status, await response.json()))
+                return results
+
+            foreign = await probe(owner_session)
+            missing = await probe(missing_session)
+            assert foreign == missing
+            for status, payload in foreign:
+                assert status == 404
+                assert payload["error"]["code"] == "session_not_found"
+
+            # Resolve lane (session id in the header): a foreign id is
+            # refused with the same shape, not 403.
+            resolve_foreign = await client.get(
+                "/ui/api/status",
+                headers={**MEMBER, "X-Slavik-Session": owner_session},
+            )
+            assert resolve_foreign.status == 404
+            assert (await resolve_foreign.json())["error"]["code"] == "session_not_found"
+
+            # Automation lane: the owner's session id in runtime meta
+            # is refused like a missing session.
+            automation = await client.post(
+                "/v1/chat/completions",
+                headers=API_BEARER,
+                json={
+                    "model": "slavik",
+                    "messages": [{"role": "user", "content": "read owner state"}],
+                    "slavik_meta": {
+                        "runtime_mode": "auto",
+                        "runtime_session_id": owner_session,
+                    },
+                },
+            )
+            assert automation.status == 404
+            assert (await automation.json())["error"]["code"] == "session_not_found"
+
+            # The owner's own access still works.
+            owner_status = await client.get(
+                "/ui/api/status",
+                headers={**OWNER, "X-Slavik-Session": owner_session},
+            )
+            assert owner_status.status == 200
+            owner_get = await client.get(f"/ui/api/sessions/{owner_session}", headers=OWNER)
+            assert owner_get.status == 200
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_member_settings_payload_has_no_installation_config(monkeypatch, tmp_path) -> None:
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path)
+        try:
+            member = await client.get("/ui/api/settings", headers=MEMBER)
+            assert member.status == 200
+            member_settings = (await member.json())["settings"]
+            for key in (
+                "model",
+                "model_config_snapshot",
+                "context_budget_snapshot",
+                "memory",
+                "tools",
+                "policy",
+                "audio",
+                "providers",
+                "chatgpt_plan_available",
+            ):
+                assert key not in member_settings, key
+            assert member_settings["can_manage_installation"] is False
+            # Personal preferences stay available to the member.
+            assert "preferences_etag" in member_settings
+            assert "preferences_subject" in member_settings
+
+            owner = await client.get("/ui/api/settings", headers=OWNER)
+            assert owner.status == 200
+            owner_settings = (await owner.json())["settings"]
+            for key in ("model", "memory", "tools", "policy", "audio", "providers"):
+                assert key in owner_settings, key
+            assert owner_settings["can_manage_installation"] is True
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_member_embeddings_status_redacts_error_and_install_command(monkeypatch, tmp_path) -> None:
+    from server.embedding_download import EmbeddingDownloadSnapshot
+
+    class _StubManager:
+        async def shutdown(self) -> None:
+            return None
+
+        async def status(self, model: str) -> EmbeddingDownloadSnapshot:
+            return EmbeddingDownloadSnapshot(
+                model=model,
+                state="error",
+                error="load failed: /home/owner/.cache/huggingface/hub/model",
+            )
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path)
+        try:
+            client.app["embedding_download_manager"] = _StubManager()
+            member = await client.get("/ui/api/embeddings/status", headers=MEMBER)
+            assert member.status == 200
+            member_payload = await member.json()
+            assert member_payload["state"] == "error"
+            assert member_payload["error"] is None
+            assert "install_command" not in member_payload
+            assert member_payload["can_download"] is False
+            assert member_payload["can_activate"] is False
+
+            owner = await client.get("/ui/api/embeddings/status", headers=OWNER)
+            assert owner.status == 200
+            owner_payload = await owner.json()
+            assert owner_payload["error"] == (
+                "load failed: /home/owner/.cache/huggingface/hub/model"
+            )
+            assert owner_payload["install_command"] == "make install-beta"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_member_models_catalog_error_is_sanitized(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        "server.http_api._fetch_provider_models",
+        lambda provider, **kwargs: (
+            [],
+            "GET https://internal.example/v1/models failed: /home/owner/key",
+        ),
+    )
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path)
+        try:
+            member = await client.get("/ui/api/models?provider=deepseek&strict=1", headers=MEMBER)
+            assert member.status == 200
+            member_rows = (await member.json())["providers"]
+            assert len(member_rows) == 1
+            assert member_rows[0]["error"] == "Каталог провайдера недоступен."
+            assert "internal.example" not in json.dumps(member_rows)
+
+            owner = await client.get("/ui/api/models?provider=deepseek&strict=1", headers=OWNER)
+            assert owner.status == 200
+            owner_rows = (await owner.json())["providers"]
+            assert "internal.example" in owner_rows[0]["error"]
+        finally:
+            await client.close()
 
     asyncio.run(run())

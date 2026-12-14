@@ -313,8 +313,10 @@ def test_cloudflare_browser_lane_is_separate_from_bearer_automation(tmp_path: Pa
                     },
                 },
             )
-            assert automation_runtime.status == 403
-            assert (await automation_runtime.json())["error"]["code"] == "session_forbidden"
+            # Anti-oracle: the owner's session is refused to the
+            # automation lane exactly like a missing session.
+            assert automation_runtime.status == 404
+            assert (await automation_runtime.json())["error"]["code"] == "session_not_found"
 
             member_persistent = await client.get(
                 "/ui/api/desktop/approvals",

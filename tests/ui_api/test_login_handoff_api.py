@@ -187,7 +187,7 @@ def test_login_handoff_waits_then_done_resumes_once(tmp_path, monkeypatch) -> No
                     "X-Slavik-Session": session_id,
                 },
             )
-            assert foreign.status == 403
+            assert foreign.status == 404
 
             # Пользователь ввёл пароль и MFA сам, в окне Chromium.
             playwright.chromium.contexts[0].pages[0].type_credentials()

@@ -167,6 +167,7 @@ class SettingsRuntimeBindings:
     def build_settings_payload(
         self,
         *,
+        include_installation_config: bool = True,
         include_custom_providers: bool = True,
         include_context_budget: bool = False,
         include_model_config: bool = False,
@@ -198,9 +199,15 @@ class SettingsRuntimeBindings:
                 ui_settings.CUSTOM_PROVIDER_PREFIX
             ):
                 default_model_payload = None
+        # Installation-wide configuration (default model, memory and
+        # embeddings config, global tools/policy state, provider key
+        # presence, TTS endpoint) is owner-only: a member's settings
+        # payload carries only their personal preferences, merged by
+        # the handler. The member UI parsers tolerate the absence of
+        # every omitted section.
         return {
             "settings": {
-                "model": default_model_payload,
+                **({"model": default_model_payload} if include_installation_config else {}),
                 **(
                     {"model_config_snapshot": build_model_config_snapshot(default_model)}
                     if include_model_config
@@ -292,30 +299,38 @@ class SettingsRuntimeBindings:
                     if shell_defaults is not None
                     else {}
                 ),
-                "memory": {
-                    "inbox_max_items": memory_config.inbox_max_items,
-                    "inbox_ttl_days": memory_config.inbox_ttl_days,
-                    "inbox_writes_per_minute": memory_config.inbox_writes_per_minute,
-                    "embeddings": {
-                        "provider": embeddings_settings.provider,
-                        "local_model": embeddings_settings.local_model,
-                        "openai_model": embeddings_settings.openai_model,
-                    },
-                },
-                "tools": {
-                    "state": tools_state,
-                    "registry": tools_registry,
-                },
-                "policy": {
-                    "profile": policy_profile,
-                    "yolo_armed": yolo_armed,
-                    "yolo_armed_at": yolo_armed_at,
-                },
-                "audio": {
-                    "tts": ui_settings._tts_settings_payload(api_keys_path=self._api_keys_path()),
-                },
-                "providers": self.provider_settings_payload(
-                    include_custom_providers=include_custom_providers
+                **(
+                    {
+                        "memory": {
+                            "inbox_max_items": memory_config.inbox_max_items,
+                            "inbox_ttl_days": memory_config.inbox_ttl_days,
+                            "inbox_writes_per_minute": memory_config.inbox_writes_per_minute,
+                            "embeddings": {
+                                "provider": embeddings_settings.provider,
+                                "local_model": embeddings_settings.local_model,
+                                "openai_model": embeddings_settings.openai_model,
+                            },
+                        },
+                        "tools": {
+                            "state": tools_state,
+                            "registry": tools_registry,
+                        },
+                        "policy": {
+                            "profile": policy_profile,
+                            "yolo_armed": yolo_armed,
+                            "yolo_armed_at": yolo_armed_at,
+                        },
+                        "audio": {
+                            "tts": ui_settings._tts_settings_payload(
+                                api_keys_path=self._api_keys_path()
+                            ),
+                        },
+                        "providers": self.provider_settings_payload(
+                            include_custom_providers=include_custom_providers
+                        ),
+                    }
+                    if include_installation_config
+                    else {}
                 ),
             },
         }

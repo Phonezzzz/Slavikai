@@ -284,4 +284,4 @@ async def _assert_plan_routes() -> None:
             headers={"Authorization": "Bearer automation-token", "X-Slavik-Session": session_id},
             json={"model": "slavik", "messages": [{"role": "user", "content": "test"}]},
         )
-        assert automation.status == 403
+        assert automation.status == 404

@@ -2263,15 +2263,17 @@ def test_ui_chat_send_rejects_oversized_attachment() -> None:
     asyncio.run(run())
 
 
-def test_foreign_session_returns_403_consistently(monkeypatch) -> None:
+def test_foreign_session_returns_404_consistently(monkeypatch) -> None:
     monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", "secondary-principal-token")
 
-    async def assert_forbidden(response) -> None:
-        assert response.status == 403
+    async def assert_not_found(response) -> None:
+        # Anti-oracle: another principal's session is refused exactly
+        # like a missing one (404 session_not_found), never 403.
+        assert response.status == 404
         payload = await response.json()
         error = payload.get("error")
         assert isinstance(error, dict)
-        assert error.get("code") == "session_forbidden"
+        assert error.get("code") == "session_not_found"
 
     async def run() -> None:
         app = create_app(
@@ -2308,42 +2310,42 @@ def test_foreign_session_returns_403_consistently(monkeypatch) -> None:
                 f"/ui/api/sessions/{session_id}",
                 headers=foreign_payload,
             )
-            await assert_forbidden(session_get_resp)
+            await assert_not_found(session_get_resp)
 
             title_resp = await client.patch(
                 f"/ui/api/sessions/{session_id}/title",
                 headers=foreign_payload,
                 json={"title": "hijacked"},
             )
-            await assert_forbidden(title_resp)
+            await assert_not_found(title_resp)
 
             folder_resp = await client.put(
                 f"/ui/api/sessions/{session_id}/folder",
                 headers=foreign_payload,
                 json={"folder_id": None},
             )
-            await assert_forbidden(folder_resp)
+            await assert_not_found(folder_resp)
 
             session_model_resp = await client.post(
                 "/ui/api/session-model",
                 headers=foreign_headers,
                 json={"provider": "local", "model": model_id},
             )
-            await assert_forbidden(session_model_resp)
+            await assert_not_found(session_model_resp)
 
             chat_resp = await client.post(
                 "/ui/api/chat/send",
                 headers=foreign_headers,
                 json={"content": "foreign request"},
             )
-            await assert_forbidden(chat_resp)
+            await assert_not_found(chat_resp)
 
             project_resp = await client.post(
                 "/ui/api/tools/project",
                 headers=foreign_headers,
                 json={"command": "find", "args": "README.md"},
             )
-            await assert_forbidden(project_resp)
+            await assert_not_found(project_resp)
         finally:
             await client.close()
 

@@ -46,7 +46,7 @@ from server.http_api import (
     _resolve_ui_session_id_for_principal,
     _selected_model_snapshot,
     _serialize_approval_request,
-    _session_forbidden_response,
+    _session_not_found_response,
     _set_current_plan_step_status,
     _sync_session_runtime_override,
 )
@@ -114,7 +114,7 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
         if session_error is not None:
             return session_error
         if resolved_session_id is None:
-            return _session_forbidden_response()
+            return _session_not_found_response()
         session_id = resolved_session_id
         model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
         selected_model_metadata = await hub.get_session_model(session_id)

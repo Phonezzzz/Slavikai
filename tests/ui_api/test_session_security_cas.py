@@ -85,7 +85,7 @@ def test_security_cas_keeps_first_writer_and_survives_restart(monkeypatch, tmp_p
                         **matching,
                         "Cf-Access-Jwt-Assertion": "member" if who == "owner" else "owner",
                     },
-                    403,
+                    404,
                 ),
             ]:
                 stale = await client.post(

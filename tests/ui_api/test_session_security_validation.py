@@ -101,7 +101,7 @@ def test_valid_combined_security_and_rejected_policy_preserve_existing_guards(
                 headers={**headers, "Cf-Access-Jwt-Assertion": foreign},
                 json={"policy": {"profile": "sandbox"}, "tools": {"state": {"fs": True}}},
             )
-            assert denied.status == 403
+            assert denied.status == 404
             assert await hub.get_session(session) == persisted
         finally:
             await client.close()

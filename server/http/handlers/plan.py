@@ -49,7 +49,7 @@ from server.http_api import (
     _run_plan_readonly_audit,
     _run_plan_runner,
     _serialize_task_packet_payload,
-    _session_forbidden_response,
+    _session_not_found_response,
     _task_with_status,
     _utc_now_iso,
     _workspace_root_for_session,
@@ -122,7 +122,7 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     workflow = await hub.get_session_workflow(session_id)
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     if mode != "plan":
@@ -235,7 +235,7 @@ async def handle_ui_plan_approve(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     workflow = await hub.get_session_workflow(session_id)
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     if mode != "plan":
@@ -311,7 +311,7 @@ async def handle_ui_plan_edit(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     workflow = await hub.get_session_workflow(session_id)
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
     if mode != "plan":
@@ -433,7 +433,7 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     decision_model = await _resolve_runtime_main_for_session(request, session_id)
     workflow = await hub.get_session_workflow(session_id)
     mode = _normalize_mode_value(workflow.get("mode"), default="ask")
@@ -819,7 +819,7 @@ async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     snapshot = await hub.get_session_workflow(session_id)
     requested_plan = _normalize_plan_payload(snapshot.get("active_plan"))
     requested_plan_id = requested_plan.get("plan_id") if requested_plan is not None else None

@@ -81,6 +81,9 @@ from server.http.common.auth import (
     _session_forbidden_response as _session_forbidden_response,
 )
 from server.http.common.auth import (
+    _session_not_found_response as _session_not_found_response,
+)
+from server.http.common.auth import (
     auth_gate_middleware as auth_gate_middleware,
 )
 from server.http.common.responses import (

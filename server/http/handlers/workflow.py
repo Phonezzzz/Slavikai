@@ -24,7 +24,7 @@ from server.http_api import (
     _normalize_ui_decision,
     _resolve_agent,
     _resolve_ui_session_id_for_principal,
-    _session_forbidden_response,
+    _session_not_found_response,
     _workspace_root_for_session,
 )
 from server.ui_hub import UIHub
@@ -37,7 +37,7 @@ async def handle_ui_status(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     workspace_root = await _workspace_root_for_session(hub, session_id)
     effective_tools, policy = await _load_effective_session_security(hub=hub, session_id=session_id)
     workflow = await hub.get_session_workflow(session_id)
@@ -84,7 +84,7 @@ async def handle_ui_state(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     workflow = await hub.get_session_workflow(session_id)
     decision = _normalize_ui_decision(
         await hub.get_session_decision(session_id),
@@ -142,7 +142,7 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
     mode_raw = payload.get("mode")
     if not isinstance(mode_raw, str) or mode_raw.strip().lower() not in SESSION_MODES:
         return error_response(
@@ -327,7 +327,7 @@ async def handle_ui_runtime_init(request: web.Request) -> web.Response:
     if session_error is not None:
         return session_error
     if session_id is None:
-        return _session_forbidden_response()
+        return _session_not_found_response()
 
     # Проверяем занятость ДО взятия agent lock: _resolve_agent держит scope-lock
     # на всё время выполнения активной задачи, поэтому если проверять после,

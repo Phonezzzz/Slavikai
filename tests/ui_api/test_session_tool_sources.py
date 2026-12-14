@@ -53,7 +53,7 @@ def test_owned_session_tool_sources_use_captured_override_not_value_difference(
                     "/ui/api/session/security",
                     headers={"Cf-Access-Jwt-Assertion": foreign, "X-Slavik-Session": session},
                 )
-                assert denied.status == 403
+                assert denied.status == 404
                 assert "tool_sources" not in await denied.json()
                 # A later read follows current configuration, never creates an override.
                 defaults["shell"] = not defaults["shell"]

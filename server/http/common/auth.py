@@ -379,13 +379,25 @@ def _session_capacity_response() -> web.Response:
     )
 
 
-def _session_forbidden_response() -> web.Response:
+def _session_not_found_response() -> web.Response:
+    """Explicit refusal that does not oracle session existence.
+
+    A session owned by another principal and a session that does not
+    exist are indistinguishable to the caller: both are
+    ``404 session_not_found``. The refusal stays explicit (typed
+    error, not an empty result) per the principal-isolation
+    acceptance, it just carries no existence signal.
+    """
     return error_response(
-        status=403,
-        message="Session access forbidden.",
+        status=404,
+        message="Session not found.",
         error_type="invalid_request_error",
-        code="session_forbidden",
+        code="session_not_found",
     )
+
+
+# Legacy alias for call sites not yet renamed; same anti-oracle shape.
+_session_forbidden_response = _session_not_found_response
 
 
 async def _resolve_ui_session_id_for_principal(
@@ -409,7 +421,7 @@ async def _resolve_ui_session_id_for_principal(
             principal_id=principal_id,
         )
     except PermissionError:
-        return None, _session_forbidden_response()
+        return None, _session_not_found_response()
     except SessionCapacityError:
         # Global budget reached: refuse the new session explicitly
         # instead of evicting another principal's sessions.
@@ -433,11 +445,6 @@ async def _ensure_session_owned(
     access = await hub.get_session_access(session_id, principal_id)
     if access == "owned":
         return None
-    if access == "missing":
-        return error_response(
-            status=404,
-            message="Session not found.",
-            error_type="invalid_request_error",
-            code="session_not_found",
-        )
-    return _session_forbidden_response()
+    # "missing" and "forbidden" (another principal's session) get the
+    # same refusal: no existence oracle between principals.
+    return _session_not_found_response()

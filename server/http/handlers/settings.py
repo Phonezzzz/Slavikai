@@ -15,6 +15,7 @@ from server import http_api as api
 from server.agent_provider import AgentApplyFailure, ScopedAgentProvider
 from server.http.common import ui_settings
 from server.http.common.auth import (
+    _is_admin_bearer,
     _request_identity,
     _request_principal_id,
     _require_owner,
@@ -238,7 +239,12 @@ def _settings_response(request: web.Request) -> web.Response:
     if principal is None:
         raise RuntimeError("Request principal is unavailable")
     owner = _require_owner(request) is None
+    # The admin Bearer lane manages the installation through
+    # /slavik/admin/settings/security and reads the same payload
+    # back; it is not a member and keeps installation visibility.
+    installation = owner or _is_admin_bearer(request)
     payload = api._build_settings_payload(
+        include_installation_config=installation,
         include_custom_providers=owner,
         include_context_budget=owner,
         include_model_config=owner,
