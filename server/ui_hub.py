@@ -324,6 +324,15 @@ class _SessionState:
     # transient cancel response: resync and a second tab must restore an
     # unconfirmed stop instead of presenting the run as cleanly stopped.
     run_stop: dict[str, JSONValue] | None = None
+    # Stream id of the chat generation that owns the run_stop slot:
+    # claimed (with the fact cleared) when a generation starts, checked
+    # atomically under the hub lock when a cancel records its
+    # settlement. A bridge answer that arrives after a newer
+    # generation claimed the slot belongs to the old generation only
+    # and must not become the current workflow fact. In-memory only:
+    # after a restart no cancel is in flight, and the next generation
+    # claims the slot before any new settlement can be recorded.
+    run_stop_generation_id: str | None = None
     computer_events: list[dict[str, JSONValue]] = field(default_factory=list)
     created_at: str = field(default_factory=_utc_iso_now)
     updated_at: str = field(default_factory=_utc_iso_now)
@@ -1673,6 +1682,50 @@ class UIHub:
             logging.getLogger(__name__).exception("Committed plan edit delivery failed")
         return payload, None
 
+    async def claim_run_stop_generation(
+        self,
+        session_id: str,
+        generation_id: str,
+    ) -> dict[str, JSONValue]:
+        """A new chat generation supersedes the previous STOP settlement.
+
+        Atomically (hub lock) claims the run_stop slot for
+        ``generation_id`` and clears the previous fact, so a late
+        settlement from an older generation can no longer be recorded
+        as the current workflow fact (see ``record_run_stop``).
+        Publishes/persists only when a fact was actually cleared.
+        """
+        payload, _ = await self._set_session_workflow(
+            session_id,
+            run_stop=None,
+            run_stop_generation_id=generation_id,
+            claim_run_stop_generation=True,
+        )
+        return payload
+
+    async def record_run_stop(
+        self,
+        session_id: str,
+        *,
+        generation_id: str,
+        run_stop: dict[str, JSONValue],
+    ) -> bool:
+        """Record a STOP settlement iff its generation still owns the slot.
+
+        The currency check and the write happen under the same hub
+        lock as the claim in ``claim_run_stop_generation``, so a newer
+        generation starting concurrently either claims first (this
+        record is refused: no workflow change, no SSE event, no
+        persisted snapshot) or claims after (and clears the fact).
+        Returns True when the fact is the session's current one.
+        """
+        _, recorded = await self._set_session_workflow(
+            session_id,
+            run_stop=run_stop,
+            run_stop_generation_id=generation_id,
+        )
+        return recorded
+
     async def set_session_workflow(
         self,
         session_id: str,
@@ -1683,6 +1736,28 @@ class UIHub:
         auto_state: dict[str, JSONValue] | None | object = _UNSET,
         run_stop: dict[str, JSONValue] | None | object = _UNSET,
     ) -> dict[str, JSONValue]:
+        payload, _ = await self._set_session_workflow(
+            session_id,
+            mode=mode,
+            active_plan=active_plan,
+            active_task=active_task,
+            auto_state=auto_state,
+            run_stop=run_stop,
+        )
+        return payload
+
+    async def _set_session_workflow(
+        self,
+        session_id: str,
+        *,
+        mode: str | None = None,
+        active_plan: dict[str, JSONValue] | None | object = _UNSET,
+        active_task: dict[str, JSONValue] | None | object = _UNSET,
+        auto_state: dict[str, JSONValue] | None | object = _UNSET,
+        run_stop: dict[str, JSONValue] | None | object = _UNSET,
+        run_stop_generation_id: str | None = None,
+        claim_run_stop_generation: bool = False,
+    ) -> tuple[dict[str, JSONValue], bool]:
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
@@ -1714,11 +1789,26 @@ class UIHub:
                     state.auto_state = next_auto_state
                     state.auto_state_revision += 1
                     changed = True
+            run_stop_applied = run_stop is _UNSET
+            if claim_run_stop_generation:
+                # Claim + clear are one locked step: from here a late
+                # settlement of any older generation is refused.
+                state.run_stop_generation_id = run_stop_generation_id
             if run_stop is not _UNSET:
-                next_run_stop = _normalize_run_stop(run_stop)
-                if state.run_stop != next_run_stop:
-                    state.run_stop = next_run_stop
-                    changed = True
+                if (
+                    run_stop_generation_id is not None
+                    and not claim_run_stop_generation
+                    and state.run_stop_generation_id != run_stop_generation_id
+                ):
+                    # Superseded generation: its settlement stays in
+                    # the cancel response only, never in the workflow.
+                    run_stop_applied = False
+                else:
+                    run_stop_applied = True
+                    next_run_stop = _normalize_run_stop(run_stop)
+                    if state.run_stop != next_run_stop:
+                        state.run_stop = next_run_stop
+                        changed = True
             payload: dict[str, JSONValue] = _workflow_payload(
                 session_id,
                 mode=state.mode,
@@ -1741,7 +1831,7 @@ class UIHub:
         if subscribers:
             if event is not None:
                 self._publish_to_subscribers(subscribers, event)
-        return payload
+        return payload, run_stop_applied
 
     async def append_message(
         self,

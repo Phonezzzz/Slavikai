@@ -866,9 +866,11 @@ async def _handle_ui_send_impl(
 
         # A new generation supersedes the previous run's host-stop
         # settlement: the unconfirmed-stop warning must not outlive the
-        # run it described. set_session_workflow publishes nothing when
-        # the fact is already absent.
-        await hub.set_session_workflow(session_id, run_stop=None)
+        # run it described. The claim also bars a late settlement of
+        # the previous generation (its cancel may still be waiting on
+        # the bridge) from being recorded as this generation's fact.
+        # Publishes nothing when the fact is already absent.
+        await hub.claim_run_stop_generation(session_id, active_generation.stream_id)
 
         await hub.set_session_status(session_id, "busy")
         status_opened = True
@@ -2151,8 +2153,26 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     if run_stop.attempted:
         # Record the typed settlement as session workflow state so
         # resync and a second tab restore it (SSE session.workflow);
-        # a not-attempted answer must not erase a previous fact.
-        await hub.set_session_workflow(resolved_session_id, run_stop=run_stop.to_payload())
+        # a not-attempted answer must not erase a previous fact. The
+        # bridge answer can arrive after a newer generation started
+        # (this generation settled and freed the session first): then
+        # the settlement is this cancel's answer only and must not
+        # become the newer generation's workflow fact.
+        recorded = await hub.record_run_stop(
+            resolved_session_id,
+            generation_id=result.generation.stream_id,
+            run_stop=run_stop.to_payload(),
+        )
+        if not recorded:
+            logger.info(
+                "Late run STOP settlement for a superseded generation "
+                "not recorded as current workflow state",
+                extra={
+                    "session_id": resolved_session_id,
+                    "stream_id": result.generation.stream_id,
+                    "run_id": run_stop.run_id,
+                },
+            )
     response = json_response(
         {
             "session_id": resolved_session_id,
@@ -2253,8 +2273,9 @@ async def handle_ui_approval_continue(
     if callable(attach_run_sink):
         attach_run_sink(generation.run_binding)
     # Same supersede rule as a fresh send: this generation replaces the
-    # previous run-stop settlement in the session workflow.
-    await hub.set_session_workflow(session_id, run_stop=None)
+    # previous run-stop settlement in the session workflow and bars a
+    # late settlement of the previous generation from recording.
+    await hub.claim_run_stop_generation(session_id, generation.stream_id)
     worker: asyncio.Task[AgentResponse] | None = None
     created_rule: DesktopApprovalRule | None = None
     started = False

@@ -872,3 +872,157 @@ def test_new_send_clears_previous_run_stop_fact() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+class _DelayedStopCaller:
+    """Holds the bridge STOP answer until the test releases it."""
+
+    def __init__(self, outcome: object) -> None:
+        self.outcome = outcome
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls: list[tuple[str | None, str | None]] = []
+
+    async def stop(self, *, principal_id: str | None, run_id: str | None):  # noqa: ANN201
+        self.calls.append((principal_id, run_id))
+        self.entered.set()
+        await self.release.wait()
+        return self.outcome
+
+
+async def _late_stop_after_new_generation(outcome) -> None:  # noqa: ANN001
+    # DOT P2 scenario: generation A is cancelled, its bridge STOP
+    # answer is delayed; A settles and frees the session, generation
+    # B starts (claiming/clearing the run_stop slot), and only then
+    # does A's settlement arrive. It stays in A's cancel response but
+    # must not become B's workflow/SSE/persisted fact.
+    agent = _BindingDesktopAgent([DESKTOP_RUN_ID, "desktop-run-2"])
+    caller = _DelayedStopCaller(outcome)
+    client = await _create_client(agent)
+    try:
+        session_id, send_a = await _start_cancellable_send(client, agent)
+        headers = {"X-Slavik-Session": session_id}
+        hub = client.server.app["ui_hub"]
+        queue = await hub.subscribe(session_id)
+        client.server.app["run_stop_caller"] = caller
+        cancel_a = asyncio.create_task(client.post("/ui/api/chat/cancel", headers=headers))
+        await asyncio.wait_for(caller.entered.wait(), timeout=2)
+        # A has settled (the cancel handler reached the bridge call),
+        # so the session is free for generation B.
+        send_a_response = await asyncio.wait_for(send_a, timeout=2)
+        assert send_a_response.status == 200
+        agent.started.clear()
+        send_b = asyncio.create_task(
+            client.post(
+                "/ui/api/chat/send",
+                json={"content": "write another deliberately long response"},
+                headers=headers,
+            )
+        )
+        assert await asyncio.to_thread(agent.started.wait, 2)
+        while not queue.empty():
+            queue.get_nowait()
+
+        caller.release.set()
+        cancel_response = await asyncio.wait_for(cancel_a, timeout=2)
+        assert cancel_response.status == 200
+        cancel_payload = await cancel_response.json()
+        # A's own answer still carries its settlement.
+        assert cancel_payload["cancelled"] is True
+        assert cancel_payload["run_stop"] == outcome.to_payload()
+        assert caller.calls == [(_principal_id_from_token(TEST_API_TOKEN), DESKTOP_RUN_ID)]
+
+        workflow = await hub.get_session_workflow(session_id)
+        assert workflow["run_stop"] is None
+        event = await hub.get_session_workflow_event(session_id)
+        assert event["payload"]["run_stop"] is None
+        for endpoint in ("/ui/api/state", "/ui/api/status"):
+            snapshot = await (await client.get(endpoint, headers=headers)).json()
+            assert snapshot["run_stop"] is None, endpoint
+        persisted = [item for item in hub._storage.load_sessions() if item.session_id == session_id]
+        assert persisted and persisted[0].run_stop is None
+        late_events = []
+        while not queue.empty():
+            late_events.append(queue.get_nowait())
+        assert all(
+            not (item["type"] == "session.workflow" and item["payload"].get("run_stop") is not None)
+            for item in late_events
+        )
+
+        client.server.app["run_stop_caller"] = None
+        cancel_b = await client.post("/ui/api/chat/cancel", headers=headers)
+        assert cancel_b.status == 200
+        send_b_response = await asyncio.wait_for(send_b, timeout=2)
+        assert send_b_response.status == 200
+    finally:
+        await client.close()
+
+
+def test_late_unconfirmed_stop_does_not_become_new_generation_fact() -> None:
+    outcome = interpret_stop_result(DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True))
+    asyncio.run(_late_stop_after_new_generation(outcome))
+
+
+def test_late_settled_stop_does_not_become_new_generation_fact() -> None:
+    outcome = interpret_stop_result(DESKTOP_RUN_ID, _stop_result(stopped=True, unconfirmed=False))
+    asyncio.run(_late_stop_after_new_generation(outcome))
+
+
+def test_cancel_current_generation_settled_records_workflow_fact() -> None:
+    # Positive path: a settlement for the generation that still owns
+    # the slot is recorded exactly as before.
+    async def run() -> None:
+        agent = _BindingDesktopAgent([DESKTOP_RUN_ID])
+        caller = _RecordingCaller(
+            [interpret_stop_result(DESKTOP_RUN_ID, _stop_result(stopped=True, unconfirmed=False))]
+        )
+        client = await _create_client(agent)
+        try:
+            status, payload = await _cancelled_payload(client, agent=agent, caller=caller)
+            assert status == 200
+            hub = client.server.app["ui_hub"]
+            workflow = await hub.get_session_workflow(payload["session_id"])
+            assert workflow["run_stop"] == payload["run_stop"]
+            assert workflow["run_stop"]["settled"] is True
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_hub_run_stop_slot_claim_refuses_superseded_generation() -> None:
+    # The currency check and the write share the hub lock with the
+    # claim: after B claims, A's record is refused without an SSE
+    # workflow event; B's own record still lands.
+    from server.ui_hub import UIHub
+
+    async def run() -> None:
+        hub = UIHub()
+        fact_a = interpret_stop_result(
+            DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True)
+        ).to_payload()
+        fact_b = interpret_stop_result(
+            "desktop-run-2",
+            {
+                "run_id": "desktop-run-2",
+                "unconfirmed": False,
+                "desktop": {"stopped": True, "unconfirmed": False},
+            },
+        ).to_payload()
+        await hub.claim_run_stop_generation("S", "stream-a")
+        assert await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
+        assert (await hub.get_session_workflow("S"))["run_stop"] == fact_a
+
+        await hub.claim_run_stop_generation("S", "stream-b")
+        assert (await hub.get_session_workflow("S"))["run_stop"] is None
+        queue = await hub.subscribe("S")
+        assert not await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
+        assert (await hub.get_session_workflow("S"))["run_stop"] is None
+        assert queue.empty()
+        persisted = [item for item in hub._storage.load_sessions() if item.session_id == "S"]
+        assert persisted and persisted[0].run_stop is None
+
+        assert await hub.record_run_stop("S", generation_id="stream-b", run_stop=fact_b)
+        assert (await hub.get_session_workflow("S"))["run_stop"] == fact_b
+
+    asyncio.run(run())
