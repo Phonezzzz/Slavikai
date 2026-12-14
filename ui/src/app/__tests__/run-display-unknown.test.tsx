@@ -102,8 +102,8 @@ describe('honest unknown parsers (E06)', () => {
   });
 
   it('only an explicit cancelled:true confirms a chat stop', () => {
-    expect(parseChatCancelOutcome({ cancelled: true, stream_id: 's1' }))
-      .toEqual({ kind: 'confirmed', streamId: 's1', hostStop: 'absent' });
+    expect(parseChatCancelOutcome({ cancelled: true, session_id: 'C', stream_id: 's1' }))
+      .toEqual({ kind: 'confirmed', sessionId: 'C', streamId: 's1', hostStop: 'absent' });
     expect(parseChatCancelOutcome({ cancelled: false, stream_id: 's1' }).kind).toBe('unconfirmed');
     expect(parseChatCancelOutcome({ stream_id: 's1' }).kind).toBe('unconfirmed');
     expect(parseChatCancelOutcome(null).kind).toBe('unconfirmed');
@@ -130,9 +130,12 @@ describe('honest unknown parsers (E06)', () => {
     // The cancel outcome carries the host fact beside the generation fact.
     expect(parseChatCancelOutcome({
       cancelled: true,
+      session_id: 'C',
       stream_id: 's1',
       run_stop: { attempted: true, settled: false, unconfirmed: true },
-    })).toEqual({ kind: 'confirmed', streamId: 's1', hostStop: 'unconfirmed' });
+    })).toEqual({
+      kind: 'confirmed', sessionId: 'C', streamId: 's1', hostStop: 'unconfirmed',
+    });
   });
 
   it('formats freshness from updated_at and invents nothing for bad input', () => {
@@ -406,19 +409,28 @@ describe('unconfirmed host stop display (E06)', () => {
     const onStatusMessage = vi.fn();
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(BrowserSubjectProvider, { subject: 'a'.repeat(64), children });
-    const hook = renderHook(() => useSessionTransport({
-      sessionHeader: 'X-Test', selectedConversation: 'C', forceCanvasNext: false,
-      consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
-      onStatusMessage, onStreamWarning: vi.fn(), onRuntimePayload: vi.fn(),
-      onOpenStreamedArtifact: vi.fn(), setArtifactViewerArtifactId: vi.fn(),
-      loadSessions: async () => [],
-    }), { wrapper });
+    const hook = renderHook(
+      ({ conversation }: { conversation: string }) => useSessionTransport({
+        sessionHeader: 'X-Test', selectedConversation: conversation,
+        forceCanvasNext: false,
+        consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
+        onStatusMessage, onStreamWarning: vi.fn(), onRuntimePayload: vi.fn(),
+        onOpenStreamedArtifact: vi.fn(), setArtifactViewerArtifactId: vi.fn(),
+        loadSessions: async () => [],
+      }),
+      { wrapper, initialProps: { conversation: 'C' } },
+    );
     const emitEvent = (type: string, payload: unknown) => {
       act(() => {
         emit?.({ data: JSON.stringify({ type, payload }) } as MessageEvent<string>);
       });
     };
-    return { hook, onStatusMessage, emitEvent };
+    const switchConversation = (conversation: string) => {
+      act(() => {
+        hook.rerender({ conversation });
+      });
+    };
+    return { hook, onStatusMessage, emitEvent, switchConversation };
   };
 
   const jsonResponse = (payload: unknown) => ({
@@ -523,6 +535,344 @@ describe('unconfirmed host stop display (E06)', () => {
     emitEvent('session.resync_required', {});
     await waitFor(() => expect(onStatusMessage)
       .toHaveBeenCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE));
+    vi.unstubAllGlobals();
+  });
+
+  it('explicit run_stop:null clears the warning, an absent field does not', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    // Second tab: the warning is restored from the workflow fact...
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: unconfirmedRunStop,
+    });
+    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // ...an older payload without the field claims nothing...
+    onStatusMessage.mockClear();
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null,
+    });
+    expect(onStatusMessage).not.toHaveBeenCalled();
+    // ...and the fresh explicit reset (a new generation claimed the
+    // slot in the other tab) clears it.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: null,
+    });
+    expect(onStatusMessage).toHaveBeenLastCalledWith(null);
+    // The decision-workflow path follows the same rule.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: unconfirmedRunStop,
+    });
+    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    onStatusMessage.mockClear();
+    emitEvent('decision.packet', {
+      session_id: 'C', decision: null,
+      workflow: { mode: 'ask', active_plan: null, active_task: null, auto_state: null },
+    });
+    expect(onStatusMessage).not.toHaveBeenCalled();
+    emitEvent('decision.packet', {
+      session_id: 'C', decision: null,
+      workflow: {
+        mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+        run_stop: null,
+      },
+    });
+    expect(onStatusMessage).toHaveBeenLastCalledWith(null);
+    vi.unstubAllGlobals();
+  });
+
+  it('resync state: explicit run_stop:null clears, absent field does not', async () => {
+    let statePayload: Record<string, unknown> = {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, pending_decision: null,
+    };
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/state') {
+        return Promise.resolve(jsonResponse(statePayload));
+      }
+      if (/^\/ui\/api\/sessions\//.test(url)) {
+        return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: unconfirmedRunStop,
+    });
+    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    onStatusMessage.mockClear();
+    emitEvent('session.resync_required', {});
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/ui/api/state', expect.anything(),
+    ));
+    // Let the snapshot land: no run_stop field, warning survives.
+    await act(async () => { await Promise.resolve(); });
+    expect(onStatusMessage).not.toHaveBeenCalledWith(null);
+    statePayload = { ...statePayload, run_stop: null };
+    emitEvent('session.resync_required', {});
+    await waitFor(() => expect(onStatusMessage).toHaveBeenCalledWith(null));
+    vi.unstubAllGlobals();
+  });
+
+  it('a stale resync snapshot null does not erase a fresher local cancel warning', async () => {
+    let resolveState: ((value: unknown) => void) | null = null;
+    let resolveSend: ((value: unknown) => void) | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/state') {
+        return new Promise((resolve) => { resolveState = resolve; });
+      }
+      if (url === '/ui/api/chat/send') {
+        return new Promise((resolve) => { resolveSend = resolve; });
+      }
+      if (url === '/ui/api/chat/cancel') {
+        return Promise.resolve(jsonResponse({
+          cancelled: true, session_id: 'C', stream_id: 's1',
+          run_stop: unconfirmedRunStop,
+        }));
+      }
+      if (/^\/ui\/api\/sessions\//.test(url)) {
+        return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    let sendPromise: Promise<boolean> | null = null;
+    act(() => {
+      sendPromise = hook.result.current.handleSendChat({ content: 'long task' } as never);
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/send', expect.anything(),
+    ));
+    // The resync GET starts before the cancel; its snapshot predates
+    // the settlement and carries the pre-cancel explicit null.
+    emitEvent('session.resync_required', {});
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/ui/api/state', expect.anything(),
+    ));
+    await act(async () => {
+      await hook.result.current.handleCancelChat();
+    });
+    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    onStatusMessage.mockClear();
+    await act(async () => {
+      resolveState?.(jsonResponse({
+        session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+        auto_state: null, pending_decision: null, run_stop: null,
+      }));
+      await Promise.resolve();
+    });
+    expect(onStatusMessage).not.toHaveBeenCalledWith(null);
+    await act(async () => {
+      resolveSend?.(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    vi.unstubAllGlobals();
+  });
+
+  const deferredCancelTransport = () => {
+    let resolveSend: ((value: unknown) => void) | null = null;
+    let resolveCancel: ((value: unknown) => void) | null = null;
+    const sendResolvers: Array<(value: unknown) => void> = [];
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/chat/send') {
+        return new Promise((resolve) => {
+          resolveSend = resolve;
+          sendResolvers.push(resolve);
+        });
+      }
+      if (url === '/ui/api/chat/cancel') {
+        return new Promise((resolve) => { resolveCancel = resolve; });
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const transport = connectTransport(fetchMock);
+    const startSend = async () => {
+      let sendPromise!: Promise<boolean>;
+      act(() => {
+        sendPromise = transport.hook.result.current
+          .handleSendChat({ content: 'long task' } as never);
+      });
+      await waitFor(() => expect(transport.hook.result.current.sending).toBe(true));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+        '/ui/api/chat/send', expect.anything(),
+      ));
+      return { sendPromise };
+    };
+    const startCancel = () => {
+      let cancelPromise!: Promise<boolean>;
+      act(() => {
+        cancelPromise = transport.hook.result.current.handleCancelChat();
+      });
+      return cancelPromise;
+    };
+    return {
+      ...transport, fetchMock, startSend, startCancel, sendResolvers,
+      resolveSend: (value: unknown) => resolveSend?.(value),
+      resolveCancel: (value: unknown) => resolveCancel?.(value),
+    };
+  };
+
+  it('a deferred cancel response after a chat switch touches nothing', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise } = await t.startSend();
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    t.switchConversation('D');
+    // The new chat starts streaming its own generation.
+    t.emitEvent('chat.stream.start', { stream_id: 's2' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's2', delta: 'other chat' });
+    t.onStatusMessage.mockClear();
+    let cancelled = true;
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+        run_stop: unconfirmedRunStop,
+      }));
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(false);
+    expect(t.onStatusMessage).not.toHaveBeenCalled();
+    // The new chat keeps its sending/streaming state.
+    expect(t.hook.result.current.sending).toBe(true);
+    expect(t.hook.result.current.chatStreamingState)
+      .toEqual({ streamId: 's2', content: 'other chat' });
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('a deferred cancel error after a chat switch stays silent', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise } = await t.startSend();
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    t.switchConversation('D');
+    t.onStatusMessage.mockClear();
+    let cancelled = true;
+    await act(async () => {
+      t.resolveCancel({
+        ok: false, status: 504, headers: { get: () => null },
+        json: async () => ({ error: { message: 'timeout' } }),
+      });
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(false);
+    expect(t.onStatusMessage).not.toHaveBeenCalled();
+    expect(t.hook.result.current.sending).toBe(true);
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('a late cancel after a newer stream in the same chat touches nothing', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise } = await t.startSend();
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    // A newer generation (another tab) starts and streams.
+    t.emitEvent('chat.stream.start', { stream_id: 's2' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's2', delta: 'new answer' });
+    t.onStatusMessage.mockClear();
+    let cancelled = true;
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+        run_stop: unconfirmedRunStop,
+      }));
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(false);
+    expect(t.onStatusMessage).not.toHaveBeenCalled();
+    expect(t.hook.result.current.sending).toBe(true);
+    expect(t.hook.result.current.chatStreamingState)
+      .toEqual({ streamId: 's2', content: 'new answer' });
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('a late cancel after a newer send in the same chat touches nothing', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise: firstSend } = await t.startSend();
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    // The first generation settles on its own; a new send starts while
+    // the cancel response is still in flight.
+    await act(async () => {
+      t.sendResolvers[0]?.(jsonResponse({ messages: [] }));
+      await firstSend;
+    });
+    expect(t.hook.result.current.sending).toBe(false);
+    const { sendPromise: secondSend } = await t.startSend();
+    t.onStatusMessage.mockClear();
+    let cancelled = true;
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+        run_stop: unconfirmedRunStop,
+      }));
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(false);
+    expect(t.onStatusMessage).not.toHaveBeenCalled();
+    expect(t.hook.result.current.sending).toBe(true);
+    await act(async () => {
+      t.sendResolvers[1]?.(jsonResponse({ messages: [] }));
+      await secondSend;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('a current cancel still settles UI and closes its stream', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise } = await t.startSend();
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'partial' });
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    let cancelled = false;
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+        run_stop: settledRunStop,
+      }));
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(true);
+    expect(t.hook.result.current.sending).toBe(false);
+    expect(t.hook.result.current.chatStreamingState).toBeNull();
+    expect(t.onStatusMessage).toHaveBeenLastCalledWith(null);
+    // A late delta from the cancelled stream must not resurrect it.
+    t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'late' });
+    expect(t.hook.result.current.chatStreamingState).toBeNull();
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
     vi.unstubAllGlobals();
   });
 });

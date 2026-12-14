@@ -139,25 +139,39 @@ export const classifyHostStop = (runStop: unknown): HostStopState => {
 };
 
 export type ChatCancelOutcome =
-  | { kind: 'confirmed'; streamId: string | null; hostStop: HostStopState }
-  | { kind: 'unconfirmed'; streamId: string | null; hostStop: HostStopState };
+  | {
+    kind: 'confirmed'; sessionId: string | null;
+    streamId: string | null; hostStop: HostStopState;
+  }
+  | {
+    kind: 'unconfirmed'; sessionId: string | null;
+    streamId: string | null; hostStop: HostStopState;
+  };
 
 // Only an explicit `cancelled: true` confirms the stop. HTTP success with
 // `cancelled: false` (or no confirmation field) means the generation may
 // still be running and must not be presented as stopped. The generation
 // settlement and the host-process settlement are separate facts: a
 // confirmed generation stop can still carry an unconfirmed host stop.
+// sessionId/streamId identify the generation the answer belongs to, so a
+// late response can be refused after a chat switch or a newer stream.
 export const parseChatCancelOutcome = (payload: unknown): ChatCancelOutcome => {
   const body = payload && typeof payload === 'object'
-    ? (payload as { cancelled?: unknown; stream_id?: unknown; run_stop?: unknown })
+    ? (payload as {
+      cancelled?: unknown; session_id?: unknown;
+      stream_id?: unknown; run_stop?: unknown;
+    })
     : {};
+  const sessionId = typeof body.session_id === 'string' && body.session_id.trim()
+    ? body.session_id.trim()
+    : null;
   const streamId = typeof body.stream_id === 'string' && body.stream_id.trim()
     ? body.stream_id.trim()
     : null;
   const hostStop = classifyHostStop(body.run_stop);
   return body.cancelled === true
-    ? { kind: 'confirmed', streamId, hostStop }
-    : { kind: 'unconfirmed', streamId, hostStop };
+    ? { kind: 'confirmed', sessionId, streamId, hostStop }
+    : { kind: 'unconfirmed', sessionId, streamId, hostStop };
 };
 
 export const compactProviderError = (value: string): string => {

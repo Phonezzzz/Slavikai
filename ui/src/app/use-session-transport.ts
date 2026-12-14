@@ -266,6 +266,8 @@ export function useSessionTransport({
   loadSessions,
 }: UseSessionTransportOptions): SessionTransportResult {
   const browserSubject = useBrowserSubject();
+  const selectedConversationRef = useRef(selectedConversation);
+  selectedConversationRef.current = selectedConversation;
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [messageRuntimeMetaById, setMessageRuntimeMetaById] = useState<
     Record<string, MessageRuntimeMeta>
@@ -308,10 +310,20 @@ export function useSessionTransport({
   // Workflow-carried run_stop fact (session.workflow SSE, decision
   // workflow, resync state snapshot): an unconfirmed/unknown attempted
   // settlement restores the warning (second tab, resync); a settled
-  // fact clears it; absent/not_attempted claim nothing and must not
-  // erase a fresher local warning.
+  // fact clears it. An absent field (older payload) claims nothing and
+  // must not erase a fresher local warning, but an explicit null is
+  // the server's fresh reset: a new generation claimed the slot and
+  // cleared the previous settlement, so a warning restored in another
+  // tab must not survive it. not_attempted likewise claims nothing.
+  // Callers that apply a snapshot rather than a fresh event guard
+  // freshness themselves (the resync version counter below), so a
+  // stale snapshot's null cannot erase a fresher local warning.
   const applyWorkflowRunStop = (runStop: unknown) => {
-    if (runStop === null || runStop === undefined) {
+    if (runStop === undefined) {
+      return;
+    }
+    if (runStop === null) {
+      clearHostStopWarning();
       return;
     }
     const hostStop = classifyHostStop(runStop);
@@ -323,6 +335,26 @@ export function useSessionTransport({
   };
   const closedStreamIdsRef = useRef<string[]>([]);
   const currentStreamIdRef = useRef<string | null>(null);
+  // Ownership counters for deferred completions. A cancel response may
+  // only mutate local UI while it still owns it: same conversation
+  // (no switch, not even away and back), no newer send from this tab,
+  // and no newer stream generation observed over SSE (another tab's
+  // send). lastSeenStreamIdRef survives a stream's done, so a newer
+  // stream that already finished still counts as a new generation.
+  const conversationEpochRef = useRef(0);
+  const sendGenerationRef = useRef(0);
+  const cancelRequestRef = useRef(0);
+  const streamGenerationRef = useRef(0);
+  const lastSeenStreamIdRef = useRef<string | null>(null);
+  const observeStreamId = (streamId: string) => {
+    if (!streamId || lastSeenStreamIdRef.current === streamId) {
+      return;
+    }
+    if (lastSeenStreamIdRef.current !== null) {
+      streamGenerationRef.current += 1;
+    }
+    lastSeenStreamIdRef.current = streamId;
+  };
   // SSE message events arriving while a snapshot load is in flight are
   // buffered with a sequence number. Each load registers the sequence
   // boundary at its fetch start; applying its snapshot re-applies only
@@ -433,6 +465,13 @@ export function useSessionTransport({
   };
 
   const clearConversationState = () => {
+    // Invalidate deferred completions from the previous conversation:
+    // a cancel still in flight must not mutate the next chat's UI when
+    // its response lands, not even after switching away and back.
+    conversationEpochRef.current += 1;
+    cancelRequestRef.current += 1;
+    currentStreamIdRef.current = null;
+    lastSeenStreamIdRef.current = null;
     bufferedMessageEventsRef.current = [];
     recoveredMessagesRef.current = null;
     setChatMessages([]);
@@ -786,6 +825,11 @@ export function useSessionTransport({
           || resyncVersion !== workflowResyncVersion) {
           return;
         }
+        const stateSessionId = (statePayload as { session_id?: unknown }).session_id;
+        if (typeof stateSessionId === 'string' && stateSessionId
+          && stateSessionId !== activeSessionId) {
+          return;
+        }
         if (capturedSnapshotVersion !== workflowSnapshotVersion) {
           // Fresher workflow pair already applied; only the decision,
           // which session.workflow does not carry, is still restored
@@ -837,6 +881,10 @@ export function useSessionTransport({
     };
     setChatStreamingState(null);
     const handleEventMessage = (event: MessageEvent<string>) => {
+      if (cancelled) {
+        // Queued event from the previous conversation's EventSource.
+        return;
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(event.data) as unknown;
@@ -852,6 +900,7 @@ export function useSessionTransport({
       }
       const payload = envelope.payload as {
         artifact_id?: unknown;
+        session_id?: unknown;
         stream_id?: unknown;
         delta?: unknown;
         mode?: unknown;
@@ -869,6 +918,10 @@ export function useSessionTransport({
       };
       const lane: MessageLane = payload.lane === 'workspace' ? 'workspace' : 'chat';
       if (lane === 'workspace') {
+        return;
+      }
+      if (typeof payload.session_id === 'string' && payload.session_id
+        && payload.session_id !== activeSessionId) {
         return;
       }
       if (envelope.type === 'message.append') {
@@ -901,6 +954,7 @@ export function useSessionTransport({
         if (!streamId || isClosedStream(closedStreamIdsRef.current, streamId)) {
           return;
         }
+        observeStreamId(streamId);
         if (currentStreamIdRef.current !== streamId) {
           replaceToolActivity([]);
         }
@@ -917,6 +971,7 @@ export function useSessionTransport({
           // Stale progress after done/error must not resurrect the stream.
           return;
         }
+        observeStreamId(streamId);
         currentStreamIdRef.current = streamId;
         setChatStreamingState((prev) => {
           if (!prev || prev.streamId !== streamId) {
@@ -930,6 +985,7 @@ export function useSessionTransport({
         const streamId =
           typeof payload.stream_id === 'string' ? payload.stream_id.trim() : '';
         const closedStreamId = streamId || currentStreamIdRef.current || '';
+        observeStreamId(streamId);
         if (closedStreamId) {
           closedStreamIdsRef.current = rememberClosedStream(
             closedStreamIdsRef.current,
@@ -958,6 +1014,7 @@ export function useSessionTransport({
         if (toolStreamId && isClosedStream(closedStreamIdsRef.current, toolStreamId)) {
           return;
         }
+        observeStreamId(toolStreamId);
         if (toolStreamId && currentStreamIdRef.current !== toolStreamId) {
           interruptRunningTools();
           currentStreamIdRef.current = toolStreamId;
@@ -1135,7 +1192,10 @@ export function useSessionTransport({
     if (!trimmed && normalizedAttachments.length === 0) {
       return false;
     }
-    // A new send supersedes the previous run's host-stop warning.
+    // A new send supersedes the previous run's host-stop warning and
+    // any cancel still in flight for the previous generation: its late
+    // response must not settle this send's UI.
+    sendGenerationRef.current += 1;
     clearHostStopWarning();
     setPendingUserMessage({ content: trimmed, attachments: normalizedAttachments, lane: 'chat' });
     setPendingSessionId(selectedConversation);
@@ -1249,27 +1309,100 @@ export function useSessionTransport({
     if (!selectedConversation || !sending || cancelling) {
       return false;
     }
+    // Capture the owner of this request. The response may land after a
+    // chat switch, a newer send from this tab, or a newer stream from
+    // another tab; then it is a fact about a generation the UI no
+    // longer shows and must not touch status/sending/streaming/tools.
+    // (The STOP itself is never redirected: the server settled the
+    // generation it named, and its workflow fact reaches whichever tab
+    // still shows that session.)
+    const cancelSessionId = selectedConversation;
+    const cancelStreamId = currentStreamIdRef.current;
+    const cancelLastSeenStreamId = lastSeenStreamIdRef.current;
+    const cancelConversationEpoch = conversationEpochRef.current;
+    const cancelSendGeneration = sendGenerationRef.current;
+    const cancelStreamGeneration = streamGenerationRef.current;
+    cancelRequestRef.current += 1;
+    const cancelRequestId = cancelRequestRef.current;
+    const cancelStillCurrent = (
+      outcomeSessionId: string | null,
+      outcomeStreamId: string | null,
+    ): boolean => {
+      if (selectedConversationRef.current !== cancelSessionId
+        || conversationEpochRef.current !== cancelConversationEpoch
+        || sendGenerationRef.current !== cancelSendGeneration
+        || streamGenerationRef.current !== cancelStreamGeneration) {
+        return false;
+      }
+      if (outcomeSessionId !== null && outcomeSessionId !== cancelSessionId) {
+        return false;
+      }
+      const currentStreamId = currentStreamIdRef.current;
+      if (outcomeStreamId !== null) {
+        // The answer names its generation: it must be the stream this
+        // request was for (when that was known) and still the live or
+        // last-seen one. A newer stream observed since the request --
+        // even one that already finished -- makes the answer stale.
+        if (cancelStreamId !== null && outcomeStreamId !== cancelStreamId) {
+          return false;
+        }
+        if (currentStreamId !== null && outcomeStreamId !== currentStreamId) {
+          return false;
+        }
+        if (lastSeenStreamIdRef.current !== cancelLastSeenStreamId
+          && lastSeenStreamIdRef.current !== outcomeStreamId) {
+          return false;
+        }
+      } else if (cancelStreamId !== null && currentStreamId !== null
+        && currentStreamId !== cancelStreamId) {
+        // Older server without stream_id: fall back to the stream the
+        // request was issued against.
+        return false;
+      }
+      return true;
+    };
     setCancelling(true);
     try {
       const response = await fetch('/ui/api/chat/cancel', {
         method: 'POST',
         headers: {
-          [sessionHeader]: selectedConversation,
+          [sessionHeader]: cancelSessionId,
         },
       });
       const responsePayload: unknown = await response.json();
       if (!response.ok) {
         // Includes the 504 branch: the server did not confirm the stop in
-        // time, so `sending` stays set and the stream stays visible.
-        throw new Error(extractErrorMessage(responsePayload, 'Failed to stop generation.'));
+        // time, so `sending` stays set and the stream stays visible. A
+        // late error for a chat/stream no longer shown stays silent.
+        if (cancelStillCurrent(null, null)) {
+          onStatusMessage(
+            extractErrorMessage(responsePayload, 'Failed to stop generation.'),
+          );
+        }
+        return false;
       }
       const outcome = parseChatCancelOutcome(responsePayload);
+      if (!cancelStillCurrent(outcome.sessionId, outcome.streamId)) {
+        return false;
+      }
       if (outcome.kind !== 'confirmed') {
         onStatusMessage(
           'Остановка не подтверждена: генерация может ещё идти.',
         );
         return false;
       }
+      // Close the settled stream so a late delta cannot resurrect it
+      // after the cancel cleared the streaming state.
+      const settledStreamId = outcome.streamId
+        ?? cancelStreamId
+        ?? currentStreamIdRef.current;
+      if (settledStreamId) {
+        closedStreamIdsRef.current = rememberClosedStream(
+          closedStreamIdsRef.current,
+          settledStreamId,
+        );
+      }
+      currentStreamIdRef.current = null;
       setChatStreamingState(null);
       interruptRunningTools();
       setSending(false);
@@ -1285,11 +1418,17 @@ export function useSessionTransport({
       }
       return true;
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to stop generation.';
-      onStatusMessage(message);
+      if (cancelStillCurrent(null, null)) {
+        const message = error instanceof Error ? error.message : 'Failed to stop generation.';
+        onStatusMessage(message);
+      }
       return false;
     } finally {
-      setCancelling(false);
+      // Only the latest cancel request owns the flag: a late response
+      // must not re-enable cancelling for a newer request/chat.
+      if (cancelRequestRef.current === cancelRequestId) {
+        setCancelling(false);
+      }
     }
   };
 
