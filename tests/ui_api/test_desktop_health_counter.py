@@ -18,7 +18,7 @@ from aiohttp import web
 
 from config.http_server_config import HttpAuthConfig
 from host_bridge.client import BridgeClientError
-from host_bridge.protocol import CAPABILITY_DESKTOP_HEALTH
+from host_bridge.protocol import CAPABILITY_DESKTOP_STOP_STATE
 from server.bridge_client import BridgeCallResult
 from server.http import app as http_app
 from server.http.common.desktop_health import (
@@ -68,7 +68,7 @@ class _FakeBridge:
         if self.error is not None:
             raise self.error
         assert self.result is not None
-        # host.desktop.health is not an effect kind: no journal record.
+        # host.desktop.stop_state is not an effect kind: no journal record.
         return BridgeCallResult(result=self.result, record_seq=None, outcome="not_recorded")
 
 
@@ -78,7 +78,7 @@ def _read(result: dict[str, object]) -> dict[str, object]:
         outcome = await DesktopHealthReader(bridge).read(principal_id="owner")
         assert bridge.calls == [
             {
-                "capability": CAPABILITY_DESKTOP_HEALTH,
+                "capability": CAPABILITY_DESKTOP_STOP_STATE,
                 "principal_id": "owner",
                 "run_id": None,
                 "params": {},
@@ -98,9 +98,12 @@ def test_confirmed_counter_is_read_and_reported() -> None:
 
 
 def test_zero_is_a_value_not_an_absence() -> None:
+    # A known 0 is an EMPTY retained-stop registry right now. It is
+    # not proof that a Run finished or that its tree died.
     payload = _read({"unconfirmed_stop_count": 0})
     assert payload["state"] == STATE_KNOWN
     assert payload["unconfirmed_stop_count"] == 0
+    assert payload["reason"] == "ok"
 
 
 def test_missing_counter_is_malformed_not_zero() -> None:
@@ -206,6 +209,15 @@ def _diagnostics(
         app["desktop_health_reader"] = reader
     response = asyncio.run(handle_ui_diagnostics(cast(web.Request, _Request(app, _identity()))))
     return cast(dict[str, object], json.loads(response.text or "{}"))
+
+
+def test_reader_uses_the_registry_read_not_health() -> None:
+    # DOT P2 #368: health forces the doctor probe and spawns a
+    # transient backend, so the reader must call the pure registry
+    # read instead.
+    _read({"unconfirmed_stop_count": 1})
+    assert CAPABILITY_DESKTOP_STOP_STATE == "host.desktop.stop_state"
+    assert CAPABILITY_DESKTOP_STOP_STATE != "host.desktop.health"
 
 
 def test_health_answer_carries_the_counter(tmp_path: Path) -> None:

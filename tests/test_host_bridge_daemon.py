@@ -1201,7 +1201,11 @@ def test_capabilities_hide_all_desktop_when_observe_unavailable(
     daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
     result = _dispatch(daemon, _request("bridge.capabilities"))
     caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
-    assert not any(c.startswith("host.desktop.") for c in caps)
+    # DOT P2 #368: the retained-unconfirmed-STOP counter is a registry
+    # read outside both readiness families, so it stays visible exactly
+    # when the desktop is not ready — that is when an operator needs it.
+    assert "host.desktop.stop_state" in caps
+    assert [c for c in caps if c.startswith("host.desktop.")] == ["host.desktop.stop_state"]
 
 
 def test_capabilities_keep_process_stop_when_desktop_stop_available(
@@ -1275,6 +1279,24 @@ def test_health_answers_when_observe_unavailable(tmp_path: Path) -> None:
     assert desktop.calls == ["desktop:host.desktop.health"]
 
 
+def test_stop_state_answers_without_running_the_availability_probe(tmp_path: Path) -> None:
+    # DOT P2 #368: the counter read must not run the doctor probe —
+    # the availability check itself spawns a transient backend (a
+    # process the counter would then count). The read answers even
+    # while observe is down, and both readiness probes stay untouched.
+    desktop = _FakeDesktop(
+        observe=False,
+        control=False,
+        handle_result={"unconfirmed_stop_count": 2},
+    )
+    daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
+    result = _dispatch(daemon, _request("host.desktop.stop_state"))
+    assert result == {"unconfirmed_stop_count": 2}
+    assert desktop.calls == ["desktop:host.desktop.stop_state"]
+    assert desktop.observe_tokens == []
+    assert desktop.control_tokens == []
+
+
 def test_observe_call_refused_when_observe_unavailable(tmp_path: Path) -> None:
     # Guard for the health exemption above: ordinary observe calls
     # are still refused while observe is down — only health, the
@@ -1303,7 +1325,9 @@ def test_legacy_desktop_service_falls_back_to_single_availability(
     daemon = _stop_daemon(tmp_path, process=_FakeProcess(), desktop=desktop)
     result = _dispatch(daemon, _request("bridge.capabilities"))
     caps = [str(c) for c in result["capabilities"]]  # type: ignore[union-attr]
-    assert not any(c.startswith("host.desktop.") for c in caps)
+    # Same rule as the split service below: only the registry
+    # diagnostic survives an unavailable desktop.
+    assert [c for c in caps if c.startswith("host.desktop.")] == ["host.desktop.stop_state"]
     with pytest.raises(DesktopError) as excinfo:
         _dispatch(daemon, _request("host.desktop.list_windows"))
     assert excinfo.value.code == "desktop_unavailable"

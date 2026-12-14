@@ -107,6 +107,11 @@ CAPABILITY_DESKTOP_LIST_WINDOWS: Final[str] = "host.desktop.list_windows"
 CAPABILITY_DESKTOP_FOCUSED_WINDOW: Final[str] = "host.desktop.focused_window"
 CAPABILITY_DESKTOP_SCREENSHOT: Final[str] = "host.desktop.screenshot"
 CAPABILITY_DESKTOP_HEALTH: Final[str] = "host.desktop.health"
+# Read-only registry diagnostic (DOT P2 #368): the retained
+# unconfirmed-STOP counter. Unlike health, it runs no doctor probe,
+# spawns no transient backend and stops nothing — it must not create
+# the very processes it counts.
+CAPABILITY_DESKTOP_STOP_STATE: Final[str] = "host.desktop.stop_state"
 CAPABILITY_DESKTOP_ACTIVATE_WINDOW: Final[str] = "host.desktop.activate_window"
 CAPABILITY_DESKTOP_CLICK: Final[str] = "host.desktop.click"
 CAPABILITY_DESKTOP_CLICK_AT: Final[str] = "host.desktop.click_at"
@@ -139,6 +144,7 @@ CAPABILITIES: Final[tuple[str, ...]] = (
     CAPABILITY_DESKTOP_FOCUSED_WINDOW,
     CAPABILITY_DESKTOP_SCREENSHOT,
     CAPABILITY_DESKTOP_HEALTH,
+    CAPABILITY_DESKTOP_STOP_STATE,
     CAPABILITY_DESKTOP_ACTIVATE_WINDOW,
     CAPABILITY_DESKTOP_CLICK,
     CAPABILITY_DESKTOP_CLICK_AT,
@@ -224,6 +230,7 @@ DESKTOP_CAPABILITIES: Final[frozenset[str]] = frozenset(
         CAPABILITY_DESKTOP_FOCUSED_WINDOW,
         CAPABILITY_DESKTOP_SCREENSHOT,
         CAPABILITY_DESKTOP_HEALTH,
+        CAPABILITY_DESKTOP_STOP_STATE,
         CAPABILITY_DESKTOP_ACTIVATE_WINDOW,
         CAPABILITY_DESKTOP_CLICK,
         CAPABILITY_DESKTOP_CLICK_AT,
@@ -232,6 +239,12 @@ DESKTOP_CAPABILITIES: Final[frozenset[str]] = frozenset(
         CAPABILITY_DESKTOP_PRESS_KEY,
     }
 )
+
+# Registry diagnostics: pure reads of the service's own state, outside
+# the observe/control readiness families. They answer even when the
+# doctor probe is down, and they must never run it (DOT P2 #368: a
+# read that probes would spawn the backend it reports on).
+DESKTOP_DIAG_CAPABILITIES: Final[frozenset[str]] = frozenset({CAPABILITY_DESKTOP_STOP_STATE})
 
 DESKTOP_OBSERVE_CAPABILITIES: Final[frozenset[str]] = frozenset(
     {

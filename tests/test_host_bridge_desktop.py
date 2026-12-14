@@ -5706,7 +5706,13 @@ def test_daemon_desktop_unavailable_when_doctor_fails(
     thread.start()
     try:
         caps = _daemon_call(socket_path, "bridge.capabilities")
-        assert not any(str(c).startswith("host.desktop.") for c in caps["capabilities"])  # type: ignore[union-attr]
+        # DOT P2 #368: only the registry diagnostic survives a failed
+        # doctor — it is a pure read and needs no readiness.
+        assert [
+            str(c)
+            for c in caps["capabilities"]  # type: ignore[union-attr]
+            if str(c).startswith("host.desktop.")
+        ] == ["host.desktop.stop_state"]
         # Gemini #213 (daemon.py:980): health is the diagnostic that
         # reports the doctor blocker, so it answers even when the
         # doctor fails — with the blocker named — instead of being
@@ -13437,3 +13443,44 @@ def test_click_accepts_complete_tree(service: HostDesktopService, fake: FakeBack
     )
     assert result["ok"] is True
     assert result["verified"] is True
+
+
+def test_stop_state_reads_registry_without_probe_or_spawn(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT P2 #368: reading the retained-unconfirmed-STOP counter must
+    # not run the doctor probe (which reserves a slot and spawns a
+    # transient backend) and must not stop anything. Checked by FACT:
+    # zero spawns, empty registry, no stop call.
+    assert _call(service, "host.desktop.stop_state", {}) == {"unconfirmed_stop_count": 0}
+    assert fake.spawn_count == 0
+    assert fake.stop_calls == 0
+    assert service._stopping_backends == {}
+
+
+def test_stop_state_reflects_retained_unconfirmed_stop(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # DOT P2 #368: an unconfirmed kill is retained, so the counter
+    # reflects the registry (1) without creating a new backend. A
+    # known 0 means an EMPTY registry, never a completed Run.
+    _call(service, "host.desktop.list_windows", {})
+    spawns = fake.spawn_count
+    fake.stop_confirmed = False
+    service.stop_run("owner", "run-1")
+    assert len(service._stopping_backends) == 1
+    assert _call(service, "host.desktop.stop_state", {}) == {"unconfirmed_stop_count": 1}
+    # The read changed nothing: same registry, no new spawn, no STOP.
+    assert len(service._stopping_backends) == 1
+    assert fake.spawn_count == spawns
+    assert fake.stop_calls == 1
+    # Once the kill is confirmed and the entry drops, the counter is 0
+    # again — the registry is empty, it does not prove the tree died.
+    fake.stop_confirmed = True
+    service.stop_run("owner", "run-1")
+    assert _call(service, "host.desktop.stop_state", {}) == {"unconfirmed_stop_count": 0}
+    assert fake.spawn_count == spawns
+
+
+def test_stop_state_rejects_params(service: HostDesktopService, fake: FakeBackend) -> None:
+    assert _call_error(service, "host.desktop.stop_state", {"run_id": "run-1"}) == "invalid_params"

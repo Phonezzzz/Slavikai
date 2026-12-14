@@ -90,7 +90,9 @@ from host_bridge.fs import (
     is_slavikai_checkout,
 )
 from host_bridge.protocol import (
+    CAPABILITY_DESKTOP_STOP_STATE,
     DESKTOP_CONTROL_CAPABILITIES,
+    DESKTOP_DIAG_CAPABILITIES,
     DESKTOP_OBSERVE_CAPABILITIES,
     BridgeConfigError,
     BridgeProtocolError,
@@ -375,7 +377,7 @@ DESKTOP_POLICY_CONTROL: Final[str] = "ui_interaction"
 def desktop_policy_class(capability: str) -> str:
     """Policy class of a desktop capability; unknown capabilities fail
     closed (a capability with no policy class is not offered)."""
-    if capability in DESKTOP_OBSERVE_CAPABILITIES:
+    if capability in DESKTOP_OBSERVE_CAPABILITIES or capability in DESKTOP_DIAG_CAPABILITIES:
         return DESKTOP_POLICY_OBSERVE
     if capability in DESKTOP_CONTROL_CAPABILITIES:
         return DESKTOP_POLICY_CONTROL
@@ -3135,6 +3137,9 @@ class HostDesktopService:
             # observe deadline must not spend up to 90 s probing.
             health_token = token
             return self.health(principal_id=principal_id, token=health_token)
+        if capability == CAPABILITY_DESKTOP_STOP_STATE:
+            _check_params(params, frozenset())
+            return self.stop_state()
         if capability == "host.desktop.observe":
             return self.observe(params, token, principal_id=principal_id, run_id=run_id)
         if capability == "host.desktop.list_windows":
@@ -3468,6 +3473,23 @@ class HostDesktopService:
     def _unconfirmed_stop_count(self) -> int:
         with self._lock:
             return sum(len(entry.backends) for entry in self._stopping_backends.values())
+
+    def stop_state(self) -> dict[str, object]:
+        """Retained unconfirmed-STOP count: a registry read, nothing else.
+
+        DOT P2 #368: health() answered the server's counter read, but it
+        forces the doctor probe (a transient backend spawn that takes a
+        shared slot and can be retained when its own kill is
+        unconfirmed) — the read created the processes it reported on.
+        This read holds only the service lock and reads the retained
+        STOP registry: no doctor, no spawn, no stop, no effect.
+
+        ``unconfirmed_stop_count == 0`` means the registry is empty
+        right now. It is not proof that a Run finished, that its tree
+        died, or that no tree is alive off-registry — the retention
+        TTL and the re-probe decide that, never this number.
+        """
+        return {"unconfirmed_stop_count": self._unconfirmed_stop_count()}
 
     def health(
         self, *, principal_id: str | None = None, token: CancelToken | None = None

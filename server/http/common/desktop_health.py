@@ -1,10 +1,16 @@
 """Server-side reader of the daemon's desktop STOP counter.
 
-``host_bridge/desktop.py::DesktopService.health`` reports
-``unconfirmed_stop_count`` since slice S: the retained desktop kills
-whose death is NOT confirmed (possibly-live CUL trees). The number is
-an operator warning — a tree may still be alive — but the server had
-no caller, so it reached no surface at all.
+The daemon retains desktop kills whose death is NOT confirmed
+(possibly-live CUL trees, slice S). DOT P2 on #368 found that reading
+the number through ``host.desktop.health`` was wrong: health forces the
+doctor probe, which reserves a live-backend slot and spawns a
+transient backend, and that spawn can itself be retained as an
+unconfirmed stop — the read created the processes it reported on.
+
+The reader therefore calls ``host.desktop.stop_state`` instead: a
+registry read under the service lock, with no doctor, no spawn, no
+STOP and no effect (``host_bridge/desktop.py::stop_state``). It is a
+read-only diagnostic, so an operator needs no new authority for it.
 
 This module adds the caller, under the same rules as
 ``server/http/common/run_stop.py``:
@@ -29,7 +35,7 @@ import logging
 from dataclasses import dataclass
 
 from host_bridge.client import BridgeClientError
-from host_bridge.protocol import CAPABILITY_DESKTOP_HEALTH
+from host_bridge.protocol import CAPABILITY_DESKTOP_STOP_STATE
 from server.bridge_client import BridgeClient
 from shared.models import JSONValue
 
@@ -97,7 +103,8 @@ def interpret_desktop_health(result: dict[str, object]) -> DesktopHealthOutcome:
     as a count of 1), and so are strings, floats and negatives.
     """
     count = result.get("unconfirmed_stop_count")
-    # ``type(...) is int`` (not isinstance) keeps bool out.
+    # ``type(...) is int`` (not isinstance) keeps bool out. A known 0
+    # means an empty registry right now, never a completed Run.
     if type(count) is not int or count < 0:
         return _unknown(REASON_MALFORMED)
     return DesktopHealthOutcome(
@@ -108,21 +115,23 @@ def interpret_desktop_health(result: dict[str, object]) -> DesktopHealthOutcome:
 
 
 class DesktopHealthReader:
-    """Reads the daemon's desktop health for the operator surface."""
+    """Reads the daemon's retained-unconfirmed-STOP counter."""
 
     def __init__(self, bridge: BridgeClient) -> None:
         self._bridge = bridge
 
     async def read(self, *, principal_id: str | None = None) -> DesktopHealthOutcome:
-        """Read the counter; never raises.
+        """Read the registry counter; never raises.
 
         The bridge client applies the shared capability deadline, so a
         hung daemon surfaces as ``request_timeout`` (unknown), not as a
-        request that waits forever.
+        request that waits forever. Nothing about the read is a
+        signal that the whole Run stopped: a known ``0`` says the
+        retained-stop registry is empty at this moment, nothing more.
         """
         try:
             call = await self._bridge.acall(
-                CAPABILITY_DESKTOP_HEALTH,
+                CAPABILITY_DESKTOP_STOP_STATE,
                 principal_id=principal_id,
                 params={},
             )
@@ -130,9 +139,9 @@ class DesktopHealthReader:
             # Unknown outcome unless the journal proved nothing ran.
             # A read-only capability is never journaled, so an error
             # here says nothing about the daemon's state either way.
-            logger.warning("Host bridge desktop health failed: %s (%s)", exc.code, exc)
+            logger.warning("Host bridge desktop stop state failed: %s (%s)", exc.code, exc)
             return _unknown(REASON_UNKNOWN, error=exc.code)
         except OSError as exc:
-            logger.warning("Host bridge desktop health transport failure: %s", exc)
+            logger.warning("Host bridge desktop stop state transport failure: %s", exc)
             return _unknown(REASON_UNKNOWN, error=ERROR_TRANSPORT)
         return interpret_desktop_health(call.result)

@@ -62,6 +62,7 @@ from host_bridge.protocol import (
     CAPABILITY_VERSION,
     DESKTOP_CAPABILITIES,
     DESKTOP_CONTROL_CAPABILITIES,
+    DESKTOP_DIAG_CAPABILITIES,
     DESKTOP_OBSERVE_CAPABILITIES,
     DIAG_CAPABILITIES,
     FS_CAPABILITIES,
@@ -1022,6 +1023,22 @@ class HostBridgeDaemon:
             # reports the blocker) usable.
             if self._desktop_service is None:
                 raise UnknownCapabilityError(request.capability, request_id=request.request_id)
+            if request.capability in DESKTOP_DIAG_CAPABILITIES:
+                # DOT P2 #368: the retained-unconfirmed-STOP counter is
+                # a registry read. The availability check below runs
+                # the doctor probe (a transient backend spawn), so a
+                # diagnostic read must answer before it — otherwise
+                # reading the counter creates the processes it counts.
+                # No readiness gate: the counter is exactly what an
+                # operator needs when the desktop is not ready.
+                return self._desktop_service.handle(
+                    request.capability,
+                    request.params,
+                    request.request_id,
+                    token,
+                    principal_id=request.principal_id,
+                    run_id=request.run_id,
+                )
             observe_available, control_available = self._desktop_availability(token)
             if request.capability in DESKTOP_CONTROL_CAPABILITIES:
                 if not control_available:
