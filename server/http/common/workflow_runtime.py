@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from contextvars import copy_context
 from datetime import UTC, datetime
 from functools import partial
@@ -106,6 +106,7 @@ class WorkflowHubProtocol(Protocol):
         decision: dict[str, JSONValue] | None,
         expected_decision_id: str | None = None,
         expected_decision_status: str | None = None,
+        expected_workflow: Mapping[str, JSONValue] | None = None,
     ) -> bool: ...
 
     async def get_workspace_root(self, session_id: str) -> str | None: ...

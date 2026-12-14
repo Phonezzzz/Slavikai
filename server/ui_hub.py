@@ -5,7 +5,7 @@ import hashlib
 import logging
 import uuid
 from collections import deque
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Literal, TypedDict, cast
@@ -402,6 +402,92 @@ def _workflow_plan_task_ids(
         plan_id if isinstance(plan_id, str) and plan_id else None,
         task_id if isinstance(task_id, str) and task_id else None,
     )
+
+
+_WORKFLOW_MODES = {"ask", "plan", "act", "auto", "desktop"}
+_IDENTITY_PLAN_STATUSES = {"draft", "approved", "running", "completed", "failed", "cancelled"}
+_IDENTITY_TASK_STATUSES = {"running", "completed", "failed", "cancelled"}
+
+
+def workflow_identity_fields(
+    mode: object,
+    plan: dict[str, JSONValue] | None,
+    task: dict[str, JSONValue] | None,
+) -> dict[str, JSONValue]:
+    """Plan-workflow identity a transition decision was made against.
+
+    The fields a snapshot-based transition (cancel/mode/draft/decision
+    cleanup) must re-check under the hub lock at write time: mode,
+    plan id/revision/status, task id/status and the task execution
+    status (``waiting_approval`` pause vs live execution). Values are
+    normalized exactly like the HTTP plan/task payload normalization
+    (invalid plan status reads as ``draft``, invalid task status as
+    ``running``, a plan/task without its identity strings reads as
+    absent), so an identity built by a handler from a normalized
+    workflow snapshot matches the identity of the raw stored state.
+    """
+    normalized_mode = mode.strip().lower() if isinstance(mode, str) else ""
+    fields: dict[str, JSONValue] = {
+        "mode": normalized_mode if normalized_mode in _WORKFLOW_MODES else "ask",
+        "plan_id": None,
+        "plan_revision": None,
+        "plan_status": None,
+        "task_id": None,
+        "task_status": None,
+        "execution_status": None,
+    }
+    if isinstance(plan, dict):
+        plan_id = plan.get("plan_id")
+        if isinstance(plan_id, str) and plan_id.strip():
+            revision = plan.get("plan_revision")
+            status = plan.get("status")
+            fields["plan_id"] = plan_id.strip()
+            fields["plan_revision"] = revision if isinstance(revision, int) and revision > 0 else 1
+            fields["plan_status"] = (
+                status if isinstance(status, str) and status in _IDENTITY_PLAN_STATUSES else "draft"
+            )
+    if isinstance(task, dict):
+        task_id = task.get("task_id")
+        task_plan_id = task.get("plan_id")
+        task_plan_hash = task.get("plan_hash")
+        if (
+            isinstance(task_id, str)
+            and task_id.strip()
+            and isinstance(task_plan_id, str)
+            and task_plan_id.strip()
+            and isinstance(task_plan_hash, str)
+            and task_plan_hash.strip()
+        ):
+            status = task.get("status")
+            execution = task.get("execution")
+            execution_status = execution.get("status") if isinstance(execution, dict) else None
+            fields["task_id"] = task_id.strip()
+            fields["task_status"] = (
+                status
+                if isinstance(status, str) and status in _IDENTITY_TASK_STATUSES
+                else "running"
+            )
+            fields["execution_status"] = (
+                execution_status if isinstance(execution_status, str) else None
+            )
+    return fields
+
+
+def workflow_identity_matches(
+    expected: Mapping[str, JSONValue],
+    mode: object,
+    plan: dict[str, JSONValue] | None,
+    task: dict[str, JSONValue] | None,
+) -> bool:
+    """CAS check: every expected identity field still holds.
+
+    Only the fields the caller names are checked, so a transition
+    that must survive runner progress (mode switch) can omit
+    ``plan_revision`` while a cancel that must not overwrite a
+    changed plan names it. An unknown field never matches.
+    """
+    current = workflow_identity_fields(mode, plan, task)
+    return all(key in current and current[key] == value for key, value in expected.items())
 
 
 def _plan_cancel_reconciled(
@@ -1847,7 +1933,7 @@ class UIHub:
         as the current workflow fact (see ``record_run_stop``).
         Publishes/persists only when a fact was actually cleared.
         """
-        payload, _, _ = await self._set_session_workflow(
+        payload, _, _, _ = await self._set_session_workflow(
             session_id,
             run_stop=None,
             run_stop_generation_id=generation_id,
@@ -1871,7 +1957,7 @@ class UIHub:
         persisted snapshot) or claims after (and clears the fact).
         Returns True when the fact is the session's current one.
         """
-        _, recorded, _ = await self._set_session_workflow(
+        _, recorded, _, _ = await self._set_session_workflow(
             session_id,
             run_stop=run_stop,
             run_stop_generation_id=generation_id,
@@ -1894,7 +1980,7 @@ class UIHub:
         """
         plan_id = plan_cancel.get("plan_id")
         task_id = plan_cancel.get("task_id")
-        _, _, recorded = await self._set_session_workflow(
+        _, _, recorded, _ = await self._set_session_workflow(
             session_id,
             plan_cancel=plan_cancel,
             plan_cancel_guard=(
@@ -1915,7 +2001,7 @@ class UIHub:
         run_stop: dict[str, JSONValue] | None | object = _UNSET,
         plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
     ) -> dict[str, JSONValue]:
-        payload, _, _ = await self._set_session_workflow(
+        payload, _, _, _ = await self._set_session_workflow(
             session_id,
             mode=mode,
             active_plan=active_plan,
@@ -1925,6 +2011,37 @@ class UIHub:
             plan_cancel=plan_cancel,
         )
         return payload
+
+    async def set_session_workflow_if_current(
+        self,
+        session_id: str,
+        *,
+        expected_workflow: Mapping[str, JSONValue],
+        mode: str | None = None,
+        active_plan: dict[str, JSONValue] | None | object = _UNSET,
+        active_task: dict[str, JSONValue] | None | object = _UNSET,
+        auto_state: dict[str, JSONValue] | None | object = _UNSET,
+    ) -> tuple[bool, dict[str, JSONValue]]:
+        """Workflow transition conditional on plan-workflow identity.
+
+        The expected identity (see ``workflow_identity_fields``) is
+        checked under the same hub lock as the write, so a transition
+        decided from a snapshot -- mode switch clearing the task,
+        draft replacing the plan -- is refused instead of overwriting
+        a plan/task that appeared or changed meanwhile (e.g. an
+        execute that started a running task, which does not hold the
+        agent lock). Returns ``(applied, current_workflow)``; on
+        refusal nothing is written or published.
+        """
+        payload, _, _, applied = await self._set_session_workflow(
+            session_id,
+            mode=mode,
+            active_plan=active_plan,
+            active_task=active_task,
+            auto_state=auto_state,
+            expected_workflow=expected_workflow,
+        )
+        return applied, payload
 
     async def _set_session_workflow(
         self,
@@ -1939,7 +2056,8 @@ class UIHub:
         claim_run_stop_generation: bool = False,
         plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
         plan_cancel_guard: tuple[str | None, str | None] | None = None,
-    ) -> tuple[dict[str, JSONValue], bool, bool]:
+        expected_workflow: Mapping[str, JSONValue] | None = None,
+    ) -> tuple[dict[str, JSONValue], bool, bool, bool]:
         cancelled = False
         subscribers: list[_SubscriberState] = []
         event: dict[str, JSONValue] | None = None
@@ -1948,6 +2066,27 @@ class UIHub:
             if state is None:
                 state = _SessionState()
                 self._sessions[session_id] = state
+            if expected_workflow is not None and not workflow_identity_matches(
+                expected_workflow, state.mode, state.active_plan, state.active_task
+            ):
+                # CAS refusal: the workflow identity the transition
+                # was decided against is gone; write and publish
+                # nothing, hand back the current workflow.
+                return (
+                    _workflow_payload(
+                        session_id,
+                        mode=state.mode,
+                        active_plan=state.active_plan,
+                        active_task=state.active_task,
+                        auto_state=state.auto_state,
+                        auto_state_revision=state.auto_state_revision,
+                        run_stop=state.run_stop,
+                        plan_cancel=state.plan_cancel,
+                    ),
+                    False,
+                    False,
+                    False,
+                )
             # Snapshot every field this method may mutate: if the
             # persist below is refused by storage, memory must not
             # keep a workflow fact (run_stop and its generation owner
@@ -2098,7 +2237,7 @@ class UIHub:
             self._publish_to_subscribers(subscribers, event)
         if cancelled:
             raise asyncio.CancelledError()
-        return payload, run_stop_applied, plan_cancel_applied
+        return payload, run_stop_applied, plan_cancel_applied, True
 
     async def append_message(
         self,
@@ -2437,11 +2576,20 @@ class UIHub:
         expected_decision_id: str | None = None,
         expected_decision_status: str | None = None,
         plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
+        expected_workflow: Mapping[str, JSONValue] | None = None,
     ) -> bool:
         async with self._lock:
             previous = self._sessions.get(session_id)
             if previous is None:
                 raise ValueError("session_not_found")
+            if expected_workflow is not None and not workflow_identity_matches(
+                expected_workflow, previous.mode, previous.active_plan, previous.active_task
+            ):
+                # The plan/task identity this transition was decided
+                # against changed meanwhile (e.g. execute started a
+                # running task after a cancel snapshot): refuse the
+                # whole workflow+decision write, publish nothing.
+                return False
             if expected_decision_id is not None:
                 current = previous.decision_packet
                 if (
@@ -2523,6 +2671,56 @@ class UIHub:
         session_id: str,
         decision: dict[str, JSONValue] | None,
     ) -> None:
+        await self._set_session_decision(session_id, decision)
+
+    async def clear_session_decision_if_current(
+        self,
+        session_id: str,
+        *,
+        expected_id: str | None,
+        expected_status: str | None,
+    ) -> bool:
+        """Clear the decision iff it is still the expected one.
+
+        Decision cleanup decided from a snapshot (execute start,
+        mode switch) must not clear a decision that appeared or
+        changed meanwhile -- e.g. a waiting-approval decision the
+        runner published after the snapshot. Returns True when the
+        expected decision is gone (cleared here or already absent).
+        """
+        return await self._set_session_decision(
+            session_id,
+            None,
+            expected_decision=(expected_id, expected_status),
+        )
+
+    async def set_session_decision_if_workflow_current(
+        self,
+        session_id: str,
+        decision: dict[str, JSONValue] | None,
+        *,
+        expected_workflow: Mapping[str, JSONValue],
+    ) -> bool:
+        """Publish a decision iff the workflow identity still holds.
+
+        Decision creation decided from a snapshot (plan-execute
+        confirmation) must not land on a plan/task that changed
+        meanwhile -- e.g. an execute that already started, whose
+        waiting-approval decision the stale confirmation would
+        displace. Check and write share the hub lock.
+        """
+        return await self._set_session_decision(
+            session_id, decision, expected_workflow=expected_workflow
+        )
+
+    async def _set_session_decision(
+        self,
+        session_id: str,
+        decision: dict[str, JSONValue] | None,
+        *,
+        expected_decision: tuple[str | None, str | None] | None = None,
+        expected_workflow: Mapping[str, JSONValue] | None = None,
+    ) -> bool:
         event: dict[str, JSONValue] | None = None
         decision_payload: dict[str, JSONValue] | None = None
         cancelled = False
@@ -2535,9 +2733,23 @@ class UIHub:
             previous_decision = (
                 dict(state.decision_packet) if state.decision_packet is not None else None
             )
+            if expected_workflow is not None and not workflow_identity_matches(
+                expected_workflow, state.mode, state.active_plan, state.active_task
+            ):
+                return False
+            if expected_decision is not None:
+                current_id = previous_decision.get("id") if previous_decision is not None else None
+                current_status = (
+                    previous_decision.get("status") if previous_decision is not None else None
+                )
+                if (
+                    current_id if isinstance(current_id, str) else None,
+                    current_status if isinstance(current_status, str) else None,
+                ) != expected_decision:
+                    return False
             next_decision = dict(decision) if decision is not None else None
             if previous_decision == next_decision:
-                return
+                return True
             state.decision_packet = next_decision
             state.updated_at = _utc_iso_now()
             # No rollback on persist failure: the in-memory decision is
@@ -2575,12 +2787,13 @@ class UIHub:
                 )
                 self._append_event_record_locked(state, event)
         if event is None:
-            return
+            return True
         self._publish_to_subscribers(subscribers, event)
         if decision_payload is not None:
             self._schedule_decision_expiry(session_id, decision_payload)
         if cancelled:
             raise asyncio.CancelledError()
+        return True
 
     async def transition_session_decision(
         self,

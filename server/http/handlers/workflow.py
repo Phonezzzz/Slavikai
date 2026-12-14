@@ -28,7 +28,7 @@ from server.http_api import (
     _session_not_found_response,
     _workspace_root_for_session,
 )
-from server.ui_hub import UIHub
+from server.ui_hub import UIHub, workflow_identity_fields
 from shared.models import JSONValue
 
 
@@ -226,6 +226,21 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="mode_confirm_required",
             )
+    # Identity this transition was decided against. The write
+    # below is a CAS on it (plan_revision omitted: runner progress
+    # increments it without changing what the transition destroys):
+    # execute does not hold the agent lock, so a running task that
+    # started after the snapshot must refuse the switch instead of
+    # being cleared by it. The decision snapshot bounds the desktop
+    # decision cleanup the same way.
+    mode_identity = {
+        key: value
+        for key, value in workflow_identity_fields(
+            workflow.get("mode"), active_plan, active_task
+        ).items()
+        if key != "plan_revision"
+    }
+    decision_snapshot = await hub.get_session_decision(session_id)
     mode_agent = None
     if current_mode == "desktop" and next_mode != "desktop":
         cancellation_registry = request.app["chat_cancellation_registry"]
@@ -233,38 +248,66 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
         mode_agent = await _resolve_agent(request, session_id)
     async with _agent_lock_for_request(request, session_id):
         session_store: SessionApprovalStore = request.app["session_store"]
-        if current_mode == "desktop" and next_mode != "desktop":
-            await session_store.clear_desktop_rules(_agent_scope(request, session_id))
-            await hub.set_session_decision(session_id, None)
-        elif current_mode != "desktop" and next_mode == "desktop":
-            await session_store.clear_desktop_rules(_agent_scope(request, session_id))
         if next_mode == "ask":
-            await hub.set_session_workflow(
+            applied, updated = await hub.set_session_workflow_if_current(
                 session_id,
+                expected_workflow=mode_identity,
                 mode="ask",
                 active_task=None,
             )
         elif next_mode == "auto":
-            await hub.set_session_workflow(
+            applied, updated = await hub.set_session_workflow_if_current(
                 session_id,
+                expected_workflow=mode_identity,
                 mode="auto",
                 active_plan=None,
                 active_task=None,
             )
         elif next_mode == "desktop":
-            await hub.set_session_workflow(
+            applied, updated = await hub.set_session_workflow_if_current(
                 session_id,
+                expected_workflow=mode_identity,
                 mode="desktop",
                 active_plan=None,
                 active_task=None,
                 auto_state=None,
             )
         else:
-            await hub.set_session_workflow(session_id, mode=next_mode)
+            applied, updated = await hub.set_session_workflow_if_current(
+                session_id, expected_workflow=mode_identity, mode=next_mode
+            )
+        if not applied:
+            return error_response(
+                status=409,
+                message=(
+                    "Состояние плана изменилось, проверьте актуальную версию и повторите переход."
+                ),
+                error_type="invalid_request_error",
+                code="plan_state_conflict",
+                details={"workflow": updated},
+            )
+        if current_mode == "desktop" and next_mode != "desktop":
+            await session_store.clear_desktop_rules(_agent_scope(request, session_id))
+            snapshot_decision_id = (
+                decision_snapshot.get("id") if decision_snapshot is not None else None
+            )
+            snapshot_decision_status = (
+                decision_snapshot.get("status") if decision_snapshot is not None else None
+            )
+            await hub.clear_session_decision_if_current(
+                session_id,
+                expected_id=(
+                    snapshot_decision_id if isinstance(snapshot_decision_id, str) else None
+                ),
+                expected_status=(
+                    snapshot_decision_status if isinstance(snapshot_decision_status, str) else None
+                ),
+            )
+        elif current_mode != "desktop" and next_mode == "desktop":
+            await session_store.clear_desktop_rules(_agent_scope(request, session_id))
         if current_mode == "desktop" and next_mode != "desktop":
             if mode_agent is not None:
                 await _apply_agent_runtime_state(agent=mode_agent, hub=hub, session_id=session_id)
-    updated = await hub.get_session_workflow(session_id)
     response = json_response(
         {
             "ok": True,

@@ -182,7 +182,16 @@ workflow сессии (SSE `session.workflow`, `/ui/api/state`,
 running, decision/checkpoint сохраняются, отмена доступна повторно.
 Поздняя terminal-публикация факт settled-ит, новый план/задача его
 сбрасывает, запоздалый settlement superseded плана/задачи текущим
-фактом не становится. UI классифицирует факт fail-closed и
+фактом не становится. Гонка cancel-vs-execute: execute не держит
+agent lock, поэтому settlement пересчитывает running по перечитанному
+workflow, а settled-запись — hub CAS по identity (mode/plan
+id/revision/status, task id/status, execution status); задача,
+стартовавшая после snapshot отмены, даёт unconfirmed факт
+`execution_started_during_cancel` с её task_id и повторную отмену с
+сигналом, а смена identity без старта исполнения — 409
+`plan_state_conflict` с актуальным workflow. Тот же CAS-принцип
+закрывает соседние переходы по plan identity: draft, mode switch,
+execute decision cleanup/confirmation и decision reject. UI классифицирует факт fail-closed и
 показывает неподтверждённую остановку плана отдельным
 предупреждением в PlanPanel, привязанным к plan/task id.
 `/ui/api/state` и `/ui/api/status` отдают `active_generation`

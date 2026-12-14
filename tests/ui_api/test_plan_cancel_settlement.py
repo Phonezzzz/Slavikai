@@ -7,6 +7,12 @@ settled; running + delivered + timeout -> unconfirmed, still
 running; running + paused (waiting_approval) -> settled by
 checkpoint discard; running + no execution / mismatch / finished
 without terminal -> unconfirmed, decision/checkpoint preserved.
+Race rows: execute starting after a not-running cancel snapshot ->
+unconfirmed ``execution_started_during_cancel`` naming the appeared
+task (never cancelled/settled ``not_running`` over the live
+execution); plan identity changing without an execution -> 409
+``plan_state_conflict``. The same CAS identity guards the
+neighbouring draft/mode/execute/decision transitions.
 """
 
 from __future__ import annotations
@@ -505,3 +511,574 @@ def test_import_sanitization_clears_plan_cancel() -> None:
     # settlement must not travel with it.
     assert imported.plan_cancel is None
     assert report.get("plan_cancels_cleared") == 1
+
+
+def test_cancel_race_execute_starts_after_snapshot_is_unconfirmed(monkeypatch) -> None:
+    """Buffy P2: cancel snapshots approved/no-task, execute starts a
+    running task before the cancel settles. The cancel must not write
+    cancelled/settled ``not_running`` over the live execution without
+    signalling it: the fact is unconfirmed, naming the appeared task,
+    and a repeat cancel signals that task and settles."""
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, scope = await _session(client)
+            await hub.set_session_workflow(
+                session_id, mode="plan", active_plan=_plan("approved"), active_task=None
+            )
+            decision = {
+                "id": "decision-1",
+                "status": "pending",
+                "context": {"source_endpoint": "plan.execute_runner"},
+            }
+            registry = client.server.app["plan_cancellation_registry"]
+            tokens: list[asyncio.Event] = []
+
+            async def runner() -> None:
+                async with registry.running(scope, "task-1", None) as token:
+                    tokens.append(token)
+                    await token.wait()
+                    await hub.set_session_workflow(
+                        session_id,
+                        mode="act",
+                        active_plan={**_plan("cancelled"), "plan_revision": 3},
+                        active_task=_task("cancelled"),
+                    )
+
+            runner_task = asyncio.create_task(runner())
+            await asyncio.sleep(0.02)
+
+            real_lock = asyncio.Lock()
+            fired = False
+
+            class ExecuteStartsLock:
+                async def acquire(self) -> bool:
+                    nonlocal fired
+                    if not fired:
+                        fired = True
+                        # /plan/execute commits its start CAS (running
+                        # plan + running task) after the cancel
+                        # snapshot, before the cancel settles.
+                        await hub.set_session_workflow(
+                            session_id,
+                            mode="act",
+                            active_plan={**_plan("running"), "plan_revision": 2},
+                            active_task=_task("running"),
+                        )
+                        await hub.set_session_decision(session_id, decision)
+                    return await real_lock.acquire()
+
+                def release(self) -> None:
+                    real_lock.release()
+
+            monkeypatch.setattr(
+                plan_handler,
+                "_agent_lock_for_request",
+                lambda _request, _session_id: ExecuteStartsLock(),
+            )
+
+            payload = await _cancel(client, session_id)
+            assert payload["cancelled"] is False
+            assert payload["active_plan"]["status"] == "running"
+            assert payload["active_task"]["status"] == "running"
+            assert payload["plan_cancel"] == {
+                "attempted": True,
+                "settled": False,
+                "unconfirmed": True,
+                "plan_id": "plan-1",
+                "task_id": "task-1",
+                "reason_code": "execution_started_during_cancel",
+            }
+            # No signal was delivered by the raced cancel, and the
+            # execution decision/checkpoint state is untouched.
+            assert tokens and not tokens[0].is_set()
+            assert await hub.get_session_decision(session_id) == decision
+
+            # Repeat cancel sees the running task, signals it, settles.
+            again = await _cancel(client, session_id)
+            await runner_task
+            assert again["cancelled"] is True
+            assert again["active_plan"]["status"] == "cancelled"
+            assert again["plan_cancel"]["settled"] is True
+            assert again["plan_cancel"]["task_id"] == "task-1"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+class _MutatingLock:
+    """Agent-lock stand-in: runs ``mutate`` once on first acquire,
+    simulating a concurrent transition (execute start, edit) that
+    commits between the handler snapshot and its write."""
+
+    def __init__(self, mutate) -> None:
+        self._real = asyncio.Lock()
+        self._mutate = mutate
+        self._fired = False
+
+    async def acquire(self) -> bool:
+        if not self._fired:
+            self._fired = True
+            await self._mutate()
+        return await self._real.acquire()
+
+    def release(self) -> None:
+        self._real.release()
+
+    async def __aenter__(self) -> _MutatingLock:
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.release()
+
+
+def test_cancel_revision_change_after_snapshot_is_409_then_repeat_settles(
+    monkeypatch,
+) -> None:
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, _scope = await _session(client)
+            await hub.set_session_workflow(
+                session_id, mode="plan", active_plan=_plan("draft"), active_task=None
+            )
+
+            async def edit_plan() -> None:
+                await hub.set_session_workflow(
+                    session_id,
+                    mode="plan",
+                    active_plan={**_plan("draft"), "plan_revision": 2},
+                    active_task=None,
+                )
+
+            monkeypatch.setattr(
+                plan_handler,
+                "_agent_lock_for_request",
+                lambda _request, _session_id: _MutatingLock(edit_plan),
+            )
+            response = await client.post(
+                "/ui/api/plan/cancel", headers={"X-Slavik-Session": session_id}
+            )
+            assert response.status == 409
+            payload = await response.json()
+            assert payload["error"]["code"] == "plan_state_conflict"
+            workflow = payload["error"]["details"]["workflow"]
+            assert workflow["active_plan"]["plan_revision"] == 2
+            assert workflow["active_plan"]["status"] == "draft"
+            # Nothing was cancelled or settled over the new revision.
+            current = await hub.get_session_workflow(session_id)
+            assert current["active_plan"]["status"] == "draft"
+            assert current["plan_cancel"] is None
+
+            # Repeat against the seen revision settles.
+            again = await _cancel(client, session_id)
+            assert again["cancelled"] is True
+            assert again["plan_cancel"]["reason_code"] == "not_running"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_cancel_cas_gap_execute_commits_between_reread_and_write(monkeypatch) -> None:
+    """Execute commits after the cancel re-read but before its
+    settled write: the hub CAS refuses the cancelled transition and
+    the handler answers with the unconfirmed fact for the appeared
+    task instead of overwriting the live execution."""
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, _scope = await _session(client)
+            await hub.set_session_workflow(
+                session_id, mode="plan", active_plan=_plan("approved"), active_task=None
+            )
+            original = hub.set_session_workflow_and_decision
+            fired = False
+
+            async def execute_first(*args, **kwargs):
+                nonlocal fired
+                if not fired:
+                    fired = True
+                    await hub.set_session_workflow(
+                        session_id,
+                        mode="act",
+                        active_plan={**_plan("running"), "plan_revision": 2},
+                        active_task=_task("running"),
+                    )
+                return await original(*args, **kwargs)
+
+            monkeypatch.setattr(hub, "set_session_workflow_and_decision", execute_first)
+            payload = await _cancel(client, session_id)
+            assert payload["cancelled"] is False
+            assert payload["active_plan"]["status"] == "running"
+            assert payload["active_task"]["status"] == "running"
+            assert payload["plan_cancel"] == {
+                "attempted": True,
+                "settled": False,
+                "unconfirmed": True,
+                "plan_id": "plan-1",
+                "task_id": "task-1",
+                "reason_code": "execution_started_during_cancel",
+            }
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_hub_workflow_identity_cas_refuses_changed_plan_task() -> None:
+    from server.ui_hub import workflow_identity_fields
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, _scope = await _session(client)
+            await hub.set_session_workflow(
+                session_id, mode="plan", active_plan=_plan("draft"), active_task=None
+            )
+            identity = workflow_identity_fields("plan", _plan("draft"), None)
+
+            # Revision moved: refusal writes and publishes nothing.
+            await hub.set_session_workflow(
+                session_id,
+                mode="plan",
+                active_plan={**_plan("draft"), "plan_revision": 2},
+                active_task=None,
+            )
+            applied, current = await hub.set_session_workflow_if_current(
+                session_id, expected_workflow=identity, mode="ask", active_task=None
+            )
+            assert applied is False
+            assert current["mode"] == "plan"
+            assert (await hub.get_session_workflow(session_id))["mode"] == "plan"
+
+            # Task appeared: refusal even though mode/plan id match.
+            await hub.set_session_workflow(
+                session_id,
+                mode="act",
+                active_plan={**_plan("running"), "plan_revision": 2},
+                active_task=_task("running"),
+            )
+            applied, _current = await hub.set_session_workflow_if_current(
+                session_id, expected_workflow=identity, mode="ask", active_task=None
+            )
+            assert applied is False
+            workflow = await hub.get_session_workflow(session_id)
+            assert workflow["mode"] == "act"
+            assert workflow["active_task"]["status"] == "running"
+
+            # Matching identity applies.
+            running_identity = workflow_identity_fields(
+                "act", {**_plan("running"), "plan_revision": 2}, _task("running")
+            )
+            applied, current = await hub.set_session_workflow_if_current(
+                session_id,
+                expected_workflow=running_identity,
+                mode="ask",
+                active_task=None,
+            )
+            assert applied is True
+            assert current["mode"] == "ask"
+            assert current["active_task"] is None
+
+            # Workflow+decision CAS: wrong identity refuses both.
+            decision = {"id": "decision-1", "status": "pending"}
+            await hub.set_session_decision(session_id, decision)
+            committed = await hub.set_session_workflow_and_decision(
+                session_id,
+                mode="ask",
+                active_plan=_plan("cancelled"),
+                active_task=None,
+                decision=None,
+                expected_decision_id="decision-1",
+                expected_decision_status="pending",
+                expected_workflow=identity,
+            )
+            assert committed is False
+            assert await hub.get_session_decision(session_id) == decision
+            assert (await hub.get_session_workflow(session_id))["active_plan"][
+                "status"
+            ] == "running"
+
+            # Conditional decision clear: only the expected decision.
+            assert (
+                await hub.clear_session_decision_if_current(
+                    session_id, expected_id="other", expected_status="pending"
+                )
+                is False
+            )
+            assert await hub.get_session_decision(session_id) == decision
+            assert (
+                await hub.clear_session_decision_if_current(
+                    session_id, expected_id="decision-1", expected_status="pending"
+                )
+                is True
+            )
+            assert await hub.get_session_decision(session_id) is None
+            assert (
+                await hub.clear_session_decision_if_current(
+                    session_id, expected_id=None, expected_status=None
+                )
+                is True
+            )
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_mode_switch_race_execute_starts_after_snapshot_is_409(monkeypatch) -> None:
+    import server.http.handlers.workflow as workflow_handler
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, _scope = await _session(client)
+            await hub.set_session_workflow(
+                session_id, mode="act", active_plan=_plan("approved"), active_task=None
+            )
+
+            async def execute_starts() -> None:
+                await hub.set_session_workflow(
+                    session_id,
+                    mode="act",
+                    active_plan={**_plan("running"), "plan_revision": 2},
+                    active_task=_task("running"),
+                )
+
+            monkeypatch.setattr(
+                workflow_handler,
+                "_agent_lock_for_request",
+                lambda _request, _session_id: _MutatingLock(execute_starts),
+            )
+            response = await client.post(
+                "/ui/api/mode",
+                headers={"X-Slavik-Session": session_id},
+                json={"mode": "ask"},
+            )
+            assert response.status == 409
+            payload = await response.json()
+            assert payload["error"]["code"] == "plan_state_conflict"
+            # The appeared running task was not cleared by the switch.
+            workflow = await hub.get_session_workflow(session_id)
+            assert workflow["mode"] == "act"
+            assert workflow["active_task"]["status"] == "running"
+
+            # Repeat against the seen running task is the deliberate
+            # switch and applies.
+            again = await client.post(
+                "/ui/api/mode",
+                headers={"X-Slavik-Session": session_id},
+                json={"mode": "ask"},
+            )
+            assert again.status == 200
+            assert (await again.json())["mode"] == "ask"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_draft_race_execute_starts_during_compile_is_409(monkeypatch) -> None:
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, _scope = await _session(client)
+            await hub.set_session_workflow(
+                session_id, mode="plan", active_plan=_plan("approved"), active_task=None
+            )
+
+            async def execute_starts() -> None:
+                await hub.set_session_workflow(
+                    session_id,
+                    mode="act",
+                    active_plan={**_plan("running"), "plan_revision": 2},
+                    active_task=_task("running"),
+                )
+
+            monkeypatch.setattr(
+                plan_handler,
+                "_agent_lock_for_request",
+                lambda _request, _session_id: _MutatingLock(execute_starts),
+            )
+            response = await client.post(
+                "/ui/api/plan/draft",
+                headers={"X-Slavik-Session": session_id},
+                json={"goal": "Новая цель"},
+            )
+            assert response.status == 409
+            payload = await response.json()
+            assert payload["error"]["code"] == "plan_state_conflict"
+            # The live execution was not replaced by the draft.
+            workflow = await hub.get_session_workflow(session_id)
+            assert workflow["mode"] == "act"
+            assert workflow["active_plan"]["status"] == "running"
+            assert workflow["active_task"]["status"] == "running"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_execute_start_does_not_clear_decision_that_appeared(monkeypatch) -> None:
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, _scope = await _session(client)
+            headers = {"X-Slavik-Session": session_id}
+            mode_resp = await client.post("/ui/api/mode", headers=headers, json={"mode": "plan"})
+            assert mode_resp.status == 200
+            draft_resp = await client.post(
+                "/ui/api/plan/draft", headers=headers, json={"goal": "Цель"}
+            )
+            assert draft_resp.status == 200
+            draft_plan = (await draft_resp.json())["active_plan"]
+            approve_resp = await client.post(
+                "/ui/api/plan/approve",
+                headers=headers,
+                json={
+                    "plan_id": draft_plan["plan_id"],
+                    "plan_hash": draft_plan["plan_hash"],
+                    "plan_revision": draft_plan["plan_revision"],
+                },
+            )
+            assert approve_resp.status == 200
+            approved_plan = (await approve_resp.json())["active_plan"]
+            act_resp = await client.post(
+                "/ui/api/mode",
+                headers=headers,
+                json={"mode": "act", "confirm": True},
+            )
+            assert act_resp.status == 200
+
+            appeared = {
+                "id": "decision-waiting",
+                "status": "pending",
+                "context": {"source_endpoint": "plan.execute_runner"},
+            }
+            original_start = hub.start_plan_task_if_possible
+
+            async def start_then_decision(*args, **kwargs):
+                result = await original_start(*args, **kwargs)
+                if result[0]:
+                    await hub.set_session_decision(session_id, appeared)
+                return result
+
+            monkeypatch.setattr(hub, "start_plan_task_if_possible", start_then_decision)
+            execute_resp = await client.post(
+                "/ui/api/plan/execute",
+                headers={**headers, "Idempotency-Key": "cas-decision-k1"},
+                json={
+                    "plan_id": approved_plan["plan_id"],
+                    "plan_hash": approved_plan["plan_hash"],
+                    "plan_revision": approved_plan["plan_revision"],
+                },
+            )
+            assert execute_resp.status == 200
+            # The decision that appeared after the execute snapshot
+            # survives the start cleanup.
+            assert await hub.get_session_decision(session_id) == appeared
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_execute_confirmation_decision_race_started_execution_is_409(
+    monkeypatch,
+) -> None:
+    """Plan-mode execute publishes a confirmation decision from its
+    snapshot; if the execution already started meanwhile, the stale
+    confirmation must not land on the running plan/task."""
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, _scope = await _session(client)
+            await hub.set_session_workflow(
+                session_id, mode="plan", active_plan=_plan("approved"), active_task=None
+            )
+            original = plan_handler._set_model_bound_decision
+
+            async def execute_starts_first(*args, **kwargs):
+                await hub.set_session_workflow(
+                    session_id,
+                    mode="act",
+                    active_plan={**_plan("running"), "plan_revision": 2},
+                    active_task=_task("running"),
+                )
+                return await original(*args, **kwargs)
+
+            monkeypatch.setattr(plan_handler, "_set_model_bound_decision", execute_starts_first)
+            state_resp = await client.get("/ui/api/state", headers={"X-Slavik-Session": session_id})
+            shown_plan = (await state_resp.json())["active_plan"]
+            response = await client.post(
+                "/ui/api/plan/execute",
+                headers={
+                    "X-Slavik-Session": session_id,
+                    "Idempotency-Key": "cas-confirm-k1",
+                },
+                json={
+                    "plan_id": shown_plan["plan_id"],
+                    "plan_hash": shown_plan["plan_hash"],
+                    "plan_revision": shown_plan["plan_revision"],
+                },
+            )
+            assert response.status == 409
+            payload = await response.json()
+            assert payload["error"]["code"] == "plan_state_conflict"
+            assert await hub.get_session_decision(session_id) is None
+            workflow = await hub.get_session_workflow(session_id)
+            assert workflow["active_plan"]["status"] == "running"
+            assert workflow["active_task"]["status"] == "running"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_cancel_changed_running_task_after_snapshot_is_unconfirmed(monkeypatch) -> None:
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub, _scope = await _session(client)
+            await hub.set_session_workflow(
+                session_id,
+                mode="act",
+                active_plan=_plan("running"),
+                active_task=_task("running"),
+            )
+
+            async def new_task_starts() -> None:
+                await hub.set_session_workflow(
+                    session_id,
+                    mode="act",
+                    active_plan={**_plan("running"), "plan_revision": 2},
+                    active_task=_task("running", task_id="task-2"),
+                )
+
+            monkeypatch.setattr(
+                plan_handler,
+                "_agent_lock_for_request",
+                lambda _request, _session_id: _MutatingLock(new_task_starts),
+            )
+            payload = await _cancel(client, session_id)
+            assert payload["cancelled"] is False
+            assert payload["active_task"]["task_id"] == "task-2"
+            assert payload["active_task"]["status"] == "running"
+            assert payload["plan_cancel"] == {
+                "attempted": True,
+                "settled": False,
+                "unconfirmed": True,
+                "plan_id": "plan-1",
+                "task_id": "task-2",
+                "reason_code": "execution_started_during_cancel",
+            }
+        finally:
+            await client.close()
+
+    asyncio.run(run())

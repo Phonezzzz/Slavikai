@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Protocol, cast
 
 import requests
@@ -27,7 +27,7 @@ from server.http.common.ui_settings import (
     _resolve_provider_api_key,
 )
 from server.http.handlers.chatgpt_plan import require_chatgpt_plan
-from server.ui_hub import UIHub
+from server.ui_hub import UIHub, workflow_identity_matches
 from shared.memory_companion_models import FeedbackLabel, FeedbackRating
 from shared.models import JSONValue, LLMMessage, ToolResult
 from shared.task_run import TaskRun
@@ -444,6 +444,7 @@ async def _set_model_bound_decision(
     session_id: str,
     decision: dict[str, JSONValue] | None,
     expected_model: ModelConfig | None,
+    expected_workflow: Mapping[str, JSONValue] | None = None,
 ) -> web.Response | None:
     """Публикует decision атомарно относительно scoped смены модели."""
     hub = cast(UIHub, request.app["ui_hub"])
@@ -458,11 +459,44 @@ async def _set_model_bound_decision(
                 error_type="conflict_error",
                 code="session_model_changed",
             )
+        if expected_workflow is not None:
+            workflow = await hub.get_session_workflow(session_id)
+            raw_plan = workflow.get("active_plan")
+            raw_task = workflow.get("active_task")
+            if not workflow_identity_matches(
+                expected_workflow,
+                workflow.get("mode"),
+                raw_plan if isinstance(raw_plan, dict) else None,
+                raw_task if isinstance(raw_task, dict) else None,
+            ):
+                return _error_response(
+                    status=409,
+                    message="Состояние плана изменилось, повторите действие.",
+                    error_type="invalid_request_error",
+                    code="plan_state_conflict",
+                    details={"workflow": workflow},
+                )
         if isinstance(decision, dict) and decision.get("blocking") is True:
             await _set_current_plan_step_status(
                 hub=hub, session_id=session_id, status="waiting_approval"
             )
-        await hub.set_session_decision(session_id, decision)
+        if expected_workflow is not None:
+            # Atomic final gate under the hub lock: an execute that
+            # commits after the pre-check above still refuses the
+            # stale decision publication.
+            published = await hub.set_session_decision_if_workflow_current(
+                session_id, decision, expected_workflow=expected_workflow
+            )
+            if not published:
+                return _error_response(
+                    status=409,
+                    message="Состояние плана изменилось, повторите действие.",
+                    error_type="invalid_request_error",
+                    code="plan_state_conflict",
+                    details={"workflow": await hub.get_session_workflow(session_id)},
+                )
+        else:
+            await hub.set_session_decision(session_id, decision)
     return None
 
 

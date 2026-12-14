@@ -12,7 +12,7 @@ from core.approval_policy import ALL_CATEGORIES, ApprovalCategory, ApprovalReque
 from core.mwv.models import TaskPacket
 from core.user_auth import UserAuthRequest
 from server.http.common import decision_flow, plan_edit, streaming, workflow_runtime, workflow_state
-from server.ui_hub import UIHub
+from server.ui_hub import UIHub, workflow_identity_fields
 from shared.auto_models import normalize_auto_state
 from shared.models import JSONValue
 
@@ -502,8 +502,13 @@ async def _set_current_plan_step_status(
         step_id=step_id_raw.strip(),
         status=status,
     )
-    await hub.set_session_workflow(
+    # CAS on the identity just read: a task that started or a runner
+    # publication that landed between the read and this projection
+    # must not be overwritten with the stale plan/task. Refusal is a
+    # no-op -- this step status is a projection, not the decision.
+    await hub.set_session_workflow_if_current(
         session_id,
+        expected_workflow=workflow_identity_fields(workflow.get("mode"), active_plan, active_task),
         mode="act",
         active_plan=updated_plan,
         active_task=active_task,

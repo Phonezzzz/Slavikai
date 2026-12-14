@@ -75,6 +75,7 @@ from server.http_api import (
     _utc_now_iso,
     _workspace_root_for_session,
 )
+from server.ui_hub import workflow_identity_fields
 from shared.models import JSONValue, ToolRequest, ToolResult
 from tools.workspace_tools import set_workspace_root as set_runtime_workspace_root
 
@@ -1558,6 +1559,12 @@ async def _complete_ui_decision(
                 workflow_before = await hub.get_session_workflow(session_id)
                 plan_before = _normalize_plan_payload(workflow_before.get("active_plan"))
                 task_before = _normalize_task_payload(workflow_before.get("active_task"))
+                # Identity this rejection fails: the write below is
+                # a CAS on it, so a plan/task that changed after
+                # this re-read is not overwritten with failed.
+                reject_identity = workflow_identity_fields(
+                    workflow_before.get("mode"), plan_before, task_before
+                )
                 if plan_before is None or task_before is None:
                     return _decision_mismatch_response(
                         expected_id=decision_id,
@@ -1584,6 +1591,7 @@ async def _complete_ui_decision(
                     decision=rejected,
                     expected_decision_id=decision_id,
                     expected_decision_status="pending",
+                    expected_workflow=reject_identity,
                 )
                 # Checkpoint remains resumable if the atomic storage commit fails.
                 checkpoint_id = resume_payload.get("checkpoint_id")
