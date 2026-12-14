@@ -2112,4 +2112,376 @@ describe('unconfirmed host stop display (E06)', () => {
     expect(t.hook.result.current.hostStopWarning).toBeNull();
     vi.unstubAllGlobals();
   });
+  // Derived generation fact (Codex P2 on #375): Stop availability
+  // and the cancel guard read generationActive/canCancelGeneration,
+  // never the local sending flag alone. The table below walks the
+  // restoration sources x Stop availability x terminal outcomes.
+  const resyncTransport = (
+    statePayloadRef: { current: Record<string, unknown> },
+    cancelPayloads: unknown[],
+  ) => {
+    const fetchMock = vi.fn((url: string, _init?: { headers?: Record<string, string> }) => {
+      if (url === '/ui/api/state') {
+        return Promise.resolve(jsonResponse(statePayloadRef.current));
+      }
+      if (url === '/ui/api/chat/cancel') {
+        const payload = cancelPayloads.shift();
+        return Promise.resolve(
+          payload && typeof payload === 'object' && 'ok' in payload
+            ? payload
+            : jsonResponse(payload),
+        );
+      }
+      if (/^\/ui\/api\/sessions\//.test(url)) {
+        return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const transport = connectTransport(fetchMock);
+    const cancelCalls = () => fetchMock.mock.calls
+      .filter((call: unknown[]) => call[0] === '/ui/api/chat/cancel');
+    return { ...transport, fetchMock, cancelCalls };
+  };
+  const stateWith = (activeGeneration: unknown) => ({
+    current: {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, pending_decision: null, run_stop: null,
+      ...(activeGeneration === 'absent'
+        ? {}
+        : { active_generation: activeGeneration }),
+    } as Record<string, unknown>,
+  });
+
+  it('resync-restored foreign generation offers Stop and cancel really sends (Codex P2)', async () => {
+    const state = stateWith({ stream_id: 's2', cancelling: false });
+    const t = resyncTransport(state, [{
+      cancelled: true, session_id: 'C', stream_id: 's2',
+      run_stop: { ...unconfirmedRunStop, stream_id: 's2' },
+    }]);
+    // This tab never sent: no generation known, cancel is a no-op
+    // without a request.
+    expect(t.hook.result.current.sending).toBe(false);
+    expect(t.hook.result.current.generationActive).toBe(false);
+    expect(t.hook.result.current.canCancelGeneration).toBe(false);
+    await act(async () => {
+      expect(await t.hook.result.current.handleCancelChat()).toBe(false);
+    });
+    expect(t.cancelCalls()).toHaveLength(0);
+    // Resync restores the other tab's generation: Stop becomes
+    // available although sending stays false.
+    t.emitEvent('session.resync_required', {});
+    await waitFor(() => expect(t.hook.result.current.generationActive).toBe(true));
+    expect(t.hook.result.current.sending).toBe(false);
+    expect(t.hook.result.current.generationCancelling).toBe(false);
+    expect(t.hook.result.current.canCancelGeneration).toBe(true);
+    expect(t.hook.result.current.chatStreamingState?.streamId).toBe('s2');
+    // Cancel from the restored tab sends the request bound to this
+    // session; the confirmed answer settles the derived fact and
+    // the unconfirmed host stop still warns (warning only on fact).
+    let cancelled = false;
+    await act(async () => {
+      cancelled = await t.hook.result.current.handleCancelChat();
+    });
+    expect(cancelled).toBe(true);
+    expect(t.cancelCalls()).toHaveLength(1);
+    expect(t.cancelCalls()[0][1]).toMatchObject({
+      method: 'POST', headers: { 'X-Test': 'C' },
+    });
+    expect(t.hook.result.current.generationActive).toBe(false);
+    expect(t.hook.result.current.canCancelGeneration).toBe(false);
+    expect(t.hook.result.current.chatStreamingState).toBeNull();
+    expect(t.hook.result.current.hostStopWarning)
+      .toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Repeat cancel after the confirmed stop is a no-op.
+    await act(async () => {
+      expect(await t.hook.result.current.handleCancelChat()).toBe(false);
+    });
+    expect(t.cancelCalls()).toHaveLength(1);
+    vi.unstubAllGlobals();
+  });
+
+  it('a server-cancelling restored generation can be joined, unconfirmed stays retryable', async () => {
+    const state = stateWith({ stream_id: 's2', cancelling: true });
+    const t = resyncTransport(state, [
+      { cancelled: false, session_id: 'C', stream_id: 's2' },
+      {
+        cancelled: true, session_id: 'C', stream_id: 's2',
+        run_stop: { ...settledRunStop, stream_id: 's2' },
+      },
+    ]);
+    t.emitEvent('session.resync_required', {});
+    await waitFor(() => expect(t.hook.result.current.generationActive).toBe(true));
+    // The server fact says a cancel is already in flight; joining
+    // it (idempotent server cancel) is still offered, so an
+    // unconfirmed stop from the other tab is retryable here.
+    expect(t.hook.result.current.generationCancelling).toBe(true);
+    expect(t.hook.result.current.canCancelGeneration).toBe(true);
+    await act(async () => {
+      expect(await t.hook.result.current.handleCancelChat()).toBe(false);
+    });
+    expect(t.cancelCalls()).toHaveLength(1);
+    expect(t.onStatusMessage).toHaveBeenLastCalledWith(
+      'Остановка не подтверждена: генерация может ещё идти.',
+    );
+    // Unconfirmed: generation and Stop both stay, repeat sends.
+    expect(t.hook.result.current.generationActive).toBe(true);
+    expect(t.hook.result.current.canCancelGeneration).toBe(true);
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    await act(async () => {
+      expect(await t.hook.result.current.handleCancelChat()).toBe(true);
+    });
+    expect(t.cancelCalls()).toHaveLength(2);
+    expect(t.hook.result.current.generationActive).toBe(false);
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('absent and unknown active_generation claim nothing, explicit null clears', async () => {
+    const state = stateWith('absent');
+    const t = resyncTransport(state, []);
+    // Absent (older server): no invented Stop.
+    t.emitEvent('session.resync_required', {});
+    await act(async () => { await Promise.resolve(); });
+    expect(t.hook.result.current.generationActive).toBe(false);
+    // Unknown (unreadable): still no invented Stop, cancel no-op.
+    state.current = stateWith({ stream_id: 42 }).current;
+    t.emitEvent('session.resync_required', {});
+    await act(async () => { await Promise.resolve(); });
+    expect(t.hook.result.current.generationActive).toBe(false);
+    expect(t.hook.result.current.canCancelGeneration).toBe(false);
+    // Adopt a live generation, then absent/unknown claim nothing
+    // over the known fact.
+    state.current = stateWith({ stream_id: 's1', cancelling: false }).current;
+    t.emitEvent('session.resync_required', {});
+    await waitFor(() => expect(t.hook.result.current.generationActive).toBe(true));
+    state.current = stateWith('absent').current;
+    t.emitEvent('session.resync_required', {});
+    await act(async () => { await Promise.resolve(); });
+    expect(t.hook.result.current.generationActive).toBe(true);
+    state.current = stateWith('garbage').current;
+    t.emitEvent('session.resync_required', {});
+    await act(async () => { await Promise.resolve(); });
+    expect(t.hook.result.current.generationActive).toBe(true);
+    // Explicit null is the server saying idle: Stop clears.
+    state.current = stateWith(null).current;
+    t.emitEvent('session.resync_required', {});
+    await waitFor(() => expect(t.hook.result.current.generationActive).toBe(false));
+    expect(t.hook.result.current.chatStreamingState).toBeNull();
+    await act(async () => {
+      expect(await t.hook.result.current.handleCancelChat()).toBe(false);
+    });
+    expect(t.cancelCalls()).toHaveLength(0);
+    vi.unstubAllGlobals();
+  });
+
+  it.each(['chat.stream.done', 'chat.stream.error'])(
+    'terminal %s after snapshot adopt removes Stop and the closed stream never resurrects',
+    async (terminal) => {
+      const state = stateWith({ stream_id: 's1', cancelling: false });
+      const t = resyncTransport(state, []);
+      t.emitEvent('session.resync_required', {});
+      await waitFor(() => expect(t.hook.result.current.canCancelGeneration).toBe(true));
+      t.emitEvent(terminal, { stream_id: 's1' });
+      expect(t.hook.result.current.generationActive).toBe(false);
+      expect(t.hook.result.current.canCancelGeneration).toBe(false);
+      // Late progress/start/tool of the closed stream and a stale
+      // snapshot naming it again resurrect nothing.
+      t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'late' });
+      t.emitEvent('chat.stream.start', { stream_id: 's1' });
+      t.emitEvent('chat.tool.started', {
+        stream_id: 's1', call_id: 'c1', name: 'tool',
+      });
+      expect(t.hook.result.current.generationActive).toBe(false);
+      expect(t.hook.result.current.chatStreamingState).toBeNull();
+      t.emitEvent('session.resync_required', {});
+      await act(async () => { await Promise.resolve(); });
+      expect(t.hook.result.current.generationActive).toBe(false);
+      await act(async () => {
+        expect(await t.hook.result.current.handleCancelChat()).toBe(false);
+      });
+      expect(t.cancelCalls()).toHaveLength(0);
+      vi.unstubAllGlobals();
+    },
+  );
+
+  it('foreign SSE generation offers Stop; fresh explicit null clears it and closes the stream', async () => {
+    const state = stateWith(null);
+    const t = resyncTransport(state, []);
+    // Another tab's stream observed over SSE, this tab never sent.
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'answer' });
+    expect(t.hook.result.current.sending).toBe(false);
+    expect(t.hook.result.current.generationActive).toBe(true);
+    expect(t.hook.result.current.canCancelGeneration).toBe(true);
+    // The resync GET starts after the stream was observed, so its
+    // explicit null is fresh evidence the generation ended (the
+    // terminal was missed): Stop clears with it.
+    t.emitEvent('session.resync_required', {});
+    await waitFor(() => expect(t.hook.result.current.generationActive).toBe(false));
+    expect(t.hook.result.current.chatStreamingState).toBeNull();
+    // The cleared stream is closed: late delta cannot resurrect it.
+    t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'late' });
+    expect(t.hook.result.current.generationActive).toBe(false);
+    expect(t.hook.result.current.chatStreamingState).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('own send keeps Stop before the stream and after the send settles without a terminal', async () => {
+    let resolveSend: ((value: unknown) => void) | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/chat/send') {
+        return new Promise((resolve) => { resolveSend = resolve; });
+      }
+      if (url === '/ui/api/chat/cancel') {
+        return Promise.resolve(jsonResponse({
+          cancelled: true, session_id: 'C', stream_id: 's1',
+          run_stop: { ...settledRunStop, stream_id: 's1' },
+        }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    let sendPromise: Promise<boolean> | null = null;
+    act(() => {
+      sendPromise = hook.result.current.handleSendChat({ content: 'long task' } as never);
+    });
+    await waitFor(() => expect(hook.result.current.sending).toBe(true));
+    // Own HTTP send in flight, stream not observed yet: Stop.
+    expect(hook.result.current.generationActive).toBe(true);
+    expect(hook.result.current.canCancelGeneration).toBe(true);
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    await act(async () => {
+      resolveSend?.(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    // Send settled but no terminal landed: the known generation
+    // still offers Stop instead of flipping back to Send.
+    expect(hook.result.current.sending).toBe(false);
+    expect(hook.result.current.generationActive).toBe(true);
+    expect(hook.result.current.canCancelGeneration).toBe(true);
+    await act(async () => {
+      expect(await hook.result.current.handleCancelChat()).toBe(true);
+    });
+    expect(hook.result.current.generationActive).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
+  it('two synchronous Stop clicks send one cancel request', async () => {
+    let resolveCancel: ((value: unknown) => void) | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/chat/cancel') {
+        return new Promise((resolve) => { resolveCancel = resolve; });
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
+    act(() => {
+      first = hook.result.current.handleCancelChat();
+      second = hook.result.current.handleCancelChat();
+    });
+    expect(fetchMock.mock.calls
+      .filter((call: unknown[]) => call[0] === '/ui/api/chat/cancel'))
+      .toHaveLength(1);
+    expect(hook.result.current.generationCancelling).toBe(true);
+    expect(hook.result.current.canCancelGeneration).toBe(false);
+    let results: boolean[] = [];
+    await act(async () => {
+      resolveCancel?.(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+      }));
+      results = await Promise.all([first, second]);
+    });
+    expect(results).toEqual([true, false]);
+    expect(hook.result.current.generationActive).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
+  it('a stale cancel answer from the restored tab touches neither the newer stream nor the warning', async () => {
+    let resolveCancel: ((value: unknown) => void) | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/chat/cancel') {
+        return new Promise((resolve) => { resolveCancel = resolve; });
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    let cancelPromise!: Promise<boolean>;
+    act(() => {
+      cancelPromise = hook.result.current.handleCancelChat();
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    // A newer generation starts while the answer is in flight.
+    emitEvent('chat.stream.start', { stream_id: 's2' });
+    emitEvent('chat.stream.delta', { stream_id: 's2', delta: 'new answer' });
+    onStatusMessage.mockClear();
+    let cancelled = true;
+    await act(async () => {
+      resolveCancel?.(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+        run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      }));
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(false);
+    expect(onStatusMessage).not.toHaveBeenCalled();
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    expect(hook.result.current.generationActive).toBe(true);
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's2', cancelling: false });
+    expect(hook.result.current.chatStreamingState)
+      .toEqual({ streamId: 's2', content: 'new answer' });
+    vi.unstubAllGlobals();
+  });
+
+  it('resync-closed live generation still offers Stop bound to the snapshot stream', async () => {
+    let resolveState: ((value: unknown) => void) | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/state') {
+        return new Promise((resolve) => { resolveState = resolve; });
+      }
+      if (url === '/ui/api/chat/cancel') {
+        return Promise.resolve(jsonResponse({
+          cancelled: true, session_id: 'C', stream_id: 's1',
+          run_stop: { ...settledRunStop, stream_id: 's1' },
+        }));
+      }
+      if (/^\/ui\/api\/sessions\//.test(url)) {
+        return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    // resync_required abandons the local stream; the snapshot says
+    // the generation is still live and cancelling. No streaming
+    // message is recreated, but Stop stays bound to s1.
+    emitEvent('session.resync_required', {});
+    await act(async () => {
+      resolveState?.(jsonResponse({
+        session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+        auto_state: null, pending_decision: null, run_stop: null,
+        active_generation: { stream_id: 's1', cancelling: true },
+      }));
+      await Promise.resolve();
+    });
+    expect(hook.result.current.chatStreamingState).toBeNull();
+    expect(hook.result.current.generationActive).toBe(true);
+    expect(hook.result.current.generationCancelling).toBe(true);
+    expect(hook.result.current.canCancelGeneration).toBe(true);
+    await act(async () => {
+      expect(await hook.result.current.handleCancelChat()).toBe(true);
+    });
+    expect(fetchMock.mock.calls
+      .filter((call: unknown[]) => call[0] === '/ui/api/chat/cancel'))
+      .toHaveLength(1);
+    expect(hook.result.current.generationActive).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
 });

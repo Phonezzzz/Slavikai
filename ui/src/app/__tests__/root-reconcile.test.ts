@@ -1397,6 +1397,70 @@ describe('mode snapshot resync', () => {
     expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
     expect(h.result.current.modeTransitions?.targets.act.allowed).toBe(true);
   });
+
+  it('one resync snapshot applies the plan revision group and the active generation together', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const { transport, emit } = connectTransportWithEvents(h);
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    emit('session.resync_required', {});
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    // Rev8 running plan/task, its unconfirmed plan_cancel fact and
+    // the live chat generation arrive in one snapshot: the workflow
+    // group applies atomically and the derived Stop fact with it.
+    await act(async () => {
+      state.resolve(jsonResponse({
+        session_id: 'C', mode: 'act',
+        active_plan: { ...reviewedPlan, plan_revision: 8, status: 'running' },
+        active_task: {
+          task_id: 'task-P', plan_id: reviewedPlan.plan_id,
+          plan_hash: reviewedPlan.plan_hash, current_step_id: null,
+          status: 'running', started_at: '', updated_at: '',
+        },
+        auto_state: null, pending_decision: null,
+        plan_cancel: {
+          attempted: true, settled: false, unconfirmed: true,
+          plan_id: reviewedPlan.plan_id, task_id: 'task-P',
+          reason_code: 'settlement_timeout',
+        },
+        mode_transitions: transitionsFor('act', 'ask'),
+        active_generation: { stream_id: 's1', cancelling: false },
+        run_stop: null,
+      }));
+      await state.promise;
+    });
+    expect(h.result.current.activePlan?.plan_revision).toBe(8);
+    expect(h.result.current.activePlan?.status).toBe('running');
+    expect(h.result.current.activeTask?.status).toBe('running');
+    expect(h.result.current.planCancel?.state).toBe('unconfirmed');
+    expect(transport.result.current.sending).toBe(false);
+    expect(transport.result.current.generationActive).toBe(true);
+    expect(transport.result.current.canCancelGeneration).toBe(true);
+    // The plan-cancel warning does not block the chat STOP, and the
+    // chat cancel outcome does not clear the plan fact.
+    const cancel = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/chat/cancel', cancel);
+    let cancelPromise!: Promise<boolean>;
+    act(() => {
+      cancelPromise = transport.result.current.handleCancelChat();
+    });
+    await act(async () => {
+      cancel.resolve(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+        run_stop: {
+          attempted: true, settled: true, unconfirmed: false,
+          stream_id: 's1',
+        },
+      }));
+      expect(await cancelPromise).toBe(true);
+    });
+    expect(transport.result.current.generationActive).toBe(false);
+    expect(h.result.current.activePlan?.plan_revision).toBe(8);
+    expect(h.result.current.planCancel?.state).toBe('unconfirmed');
+  });
+
 });
 
 // E06 snapshot atomicity: mode/activePlan/activeTask/autoState/

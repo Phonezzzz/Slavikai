@@ -13,8 +13,9 @@ type ChatSessionScreenProps = {
   messages: CanvasMessage[];
   pendingMessage: CanvasMessage | null;
   streamingAssistantMessage: CanvasMessage | null;
-  sending: boolean;
-  cancelling: boolean;
+  generationActive: boolean;
+  generationCancelling: boolean;
+  canCancelGeneration: boolean;
   modelLabel: string;
   modelProvider: string | null;
   sessionTitle: string | null;
@@ -51,8 +52,9 @@ export function ChatSessionScreen({
   messages,
   pendingMessage,
   streamingAssistantMessage,
-  sending,
-  cancelling,
+  generationActive,
+  generationCancelling,
+  canCancelGeneration,
   modelLabel,
   modelProvider,
   sessionTitle,
@@ -89,8 +91,9 @@ export function ChatSessionScreen({
           messages={messages}
           pendingMessage={pendingMessage}
           streamingAssistantMessage={streamingAssistantMessage}
-          sending={sending}
-          cancelling={cancelling}
+          generationActive={generationActive}
+          generationCancelling={generationCancelling}
+          canCancelGeneration={canCancelGeneration}
           onSendMessage={onSendMessage}
           onCancelSend={onCancelSend}
           onSendFeedback={onSendFeedback}

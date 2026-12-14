@@ -653,7 +653,7 @@ export default function App() {
               mode={runtime.sessionMode} plan={runtime.activePlan} task={runtime.activeTask}
               modeTransitions={runtime.modeTransitions}
               planCancel={runtime.planCancel}
-              busy={runtime.modeBusy || runtime.decisionBusy || transport.sending || transport.cancelling}
+              busy={runtime.modeBusy || runtime.decisionBusy || transport.generationActive || transport.generationCancelling}
               cancelling={runtime.planCancelling}
               blocked={runtime.pendingDecision?.status === 'unknown' || runtime.pendingDecision?.unreadable === true
                 || (runtime.pendingDecision?.blocking === true
@@ -667,7 +667,7 @@ export default function App() {
                 sessionId={runtime.selectedConversation}
                 mode={runtime.sessionMode}
                 transitions={runtime.modeTransitions}
-                busy={runtime.modeBusy || transport.sending || transport.cancelling || runtime.decisionBusy
+                busy={runtime.modeBusy || transport.generationActive || transport.generationCancelling || runtime.decisionBusy
                   || runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running'
                   || runtime.activeTask?.status === 'unknown' || runtime.activePlan?.status === 'unknown'}
                 decision={runtime.pendingDecision}
@@ -690,8 +690,9 @@ export default function App() {
             messages={transport.canvasMessages}
             pendingMessage={transport.pendingCanvasMessage}
             streamingAssistantMessage={transport.streamingAssistantCanvasMessage}
-            sending={transport.sending}
-            cancelling={transport.cancelling}
+            generationActive={transport.generationActive}
+            generationCancelling={transport.generationCancelling}
+            canCancelGeneration={transport.canCancelGeneration}
             modelLabel={modelLabel}
             modelProvider={runtime.selectedModel?.provider ?? null}
             sessionTitle={sessionTitle}

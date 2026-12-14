@@ -199,6 +199,15 @@ execute decision cleanup/confirmation и decision reject. UI классифиц�
 resync восстанавливает живую генерацию и привязывает host-stop
 предупреждение/статус к её stream_id; UI парсит fail-closed
 (absent ничего не утверждает, present unreadable — unknown).
+Доступность STOP, блокировка composer/mode/plan-действий и guard
+отмены читают один производный факт транспорта — генерация активна,
+если идёт собственная отправка ИЛИ известен серверный/SSE-факт живой
+генерации, — а не локальный флаг отправки: вкладка, только
+восстановившая чужую генерацию, видит Stop и реально шлёт отмену;
+серверный cancelling можно join/repeat (отмена идемпотентна),
+локальный in-flight cancel дубликат блокирует; absent/unknown Stop
+не выдумывают, свежий explicit null и terminal его снимают, закрытый
+стрим не воскресает.
 
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как

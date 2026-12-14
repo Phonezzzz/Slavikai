@@ -67,6 +67,22 @@ export type SessionTransportResult = {
   streamingContentByArtifactId: Record<string, string>;
   sending: boolean;
   cancelling: boolean;
+  // The single derived generation fact every control reads (E06):
+  // a generation is active when this tab's send HTTP request is in
+  // flight OR the server/SSE fact names a live generation -- a tab
+  // that only restored the generation (resync snapshot, another
+  // tab's stream) has sending=false and must still offer Stop and
+  // block a concurrent send/mode/plan action. generationCancelling
+  // is this tab's cancel request in flight or the server-reported
+  // cancelling flag of the restored generation. canCancelGeneration
+  // is what the Stop button and the cancel guard share: a local
+  // cancel already in flight blocks a duplicate from this tab,
+  // while a server-side cancelling generation can still be joined
+  // (the server cancel is idempotent and waits for settlement), so
+  // an unconfirmed stop from another tab stays retryable here.
+  generationActive: boolean;
+  generationCancelling: boolean;
+  canCancelGeneration: boolean;
   pendingUserMessage: PendingUserMessage | null;
   pendingSessionId: string | null;
   chatStreamingState: ChatStreamState | null;
@@ -288,6 +304,10 @@ export function useSessionTransport({
   const [streamingContentByArtifactId, setStreamingContentByArtifactId] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  // Synchronous mirror of the local cancel request: two Stop clicks
+  // in the same tick (before React renders the disabled button)
+  // must send one cancel request, not two.
+  const cancellingRef = useRef(false);
   const [pendingUserMessage, setPendingUserMessage] = useState<PendingUserMessage | null>(null);
   const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
   const [chatStreamingState, setChatStreamingState] = useState<ChatStreamState | null>(null);
@@ -440,8 +460,9 @@ export function useSessionTransport({
   // supersedes a host-stop warning owned by an older generation
   // exactly like its stream.start would, and adopting it as the
   // current stream keeps status/cancel bound to the snapshot's
-  // stream_id. Explicit null clears only snapshot-adopted state; an
-  // absent field (older server) or an unreadable fact claims
+  // stream_id. A fresh explicit null clears the known generation
+  // (adopted or SSE-observed before the GET started); an absent
+  // field (older server) or an unreadable fact claims
   // nothing and leaves current knowledge untouched. A snapshot is
   // captured before it lands, so every fact is read against what
   // this tab observed meanwhile: a stream already closed here
@@ -464,17 +485,31 @@ export function useSessionTransport({
       return;
     }
     if (fact.kind === 'none') {
-      if (currentStreamIdRef.current !== null
-        && snapshotAdoptedStreamIdRef.current !== currentStreamIdRef.current
+      if (capturedLastSeenStreamId !== undefined
+        && lastSeenStreamIdRef.current !== capturedLastSeenStreamId
+        && currentStreamIdRef.current !== null
+        && currentStreamIdRef.current === lastSeenStreamIdRef.current
         && activeGenerationRef.current?.streamId === currentStreamIdRef.current) {
-        // Captured before this live stream started: the null is
-        // about the previous generation, not this one.
+        // A different stream was observed while the GET was in
+        // flight: the null was captured before that generation
+        // registered and is about the previous one, not this one.
         return;
       }
+      // Fresh explicit null (the stream was already known when the
+      // GET started, or was adopted from an earlier snapshot): the
+      // server says no generation is live, so the derived Stop
+      // fact clears with it. The cleared stream is closed here so
+      // its late delta/tool events cannot resurrect it.
+      const clearedStreamId = activeGenerationRef.current?.streamId
+        ?? snapshotAdoptedStreamIdRef.current;
       activeGenerationRef.current = null;
       setActiveGeneration(null);
-      if (snapshotAdoptedStreamIdRef.current !== null
-        && currentStreamIdRef.current === snapshotAdoptedStreamIdRef.current) {
+      if (clearedStreamId !== null
+        && currentStreamIdRef.current === clearedStreamId) {
+        closedStreamIdsRef.current = rememberClosedStream(
+          closedStreamIdsRef.current,
+          clearedStreamId,
+        );
         currentStreamIdRef.current = null;
         setChatStreamingState(null);
       }
@@ -706,6 +741,7 @@ export function useSessionTransport({
     setPendingSessionId(null);
     setChatStreamingState(null);
     replaceToolActivity([]);
+    cancellingRef.current = false;
     setCancelling(false);
     localSendMaySupersedeHostStopWarningRef.current = false;
     clearHostStopWarning();
@@ -1449,6 +1485,13 @@ export function useSessionTransport({
   }, [selectedConversation]);
 
   const handleSendChat = async (payload: CanvasSendPayload): Promise<boolean> => {
+    // The composer blocks dispatch on the derived generationActive
+    // fact; this guard stays on the local send alone. An own send
+    // that settled is itself evidence its generation finished
+    // server-side, even when the terminal/active fact has not
+    // landed yet, so a stale activeGeneration must not block the
+    // next send here -- the server 409 remains authoritative for a
+    // generation that is really still running.
     if (!selectedConversation || sending) {
       return false;
     }
@@ -1604,7 +1647,14 @@ export function useSessionTransport({
   };
 
   const handleCancelChat = async (): Promise<boolean> => {
-    if (!selectedConversation || !sending || cancelling) {
+    // Derived fact, not just this tab's HTTP send: a tab that only
+    // restored the generation (sending=false, activeGeneration set)
+    // can stop it. No known generation is a no-op without a
+    // request; a local cancel already in flight blocks a duplicate
+    // from this tab, while a server-side cancelling generation can
+    // be joined/repeated (idempotent server cancel).
+    if (!selectedConversation || cancellingRef.current
+      || (!sending && activeGenerationRef.current === null)) {
       return false;
     }
     // Capture the owner of this request. The response may land after a
@@ -1615,7 +1665,13 @@ export function useSessionTransport({
     // generation it named, and its workflow fact reaches whichever tab
     // still shows that session.)
     const cancelSessionId = selectedConversation;
-    const cancelStreamId = currentStreamIdRef.current;
+    // Bind the request to the restored generation even when this
+    // tab has no current stream for it (snapshot adopt after a
+    // resync closed the local stream): the answer must name that
+    // stream, never a newer one.
+    const cancelStreamId = currentStreamIdRef.current
+      ?? activeGenerationRef.current?.streamId
+      ?? null;
     const cancelLastSeenStreamId = lastSeenStreamIdRef.current;
     const cancelConversationEpoch = conversationEpochRef.current;
     const cancelSendGeneration = sendGenerationRef.current;
@@ -1659,6 +1715,7 @@ export function useSessionTransport({
       }
       return true;
     };
+    cancellingRef.current = true;
     setCancelling(true);
     try {
       const response = await fetch('/ui/api/chat/cancel', {
@@ -1729,6 +1786,7 @@ export function useSessionTransport({
       // Only the latest cancel request owns the flag: a late response
       // must not re-enable cancelling for a newer request/chat.
       if (cancelRequestRef.current === cancelRequestId) {
+        cancellingRef.current = false;
         setCancelling(false);
       }
     }
@@ -1756,6 +1814,11 @@ export function useSessionTransport({
     [sessionArtifacts, sessionFiles, streamingContentByArtifactId],
   );
 
+  const generationActive = sending || activeGeneration !== null;
+  const generationCancelling = cancelling
+    || activeGeneration?.cancelling === true;
+  const canCancelGeneration = generationActive && !cancelling;
+
   return {
     chatMessages,
     sessionFiles,
@@ -1763,6 +1826,9 @@ export function useSessionTransport({
     streamingContentByArtifactId,
     sending,
     cancelling,
+    generationActive,
+    generationCancelling,
+    canCancelGeneration,
     pendingUserMessage,
     pendingSessionId,
     chatStreamingState,

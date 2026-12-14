@@ -98,3 +98,21 @@ it('shows the unconfirmed plan-stop warning separately and keeps cancel availabl
   rerender(<PlanPanel {...p} mode="act" plan={{ ...plan, status: 'running' }} task={task} planCancel={parsePlanCancel('garbage')} />);
   expect(screen.getByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeTruthy();
 });
+
+it('chat generation busy and plan-cancel warning never block the plan stop', () => {
+  const p = props();
+  const task = parseTaskExecution({ task_id: 'T', plan_id: 'P', plan_hash: 'H', status: 'running', current_step_id: 'S', started_at: '', updated_at: '' });
+  const unconfirmed = parsePlanCancel({
+    attempted: true, settled: false, unconfirmed: true,
+    plan_id: 'P', task_id: 'T', reason_code: 'settlement_timeout',
+  });
+  // busy carries the derived chat generationActive fact from App:
+  // it disables draft/approve/execute, but the plan's own stop
+  // stays available beside its unconfirmed warning.
+  render(<PlanPanel {...p} mode="act" busy blocked plan={{ ...plan, status: 'running' }} task={task} planCancel={unconfirmed} />);
+  expect(screen.getByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeTruthy();
+  const button = screen.getByRole('button', { name: 'Остановить план' }) as HTMLButtonElement;
+  expect(button.disabled).toBe(false);
+  fireEvent.click(button);
+  expect(p.onCancel).toHaveBeenCalledTimes(1);
+});

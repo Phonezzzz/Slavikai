@@ -93,8 +93,12 @@ interface CanvasProps {
   messages?: CanvasMessage[];
   pendingMessage?: CanvasMessage | null;
   streamingAssistantMessage?: CanvasMessage | null;
-  sending?: boolean;
-  cancelling?: boolean;
+  // Derived generation fact from the transport (E06): active when
+  // this tab sent OR a live generation was restored/observed, so a
+  // tab that did not send still shows Stop instead of Send.
+  generationActive?: boolean;
+  generationCancelling?: boolean;
+  canCancelGeneration?: boolean;
   onSendMessage?: (payload: CanvasSendPayload) => Promise<boolean> | boolean | void;
   onCancelSend?: () => Promise<boolean> | boolean | void;
   onSendFeedback?: (interactionId: string, rating: "good" | "bad") => Promise<boolean>;
@@ -154,7 +158,7 @@ function MessageActions({
   speaking,
   feedbackRating,
   feedbackBusy,
-  sending,
+  generationActive,
   canRefresh,
   canFeedback,
   onCopy,
@@ -169,7 +173,7 @@ function MessageActions({
   speaking: boolean;
   feedbackRating: "good" | "bad" | null;
   feedbackBusy: boolean;
-  sending: boolean;
+  generationActive: boolean;
   canRefresh: boolean;
   canFeedback: boolean;
   onCopy: () => void;
@@ -212,7 +216,7 @@ function MessageActions({
           <button
             type="button"
             onClick={onRefresh}
-            disabled={!canRefresh || sending}
+            disabled={!canRefresh || generationActive}
             className={baseClass}
             title={canRefresh ? "Refresh" : "Refresh unavailable"}
             aria-label="Refresh"
@@ -261,8 +265,9 @@ export function Canvas({
   messages = [],
   pendingMessage = null,
   streamingAssistantMessage = null,
-  sending = false,
-  cancelling = false,
+  generationActive = false,
+  generationCancelling = false,
+  canCancelGeneration = false,
   onSendMessage,
   onCancelSend,
   onSendFeedback,
@@ -373,7 +378,7 @@ export function Canvas({
   const decisionState = getDecisionDisplayState(decision, decisionBusy, decisionError);
   const composerBlocked = decisionState.isBlocking;
   const webSearchAvailable = modelProvider !== null && modelProvider.trim().length > 0;
-  const actionsDisabled = sending || isTranscribing || composerBlocked;
+  const actionsDisabled = generationActive || isTranscribing || composerBlocked;
   const isCanvasStatus =
     typeof statusMessage === "string"
     && /canvas/i.test(statusMessage)
@@ -525,7 +530,7 @@ export function Canvas({
   };
 
   const handleSend = async () => {
-    if (sending || isTranscribing) {
+    if (generationActive || isTranscribing) {
       return;
     }
     const trimmed = inputValue.trim();
@@ -665,7 +670,7 @@ export function Canvas({
   };
 
   const handleToggleRecording = async () => {
-    if (!canUseMediaRecorder || sending || isTranscribing) {
+    if (!canUseMediaRecorder || generationActive || isTranscribing) {
       return;
     }
     if (isRecording) {
@@ -842,7 +847,7 @@ export function Canvas({
                     }
                     feedbackRating={feedbackRating}
                     feedbackBusy={feedbackBusyMessageId === msg.messageId}
-                    sending={sending}
+                    generationActive={generationActive}
                     canRefresh={
                       msg.role === "assistant"
                       && !!msg.parentUserMessageId
@@ -878,7 +883,7 @@ export function Canvas({
               </div>
               );
             })}
-            {sending && !streamingAssistantMessage ? (
+            {generationActive && !streamingAssistantMessage ? (
               <div className="flex gap-3">
                 <div className="w-8 h-8 rounded-full flex-shrink-0 flex items-center justify-center bg-zinc-800 border border-zinc-700">
                   <img
@@ -1079,7 +1084,7 @@ export function Canvas({
               rows={1}
               className="composer-textarea flex-1 bg-transparent text-[14px] text-zinc-300 placeholder-zinc-500 resize-none outline-none min-h-[24px] max-h-[120px]"
               style={{ lineHeight: "24px" }}
-              disabled={sending || isTranscribing || composerBlocked}
+              disabled={generationActive || isTranscribing || composerBlocked}
               data-scrollbar="always"
             />
 
@@ -1089,7 +1094,7 @@ export function Canvas({
               onClick={() => {
                 void handleToggleRecording();
               }}
-              disabled={!canUseMediaRecorder || sending || isTranscribing || composerBlocked}
+              disabled={!canUseMediaRecorder || generationActive || isTranscribing || composerBlocked}
               className={`relative transition-colors pb-0.5 cursor-pointer ${
                 !canUseMediaRecorder
                   ? "text-zinc-600"
@@ -1122,35 +1127,47 @@ export function Canvas({
             {/* Send button */}
             <button
               onClick={() => {
-                if (sending) {
+                if (generationActive) {
                   void onCancelSend?.();
                   return;
                 }
                 void handleSend();
               }}
               disabled={
-                sending
-                  ? cancelling || !onCancelSend
+                generationActive
+                  ? !canCancelGeneration || !onCancelSend
                   : (!inputValue.trim() && composerAttachments.length === 0)
                     || isTranscribing
                     || composerBlocked
               }
               className={`p-1.5 rounded-lg transition-all cursor-pointer ${
-                sending
-                  ? cancelling
-                    ? "bg-zinc-800 text-zinc-500"
-                    : "bg-rose-600 hover:bg-rose-500 text-white"
+                generationActive
+                  ? canCancelGeneration
+                    ? "bg-rose-600 hover:bg-rose-500 text-white"
+                    : "bg-zinc-800 text-zinc-500"
                   : (inputValue.trim() || composerAttachments.length > 0)
                     && !isTranscribing
                     && !composerBlocked
                     ? "bg-zinc-100 hover:bg-white text-zinc-900"
                     : "bg-zinc-800 text-zinc-500"
               }`}
-              title={sending ? (cancelling ? "Stopping..." : "Stop generation") : "Send"}
-              aria-label={sending ? (cancelling ? "Stopping generation" : "Stop generation") : "Send"}
+              title={generationActive
+                ? generationCancelling
+                  ? canCancelGeneration
+                    ? "Stopping... click to retry stop"
+                    : "Stopping..."
+                  : "Stop generation"
+                : "Send"}
+              aria-label={generationActive
+                ? generationCancelling
+                  ? canCancelGeneration
+                    ? "Retry stop generation"
+                    : "Stopping generation"
+                  : "Stop generation"
+                : "Send"}
             >
-              {sending ? (
-                cancelling ? (
+              {generationActive ? (
+                generationCancelling ? (
                   <LoaderCircle className="w-4 h-4 animate-spin" />
                 ) : (
                   <Square className="w-4 h-4 fill-current" />
