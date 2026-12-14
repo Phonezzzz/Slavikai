@@ -35,6 +35,11 @@ export const DEFAULT_UI_THEME: UiTheme = 'default';
 
 export type SessionArtifactRecord = {
   id: string;
+  // Monotonic per id, hub-assigned; legacy records without a version
+  // parse as 1. contentDigest identifies the delivered payload: same
+  // id+digest is the same delivery, never a second artifact.
+  version: number;
+  contentDigest: string | null;
   kind: 'output';
   title: string;
   content: string;
@@ -647,54 +652,119 @@ export const parseSessionFiles = (value: unknown): string[] => {
   return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
 };
 
+// Retention mirror of the server bound (MAX_ARTIFACTS_PER_SESSION in
+// server/artifact_records.py): the newest records win, on snapshot
+// parse and on live merge alike, so a tab cannot grow artifacts the
+// server has already trimmed.
+export const MAX_SESSION_ARTIFACTS = 100;
+
+const parseSessionArtifact = (item: unknown): SessionArtifactRecord | null => {
+  if (!item || typeof item !== 'object') {
+    return null;
+  }
+  const candidate = item as {
+    id?: unknown;
+    kind?: unknown;
+    title?: unknown;
+    content?: unknown;
+    created_at?: unknown;
+    display_target?: unknown;
+    artifact_kind?: unknown;
+    file_name?: unknown;
+    file_ext?: unknown;
+    language?: unknown;
+    file_content?: unknown;
+    version?: unknown;
+    content_digest?: unknown;
+  };
+  if (typeof candidate.id !== 'string' || !candidate.id.trim()) {
+    return null;
+  }
+  if (candidate.kind !== 'output') {
+    return null;
+  }
+  if (typeof candidate.content !== 'string' || !candidate.content.trim()) {
+    return null;
+  }
+  const title =
+    typeof candidate.title === 'string' && candidate.title.trim()
+      ? candidate.title.trim()
+      : candidate.content.split('\n').find((line) => line.trim())?.trim().slice(0, 80) || 'Result';
+  return {
+    id: candidate.id.trim(),
+    version:
+      typeof candidate.version === 'number'
+      && Number.isInteger(candidate.version)
+      && candidate.version >= 1
+        ? candidate.version
+        : 1,
+    contentDigest:
+      typeof candidate.content_digest === 'string' && candidate.content_digest
+        ? candidate.content_digest
+        : null,
+    kind: 'output',
+    title,
+    content: candidate.content,
+    createdAt: typeof candidate.created_at === 'string' ? candidate.created_at : null,
+    displayTarget: candidate.display_target === 'canvas' ? 'canvas' : 'chat',
+    artifactKind: candidate.artifact_kind === 'file' ? 'file' : 'text',
+    fileName: typeof candidate.file_name === 'string' ? candidate.file_name : null,
+    fileExt: typeof candidate.file_ext === 'string' ? candidate.file_ext : null,
+    language: typeof candidate.language === 'string' ? candidate.language : null,
+    fileContent: typeof candidate.file_content === 'string' ? candidate.file_content : null,
+  };
+};
+
+// One artifact identity appears once: the highest version wins, a stale
+// lower-version replay never rolls the record back, and an equal-version
+// redelivery of the same digest is the same delivery (no duplicate, no
+// reorder). A changed record moves to the newest position so retention
+// keeps what was delivered last.
+export const mergeSessionArtifact = (
+  artifacts: SessionArtifactRecord[],
+  incoming: SessionArtifactRecord,
+): SessionArtifactRecord[] => {
+  const existing = artifacts.find((item) => item.id === incoming.id);
+  if (existing) {
+    if (incoming.version < existing.version) {
+      return artifacts;
+    }
+    if (
+      incoming.version === existing.version
+      && incoming.contentDigest !== null
+      && incoming.contentDigest === existing.contentDigest
+    ) {
+      return artifacts;
+    }
+    if (incoming.version === existing.version && incoming.content === existing.content) {
+      return artifacts;
+    }
+  }
+  const next = [...artifacts.filter((item) => item.id !== incoming.id), incoming];
+  return next.length > MAX_SESSION_ARTIFACTS
+    ? next.slice(next.length - MAX_SESSION_ARTIFACTS)
+    : next;
+};
+
+export const removeSessionArtifactsById = (
+  artifacts: SessionArtifactRecord[],
+  artifactIds: ReadonlySet<string>,
+): SessionArtifactRecord[] => (
+  artifactIds.size === 0
+    ? artifacts
+    : artifacts.filter((item) => !artifactIds.has(item.id))
+);
+
 export const parseSessionArtifacts = (value: unknown): SessionArtifactRecord[] => {
   if (!Array.isArray(value)) {
     return [];
   }
-  const artifacts: SessionArtifactRecord[] = [];
+  let artifacts: SessionArtifactRecord[] = [];
   for (const item of value) {
-    if (!item || typeof item !== 'object') {
-      continue;
+    const parsed = parseSessionArtifact(item);
+    if (parsed) {
+      artifacts = mergeSessionArtifact(artifacts, parsed);
     }
-    const candidate = item as {
-      id?: unknown;
-      kind?: unknown;
-      title?: unknown;
-      content?: unknown;
-      created_at?: unknown;
-      display_target?: unknown;
-      artifact_kind?: unknown;
-      file_name?: unknown;
-      file_ext?: unknown;
-      language?: unknown;
-      file_content?: unknown;
-    };
-    if (typeof candidate.id !== 'string' || !candidate.id.trim()) {
-      continue;
-    }
-    if (candidate.kind !== 'output') {
-      continue;
-    }
-    if (typeof candidate.content !== 'string' || !candidate.content.trim()) {
-      continue;
-    }
-    const title =
-      typeof candidate.title === 'string' && candidate.title.trim()
-        ? candidate.title.trim()
-        : candidate.content.split('\n').find((line) => line.trim())?.trim().slice(0, 80) || 'Result';
-    artifacts.push({
-      id: candidate.id.trim(),
-      kind: 'output',
-      title,
-      content: candidate.content,
-      createdAt: typeof candidate.created_at === 'string' ? candidate.created_at : null,
-      displayTarget: candidate.display_target === 'canvas' ? 'canvas' : 'chat',
-      artifactKind: candidate.artifact_kind === 'file' ? 'file' : 'text',
-      fileName: typeof candidate.file_name === 'string' ? candidate.file_name : null,
-      fileExt: typeof candidate.file_ext === 'string' ? candidate.file_ext : null,
-      language: typeof candidate.language === 'string' ? candidate.language : null,
-      fileContent: typeof candidate.file_content === 'string' ? candidate.file_content : null,
-    });
   }
   return artifacts;
 };

@@ -5,6 +5,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Final, Literal
 
+from server.artifact_records import normalize_artifact
 from shared.models import JSONValue
 
 _REQUEST_FILENAME_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -302,4 +303,8 @@ def _build_output_artifacts(
             }
         )
 
-    return artifacts
+    # Canonical identity/version/digest from birth: the hub merge and
+    # the client dedup key on id+version+content_digest, so a builder
+    # record must carry all three before its first delivery.
+    canonical = [normalize_artifact(item) for item in artifacts]
+    return [item for item in canonical if item is not None]

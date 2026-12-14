@@ -99,7 +99,6 @@ Projection — только чтение: Interaction не пишет в RunStat
 
 - Delivery ID и read-only projection — Execution seam (§3), не реализованы
   здесь; end-to-end replay терминала из RunState не доказан.
-- Identity/version/retention системных артефактов — отдельный срез.
 - Семантический progress/wait/final поверх projection — после seam.
 
 ## 5. Проверено / не подтверждено
@@ -110,3 +109,44 @@ clear, lane payload, клиентский дедуп append и подавлен�
 Не подтверждено: replay терминала из RunState (нет projection), поведение
 при истечении event buffer без resync-чтения сообщений (клиентский resync
 перезагружает сообщения, но delivery ID для дедупа финала из RunState нет).
+
+## 6. Артефакты: identity/version/retention (Interaction-срез, claim v2)
+
+До этого среза артефакт финала жил только в HTTP-ответе отправившей
+вкладке: второй открытый таб не получал его до reload/resync, append не
+был идемпотентен (дубль id в памяти/SQLite, download и клиент брали
+первый — устаревший), version/digest не существовало, retention не был
+ограничен, а export/import сессий артефакты терял молча.
+
+Контракт (`server/artifact_records.py`, клиентское зеркало в
+`ui/src/app/session-payload.ts`):
+
+- Identity — стабильный `id`; `version` монотонна внутри id (hub
+  присваивает следующую при новом контенте под тем же id и равной
+  version, supplied higher version принимается); `content_digest` —
+  sha256 доставляемого payload, всегда пересчитывается сервером,
+  supplied digest не доверяется.
+- Append идемпотентен по id+digest: повторная доставка того же финала
+  возвращает сохранённую запись и не публикует второе событие; stale
+  replay с меньшей version и другим контентом артефакт не откатывает.
+  Persist-failure откатывает in-memory состояние, retry реально
+  сохраняет и публикует.
+- `artifact.append` и `artifacts.removed` — must-deliver SSE (тот же
+  класс, что `message.append`): второй таб применяет финал ровно один
+  раз по id+version+digest без reload; overflow вытесняет progress или
+  уходит в resync, а не теряет финал молча. Клиент буферизует artifact
+  события на границе snapshot-load тем же механизмом, что сообщения:
+  stale snapshot не затирает живой финал, replay после snapshot
+  идемпотентен.
+- Retention: новейшие 100 артефактов на сессию; trim публикуется
+  `artifacts.removed` с id, клиент удаляет их из списка. Это bound по
+  количеству; размер контента одного артефакта ограничен производящим
+  ответом/import payload, отдельного artifact cap нет.
+- Одна нормализация на всех ingress: builder, hub append, SQLite
+  restore, session export/import, клиентский snapshot parse/merge —
+  уникальные id (highest version), whitelist полей, retention. Legacy
+  записи без version/digest принимаются как version 1 с пересчитанным
+  digest; записи без id/kind=output/content отбрасываются.
+
+Не закрыто этим срезом: delivery ID и K-7 projection (§3, Execution
+seam) и семантический progress/wait/final поверх projection.

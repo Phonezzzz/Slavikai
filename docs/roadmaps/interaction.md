@@ -236,8 +236,7 @@ Seam-требование к Execution — `docs/refinement/interaction-result-d
 **Осталось.** Стабильный delivery ID (`task_run_id`+attempt+outcome revision) и
 read-only RunState projection по K-7 — Execution seam: без них replay терминала
 строится из event buffer и snapshot сообщений, а не из сохранённого состояния Run.
-Также открыты семантический progress/wait/final поверх projection и
-identity/version/retention системных артефактов.
+Также открыт семантический progress/wait/final поверх projection. Identity/version/retention системных артефактов закрыты Interaction-срезом: стабильный id + монотонная version + серверный content digest, идемпотентный append по id+digest, stale replay не откатывает артефакт, `artifact.append`/`artifacts.removed` — must-deliver SSE (второй таб применяет финал ровно один раз без reload, stale snapshot не затирает живой финал), retention — новейшие 100 на сессию с явным removed-событием; та же нормализация на builder/append/restore/export/import и клиентском parse/merge, legacy без version/digest принимается как version 1.
 
 **Приёмка.** Повторное подключение не создаёт дубликат финального сообщения; устаревший
 progress не перекрывает финал; терминальное состояние воспроизводимо из сохранённого

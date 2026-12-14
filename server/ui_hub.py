@@ -12,6 +12,12 @@ from typing import Literal, TypedDict, cast
 
 from core.computer_activity_log import build_computer_activity_summary
 from core.decision.session_end import is_session_end_decision
+from server.artifact_records import (
+    MAX_ARTIFACTS_PER_SESSION,
+    merge_artifact,
+    normalize_artifact,
+    normalize_artifacts,
+)
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.ui_session_storage import (
     InMemoryUISessionStorage,
@@ -118,6 +124,8 @@ _CONTROL_EVENT_TYPES = {"decision.packet", "session.workflow", "status"}
 # by another event.
 _TERMINAL_EVENT_TYPES = {
     "message.append",
+    "artifact.append",
+    "artifacts.removed",
     "messages.removed",
     "chat.stream.done",
     "chat.stream.error",
@@ -984,24 +992,102 @@ class UIHub:
             state = self._sessions.get(session_id)
             if state is None:
                 return None
-            return [dict(item) for item in state.artifacts]
+            return normalize_artifacts(state.artifacts)
 
     async def append_session_artifact(
         self,
         session_id: str,
         artifact: dict[str, JSONValue],
     ) -> dict[str, JSONValue]:
+        """Deliver one output artifact exactly once per identity/version.
+
+        Same id + same content digest is a redelivery of the same final:
+        the stored record returns unchanged and no second event is
+        published, so a replay/retry cannot duplicate the artifact in a
+        second tab. Same id with new content is the next version of that
+        identity (monotonic, hub-assigned on equal version); a stale
+        lower-version replay never rolls it back. Retention keeps the
+        newest MAX_ARTIFACTS_PER_SESSION records and publishes
+        artifacts.removed for trimmed ids. Both events are must-deliver:
+        an open second tab sees the final artifact without a reload, and
+        overflow forces resync instead of silently dropping it.
+        """
+        incoming = normalize_artifact(artifact)
+        if incoming is None:
+            raise ValueError("artifact requires id, kind=output and content")
+        events: list[dict[str, JSONValue]] = []
+        cancelled = False
+        subscribers: list[_SubscriberState] = []
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
                 state = _SessionState()
                 self._sessions[session_id] = state
-            state.artifacts.append(dict(artifact))
+            previous_artifacts = state.artifacts
+            current = normalize_artifacts(previous_artifacts)
+            existing = next(
+                (item for item in current if item["id"] == incoming["id"]),
+                None,
+            )
+            if existing is not None:
+                merged, changed = merge_artifact(existing, incoming)
+                if not changed:
+                    return dict(existing)
+                delivered = merged
+                next_artifacts = [item for item in current if item["id"] != incoming["id"]] + [
+                    merged
+                ]
+            else:
+                delivered = incoming
+                next_artifacts = [*current, incoming]
+            trimmed_ids: list[JSONValue] = []
+            if len(next_artifacts) > MAX_ARTIFACTS_PER_SESSION:
+                trimmed = next_artifacts[:-MAX_ARTIFACTS_PER_SESSION]
+                trimmed_ids = [item["id"] for item in trimmed]
+                next_artifacts = next_artifacts[-MAX_ARTIFACTS_PER_SESSION:]
+            state.artifacts = next_artifacts
             state.updated_at = _utc_iso_now()
-            if await self._persist_session_locked(session_id):
-                raise asyncio.CancelledError()
+            try:
+                cancelled = await self._persist_session_state_locked_uninterruptible(
+                    session_id, state
+                )
+            except Exception:
+                # Roll back: an unpersisted artifact must not satisfy the
+                # idempotent-append check on retry, or the retry would
+                # report success without persisting or publishing.
+                state.artifacts = previous_artifacts
+                raise
             self._prune_sessions_locked(keep_session_id=session_id)
-            return dict(artifact)
+            subscribers = list(state.subscribers.values())
+            append_event = self._build_event(
+                "artifact.append",
+                {
+                    "session_id": session_id,
+                    "lane": "chat",
+                    "artifact": dict(delivered),
+                },
+            )
+            self._append_event_record_locked(state, append_event)
+            events.append(append_event)
+            if trimmed_ids:
+                removed_event = self._build_event(
+                    "artifacts.removed",
+                    {
+                        "session_id": session_id,
+                        "lane": "chat",
+                        "artifact_ids": trimmed_ids,
+                    },
+                )
+                self._append_event_record_locked(state, removed_event)
+                events.append(removed_event)
+        for event in events:
+            self._publish_to_subscribers(subscribers, event)
+        if cancelled:
+            # Persisted and published; only now propagate cancellation,
+            # or subscribers miss the final and a retry hits the
+            # idempotent early return without ever publishing it.
+            raise asyncio.CancelledError()
+        return dict(delivered)
 
     async def list_sessions(self, principal_id: str) -> list[SessionListItem]:
         normalized_principal = self._normalize_principal_id(principal_id)
@@ -1172,7 +1258,7 @@ class UIHub:
                         output_text=state.output_text,
                         output_updated_at=state.output_updated_at,
                         files=list(state.files),
-                        artifacts=[dict(item) for item in state.artifacts],
+                        artifacts=normalize_artifacts(state.artifacts),
                         workspace_root=state.workspace_root,
                         policy_profile=state.policy_profile,
                         tools_state=self._normalize_tools_state(state.tools_state),
@@ -1263,7 +1349,7 @@ class UIHub:
                     output_text=item.output_text,
                     output_updated_at=item.output_updated_at,
                     files=list(item.files),
-                    artifacts=[dict(entry) for entry in item.artifacts],
+                    artifacts=normalize_artifacts(item.artifacts),
                     subscribers=subscribers,
                     last_decision_id=last_decision_id,
                     decision_packet=decision,
@@ -1331,7 +1417,7 @@ class UIHub:
                     "updated_at": state.output_updated_at,
                 },
                 "files": list(state.files),
-                "artifacts": [dict(item) for item in state.artifacts],
+                "artifacts": normalize_artifacts(state.artifacts),
                 "decision": decision,
                 "selected_model": selected_model,
                 "title_override": state.title_override,
@@ -3507,7 +3593,7 @@ class UIHub:
                 output_text=restored.output_text,
                 output_updated_at=restored.output_updated_at,
                 files=list(restored.files),
-                artifacts=[dict(entry) for entry in restored.artifacts],
+                artifacts=normalize_artifacts(restored.artifacts),
                 last_decision_id=last_decision_id,
                 decision_packet=decision,
                 status_state=self._normalize_status(restored.status),
@@ -3629,7 +3715,7 @@ class UIHub:
             output_text=state.output_text,
             output_updated_at=state.output_updated_at,
             files=list(state.files),
-            artifacts=[dict(entry) for entry in state.artifacts],
+            artifacts=normalize_artifacts(state.artifacts),
             workspace_root=state.workspace_root,
             policy_profile=state.policy_profile,
             tools_state=self._normalize_tools_state(state.tools_state),

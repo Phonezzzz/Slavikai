@@ -22,8 +22,10 @@ import {
   parseActiveGeneration,
   parseRunStopStreamId,
   UNCONFIRMED_HOST_STOP_MESSAGE,
+  mergeSessionArtifact,
   parseMessages,
   parseSessionArtifacts,
+  removeSessionArtifactsById,
   parseSessionFiles,
   parseTraceId,
   toMessageRuntimeMeta,
@@ -673,7 +675,9 @@ export function useSessionTransport({
   // and recovered by the snapshot itself).
   type BufferedMessageEvent =
     | { seq: number; kind: 'append'; message: ChatMessage }
-    | { seq: number; kind: 'removed'; messageIds: Set<string> };
+    | { seq: number; kind: 'removed'; messageIds: Set<string> }
+    | { seq: number; kind: 'artifact-append'; artifact: SessionArtifactRecord }
+    | { seq: number; kind: 'artifacts-removed'; artifactIds: Set<string> };
   const bufferedMessageEventsRef = useRef<BufferedMessageEvent[]>([]);
   const messageEventSeqRef = useRef(0);
   const activeSnapshotBoundariesRef = useRef<number[]>([]);
@@ -736,10 +740,18 @@ export function useSessionTransport({
       return next;
     });
   };
+  const applyAppendedArtifact = (artifact: SessionArtifactRecord) => {
+    setSessionArtifacts((prev) => mergeSessionArtifact(prev, artifact));
+  };
+  const applyRemovedArtifacts = (artifactIds: Set<string>) => {
+    setSessionArtifacts((prev) => removeSessionArtifactsById(prev, artifactIds));
+  };
   const recordMessageEvent = (
     event:
       | { kind: 'append'; message: ChatMessage }
-      | { kind: 'removed'; messageIds: Set<string> },
+      | { kind: 'removed'; messageIds: Set<string> }
+      | { kind: 'artifact-append'; artifact: SessionArtifactRecord }
+      | { kind: 'artifacts-removed'; artifactIds: Set<string> },
   ) => {
     if (activeSnapshotBoundariesRef.current.length === 0) {
       return;
@@ -757,8 +769,12 @@ export function useSessionTransport({
       .forEach((bufferedEvent) => {
         if (bufferedEvent.kind === 'append') {
           applyAppendedMessage(bufferedEvent.message);
-        } else {
+        } else if (bufferedEvent.kind === 'removed') {
           applyRemovedMessages(bufferedEvent.messageIds);
+        } else if (bufferedEvent.kind === 'artifact-append') {
+          applyAppendedArtifact(bufferedEvent.artifact);
+        } else {
+          applyRemovedArtifacts(bufferedEvent.artifactIds);
         }
       });
   };
@@ -937,7 +953,7 @@ export function useSessionTransport({
       return next;
     });
 
-    if (parsedChatMessagesState !== null) {
+    if (parsedChatMessagesState !== null || body.artifacts !== undefined) {
       applyBufferedMessageEvents(options.snapshotBoundary ?? 0);
       const otherLoadStillInFlight = activeSnapshotBoundariesRef.current.some(
         (boundary) => boundary !== options.snapshotBoundary,
@@ -1250,6 +1266,8 @@ export function useSessionTransport({
         result?: unknown;
         message?: unknown;
         message_ids?: unknown;
+        artifact?: unknown;
+        artifact_ids?: unknown;
       };
       const lane: MessageLane = payload.lane === 'workspace' ? 'workspace' : 'chat';
       if (lane === 'workspace') {
@@ -1281,6 +1299,34 @@ export function useSessionTransport({
         }
         applyRemovedMessages(messageIds);
         recordMessageEvent({ kind: 'removed', messageIds });
+        return;
+      }
+      if (envelope.type === 'artifact.append') {
+        // Must-deliver final artifact: a second tab applies it exactly
+        // once by id+version+digest without a reload; a replay of the
+        // same delivery and a stale lower version are suppressed by
+        // the merge.
+        const artifact = parseSessionArtifacts([payload.artifact])[0];
+        if (!artifact) {
+          return;
+        }
+        applyAppendedArtifact(artifact);
+        recordMessageEvent({ kind: 'artifact-append', artifact });
+        return;
+      }
+      if (envelope.type === 'artifacts.removed') {
+        const artifactIds = new Set(
+          Array.isArray(payload.artifact_ids)
+            ? payload.artifact_ids.filter(
+              (item): item is string => typeof item === 'string' && item.length > 0,
+            )
+            : [],
+        );
+        if (artifactIds.size === 0) {
+          return;
+        }
+        applyRemovedArtifacts(artifactIds);
+        recordMessageEvent({ kind: 'artifacts-removed', artifactIds });
         return;
       }
       if (envelope.type === 'chat.stream.start') {

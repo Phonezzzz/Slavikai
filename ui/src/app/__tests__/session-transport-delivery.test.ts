@@ -11,6 +11,12 @@ import {
 } from '../use-session-transport';
 import type { ChatMessage } from '../types';
 import {
+  MAX_SESSION_ARTIFACTS,
+  mergeSessionArtifact,
+  parseSessionArtifacts,
+  removeSessionArtifactsById,
+} from '../session-payload';
+import {
   RootReconcileGuard,
   shouldAbandonInitialLoadOnError,
 } from '../root-reconcile';
@@ -94,5 +100,65 @@ describe('result delivery helpers', () => {
     expect(closed).toHaveLength(MAX_CLOSED_STREAM_IDS);
     expect(isClosedStream(closed, 'stream-0')).toBe(false);
     expect(isClosedStream(closed, `stream-${MAX_CLOSED_STREAM_IDS + 9}`)).toBe(true);
+  });
+});
+
+describe('artifact delivery identity/version/retention', () => {
+  const rawArtifact = (id: string, content: string, version?: number) => ({
+    id,
+    kind: 'output',
+    artifact_kind: 'file',
+    title: 'result.txt',
+    content,
+    file_name: 'result.txt',
+    file_ext: 'txt',
+    language: 'txt',
+    file_content: content,
+    created_at: '2026-12-14T00:00:00Z',
+    display_target: 'canvas',
+    ...(version === undefined ? {} : { version }),
+    content_digest: `digest-${content}`,
+  });
+
+  it('parses version/digest and dedups by id keeping the highest version', () => {
+    const parsed = parseSessionArtifacts([
+      rawArtifact('art-1', 'old', 1),
+      rawArtifact('art-1', 'new', 2),
+      rawArtifact('art-1', 'stale-replay', 1),
+      rawArtifact('art-2', 'legacy'),
+    ]);
+    expect(parsed.map((item) => [item.id, item.version, item.content])).toEqual([
+      ['art-1', 2, 'new'],
+      ['art-2', 1, 'legacy'],
+    ]);
+    expect(parsed[0].contentDigest).toBe('digest-new');
+  });
+
+  it('applies artifact.append exactly once and never rolls back to a stale version', () => {
+    const v2 = parseSessionArtifacts([rawArtifact('art-1', 'new', 2)])[0];
+    const first = mergeSessionArtifact([], v2);
+    expect(mergeSessionArtifact(first, v2)).toBe(first);
+    const stale = parseSessionArtifacts([rawArtifact('art-1', 'old', 1)])[0];
+    expect(mergeSessionArtifact(first, stale)).toBe(first);
+    const v3 = parseSessionArtifacts([rawArtifact('art-1', 'newer', 3)])[0];
+    const merged = mergeSessionArtifact(first, v3);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].content).toBe('newer');
+    expect(merged[0].version).toBe(3);
+  });
+
+  it('removes trimmed artifacts and bounds retention to the newest records', () => {
+    let artifacts = parseSessionArtifacts([rawArtifact('art-0', 'zero', 1)]);
+    for (let index = 1; index < MAX_SESSION_ARTIFACTS + 5; index += 1) {
+      artifacts = mergeSessionArtifact(
+        artifacts,
+        parseSessionArtifacts([rawArtifact(`art-${index}`, `c-${index}`, 1)])[0],
+      );
+    }
+    expect(artifacts).toHaveLength(MAX_SESSION_ARTIFACTS);
+    expect(artifacts[0].id).toBe('art-5');
+    const removed = removeSessionArtifactsById(artifacts, new Set(['art-5', 'missing']));
+    expect(removed[0].id).toBe('art-6');
+    expect(removeSessionArtifactsById(removed, new Set())).toBe(removed);
   });
 });

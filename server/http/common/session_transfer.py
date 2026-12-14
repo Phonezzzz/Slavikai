@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from core.tracer import TraceRecord
+from server.artifact_records import normalize_artifacts
 from server.ui_session_storage import PersistedSession
 from shared.models import JSONValue
 
@@ -226,6 +227,16 @@ def _parse_imported_session(
         # exporting host; nothing is executing for an imported
         # session, so the fact must not travel with it.
         _note("plan_cancels_cleared")
+    artifacts_raw = raw.get("artifacts")
+    if artifacts_raw is None:
+        artifacts: list[dict[str, JSONValue]] = []
+    elif isinstance(artifacts_raw, list):
+        # Identity/version survive the transfer; invalid or duplicate
+        # records merge/drop under the same canonical rules as restore,
+        # and retention bounds an imported list like any other ingress.
+        artifacts = normalize_artifacts(artifacts_raw)
+    else:
+        return None
     return PersistedSession(
         session_id=session_id,
         principal_id=principal_id,
@@ -234,6 +245,7 @@ def _parse_imported_session(
         status="ok",
         decision=None,
         messages=messages,
+        artifacts=artifacts,
         workspace_root=None,
         policy_profile=policy_profile,
         yolo_armed=False,
@@ -283,6 +295,7 @@ def _serialize_persisted_session(
             "updated_at": session.output_updated_at,
         },
         "files": list(session.files),
+        "artifacts": normalize_artifacts(session.artifacts),
         "decision": dict(session.decision) if session.decision is not None else None,
         "selected_model": selected_model,
         "title_override": session.title_override,
