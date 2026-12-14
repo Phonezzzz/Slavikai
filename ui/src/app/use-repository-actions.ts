@@ -125,6 +125,12 @@ export function useRepositoryActions({
     await loadSessions();
     const decision = parseUiDecision((payload as { decision?: unknown }).decision)
       ?? pendingDecision;
+    if (decision?.status === 'unknown' || decision?.unreadable === true) {
+      return {
+        status: 'pending',
+        message: 'Решение есть, но нечитаемо; результат действия не подтверждён.',
+      };
+    }
     if (decision?.status === 'pending' && decision.blocking === true) {
       return {
         status: 'pending',

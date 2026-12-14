@@ -19,6 +19,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
   const isUserAuth = decision.decision_type === 'user_auth';
   // Отмена run после окна retry: decision expired, кнопок больше нет.
   const isExpired = decision.status === 'expired';
+  const isUnreadable = decision.status === 'unknown' || decision.unreadable === true;
   const userAuthExpiresAt = isUserAuth && typeof decision.proposed_action?.attempt_expires_at === 'string'
     ? decision.proposed_action.attempt_expires_at
     : null;
@@ -100,11 +101,13 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-zinc-200">
-              {isExpired
-                ? 'Вход не выполнен'
-                : isUserAuth
-                  ? 'Нужен ручной вход'
-                  : 'Требуется подтверждение'}
+              {isUnreadable
+                ? 'Решение есть, но нечитаемо'
+                : isExpired
+                  ? 'Вход не выполнен'
+                  : isUserAuth
+                    ? 'Нужен ручной вход'
+                    : 'Требуется подтверждение'}
             </h3>
             <p className="mt-1 text-xs text-zinc-400">
               {isExpired
@@ -169,7 +172,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
 
         {error ? <p className="mt-3 text-xs text-rose-300">{error}</p> : null}
 
-        {!isExpired ? (
+        {!isExpired && !isUnreadable ? (
         <div className="mt-3 flex items-center gap-2">
           {decision.options.map((option) => {
             const action = option.action;

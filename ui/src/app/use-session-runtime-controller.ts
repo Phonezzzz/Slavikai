@@ -36,6 +36,7 @@ import type {
   AutoState,
   ComputerActivityEvent,
   DecisionRespondChoice,
+  KnownSessionMode,
   ModeTransitionsContract,
   PlanEnvelope,
   ProviderModels,
@@ -89,7 +90,7 @@ export type SessionRuntimeControllerResult = {
   handleCreateConversation: () => Promise<void>;
   handleDeleteConversation: (sessionId: string) => Promise<void>;
   handleSetModel: (provider: string, model: string) => Promise<boolean>;
-  handleChangeMode: (mode: SessionMode) => Promise<void>;
+  handleChangeMode: (mode: KnownSessionMode) => Promise<void>;
   handlePlanDraft: (goal: string) => Promise<void>;
   handlePlanApprove: (plan: PlanEnvelope) => Promise<void>;
   handlePlanExecute: (plan: PlanEnvelope) => Promise<void>;
@@ -138,7 +139,7 @@ const setSessionModelRemote = async (
 const setSessionModeRemote = async (
   sessionId: string,
   sessionHeader: string,
-  mode: SessionMode,
+  mode: KnownSessionMode,
 ): Promise<WorkflowSnapshot> => {
   const response = await fetch('/ui/api/mode', {
     method: 'POST',
@@ -320,7 +321,7 @@ export function useSessionRuntimeController({
     setPlanCancelling(false);
     initialStateAbortRef.current?.abort();
     workflowEvidenceRef.current.clear();
-    setSessionMode('ask');
+    setSessionMode('unknown');
     setActivePlan(null);
     setActiveTask(null);
     setAutoState(null);
@@ -341,7 +342,7 @@ export function useSessionRuntimeController({
     DEFAULT_SESSION_SECURITY_SUMMARY,
   );
   const [workspaceRoot, setWorkspaceRoot] = useState('');
-  const [sessionMode, setSessionMode] = useState<SessionMode>('ask');
+  const [sessionMode, setSessionMode] = useState<SessionMode>('unknown');
   const [activePlan, setActivePlan] = useState<PlanEnvelope | null>(null);
   const [activeTask, setActiveTask] = useState<TaskExecutionState | null>(null);
   const [autoState, setAutoState] = useState<AutoState | null>(null);
@@ -935,7 +936,7 @@ export function useSessionRuntimeController({
     }
   };
 
-  const handleChangeMode = (mode: SessionMode): Promise<void> => runWorkflowRequest(
+  const handleChangeMode = (mode: KnownSessionMode): Promise<void> => runWorkflowRequest(
     (sessionId) => setSessionModeRemote(sessionId, sessionHeader, mode), 'Failed to change mode.',
   );
   const handlePlanDraft = (goal: string): Promise<void> => runWorkflowRequest(
@@ -957,7 +958,9 @@ export function useSessionRuntimeController({
     onResume?: (resume: unknown) => void,
     onRejected?: () => void,
   ) => {
-    if (!selectedConversation || !pendingDecision || decisionRequestRef.current || workflowRequestRef.current) {
+    if (!selectedConversation || !pendingDecision || pendingDecision.status === 'unknown'
+        || pendingDecision.unreadable === true
+        || decisionRequestRef.current || workflowRequestRef.current) {
       return;
     }
     const generation = reconcileGuardRef.current.snapshot();

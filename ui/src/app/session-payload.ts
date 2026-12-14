@@ -8,6 +8,7 @@ import type {
   FolderSummary,
   MessageLane,
   MessageRuntimeMeta,
+  KnownSessionMode,
   ModePresentation,
   ModeTransitionReasonCode,
   ModeTransitionsContract,
@@ -79,6 +80,39 @@ export const extractErrorMessage = (payload: unknown, fallback: string): string 
     return body.error.message;
   }
   return fallback;
+};
+
+// Freshness label for a status the server reported at `updated_at`.
+// An unparseable timestamp yields no label rather than an invented time.
+export const formatUpdatedAtLabel = (value: unknown): string | null => {
+  if (typeof value !== 'string' || !value.trim()) {
+    return null;
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return null;
+  }
+  const pad = (part: number) => String(part).padStart(2, '0');
+  return `обновлено ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}:${pad(parsed.getSeconds())}`;
+};
+
+export type ChatCancelOutcome =
+  | { kind: 'confirmed'; streamId: string | null }
+  | { kind: 'unconfirmed'; streamId: string | null };
+
+// Only an explicit `cancelled: true` confirms the stop. HTTP success with
+// `cancelled: false` (or no confirmation field) means the generation may
+// still be running and must not be presented as stopped.
+export const parseChatCancelOutcome = (payload: unknown): ChatCancelOutcome => {
+  const body = payload && typeof payload === 'object'
+    ? (payload as { cancelled?: unknown; stream_id?: unknown })
+    : {};
+  const streamId = typeof body.stream_id === 'string' && body.stream_id.trim()
+    ? body.stream_id.trim()
+    : null;
+  return body.cancelled === true
+    ? { kind: 'confirmed', streamId }
+    : { kind: 'unconfirmed', streamId };
 };
 
 export const compactProviderError = (value: string): string => {
@@ -484,9 +518,37 @@ export const parseDisplayDecision = (value: unknown): DisplayDecision | null => 
   };
 };
 
+const unreadableUiDecision = (value: unknown): UiDecision => {
+  const candidate = value && typeof value === 'object'
+    ? (value as { id?: unknown; created_at?: unknown; updated_at?: unknown })
+    : {};
+  return {
+    id: typeof candidate.id === 'string' ? candidate.id.trim() : '',
+    kind: 'decision',
+    decision_type: null,
+    status: 'unknown',
+    blocking: true,
+    reason: 'Сервер ждёт решения, но его описание не удалось прочитать.',
+    summary: 'Решение есть, но нечитаемо. Отправка заблокирована, пока сервер не пришлёт понятное состояние.',
+    proposed_action: {},
+    options: [],
+    default_option_id: null,
+    context: {},
+    created_at: typeof candidate.created_at === 'string' ? candidate.created_at : '',
+    updated_at: typeof candidate.updated_at === 'string' ? candidate.updated_at : '',
+    resolved_at: null,
+    unreadable: true,
+  };
+};
+
 export const parseUiDecision = (value: unknown): UiDecision | null => {
-  if (!value || typeof value !== 'object') {
+  // Absent (null/undefined) is "no decision". Anything else present but
+  // invalid is an unreadable decision: fail closed, never silently drop it.
+  if (value === null || value === undefined) {
     return null;
+  }
+  if (typeof value !== 'object') {
+    return unreadableUiDecision(value);
   }
   const candidate = value as {
     id?: unknown;
@@ -505,10 +567,10 @@ export const parseUiDecision = (value: unknown): UiDecision | null => {
     resolved_at?: unknown;
   };
   if (typeof candidate.id !== 'string' || !candidate.id.trim()) {
-    return null;
+    return unreadableUiDecision(value);
   }
   if (candidate.kind !== 'approval' && candidate.kind !== 'decision') {
-    return null;
+    return unreadableUiDecision(value);
   }
   if (
     candidate.status !== 'pending'
@@ -518,13 +580,13 @@ export const parseUiDecision = (value: unknown): UiDecision | null => {
     && candidate.status !== 'resolved'
     && candidate.status !== 'expired'
   ) {
-    return null;
+    return unreadableUiDecision(value);
   }
   if (typeof candidate.reason !== 'string' || typeof candidate.summary !== 'string') {
-    return null;
+    return unreadableUiDecision(value);
   }
   if (typeof candidate.created_at !== 'string' || typeof candidate.updated_at !== 'string') {
-    return null;
+    return unreadableUiDecision(value);
   }
   const optionsRaw = candidate.options;
   const options = Array.isArray(optionsRaw)
@@ -581,12 +643,9 @@ export const parseUiDecision = (value: unknown): UiDecision | null => {
   };
 };
 
-export const parseSessionMode = (value: unknown): SessionMode => {
-  if (isSessionMode(value)) {
-    return value;
-  }
-  return 'ask';
-};
+export const parseSessionMode = (value: unknown): SessionMode => (
+  isSessionMode(value) ? value : 'unknown'
+);
 
 const isModeTransitionReasonCode = (value: unknown): value is ModeTransitionReasonCode =>
   value === 'already_active'
@@ -594,7 +653,7 @@ const isModeTransitionReasonCode = (value: unknown): value is ModeTransitionReas
   || value === 'plan_not_approved'
   || value === 'auto_run_active';
 
-const MODE_PRESENTATION_FALLBACK: Record<SessionMode, ModePresentation> = {
+const MODE_PRESENTATION_FALLBACK: Record<KnownSessionMode, ModePresentation> = {
   ask: { intent: 'discuss', target: 'chat' },
   plan: { intent: 'plan', target: 'chat' },
   act: { intent: 'execute_plan', target: 'chat' },
@@ -604,7 +663,7 @@ const MODE_PRESENTATION_FALLBACK: Record<SessionMode, ModePresentation> = {
 
 // Server presentation is authoritative when present; an old payload without
 // it (or with unknown values) falls back to the mode-derived projection.
-const parseModePresentation = (value: unknown, mode: SessionMode): ModePresentation => {
+const parseModePresentation = (value: unknown, mode: KnownSessionMode): ModePresentation => {
   if (value && typeof value === 'object') {
     const candidate = value as { intent?: unknown; target?: unknown };
     const intent = candidate.intent;
@@ -625,7 +684,12 @@ export const parseModeTransitions = (value: unknown): ModeTransitionsContract | 
     return null;
   }
   const candidate = value as { current_mode?: unknown; presentation?: unknown; targets?: unknown };
-  const currentMode = parseSessionMode(candidate.current_mode);
+  // Transitions for an unrecognised current mode are not usable: inventing
+  // a current mode would open transitions the server never granted.
+  if (!isSessionMode(candidate.current_mode)) {
+    return null;
+  }
+  const currentMode = candidate.current_mode;
   if (!candidate.targets || typeof candidate.targets !== 'object') {
     return null;
   }
@@ -661,10 +725,13 @@ export const parseModeTransitions = (value: unknown): ModeTransitionsContract | 
 };
 
 export const parseAutoState = (value: unknown): AutoState | null => {
-  if (!value || typeof value !== 'object') {
+  // Absent is "no auto run". A present payload with an unrecognised status
+  // (or unreadable fields) is an explicit unknown state, never idle/absent:
+  // the run may still be active on the server.
+  if (value === null || value === undefined) {
     return null;
   }
-  const candidate = value as {
+  const candidate = (value && typeof value === 'object' ? value : {}) as {
     run_id?: unknown;
     status?: unknown;
     goal?: unknown;
@@ -680,17 +747,8 @@ export const parseAutoState = (value: unknown): AutoState | null => {
     approval?: unknown;
     error?: unknown;
   };
-  if (
-    typeof candidate.run_id !== 'string'
-    || typeof candidate.status !== 'string'
-    || typeof candidate.goal !== 'string'
-    || typeof candidate.started_at !== 'string'
-    || typeof candidate.updated_at !== 'string'
-  ) {
-    return null;
-  }
   const status = candidate.status;
-  const isKnownStatus =
+  const knownStatus =
     status === 'idle'
     || status === 'running'
     || status === 'planning'
@@ -703,20 +761,19 @@ export const parseAutoState = (value: unknown): AutoState | null => {
     || status === 'failed_verifier'
     || status === 'failed_worker'
     || status === 'failed_internal'
-    || status === 'cancelled';
-  if (!isKnownStatus) {
-    return null;
-  }
+    || status === 'cancelled'
+      ? status
+      : 'unknown';
   const poolSize = typeof candidate.pool_size === 'number' && Number.isFinite(candidate.pool_size)
     ? Math.max(1, Math.floor(candidate.pool_size))
     : 1;
   return {
-    run_id: candidate.run_id,
-    status,
-    goal: candidate.goal,
+    run_id: typeof candidate.run_id === 'string' ? candidate.run_id : '',
+    status: knownStatus,
+    goal: typeof candidate.goal === 'string' ? candidate.goal : '',
     pool_size: poolSize,
-    started_at: candidate.started_at,
-    updated_at: candidate.updated_at,
+    started_at: typeof candidate.started_at === 'string' ? candidate.started_at : '',
+    updated_at: typeof candidate.updated_at === 'string' ? candidate.updated_at : '',
     planner: candidate.planner && typeof candidate.planner === 'object'
       ? (candidate.planner as Record<string, unknown>)
       : {},
@@ -770,10 +827,13 @@ const parseSkillRunReport = (value: unknown): SkillRunReportUi | null => {
 };
 
 export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
-  if (!value || typeof value !== 'object') {
+  // Absent is "no plan". A present payload with an unrecognised status is
+  // an explicit unknown state, never an invented draft that could be
+  // approved or executed.
+  if (value === null || value === undefined) {
     return null;
   }
-  const candidate = value as {
+  const candidate = (value && typeof value === 'object' ? value : {}) as {
     plan_id?: unknown;
     plan_hash?: unknown;
     plan_revision?: unknown;
@@ -791,15 +851,6 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
     approved_at?: unknown;
     approved_by?: unknown;
   };
-  if (
-    typeof candidate.plan_id !== 'string'
-    || typeof candidate.plan_hash !== 'string'
-    || typeof candidate.goal !== 'string'
-    || typeof candidate.created_at !== 'string'
-    || typeof candidate.updated_at !== 'string'
-  ) {
-    return null;
-  }
   const status =
     candidate.status === 'draft'
     || candidate.status === 'approved'
@@ -808,7 +859,7 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
     || candidate.status === 'failed'
     || candidate.status === 'cancelled'
       ? candidate.status
-      : 'draft';
+      : 'unknown';
   const planRevision =
     typeof candidate.plan_revision === 'number'
     && Number.isFinite(candidate.plan_revision)
@@ -832,7 +883,7 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
         || rawStatus === 'done'
         || rawStatus === 'failed'
           ? rawStatus
-          : 'todo';
+          : 'unknown';
       return {
         step_id: typeof step.step_id === 'string' ? step.step_id : '',
         title: typeof step.title === 'string' ? step.title : '',
@@ -845,11 +896,11 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
     })
     .filter((step) => step.step_id.trim().length > 0);
   return {
-    plan_id: candidate.plan_id,
-    plan_hash: candidate.plan_hash,
+    plan_id: typeof candidate.plan_id === 'string' ? candidate.plan_id : '',
+    plan_hash: typeof candidate.plan_hash === 'string' ? candidate.plan_hash : '',
     plan_revision: planRevision,
     status,
-    goal: candidate.goal,
+    goal: typeof candidate.goal === 'string' ? candidate.goal : '',
     scope_in: normalizeStringList(candidate.scope_in),
     scope_out: normalizeStringList(candidate.scope_out),
     assumptions: normalizeStringList(candidate.assumptions),
@@ -857,18 +908,20 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
     audit_log: Array.isArray(candidate.audit_log) ? candidate.audit_log : [],
     steps,
     exit_criteria: normalizeStringList(candidate.exit_criteria),
-    created_at: candidate.created_at,
-    updated_at: candidate.updated_at,
+    created_at: typeof candidate.created_at === 'string' ? candidate.created_at : '',
+    updated_at: typeof candidate.updated_at === 'string' ? candidate.updated_at : '',
     approved_at: typeof candidate.approved_at === 'string' ? candidate.approved_at : null,
     approved_by: typeof candidate.approved_by === 'string' ? candidate.approved_by : null,
   };
 };
 
 export const parseTaskExecution = (value: unknown): TaskExecutionState | null => {
-  if (!value || typeof value !== 'object') {
+  // Absent is "no task". A present payload with an unrecognised status is
+  // an explicit unknown state, never an invented running task.
+  if (value === null || value === undefined) {
     return null;
   }
-  const candidate = value as {
+  const candidate = (value && typeof value === 'object' ? value : {}) as {
     task_id?: unknown;
     plan_id?: unknown;
     plan_hash?: unknown;
@@ -877,30 +930,21 @@ export const parseTaskExecution = (value: unknown): TaskExecutionState | null =>
     started_at?: unknown;
     updated_at?: unknown;
   };
-  if (
-    typeof candidate.task_id !== 'string'
-    || typeof candidate.plan_id !== 'string'
-    || typeof candidate.plan_hash !== 'string'
-    || typeof candidate.started_at !== 'string'
-    || typeof candidate.updated_at !== 'string'
-  ) {
-    return null;
-  }
   const status =
     candidate.status === 'running'
     || candidate.status === 'completed'
     || candidate.status === 'failed'
     || candidate.status === 'cancelled'
       ? candidate.status
-      : 'running';
+      : 'unknown';
   return {
-    task_id: candidate.task_id,
-    plan_id: candidate.plan_id,
-    plan_hash: candidate.plan_hash,
+    task_id: typeof candidate.task_id === 'string' ? candidate.task_id : '',
+    plan_id: typeof candidate.plan_id === 'string' ? candidate.plan_id : '',
+    plan_hash: typeof candidate.plan_hash === 'string' ? candidate.plan_hash : '',
     current_step_id: typeof candidate.current_step_id === 'string' ? candidate.current_step_id : null,
     status,
-    started_at: candidate.started_at,
-    updated_at: candidate.updated_at,
+    started_at: typeof candidate.started_at === 'string' ? candidate.started_at : '',
+    updated_at: typeof candidate.updated_at === 'string' ? candidate.updated_at : '',
   };
 };
 

@@ -72,7 +72,7 @@ export function WorkspaceAssistantPanel({
       message,
       meta: message.runtimeMeta ?? null,
     }));
-    if (decision && decision.status === 'pending') {
+    if (decision && (decision.status === 'pending' || decision.status === 'unknown' || decision.unreadable === true)) {
       items.push({
         kind: 'decision',
         id: `decision-${decision.id}`,
@@ -159,14 +159,14 @@ export function WorkspaceAssistantPanel({
           </span>
           <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
         </div>
-        {status.goal || status.stepLabel || status.detail ? (
+        {status.goal || status.stepLabel || status.detail || status.updatedAtLabel ? (
           <div className="space-y-0.5 px-3 pb-2">
             {status.goal ? (
               <div className="truncate text-xs text-zinc-300" title={status.goal}>
                 {status.goal}
               </div>
             ) : null}
-            {status.stepLabel || status.detail ? (
+            {status.stepLabel || status.detail || status.updatedAtLabel ? (
               <div className="flex items-center gap-2 text-xs">
                 {status.stepLabel ? (
                   <span className="text-zinc-400">{status.stepLabel}</span>
@@ -186,6 +186,9 @@ export function WorkspaceAssistantPanel({
                   >
                     {status.detail}
                   </span>
+                ) : null}
+                {status.updatedAtLabel ? (
+                  <span className="text-zinc-500">{status.updatedAtLabel}</span>
                 ) : null}
               </div>
             ) : null}
@@ -219,9 +222,11 @@ export function WorkspaceAssistantPanel({
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
             <Monitor className="h-8 w-8 text-zinc-600" />
             <p className="text-sm text-zinc-300">
-              {status.isActive
-                ? `${status.label}. The agent is working; progress will appear here.`
-                : 'Nothing running yet.'}
+              {status.status === 'unknown'
+                ? 'Статус неизвестен: работа может ещё идти, но сервер прислал непонятное состояние.'
+                : status.isActive
+                  ? `${status.label}. The agent is working; progress will appear here.`
+                  : 'Nothing running yet.'}
             </p>
             <p className="max-w-sm text-xs leading-5 text-zinc-500">
               Start a task in Chat, or open Files / Changes / Terminal to inspect this session.

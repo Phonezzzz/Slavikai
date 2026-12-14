@@ -3,6 +3,7 @@ import type { UiDecision } from './types';
 export type DecisionDisplayState = {
   decision: UiDecision | null;
   isPending: boolean;
+  isUnreadable: boolean;
   isBlocking: boolean;
   shouldRender: boolean;
   busy: boolean;
@@ -16,6 +17,10 @@ export const getDecisionDisplayState = (
 ): DecisionDisplayState => {
   const nextDecision = decision ?? null;
   const isPending = nextDecision?.status === 'pending';
+  // A decision the client could not parse still exists on the server and
+  // may be waiting for an answer: render it and keep the composer blocked
+  // (fail-closed) instead of letting it vanish.
+  const isUnreadable = nextDecision?.status === 'unknown' || nextDecision?.unreadable === true;
   // E02-T04: отмена run по второму дедлайну ручного входа видна в UI как
   // expired user_auth decision (без кнопок), а не исчезает молча.
   const isExpiredUserAuth =
@@ -23,8 +28,9 @@ export const getDecisionDisplayState = (
   return {
     decision: nextDecision,
     isPending,
-    isBlocking: isPending && nextDecision.blocking === true,
-    shouldRender: isPending || isExpiredUserAuth,
+    isUnreadable,
+    isBlocking: isUnreadable || (isPending && nextDecision.blocking === true),
+    shouldRender: isPending || isUnreadable || isExpiredUserAuth,
     busy,
     error,
   };

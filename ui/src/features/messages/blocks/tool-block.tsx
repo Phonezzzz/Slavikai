@@ -156,6 +156,8 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity }
         return <XCircle className="h-3.5 w-3.5 text-red-400" />;
       case 'approval_required':
         return <AlertTriangle className="h-3.5 w-3.5 text-yellow-400" />;
+      case 'unknown':
+        return <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />;
       default:
         return null;
     }
@@ -172,6 +174,8 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity }
         return 'error';
       case 'approval_required':
         return 'approval required';
+      case 'unknown':
+        return 'статус неизвестен';
       default:
         return null;
     }

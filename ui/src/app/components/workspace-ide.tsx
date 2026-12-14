@@ -289,7 +289,7 @@ export function WorkspaceIde({
   }, [messages]);
 
   useEffect(() => {
-    if (!decision || decision.status !== 'pending') {
+    if (!decision || (decision.status !== 'pending' && decision.status !== 'unknown')) {
       return;
     }
     if (decisionSeenRef.current.has(decision.id)) {

@@ -58,6 +58,7 @@ export type ChatMessage = {
 };
 
 export type UiDecisionStatus =
+  | 'unknown'
   | 'pending'
   | 'approved'
   | 'rejected'
@@ -112,11 +113,20 @@ export type UiDecision = {
   created_at: string;
   updated_at: string;
   resolved_at: string | null;
+  // Present on the server but not parseable by this client: the decision
+  // exists and may be blocking, so the UI must fail closed instead of
+  // pretending there is no decision.
+  unreadable?: boolean;
 };
 
 export const SESSION_MODE_VALUES = ['ask', 'plan', 'act', 'auto', 'desktop'] as const;
 
-export type SessionMode = (typeof SESSION_MODE_VALUES)[number];
+export type KnownSessionMode = (typeof SESSION_MODE_VALUES)[number];
+
+// 'unknown' is an explicit display state for a mode value this client does
+// not recognise (or has not received yet); it must never be presented or
+// acted on as a known mode.
+export type SessionMode = KnownSessionMode | 'unknown';
 
 export const SESSION_MODE_LABELS: Record<SessionMode, string> = {
   ask: 'Обсудить',
@@ -124,9 +134,10 @@ export const SESSION_MODE_LABELS: Record<SessionMode, string> = {
   act: 'Выполнение плана',
   auto: 'Агент',
   desktop: 'Этот компьютер',
+  unknown: 'Статус неизвестен',
 };
 
-export const isSessionMode = (value: unknown): value is SessionMode =>
+export const isSessionMode = (value: unknown): value is KnownSessionMode =>
   typeof value === 'string' && SESSION_MODE_VALUES.some((mode) => mode === value);
 
 export type ModeTransitionReasonCode =
@@ -151,12 +162,13 @@ export type ModePresentation = {
 };
 
 export type ModeTransitionsContract = {
-  currentMode: SessionMode;
+  currentMode: KnownSessionMode;
   presentation: ModePresentation;
-  targets: Record<SessionMode, ModeTransitionTarget>;
+  targets: Record<KnownSessionMode, ModeTransitionTarget>;
 };
 
 export type AutoRunStatus =
+  | 'unknown'
   | 'idle'
   | 'running'
   | 'planning'
@@ -188,11 +200,11 @@ export type AutoState = {
   error: string | null;
 };
 
-export type PlanStepStatus = 'todo' | 'doing' | 'waiting_approval' | 'blocked' | 'done' | 'failed';
+export type PlanStepStatus = 'unknown' | 'todo' | 'doing' | 'waiting_approval' | 'blocked' | 'done' | 'failed';
 
-export type PlanStatus = 'draft' | 'approved' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type PlanStatus = 'unknown' | 'draft' | 'approved' | 'running' | 'completed' | 'failed' | 'cancelled';
 
-export type TaskStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+export type TaskStatus = 'unknown' | 'running' | 'completed' | 'failed' | 'cancelled';
 
 export type PlanStep = {
   step_id: string;

@@ -5,10 +5,14 @@ import type {
   TaskExecutionState,
   UiDecision,
 } from '../../app/types';
+import { formatUpdatedAtLabel } from '../../app/session-payload';
 import type { StatusTone } from '../../app/components/ui/status-badge';
 
 export type ComputerRunStatus =
   | 'idle'
+  | 'unknown'
+  | 'plan_draft'
+  | 'plan_approved'
   | 'planning'
   | 'running'
   | 'waiting_approval'
@@ -25,6 +29,7 @@ export type ComputerStatus = {
   goal: string | null;
   stepLabel: string | null;
   detail: string | null;
+  updatedAtLabel: string | null;
 };
 
 const STATUS_META: Record<
@@ -32,6 +37,12 @@ const STATUS_META: Record<
   { label: string; tone: StatusTone; active: boolean }
 > = {
   idle: { label: 'Idle', tone: 'neutral', active: false },
+  // An unrecognised server status is shown as unknown, never as idle or
+  // running: the run may still be active.
+  unknown: { label: 'Статус неизвестен', tone: 'waiting', active: false },
+  // A draft/approved plan is not active work yet.
+  plan_draft: { label: 'Черновик плана', tone: 'neutral', active: false },
+  plan_approved: { label: 'План согласован', tone: 'neutral', active: false },
   planning: { label: 'Planning', tone: 'active', active: true },
   running: { label: 'Running', tone: 'active', active: true },
   waiting_approval: { label: 'Waiting for approval', tone: 'waiting', active: true },
@@ -64,13 +75,33 @@ const TASK_STATUS_MAP: Record<string, ComputerRunStatus> = {
 };
 
 const PLAN_STATUS_MAP: Record<string, ComputerRunStatus> = {
-  draft: 'planning',
-  approved: 'planning',
+  draft: 'plan_draft',
+  approved: 'plan_approved',
   running: 'running',
   completed: 'completed',
   failed: 'failed',
   cancelled: 'cancelled',
 };
+
+// Only coder statuses known to mean "actively working" count as active
+// workers; failed/completed/unknown statuses must not inflate the count.
+const ACTIVE_CODER_STATUSES = new Set([
+  'running',
+  'coding',
+  'working',
+  'in_progress',
+  'active',
+  'planning',
+  'merging',
+  'verifying',
+]);
+
+export const countActiveWorkers = (coders: Array<Record<string, unknown>>): number =>
+  coders.filter(
+    (coder) => coder && typeof coder === 'object'
+      && typeof coder.status === 'string'
+      && ACTIVE_CODER_STATUSES.has(coder.status),
+  ).length;
 
 function firstNonEmpty(...values: Array<string | null | undefined>): string | null {
   for (const value of values) {
@@ -88,9 +119,7 @@ function autoStepLabel(autoState: AutoState): string | null {
     case 'planning':
       return 'Planning approach';
     case 'coding': {
-      const active = autoState.coders.filter(
-        (coder) => coder && typeof coder === 'object' && coder.status !== 'completed',
-      ).length;
+      const active = countActiveWorkers(autoState.coders);
       return active > 0 ? `${active} worker${active === 1 ? '' : 's'} active` : 'Working on task';
     }
     case 'merging':
@@ -123,6 +152,7 @@ function buildStatus(
   goal: string | null,
   stepLabel: string | null,
   detail: string | null,
+  updatedAt: string | null | undefined,
 ): ComputerStatus {
   const meta = STATUS_META[status];
   return {
@@ -133,6 +163,7 @@ function buildStatus(
     goal,
     stepLabel,
     detail,
+    updatedAtLabel: formatUpdatedAtLabel(updatedAt),
   };
 }
 
@@ -145,6 +176,16 @@ export function deriveComputerStatus(input: {
 }): ComputerStatus {
   const { mode, activePlan, activeTask, autoState, decision } = input;
 
+  if (decision && (decision.status === 'unknown' || decision.unreadable === true)) {
+    return buildStatus(
+      'unknown',
+      firstNonEmpty(autoState?.goal, activePlan?.goal),
+      null,
+      'Решение есть, но нечитаемо; отправка заблокирована.',
+      decision.updated_at,
+    );
+  }
+
   if (decision && decision.status === 'pending' && decision.blocking) {
     return buildStatus(
       'waiting_approval',
@@ -154,15 +195,50 @@ export function deriveComputerStatus(input: {
         autoState ? autoStepLabel(autoState) : null,
       ),
       decision.summary?.trim() || 'A decision requires your input.',
+      decision.updated_at,
     );
   }
 
-  if (mode === 'auto' && autoState && autoState.status !== 'idle') {
+  // Any present-but-unknown run state wins over idle and over a known
+  // sibling state: the unknown part may be the active one.
+  if (autoState && autoState.status === 'unknown') {
     return buildStatus(
-      AUTO_STATUS_MAP[autoState.status] ?? 'running',
+      'unknown',
+      autoState.goal?.trim() || null,
+      null,
+      'Сервер прислал непонятный статус работы; она может ещё идти.',
+      autoState.updated_at,
+    );
+  }
+  if (activeTask && activeTask.status === 'unknown') {
+    return buildStatus(
+      'unknown',
+      activePlan?.goal?.trim() || null,
+      null,
+      'Сервер прислал непонятный статус задачи; она может ещё идти.',
+      activeTask.updated_at,
+    );
+  }
+  if (activePlan && activePlan.status === 'unknown') {
+    return buildStatus(
+      'unknown',
+      activePlan.goal?.trim() || null,
+      planStepLabel(activePlan),
+      'Сервер прислал непонятный статус плана.',
+      activePlan.updated_at,
+    );
+  }
+  if (mode === 'unknown' && !autoState && !activeTask && !activePlan) {
+    return buildStatus('unknown', null, null, 'Режим работы неизвестен.', null);
+  }
+
+  if ((mode === 'auto' || mode === 'unknown') && autoState && autoState.status !== 'idle' && AUTO_STATUS_MAP[autoState.status]) {
+    return buildStatus(
+      AUTO_STATUS_MAP[autoState.status],
       autoState.goal?.trim() || null,
       autoStepLabel(autoState),
       autoState.error?.trim() || null,
+      autoState.updated_at,
     );
   }
 
@@ -177,6 +253,7 @@ export function deriveComputerStatus(input: {
       activePlan?.goal?.trim() || null,
       step,
       null,
+      activeTask.updated_at,
     );
   }
 
@@ -186,8 +263,9 @@ export function deriveComputerStatus(input: {
       activePlan.goal?.trim() || null,
       planStepLabel(activePlan),
       null,
+      activePlan.updated_at,
     );
   }
 
-  return buildStatus('idle', null, null, null);
+  return buildStatus('idle', null, null, null, null);
 }

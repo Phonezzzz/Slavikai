@@ -17,6 +17,7 @@ import {
   extractSessionIdFromPayload,
   parseDisplayDecision,
   parseMwvReport,
+  parseChatCancelOutcome,
   parseMessages,
   parseSessionArtifacts,
   parseSessionFiles,
@@ -182,21 +183,37 @@ const createPendingCanvasMessage = (
   };
 };
 
-const createStreamingAssistantMessage = (
+// Unfinished tool calls at a terminal boundary (done/error/cancel/resync)
+// become explicitly unknown: their result was never observed, so they must
+// neither spin forever nor resurface as running in the next stream.
+// Completed calls are dropped; the final message carries the outcome.
+export const interruptToolActivity = (activity: ToolActivity[]): ToolActivity[] =>
+  activity
+    .filter((item) => item.status === 'running' || item.status === 'approval_required')
+    .map((item) => ({
+      ...item,
+      status: 'unknown' as const,
+      summary: 'результат неизвестен: поток прерван до завершения',
+    }));
+
+export const createStreamingAssistantMessage = (
   streamingState: ChatStreamState | null,
   lane: MessageLane,
   toolActivity: ToolActivity[] | null,
 ): CanvasMessage | null => {
-  if (!streamingState || !streamingState.content.trim()) {
+  const hasActivity = !!toolActivity && toolActivity.length > 0;
+  // Tool activity is visible even before the first text delta (and after a
+  // terminal boundary left an interrupted call behind).
+  if (!hasActivity && (!streamingState || !streamingState.content.trim())) {
     return null;
   }
   const prefix = lane === 'workspace' ? 'stream-ws' : 'stream';
-  const streamId = `${prefix}-${streamingState.streamId}`;
+  const streamId = `${prefix}-${streamingState?.streamId ?? 'interrupted-tools'}`;
   return {
     id: streamId,
     messageId: streamId,
     role: 'assistant',
-    content: streamingState.content,
+    content: streamingState?.content ?? '',
     createdAt: new Date().toISOString(),
     traceId: null,
     parentUserMessageId: null,
@@ -253,6 +270,13 @@ export function useSessionTransport({
   const [chatStreamingState, setChatStreamingState] = useState<ChatStreamState | null>(null);
   const [toolStreamActivity, setToolStreamActivity] = useState<ToolActivity[]>([]);
   const toolStreamActivityRef = useRef<ToolActivity[]>([]);
+  const replaceToolActivity = (next: ToolActivity[]) => {
+    toolStreamActivityRef.current = next;
+    setToolStreamActivity(next);
+  };
+  const interruptRunningTools = () => {
+    replaceToolActivity(interruptToolActivity(toolStreamActivityRef.current));
+  };
   const closedStreamIdsRef = useRef<string[]>([]);
   const currentStreamIdRef = useRef<string | null>(null);
   // SSE message events arriving while a snapshot load is in flight are
@@ -375,7 +399,7 @@ export function useSessionTransport({
     setPendingUserMessage(null);
     setPendingSessionId(null);
     setChatStreamingState(null);
-    setToolStreamActivity([]);
+    replaceToolActivity([]);
     setCancelling(false);
   };
 
@@ -395,6 +419,7 @@ export function useSessionTransport({
     setPendingUserMessage(null);
     setPendingSessionId(null);
     setChatStreamingState(null);
+    replaceToolActivity([]);
     setMessageRuntimeMetaById(() => {
       const next: Record<string, MessageRuntimeMeta> = {};
       mergedMessages.forEach((message) => {
@@ -819,6 +844,9 @@ export function useSessionTransport({
         if (!streamId || isClosedStream(closedStreamIdsRef.current, streamId)) {
           return;
         }
+        if (currentStreamIdRef.current !== streamId) {
+          replaceToolActivity([]);
+        }
         currentStreamIdRef.current = streamId;
         setChatStreamingState({ streamId, content: '' });
         return;
@@ -856,6 +884,7 @@ export function useSessionTransport({
         if (!streamId || currentStreamIdRef.current === streamId) {
           currentStreamIdRef.current = null;
           setChatStreamingState(null);
+          interruptRunningTools();
         }
         return;
       }
@@ -951,6 +980,7 @@ export function useSessionTransport({
         return;
       }
       if (envelope.type === 'session.resync_required') {
+        interruptRunningTools();
         if (currentStreamIdRef.current) {
           closedStreamIdsRef.current = rememberClosedStream(
             closedStreamIdsRef.current,
@@ -1031,6 +1061,7 @@ export function useSessionTransport({
     setPendingUserMessage({ content: trimmed, attachments: normalizedAttachments, lane: 'chat' });
     setPendingSessionId(selectedConversation);
     setChatStreamingState(null);
+    replaceToolActivity([]);
     const forceCanvasForRequest = forceCanvasNext;
     setSending(true);
     const requestBody = JSON.stringify({
@@ -1098,8 +1129,7 @@ export function useSessionTransport({
       setPendingSessionId(null);
       setChatStreamingState(null);
       applySessionPayload(responsePayload, { applyDisplay: true, snapshotBoundary });
-      setToolStreamActivity([]);
-      toolStreamActivityRef.current = [];
+      replaceToolActivity([]);
       await loadSessions();
       onStatusMessage(extractGenerationErrorMessage(responsePayload));
       if (forceCanvasForRequest) {
@@ -1108,6 +1138,7 @@ export function useSessionTransport({
       acknowledgeClientSend(selectedConversation, pendingSend.key);
       return true;
     } catch (error) {
+      interruptRunningTools();
       if (error instanceof PendingSendConflict && window.confirm('Предыдущий запрос мог выполниться. Отбросить его перед новой отправкой? Новая отправка может повторить выполненную работу.')) {
         acknowledgeClientSend(selectedConversation, error.key);
         onStatusMessage('Предыдущий запрос отброшен. Отправьте новый запрос отдельным действием.');
@@ -1139,9 +1170,19 @@ export function useSessionTransport({
       });
       const responsePayload: unknown = await response.json();
       if (!response.ok) {
+        // Includes the 504 branch: the server did not confirm the stop in
+        // time, so `sending` stays set and the stream stays visible.
         throw new Error(extractErrorMessage(responsePayload, 'Failed to stop generation.'));
       }
+      const outcome = parseChatCancelOutcome(responsePayload);
+      if (outcome.kind !== 'confirmed') {
+        onStatusMessage(
+          'Остановка не подтверждена: генерация может ещё идти.',
+        );
+        return false;
+      }
       setChatStreamingState(null);
+      interruptRunningTools();
       setSending(false);
       onStatusMessage(null);
       return true;

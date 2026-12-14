@@ -7,7 +7,7 @@ import type {
 
 export type MessageRenderContext = 'chat' | 'workspace';
 
-export type ToolStatus = 'running' | 'success' | 'error' | 'approval_required';
+export type ToolStatus = 'running' | 'success' | 'error' | 'approval_required' | 'unknown';
 
 export type ToolActivity = {
   callId: string;

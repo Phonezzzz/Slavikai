@@ -643,14 +643,16 @@ export default function App() {
           <EmbeddingNotice key={settingsVersion} />
           <div className="min-h-0 flex-1">
           <ChatSessionScreen
-            workflowPanel={runtime.sessionMode === 'plan' || runtime.sessionMode === 'act' ? <PlanPanel
+            workflowPanel={runtime.sessionMode === 'plan' || runtime.sessionMode === 'act'
+              || runtime.activePlan?.status === 'unknown' || runtime.activeTask?.status === 'unknown' ? <PlanPanel
               key={runtime.selectedConversation}
               mode={runtime.sessionMode} plan={runtime.activePlan} task={runtime.activeTask}
               modeTransitions={runtime.modeTransitions}
               busy={runtime.modeBusy || runtime.decisionBusy || transport.sending || transport.cancelling}
               cancelling={runtime.planCancelling}
-              blocked={runtime.pendingDecision?.blocking === true
-                && (runtime.pendingDecision.status === 'pending' || runtime.pendingDecision.status === 'executing')}
+              blocked={runtime.pendingDecision?.status === 'unknown' || runtime.pendingDecision?.unreadable === true
+                || (runtime.pendingDecision?.blocking === true
+                  && (runtime.pendingDecision.status === 'pending' || runtime.pendingDecision.status === 'executing'))}
               error={runtime.modeError}
               onDraft={runtime.handlePlanDraft} onApprove={runtime.handlePlanApprove}
               onExecute={runtime.handlePlanExecute} onCancel={runtime.handlePlanCancel}
@@ -661,7 +663,8 @@ export default function App() {
                 mode={runtime.sessionMode}
                 transitions={runtime.modeTransitions}
                 busy={runtime.modeBusy || transport.sending || transport.cancelling || runtime.decisionBusy
-                  || runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running'}
+                  || runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running'
+                  || runtime.activeTask?.status === 'unknown' || runtime.activePlan?.status === 'unknown'}
                 decision={runtime.pendingDecision}
                 onChangeMode={runtime.handleChangeMode}
               />

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { ModeTransitionsContract, PlanEnvelope, SessionMode, TaskExecutionState } from '../types';
+import { formatUpdatedAtLabel } from '../session-payload';
 
 type PlanPanelProps = {
   mode: SessionMode;
@@ -16,15 +17,19 @@ type PlanPanelProps = {
   onCancel: () => Promise<void> | void;
 };
 const statusLabels = {
-  draft: 'Черновик', approved: 'Согласован', running: 'Выполняется', completed: 'Завершён', failed: 'Ошибка', cancelled: 'Отменён',
+  unknown: 'Статус неизвестен', draft: 'Черновик', approved: 'Согласован', running: 'Выполняется', completed: 'Завершён', failed: 'Ошибка', cancelled: 'Отменён',
 };
-const stepLabels = { todo: 'Ожидает', doing: 'Выполняется', waiting_approval: 'Ждёт подтверждения', blocked: 'Заблокирован', done: 'Готово', failed: 'Ошибка' };
+const stepLabels = { unknown: 'Статус неизвестен', todo: 'Ожидает', doing: 'Выполняется', waiting_approval: 'Ждёт подтверждения', blocked: 'Заблокирован', done: 'Готово', failed: 'Ошибка' };
 const buttonClass = 'rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs text-zinc-200 disabled:opacity-50';
 
 export function PlanPanel({ mode, plan, task, modeTransitions, busy, cancelling, blocked, error, onDraft, onApprove, onExecute, onCancel }: PlanPanelProps) {
   const [goal, setGoal] = useState('');
   const running = plan?.status === 'running' || task?.status === 'running';
-  const disabled = busy || blocked || running;
+  // An unknown plan/task status may hide active work: no draft, approve or
+  // execute until the server sends a recognisable state.
+  const unknownState = plan?.status === 'unknown' || task?.status === 'unknown';
+  const disabled = busy || blocked || running || unknownState;
+  const freshness = formatUpdatedAtLabel(task?.updated_at) ?? formatUpdatedAtLabel(plan?.updated_at);
   // Ignore a stale transitions snapshot whose currentMode no longer
   // matches the session mode (mode changed in another tab).
   const freshTransitions = modeTransitions && modeTransitions.currentMode === mode ? modeTransitions : null;
@@ -36,8 +41,9 @@ export function PlanPanel({ mode, plan, task, modeTransitions, busy, cancelling,
   return <section aria-label="Карточка плана" className="my-4 rounded-xl border border-zinc-700 bg-zinc-900 p-4 text-sm text-zinc-200">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold">План задачи</h2>
-      {plan ? <span role="status" className="text-xs text-zinc-400">{statusLabels[plan.status]} · Версия {plan.plan_revision}</span> : null}
+      {plan ? <span role="status" className="text-xs text-zinc-400">{statusLabels[plan.status]} · Версия {plan.plan_revision}{freshness ? ` · ${freshness}` : ''}</span> : null}
     </div>
+    {unknownState ? <p role="alert" className="mt-2 text-xs text-amber-200">Статус неизвестен: сервер прислал непонятное состояние плана или задачи, действия с планом недоступны.</p> : null}
     <p className="mt-2 text-xs text-zinc-400">Подготовка плана не запускает выполнение. Согласуйте показанный план, затем отдельно подтвердите запуск.</p>
     {plan ? <div className="mt-3 space-y-3 break-words">
       <p className="whitespace-pre-wrap">{plan.goal}</p>

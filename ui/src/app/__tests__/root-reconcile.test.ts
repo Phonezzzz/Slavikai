@@ -562,7 +562,9 @@ describe('plan card request ownership', () => {
     let selection: Promise<void>;
     act(() => { selection = h.result.current.handleSelectConversation('B'); });
     expect(h.result.current.selectedConversation).toBe('B');
-    expect(h.result.current.sessionMode).toBe('ask');
+    // E06: while B's workflow is still loading the mode is unknown, not an
+    // invented 'ask'.
+    expect(h.result.current.sessionMode).toBe('unknown');
     expect(h.result.current.activePlan).toBeNull();
     expect(h.result.current.activeTask).toBeNull();
     expect(h.result.current.autoState).toBeNull();

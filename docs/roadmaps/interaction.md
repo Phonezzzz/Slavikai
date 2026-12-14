@@ -133,10 +133,26 @@ desktop→computer/computer), UI берёт среду из серверной �
 открытая вторая вкладка закрывает Desktop и выход из Auto при старте без
 reload/resync; тики active→active workflow не публикуют (DOT P2 2026-12-13).
 
+Честное отображение Run (клиентский срез E06): неизвестные mode и статусы
+auto/plan/task/step показываются как «статус неизвестен», а не как выдуманные
+ask/idle/draft/running; переходы и действия плана при неизвестном состоянии
+закрыты (fail-closed), переходы для неизвестного текущего режима не выдумываются.
+Присутствующее, но нечитаемое решение явно показано и блокирует composer, в
+отличие от отсутствующего. Tool-activity видна до первого текстового дельта;
+незавершённый tool на done/error/cancel/resync помечается «результат неизвестен»,
+а не крутится вечно и не всплывает в следующем стриме. Chat cancel читает
+payload: без явного подтверждения остановка честно не подтверждена, `sending`
+не сбрасывается. Workers считаются только по известным active-статусам,
+draft/approved план не показывается активной работой, рядом со статусом —
+свежесть «обновлено HH:MM:SS» из `updated_at`.
+
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
 ортогональный target — Execution seam. Также открыты отображение цели, действия,
 approval, effects, verification, процессов, состояния browser/bridge, STOP и финала.
+По честному отображению Run остаются серверные части: plan-cancel settlement и
+проброс desktop_stopped/unconfirmed до UI (seam Execution), active_generation в
+`/ui/api/state`, effects/verification/outcome (K-7) — клиентский срез их не закрывает.
 
 **Владение.** Владелец — Interaction. Удаление runtime-концептов Act/Auto затрагивает ядро:
 исполнитель seam — Execution, контрактный ревьюер — Execution/TD.
