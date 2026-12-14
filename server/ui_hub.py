@@ -518,6 +518,62 @@ def _plan_cancel_reconciled(
     return {**plan_cancel, "settled": True, "unconfirmed": False, "reason_code": None}
 
 
+def _plan_cancel_for_workflow(
+    plan_cancel: dict[str, JSONValue] | None,
+    plan: dict[str, JSONValue] | None,
+    task: dict[str, JSONValue] | None,
+) -> dict[str, JSONValue] | None:
+    """The fact iff it belongs to this plan/task execution, else None.
+
+    A fact lives only for the execution it names: it must name the
+    current plan, and when a task is present it must name that task
+    (a fact recorded with no task does not describe a task that
+    appeared later). Clearing the task keeps the fact -- the plan it
+    names is still current and no new execution superseded it. A
+    surviving unconfirmed fact is reconciled against a terminal
+    publication of its own execution.
+    """
+    if plan_cancel is None:
+        return None
+    plan_id, task_id = _workflow_plan_task_ids(plan, task)
+    if plan_cancel.get("plan_id") != plan_id:
+        return None
+    if task_id is not None and plan_cancel.get("task_id") != task_id:
+        return None
+    return _plan_cancel_reconciled(plan_cancel, plan, task)
+
+
+def _plan_cancel_after_transition(
+    plan_cancel: dict[str, JSONValue] | None,
+    previous_plan: dict[str, JSONValue] | None,
+    previous_task: dict[str, JSONValue] | None,
+    next_plan: dict[str, JSONValue] | None,
+    next_task: dict[str, JSONValue] | None,
+) -> dict[str, JSONValue] | None:
+    """The fact after a workflow write that does not set it explicitly.
+
+    One reset principle for every workflow write path: a plan change
+    (including clearing or first appearing) and a task start -- a
+    different task, or any task appearing where none was, even one
+    reusing the fact's task id -- supersede the previous execution's
+    fact. Progress of the same task and clearing the task without a
+    new one keep it (settled by ``_plan_cancel_reconciled`` when the
+    publication is terminal). A fact that does not belong to the
+    resulting workflow at all is dropped, so a stale fact persisted
+    by an older reset rule heals on the next write instead of
+    riding the new execution.
+    """
+    if plan_cancel is None:
+        return None
+    previous_plan_id, previous_task_id = _workflow_plan_task_ids(previous_plan, previous_task)
+    next_plan_id, next_task_id = _workflow_plan_task_ids(next_plan, next_task)
+    if next_plan_id != previous_plan_id or (
+        next_task_id is not None and next_task_id != previous_task_id
+    ):
+        return None
+    return _plan_cancel_for_workflow(plan_cancel, next_plan, next_task)
+
+
 def _workflow_payload(
     session_id: str,
     *,
@@ -1194,6 +1250,8 @@ class UIHub:
                 folder = self._folders.get(folder_id) if folder_id is not None else None
                 if folder is None or folder.principal_id != normalized_principal:
                     folder_id = None
+                imported_plan = dict(item.active_plan) if item.active_plan is not None else None
+                imported_task = dict(item.active_task) if item.active_task is not None else None
                 next_state = _SessionState(
                     principal_id=normalized_principal,
                     messages=[dict(message) for message in item.messages],
@@ -1213,11 +1271,18 @@ class UIHub:
                     policy_profile=self._normalize_policy_profile(item.policy_profile),
                     tools_state=(self._normalize_tools_state(item.tools_state)),
                     mode=self._normalize_mode(item.mode),
-                    active_plan=(dict(item.active_plan) if item.active_plan is not None else None),
-                    active_task=(dict(item.active_task) if item.active_task is not None else None),
+                    active_plan=imported_plan,
+                    active_task=imported_task,
                     auto_state=normalize_auto_state(item.auto_state),
                     run_stop=_normalize_run_stop(item.run_stop),
-                    plan_cancel=_normalize_plan_cancel(item.plan_cancel),
+                    # Snapshot install, not a transition: the fact
+                    # survives only if it names the imported
+                    # workflow's own plan/task execution.
+                    plan_cancel=_plan_cancel_for_workflow(
+                        _normalize_plan_cancel(item.plan_cancel),
+                        imported_plan,
+                        imported_task,
+                    ),
                     created_at=created_at,
                     updated_at=restored_updated_at,
                 )
@@ -1725,6 +1790,8 @@ class UIHub:
                     # previous task's settlement (settled or not) is
                     # not a fact about this task, and a late record
                     # for the old task is refused by its guard.
+                    # Unconditional, stricter than the transition
+                    # helper: even a reused task id is a new execution.
                     state.plan_cancel = None
                     state.updated_at = _utc_iso_now()
                     try:
@@ -1799,9 +1866,17 @@ class UIHub:
                 or expected_plan.get("status") != "draft"
             ):
                 return None
+            approved = self._normalize_optional_object(approved_plan)
             next_state = replace(
                 previous,
-                active_plan=self._normalize_optional_object(approved_plan),
+                active_plan=approved,
+                plan_cancel=_plan_cancel_after_transition(
+                    previous.plan_cancel,
+                    previous.active_plan,
+                    previous.active_task,
+                    approved,
+                    previous.active_task,
+                ),
                 updated_at=_utc_iso_now(),
             )
             self._sessions[session_id] = next_state
@@ -1879,10 +1954,18 @@ class UIHub:
             current_task = previous.active_task if isinstance(previous.active_task, dict) else None
             if current_task is not None and current_task.get("status") == "running":
                 return None, "task_running"
+            edited = self._normalize_optional_object(updated_plan)
             next_state = replace(
                 previous,
-                active_plan=self._normalize_optional_object(updated_plan),
+                active_plan=edited,
                 active_task=None,
+                plan_cancel=_plan_cancel_after_transition(
+                    previous.plan_cancel,
+                    previous.active_plan,
+                    previous.active_task,
+                    edited,
+                    None,
+                ),
                 decision_packet=None if clear_decision else previous.decision_packet,
                 updated_at=_utc_iso_now(),
             )
@@ -2164,25 +2247,18 @@ class UIHub:
                         state.plan_cancel = next_plan_cancel
                         changed = True
             else:
-                # A new plan (or clearing the plan) supersedes the
-                # previous fact; so does a different task for the same
-                # plan. Clearing only the task (mode switch) keeps it:
-                # the plan it names is still the current one.
-                previous_plan_id, previous_task_id = _workflow_plan_task_ids(
-                    previous[1], previous[2]
+                # No explicit fact: the shared transition principle
+                # decides whether the previous execution's fact
+                # survives this write (see _plan_cancel_after_transition).
+                next_plan_cancel = _plan_cancel_after_transition(
+                    state.plan_cancel,
+                    previous[1],
+                    previous[2],
+                    state.active_plan,
+                    state.active_task,
                 )
-                current_plan_id, current_task_id = _workflow_plan_task_ids(
-                    state.active_plan, state.active_task
-                )
-                if state.plan_cancel is not None and (
-                    current_plan_id != previous_plan_id
-                    or (
-                        current_task_id is not None
-                        and previous_task_id is not None
-                        and current_task_id != previous_task_id
-                    )
-                ):
-                    state.plan_cancel = None
+                if state.plan_cancel != next_plan_cancel:
+                    state.plan_cancel = next_plan_cancel
                     changed = True
             reconciled_plan_cancel = _plan_cancel_reconciled(
                 state.plan_cancel, state.active_plan, state.active_task
@@ -2600,15 +2676,16 @@ class UIHub:
                     return False
             if plan_cancel is not _UNSET:
                 next_plan_cancel = _normalize_plan_cancel(plan_cancel)
-            elif (
-                _workflow_plan_task_ids(active_plan, active_task)[0]
-                != _workflow_plan_task_ids(previous.active_plan, previous.active_task)[0]
-            ):
-                # A different (or cleared) plan supersedes the fact.
-                next_plan_cancel = None
             else:
-                next_plan_cancel = _plan_cancel_reconciled(
-                    previous.plan_cancel, active_plan, active_task
+                # Same reset principle as _set_session_workflow: a
+                # plan change or a task start (including a different
+                # task for the same plan) supersedes the fact.
+                next_plan_cancel = _plan_cancel_after_transition(
+                    previous.plan_cancel,
+                    previous.active_plan,
+                    previous.active_task,
+                    active_plan,
+                    active_task,
                 )
             next_state = replace(
                 previous,
@@ -3417,6 +3494,8 @@ class UIHub:
                 if isinstance(decision_id, str):
                     last_decision_id = decision_id
             principal_id = self._normalize_persisted_principal_id(restored.principal_id)
+            restored_plan = dict(restored.active_plan) if restored.active_plan is not None else None
+            restored_task = dict(restored.active_task) if restored.active_task is not None else None
             self._sessions[restored.session_id] = _SessionState(
                 principal_id=principal_id,
                 messages=messages,
@@ -3436,15 +3515,18 @@ class UIHub:
                 tools_state=(self._normalize_tools_state(restored.tools_state)),
                 security_revision=restored.security_revision,
                 mode=self._normalize_mode(restored.mode),
-                active_plan=(
-                    dict(restored.active_plan) if restored.active_plan is not None else None
-                ),
-                active_task=(
-                    dict(restored.active_task) if restored.active_task is not None else None
-                ),
+                active_plan=restored_plan,
+                active_task=restored_task,
                 auto_state=normalize_auto_state(restored.auto_state),
                 run_stop=_normalize_run_stop(restored.run_stop),
-                plan_cancel=_normalize_plan_cancel(restored.plan_cancel),
+                # A fact persisted beside a workflow it does not name
+                # (e.g. by an older reset rule) is not restored as
+                # that workflow's settlement.
+                plan_cancel=_plan_cancel_for_workflow(
+                    _normalize_plan_cancel(restored.plan_cancel),
+                    restored_plan,
+                    restored_task,
+                ),
                 created_at=restored.created_at,
                 updated_at=restored.updated_at,
             )

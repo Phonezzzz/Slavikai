@@ -1642,3 +1642,285 @@ def test_plan_cancel_legacy_without_ids_and_unreadable_id_refuses() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def _settled_fact(
+    task_id: str | None = "task-1", *, unconfirmed: bool = False
+) -> dict[str, JSONValue]:
+    return {
+        "attempted": True,
+        "settled": not unconfirmed,
+        "unconfirmed": unconfirmed,
+        "plan_id": "plan-1",
+        "task_id": task_id,
+        "reason_code": "settlement_timeout" if unconfirmed else None,
+    }
+
+
+# (previous plan, previous task, fact, next plan, next task, expected fact)
+# One reset principle for every workflow write: a plan change and a
+# task start (different task, or any task appearing where none was)
+# supersede the fact; same-task progress and clearing the task keep
+# it; a terminal publication of the same execution settles it.
+_PLAN_CANCEL_TRANSITIONS = [
+    # None -> task: a task starting from no task is a new execution,
+    # whether it reuses the fact's task id or the fact named no task.
+    (_plan("cancelled"), None, _settled_fact(), _plan("running"), _task("running", "task-2"), None),
+    (_plan("cancelled"), None, _settled_fact(), _plan("running"), _task("running"), None),
+    (
+        _plan("cancelled"),
+        None,
+        _settled_fact(None),
+        _plan("running"),
+        _task("running"),
+        None,
+    ),
+    # task -> different task for the same plan.
+    (
+        _plan("running"),
+        _task("running"),
+        _settled_fact(),
+        _plan("running"),
+        _task("running", "task-2"),
+        None,
+    ),
+    # task -> None: clearing without a new execution keeps the fact.
+    (_plan("running"), _task("running"), _settled_fact(), _plan("running"), None, _settled_fact()),
+    # Plan change, plan cleared, plan first appearing.
+    (
+        _plan("running"),
+        _task("running"),
+        _settled_fact(),
+        _plan("draft", plan_id="plan-2"),
+        None,
+        None,
+    ),
+    (_plan("running"), _task("running"), _settled_fact(), None, None, None),
+    (None, None, _settled_fact(None), _plan("draft"), None, None),
+    # Same task progress keeps the fact.
+    (
+        _plan("running"),
+        _task("running"),
+        _settled_fact(),
+        _plan("running"),
+        {**_task("running"), "current_step_id": "step-1"},
+        _settled_fact(),
+    ),
+    # Terminal publication of the same execution settles it.
+    (
+        _plan("running"),
+        _task("running"),
+        _settled_fact(unconfirmed=True),
+        _plan("cancelled"),
+        _task("cancelled"),
+        _settled_fact(),
+    ),
+    # A stale fact that does not name the current task heals away on
+    # the next write instead of riding the other execution.
+    (
+        _plan("running"),
+        _task("running", "task-2"),
+        _settled_fact(),
+        _plan("running"),
+        {**_task("running", "task-2"), "current_step_id": "step-1"},
+        None,
+    ),
+]
+
+
+def test_plan_cancel_reset_transition_table_all_write_paths() -> None:
+    """Gemini medium x2: None->task and same-plan task change reset.
+
+    The same previous/current table runs through set_session_workflow,
+    set_session_workflow_if_current and
+    set_session_workflow_and_decision: no path may keep the previous
+    execution's fact for a new plan/task.
+    """
+    from server.ui_hub import UIHub, workflow_identity_fields
+
+    async def run() -> None:
+        for index, (prev_plan, prev_task, fact, next_plan, next_task, expected) in enumerate(
+            _PLAN_CANCEL_TRANSITIONS
+        ):
+            for path in ("set", "if_current", "and_decision"):
+                hub = UIHub()
+                session_id = f"s-{index}-{path}"
+                await hub.set_session_workflow(
+                    session_id,
+                    mode="act",
+                    active_plan=prev_plan,
+                    active_task=prev_task,
+                    plan_cancel=fact,
+                )
+                if path == "set":
+                    await hub.set_session_workflow(
+                        session_id, mode="act", active_plan=next_plan, active_task=next_task
+                    )
+                elif path == "if_current":
+                    applied, _current = await hub.set_session_workflow_if_current(
+                        session_id,
+                        expected_workflow=workflow_identity_fields("act", prev_plan, prev_task),
+                        mode="act",
+                        active_plan=next_plan,
+                        active_task=next_task,
+                    )
+                    assert applied is True, (index, path)
+                else:
+                    committed = await hub.set_session_workflow_and_decision(
+                        session_id,
+                        mode="act",
+                        active_plan=next_plan,
+                        active_task=next_task,
+                        decision=None,
+                    )
+                    assert committed is True, (index, path)
+                workflow = await hub.get_session_workflow(session_id)
+                assert workflow["plan_cancel"] == expected, (index, path, workflow)
+
+    asyncio.run(run())
+
+
+def test_plan_cancel_reset_start_approve_edit_and_auto_progress() -> None:
+    from server.ui_hub import UIHub
+
+    async def run() -> None:
+        hub = UIHub()
+
+        # start_plan_task: a new execution clears the fact even when
+        # it reuses the previous task id.
+        approved = _plan("approved")
+        await hub.set_session_workflow(
+            "start",
+            mode="plan",
+            active_plan=approved,
+            active_task=_task("completed"),
+            plan_cancel=_settled_fact(),
+        )
+        started, payload, reason = await hub.start_plan_task_if_possible(
+            "start",
+            expected_mode="plan",
+            expected_plan_id="plan-1",
+            expected_plan_hash="hash-1",
+            expected_plan_revision=1,
+            running_plan=_plan("running"),
+            task_payload=_task("running"),
+        )
+        assert (started, reason) == (True, None)
+        assert payload["plan_cancel"] is None
+
+        # approve/edit keep the same plan and start no execution:
+        # the fact survives (edit clears the task without a new one).
+        draft = _plan("draft")
+        await hub.set_session_workflow(
+            "approve",
+            mode="plan",
+            active_plan=draft,
+            active_task=None,
+            plan_cancel=_settled_fact(None),
+        )
+        approved_payload = await hub.approve_plan_if_current(
+            "approve", expected_plan=draft, approved_plan=_plan("approved")
+        )
+        assert approved_payload is not None
+        assert approved_payload["plan_cancel"] == _settled_fact(None)
+
+        await hub.set_session_workflow(
+            "edit",
+            mode="plan",
+            active_plan=draft,
+            active_task=_task("completed"),
+            plan_cancel=_settled_fact(),
+        )
+        edited_payload, edit_reason = await hub.edit_plan_if_current(
+            "edit", expected_plan=draft, updated_plan={**draft, "plan_revision": 2}
+        )
+        assert edit_reason is None
+        assert edited_payload is not None
+        assert edited_payload["active_task"] is None
+        assert edited_payload["plan_cancel"] == _settled_fact()
+
+        # Auto progress (publish and set_session_workflow auto_state)
+        # does not touch the plan/task identity: the fact survives.
+        await hub.set_session_workflow(
+            "auto",
+            mode="act",
+            active_plan=_plan("running"),
+            active_task=_task("running"),
+            plan_cancel=_settled_fact(),
+        )
+        auto_state = {
+            "run_id": "run-1",
+            "status": "running",
+            "goal": "goal",
+            "started_at": "",
+            "updated_at": "",
+        }
+        await hub.publish(
+            "auto",
+            {
+                "type": "auto.progress",
+                "payload": {"session_id": "auto", "auto_state": auto_state},
+            },
+        )
+        assert (await hub.get_session_workflow("auto"))["plan_cancel"] == _settled_fact()
+        await hub.set_session_workflow("auto", auto_state={**auto_state, "status": "completed"})
+        assert (await hub.get_session_workflow("auto"))["plan_cancel"] == _settled_fact()
+
+    asyncio.run(run())
+
+
+def test_plan_cancel_snapshot_install_import_and_restore() -> None:
+    """Restore/import install fact+workflow as one snapshot: the fact
+    survives only when it names that workflow's own execution."""
+    from server.ui_hub import UIHub
+    from server.ui_session_storage import InMemoryUISessionStorage, PersistedSession
+
+    rows = [
+        # (plan, task, fact, expected)
+        (_plan("running"), _task("running"), _settled_fact(), _settled_fact()),
+        (_plan("cancelled"), None, _settled_fact(), _settled_fact()),
+        (_plan("cancelled"), None, _settled_fact(None), _settled_fact(None)),
+        (_plan("running"), _task("running", "task-2"), _settled_fact(), None),
+        (_plan("running"), _task("running"), _settled_fact(None), None),
+        (_plan("draft", plan_id="plan-2"), None, _settled_fact(), None),
+    ]
+
+    def persisted(session_id: str, plan, task, fact) -> PersistedSession:
+        return PersistedSession(
+            session_id=session_id,
+            created_at="2026-12-14T00:00:00",
+            updated_at="2026-12-14T00:00:00",
+            status="idle",
+            decision=None,
+            messages=[],
+            principal_id="owner",
+            mode="act",
+            active_plan=plan,
+            active_task=task,
+            plan_cancel=fact,
+        )
+
+    async def run() -> None:
+        hub = UIHub()
+        imported = await hub.import_sessions(
+            [
+                persisted(f"import-{index}", plan, task, fact)
+                for index, (plan, task, fact, _expected) in enumerate(rows)
+            ],
+            principal_id="owner",
+            mode="merge",
+        )
+        assert imported == len(rows)
+        for index, (_plan_row, _task_row, _fact, expected) in enumerate(rows):
+            workflow = await hub.get_session_workflow(f"import-{index}")
+            assert workflow["plan_cancel"] == expected, ("import", index, workflow)
+
+        storage = InMemoryUISessionStorage()
+        for index, (plan, task, fact, _expected) in enumerate(rows):
+            storage.save_session(persisted(f"restore-{index}", plan, task, fact))
+        restored_hub = UIHub(storage=storage)
+        for index, (_plan_row, _task_row, _fact, expected) in enumerate(rows):
+            workflow = await restored_hub.get_session_workflow(f"restore-{index}")
+            assert workflow["plan_cancel"] == expected, ("restore", index, workflow)
+
+    asyncio.run(run())
