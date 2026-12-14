@@ -9,8 +9,9 @@ from typing import cast
 
 from aiohttp import web
 
-from server.http.common.auth import _request_identity, _require_owner
-from server.http.common.responses import error_response, json_response
+from server.http.common.auth import _require_verified_owner
+from server.http.common.responses import json_response
+from server.metrics import increment_metric, metrics_snapshot
 from server.observability import log_event
 from server.version import VERSION, build_sha
 
@@ -131,6 +132,7 @@ async def handle_health(request: web.Request) -> web.Response:
     ui_built = (dist_path / "index.html").is_file()
     workspace = _public_workspace_execution(request.app.get("workspace_execution_startup"))
     degraded = not ui_built or workspace["state"] in {"unavailable", "unknown"}
+    increment_metric("health_observations_total", status="degraded" if degraded else "ok")
     response = json_response(
         {
             "status": "degraded" if degraded else "ok",
@@ -161,28 +163,15 @@ async def handle_ui_diagnostics(request: web.Request) -> web.Response:
     A probe that is absent, fails or times out is ``unknown``, never
     a silent ok.
     """
-    identity = _request_identity(request)
-    if identity is None:
-        return error_response(
-            status=401,
-            message="Unauthorized.",
-            error_type="invalid_request_error",
-            code="unauthorized",
-        )
-    owner_error = _require_owner(request)
-    if owner_error is not None:
-        return owner_error
-    if identity.auth_method == "local":
-        return error_response(
-            status=403,
-            message="Verified identity required.",
-            error_type="invalid_request_error",
-            code="verified_identity_required",
-        )
+    identity, denial = _require_verified_owner(request)
+    if denial is not None:
+        return denial
+    assert identity is not None
     dist_path: Path = request.app["ui_dist_path"]
     ui_built = (dist_path / "index.html").is_file()
     startup = _public_workspace_execution(request.app.get("workspace_execution_startup"))
     current = await _current_workspace_execution(request)
+    _count_diagnostics_outcome(current)
     degraded = not ui_built or current["state"] in {"unavailable", "unknown"}
     response = json_response(
         {
@@ -201,5 +190,38 @@ async def handle_ui_diagnostics(request: web.Request) -> web.Response:
             "auth": {"role": identity.role, "method": identity.auth_method},
         }
     )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _count_diagnostics_outcome(current: dict[str, str]) -> None:
+    """Count one diagnostics request outcome (waiters included).
+
+    The outcome label is derived only from the already-sanitized
+    public state/reason_code pair, so cardinality stays closed.
+    """
+    state = current["state"]
+    if state == "unknown":
+        reason = current.get("reason_code")
+        outcome = f"unknown_{reason}" if reason else "unknown"
+    else:
+        outcome = state
+    increment_metric("diagnostics_outcomes_total", outcome=outcome)
+
+
+async def handle_ui_metrics(request: web.Request) -> web.Response:
+    """Bounded process metrics behind the diagnostics boundary.
+
+    Same owner + verified-identity gate as /ui/api/diagnostics:
+    counters describe auth denials and readiness outcomes, which is
+    operator information, not public. The payload is the closed
+    registry snapshot (stable names/labels only, no principal, run
+    or session identifiers) with explicit process scope: counters
+    reset on restart and are not durable totals.
+    """
+    _identity, denial = _require_verified_owner(request)
+    if denial is not None:
+        return denial
+    response = json_response(metrics_snapshot())
     response.headers["Cache-Control"] = "no-store"
     return response

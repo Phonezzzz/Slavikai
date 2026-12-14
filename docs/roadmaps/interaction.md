@@ -235,8 +235,22 @@ Legacy free-text записи честно помечаются `event=legacy`, 
 email и абсолютных путей (страховочная граница для legacy, не гарантия).
 Formatter ставится при старте сервера в одной точке; внешняя конфигурация
 логирования не перебивается. Мигрированы auth-отказы, diagnostics probe,
-startup-факты workspace/UI/env. Метрик по-прежнему нет; legacy UI и shim
-остаются открытыми. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт unknown/probe_timeout, а не доказанную недоступность.
+startup-факты workspace/UI/env. Legacy UI и shim остаются открытыми. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт unknown/probe_timeout, а не доказанную недоступность.
+
+**Четвёртый срез.** Bounded metrics-контракт (`server/metrics.py`):
+in-process счётчики поверх тех же стабильных кодов, что health,
+diagnostics и log-контракт (auth-отказы по причине, исходы
+diagnostics probe, наблюдения `/healthz` ok/degraded). Реестр
+закрытый: каждое имя метрики и каждое значение лейбла
+зарегистрировано заранее, кардинальность ограничена конструкцией,
+principal/run/session в лейблах нет и быть не может;
+незарегистрированное имя/лейбл/значение — ошибка call site.
+Экспозиция `GET /ui/api/metrics` за той же границей, что
+diagnostics (owner + проверенная identity; local bypass и Bearer
+не открывают). Scope честно процессный: счётчики с нуля при старте,
+reset на рестарте, персистентности и кросс-процессной агрегации
+нет; не сработавшая серия отдаётся как `0`, а не опускается.
+Legacy UI и судьба shim остаются открытыми. В тот же срез закрыт DOT P2 2026-12-14 по log-контракту: `log_event` обезличивает запись на месте (allowlisted `exc_type`, не raw `exc_info`), поэтому внешний handler с обычным formatter'ом traceback и текст исключения записать не может.
 
 ### Поддержание E02
 

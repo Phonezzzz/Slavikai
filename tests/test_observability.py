@@ -238,3 +238,54 @@ def test_install_respects_explicit_root_level(fake_root) -> None:
     root.setLevel(logging.ERROR)
     assert install_structured_logging(io.StringIO(), root=root) is True
     assert root.level == logging.ERROR
+
+
+def test_log_event_exc_info_sanitized_at_record_for_external_handler() -> None:
+    """DOT P2 2026-12-14: raw exc_info must not reach any handler.
+
+    With external logging configuration our JSON formatter is not
+    installed; a plain external formatter must still be unable to
+    write the traceback or exception text.
+    """
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    logger = logging.getLogger("test.observability.external")
+    logger.handlers = [handler]
+    logger.propagate = False
+    logger.setLevel(logging.WARNING)
+    try:
+        raise RuntimeError("failed reading /home/ki/secret token=abc123")
+    except RuntimeError:
+        log_event(
+            logger,
+            logging.WARNING,
+            "diagnostics.probe_unknown",
+            "probe failed",
+            component="workspace_execution",
+            state="unknown",
+            reason_code="probe_failed",
+            exc_info=True,
+        )
+    output = stream.getvalue()
+    assert "probe failed" in output
+    assert "Traceback" not in output
+    assert "RuntimeError" not in output
+    assert "secret" not in output
+    assert "abc123" not in output
+
+
+def test_formatter_reads_allowlisted_exc_type_and_drops_malformed() -> None:
+    payload = _format(
+        _record("probe failed", event="diagnostics.probe_unknown", exc_type="ValueError")
+    )
+    assert payload["exc_type"] == "ValueError"
+    payload = _format(
+        _record(
+            "probe failed",
+            event="diagnostics.probe_unknown",
+            exc_type="ValueError: /home/ki/secret",
+        )
+    )
+    assert "exc_type" not in payload
+    assert "secret" not in json.dumps(payload)

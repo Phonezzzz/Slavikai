@@ -17,6 +17,7 @@ from server.http.common.request_identity import (
     RequestIdentity,
 )
 from server.http.common.responses import error_response
+from server.metrics import increment_metric
 from server.observability import log_event
 from server.ui_hub import SessionCapacityError
 from shared.identity import normalize_email, principal_id_for_email
@@ -166,6 +167,7 @@ async def _resolve_ui_request_identity(
         try:
             claims = await verifier.verify(token)
         except CloudflareAccessTokenError:
+            increment_metric("auth_denials_total", reason="assertion_rejected")
             log_event(
                 logging.getLogger("SlavikAI.HttpAPI"),
                 logging.WARNING,
@@ -176,6 +178,7 @@ async def _resolve_ui_request_identity(
             )
             return None
         except Exception:  # noqa: BLE001
+            increment_metric("auth_denials_total", reason="verification_failed")
             log_event(
                 logging.getLogger("SlavikAI.HttpAPI"),
                 logging.ERROR,
@@ -267,6 +270,7 @@ async def auth_gate_middleware(
             component="auth",
             reason_code="unauthorized",
         )
+    increment_metric("auth_denials_total", reason="unauthorized")
     return error_response(
         status=401,
         message="Unauthorized.",
@@ -292,12 +296,49 @@ def _require_owner(request: web.Request) -> web.Response | None:
     identity = _request_identity(request)
     if identity is not None and identity.role == "owner":
         return None
+    increment_metric(
+        "auth_denials_total",
+        reason="unauthorized" if identity is None else "owner_required",
+    )
     return error_response(
         status=403,
         message="Owner access required.",
         error_type="invalid_request_error",
         code="owner_required",
     )
+
+
+def _require_verified_owner(
+    request: web.Request,
+) -> tuple[RequestIdentity | None, web.Response | None]:
+    """Owner with a verified identity, or the denial response.
+
+    The diagnostics/metrics boundary: the local bypass carries the
+    owner role elsewhere but is not a verified identity, so it does
+    not unlock these surfaces; the Bearer automation lane never
+    reaches them (the middleware resolves browser identity only).
+    """
+    identity = _request_identity(request)
+    if identity is None:
+        increment_metric("auth_denials_total", reason="unauthorized")
+        return None, error_response(
+            status=401,
+            message="Unauthorized.",
+            error_type="invalid_request_error",
+            code="unauthorized",
+        )
+    owner_error = _require_owner(request)
+    if owner_error is not None:
+        return None, owner_error
+    if identity.auth_method == "local":
+        increment_metric("auth_denials_total", reason="verified_identity_required")
+        return None, error_response(
+            status=403,
+            message="Verified identity required.",
+            error_type="invalid_request_error",
+            code="verified_identity_required",
+        )
+    return identity, None
 
 
 def _is_admin_bearer(request: web.Request) -> bool:

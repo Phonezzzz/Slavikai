@@ -29,7 +29,11 @@ Rules:
   and put facts in validated structured fields.
 - Exceptions contribute only ``exc_type`` (the class name); the
   exception message and traceback (which embed paths and argument
-  values) are not serialized.
+  values) are not serialized. ``log_event`` sanitizes at the record:
+  it attaches the allowlisted ``exc_type`` and never raw
+  ``exc_info``, so an external handler with a plain formatter (when
+  external logging configuration wins and our JSON formatter is not
+  installed) cannot write the traceback either.
 """
 
 from __future__ import annotations
@@ -56,6 +60,7 @@ EVENT_CODES = frozenset(
 )
 
 _CODE_PATTERN = re.compile(r"^[a-z0-9_]{1,64}$")
+_EXC_TYPE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _OPAQUE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 _CODE_FIELDS = ("component", "state", "reason_code")
@@ -117,7 +122,12 @@ class StructuredLogFormatter(logging.Formatter):
             value = getattr(record, field, None)
             if isinstance(value, str) and _OPAQUE_ID_PATTERN.match(value):
                 payload[field] = value
-        if record.exc_info and record.exc_info[0] is not None:
+        exc_type = getattr(record, "exc_type", None)
+        if isinstance(exc_type, str) and _EXC_TYPE_PATTERN.match(exc_type):
+            payload["exc_type"] = exc_type
+        elif record.exc_info and record.exc_info[0] is not None:
+            # Legacy records that still carry raw exc_info: the type
+            # name only, never the message or traceback.
             payload["exc_type"] = record.exc_info[0].__name__
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
@@ -142,7 +152,16 @@ def log_event(
     unknown_fields = set(fields) - ALLOWED_FIELDS
     if unknown_fields:
         raise ValueError(f"log fields not in allowlist: {sorted(unknown_fields)}")
-    logger.log(level, message, extra={"event": event, **fields}, exc_info=exc_info)
+    extra: dict[str, str] = {"event": event, **fields}
+    if exc_info:
+        # Sanitize at the record, not only in our formatter: with an
+        # external handler the JSON formatter may not be installed,
+        # and raw exc_info would let a plain formatter write the
+        # traceback and exception text (DOT P2 2026-12-14).
+        current = sys.exc_info()[0]
+        if current is not None:
+            extra["exc_type"] = current.__name__
+    logger.log(level, message, extra=extra)
 
 
 _HANDLER_MARKER = "_slavikai_structured_log_handler"
