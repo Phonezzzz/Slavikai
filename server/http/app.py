@@ -49,6 +49,7 @@ from server.bridge_client import BridgeClient
 from server.embedding_download import EmbeddingDownloadManager
 from server.http.common.auth import _legacy_owner_principal_aliases, _owner_principal_id
 from server.http.common.chat_cancellation import ChatCancellationRegistry
+from server.http.common.desktop_health import DesktopHealthReader
 from server.http.common.idempotency import IdempotencyStore
 from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.request_identity import (
@@ -127,22 +128,48 @@ async def _close_agent_provider(app: web.Application) -> None:
     await provider.close()
 
 
+def _build_bridge_client(app: web.Application) -> BridgeClient | None:
+    """Server-side bridge client, or None when no socket is configured.
+
+    The socket path is resolved once, at application startup, by the
+    same rule the daemon uses. A missing or invalid value disables the
+    bridge callers only, never the server: with no socket there is no
+    bridge to call and no claim to make. ``host_bridge.daemon.
+    resolve_socket_path`` raises ``BridgeConfigError`` (no
+    XDG_RUNTIME_DIR, no persistent fallback).
+    """
+    try:
+        socket_path = resolve_socket_path()
+    except BridgeConfigError:
+        logger.debug("Host bridge socket is not configured; bridge callers are disabled")
+        return None
+    store = cast(BridgeEffectStore, app["bridge_effect_store"])
+    return BridgeClient(socket_path, BridgeEffectRecorder(store))
+
+
 def _build_run_stop_caller(app: web.Application) -> RunStopCaller | None:
     """Server-side ``host.process.stop`` caller (#358 seam item 4).
 
     None when the bridge has no configured socket (no XDG_RUNTIME_DIR):
     no STOP is then attempted, and the cancel response reports
-    ``bridge_not_configured`` instead of claiming a stopped run. The
-    socket path comes from the same rule the daemon uses; a missing or
-    invalid value disables the caller only, never the server.
+    ``bridge_not_configured`` instead of claiming a stopped run.
     """
-    try:
-        socket_path = resolve_socket_path()
-    except BridgeConfigError:
-        logger.debug("Host bridge socket is not configured; run STOP is disabled")
+    bridge = _build_bridge_client(app)
+    if bridge is None:
         return None
-    store = cast(BridgeEffectStore, app["bridge_effect_store"])
-    return RunStopCaller(BridgeClient(socket_path, BridgeEffectRecorder(store)))
+    return RunStopCaller(bridge)
+
+
+def _build_desktop_health_reader(app: web.Application) -> DesktopHealthReader | None:
+    """Server-side ``host.desktop.health`` reader (unconfirmed STOPs).
+
+    None when no socket is configured: the operator surface then says
+    ``not_configured`` instead of reporting a clean counter.
+    """
+    bridge = _build_bridge_client(app)
+    if bridge is None:
+        return None
+    return DesktopHealthReader(bridge)
 
 
 def create_app(
@@ -458,6 +485,7 @@ def create_app(
     )
     app["chat_cancellation_registry"] = ChatCancellationRegistry()
     app["run_stop_caller"] = _build_run_stop_caller(app)
+    app["desktop_health_reader"] = _build_desktop_health_reader(app)
     app["plan_cancellation_registry"] = PlanCancellationRegistry()
     app["terminal_manager"] = TerminalTool()
     app["embedding_download_manager"] = EmbeddingDownloadManager()

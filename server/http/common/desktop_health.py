@@ -1,0 +1,138 @@
+"""Server-side reader of the daemon's desktop STOP counter.
+
+``host_bridge/desktop.py::DesktopService.health`` reports
+``unconfirmed_stop_count`` since slice S: the retained desktop kills
+whose death is NOT confirmed (possibly-live CUL trees). The number is
+an operator warning — a tree may still be alive — but the server had
+no caller, so it reached no surface at all.
+
+This module adds the caller, under the same rules as
+``server/http/common/run_stop.py``:
+
+- the socket path is resolved once at application startup; no socket
+  means no reader, and the server runs exactly as before;
+- the call goes through ``server.bridge_client.BridgeClient`` (the
+  effect-journal seam, no retry). ``host.desktop.health`` is not an
+  effect kind, so the call is journaled neither on success nor on
+  error, and nothing is retried;
+- an unreadable counter is ``unknown``, never 0: a missing,
+  non-integer, boolean or negative value is ``malformed_result``; a
+  lost answer, a timeout or a transport failure is ``unknown_outcome``.
+  Unknown never turns into "everything is clean";
+- the counter is observability only. No approval, policy or
+  cancellation decision reads it.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+
+from host_bridge.client import BridgeClientError
+from host_bridge.protocol import CAPABILITY_DESKTOP_HEALTH
+from server.bridge_client import BridgeClient
+from shared.models import JSONValue
+
+logger = logging.getLogger("SlavikAI.HttpAPI")
+
+STATE_KNOWN = "known"
+STATE_UNKNOWN = "unknown"
+STATE_NOT_CONFIGURED = "not_configured"
+
+REASON_OK = "ok"
+REASON_MALFORMED = "malformed_result"
+REASON_UNKNOWN = "unknown_outcome"
+REASON_NOT_CONFIGURED = "bridge_not_configured"
+
+# Machine-only transport error code: the exception text stays in the
+# server log, never in an API response (same rule as run_stop.py).
+ERROR_TRANSPORT = "transport"
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopHealthOutcome:
+    """One desktop health read: the counter plus how well it is known.
+
+    ``unconfirmed_stop_count`` is None whenever ``state`` is not
+    ``known`` — no value is invented for an unknown answer.
+    """
+
+    state: str
+    unconfirmed_stop_count: int | None
+    reason: str
+    error: str | None = None
+
+    def to_payload(self) -> dict[str, JSONValue]:
+        return {
+            "state": self.state,
+            "unconfirmed_stop_count": self.unconfirmed_stop_count,
+            "reason": self.reason,
+            "error": self.error,
+        }
+
+
+def not_configured() -> DesktopHealthOutcome:
+    """No bridge socket at startup: the counter is simply not available."""
+    return DesktopHealthOutcome(
+        state=STATE_NOT_CONFIGURED,
+        unconfirmed_stop_count=None,
+        reason=REASON_NOT_CONFIGURED,
+    )
+
+
+def _unknown(reason: str, *, error: str | None = None) -> DesktopHealthOutcome:
+    return DesktopHealthOutcome(
+        state=STATE_UNKNOWN,
+        unconfirmed_stop_count=None,
+        reason=reason,
+        error=error,
+    )
+
+
+def interpret_desktop_health(result: dict[str, object]) -> DesktopHealthOutcome:
+    """Read ``unconfirmed_stop_count`` without turning anything into 0.
+
+    Only a real non-negative integer is a value. ``bool`` is rejected
+    on purpose (``True`` is an ``int`` in Python and must not be read
+    as a count of 1), and so are strings, floats and negatives.
+    """
+    count = result.get("unconfirmed_stop_count")
+    # ``type(...) is int`` (not isinstance) keeps bool out.
+    if type(count) is not int or count < 0:
+        return _unknown(REASON_MALFORMED)
+    return DesktopHealthOutcome(
+        state=STATE_KNOWN,
+        unconfirmed_stop_count=count,
+        reason=REASON_OK,
+    )
+
+
+class DesktopHealthReader:
+    """Reads the daemon's desktop health for the operator surface."""
+
+    def __init__(self, bridge: BridgeClient) -> None:
+        self._bridge = bridge
+
+    async def read(self, *, principal_id: str | None = None) -> DesktopHealthOutcome:
+        """Read the counter; never raises.
+
+        The bridge client applies the shared capability deadline, so a
+        hung daemon surfaces as ``request_timeout`` (unknown), not as a
+        request that waits forever.
+        """
+        try:
+            call = await self._bridge.acall(
+                CAPABILITY_DESKTOP_HEALTH,
+                principal_id=principal_id,
+                params={},
+            )
+        except BridgeClientError as exc:
+            # Unknown outcome unless the journal proved nothing ran.
+            # A read-only capability is never journaled, so an error
+            # here says nothing about the daemon's state either way.
+            logger.warning("Host bridge desktop health failed: %s (%s)", exc.code, exc)
+            return _unknown(REASON_UNKNOWN, error=exc.code)
+        except OSError as exc:
+            logger.warning("Host bridge desktop health transport failure: %s", exc)
+            return _unknown(REASON_UNKNOWN, error=ERROR_TRANSPORT)
+        return interpret_desktop_health(call.result)

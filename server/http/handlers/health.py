@@ -10,10 +10,13 @@ from typing import cast
 from aiohttp import web
 
 from server.http.common.auth import _require_verified_owner
+from server.http.common.desktop_health import DesktopHealthReader, not_configured
+from server.http.common.request_identity import RequestIdentity
 from server.http.common.responses import json_response
 from server.metrics import increment_metric, metrics_snapshot
 from server.observability import log_event
 from server.version import VERSION, build_sha
+from shared.models import JSONValue
 
 logger = logging.getLogger("SlavikAI.HttpAPI")
 
@@ -113,6 +116,25 @@ async def _current_workspace_execution(request: web.Request) -> dict[str, str]:
     return _public_workspace_execution(result, scope="current")
 
 
+async def _desktop_bridge_health(
+    request: web.Request, identity: RequestIdentity
+) -> dict[str, JSONValue]:
+    """Desktop-bridge health for the authenticated diagnostics surface.
+
+    ``host_bridge.desktop.unconfirmed_stop_count`` is how many desktop
+    kills the daemon still holds as possibly-live trees. It is
+    observability only: no gate, no status change. The reader sends one
+    ``host.desktop.health`` call through the effect-journal client, and
+    every unreadable answer stays ``unknown`` with a null counter — a
+    lost answer or a malformed field is never reported as 0.
+    """
+    reader = request.app.get("desktop_health_reader")
+    if not isinstance(reader, DesktopHealthReader):
+        return not_configured().to_payload()
+    outcome = await reader.read(principal_id=identity.principal_id)
+    return outcome.to_payload()
+
+
 async def handle_health(request: web.Request) -> web.Response:
     """Liveness plus honest readiness in one unauthenticated surface.
 
@@ -187,6 +209,10 @@ async def handle_ui_diagnostics(request: web.Request) -> web.Response:
                 "startup": startup,
                 "current": current,
             },
+            # Observability only: this field never changes status or
+            # checks. It is read at request time, like the probe, and
+            # an unreadable counter is unknown with a null value.
+            "host_bridge": {"desktop": await _desktop_bridge_health(request, identity)},
             "auth": {"role": identity.role, "method": identity.auth_method},
         }
     )
