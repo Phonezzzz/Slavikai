@@ -353,7 +353,6 @@ export function useSessionTransport({
     setHostStopWarning(null);
   };
   const showHostStopWarning = (streamId: string | null) => {
-    localSendMaySupersedeHostStopWarningRef.current = false;
     // A different stream is already live: that generation started
     // after the stopped one settled, so this fact is stale for the
     // UI on screen and must not reappear beside the new generation.
@@ -362,6 +361,23 @@ export function useSessionTransport({
       clearHostStopWarning();
       return;
     }
+    // The same stale fact after the newer generation already
+    // finished: the owner stream is closed here and a different
+    // stream was observed since, so a delayed workflow/decision
+    // fact (or a snapshot captured before that newer stream) must
+    // not resurrect the warning beside the finished generation.
+    // A legit restore names the last seen stream (its own cancel
+    // closed it) or a stream this tab never saw close.
+    if (streamId !== null && lastSeenStreamIdRef.current !== null
+      && lastSeenStreamIdRef.current !== streamId
+      && closedStreamIdsRef.current.includes(streamId)) {
+      if (hostStopWarningRef.current
+        && hostStopWarningStreamIdRef.current === streamId) {
+        clearHostStopWarning();
+      }
+      return;
+    }
+    localSendMaySupersedeHostStopWarningRef.current = false;
     if (streamId !== null) {
       hostStopWarningStreamIdRef.current = streamId;
     } else if (!hostStopWarningRef.current) {
@@ -382,8 +398,23 @@ export function useSessionTransport({
   // Callers that apply a snapshot rather than a fresh event guard
   // freshness themselves (the resync version counter below), so a
   // stale snapshot's null cannot erase a fresher local warning.
-  const applyWorkflowRunStop = (runStop: unknown) => {
+  const applyWorkflowRunStop = (
+    runStop: unknown,
+    capturedLastSeenStreamId?: string | null,
+  ) => {
     if (runStop === undefined) {
+      return;
+    }
+    // Snapshot callers pass the last seen stream at GET start: if a
+    // different stream was observed while the GET was in flight, a
+    // run_stop fact that does not name that stream predates the
+    // observation -- its explicit null must not erase a warning
+    // raised since, and its settlement must not reappear beside
+    // the newer generation. Fresh SSE facts pass no capture and
+    // rely on the binding guards in showHostStopWarning.
+    if (capturedLastSeenStreamId !== undefined
+      && lastSeenStreamIdRef.current !== capturedLastSeenStreamId
+      && parseRunStopStreamId(runStop) !== lastSeenStreamIdRef.current) {
       return;
     }
     if (runStop === null) {
@@ -404,13 +435,35 @@ export function useSessionTransport({
   // current stream keeps status/cancel bound to the snapshot's
   // stream_id. Explicit null clears only snapshot-adopted state; an
   // absent field (older server) or an unreadable fact claims
-  // nothing and leaves current knowledge untouched.
-  const applySnapshotActiveGeneration = (value: unknown) => {
+  // nothing and leaves current knowledge untouched. A snapshot is
+  // captured before it lands, so every fact is read against what
+  // this tab observed meanwhile: a stream already closed here
+  // (done/error/cancel terminal, or abandoned at resync_required)
+  // is never restored as the current stream and never gets a fresh
+  // streaming message; a different live stream, or a different
+  // stream observed during the GET, makes the fact stale; and a
+  // stale explicit null never erases a live stream observed since
+  // the capture. The one refresh a closed stream may still get is
+  // its cancelling flag, and only while it is still the known
+  // active generation -- resync_required closed it locally without
+  // a terminal, so the snapshot's flag is fresher knowledge, not a
+  // resurrection (a terminal/cancel would have cleared it first).
+  const applySnapshotActiveGeneration = (
+    value: unknown,
+    capturedLastSeenStreamId?: string | null,
+  ) => {
     const fact = parseActiveGeneration(value);
     if (fact.kind === 'absent' || fact.kind === 'unknown') {
       return;
     }
     if (fact.kind === 'none') {
+      if (currentStreamIdRef.current !== null
+        && snapshotAdoptedStreamIdRef.current !== currentStreamIdRef.current
+        && activeGenerationRef.current?.streamId === currentStreamIdRef.current) {
+        // Captured before this live stream started: the null is
+        // about the previous generation, not this one.
+        return;
+      }
       activeGenerationRef.current = null;
       setActiveGeneration(null);
       if (snapshotAdoptedStreamIdRef.current !== null
@@ -419,6 +472,23 @@ export function useSessionTransport({
         setChatStreamingState(null);
       }
       snapshotAdoptedStreamIdRef.current = null;
+      return;
+    }
+    if (capturedLastSeenStreamId !== undefined
+      && lastSeenStreamIdRef.current !== capturedLastSeenStreamId
+      && lastSeenStreamIdRef.current !== fact.streamId) {
+      return;
+    }
+    if (currentStreamIdRef.current !== null
+      && currentStreamIdRef.current !== fact.streamId) {
+      return;
+    }
+    if (closedStreamIdsRef.current.includes(fact.streamId)) {
+      if (activeGenerationRef.current?.streamId === fact.streamId) {
+        const next = { streamId: fact.streamId, cancelling: fact.cancelling };
+        activeGenerationRef.current = next;
+        setActiveGeneration(next);
+      }
       return;
     }
     const next = { streamId: fact.streamId, cancelling: fact.cancelling };
@@ -965,6 +1035,7 @@ export function useSessionTransport({
         const capturedAutoStateVersion = autoStateVersion;
         const capturedDecisionVersion = decisionVersion;
         const capturedHostStopVersion = hostStopVersionRef.current;
+        const capturedLastSeenStreamId = lastSeenStreamIdRef.current;
         const stateResponse = await fetch('/ui/api/state', {
           headers: {
             [sessionHeader]: activeSessionId,
@@ -1024,8 +1095,12 @@ export function useSessionTransport({
           // run_stop fact is read against the adopted stream.
           applySnapshotActiveGeneration(
             (statePayload as { active_generation?: unknown }).active_generation,
+            capturedLastSeenStreamId,
           );
-          applyWorkflowRunStop((statePayload as { run_stop?: unknown }).run_stop);
+          applyWorkflowRunStop(
+            (statePayload as { run_stop?: unknown }).run_stop,
+            capturedLastSeenStreamId,
+          );
         }
         onRuntimePayload(runtimePayload);
         if (transitionsUnsafe) {
@@ -1144,7 +1219,15 @@ export function useSessionTransport({
         const streamId =
           typeof payload.stream_id === 'string' ? payload.stream_id.trim() : '';
         const closedStreamId = streamId || currentStreamIdRef.current || '';
-        observeStreamId(streamId);
+        // A late terminal for a different stream while another is
+        // live is not a newer generation: observing it would clear
+        // the live stream's host-stop warning and make the closed
+        // stream the last seen one. It still closes its own stream
+        // below; only the observation is skipped.
+        if (!streamId || currentStreamIdRef.current === null
+          || currentStreamIdRef.current === streamId) {
+          observeStreamId(streamId);
+        }
         if (closedStreamId) {
           closedStreamIdsRef.current = rememberClosedStream(
             closedStreamIdsRef.current,

@@ -641,6 +641,269 @@ describe('unconfirmed host stop display (E06)', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(['chat.stream.done', 'chat.stream.error'])(
+    'a resync snapshot captured before %s does not resurrect the finished stream',
+    async (terminal) => {
+      let resolveState: ((value: unknown) => void) | null = null;
+      const fetchMock = vi.fn((url: string) => {
+        if (url === '/ui/api/state') {
+          return new Promise((resolve) => { resolveState = resolve; });
+        }
+        if (/^\/ui\/api\/sessions\//.test(url)) {
+          return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+        }
+        return Promise.reject(new Error(`unexpected fetch ${url}`));
+      });
+      const { hook, emitEvent } = connectTransport(fetchMock);
+      // The GET captures active_generation s1 while it is live...
+      emitEvent('session.resync_required', {});
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+        '/ui/api/state', expect.anything(),
+      ));
+      // ...the terminal lands before the response does...
+      emitEvent('chat.stream.start', { stream_id: 's1' });
+      emitEvent(terminal, { stream_id: 's1' });
+      expect(hook.result.current.activeGeneration).toBeNull();
+      expect(hook.result.current.chatStreamingState).toBeNull();
+      // ...so the stale active fact is rejected whole: no current
+      // stream, no empty streaming message beside the final answer.
+      await act(async () => {
+        resolveState?.(jsonResponse({
+          session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+          auto_state: null, pending_decision: null, run_stop: null,
+          active_generation: { stream_id: 's1', cancelling: false },
+        }));
+        await Promise.resolve();
+      });
+      expect(hook.result.current.activeGeneration).toBeNull();
+      expect(hook.result.current.chatStreamingState).toBeNull();
+      expect(hook.result.current.streamingAssistantCanvasMessage).toBeNull();
+      // A live newer generation in the next snapshot still adopts.
+      emitEvent('session.resync_required', {});
+      await act(async () => {
+        resolveState?.(jsonResponse({
+          session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+          auto_state: null, pending_decision: null, run_stop: null,
+          active_generation: { stream_id: 's2', cancelling: false },
+        }));
+        await Promise.resolve();
+      });
+      expect(hook.result.current.activeGeneration)
+        .toEqual({ streamId: 's2', cancelling: false });
+      expect(hook.result.current.chatStreamingState?.streamId).toBe('s2');
+      vi.unstubAllGlobals();
+    },
+  );
+
+  it('a resync snapshot captured before a cancel does not resurrect the settled stream', async () => {
+    let resolveState: ((value: unknown) => void) | null = null;
+    let resolveSend: ((value: unknown) => void) | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/state') {
+        return new Promise((resolve) => { resolveState = resolve; });
+      }
+      if (url === '/ui/api/chat/send') {
+        return new Promise((resolve) => { resolveSend = resolve; });
+      }
+      if (url === '/ui/api/chat/cancel') {
+        return Promise.resolve(jsonResponse({
+          cancelled: true, session_id: 'C', stream_id: 's1',
+        }));
+      }
+      if (/^\/ui\/api\/sessions\//.test(url)) {
+        return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    let sendPromise: Promise<boolean> | null = null;
+    act(() => {
+      sendPromise = hook.result.current.handleSendChat({ content: 'long task' } as never);
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/send', expect.anything(),
+    ));
+    emitEvent('session.resync_required', {});
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/ui/api/state', expect.anything(),
+    ));
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    await act(async () => {
+      await hook.result.current.handleCancelChat();
+    });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    await act(async () => {
+      resolveState?.(jsonResponse({
+        session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+        auto_state: null, pending_decision: null,
+        active_generation: { stream_id: 's1', cancelling: true },
+      }));
+      await Promise.resolve();
+    });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    expect(hook.result.current.chatStreamingState).toBeNull();
+    expect(hook.result.current.streamingAssistantCanvasMessage).toBeNull();
+    await act(async () => {
+      resolveSend?.(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('stale snapshot facts do not overwrite a newer live stream', async () => {
+    let resolveState: ((value: unknown) => void) | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/state') {
+        return new Promise((resolve) => { resolveState = resolve; });
+      }
+      if (/^\/ui\/api\/sessions\//.test(url)) {
+        return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    emitEvent('session.resync_required', {});
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/ui/api/state', expect.anything(),
+    ));
+    // A newer generation starts while the GET is in flight; the
+    // snapshot's older active/run_stop facts predate it.
+    emitEvent('chat.stream.start', { stream_id: 's2' });
+    await act(async () => {
+      resolveState?.(jsonResponse({
+        session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+        auto_state: null, pending_decision: null,
+        active_generation: { stream_id: 's1', cancelling: false },
+        run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      }));
+      await Promise.resolve();
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's2', cancelling: false });
+    expect(hook.result.current.chatStreamingState?.streamId).toBe('s2');
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    // The same for a stale explicit null captured before s3 started.
+    emitEvent('session.resync_required', {});
+    emitEvent('chat.stream.start', { stream_id: 's3' });
+    await act(async () => {
+      resolveState?.(jsonResponse({
+        session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+        auto_state: null, pending_decision: null, run_stop: null,
+        active_generation: null,
+      }));
+      await Promise.resolve();
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's3', cancelling: false });
+    expect(hook.result.current.chatStreamingState?.streamId).toBe('s3');
+    vi.unstubAllGlobals();
+  });
+
+  it('a resync-closed live stream refreshes cancelling without recreating streaming', async () => {
+    let resolveState: ((value: unknown) => void) | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/state') {
+        return new Promise((resolve) => { resolveState = resolve; });
+      }
+      if (/^\/ui\/api\/sessions\//.test(url)) {
+        return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    expect(hook.result.current.chatStreamingState?.streamId).toBe('s1');
+    // resync_required abandons the local stream; the snapshot says
+    // it is still live and cancelling. The known active generation
+    // learns the flag, but no streaming message is recreated for a
+    // stream this tab already closed.
+    emitEvent('session.resync_required', {});
+    expect(hook.result.current.chatStreamingState).toBeNull();
+    await act(async () => {
+      resolveState?.(jsonResponse({
+        session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+        auto_state: null, pending_decision: null,
+        active_generation: { stream_id: 's1', cancelling: true },
+      }));
+      await Promise.resolve();
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: true });
+    expect(hook.result.current.chatStreamingState).toBeNull();
+    // Once its terminal lands, a later snapshot cannot bring it back.
+    emitEvent('chat.stream.done', { stream_id: 's1' });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    emitEvent('session.resync_required', {});
+    await act(async () => {
+      resolveState?.(jsonResponse({
+        session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+        auto_state: null, pending_decision: null,
+        active_generation: { stream_id: 's1', cancelling: true },
+      }));
+      await Promise.resolve();
+    });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    expect(hook.result.current.chatStreamingState).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('a stale run_stop fact does not reappear after a newer stream finished', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    emitEvent('chat.stream.done', { stream_id: 's1' });
+    emitEvent('chat.stream.start', { stream_id: 's2' });
+    emitEvent('chat.stream.done', { stream_id: 's2' });
+    // Delayed workflow/decision facts for the older generation.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+    });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    emitEvent('decision.packet', {
+      session_id: 'C', decision: null,
+      workflow: {
+        mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+        run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      },
+    });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    // The last seen generation's own fact still restores, and the
+    // stale older fact neither replaces nor clears it.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: { ...unconfirmedRunStop, stream_id: 's2' },
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('decision.packet', {
+      session_id: 'C', decision: null,
+      workflow: {
+        mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+        run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      },
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    vi.unstubAllGlobals();
+  });
+
+  it('a late terminal of another stream does not clear the live stream warning', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    emitEvent('chat.stream.start', { stream_id: 's2' });
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: { ...unconfirmedRunStop, stream_id: 's2' },
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('chat.stream.done', { stream_id: 's1' });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    expect(hook.result.current.chatStreamingState?.streamId).toBe('s2');
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's2', cancelling: false });
+    vi.unstubAllGlobals();
+  });
+
   it('explicit run_stop:null clears the warning, an absent field does not', () => {
     const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
     const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);

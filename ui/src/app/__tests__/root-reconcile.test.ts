@@ -285,6 +285,93 @@ describe('useSessionRuntimeController root reconciliation', () => {
     expect(h.result.current.sessionMode).toBe('auto');
   });
 
+  it('restores plan_cancel from the runtime-init state snapshot', async () => {
+    const initial = deferred<Response>();
+    const h = createHarness(null, initial);
+    await waitFor(() => expect(h.fetchMock.mock.calls.some(([url]) => url === '/ui/api/state')).toBe(true));
+    await act(async () => {
+      initial.resolve(jsonResponse({
+        mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+        mode_transitions: null, pending_decision: null,
+        plan_cancel: {
+          attempted: true, settled: false, unconfirmed: true,
+          plan_id: 'P', task_id: 'T', reason_code: 'settlement_timeout',
+        },
+      }));
+      await initial.promise;
+    });
+    expect(h.result.current.planCancel).toEqual({
+      state: 'unconfirmed', planId: 'P', taskId: 'T',
+      reasonCode: 'settlement_timeout',
+    });
+  });
+
+  it('keeps a fresher plan_cancel over a stale runtime-init snapshot', async () => {
+    const initial = deferred<Response>();
+    const h = createHarness(null, initial);
+    await waitFor(() => expect(h.fetchMock.mock.calls.some(([url]) => url === '/ui/api/state')).toBe(true));
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+      mode_transitions: null,
+      plan_cancel: {
+        attempted: true, settled: false, unconfirmed: true,
+        plan_id: 'P', task_id: 'T', reason_code: 'settlement_timeout',
+      },
+    }));
+    expect(h.result.current.planCancel?.state).toBe('unconfirmed');
+    await act(async () => {
+      initial.resolve(jsonResponse({
+        mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+        mode_transitions: null, pending_decision: null, plan_cancel: null,
+      }));
+      await initial.promise;
+    });
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.planCancel?.state).toBe('unconfirmed');
+  });
+
+  it('session load snapshot keeps fresher workflow fields and still restores the decision', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const pendingB = deferred<Response>();
+    h.sessionRequests.set('B', pendingB);
+    let select!: Promise<void>;
+    act(() => { select = h.result.current.handleSelectConversation('B'); });
+    await waitFor(() => expect(h.fetchMock.mock.calls.some(
+      ([url]) => url === '/ui/api/sessions/B',
+    )).toBe(true));
+    // A fresher workflow observation lands while the load snapshot
+    // (captured before it) is still in flight.
+    act(() => h.result.current.applyRuntimePayload({
+      mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+      mode_transitions: null,
+      plan_cancel: {
+        attempted: true, settled: false, unconfirmed: true,
+        plan_id: 'P', task_id: 'T', reason_code: 'settlement_timeout',
+      },
+    }));
+    await act(async () => {
+      pendingB.resolve(jsonResponse({
+        session: {
+          ...sessionPayload('B', '/root-B').session,
+          mode: 'ask',
+          plan_cancel: null,
+          decision: {
+            id: 'D', kind: 'approval', decision_type: 'plan_execute',
+            status: 'pending', blocking: true, reason: 'r', summary: 's',
+            created_at: '', updated_at: '', options: [],
+          },
+        },
+      }));
+      await select;
+    });
+    expect(h.result.current.selectedConversation).toBe('B');
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.planCancel?.state).toBe('unconfirmed');
+    // The decision nothing fresher claimed still restores from the load.
+    expect(h.result.current.pendingDecision?.id).toBe('D');
+  });
+
   it('keeps an in-flight workflow request owned when New Chat fails', async () => {
     const h = createHarness();
     await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));

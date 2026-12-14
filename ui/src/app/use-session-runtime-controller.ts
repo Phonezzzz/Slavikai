@@ -412,6 +412,63 @@ export function useSessionRuntimeController({
       || !(field in snapshot) || evidence.signature === JSON.stringify(snapshot[field]));
   };
 
+  // Snapshot loads (session load/create, runtime-init state) race
+  // fresher observations the same way mutation responses do, but a
+  // snapshot must not lose every field to one fresher field: a
+  // stale plan_cancel/mode/decision captured before an SSE
+  // workflow or decision packet landed must not overwrite it,
+  // while the fields nothing fresher claimed still restore (the
+  // pending decision beside a fresher workflow pair included).
+  // Applying records evidence, so the next overlapping snapshot
+  // is read against this one instead of landing blindly after it.
+  const canApplyWorkflowField = (field: WorkflowField, value: unknown, version: number) => {
+    const evidence = workflowEvidenceRef.current.get(field);
+    if (!evidence || evidence.version <= version) return true;
+    if (field === 'activePlan' && value && typeof value === 'object') {
+      const plan = value as PlanEnvelope;
+      if (evidence.planId === plan.plan_id && evidence.planRevision !== undefined
+        && plan.plan_revision > evidence.planRevision) return true;
+    }
+    return evidence.signature === JSON.stringify(value);
+  };
+  const applySnapshotWorkflowFields = (
+    snapshot: WorkflowSnapshot & { decision: UiDecision | null },
+    version: number,
+  ) => {
+    workflowVersionRef.current += 1;
+    if (canApplyWorkflowField('mode', snapshot.mode, version)) {
+      observeWorkflow('mode', snapshot.mode);
+      setSessionMode(snapshot.mode);
+    }
+    if (canApplyWorkflowField('activePlan', snapshot.activePlan, version)) {
+      observeWorkflow('activePlan', snapshot.activePlan);
+      setActivePlan(snapshot.activePlan);
+    }
+    if (canApplyWorkflowField('activeTask', snapshot.activeTask, version)) {
+      observeWorkflow('activeTask', snapshot.activeTask);
+      setActiveTask(snapshot.activeTask);
+    }
+    if (snapshot.autoState !== undefined
+      && canApplyWorkflowField('autoState', snapshot.autoState, version)) {
+      observeWorkflow('autoState', snapshot.autoState);
+      setAutoState(snapshot.autoState);
+    }
+    if (snapshot.planCancel !== undefined
+      && canApplyWorkflowField('planCancel', snapshot.planCancel, version)) {
+      observeWorkflow('planCancel', snapshot.planCancel);
+      setPlanCancel(snapshot.planCancel);
+    }
+    if (canApplyWorkflowField('modeTransitions', snapshot.modeTransitions, version)) {
+      observeWorkflow('modeTransitions', snapshot.modeTransitions);
+      setModeTransitions(snapshot.modeTransitions);
+    }
+    if (canApplyWorkflowField('decision', snapshot.decision, version)) {
+      observeWorkflow('decision', snapshot.decision);
+      applyDecision(snapshot.decision);
+      setDecisionError(null);
+    }
+  };
+
   const applyRuntimePayload = (payload: unknown) => {
     const body = payload as {
       decision?: unknown;
@@ -492,6 +549,7 @@ export function useSessionRuntimeController({
     sessionId: string,
     generation: number,
   ): Promise<SelectedModel | null> => {
+    const workflowVersion = workflowVersionRef.current;
     const [sessionResponse, outputResponse, filesResponse] =
       await Promise.all([
         fetch(`/ui/api/sessions/${encodeURIComponent(sessionId)}`, {
@@ -547,20 +605,21 @@ export function useSessionRuntimeController({
       files: parseSessionFiles((filesPayload as { files?: unknown }).files),
       artifacts: parseSessionArtifacts((session as { artifacts?: unknown } | undefined)?.artifacts),
     });
-    applyDecision(parseUiDecision((session as { decision?: unknown } | undefined)?.decision));
-    setDecisionError(null);
     if (securityRequestRef.current === securityRequest) setSessionSecuritySummary(securitySummary);
     setWorkspaceRoot(
       parseWorkspaceRoot((session as { workspace_root?: unknown } | undefined)?.workspace_root),
     );
-    setSessionMode(parseSessionMode((session as { mode?: unknown } | undefined)?.mode));
-    setActivePlan(parsePlanEnvelope((session as { active_plan?: unknown } | undefined)?.active_plan));
-    setActiveTask(parseTaskExecution((session as { active_task?: unknown } | undefined)?.active_task));
-    setAutoState(parseAutoState((session as { auto_state?: unknown } | undefined)?.auto_state));
-    setPlanCancel(parsePlanCancel((session as { plan_cancel?: unknown } | undefined)?.plan_cancel));
-    setModeTransitions(
-      parseModeTransitions((session as { mode_transitions?: unknown } | undefined)?.mode_transitions),
-    );
+    applySnapshotWorkflowFields({
+      mode: parseSessionMode((session as { mode?: unknown } | undefined)?.mode),
+      activePlan: parsePlanEnvelope((session as { active_plan?: unknown } | undefined)?.active_plan),
+      activeTask: parseTaskExecution((session as { active_task?: unknown } | undefined)?.active_task),
+      autoState: parseAutoState((session as { auto_state?: unknown } | undefined)?.auto_state),
+      planCancel: parsePlanCancel((session as { plan_cancel?: unknown } | undefined)?.plan_cancel),
+      modeTransitions: parseModeTransitions(
+        (session as { mode_transitions?: unknown } | undefined)?.mode_transitions,
+      ),
+      decision: parseUiDecision((session as { decision?: unknown } | undefined)?.decision),
+    }, workflowVersion);
     setComputerEvents(
       parseComputerEvents((session as { computer_events?: unknown } | undefined)?.computer_events),
     );
@@ -574,6 +633,7 @@ export function useSessionRuntimeController({
     sessionId: string | null;
     selectedModel: SelectedModel | null;
   }> => {
+    const workflowVersion = workflowVersionRef.current;
     const response = await fetch('/ui/api/sessions', {
       method: 'POST',
     });
@@ -616,19 +676,20 @@ export function useSessionRuntimeController({
       artifacts: parseSessionArtifacts((session as { artifacts?: unknown } | undefined)?.artifacts),
     });
     const sessionModel = parseSelectedModel(session?.selected_model);
-    applyDecision(parseUiDecision((session as { decision?: unknown } | undefined)?.decision));
-    setDecisionError(null);
     setWorkspaceRoot(
       parseWorkspaceRoot((session as { workspace_root?: unknown } | undefined)?.workspace_root),
     );
-    setSessionMode(parseSessionMode((session as { mode?: unknown } | undefined)?.mode));
-    setActivePlan(parsePlanEnvelope((session as { active_plan?: unknown } | undefined)?.active_plan));
-    setActiveTask(parseTaskExecution((session as { active_task?: unknown } | undefined)?.active_task));
-    setAutoState(parseAutoState((session as { auto_state?: unknown } | undefined)?.auto_state));
-    setPlanCancel(parsePlanCancel((session as { plan_cancel?: unknown } | undefined)?.plan_cancel));
-    setModeTransitions(
-      parseModeTransitions((session as { mode_transitions?: unknown } | undefined)?.mode_transitions),
-    );
+    applySnapshotWorkflowFields({
+      mode: parseSessionMode((session as { mode?: unknown } | undefined)?.mode),
+      activePlan: parsePlanEnvelope((session as { active_plan?: unknown } | undefined)?.active_plan),
+      activeTask: parseTaskExecution((session as { active_task?: unknown } | undefined)?.active_task),
+      autoState: parseAutoState((session as { auto_state?: unknown } | undefined)?.auto_state),
+      planCancel: parsePlanCancel((session as { plan_cancel?: unknown } | undefined)?.plan_cancel),
+      modeTransitions: parseModeTransitions(
+        (session as { mode_transitions?: unknown } | undefined)?.mode_transitions,
+      ),
+      decision: parseUiDecision((session as { decision?: unknown } | undefined)?.decision),
+    }, workflowVersion);
     setComputerEvents(
       parseComputerEvents((session as { computer_events?: unknown } | undefined)?.computer_events),
     );
@@ -911,11 +972,22 @@ export function useSessionRuntimeController({
   };
 
   const applyWorkflowSnapshot = (snapshot: WorkflowSnapshot) => {
+    workflowVersionRef.current += 1;
+    observeWorkflow('mode', snapshot.mode);
     setSessionMode(snapshot.mode);
+    observeWorkflow('activePlan', snapshot.activePlan);
     setActivePlan(snapshot.activePlan);
+    observeWorkflow('activeTask', snapshot.activeTask);
     setActiveTask(snapshot.activeTask);
-    if (snapshot.autoState !== undefined) setAutoState(snapshot.autoState);
-    if (snapshot.planCancel !== undefined) setPlanCancel(snapshot.planCancel);
+    if (snapshot.autoState !== undefined) {
+      observeWorkflow('autoState', snapshot.autoState);
+      setAutoState(snapshot.autoState);
+    }
+    if (snapshot.planCancel !== undefined) {
+      observeWorkflow('planCancel', snapshot.planCancel);
+      setPlanCancel(snapshot.planCancel);
+    }
+    observeWorkflow('modeTransitions', snapshot.modeTransitions);
     setModeTransitions(snapshot.modeTransitions);
   };
 
@@ -947,7 +1019,10 @@ export function useSessionRuntimeController({
       if (!current()) return;
       if (canApplyWorkflow(updated, version)) {
         applyWorkflowSnapshot(updated);
-        if ('decision' in updated) applyDecision(updated.decision ?? null);
+        if ('decision' in updated) {
+          observeWorkflow('decision', updated.decision ?? null);
+          applyDecision(updated.decision ?? null);
+        }
       }
     } catch (error) {
       if (!current()) return;
@@ -1070,6 +1145,7 @@ export function useSessionRuntimeController({
         return;
       }
       resyncFetchInFlightRef.current = true;
+      const workflowVersion = workflowVersionRef.current;
       try {
         const stateResponse = await fetch('/ui/api/state', {
           signal: controller.signal,
@@ -1090,18 +1166,23 @@ export function useSessionRuntimeController({
           pending_decision?: unknown;
           plan_cancel?: unknown;
         };
-        setSessionMode(parseSessionMode(snapshot.mode));
-        setActivePlan(parsePlanEnvelope(snapshot.active_plan));
-        setActiveTask(parseTaskExecution(snapshot.active_task));
-        setAutoState(parseAutoState(snapshot.auto_state));
-        if (snapshot.plan_cancel !== undefined) {
-          setPlanCancel(parsePlanCancel(snapshot.plan_cancel));
-        }
-        // Absence clears to null: never keep the previous session's
-        // transitions next to this session's mode.
-        setModeTransitions(parseModeTransitions(snapshot.mode_transitions));
-        applyDecision(parseUiDecision(snapshot.pending_decision));
-        setDecisionError(null);
+        // Per-field freshness on top of the abort above: a field a
+        // fresher workflow/decision/load observation already
+        // claimed keeps that value; the rest still restores.
+        // Absent plan_cancel claims nothing; absent transitions
+        // clear to null, never the previous session's contract
+        // next to this session's mode.
+        applySnapshotWorkflowFields({
+          mode: parseSessionMode(snapshot.mode),
+          activePlan: parsePlanEnvelope(snapshot.active_plan),
+          activeTask: parseTaskExecution(snapshot.active_task),
+          autoState: parseAutoState(snapshot.auto_state),
+          ...(snapshot.plan_cancel !== undefined
+            ? { planCancel: parsePlanCancel(snapshot.plan_cancel) }
+            : {}),
+          modeTransitions: parseModeTransitions(snapshot.mode_transitions),
+          decision: parseUiDecision(snapshot.pending_decision),
+        }, workflowVersion);
       } catch {
         // Keep live session state; next event or manual action will recover.
       } finally {
@@ -1135,6 +1216,8 @@ export function useSessionRuntimeController({
         const transitions = parseModeTransitions(session?.mode_transitions);
         if (plan?.plan_id === planId && plan.plan_revision === planRevision
             && canApplyWorkflow({ modeTransitions: transitions }, version)) {
+          workflowVersionRef.current += 1;
+          observeWorkflow('modeTransitions', transitions);
           setModeTransitions(transitions);
         }
       } catch {
