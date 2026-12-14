@@ -48,7 +48,10 @@ from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.ui_settings import _resolve_provider_api_key
 from server.http.common.workflow_state import plan_hash_payload
-from server.principal_storage import principal_workspace_root
+from server.principal_storage import (
+    is_foreign_principal_workspace,
+    principal_workspace_root,
+)
 from shared.models import JSONValue
 from tools.postcondition_readers import make_user_postcondition_reader
 from tools.tool_registry import ToolRegistry
@@ -1061,11 +1064,11 @@ async def run_plan_runner(
         _hub: WorkflowHubProtocol,
         _session_id: str,
     ) -> Path:
-        # A persisted packet scope root inside the sandbox tree but
-        # outside this principal's own root (e.g. compiled before
-        # per-principal fallback roots) must not re-grant another
-        # principal's files; roots outside the sandbox tree keep
-        # index/yolo semantics.
+        # A persisted packet scope root in another principal's
+        # sandbox tree (e.g. compiled before per-principal fallback
+        # roots, or pointing at a foreign member tree) must not
+        # re-grant that principal's files; roots outside both
+        # sandbox trees keep index/yolo semantics.
         owner_principal_id = getattr(_hub, "legacy_principal_id", principal_id)
         own_root = principal_workspace_root(
             principal_id=principal_id,
@@ -1075,10 +1078,11 @@ async def run_plan_runner(
 
         def _confined(raw: str) -> Path:
             candidate = Path(raw).expanduser().resolve()
-            if (
-                principal_id.strip() != owner_principal_id.strip()
-                and candidate.is_relative_to(LEGACY_WORKSPACE_ROOT.parent.resolve())
-                and not candidate.is_relative_to(own_root.resolve())
+            if is_foreign_principal_workspace(
+                candidate,
+                principal_id=principal_id,
+                owner_principal_id=owner_principal_id,
+                legacy_workspace_root=LEGACY_WORKSPACE_ROOT,
             ):
                 try:
                     own_root.mkdir(parents=True, exist_ok=True)

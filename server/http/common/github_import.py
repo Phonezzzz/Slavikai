@@ -54,8 +54,8 @@ def resolve_github_target(repo_url: str, *, workspace_root: Path | None = None) 
     repo_name_raw = path_parts[1].removesuffix(".git")
     repo_name = _validate_github_segment(repo_name_raw)
     # Clone into the caller's own workspace root (owner: legacy
-    # sandbox/project; member: its principals root), never the
-    # shared legacy tree.
+    # sandbox/project; member: its sandbox-principals root), never
+    # the shared legacy tree.
     root = (workspace_root or SANDBOX_PROJECT_ROOT).resolve()
     github_root = root / "github"
     github_root.mkdir(parents=True, exist_ok=True)

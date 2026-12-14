@@ -23,7 +23,11 @@ from llm.types import ModelConfig
 from server.http.app import create_app
 from server.http.common.auth import _principal_id_from_token
 from server.http.common.request_identity import VerifiedAccessClaims
-from server.principal_storage import principal_storage_paths, principal_workspace_root
+from server.principal_storage import (
+    is_foreign_principal_workspace,
+    principal_storage_paths,
+    principal_workspace_root,
+)
 from server.ui_hub import UIHub
 from server.ui_session_storage import InMemoryUISessionStorage
 from shared.identity import principal_id_for_email
@@ -168,13 +172,13 @@ def test_import_sanitizes_host_privileges_for_member_and_owner(monkeypatch, tmp_
                 policy = await hub.get_session_policy(session_id)
                 assert policy == {"profile": "index"}
                 # Cleared root resolves to the importer's own fallback
-                # root (owner: legacy; member: principals root), never
-                # the imported /home/owner/private-project.
+                # root (owner: legacy; member: sandbox-principals
+                # root), never the imported /home/owner/private-project.
                 effective_root = await hub.get_workspace_root(session_id)
                 assert effective_root is not None
                 assert "private-project" not in effective_root
                 if headers is MEMBER:
-                    assert "principals" in effective_root
+                    assert "sandbox-principals" in effective_root
                 workflow = await hub.get_session_workflow(session_id)
                 assert workflow["mode"] == "ask"
                 assert workflow["active_task"] is None
@@ -839,10 +843,175 @@ def test_member_sandbox_workspace_is_isolated_from_owner(monkeypatch, tmp_path) 
             assert "owner only" not in await member_read.text()
             git_diff = await client.get("/ui/api/workspace/git-diff", headers=member_headers)
             assert (await git_diff.json())["root_path"] == str(member_root)
+
+            # Reverse direction: the owner cannot select a member
+            # root, and a persisted owner root pointing at a member
+            # tree is replaced by the legacy root. Admin role is not
+            # a delegation grant over member files.
+            select_member = await client.post(
+                "/ui/api/workspace/root/select",
+                headers=owner_headers,
+                json={"root_path": str(member_root)},
+            )
+            assert select_member.status == 400
+            await hub.set_workspace_root(owner_session, str(member_root))
+            assert await hub.get_workspace_root(owner_session) == str(legacy_root)
+            owner_root_response = await client.get("/ui/api/workspace/root", headers=owner_headers)
+            assert (await owner_root_response.json())["root_path"] == str(legacy_root)
+
+            # A member cannot select or persist another member's root.
+            other_root = principal_workspace_root(
+                principal_id=principal_id_for_email("other@example.com"),
+                owner_principal_id=principal_id_for_email("owner@example.com"),
+                legacy_workspace_root=legacy_root,
+            )
+            other_root.mkdir(parents=True, exist_ok=True)
+            select_other = await client.post(
+                "/ui/api/workspace/root/select",
+                headers=member_headers,
+                json={"root_path": str(other_root)},
+            )
+            assert select_other.status == 400
+            await hub.set_workspace_root(member_session, str(other_root))
+            assert await hub.get_workspace_root(member_session) == str(member_root)
         finally:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_member_workspace_outside_owner_tool_area(tmp_path) -> None:
+    """Member fallback root lives outside the owner's sandbox/ area,
+    and the member's own fs area contains no sibling member."""
+    legacy_root = tmp_path / "sandbox" / "project"
+    owner_id = principal_id_for_email("owner@example.com")
+    member_root = _member_root(legacy_root)
+    other_root = principal_workspace_root(
+        principal_id=principal_id_for_email("other@example.com"),
+        owner_principal_id=owner_id,
+        legacy_workspace_root=legacy_root,
+    )
+
+    assert (
+        principal_workspace_root(
+            principal_id=owner_id,
+            owner_principal_id=owner_id,
+            legacy_workspace_root=legacy_root,
+        )
+        == legacy_root
+    )
+    assert member_root.parent.parent == tmp_path / "sandbox-principals"
+    assert not member_root.is_relative_to(legacy_root.parent)
+    # fallback_sandbox_root is fallback_root.parent for both: owner
+    # sandbox/, member sandbox-principals/<hash>/ with no neighbours.
+    assert not other_root.is_relative_to(member_root.parent)
+    assert not member_root.is_relative_to(other_root.parent)
+    assert not legacy_root.is_relative_to(member_root.parent)
+
+
+def test_foreign_principal_workspace_both_directions(tmp_path) -> None:
+    legacy_root = tmp_path / "sandbox" / "project"
+    owner_id = principal_id_for_email("owner@example.com")
+    member_id = principal_id_for_email("member@example.com")
+    member_root = _member_root(legacy_root)
+    other_root = principal_workspace_root(
+        principal_id=principal_id_for_email("other@example.com"),
+        owner_principal_id=owner_id,
+        legacy_workspace_root=legacy_root,
+    )
+
+    def foreign(candidate: Path, principal: str) -> bool:
+        return is_foreign_principal_workspace(
+            candidate,
+            principal_id=principal,
+            owner_principal_id=owner_id,
+            legacy_workspace_root=legacy_root,
+        )
+
+    # Owner: own legacy tree fine, any member tree foreign.
+    assert not foreign(legacy_root, owner_id)
+    assert not foreign(legacy_root / "sub", owner_id)
+    assert not foreign(legacy_root.parent / "other", owner_id)
+    assert foreign(member_root, owner_id)
+    assert foreign(member_root.parent, owner_id)
+    assert foreign(tmp_path / "sandbox-principals", owner_id)
+    # Member: own tree fine, owner tree and sibling member foreign.
+    assert not foreign(member_root, member_id)
+    assert not foreign(member_root / "sub", member_id)
+    assert foreign(legacy_root, member_id)
+    assert foreign(legacy_root.parent, member_id)
+    assert foreign(other_root, member_id)
+    assert foreign(member_root.parent, member_id)
+    # Pre-separation location is foreign for everyone.
+    old_root = tmp_path / "sandbox" / "principals" / "abc" / "project"
+    assert foreign(old_root, owner_id)
+    assert foreign(old_root, member_id)
+    # Outside both sandbox trees: index/yolo semantics unchanged.
+    assert not foreign(tmp_path / "elsewhere", owner_id)
+    assert not foreign(tmp_path / "elsewhere", member_id)
+
+
+def test_filesystem_tool_cannot_cross_principal_trees(tmp_path) -> None:
+    """Owner fs cannot read/write member files (relative or absolute
+    path); member fs cannot reach owner or sibling-member files; own
+    trees keep working."""
+    from tools.filesystem_tool import FilesystemTool
+
+    legacy_root = tmp_path / "sandbox" / "project"
+    legacy_root.mkdir(parents=True)
+    (legacy_root / "owner-secret.txt").write_text("owner secret", encoding="utf-8")
+    member_root = _member_root(legacy_root)
+    member_root.mkdir(parents=True)
+    (member_root / "member-secret.txt").write_text("member secret", encoding="utf-8")
+    other_root = principal_workspace_root(
+        principal_id=principal_id_for_email("other@example.com"),
+        owner_principal_id=principal_id_for_email("owner@example.com"),
+        legacy_workspace_root=legacy_root,
+    )
+    other_root.mkdir(parents=True)
+    (other_root / "other-secret.txt").write_text("other secret", encoding="utf-8")
+
+    # Same binding as the app factory: fallback_sandbox_root is
+    # fallback_root.parent (owner sandbox/, member its hash dir).
+    owner_fs = FilesystemTool(sandbox_root_getter=lambda: legacy_root.parent)
+    member_fs = FilesystemTool(sandbox_root_getter=lambda: member_root.parent)
+
+    def call(tool: FilesystemTool, op: str, path: str, content: str = ""):
+        return tool.handle(
+            ToolRequest(name="fs", args={"op": op, "path": path, "content": content})
+        )
+
+    member_rel = f"../sandbox-principals/{member_root.parent.name}/project/member-secret.txt"
+    for path in (member_rel, str(member_root / "member-secret.txt")):
+        result = call(owner_fs, "read", path)
+        assert not result.ok
+        assert "member secret" not in json.dumps(result.data or {})
+        assert not call(owner_fs, "write", path, "owner overwrite").ok
+    assert (member_root / "member-secret.txt").read_text(encoding="utf-8") == "member secret"
+    assert not call(owner_fs, "list", "../sandbox-principals").ok
+
+    owner_rel = "../../../sandbox/project/owner-secret.txt"
+    other_rel = f"../../{other_root.parent.name}/project/other-secret.txt"
+    for path in (
+        owner_rel,
+        str(legacy_root / "owner-secret.txt"),
+        other_rel,
+        str(other_root / "other-secret.txt"),
+    ):
+        result = call(member_fs, "read", path)
+        assert not result.ok
+        assert "secret" not in json.dumps(result.data or {})
+        assert not call(member_fs, "write", path, "member overwrite").ok
+    assert (legacy_root / "owner-secret.txt").read_text(encoding="utf-8") == "owner secret"
+    assert (other_root / "other-secret.txt").read_text(encoding="utf-8") == "other secret"
+
+    # Own trees still work both ways.
+    assert call(owner_fs, "read", "project/owner-secret.txt").data["output"] == "owner secret"
+    assert call(owner_fs, "write", "project/owner-note.txt", "owner note").ok
+    assert (legacy_root / "owner-note.txt").read_text(encoding="utf-8") == "owner note"
+    assert call(member_fs, "read", "project/member-secret.txt").data["output"] == "member secret"
+    assert call(member_fs, "write", "project/member-note.txt", "member note").ok
+    assert (member_root / "member-note.txt").read_text(encoding="utf-8") == "member note"
 
 
 def test_automation_without_session_uses_own_workspace_root(monkeypatch, tmp_path) -> None:
@@ -1068,7 +1237,7 @@ def test_project_index_new_principal_without_dirs(monkeypatch, tmp_path) -> None
 
     from tools.project_tool import handle_project_request
 
-    member_root = tmp_path / "sandbox" / "principals" / "abc" / "project"
+    member_root = tmp_path / "sandbox-principals" / "abc" / "project"
     vectors_db = tmp_path / "memory" / "principals" / "abc" / "vectors.db"
     assert not member_root.exists()
     assert not vectors_db.parent.exists()

@@ -78,9 +78,10 @@ class FilesystemTool:
     """Класс-обёртка для файлового инструмента (Tool.handle совместимый).
 
     The root getter binds the tool to the owning Agent's principal
-    sandbox area (owner: sandbox/; member: sandbox/principals/<hash>/);
-    without it the legacy shared sandbox root applies (direct/local
-    use only).
+    sandbox area (owner: sandbox/; member:
+    sandbox-principals/<hash>/, outside the owner's area so the
+    owner's tool cannot reach member files and vice versa); without
+    it the legacy shared sandbox root applies (direct/local use only).
     """
 
     def __init__(self, *, sandbox_root_getter: Callable[[], Path | None] | None = None) -> None:

@@ -85,7 +85,8 @@ def _resolve_owned_root_candidate(
             return candidate
     # Sandbox candidates must stay inside the caller's own fallback
     # root (owner: legacy sandbox/project; member: its hashed
-    # principals root), not the shared legacy root.
+    # sandbox-principals root), not the shared legacy root and not a
+    # foreign member tree.
     principal_root = api._principal_workspace_root(
         _agent_scope(request, session_id).principal_id,
         _owner_principal_id(request.app["auth_config"]),

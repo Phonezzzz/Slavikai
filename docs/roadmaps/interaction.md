@@ -273,11 +273,12 @@ embeddings status для не-owner редактирует сырой error и i
 каталога моделей для не-owner санитизирована (`GET /ui/api/models` и
 `POST /ui/api/session-model`). Без managed workspace pool fallback sandbox root
 теперь per-principal (owner — legacy `sandbox/project`, остальные —
-`sandbox/principals/<hash>/project`): member sandbox-сессия не читает/не пишет/
-не browse'ит owner tree, не выбирает owner root, persisted чужой sandbox root
-заменяется собственным; automation без сессии работает в root своего principal;
-project tool индексирует/ищет только root и vectors DB вызывающего, fs tool
-ограничен sandbox-областью вызывающего. Claim
+`sandbox-principals/<hash>/project`, вне owner `sandbox/` tool area): member
+sandbox-сессия не читает/не пишет/не browse'ит owner tree, не выбирает owner
+root, обычный fs tool owner не читает/не пишет member файлы, persisted чужой
+sandbox root в любую сторону заменяется собственным; automation без сессии
+работает в root своего principal; project tool индексирует/ищет только root и
+vectors DB вызывающего, fs tool ограничен sandbox-областью вызывающего. Claim
 `identity.principal_isolation` v6 (partial — остаток ниже не закрыт), тесты двух
 principals — `tests/test_principal_isolation_gates.py`.
 

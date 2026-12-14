@@ -43,8 +43,8 @@ def handle_project_request(
 ) -> ToolResult:
     # The caller binds its own workspace root and vectors DB (owner:
     # legacy sandbox/project + memory/vectors.db; member: its
-    # principals root + principals vectors DB). Defaults keep the
-    # legacy owner paths for direct/local callers only.
+    # sandbox-principals root + principals vectors DB). Defaults keep
+    # the legacy owner paths for direct/local callers only.
     root = (workspace_root or SANDBOX_ROOT).resolve()
     # A new principal's workspace/vectors dirs may not exist yet;
     # create them here instead of failing sqlite open / index walk.

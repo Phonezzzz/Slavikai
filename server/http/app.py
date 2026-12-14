@@ -64,7 +64,11 @@ from server.http.common.runtime_model_state import (
 )
 from server.observability import install_structured_logging, log_event
 from server.preferences_store import PreferencesStore
-from server.principal_storage import principal_storage_paths, principal_workspace_root
+from server.principal_storage import (
+    is_foreign_principal_workspace,
+    principal_storage_paths,
+    principal_workspace_root,
+)
 from server.ui_hub import UIHub
 from server.ui_session_storage import SQLiteUISessionStorage, UISessionStorage
 from shared.sandbox import CHATGPT_PLAN_STORAGE
@@ -400,25 +404,25 @@ def create_app(
             )
         # No managed pool: principals must not share the legacy
         # sandbox/project root. The owner keeps it; everyone else
-        # falls back to sandbox/principals/<hash>/project, and a
-        # stored root inside the sandbox tree but outside the
-        # principal's own root (e.g. persisted before this
-        # separation) is replaced by the principal's own root.
-        # Roots outside the sandbox tree keep index/yolo semantics.
+        # falls back to sandbox-principals/<hash>/project, outside
+        # the owner's sandbox/ tool area. A stored/selected root in
+        # another principal's sandbox tree (member -> owner tree,
+        # owner or member -> a foreign member tree, e.g. persisted
+        # before this separation) is replaced by the principal's own
+        # root. Roots outside both sandbox trees keep index/yolo
+        # semantics.
         own_root = principal_workspace_root(
             principal_id=principal_id,
             owner_principal_id=owner_principal_id,
             legacy_workspace_root=api.WORKSPACE_ROOT,
         )
-        if selected is not None and principal_id.strip() == owner_principal_id.strip():
+        if selected is not None and not is_foreign_principal_workspace(
+            Path(selected),
+            principal_id=principal_id,
+            owner_principal_id=owner_principal_id,
+            legacy_workspace_root=api.WORKSPACE_ROOT,
+        ):
             return selected
-        if selected is not None:
-            candidate = Path(selected).expanduser().resolve()
-            sandbox_root = api.WORKSPACE_ROOT.parent.resolve()
-            if not candidate.is_relative_to(sandbox_root) or candidate.is_relative_to(
-                own_root.resolve()
-            ):
-                return selected
         try:
             own_root.mkdir(parents=True, exist_ok=True)
         except OSError:

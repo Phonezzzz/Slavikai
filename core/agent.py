@@ -232,7 +232,8 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             else None
         )
         # Sandbox area for fs/image tools: owner sandbox/, member
-        # sandbox/principals/<hash>/, managed pool the managed root
+        # sandbox-principals/<hash>/ (outside the owner's area, and
+        # holding no sibling member), managed pool the managed root
         # itself (its parent holds other principals' workspaces).
         self.fallback_sandbox_root: Path | None = (
             Path(fallback_sandbox_root).expanduser().resolve()

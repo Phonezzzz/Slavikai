@@ -12,6 +12,7 @@ venv-prod/
 .env
 sandbox/project/
 sandbox/principals/
+sandbox-principals/
 
 # Local run artifacts
 .run/
