@@ -188,13 +188,21 @@ const createPendingCanvasMessage = (
 // neither spin forever nor resurface as running in the next stream.
 // Completed calls are dropped; the final message carries the outcome.
 export const interruptToolActivity = (activity: ToolActivity[]): ToolActivity[] =>
-  activity
-    .filter((item) => item.status === 'running' || item.status === 'approval_required')
-    .map((item) => ({
-      ...item,
-      status: 'unknown' as const,
-      summary: 'результат неизвестен: поток прерван до завершения',
-    }));
+  activity.flatMap((item) => {
+    if (item.status === 'unknown') {
+      // Already settled as unknown at an earlier boundary; keep it visible
+      // until the next send, stream, or session change.
+      return [item];
+    }
+    if (item.status === 'running' || item.status === 'approval_required') {
+      return [{
+        ...item,
+        status: 'unknown' as const,
+        summary: 'результат неизвестен: поток прерван до завершения',
+      }];
+    }
+    return [];
+  });
 
 export const createStreamingAssistantMessage = (
   streamingState: ChatStreamState | null,
@@ -1133,7 +1141,11 @@ export function useSessionTransport({
       setPendingSessionId(null);
       setChatStreamingState(null);
       applySessionPayload(responsePayload, { applyDisplay: true, snapshotBoundary });
-      replaceToolActivity([]);
+      // Settle, do not erase: a cancelled/errored generation can still
+      // return HTTP 200 without a final message, and the interrupted
+      // tool's unknown result must stay visible until the next send or
+      // session change (Codex P2 on #367). Completed calls are dropped.
+      interruptRunningTools();
       await loadSessions();
       onStatusMessage(extractGenerationErrorMessage(responsePayload));
       if (forceCanvasForRequest) {

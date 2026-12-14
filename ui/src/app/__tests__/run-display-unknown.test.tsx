@@ -231,8 +231,9 @@ describe('tool activity honesty', () => {
     expect(settled[0]?.summary).toMatch(/результат неизвестен/);
     // The settled unknown call stays visible without a live stream...
     expect(createStreamingAssistantMessage(null, 'chat', settled)).not.toBeNull();
-    // ...and interrupting again does not resurrect it as running.
-    expect(interruptToolActivity(settled)).toEqual([]);
+    // ...and settling again (e.g. the HTTP 200 after a cancelled
+    // generation) keeps it unknown instead of erasing it.
+    expect(interruptToolActivity(settled)).toEqual(settled);
   });
 });
 
