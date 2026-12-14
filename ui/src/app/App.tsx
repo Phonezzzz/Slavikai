@@ -205,6 +205,8 @@ export default function App() {
     onStatusMessage: setStatusMessage,
     onStreamWarning: setStreamWarning,
     onRuntimePayload: runtime.applyRuntimePayload,
+    onWorkflowSnapshotStart: runtime.captureWorkflowVersion,
+    onWorkflowSnapshotPayload: runtime.applyWorkflowSnapshotPayload,
     onOpenStreamedArtifact: overlays.openStreamedArtifact,
     setArtifactViewerArtifactId: overlays.setArtifactViewerArtifactId,
     loadSessions,

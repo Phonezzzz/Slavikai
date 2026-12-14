@@ -184,6 +184,9 @@ const connectRealTransport = (h: ReturnType<typeof createHarness>) => {
     forceCanvasNext: false, consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
     onStatusMessage: vi.fn(), onStreamWarning: vi.fn(),
     onRuntimePayload: (payload) => h.result.current.applyRuntimePayload(payload),
+    onWorkflowSnapshotStart: () => h.result.current.captureWorkflowVersion(),
+    onWorkflowSnapshotPayload: (payload, version) =>
+      h.result.current.applyWorkflowSnapshotPayload(payload, version),
     onOpenStreamedArtifact: vi.fn(), setArtifactViewerArtifactId: vi.fn(), loadSessions: async () => [],
   }), { wrapper: browserWrapper });
   h.transportRef.current = transport.result.current.bridge;
@@ -333,12 +336,13 @@ describe('useSessionRuntimeController root reconciliation', () => {
   it('session load snapshot keeps fresher workflow fields and still restores the decision', async () => {
     const h = createHarness();
     await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const sessionB = 'B';
     const pendingB = deferred<Response>();
-    h.sessionRequests.set('B', pendingB);
+    h.sessionRequests.set(sessionB, pendingB);
     let select!: Promise<void>;
     act(() => { select = h.result.current.handleSelectConversation('B'); });
     await waitFor(() => expect(h.fetchMock.mock.calls.some(
-      ([url]) => url === '/ui/api/sessions/B',
+      ([url]) => url === `/ui/api/sessions/${sessionB}`,
     )).toBe(true));
     // A fresher workflow observation lands while the load snapshot
     // (captured before it) is still in flight.
@@ -951,6 +955,9 @@ describe('mode snapshot resync', () => {
       forceCanvasNext: false, consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
       onStatusMessage: vi.fn(), onStreamWarning: vi.fn(),
       onRuntimePayload: (payload) => h.result.current.applyRuntimePayload(payload),
+    onWorkflowSnapshotStart: () => h.result.current.captureWorkflowVersion(),
+    onWorkflowSnapshotPayload: (payload, version) =>
+      h.result.current.applyWorkflowSnapshotPayload(payload, version),
       onOpenStreamedArtifact: vi.fn(), setArtifactViewerArtifactId: vi.fn(), loadSessions: async () => [],
     }), { wrapper: browserWrapper });
     h.transportRef.current = transport.result.current.bridge;
@@ -1389,5 +1396,333 @@ describe('mode snapshot resync', () => {
     expect(h.result.current.sessionMode).toBe('plan');
     expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
     expect(h.result.current.modeTransitions?.targets.act.allowed).toBe(true);
+  });
+});
+
+// E06 snapshot atomicity: mode/activePlan/activeTask/autoState/
+// planCancel/modeTransitions are one server snapshot. Overlapping
+// loads must never assemble a plan of one revision with the task or
+// transitions of another (Codex P2 on #375); the decision restores
+// independently beside a fresher workflow group.
+describe('workflow snapshot atomicity (E06)', () => {
+  const transitionsFor = (currentMode: string, allowedTarget: string) => ({
+    current_mode: currentMode,
+    targets: Object.fromEntries(['ask', 'plan', 'act', 'auto', 'desktop'].map((mode) => [
+      mode, { allowed: mode === allowedTarget, requires_confirm: false },
+    ])),
+  });
+  const planAt = (revision: number, status: string) => ({
+    ...reviewedPlan, plan_revision: revision, status,
+  });
+  const taskAt = (status: string) => ({
+    task_id: 'task-P', plan_id: reviewedPlan.plan_id, plan_hash: reviewedPlan.plan_hash,
+    current_step_id: null, status, started_at: '', updated_at: '',
+  });
+  const workflowAt = (
+    revision: number,
+    status: string,
+    taskStatus: string | null = status,
+    allowedTarget = 'ask',
+  ) => ({
+    mode: 'act',
+    active_plan: planAt(revision, status),
+    active_task: taskStatus === null ? null : taskAt(taskStatus),
+    auto_state: null,
+    plan_cancel: null,
+    mode_transitions: transitionsFor('act', allowedTarget),
+  });
+  const unconfirmedCancel = {
+    attempted: true, settled: false, unconfirmed: true,
+    plan_id: reviewedPlan.plan_id, task_id: 'task-P', reason_code: 'settlement_timeout',
+  };
+
+  // Select B with both the session load and the state load in
+  // flight: the two overlapping snapshot sources of the finding.
+  const startSelectB = async () => {
+    const sessionB = 'B';
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const session = deferred<Response>();
+    h.sessionRequests.set('B', session);
+    const state = deferred<Response>();
+    h.workflowRequests.set('B:/ui/api/state', state);
+    let select!: Promise<void>;
+    act(() => { select = h.result.current.handleSelectConversation('B'); });
+    await waitFor(() => expect(h.fetchMock.mock.calls.some(
+      ([url]) => url === `/ui/api/sessions/${sessionB}`,
+    )).toBe(true));
+    await waitFor(() => expect(h.fetchMock.mock.calls.some(
+      ([url, init]) => url === '/ui/api/state'
+        && new Headers(init?.headers).get('X-Test') === 'B',
+    )).toBe(true));
+    const resolveSession = async (workflow: Record<string, unknown>, decision: unknown = null) => {
+      await act(async () => {
+        session.resolve(jsonResponse({
+          session: { ...sessionPayload('B', '/root-B').session, ...workflow, decision },
+        }));
+        await select;
+      });
+    };
+    const resolveState = async (workflow: Record<string, unknown>, decision: unknown = null) => {
+      await act(async () => {
+        state.resolve(jsonResponse({ ...workflow, pending_decision: decision }));
+        await state.promise;
+      });
+    };
+    return { h, resolveSession, resolveState };
+  };
+
+  it('applies a newer plan revision with its completed task and transitions as one snapshot', async () => {
+    const { h, resolveSession, resolveState } = await startSelectB();
+    await resolveSession(workflowAt(7, 'running', 'running', 'plan'));
+    expect(h.result.current.activePlan?.plan_revision).toBe(7);
+    expect(h.result.current.activeTask?.status).toBe('running');
+    // The state load started before the session load applied, but its
+    // snapshot postdates it: rev8 completed plan, completed task and
+    // the rev8 transitions land together, never rev8 beside the
+    // still-running rev7 task.
+    await resolveState(workflowAt(8, 'completed', 'completed', 'ask'));
+    expect(h.result.current.activePlan?.plan_revision).toBe(8);
+    expect(h.result.current.activePlan?.status).toBe('completed');
+    expect(h.result.current.activeTask?.status).toBe('completed');
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(true);
+    expect(h.result.current.modeTransitions?.targets.plan.allowed).toBe(false);
+  });
+
+  it('keeps the newer snapshot whole when the older overlapping load lands second', async () => {
+    const { h, resolveSession, resolveState } = await startSelectB();
+    await resolveState(workflowAt(8, 'completed', 'completed', 'ask'));
+    await resolveSession(workflowAt(7, 'running', 'running', 'plan'));
+    expect(h.result.current.activePlan?.plan_revision).toBe(8);
+    expect(h.result.current.activePlan?.status).toBe('completed');
+    expect(h.result.current.activeTask?.status).toBe('completed');
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(true);
+  });
+
+  it('a snapshot newer than the SSE workflow between the loads supersedes it whole', async () => {
+    const { h, resolveSession } = await startSelectB();
+    act(() => h.result.current.applyRuntimePayload(workflowAt(7, 'running', 'running', 'plan')));
+    // The session load started before the SSE event, but its
+    // snapshot postdates it; the decision rides beside the group.
+    await resolveSession(workflowAt(8, 'completed', 'completed', 'ask'), decisionPayload());
+    expect(h.result.current.activePlan?.plan_revision).toBe(8);
+    expect(h.result.current.activeTask?.status).toBe('completed');
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(true);
+    expect(h.result.current.pendingDecision?.id).toBe('D');
+  });
+
+  it('a stale snapshot never resurrects a terminal SSE workflow, decision still restores', async () => {
+    const { h, resolveSession, resolveState } = await startSelectB();
+    act(() => h.result.current.applyRuntimePayload(workflowAt(8, 'completed', 'completed', 'ask')));
+    await resolveSession(workflowAt(7, 'running', 'running', 'plan'), decisionPayload());
+    expect(h.result.current.activePlan?.status).toBe('completed');
+    expect(h.result.current.activeTask?.status).toBe('completed');
+    expect(h.result.current.pendingDecision?.id).toBe('D');
+    await resolveState(workflowAt(7, 'running', 'running', 'plan'));
+    expect(h.result.current.activePlan?.plan_revision).toBe(8);
+    expect(h.result.current.activeTask?.status).toBe('completed');
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(true);
+  });
+
+  it('a newer plan revision without a task clears the running task with it', async () => {
+    const { h, resolveSession, resolveState } = await startSelectB();
+    await resolveSession(workflowAt(7, 'running', 'running', 'plan'));
+    await resolveState(workflowAt(8, 'completed', null, 'ask'));
+    expect(h.result.current.activePlan?.status).toBe('completed');
+    expect(h.result.current.activeTask).toBeNull();
+  });
+
+  it('an unprovable task-without-plan snapshot does not mix into the applied group', async () => {
+    const { h, resolveSession, resolveState } = await startSelectB();
+    await resolveSession({
+      mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+      plan_cancel: null, mode_transitions: transitionsFor('ask', 'plan'),
+    });
+    await resolveState({
+      mode: 'act', active_plan: null, active_task: taskAt('running'), auto_state: null,
+      plan_cancel: null, mode_transitions: transitionsFor('act', 'ask'),
+    });
+    expect(h.result.current.sessionMode).toBe('ask');
+    expect(h.result.current.activeTask).toBeNull();
+    expect(h.result.current.modeTransitions?.currentMode).toBe('ask');
+  });
+
+  it('fresh auto progress during a load is kept and transitions are held back', async () => {
+    const { h, resolveSession } = await startSelectB();
+    act(() => h.result.current.applyRuntimePayload({
+      auto_state: { run_id: 'run-fresh', status: 'coding', goal: 'goal', started_at: '', updated_at: '' },
+    }));
+    await resolveSession({
+      mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+      plan_cancel: null, mode_transitions: transitionsFor('plan', 'act'),
+    });
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.autoState?.run_id).toBe('run-fresh');
+    // Transitions derived without the fresh auto run must not open
+    // switches beside it.
+    expect(h.result.current.modeTransitions).toBeNull();
+  });
+
+  it('a fresher plan_cancel fact survives a load that restores the rest of the group', async () => {
+    const { h, resolveSession } = await startSelectB();
+    act(() => h.result.current.applyRuntimePayload({ plan_cancel: unconfirmedCancel }));
+    await resolveSession({
+      mode: 'plan', active_plan: null, active_task: null, auto_state: null,
+      plan_cancel: null, mode_transitions: transitionsFor('plan', 'act'),
+    });
+    expect(h.result.current.sessionMode).toBe('plan');
+    expect(h.result.current.modeTransitions?.currentMode).toBe('plan');
+    expect(h.result.current.planCancel?.state).toBe('unconfirmed');
+  });
+
+  it('a mutation response newer than the SSE workflow applies its whole group', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const pending = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/plan/execute', pending);
+    let request!: Promise<void>;
+    act(() => { request = h.result.current.handlePlanExecute(reviewedPlan); });
+    act(() => h.result.current.applyRuntimePayload(workflowAt(7, 'running', 'running', 'plan')));
+    await act(async () => {
+      pending.resolve(jsonResponse(workflowAt(8, 'completed', 'completed', 'ask')));
+      await request;
+    });
+    expect(h.result.current.activePlan?.plan_revision).toBe(8);
+    expect(h.result.current.activeTask?.status).toBe('completed');
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(true);
+  });
+
+  it('a mutation response does not overwrite auto progress observed after its plan revision', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const pending = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/plan/execute', pending);
+    let request!: Promise<void>;
+    act(() => { request = h.result.current.handlePlanExecute(reviewedPlan); });
+    act(() => h.result.current.applyRuntimePayload(workflowAt(7, 'running', 'running', 'plan')));
+    act(() => h.result.current.applyRuntimePayload({
+      auto_state: { run_id: 'run-fresh', status: 'coding', goal: 'goal', started_at: '', updated_at: '' },
+    }));
+    await act(async () => {
+      pending.resolve(jsonResponse(workflowAt(8, 'completed', 'completed', 'ask')));
+      await request;
+    });
+    // The rev8 response predates the observed auto run for auto_state;
+    // applying it whole would erase the run, applying it in part
+    // would mix revisions. The coherent rev7 group stays.
+    expect(h.result.current.activePlan?.plan_revision).toBe(7);
+    expect(h.result.current.activeTask?.status).toBe('running');
+    expect(h.result.current.autoState?.run_id).toBe('run-fresh');
+  });
+
+  it('a decision response newer than the SSE workflow applies plan and task together', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    act(() => h.result.current.applyRuntimePayload({ decision: decisionPayload() }));
+    const pending = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/decision/respond', pending);
+    let request!: Promise<void>;
+    act(() => { request = h.result.current.handleDecisionRespond('approve_once'); });
+    act(() => h.result.current.applyRuntimePayload(workflowAt(7, 'running', 'running', 'plan')));
+    await act(async () => {
+      pending.resolve(jsonResponse({ ...workflowAt(8, 'completed', 'completed', 'ask'), decision: null }));
+      await request;
+    });
+    expect(h.result.current.activePlan?.status).toBe('completed');
+    expect(h.result.current.activeTask?.status).toBe('completed');
+    expect(h.result.current.pendingDecision).toBeNull();
+  });
+
+  it('a cancel response newer than the SSE workflow settles plan, task and fact together', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const pending = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/plan/cancel', pending);
+    let request!: Promise<void>;
+    act(() => { request = h.result.current.handlePlanCancel(); });
+    act(() => h.result.current.applyRuntimePayload({
+      ...workflowAt(7, 'running', 'running', 'plan'), plan_cancel: unconfirmedCancel,
+    }));
+    await act(async () => {
+      pending.resolve(jsonResponse({
+        ...workflowAt(8, 'cancelled', 'cancelled', 'ask'),
+        plan_cancel: {
+          attempted: true, settled: true, unconfirmed: false,
+          plan_id: reviewedPlan.plan_id, task_id: 'task-P', reason_code: null,
+        },
+      }));
+      await request;
+    });
+    expect(h.result.current.activePlan?.status).toBe('cancelled');
+    expect(h.result.current.activeTask?.status).toBe('cancelled');
+    expect(h.result.current.planCancel?.state).toBe('settled');
+  });
+
+  it('a stale resync snapshot does not overwrite a workflow applied during its GET', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const sources: { onmessage: ((event: { data: string }) => void) | null }[] = [];
+    vi.stubGlobal('EventSource', class {
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() { sources.push(this); }
+      close() {}
+    });
+    const transport = renderHook(() => useSessionTransport({
+      sessionHeader: 'X-Test', selectedConversation: h.result.current.selectedConversation,
+      forceCanvasNext: false, consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
+      onStatusMessage: vi.fn(), onStreamWarning: vi.fn(),
+      onRuntimePayload: (payload) => h.result.current.applyRuntimePayload(payload),
+      onWorkflowSnapshotStart: () => h.result.current.captureWorkflowVersion(),
+      onWorkflowSnapshotPayload: (payload, version) =>
+        h.result.current.applyWorkflowSnapshotPayload(payload, version),
+      onOpenStreamedArtifact: vi.fn(), setArtifactViewerArtifactId: vi.fn(), loadSessions: async () => [],
+    }), { wrapper: browserWrapper });
+    h.transportRef.current = transport.result.current.bridge;
+    const state = deferred<Response>();
+    h.workflowRequests.set('C:/ui/api/state', state);
+    act(() => {
+      sources[0]?.onmessage?.({ data: JSON.stringify({ type: 'session.resync_required', payload: {} }) });
+    });
+    await waitFor(() => expect(h.fetchMock.mock.calls
+      .filter(([url]) => url === '/ui/api/state').length).toBeGreaterThan(1));
+    // A session load / mutation applies the terminal group while the
+    // resync GET (captured before it) is still in flight.
+    act(() => h.result.current.applyRuntimePayload(workflowAt(8, 'completed', 'completed', 'ask')));
+    await act(async () => {
+      state.resolve(jsonResponse({
+        ...workflowAt(7, 'running', 'running', 'plan'), pending_decision: decisionPayload(),
+      }));
+      await state.promise;
+    });
+    expect(h.result.current.activePlan?.plan_revision).toBe(8);
+    expect(h.result.current.activeTask?.status).toBe('completed');
+    // The decision the resync exists to restore still lands.
+    expect(h.result.current.pendingDecision?.id).toBe('D');
+  });
+
+  it('a stale live payload with a lower plan revision does not roll the group back', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    act(() => h.result.current.applyRuntimePayload(workflowAt(8, 'completed', 'completed', 'ask')));
+    act(() => h.result.current.applyRuntimePayload({
+      ...workflowAt(7, 'running', 'running', 'plan'), decision: decisionPayload(),
+    }));
+    expect(h.result.current.activePlan?.plan_revision).toBe(8);
+    expect(h.result.current.activeTask?.status).toBe('completed');
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(true);
+    expect(h.result.current.pendingDecision?.id).toBe('D');
+  });
+
+  it('a late load for the previous session never applies its workflow group', async () => {
+    const { h, resolveSession } = await startSelectB();
+    await act(async () => { await h.result.current.handleSelectConversation('A'); });
+    expect(h.result.current.sessionMode).toBe('ask');
+    await resolveSession(workflowAt(8, 'completed', 'completed', 'ask'));
+    expect(h.result.current.selectedConversation).toBe('A');
+    expect(h.result.current.sessionMode).toBe('ask');
+    expect(h.result.current.activePlan).toBeNull();
+    expect(h.result.current.activeTask).toBeNull();
   });
 });

@@ -107,6 +107,8 @@ export type SessionRuntimeControllerResult = {
   applyWorkspaceRoot: (workspaceRoot: string) => void;
   refreshSessionSecuritySummary: (sessionId?: string | null) => Promise<void>;
   applyRuntimePayload: (payload: unknown) => void;
+  captureWorkflowVersion: () => number;
+  applyWorkflowSnapshotPayload: (payload: unknown, version: number) => void;
 };
 
 const isModelAvailable = (model: SelectedModel, providers: ProviderModels[]) =>
@@ -400,73 +402,149 @@ export function useSessionRuntimeController({
       signature: JSON.stringify(value), ...(plan ? { planId: plan.plan_id, planRevision: plan.plan_revision } : {}),
     });
   };
+  // mode/activePlan/activeTask/autoState/planCancel/modeTransitions
+  // are one server snapshot (mode_transitions are derived from the
+  // rest): they apply as a group or not at all, never assembled
+  // across revisions -- a completed plan beside the previous
+  // revision's running task reads as active work. The decision is
+  // restored independently beside the group.
+  const workflowGroupFields: Array<keyof WorkflowSnapshot> = [
+    'mode', 'activePlan', 'activeTask', 'autoState', 'planCancel', 'modeTransitions',
+  ];
+  // Provided group fields a fresher observation (applied after this
+  // request started) already claimed with a different value.
+  const workflowBlockers = (snapshot: Partial<WorkflowSnapshot>, version: number) =>
+    workflowGroupFields.filter((field) => {
+      if (!(field in snapshot) || snapshot[field] === undefined) return false;
+      const evidence = workflowEvidenceRef.current.get(field);
+      return !!evidence && evidence.version > version
+        && evidence.signature !== JSON.stringify(snapshot[field]);
+    });
+  // A strictly newer plan revision proves this snapshot postdates
+  // the fresher plan observation. It supersedes the fields that
+  // observation claimed in the same batch (one evidence version),
+  // so the new revision's task/transitions/facts land with the
+  // plan. A field claimed in a later batch (auto progress after
+  // the plan event) is not proven superseded by the revision.
+  const supersedesBlockers = (
+    snapshot: Partial<WorkflowSnapshot>,
+    version: number,
+    blockers: Array<keyof WorkflowSnapshot>,
+  ) => {
+    const plan = workflowEvidenceRef.current.get('activePlan');
+    return !!snapshot.activePlan && snapshot.activePlan.plan_id !== ''
+      && !!plan && plan.version > version
+      && plan.planId === snapshot.activePlan.plan_id
+      && plan.planRevision !== undefined
+      && snapshot.activePlan.plan_revision > plan.planRevision
+      && blockers.every(
+        (field) => workflowEvidenceRef.current.get(field)?.version === plan.version,
+      );
+  };
   const canApplyWorkflow = (snapshot: Partial<WorkflowSnapshot & { decision: UiDecision | null }>, version: number) => {
     const decision = workflowEvidenceRef.current.get('decision');
     if ('decision' in snapshot && decision && decision.version > version
         && decision.signature !== JSON.stringify(snapshot.decision)) return false;
-    const plan = workflowEvidenceRef.current.get('activePlan');
-    if (snapshot.activePlan && plan && plan.version > version
-        && plan.planId === snapshot.activePlan.plan_id
-        && plan.planRevision !== undefined && snapshot.activePlan.plan_revision > plan.planRevision) return true;
-    return [...workflowEvidenceRef.current].every(([field, evidence]) => evidence.version <= version
-      || !(field in snapshot) || evidence.signature === JSON.stringify(snapshot[field]));
+    const blockers = workflowBlockers(snapshot, version);
+    return blockers.length === 0 || supersedesBlockers(snapshot, version, blockers);
   };
 
-  // Snapshot loads (session load/create, runtime-init state) race
-  // fresher observations the same way mutation responses do, but a
-  // snapshot must not lose every field to one fresher field: a
-  // stale plan_cancel/mode/decision captured before an SSE
-  // workflow or decision packet landed must not overwrite it,
-  // while the fields nothing fresher claimed still restore (the
-  // pending decision beside a fresher workflow pair included).
-  // Applying records evidence, so the next overlapping snapshot
-  // is read against this one instead of landing blindly after it.
-  const canApplyWorkflowField = (field: WorkflowField, value: unknown, version: number) => {
-    const evidence = workflowEvidenceRef.current.get(field);
-    if (!evidence || evidence.version <= version) return true;
-    if (field === 'activePlan' && value && typeof value === 'object') {
-      const plan = value as PlanEnvelope;
-      if (evidence.planId === plan.plan_id && evidence.planRevision !== undefined
-        && plan.plan_revision > evidence.planRevision) return true;
-    }
-    return evidence.signature === JSON.stringify(value);
-  };
+  // Snapshot loads (session load/create, runtime-init state, resync
+  // state) race fresher observations the same way mutation
+  // responses do. The group applies whole, or -- when only
+  // autoState/planCancel were claimed by a fresher partial event
+  // (auto.progress, a cancel settlement) -- beside that fresher
+  // fact, with transitions held back when they were derived
+  // without the fresh auto run. Any other blocker keeps the
+  // current coherent group; the decision still restores beside it.
+  // Applying records evidence, so the next overlapping snapshot is
+  // read against this one instead of landing blindly after it.
   const applySnapshotWorkflowFields = (
-    snapshot: WorkflowSnapshot & { decision: UiDecision | null },
+    snapshot: Partial<WorkflowSnapshot> & { decision?: UiDecision | null },
     version: number,
   ) => {
     workflowVersionRef.current += 1;
-    if (canApplyWorkflowField('mode', snapshot.mode, version)) {
-      observeWorkflow('mode', snapshot.mode);
-      setSessionMode(snapshot.mode);
+    const blockers: Array<keyof WorkflowSnapshot> = workflowBlockers(snapshot, version);
+    const factsOnly = blockers.every(
+      (field) => field === 'autoState' || field === 'planCancel',
+    );
+    const superseded = supersedesBlockers(snapshot, version, blockers);
+    // Superseded blockers apply with the group; only facts kept
+    // beside a partial restore stay at their fresher value.
+    const kept = (field: keyof WorkflowSnapshot) => factsOnly && !superseded
+      && blockers.some((blocker) => blocker === field);
+    if (blockers.length === 0 || factsOnly || superseded) {
+      if (snapshot.mode !== undefined && !kept('mode')) {
+        observeWorkflow('mode', snapshot.mode);
+        setSessionMode(snapshot.mode);
+      }
+      if ('activePlan' in snapshot && !kept('activePlan')) {
+        observeWorkflow('activePlan', snapshot.activePlan ?? null);
+        setActivePlan(snapshot.activePlan ?? null);
+      }
+      if ('activeTask' in snapshot && !kept('activeTask')) {
+        observeWorkflow('activeTask', snapshot.activeTask ?? null);
+        setActiveTask(snapshot.activeTask ?? null);
+      }
+      if (snapshot.autoState !== undefined && !kept('autoState')) {
+        observeWorkflow('autoState', snapshot.autoState);
+        setAutoState(snapshot.autoState);
+      }
+      if (snapshot.planCancel !== undefined && !kept('planCancel')) {
+        observeWorkflow('planCancel', snapshot.planCancel);
+        setPlanCancel(snapshot.planCancel);
+      }
+      if (kept('autoState')) {
+        // Transitions derived without the fresher auto run must not
+        // open switches beside it; switches stay disabled until a
+        // consistent snapshot or workflow event lands.
+        observeWorkflow('modeTransitions', null);
+        setModeTransitions(null);
+      } else if ('modeTransitions' in snapshot && !kept('modeTransitions')) {
+        observeWorkflow('modeTransitions', snapshot.modeTransitions ?? null);
+        setModeTransitions(snapshot.modeTransitions ?? null);
+      }
     }
-    if (canApplyWorkflowField('activePlan', snapshot.activePlan, version)) {
-      observeWorkflow('activePlan', snapshot.activePlan);
-      setActivePlan(snapshot.activePlan);
+    if ('decision' in snapshot) {
+      const evidence = workflowEvidenceRef.current.get('decision');
+      if (!evidence || evidence.version <= version
+          || evidence.signature === JSON.stringify(snapshot.decision ?? null)) {
+        observeWorkflow('decision', snapshot.decision ?? null);
+        applyDecision(snapshot.decision ?? null);
+        setDecisionError(null);
+      }
     }
-    if (canApplyWorkflowField('activeTask', snapshot.activeTask, version)) {
-      observeWorkflow('activeTask', snapshot.activeTask);
-      setActiveTask(snapshot.activeTask);
+  };
+
+  const captureWorkflowVersion = () => workflowVersionRef.current;
+
+  // Resync state snapshot from the transport: same group-atomic
+  // application as the controller's own loads, read against the
+  // version captured when its GET started, so a workflow applied
+  // during the GET (load, mutation, SSE) is never overwritten or
+  // mixed with the snapshot's older revision.
+  const applyWorkflowSnapshotPayload = (payload: unknown, version: number) => {
+    const body = payload as {
+      decision?: unknown;
+      mode?: unknown;
+      active_plan?: unknown;
+      active_task?: unknown;
+      auto_state?: unknown;
+      mode_transitions?: unknown;
+      plan_cancel?: unknown;
+    };
+    const snapshot: Partial<WorkflowSnapshot> & { decision?: UiDecision | null } = {};
+    if (body.mode !== undefined) snapshot.mode = parseSessionMode(body.mode);
+    if (body.active_plan !== undefined) snapshot.activePlan = parsePlanEnvelope(body.active_plan);
+    if (body.active_task !== undefined) snapshot.activeTask = parseTaskExecution(body.active_task);
+    if (body.auto_state !== undefined) snapshot.autoState = parseAutoState(body.auto_state);
+    if (body.plan_cancel !== undefined) snapshot.planCancel = parsePlanCancel(body.plan_cancel);
+    if (body.mode_transitions !== undefined) {
+      snapshot.modeTransitions = parseModeTransitions(body.mode_transitions);
     }
-    if (snapshot.autoState !== undefined
-      && canApplyWorkflowField('autoState', snapshot.autoState, version)) {
-      observeWorkflow('autoState', snapshot.autoState);
-      setAutoState(snapshot.autoState);
-    }
-    if (snapshot.planCancel !== undefined
-      && canApplyWorkflowField('planCancel', snapshot.planCancel, version)) {
-      observeWorkflow('planCancel', snapshot.planCancel);
-      setPlanCancel(snapshot.planCancel);
-    }
-    if (canApplyWorkflowField('modeTransitions', snapshot.modeTransitions, version)) {
-      observeWorkflow('modeTransitions', snapshot.modeTransitions);
-      setModeTransitions(snapshot.modeTransitions);
-    }
-    if (canApplyWorkflowField('decision', snapshot.decision, version)) {
-      observeWorkflow('decision', snapshot.decision);
-      applyDecision(snapshot.decision);
-      setDecisionError(null);
-    }
+    if (body.decision !== undefined) snapshot.decision = parseUiDecision(body.decision);
+    if (Object.keys(snapshot).length > 0) initialStateAbortRef.current?.abort();
+    applySnapshotWorkflowFields(snapshot, version);
   };
 
   const applyRuntimePayload = (payload: unknown) => {
@@ -492,35 +570,46 @@ export function useSessionRuntimeController({
       applyDecision(parseUiDecision(body.decision));
       setDecisionError(null);
     }
+    // Live payloads are ordered, so a lower revision of the same
+    // plan is a stale replay or a late response: its workflow group
+    // must not roll back beside fresher facts it omits. The
+    // decision above is independent and still applies.
+    const incomingPlan = body.active_plan !== undefined
+      ? parsePlanEnvelope(body.active_plan) : null;
+    const planEvidence = workflowEvidenceRef.current.get('activePlan');
+    const stalePlanGroup = !!incomingPlan && incomingPlan.plan_id !== ''
+      && planEvidence?.planId === incomingPlan.plan_id
+      && planEvidence.planRevision !== undefined
+      && incomingPlan.plan_revision < planEvidence.planRevision;
     const parsedModel = parseSelectedModel(body.selected_model);
     if (parsedModel) {
       setSelectedModel(parsedModel);
       saveLastModel(browserSubject, parsedModel);
     }
-    if (body.mode !== undefined) {
+    if (body.mode !== undefined && !stalePlanGroup) {
       observeWorkflow('mode', parseSessionMode(body.mode));
       setSessionMode(parseSessionMode(body.mode));
     }
-    if (body.active_plan !== undefined) {
+    if (body.active_plan !== undefined && !stalePlanGroup) {
       observeWorkflow('activePlan', parsePlanEnvelope(body.active_plan));
       setActivePlan(parsePlanEnvelope(body.active_plan));
     }
-    if (body.active_task !== undefined) {
+    if (body.active_task !== undefined && !stalePlanGroup) {
       observeWorkflow('activeTask', parseTaskExecution(body.active_task));
       setActiveTask(parseTaskExecution(body.active_task));
     }
-    if (body.auto_state !== undefined) {
+    if (body.auto_state !== undefined && !stalePlanGroup) {
       observeWorkflow('autoState', parseAutoState(body.auto_state));
       setAutoState(parseAutoState(body.auto_state));
     }
-    if (body.mode_transitions !== undefined) {
+    if (body.mode_transitions !== undefined && !stalePlanGroup) {
       observeWorkflow('modeTransitions', parseModeTransitions(body.mode_transitions));
       setModeTransitions(parseModeTransitions(body.mode_transitions));
     }
     if (body.computer_events !== undefined) {
       setComputerEvents(parseComputerEvents(body.computer_events));
     }
-    if (body.plan_cancel !== undefined) {
+    if (body.plan_cancel !== undefined && !stalePlanGroup) {
       observeWorkflow('planCancel', parsePlanCancel(body.plan_cancel));
       setPlanCancel(parsePlanCancel(body.plan_cancel));
     }
@@ -1214,7 +1303,11 @@ export function useSessionRuntimeController({
         const session = (payload as { session?: { active_plan?: unknown; mode_transitions?: unknown } }).session;
         const plan = parsePlanEnvelope(session?.active_plan);
         const transitions = parseModeTransitions(session?.mode_transitions);
+        const planEvidence = workflowEvidenceRef.current.get('activePlan');
+        const planMoved = !!planEvidence && planEvidence.version > version
+          && (planEvidence.planId !== planId || planEvidence.planRevision !== planRevision);
         if (plan?.plan_id === planId && plan.plan_revision === planRevision
+            && !planMoved
             && canApplyWorkflow({ modeTransitions: transitions }, version)) {
           workflowVersionRef.current += 1;
           observeWorkflow('modeTransitions', transitions);
@@ -1267,5 +1360,7 @@ export function useSessionRuntimeController({
     },
     refreshSessionSecuritySummary,
     applyRuntimePayload,
+    captureWorkflowVersion,
+    applyWorkflowSnapshotPayload,
   };
 }

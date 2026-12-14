@@ -31,7 +31,7 @@ def test_catalog_cannot_switch_during_result_publication(monkeypatch, tmp_path, 
         await hub.set_workspace_root(session, str(tmp_path))
         entered, release = asyncio.Event(), asyncio.Event()
         original_append = hub.append_message
-        original_workflow = hub.set_session_workflow
+        original_workflow = hub.set_session_workflow_if_current
         original_decision = hub.set_session_decision
         invocations = []
 
@@ -84,7 +84,7 @@ def test_catalog_cannot_switch_during_result_publication(monkeypatch, tmp_path, 
                 return agent
 
             monkeypatch.setattr(plan, "_resolve_agent", resolve)
-            monkeypatch.setattr(hub, "set_session_workflow", workflow)
+            monkeypatch.setattr(hub, "set_session_workflow_if_current", workflow)
             endpoint, payload, status = "/ui/api/plan/draft", {"goal": "fixture"}, 200
         elif surface == "root":
             target = tmp_path / "other"

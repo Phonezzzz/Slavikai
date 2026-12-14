@@ -50,6 +50,11 @@ type UseSessionTransportOptions = {
   onStatusMessage: (message: string | null) => void;
   onStreamWarning: (message: string | null) => void;
   onRuntimePayload: (payload: unknown) => void;
+  // Resync state snapshots apply through the controller's
+  // group-atomic snapshot path, read against the workflow
+  // version captured when the GET started.
+  onWorkflowSnapshotStart?: () => number;
+  onWorkflowSnapshotPayload?: (payload: unknown, version: number) => void;
   onOpenStreamedArtifact: (artifactId: string) => void;
   setArtifactViewerArtifactId: (artifactId: string | null) => void;
   loadSessions: () => Promise<SessionSummary[]>;
@@ -265,6 +270,8 @@ export function useSessionTransport({
   onStatusMessage,
   onStreamWarning,
   onRuntimePayload,
+  onWorkflowSnapshotStart,
+  onWorkflowSnapshotPayload,
   onOpenStreamedArtifact,
   setArtifactViewerArtifactId,
   loadSessions,
@@ -1035,6 +1042,14 @@ export function useSessionTransport({
         const capturedAutoStateVersion = autoStateVersion;
         const capturedDecisionVersion = decisionVersion;
         const capturedHostStopVersion = hostStopVersionRef.current;
+        const capturedWorkflowVersion = onWorkflowSnapshotStart?.() ?? null;
+        const applySnapshotPayload = (payload: unknown) => {
+          if (onWorkflowSnapshotPayload && capturedWorkflowVersion !== null) {
+            onWorkflowSnapshotPayload(payload, capturedWorkflowVersion);
+          } else {
+            onRuntimePayload(payload);
+          }
+        };
         const capturedLastSeenStreamId = lastSeenStreamIdRef.current;
         const stateResponse = await fetch('/ui/api/state', {
           headers: {
@@ -1056,7 +1071,7 @@ export function useSessionTransport({
           // which session.workflow does not carry, is still restored
           // from this GET.
           if (capturedDecisionVersion === decisionVersion) {
-            onRuntimePayload({
+            applySnapshotPayload({
               decision: (statePayload as { pending_decision?: unknown }).pending_decision,
             });
           }
@@ -1102,7 +1117,7 @@ export function useSessionTransport({
             capturedLastSeenStreamId,
           );
         }
-        onRuntimePayload(runtimePayload);
+        applySnapshotPayload(runtimePayload);
         if (transitionsUnsafe) {
           scheduleDeferredResync();
         } else {
