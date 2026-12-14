@@ -1194,6 +1194,20 @@ def _sqlite_hub(tmp_path: Path):  # noqa: ANN202
     return UIHub(storage=storage), storage
 
 
+def _gate_landed_save(storage):  # noqa: ANN001, ANN202
+    entered = threading.Event()
+    release = threading.Event()
+    original_save = storage._inner.save_session
+
+    def slow_save(session, **kwargs) -> None:  # noqa: ANN001
+        original_save(session, **kwargs)  # the write lands first
+        entered.set()
+        release.wait(5)
+
+    storage.save_session = slow_save  # type: ignore[method-assign]
+    return entered, release
+
+
 async def _reload_run_stop(tmp_path: Path):  # noqa: ANN202
     from server.ui_hub import UIHub
     from server.ui_session_storage import SQLiteUISessionStorage
@@ -1288,7 +1302,10 @@ def test_claim_cancelled_after_write_landed_keeps_cleared_fact(tmp_path: Path) -
     # Separate case: cancellation while waiting for a write that
     # actually lands must NOT roll back — memory and SQLite already
     # agree the previous fact is cleared and the new owner holds
-    # the slot; only the cancellation propagates.
+    # the slot. The regular session.workflow event is still recorded
+    # and delivered before the cancellation propagates (DOT residual
+    # P2): GET already serves the cleared fact, so an open tab must
+    # not keep the old one until a resync.
     async def run() -> None:
         hub, storage = _sqlite_hub(tmp_path)
         fact_a = interpret_stop_result(
@@ -1296,17 +1313,9 @@ def test_claim_cancelled_after_write_landed_keeps_cleared_fact(tmp_path: Path) -
         ).to_payload()
         await hub.claim_run_stop_generation("S", "stream-a")
         assert await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
+        queue = await hub.subscribe("S")
 
-        entered = threading.Event()
-        release = threading.Event()
-        original_save = storage._inner.save_session
-
-        def slow_save(session, **kwargs) -> None:  # noqa: ANN001
-            original_save(session, **kwargs)  # the write lands first
-            entered.set()
-            release.wait(5)
-
-        storage.save_session = slow_save  # type: ignore[method-assign]
+        entered, release = _gate_landed_save(storage)
         claim_task = asyncio.create_task(hub.claim_run_stop_generation("S", "stream-b"))
         assert await asyncio.to_thread(entered.wait, 2)
         claim_task.cancel()
@@ -1318,6 +1327,10 @@ def test_claim_cancelled_after_write_landed_keeps_cleared_fact(tmp_path: Path) -
         else:
             raise AssertionError("claim must propagate the cancellation")
 
+        event = queue.get_nowait()
+        assert event["type"] == "session.workflow"
+        assert event["payload"]["run_stop"] is None
+        assert queue.empty()
         assert (await hub.get_session_workflow("S"))["run_stop"] is None
         persisted = [item for item in storage.load_sessions() if item.session_id == "S"]
         assert persisted and persisted[0].run_stop is None
@@ -1325,5 +1338,46 @@ def test_claim_cancelled_after_write_landed_keeps_cleared_fact(tmp_path: Path) -
         # New owner holds the slot despite the cancellation.
         assert not await hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
         assert await hub.record_run_stop("S", generation_id="stream-b", run_stop=fact_a)
+
+    asyncio.run(run())
+
+
+def test_record_cancelled_after_write_landed_delivers_workflow_event(
+    tmp_path: Path,
+) -> None:
+    # Same boundary on the record path: a settlement whose write
+    # landed before the cancellation is the current fact in memory,
+    # SQLite and the delivered session.workflow event alike; only
+    # then does the cancellation propagate.
+    async def run() -> None:
+        hub, storage = _sqlite_hub(tmp_path)
+        fact_a = interpret_stop_result(
+            DESKTOP_RUN_ID, _stop_result(stopped=False, unconfirmed=True)
+        ).to_payload()
+        await hub.claim_run_stop_generation("S", "stream-a")
+        queue = await hub.subscribe("S")
+
+        entered, release = _gate_landed_save(storage)
+        record_task = asyncio.create_task(
+            hub.record_run_stop("S", generation_id="stream-a", run_stop=fact_a)
+        )
+        assert await asyncio.to_thread(entered.wait, 2)
+        record_task.cancel()
+        release.set()
+        try:
+            await record_task
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("record must propagate the cancellation")
+
+        event = queue.get_nowait()
+        assert event["type"] == "session.workflow"
+        assert event["payload"]["run_stop"] == fact_a
+        assert queue.empty()
+        assert (await hub.get_session_workflow("S"))["run_stop"] == fact_a
+        persisted = [item for item in storage.load_sessions() if item.session_id == "S"]
+        assert persisted and persisted[0].run_stop == fact_a
+        assert await _reload_run_stop(tmp_path) == fact_a
 
     asyncio.run(run())

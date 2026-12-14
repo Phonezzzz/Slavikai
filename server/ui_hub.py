@@ -529,7 +529,8 @@ class UIHub:
                 if state is None:
                     self._check_session_admission_locked(normalized_principal)
                     self._sessions[normalized] = self._new_session_state(normalized_principal)
-                    await self._persist_session_locked(normalized)
+                    if await self._persist_session_locked(normalized):
+                        raise asyncio.CancelledError()
                     # Same post-create prune as the generated-id path:
                     # quota rotation must actually evict the caller's
                     # oldest session, or the global budget grows.
@@ -542,7 +543,8 @@ class UIHub:
             while new_id in self._sessions:
                 new_id = uuid.uuid4().hex
             self._sessions[new_id] = self._new_session_state(normalized_principal)
-            await self._persist_session_locked(new_id)
+            if await self._persist_session_locked(new_id):
+                raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=new_id)
             return new_id
 
@@ -717,7 +719,8 @@ class UIHub:
             state.output_text = next_content
             state.output_updated_at = _utc_iso_now() if next_content is not None else None
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            if await self._persist_session_locked(session_id):
+                raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=session_id)
 
     async def get_session_files(self, session_id: str) -> list[str] | None:
@@ -755,7 +758,8 @@ class UIHub:
                 return list(state.files)
             state.files = existing
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            if await self._persist_session_locked(session_id):
+                raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=session_id)
             return list(state.files)
 
@@ -778,7 +782,8 @@ class UIHub:
                 self._sessions[session_id] = state
             state.artifacts.append(dict(artifact))
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            if await self._persist_session_locked(session_id):
+                raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=session_id)
             return dict(artifact)
 
@@ -895,7 +900,8 @@ class UIHub:
                 return {"session_id": session_id, "title": normalized}
             state.title_override = normalized
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            if await self._persist_session_locked(session_id):
+                raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=session_id)
             return {"session_id": session_id, "title": normalized}
 
@@ -917,7 +923,8 @@ class UIHub:
                 return {"session_id": session_id, "folder_id": normalized_folder}
             state.folder_id = normalized_folder
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            if await self._persist_session_locked(session_id):
+                raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=session_id)
             return {"session_id": session_id, "folder_id": normalized_folder}
 
@@ -1176,7 +1183,8 @@ class UIHub:
                 return
             state.workspace_root = normalized
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            if await self._persist_session_locked(session_id):
+                raise asyncio.CancelledError()
             self._prune_sessions_locked(keep_session_id=session_id)
 
     async def get_session_security_snapshot(
@@ -1328,18 +1336,26 @@ class UIHub:
     async def set_session_model(self, session_id: str, provider: str, model_id: str) -> None:
         event: dict[str, JSONValue] | None = None
         subscribers: list[_SubscriberState] = []
+        cancelled = False
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
                 state = _SessionState()
                 self._sessions[session_id] = state
             changed = state.model_provider != provider or state.model_id != model_id
-            state.model_provider = provider
-            state.model_id = model_id
             if not changed:
                 return
+            previous = (state.model_provider, state.model_id, state.updated_at)
+            state.model_provider = provider
+            state.model_id = model_id
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            try:
+                cancelled = await self._persist_session_locked(session_id)
+            except BaseException:
+                # Write refused: memory must not keep a model SQLite
+                # never stored, and nothing is published.
+                state.model_provider, state.model_id, state.updated_at = previous
+                raise
             self._prune_sessions_locked(keep_session_id=session_id)
             selected_model: dict[str, JSONValue] = {"provider": provider, "model": model_id}
             payload: dict[str, JSONValue] = {
@@ -1352,6 +1368,10 @@ class UIHub:
         if event is None:
             return
         self._publish_to_subscribers(subscribers, event)
+        if cancelled:
+            # The write landed and the event is delivered; only now
+            # propagate the cancellation that raced the write.
+            raise asyncio.CancelledError()
 
     async def get_session_model(self, session_id: str) -> dict[str, str] | None:
         async with self._lock:
@@ -1371,6 +1391,7 @@ class UIHub:
         normalized = self._normalize_status(status_state)
         event: dict[str, JSONValue] | None = None
         subscribers: list[_SubscriberState] = []
+        cancelled = False
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
@@ -1378,9 +1399,16 @@ class UIHub:
                 self._sessions[session_id] = state
             if state.status_state == normalized:
                 return
+            previous = (state.status_state, state.updated_at)
             state.status_state = normalized
             state.updated_at = _utc_iso_now()
-            await self._persist_session_locked(session_id)
+            try:
+                cancelled = await self._persist_session_locked(session_id)
+            except BaseException:
+                # Write refused: restore the stored status, publish
+                # nothing.
+                state.status_state, state.updated_at = previous
+                raise
             self._prune_sessions_locked(keep_session_id=session_id)
             payload = self._status_payload(session_id, normalized)
             subscribers = list(state.subscribers.values())
@@ -1389,6 +1417,10 @@ class UIHub:
         if event is None:
             return
         self._publish_to_subscribers(subscribers, event)
+        if cancelled:
+            # The write landed and the event is delivered; only now
+            # propagate the cancellation that raced the write.
+            raise asyncio.CancelledError()
 
     async def get_session_status_event(self, session_id: str) -> dict[str, JSONValue]:
         async with self._lock:
@@ -1469,6 +1501,7 @@ class UIHub:
         subscribers: list[_SubscriberState] = []
         reason: str | None = None
         succeeded = False
+        cancelled = False
         payload: dict[str, JSONValue] | None = None
         async with self._lock:
             state = self._sessions.get(session_id)
@@ -1517,11 +1550,28 @@ class UIHub:
                     normalized_mode = self._normalize_mode(next_mode)
                     normalized_plan = self._normalize_optional_object(running_plan)
                     normalized_task = self._normalize_optional_object(task_payload)
+                    previous = (
+                        state.mode,
+                        state.active_plan,
+                        state.active_task,
+                        state.updated_at,
+                    )
                     state.mode = normalized_mode
                     state.active_plan = normalized_plan
                     state.active_task = normalized_task
                     state.updated_at = _utc_iso_now()
-                    await self._persist_session_locked(session_id)
+                    try:
+                        cancelled = await self._persist_session_locked(session_id)
+                    except BaseException:
+                        # Write refused: restore the stored workflow
+                        # and publish nothing.
+                        (
+                            state.mode,
+                            state.active_plan,
+                            state.active_task,
+                            state.updated_at,
+                        ) = previous
+                        raise
                     self._prune_sessions_locked(keep_session_id=session_id)
                     payload = _workflow_payload(
                         session_id,
@@ -1548,6 +1598,10 @@ class UIHub:
                     )
         if event is not None:
             self._publish_to_subscribers(subscribers, event)
+        if cancelled:
+            # The write landed and the workflow event is recorded and
+            # delivered; only now propagate the cancellation.
+            raise asyncio.CancelledError()
         if payload is None:
             payload = _workflow_payload(
                 session_id,
@@ -1565,6 +1619,7 @@ class UIHub:
         expected_plan: dict[str, JSONValue],
         approved_plan: dict[str, JSONValue],
     ) -> dict[str, JSONValue] | None:
+        cancelled = False
         async with self._lock:
             previous = self._sessions.get(session_id)
             if (
@@ -1581,8 +1636,11 @@ class UIHub:
             )
             self._sessions[session_id] = next_state
             try:
-                await self._persist_session_locked(session_id)
-            except Exception:
+                cancelled = await self._persist_session_locked(session_id)
+            except BaseException:
+                # Write refused: restore the stored plan, publish
+                # nothing. A cancellation after a landed write does
+                # not reach here (it returns cancelled=True below).
                 self._sessions[session_id] = previous
                 raise
             payload: dict[str, JSONValue] = _workflow_payload(
@@ -1604,6 +1662,8 @@ class UIHub:
             self._publish_to_subscribers(subscribers, event)
         except Exception:  # noqa: BLE001
             logging.getLogger(__name__).exception("Committed plan approval delivery failed")
+        if cancelled:
+            raise asyncio.CancelledError()
         return payload
 
     async def edit_plan_if_current(
@@ -1630,6 +1690,7 @@ class UIHub:
         # clear_decision=False leaves the pending decision packet untouched:
         # the caller owns the decision lifecycle (decision/respond
         # transitions pending -> executing -> resolved/pending itself).
+        cancelled = False
         async with self._lock:
             previous = self._sessions.get(session_id)
             if previous is None:
@@ -1656,8 +1717,11 @@ class UIHub:
             )
             self._sessions[session_id] = next_state
             try:
-                await self._persist_session_locked(session_id)
-            except Exception:
+                cancelled = await self._persist_session_locked(session_id)
+            except BaseException:
+                # Write refused: restore the stored plan, publish
+                # nothing. A cancellation after a landed write does
+                # not reach here (it returns cancelled=True below).
                 self._sessions[session_id] = previous
                 raise
             self._prune_sessions_locked(keep_session_id=session_id)
@@ -1680,6 +1744,8 @@ class UIHub:
             self._publish_to_subscribers(subscribers, event)
         except Exception:  # noqa: BLE001
             logging.getLogger(__name__).exception("Committed plan edit delivery failed")
+        if cancelled:
+            raise asyncio.CancelledError()
         return payload, None
 
     async def claim_run_stop_generation(
@@ -1758,6 +1824,9 @@ class UIHub:
         run_stop_generation_id: str | None = None,
         claim_run_stop_generation: bool = False,
     ) -> tuple[dict[str, JSONValue], bool]:
+        cancelled = False
+        subscribers: list[_SubscriberState] = []
+        event: dict[str, JSONValue] | None = None
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
@@ -1833,15 +1902,10 @@ class UIHub:
                 auto_state_revision=state.auto_state_revision,
                 run_stop=state.run_stop,
             )
-            if not changed:
-                subscribers: list[_SubscriberState] = []
-                event: dict[str, JSONValue] | None = None
-            else:
+            if changed:
                 state.updated_at = _utc_iso_now()
                 try:
-                    cancelled = await self._persist_session_state_locked_uninterruptible(
-                        session_id, state
-                    )
+                    cancelled = await self._persist_session_locked(session_id)
                 except BaseException:
                     # A confirmed write refusal (the uninterruptible
                     # funnel re-raises the storage error, including
@@ -1858,19 +1922,22 @@ class UIHub:
                         state.updated_at,
                     ) = previous
                     raise
-                if cancelled:
-                    # Cancellation arrived while waiting, but the
-                    # write itself landed: memory and storage already
-                    # agree on the new fact, so it stays installed
-                    # and only the cancellation propagates.
-                    raise asyncio.CancelledError()
+                # Cancellation may have arrived while waiting, but
+                # the write itself landed: memory and storage already
+                # agree on the new fact, so it stays installed and
+                # the regular session.workflow event is still
+                # recorded and delivered below — an open tab must
+                # not keep the old fact until a resync while GET
+                # already serves the new one. Only then does the
+                # cancellation propagate.
                 self._prune_sessions_locked(keep_session_id=session_id)
                 subscribers = list(state.subscribers.values())
                 event = self._build_event("session.workflow", payload)
                 self._append_event_record_locked(state, event)
-        if subscribers:
-            if event is not None:
-                self._publish_to_subscribers(subscribers, event)
+        if subscribers and event is not None:
+            self._publish_to_subscribers(subscribers, event)
+        if cancelled:
+            raise asyncio.CancelledError()
         return payload, run_stop_applied
 
     async def append_message(
@@ -2100,10 +2167,16 @@ class UIHub:
     async def publish(self, session_id: str, event: dict[str, JSONValue]) -> None:
         subscribers: list[_SubscriberState] = []
         events: list[dict[str, JSONValue]] = []
+        cancelled = False
         async with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
                 return
+            previous_auto = (
+                state.auto_state,
+                state.auto_state_revision,
+                state.updated_at,
+            )
             publish_workflow = False
             if event.get("type") == "auto.progress":
                 # Snapshot endpoints derive mode_transitions from the
@@ -2146,8 +2219,6 @@ class UIHub:
                             )
                         payload["auto_state_revision"] = state.auto_state_revision
             hydrated = self._ensure_event_fields(event)
-            self._append_event_record_locked(state, hydrated)
-            events.append(hydrated)
             if publish_workflow:
                 # auto.progress alone does not carry mode_transitions,
                 # and a later set_session_workflow with the same
@@ -2156,9 +2227,24 @@ class UIHub:
                 # transitions. Publish the derived workflow pair with
                 # the progress that flipped the active flag (or
                 # recorded a terminal state), and persist the state
-                # it records.
+                # it records. Persist before recording either event:
+                # a refused write records/publishes nothing and rolls
+                # the auto_state back, while a cancellation after the
+                # landed write still records and delivers both
+                # events before propagating below.
                 state.updated_at = _utc_iso_now()
-                await self._persist_session_locked(session_id)
+                try:
+                    cancelled = await self._persist_session_locked(session_id)
+                except BaseException:
+                    (
+                        state.auto_state,
+                        state.auto_state_revision,
+                        state.updated_at,
+                    ) = previous_auto
+                    raise
+            self._append_event_record_locked(state, hydrated)
+            events.append(hydrated)
+            if publish_workflow:
                 workflow_event = self._build_event(
                     "session.workflow",
                     _workflow_payload(
@@ -2176,6 +2262,8 @@ class UIHub:
             subscribers = list(state.subscribers.values())
         for published in events:
             self._publish_to_subscribers(subscribers, published)
+        if cancelled:
+            raise asyncio.CancelledError()
 
     async def set_session_workflow_and_decision(
         self,
@@ -3025,21 +3113,24 @@ class UIHub:
             # Sync __init__ path: save directly, same as the async funnel.
             self._storage.save_session(self._build_persisted_session(session_id, state))
 
-    async def _persist_session_locked(self, session_id: str) -> None:
+    async def _persist_session_locked(self, session_id: str) -> bool:
         state = self._sessions.get(session_id)
         if state is None:
-            return
+            return False
         # Every ordinary write goes through the same cancellation-safe
         # path as the security commit and the import: the off-loop write
         # cannot be cancelled once started, and releasing the lock while
         # it is still in flight lets a newer write commit first and then
-        # be deleted by the stale delta save. Wait for the write, then
-        # propagate the cancellation. The caller already installed the
-        # in-memory state before persisting, so there is nothing to
-        # install here — only the lock must be held until the write lands.
-        cancelled = await self._persist_session_state_locked_uninterruptible(session_id, state)
-        if cancelled:
-            raise asyncio.CancelledError()
+        # be deleted by the stale delta save. Wait for the write to land
+        # and report whether cancellation raced it: the caller already
+        # installed the in-memory state before persisting, so there is
+        # nothing to install here — but a caller that publishes an event
+        # for the committed state must record and deliver it before
+        # propagating the cancellation, or subscribers keep the old
+        # state until a resync while GET already serves the new one.
+        # Callers without an event to publish raise CancelledError
+        # immediately on a True return.
+        return await self._persist_session_state_locked_uninterruptible(session_id, state)
 
     def _build_persisted_session(
         self,

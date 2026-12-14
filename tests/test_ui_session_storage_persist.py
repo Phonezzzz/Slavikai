@@ -534,3 +534,286 @@ def test_seq_never_leaks_into_wire_format_and_history_check_works(
         )
 
     asyncio.run(run())
+
+
+# --- Cancelled-after-write publication (E06 fix-pass 6) --------------------
+# A write that lands while the caller is being cancelled is committed:
+# the regular event must be recorded and delivered to subscribers
+# before the cancellation propagates, or an open tab keeps the old
+# state until a resync while GET already serves the new one. A refused
+# write is the opposite: roll back, publish nothing.
+
+
+def _gate_landed_save(store: SQLiteUISessionStorage):  # noqa: ANN202
+    entered = threading.Event()
+    release = threading.Event()
+    original_save = store.save_session
+
+    def slow_save(*args, **kwargs):  # type: ignore[no-untyped-def]
+        result = original_save(*args, **kwargs)  # the write lands first
+        entered.set()
+        release.wait(timeout=10)
+        return result
+
+    store.save_session = slow_save  # type: ignore[method-assign]
+    return entered, release, original_save
+
+
+async def _cancel_after_landed_write(coro, entered, release) -> None:  # noqa: ANN001
+    task = asyncio.create_task(coro)
+    assert await asyncio.to_thread(entered.wait, timeout=10)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def _draft_plan() -> dict:
+    return {
+        "plan_id": "p1",
+        "plan_hash": "h1",
+        "plan_revision": 1,
+        "status": "draft",
+        "title": "plan",
+    }
+
+
+def test_cancelled_plan_approval_delivers_workflow_event(tmp_path: Path) -> None:
+    store = SQLiteUISessionStorage(tmp_path / "sessions.db")
+    hub = UIHub(storage=store)
+
+    async def run() -> None:
+        draft = _draft_plan()
+        await hub.set_session_workflow("S", mode="plan", active_plan=draft)
+        queue = await hub.subscribe("S")
+        entered, release, _ = _gate_landed_save(store)
+        await _cancel_after_landed_write(
+            hub.approve_plan_if_current(
+                "S",
+                expected_plan=draft,
+                approved_plan={**draft, "status": "approved"},
+            ),
+            entered,
+            release,
+        )
+        event = queue.get_nowait()
+        assert event["type"] == "session.workflow"
+        assert event["payload"]["active_plan"]["status"] == "approved"
+        assert queue.empty()
+        workflow = await hub.get_session_workflow("S")
+        assert workflow["active_plan"]["status"] == "approved"
+        loaded = [item for item in store.load_sessions() if item.session_id == "S"]
+        assert loaded and loaded[0].active_plan["status"] == "approved"
+
+    asyncio.run(run())
+
+
+def test_cancelled_plan_edit_delivers_workflow_event(tmp_path: Path) -> None:
+    store = SQLiteUISessionStorage(tmp_path / "sessions.db")
+    hub = UIHub(storage=store)
+
+    async def run() -> None:
+        draft = _draft_plan()
+        await hub.set_session_workflow("S", mode="plan", active_plan=draft)
+        queue = await hub.subscribe("S")
+        entered, release, _ = _gate_landed_save(store)
+        await _cancel_after_landed_write(
+            hub.edit_plan_if_current(
+                "S",
+                expected_plan=draft,
+                updated_plan={**draft, "title": "edited"},
+            ),
+            entered,
+            release,
+        )
+        event = queue.get_nowait()
+        assert event["type"] == "session.workflow"
+        assert event["payload"]["active_plan"]["title"] == "edited"
+        assert queue.empty()
+        workflow = await hub.get_session_workflow("S")
+        assert workflow["active_plan"]["title"] == "edited"
+
+    asyncio.run(run())
+
+
+def test_cancelled_plan_start_delivers_workflow_event(tmp_path: Path) -> None:
+    store = SQLiteUISessionStorage(tmp_path / "sessions.db")
+    hub = UIHub(storage=store)
+
+    async def run() -> None:
+        approved = {**_draft_plan(), "status": "approved"}
+        await hub.set_session_workflow("S", mode="plan", active_plan=approved)
+        queue = await hub.subscribe("S")
+        entered, release, _ = _gate_landed_save(store)
+        await _cancel_after_landed_write(
+            hub.start_plan_task_if_possible(
+                "S",
+                expected_mode="plan",
+                expected_plan_id="p1",
+                expected_plan_hash="h1",
+                expected_plan_revision=1,
+                running_plan={**approved, "status": "running"},
+                task_payload={"task_id": "t1", "status": "running"},
+            ),
+            entered,
+            release,
+        )
+        event = queue.get_nowait()
+        assert event["type"] == "session.workflow"
+        assert event["payload"]["mode"] == "act"
+        assert event["payload"]["active_task"]["task_id"] == "t1"
+        assert queue.empty()
+        workflow = await hub.get_session_workflow("S")
+        assert workflow["mode"] == "act"
+        assert workflow["active_task"]["task_id"] == "t1"
+
+    asyncio.run(run())
+
+
+def test_cancelled_auto_progress_delivers_progress_and_workflow(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteUISessionStorage(tmp_path / "sessions.db")
+    hub = UIHub(storage=store)
+
+    async def run() -> None:
+        await hub.set_session_workflow("S", mode="auto")
+        queue = await hub.subscribe("S")
+        entered, release, _ = _gate_landed_save(store)
+        await _cancel_after_landed_write(
+            hub.publish(
+                "S",
+                {
+                    "type": "auto.progress",
+                    "payload": {
+                        "session_id": "S",
+                        "auto_state": {
+                            "run_id": "run-1",
+                            "status": "running",
+                            "goal": "goal",
+                            "started_at": "2026-12-13T00:00:00+00:00",
+                            "updated_at": "2026-12-13T00:01:00+00:00",
+                        },
+                    },
+                },
+            ),
+            entered,
+            release,
+        )
+        events = [queue.get_nowait() for _ in range(queue.qsize())]
+        assert [event["type"] for event in events] == [
+            "auto.progress",
+            "session.workflow",
+        ]
+        assert events[1]["payload"]["auto_state"]["status"] == "running"
+        workflow = await hub.get_session_workflow("S")
+        assert workflow["auto_state"]["status"] == "running"
+        assert workflow["auto_state_revision"] == 1
+
+    asyncio.run(run())
+
+
+def test_cancelled_model_and_status_deliver_events(tmp_path: Path) -> None:
+    store = SQLiteUISessionStorage(tmp_path / "sessions.db")
+    hub = UIHub(storage=store)
+
+    async def run() -> None:
+        await hub.set_session_workflow("S", mode="ask")
+        queue = await hub.subscribe("S")
+
+        entered, release, original_save = _gate_landed_save(store)
+        await _cancel_after_landed_write(
+            hub.set_session_model("S", "local", "model-1"), entered, release
+        )
+        store.save_session = original_save  # type: ignore[method-assign]
+        event = queue.get_nowait()
+        assert event["type"] == "session.model"
+        assert event["payload"]["selected_model"] == {
+            "provider": "local",
+            "model": "model-1",
+        }
+        assert await hub.get_session_model("S") == {
+            "provider": "local",
+            "model": "model-1",
+        }
+
+        entered, release, original_save = _gate_landed_save(store)
+        await _cancel_after_landed_write(hub.set_session_status("S", "busy"), entered, release)
+        store.save_session = original_save  # type: ignore[method-assign]
+        event = queue.get_nowait()
+        assert event["type"] == "status"
+        assert event["payload"]["state"] == "busy"
+        assert queue.empty()
+
+    asyncio.run(run())
+
+
+def test_refused_workflow_writes_publish_nothing_and_roll_back(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteUISessionStorage(tmp_path / "sessions.db")
+    hub = UIHub(storage=store)
+
+    async def run() -> None:
+        draft = _draft_plan()
+        approved = {**draft, "status": "approved"}
+        await hub.set_session_workflow("S-approve", mode="plan", active_plan=draft)
+        await hub.set_session_workflow("S-start", mode="plan", active_plan=approved)
+        await hub.set_session_workflow("S-auto", mode="auto")
+        queues = {
+            session_id: await hub.subscribe(session_id)
+            for session_id in ("S-approve", "S-start", "S-auto")
+        }
+
+        original_save = store.save_session
+
+        def failing_save(*args, **kwargs):  # type: ignore[no-untyped-def]
+            raise RuntimeError("sqlite write failed")
+
+        store.save_session = failing_save  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="sqlite write failed"):
+                await hub.approve_plan_if_current(
+                    "S-approve", expected_plan=draft, approved_plan=approved
+                )
+            with pytest.raises(RuntimeError, match="sqlite write failed"):
+                await hub.start_plan_task_if_possible(
+                    "S-start",
+                    expected_mode="plan",
+                    expected_plan_id="p1",
+                    expected_plan_hash="h1",
+                    expected_plan_revision=1,
+                    running_plan={**approved, "status": "running"},
+                    task_payload={"task_id": "t1", "status": "running"},
+                )
+            with pytest.raises(RuntimeError, match="sqlite write failed"):
+                await hub.publish(
+                    "S-auto",
+                    {
+                        "type": "auto.progress",
+                        "payload": {
+                            "session_id": "S-auto",
+                            "auto_state": {
+                                "run_id": "run-1",
+                                "status": "running",
+                                "goal": "goal",
+                                "started_at": "2026-12-13T00:00:00+00:00",
+                                "updated_at": "2026-12-13T00:01:00+00:00",
+                            },
+                        },
+                    },
+                )
+        finally:
+            store.save_session = original_save  # type: ignore[method-assign]
+
+        assert all(queue.empty() for queue in queues.values())
+        workflow = await hub.get_session_workflow("S-approve")
+        assert workflow["active_plan"]["status"] == "draft"
+        workflow = await hub.get_session_workflow("S-start")
+        assert workflow["mode"] == "plan"
+        assert workflow["active_task"] is None
+        workflow = await hub.get_session_workflow("S-auto")
+        assert workflow["auto_state"] is None
+        assert workflow["auto_state_revision"] == 0
+
+    asyncio.run(run())
