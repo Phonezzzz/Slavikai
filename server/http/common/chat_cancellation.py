@@ -116,6 +116,25 @@ class ChatCancellationRegistry:
             close_errors=tuple(close_errors),
         )
 
+    async def snapshot(self, session_id: str) -> dict[str, object] | None:
+        """Typed active-generation fact for resync snapshots.
+
+        ``{"stream_id": ..., "cancelling": bool}`` while a generation
+        is live, else None. Read under the registry lock together
+        with the ``finished`` check, so a generation that already
+        settled is never reported as active; ``cancelling`` is the
+        token state at snapshot time (a cancel was requested but the
+        generation has not finished yet).
+        """
+        async with self._lock:
+            generation = self._active.get(session_id)
+            if generation is None or generation.finished.is_set():
+                return None
+            return {
+                "stream_id": generation.stream_id,
+                "cancelling": generation.token.is_set(),
+            }
+
     async def is_active(self, session_id: str) -> bool:
         async with self._lock:
             generation = self._active.get(session_id)

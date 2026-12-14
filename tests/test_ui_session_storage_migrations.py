@@ -609,3 +609,45 @@ def test_run_stop_roundtrip_and_old_db_without_column(tmp_path: Path) -> None:
     assert len(healed) == 1
     assert healed[0].run_stop is None
     assert "run_stop_json" in _table_columns(path, "ui_sessions")
+
+
+def test_plan_cancel_roundtrip_and_old_db_without_column(tmp_path: Path) -> None:
+    # E06: the plan-cancel settlement persists with the workflow
+    # fields; a database written before the column existed loads it
+    # as None (additive healing), never as a settled stop.
+    from server.ui_session_storage import PersistedSession
+
+    plan_cancel = {
+        "attempted": True,
+        "settled": False,
+        "unconfirmed": True,
+        "plan_id": "plan-1",
+        "task_id": "task-1",
+        "reason_code": "settlement_timeout",
+    }
+    path = tmp_path / "sessions.db"
+    store = SQLiteUISessionStorage(path)
+    store.save_session(
+        PersistedSession(
+            session_id="s1",
+            created_at="2026-12-14T00:00:00",
+            updated_at="2026-12-14T00:00:00",
+            status="ok",
+            decision=None,
+            messages=[],
+            security_revision="a" * 32,
+            plan_cancel=plan_cancel,
+        )
+    )
+    loaded = SQLiteUISessionStorage(path).load_sessions()
+    assert len(loaded) == 1
+    assert loaded[0].plan_cancel == plan_cancel
+
+    # Simulate a pre-plan_cancel database: drop the column, keep version.
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE ui_sessions DROP COLUMN plan_cancel_json")
+        conn.commit()
+    healed = SQLiteUISessionStorage(path).load_sessions()
+    assert len(healed) == 1
+    assert healed[0].plan_cancel is None
+    assert "plan_cancel_json" in _table_columns(path, "ui_sessions")

@@ -19,6 +19,7 @@ import {
   parseMwvReport,
   parseChatCancelOutcome,
   classifyHostStop,
+  parseActiveGeneration,
   parseRunStopStreamId,
   UNCONFIRMED_HOST_STOP_MESSAGE,
   parseMessages,
@@ -65,6 +66,7 @@ export type SessionTransportResult = {
   pendingSessionId: string | null;
   chatStreamingState: ChatStreamState | null;
   hostStopWarning: string | null;
+  activeGeneration: { streamId: string; cancelling: boolean } | null;
   canvasMessages: CanvasMessage[];
   pendingCanvasMessage: CanvasMessage | null;
   streamingAssistantCanvasMessage: CanvasMessage | null;
@@ -321,6 +323,18 @@ export function useSessionTransport({
   // counter lets a resync snapshot that predates a local cancel
   // avoid resurrecting or erasing it.
   const [hostStopWarning, setHostStopWarning] = useState<string | null>(null);
+  // Server-reported live generation from the resync snapshot
+  // (active_generation): a tab that missed stream.start (reload,
+  // second tab) still knows which generation is active and whether
+  // its cancel is in flight, instead of inferring activity only
+  // from HTTP answers and stream events it happened to see.
+  const [activeGeneration, setActiveGeneration] = useState<
+    { streamId: string; cancelling: boolean } | null
+  >(null);
+  const activeGenerationRef = useRef<{ streamId: string; cancelling: boolean } | null>(null);
+  // Stream adopted as current from a snapshot (not from SSE): only
+  // that stream may be cleared by a later snapshot's explicit null.
+  const snapshotAdoptedStreamIdRef = useRef<string | null>(null);
   const hostStopWarningRef = useRef(false);
   const hostStopWarningStreamIdRef = useRef<string | null>(null);
   const hostStopVersionRef = useRef(0);
@@ -381,6 +395,65 @@ export function useSessionTransport({
       showHostStopWarning(parseRunStopStreamId(runStop));
     } else if (hostStop === 'settled') {
       clearHostStopWarning();
+    }
+  };
+  // Snapshot-carried active_generation (resync state): an
+  // active fact binds this tab to that stream -- observing it
+  // supersedes a host-stop warning owned by an older generation
+  // exactly like its stream.start would, and adopting it as the
+  // current stream keeps status/cancel bound to the snapshot's
+  // stream_id. Explicit null clears only snapshot-adopted state; an
+  // absent field (older server) or an unreadable fact claims
+  // nothing and leaves current knowledge untouched.
+  const applySnapshotActiveGeneration = (value: unknown) => {
+    const fact = parseActiveGeneration(value);
+    if (fact.kind === 'absent' || fact.kind === 'unknown') {
+      return;
+    }
+    if (fact.kind === 'none') {
+      activeGenerationRef.current = null;
+      setActiveGeneration(null);
+      if (snapshotAdoptedStreamIdRef.current !== null
+        && currentStreamIdRef.current === snapshotAdoptedStreamIdRef.current) {
+        currentStreamIdRef.current = null;
+        setChatStreamingState(null);
+      }
+      snapshotAdoptedStreamIdRef.current = null;
+      return;
+    }
+    const next = { streamId: fact.streamId, cancelling: fact.cancelling };
+    activeGenerationRef.current = next;
+    setActiveGeneration(next);
+    observeStreamId(fact.streamId);
+    if (currentStreamIdRef.current === null) {
+      currentStreamIdRef.current = fact.streamId;
+      snapshotAdoptedStreamIdRef.current = fact.streamId;
+      setChatStreamingState((prev) => (
+        prev && prev.streamId === fact.streamId
+          ? prev
+          : { streamId: fact.streamId, content: '' }
+      ));
+    }
+  };
+  const noteActiveGeneration = (streamId: string) => {
+    if (!streamId || activeGenerationRef.current?.streamId === streamId) {
+      return;
+    }
+    const next = { streamId, cancelling: false };
+    activeGenerationRef.current = next;
+    setActiveGeneration(next);
+    if (snapshotAdoptedStreamIdRef.current !== streamId) {
+      snapshotAdoptedStreamIdRef.current = null;
+    }
+  };
+  const clearActiveGeneration = (streamId: string | null) => {
+    if (streamId !== null && activeGenerationRef.current?.streamId !== streamId) {
+      return;
+    }
+    activeGenerationRef.current = null;
+    setActiveGeneration(null);
+    if (snapshotAdoptedStreamIdRef.current === streamId) {
+      snapshotAdoptedStreamIdRef.current = null;
     }
   };
   // Ownership counters for deferred completions. A cancel response may
@@ -559,6 +632,9 @@ export function useSessionTransport({
     setCancelling(false);
     localSendMaySupersedeHostStopWarningRef.current = false;
     clearHostStopWarning();
+    activeGenerationRef.current = null;
+    setActiveGeneration(null);
+    snapshotAdoptedStreamIdRef.current = null;
   };
 
   const applyLoadedConversation = (snapshot: {
@@ -924,6 +1000,7 @@ export function useSessionTransport({
           mode: (statePayload as { mode?: unknown }).mode,
           active_plan: (statePayload as { active_plan?: unknown }).active_plan,
           active_task: (statePayload as { active_task?: unknown }).active_task,
+          plan_cancel: (statePayload as { plan_cancel?: unknown }).plan_cancel,
           mode_transitions: transitionsUnsafe
             ? null
             : (statePayload as { mode_transitions?: unknown }).mode_transitions ?? null,
@@ -942,6 +1019,12 @@ export function useSessionTransport({
         // snapshot for the host-stop warning; the stale-workflow branch
         // above already skips snapshots overtaken by SSE workflow.
         if (capturedHostStopVersion === hostStopVersionRef.current) {
+          // Active generation first: observing a newer live stream
+          // supersedes the previous warning before the snapshot's
+          // run_stop fact is read against the adopted stream.
+          applySnapshotActiveGeneration(
+            (statePayload as { active_generation?: unknown }).active_generation,
+          );
           applyWorkflowRunStop((statePayload as { run_stop?: unknown }).run_stop);
         }
         onRuntimePayload(runtimePayload);
@@ -1029,6 +1112,7 @@ export function useSessionTransport({
           return;
         }
         observeStreamId(streamId);
+        noteActiveGeneration(streamId);
         if (currentStreamIdRef.current !== streamId) {
           replaceToolActivity([]);
         }
@@ -1046,6 +1130,7 @@ export function useSessionTransport({
           return;
         }
         observeStreamId(streamId);
+        noteActiveGeneration(streamId);
         currentStreamIdRef.current = streamId;
         setChatStreamingState((prev) => {
           if (!prev || prev.streamId !== streamId) {
@@ -1076,6 +1161,9 @@ export function useSessionTransport({
           setChatStreamingState(null);
           interruptRunningTools();
         }
+        if (closedStreamId) {
+          clearActiveGeneration(closedStreamId);
+        }
         return;
       }
       if (envelope.type === 'chat.tool.started' || envelope.type === 'chat.tool.completed') {
@@ -1089,6 +1177,7 @@ export function useSessionTransport({
           return;
         }
         observeStreamId(toolStreamId);
+        noteActiveGeneration(toolStreamId);
         if (toolStreamId && currentStreamIdRef.current !== toolStreamId) {
           interruptRunningTools();
           currentStreamIdRef.current = toolStreamId;
@@ -1169,6 +1258,10 @@ export function useSessionTransport({
           mode_transitions:
             payload.workflow && typeof payload.workflow === 'object'
               ? (payload.workflow as { mode_transitions?: unknown }).mode_transitions ?? null
+              : undefined,
+          plan_cancel:
+            payload.workflow && typeof payload.workflow === 'object'
+              ? (payload.workflow as { plan_cancel?: unknown }).plan_cancel
               : undefined,
         });
         return;
@@ -1512,6 +1605,7 @@ export function useSessionTransport({
       currentStreamIdRef.current = null;
       setChatStreamingState(null);
       interruptRunningTools();
+      clearActiveGeneration(settledStreamId);
       setSending(false);
       // The generation is settled; the host processes are a separate
       // fact. An unconfirmed/unknown host stop stays visible instead
@@ -1575,6 +1669,7 @@ export function useSessionTransport({
     pendingSessionId,
     chatStreamingState,
     hostStopWarning,
+    activeGeneration,
     canvasMessages,
     pendingCanvasMessage,
     streamingAssistantCanvasMessage,

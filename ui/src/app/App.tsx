@@ -650,6 +650,7 @@ export default function App() {
               key={runtime.selectedConversation}
               mode={runtime.sessionMode} plan={runtime.activePlan} task={runtime.activeTask}
               modeTransitions={runtime.modeTransitions}
+              planCancel={runtime.planCancel}
               busy={runtime.modeBusy || runtime.decisionBusy || transport.sending || transport.cancelling}
               cancelling={runtime.planCancelling}
               blocked={runtime.pendingDecision?.status === 'unknown' || runtime.pendingDecision?.unreadable === true

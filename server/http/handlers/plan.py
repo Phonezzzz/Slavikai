@@ -222,6 +222,7 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
             "active_plan": _normalize_plan_payload(updated.get("active_plan")),
             "active_task": _normalize_task_payload(updated.get("active_task")),
             "audit_usage": usage,
+            "plan_cancel": updated.get("plan_cancel"),
             "mode_transitions": _mode_transitions_payload(updated),
         }
     )
@@ -298,6 +299,7 @@ async def handle_ui_plan_approve(request: web.Request) -> web.Response:
             "mode": _normalize_mode_value(updated.get("mode"), default="plan"),
             "active_plan": _normalize_plan_payload(updated.get("active_plan")),
             "active_task": _normalize_task_payload(updated.get("active_task")),
+            "plan_cancel": updated.get("plan_cancel"),
             "mode_transitions": _mode_transitions_payload(updated),
         }
     )
@@ -798,6 +800,7 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         "mode": _normalize_mode_value(updated_workflow.get("mode"), default="act"),
         "active_plan": _normalize_plan_payload(updated_workflow.get("active_plan")),
         "active_task": _normalize_task_payload(updated_workflow.get("active_task")),
+        "plan_cancel": updated_workflow.get("plan_cancel"),
         "mode_transitions": _mode_transitions_payload(updated_workflow),
     }
     await idempotency_store.complete(
@@ -813,93 +816,281 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
     return response
 
 
+# Bounded settlement wait for a delivered plan-cancel signal: the same
+# 10 s the chat cancel waits for its generation's ``finished`` event
+# (and the registries' shutdown waits). A plan step that ignores the
+# token longer than that is reported unconfirmed, never cancelled.
+PLAN_CANCEL_SETTLEMENT_TIMEOUT_SECONDS = 10.0
+
+_PLAN_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+
+
+def _plan_cancel_fact(
+    *,
+    settled: bool,
+    plan_id: str | None,
+    task_id: str | None,
+    reason_code: str | None,
+) -> dict[str, JSONValue]:
+    """Typed plan-cancel settlement fact (workflow state).
+
+    ``attempted`` is always True for a recorded fact: the user asked
+    for the stop. ``settled`` is True only with evidence -- the
+    runner published a terminal state, the paused checkpoint was
+    discarded under the agent lock, or no execution existed to settle
+    (draft/approved). Otherwise ``unconfirmed`` is True and the
+    plan/task keep their running status.
+    """
+    return {
+        "attempted": True,
+        "settled": settled,
+        "unconfirmed": not settled,
+        "plan_id": plan_id,
+        "task_id": task_id,
+        "reason_code": reason_code,
+    }
+
+
+def _plan_cancel_response(
+    *,
+    session_id: str,
+    workflow: dict[str, JSONValue],
+    cancelled: bool,
+) -> web.Response:
+    response = json_response(
+        {
+            "ok": True,
+            "session_id": session_id,
+            "cancelled": cancelled,
+            "mode": _normalize_mode_value(workflow.get("mode"), default="ask"),
+            "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
+            "active_task": _normalize_task_payload(workflow.get("active_task")),
+            "plan_cancel": workflow.get("plan_cancel"),
+            "mode_transitions": _mode_transitions_payload(workflow),
+        }
+    )
+    response.headers[UI_SESSION_HEADER] = session_id
+    return response
+
+
 async def handle_ui_plan_cancel(request: web.Request) -> web.Response:
+    """Cancel the current plan, claiming only proven settlement.
+
+    Transition table (plan/task status x signal outcome):
+
+    - terminal plan: idempotent; workflow and any recorded fact are
+      returned untouched, nothing is invented or overwritten.
+    - draft/approved (no running task): a pure workflow transition;
+      no execution exists to settle, so cancelled is written with a
+      settled fact (reason ``not_running``) and decision/checkpoint
+      cleanup in the same commit.
+    - running, signal delivered, execution finishes and the workflow
+      shows the runner's terminal state: settled fact; the terminal
+      status is the runner's own publication, never rewritten here.
+    - running, signal delivered but no settlement within the bounded
+      timeout: unconfirmed fact (``settlement_timeout``); plan/task
+      stay running, decision/checkpoint are untouched, cancel can be
+      repeated. A later terminal publication settles the fact.
+    - running, signal not delivered because the execution is paused
+      in ``waiting_approval`` (finished, checkpoint held): discarding
+      the checkpoint/decision under the agent lock is the settlement;
+      cancelled is written with a settled fact
+      (``execution_paused``).
+    - running, signal not delivered for any other reason (no
+      execution registered, or another task is executing):
+      unconfirmed fact (``execution_not_active`` /
+      ``execution_mismatch``); plan/task stay running and
+      decision/checkpoint are untouched.
+    - running, execution finishes but the workflow still shows a
+      non-terminal, non-paused task: unconfirmed fact
+      (``execution_finished_without_terminal``); cancelled is not
+      invented over an unproven outcome.
+
+    The fact is recorded as workflow state (session.workflow SSE,
+    /ui/api/state, /ui/api/status, persisted additively), guarded by
+    the plan/task ids it names: a settlement that arrives after a
+    new plan/execute is this response's answer only.
+    """
     hub: UIHub = request.app["ui_hub"]
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
     if session_error is not None:
         return session_error
     if session_id is None:
         return _session_not_found_response()
+    registry: PlanCancellationRegistry = request.app["plan_cancellation_registry"]
+    scope = _agent_scope(request, session_id)
     snapshot = await hub.get_session_workflow(session_id)
     requested_plan = _normalize_plan_payload(snapshot.get("active_plan"))
     requested_plan_id = requested_plan.get("plan_id") if requested_plan is not None else None
     requested_task = _normalize_task_payload(snapshot.get("active_task"))
     requested_task_id = requested_task.get("task_id") if requested_task is not None else None
-    registry: PlanCancellationRegistry = request.app["plan_cancellation_registry"]
-    if isinstance(requested_task_id, str):
-        registry.request_cancel(_agent_scope(request, session_id), requested_task_id)
-    async with _agent_lock_for_request(request, session_id):
-        workflow = await hub.get_session_workflow(session_id)
-        plan = _normalize_plan_payload(workflow.get("active_plan"))
-        task = _normalize_task_payload(workflow.get("active_task"))
-        if (
-            plan is None
-            or plan.get("plan_id") != requested_plan_id
-            or plan.get("status") in {"completed", "failed", "cancelled"}
-            or (task is None and requested_task_id is not None)
-            or (
-                task is not None
-                and (task.get("task_id") != requested_task_id or task.get("status") != "running")
-            )
-        ):
-            response = json_response(
-                {
-                    "ok": True,
-                    "session_id": session_id,
-                    "mode": _normalize_mode_value(workflow.get("mode"), default="ask"),
-                    "active_plan": plan,
-                    "active_task": task,
-                    "mode_transitions": _mode_transitions_payload(workflow),
-                }
-            )
-            response.headers[UI_SESSION_HEADER] = session_id
-            return response
-        decision = await hub.get_session_decision(session_id)
-        execution = task.get("execution") if task is not None else None
-        checkpoint_id = execution.get("checkpoint_id") if isinstance(execution, dict) else None
-        next_decision = decision
-        if isinstance(decision, dict):
-            context = decision.get("context")
-            if (
-                isinstance(context, dict)
-                and context.get("source_endpoint") == "plan.execute_runner"
-            ):
-                next_decision = None
-        if plan is not None:
-            plan = _plan_with_status(plan, status="cancelled")
-        if task is not None:
-            task = _task_with_status(task, status="cancelled", current_step_id=None)
-        expected_id = decision.get("id") if decision is not None else None
-        expected_status = decision.get("status") if decision is not None else None
-        committed = await hub.set_session_workflow_and_decision(
-            session_id,
-            mode=_normalize_mode_value(workflow.get("mode"), default="ask"),
-            active_plan=plan,
-            active_task=task,
-            decision=next_decision,
-            expected_decision_id=expected_id if isinstance(expected_id, str) else None,
-            expected_decision_status=expected_status if isinstance(expected_status, str) else None,
+    if not isinstance(requested_plan_id, str) or requested_plan is None:
+        return _plan_cancel_response(session_id=session_id, workflow=snapshot, cancelled=False)
+    if requested_plan.get("status") in _PLAN_TERMINAL_STATUSES:
+        return _plan_cancel_response(
+            session_id=session_id,
+            workflow=snapshot,
+            cancelled=requested_plan.get("status") == "cancelled",
         )
-        if not committed:
-            return error_response(
-                status=409,
-                message="Состояние decision изменилось, повторите отмену.",
-                error_type="invalid_request_error",
-                code="plan_state_conflict",
-            )
-        if isinstance(checkpoint_id, str):
-            # Пауза canonical loop (E01-T06) хранится отдельно от MWV.
-            get_plan_loop_checkpoints(request.app).take(checkpoint_id)
-    updated = await hub.get_session_workflow(session_id)
-    response = json_response(
-        {
-            "ok": True,
-            "session_id": session_id,
-            "mode": _normalize_mode_value(updated.get("mode"), default="ask"),
-            "active_plan": _normalize_plan_payload(updated.get("active_plan")),
-            "active_task": _normalize_task_payload(updated.get("active_task")),
-            "mode_transitions": _mode_transitions_payload(updated),
-        }
+    task_id = requested_task_id if isinstance(requested_task_id, str) else None
+    running = requested_plan.get("status") == "running" or (
+        requested_task is not None and requested_task.get("status") == "running"
     )
-    response.headers[UI_SESSION_HEADER] = session_id
-    return response
+
+    async def record_unconfirmed(reason_code: str) -> web.Response:
+        fact = _plan_cancel_fact(
+            settled=False,
+            plan_id=requested_plan_id,
+            task_id=task_id,
+            reason_code=reason_code,
+        )
+        await hub.record_plan_cancel(session_id, plan_cancel=fact)
+        updated = await hub.get_session_workflow(session_id)
+        return _plan_cancel_response(session_id=session_id, workflow=updated, cancelled=False)
+
+    async def settle_under_agent_lock(*, signal_delivered: bool) -> web.Response | str:
+        """Re-read under the agent lock and settle if evidence allows.
+
+        Returns a response, or the string ``"retry"`` when a matching
+        execution registered while waiting for the lock and the
+        caller must signal/wait for it instead of touching the
+        checkpoint/decision.
+        """
+        lock = _agent_lock_for_request(request, session_id)
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=PLAN_CANCEL_SETTLEMENT_TIMEOUT_SECONDS)
+        except TimeoutError:
+            return await record_unconfirmed("settlement_timeout")
+        try:
+            workflow = await hub.get_session_workflow(session_id)
+            plan = _normalize_plan_payload(workflow.get("active_plan"))
+            task = _normalize_task_payload(workflow.get("active_task"))
+            if plan is None or plan.get("plan_id") != requested_plan_id:
+                # A new plan superseded this cancel; its workflow is
+                # the answer, the old settlement is not recorded.
+                return _plan_cancel_response(
+                    session_id=session_id, workflow=workflow, cancelled=False
+                )
+            if task_id is not None and (task is None or task.get("task_id") != task_id):
+                return _plan_cancel_response(
+                    session_id=session_id, workflow=workflow, cancelled=False
+                )
+            if plan.get("status") in _PLAN_TERMINAL_STATUSES or (
+                task is not None and task.get("status") in _PLAN_TERMINAL_STATUSES
+            ):
+                # The runner published the terminal state itself:
+                # that publication is the settlement evidence. The
+                # status is never rewritten here.
+                if running:
+                    fact = _plan_cancel_fact(
+                        settled=True,
+                        plan_id=requested_plan_id,
+                        task_id=task_id,
+                        reason_code=None,
+                    )
+                    await hub.record_plan_cancel(session_id, plan_cancel=fact)
+                    workflow = await hub.get_session_workflow(session_id)
+                return _plan_cancel_response(
+                    session_id=session_id,
+                    workflow=workflow,
+                    cancelled=plan.get("status") == "cancelled",
+                )
+            execution = task.get("execution") if task is not None else None
+            paused = isinstance(execution, dict) and execution.get("status") == "waiting_approval"
+            if running and not paused:
+                if signal_delivered:
+                    return await record_unconfirmed("execution_finished_without_terminal")
+                active_task_id = registry.active_task_id(scope)
+                if active_task_id is not None and active_task_id != task_id:
+                    return await record_unconfirmed("execution_mismatch")
+                return await record_unconfirmed("execution_not_active")
+            if running and paused and task_id is not None:
+                if registry.execution_for(scope, task_id) is not None:
+                    # A resume registered while this cancel waited
+                    # for the lock: signal and wait for that
+                    # execution; do not discard its checkpoint.
+                    return "retry"
+            # Settled by construction: draft/approved has no
+            # execution to settle, and a paused execution is settled
+            # by discarding its checkpoint/decision under this lock
+            # (no runner can resume it concurrently).
+            decision = await hub.get_session_decision(session_id)
+            checkpoint_id = execution.get("checkpoint_id") if isinstance(execution, dict) else None
+            next_decision = decision
+            if isinstance(decision, dict):
+                context = decision.get("context")
+                if (
+                    isinstance(context, dict)
+                    and context.get("source_endpoint") == "plan.execute_runner"
+                ):
+                    next_decision = None
+            cancelled_plan = _plan_with_status(plan, status="cancelled")
+            cancelled_task = (
+                _task_with_status(task, status="cancelled", current_step_id=None)
+                if task is not None
+                else None
+            )
+            expected_id = decision.get("id") if decision is not None else None
+            expected_status = decision.get("status") if decision is not None else None
+            committed = await hub.set_session_workflow_and_decision(
+                session_id,
+                mode=_normalize_mode_value(workflow.get("mode"), default="ask"),
+                active_plan=cancelled_plan,
+                active_task=cancelled_task,
+                decision=next_decision,
+                expected_decision_id=expected_id if isinstance(expected_id, str) else None,
+                expected_decision_status=(
+                    expected_status if isinstance(expected_status, str) else None
+                ),
+                plan_cancel=_plan_cancel_fact(
+                    settled=True,
+                    plan_id=requested_plan_id,
+                    task_id=task_id,
+                    reason_code="execution_paused" if running else "not_running",
+                ),
+            )
+            if not committed:
+                return error_response(
+                    status=409,
+                    message="Состояние decision изменилось, повторите отмену.",
+                    error_type="invalid_request_error",
+                    code="plan_state_conflict",
+                )
+            if isinstance(checkpoint_id, str):
+                # Пауза canonical loop (E01-T06) хранится отдельно от MWV.
+                get_plan_loop_checkpoints(request.app).take(checkpoint_id)
+            updated = await hub.get_session_workflow(session_id)
+            return _plan_cancel_response(session_id=session_id, workflow=updated, cancelled=True)
+        finally:
+            lock.release()
+
+    if not running:
+        result = await settle_under_agent_lock(signal_delivered=False)
+        assert isinstance(result, web.Response)
+        return result
+    if task_id is None:
+        # Plan claims running but no task exists to signal or settle.
+        return await record_unconfirmed("execution_not_active")
+    for _attempt in range(3):
+        execution = registry.execution_for(scope, task_id)
+        delivered = registry.request_cancel(scope, task_id)
+        if delivered and execution is not None:
+            try:
+                await asyncio.wait_for(
+                    execution.finished.wait(),
+                    timeout=PLAN_CANCEL_SETTLEMENT_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                return await record_unconfirmed("settlement_timeout")
+            result = await settle_under_agent_lock(signal_delivered=True)
+        elif delivered:
+            # Signal claimed delivered but no execution handle to
+            # wait on: settlement cannot be proven.
+            return await record_unconfirmed("execution_not_active")
+        else:
+            result = await settle_under_agent_lock(signal_delivered=False)
+        if isinstance(result, web.Response):
+            return result
+        # "retry": a matching execution registered meanwhile; loop
+        # signals it and waits for its settlement.
+    return await record_unconfirmed("settlement_timeout")

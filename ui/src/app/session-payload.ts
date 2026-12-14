@@ -151,6 +151,106 @@ export const parseRunStopStreamId = (runStop: unknown): string | null => {
   return typeof streamId === 'string' && streamId.trim() ? streamId.trim() : null;
 };
 
+export type PlanCancelState =
+  | 'settled'
+  | 'unconfirmed'
+  | 'not_attempted'
+  | 'unknown';
+
+export type PlanCancelFact = {
+  state: PlanCancelState;
+  planId: string | null;
+  taskId: string | null;
+  reasonCode: string | null;
+};
+
+export const UNCONFIRMED_PLAN_CANCEL_MESSAGE =
+  'Остановка плана не подтверждена: выполнение может ещё продолжаться.';
+
+// Fail-closed reading of the server's typed plan-cancel settlement
+// (plan_cancel). Absent/null means no fact (older server, or a new
+// plan/task superseded it) and parses to null; a present but
+// unreadable fact is unknown, never settled. Only settled:true +
+// unconfirmed:false is a confirmed stop; unconfirmed:true keeps the
+// plan running and must stay visible. The fact names its plan/task
+// so the panel can bind the warning to the execution it belongs to.
+export const parsePlanCancel = (planCancel: unknown): PlanCancelFact | null => {
+  if (planCancel === undefined || planCancel === null) {
+    return null;
+  }
+  const unknown: PlanCancelFact = {
+    state: 'unknown', planId: null, taskId: null, reasonCode: null,
+  };
+  if (typeof planCancel !== 'object' || Array.isArray(planCancel)) {
+    return unknown;
+  }
+  const body = planCancel as {
+    attempted?: unknown;
+    settled?: unknown;
+    unconfirmed?: unknown;
+    plan_id?: unknown;
+    task_id?: unknown;
+    reason_code?: unknown;
+  };
+  const text = (value: unknown): string | null => (
+    typeof value === 'string' && value.trim() ? value.trim() : null
+  );
+  const fact: PlanCancelFact = {
+    state: 'unknown',
+    planId: text(body.plan_id),
+    taskId: text(body.task_id),
+    reasonCode: text(body.reason_code),
+  };
+  if (typeof body.attempted !== 'boolean'
+    || typeof body.settled !== 'boolean'
+    || typeof body.unconfirmed !== 'boolean') {
+    return fact;
+  }
+  if (body.unconfirmed) {
+    fact.state = body.attempted && !body.settled ? 'unconfirmed' : 'unknown';
+    return fact;
+  }
+  if (body.settled) {
+    fact.state = 'settled';
+    return fact;
+  }
+  fact.state = body.attempted ? 'unknown' : 'not_attempted';
+  return fact;
+};
+
+export type ActiveGenerationFact =
+  | { kind: 'active'; streamId: string; cancelling: boolean }
+  | { kind: 'none' }
+  | { kind: 'unknown' }
+  | { kind: 'absent' };
+
+// Fail-closed reading of the resync snapshot's active_generation.
+// Absent means the payload carries no fact at all (older server) and
+// claims nothing; explicit null is the server saying no generation
+// is live; a present but unreadable fact is unknown and must not be
+// turned into either an invented generation or a confirmed idle.
+export const parseActiveGeneration = (value: unknown): ActiveGenerationFact => {
+  if (value === undefined) {
+    return { kind: 'absent' };
+  }
+  if (value === null) {
+    return { kind: 'none' };
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    return { kind: 'unknown' };
+  }
+  const body = value as { stream_id?: unknown; cancelling?: unknown };
+  if (typeof body.stream_id !== 'string' || !body.stream_id.trim()
+    || typeof body.cancelling !== 'boolean') {
+    return { kind: 'unknown' };
+  }
+  return {
+    kind: 'active',
+    streamId: body.stream_id.trim(),
+    cancelling: body.cancelling,
+  };
+};
+
 export type ChatCancelOutcome =
   | {
     kind: 'confirmed'; sessionId: string | null;

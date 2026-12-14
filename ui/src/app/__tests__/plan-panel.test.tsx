@@ -1,7 +1,10 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { PlanPanel } from '../components/plan-panel';
-import { parseModeTransitions, parsePlanEnvelope, parseTaskExecution } from '../session-payload';
+import {
+  parseModeTransitions, parsePlanCancel, parsePlanEnvelope, parseTaskExecution,
+  UNCONFIRMED_PLAN_CANCEL_MESSAGE,
+} from '../session-payload';
 import { SESSION_MODE_VALUES } from '../types';
 
 afterEach(cleanup);
@@ -61,4 +64,37 @@ it('does not execute from a stale transitions snapshot after a mode change elsew
   expect(button.disabled).toBe(true);
   fireEvent.click(button);
   expect(p.onExecute).not.toHaveBeenCalled();
+});
+
+it('shows the unconfirmed plan-stop warning separately and keeps cancel available', () => {
+  const p = props();
+  const task = parseTaskExecution({ task_id: 'T', plan_id: 'P', plan_hash: 'H', status: 'running', current_step_id: 'S', started_at: '', updated_at: '' });
+  const unconfirmed = parsePlanCancel({
+    attempted: true, settled: false, unconfirmed: true,
+    plan_id: 'P', task_id: 'T', reason_code: 'settlement_timeout',
+  });
+  const { rerender } = render(<PlanPanel {...p} mode="act" plan={{ ...plan, status: 'running' }} task={task} planCancel={unconfirmed} />);
+  expect(screen.getByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeTruthy();
+  // The plan is still running and cancel can be repeated.
+  const button = screen.getByRole('button', { name: 'Остановить план' }) as HTMLButtonElement;
+  expect(button.disabled).toBe(false);
+  fireEvent.click(button);
+  expect(p.onCancel).toHaveBeenCalledTimes(1);
+  // A settled fact shows no warning.
+  const settled = parsePlanCancel({
+    attempted: true, settled: true, unconfirmed: false,
+    plan_id: 'P', task_id: 'T', reason_code: null,
+  });
+  rerender(<PlanPanel {...p} mode="act" plan={{ ...plan, status: 'running' }} task={task} planCancel={settled} />);
+  expect(screen.queryByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeNull();
+  // A fact for a superseded plan/task claims nothing here.
+  const stale = parsePlanCancel({
+    attempted: true, settled: false, unconfirmed: true,
+    plan_id: 'OTHER', task_id: 'OTHER', reason_code: 'settlement_timeout',
+  });
+  rerender(<PlanPanel {...p} mode="act" plan={{ ...plan, status: 'running' }} task={task} planCancel={stale} />);
+  expect(screen.queryByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeNull();
+  // An unreadable fact stays visible while work runs (fail-closed).
+  rerender(<PlanPanel {...p} mode="act" plan={{ ...plan, status: 'running' }} task={task} planCancel={parsePlanCancel('garbage')} />);
+  expect(screen.getByText(UNCONFIRMED_PLAN_CANCEL_MESSAGE)).toBeTruthy();
 });

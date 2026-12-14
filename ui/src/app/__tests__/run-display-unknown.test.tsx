@@ -11,8 +11,10 @@ import {
   classifyHostStop,
   formatUpdatedAtLabel,
   parseAutoState,
+  parseActiveGeneration,
   parseChatCancelOutcome,
   parseModeTransitions,
+  parsePlanCancel,
   parseRunStopStreamId,
   parsePlanEnvelope,
   parseSessionMode,
@@ -147,6 +149,45 @@ describe('honest unknown parsers (E06)', () => {
     expect(parseRunStopStreamId({ stream_id: 42 })).toBeNull();
     expect(parseRunStopStreamId(null)).toBeNull();
     expect(parseRunStopStreamId('s1')).toBeNull();
+  });
+
+  it('classifies the plan-cancel settlement fail-closed', () => {
+    expect(parsePlanCancel(undefined)).toBeNull();
+    expect(parsePlanCancel(null)).toBeNull();
+    expect(parsePlanCancel({
+      attempted: true, settled: false, unconfirmed: true,
+      plan_id: 'P', task_id: 'T', reason_code: 'settlement_timeout',
+    })).toEqual({
+      state: 'unconfirmed', planId: 'P', taskId: 'T',
+      reasonCode: 'settlement_timeout',
+    });
+    expect(parsePlanCancel({
+      attempted: true, settled: true, unconfirmed: false,
+      plan_id: 'P', task_id: null, reason_code: 'not_running',
+    })?.state).toBe('settled');
+    expect(parsePlanCancel({
+      attempted: false, settled: false, unconfirmed: false,
+    })?.state).toBe('not_attempted');
+    // Present but unreadable/contradictory: unknown, never settled.
+    expect(parsePlanCancel('cancelled')?.state).toBe('unknown');
+    expect(parsePlanCancel({})?.state).toBe('unknown');
+    expect(parsePlanCancel({ attempted: 'yes', settled: true, unconfirmed: false })?.state)
+      .toBe('unknown');
+    expect(parsePlanCancel({ attempted: true, settled: true, unconfirmed: true })?.state)
+      .toBe('unknown');
+    expect(parsePlanCancel({ attempted: true, settled: false, unconfirmed: false })?.state)
+      .toBe('unknown');
+  });
+
+  it('parses active_generation fail-closed', () => {
+    expect(parseActiveGeneration(undefined)).toEqual({ kind: 'absent' });
+    expect(parseActiveGeneration(null)).toEqual({ kind: 'none' });
+    expect(parseActiveGeneration({ stream_id: 's1', cancelling: true }))
+      .toEqual({ kind: 'active', streamId: 's1', cancelling: true });
+    expect(parseActiveGeneration({ stream_id: 's1' })).toEqual({ kind: 'unknown' });
+    expect(parseActiveGeneration({ stream_id: '', cancelling: false }))
+      .toEqual({ kind: 'unknown' });
+    expect(parseActiveGeneration('s1')).toEqual({ kind: 'unknown' });
   });
 
   it('formats freshness from updated_at and invents nothing for bad input', () => {
@@ -551,6 +592,52 @@ describe('unconfirmed host stop display (E06)', () => {
     emitEvent('session.resync_required', {});
     await waitFor(() => expect(hook.result.current.hostStopWarning)
       .toBe(UNCONFIRMED_HOST_STOP_MESSAGE));
+    vi.unstubAllGlobals();
+  });
+
+  it('resync active_generation restores the live generation and binds the warning', async () => {
+    let statePayload: Record<string, unknown> = {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, pending_decision: null,
+      active_generation: { stream_id: 's2', cancelling: true },
+      run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+    };
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/state') {
+        return Promise.resolve(jsonResponse(statePayload));
+      }
+      if (/^\/ui\/api\/sessions\//.test(url)) {
+        return Promise.resolve(jsonResponse({ session: { messages: [] } }));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    // Warning restored for the stopped generation s1...
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    expect(hook.result.current.activeGeneration).toBeNull();
+    // ...the resync snapshot reports a newer live generation s2: the
+    // tab adopts it and the s1 warning is superseded, even though the
+    // same snapshot still carries the s1 run_stop fact.
+    emitEvent('session.resync_required', {});
+    await waitFor(() => expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's2', cancelling: true }));
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    expect(hook.result.current.chatStreamingState?.streamId).toBe('s2');
+    // An unreadable active_generation claims nothing.
+    statePayload = { ...statePayload, active_generation: { stream_id: 42 } };
+    emitEvent('session.resync_required', {});
+    await act(async () => { await Promise.resolve(); });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's2', cancelling: true });
+    // Explicit null: no live generation; the adopted stream clears.
+    statePayload = { ...statePayload, active_generation: null, run_stop: null };
+    emitEvent('session.resync_required', {});
+    await waitFor(() => expect(hook.result.current.activeGeneration).toBeNull());
+    expect(hook.result.current.chatStreamingState).toBeNull();
     vi.unstubAllGlobals();
   });
 

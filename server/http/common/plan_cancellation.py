@@ -42,6 +42,28 @@ class PlanCancellationRegistry:
     def is_active(self, scope: AgentScope) -> bool:
         return scope in self._active
 
+    def execution_for(self, scope: AgentScope, task_id: str) -> PlanExecution | None:
+        """The live execution for exactly this task, or None.
+
+        The cancel handler waits on this execution's ``finished``
+        event as settlement evidence; a different task's execution is
+        never returned, so its settlement cannot confirm this cancel.
+        """
+        execution = self._active.get(scope)
+        if execution is None or execution.task_id != task_id:
+            return None
+        return execution
+
+    def active_task_id(self, scope: AgentScope) -> str | None:
+        """Task id of the live execution in this scope, if any.
+
+        Lets the cancel handler distinguish "no execution at all"
+        from "another task is executing" (mismatch) without touching
+        the other execution's token.
+        """
+        execution = self._active.get(scope)
+        return execution.task_id if execution is not None else None
+
     def request_cancel(self, scope: AgentScope, task_id: str) -> bool:
         execution = self._active.get(scope)
         if execution is None or execution.task_id != task_id:

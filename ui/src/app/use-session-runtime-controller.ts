@@ -2,7 +2,7 @@ import { useBrowserSubject } from './browser-subject';
 import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 
 import { RootReconcileGuard, shouldAbandonInitialLoadOnError } from './root-reconcile';
-import type { ComposerUiSettings } from './session-payload';
+import type { ComposerUiSettings, PlanCancelFact } from './session-payload';
 import {
   extractErrorMessage,
   extractSessionIdFromPayload,
@@ -10,6 +10,7 @@ import {
   parseDecisionResumeWorkspaceRoot,
   parseMessages,
   parseModeTransitions,
+  parsePlanCancel,
   parsePlanEnvelope,
   parseSelectedModel,
   parseSessionArtifacts,
@@ -53,6 +54,7 @@ type WorkflowSnapshot = {
   activeTask: TaskExecutionState | null;
   autoState?: AutoState | null;
   modeTransitions: ModeTransitionsContract | null;
+  planCancel?: PlanCancelFact | null;
 };
 
 type WorkflowField = keyof WorkflowSnapshot | 'decision';
@@ -76,6 +78,7 @@ export type SessionRuntimeControllerResult = {
   activePlan: PlanEnvelope | null;
   activeTask: TaskExecutionState | null;
   autoState: AutoState | null;
+  planCancel: PlanCancelFact | null;
   modeTransitions: ModeTransitionsContract | null;
   pendingDecision: UiDecision | null;
   decisionBusy: boolean;
@@ -112,6 +115,14 @@ const isModelAvailable = (model: SelectedModel, providers: ProviderModels[]) =>
 const parseProvidedAutoState = (payload: unknown): Pick<WorkflowSnapshot, 'autoState'> => {
   const body = payload as { auto_state?: unknown };
   return body.auto_state === undefined ? {} : { autoState: parseAutoState(body.auto_state) };
+};
+
+// Absent plan_cancel (older payload) claims nothing and keeps the
+// current fact; an explicit null is the server's reset (new
+// plan/task) and clears it.
+const parseProvidedPlanCancel = (payload: unknown): Pick<WorkflowSnapshot, 'planCancel'> => {
+  const body = payload as { plan_cancel?: unknown };
+  return body.plan_cancel === undefined ? {} : { planCancel: parsePlanCancel(body.plan_cancel) };
 };
 
 const setSessionModelRemote = async (
@@ -161,6 +172,7 @@ const setSessionModeRemote = async (
     activePlan: parsePlanEnvelope((payload as { active_plan?: unknown }).active_plan),
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
+    ...parseProvidedPlanCancel(payload),
     modeTransitions: parseModeTransitions(
       (payload as { mode_transitions?: unknown }).mode_transitions,
     ),
@@ -189,6 +201,7 @@ const draftPlanRemote = async (
     activePlan: parsePlanEnvelope((payload as { active_plan?: unknown }).active_plan),
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
+    ...parseProvidedPlanCancel(payload),
     modeTransitions: parseModeTransitions(
       (payload as { mode_transitions?: unknown }).mode_transitions,
     ),
@@ -217,6 +230,7 @@ const approvePlanRemote = async (
     activePlan: parsePlanEnvelope((payload as { active_plan?: unknown }).active_plan),
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
+    ...parseProvidedPlanCancel(payload),
     modeTransitions: parseModeTransitions(
       (payload as { mode_transitions?: unknown }).mode_transitions,
     ),
@@ -250,6 +264,7 @@ const executePlanRemote = async (
     activePlan: parsePlanEnvelope((payload as { active_plan?: unknown }).active_plan),
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
+    ...parseProvidedPlanCancel(payload),
     modeTransitions: parseModeTransitions(
       (payload as { mode_transitions?: unknown }).mode_transitions,
     ),
@@ -276,6 +291,7 @@ const cancelPlanRemote = async (
     activePlan: parsePlanEnvelope((payload as { active_plan?: unknown }).active_plan),
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
+    ...parseProvidedPlanCancel(payload),
     modeTransitions: parseModeTransitions(
       (payload as { mode_transitions?: unknown }).mode_transitions,
     ),
@@ -330,6 +346,7 @@ export function useSessionRuntimeController({
     setActivePlan(null);
     setActiveTask(null);
     setAutoState(null);
+    setPlanCancel(null);
     setModeTransitions(null);
     setModeBusy(false);
     setModeError(null);
@@ -351,6 +368,7 @@ export function useSessionRuntimeController({
   const [activePlan, setActivePlan] = useState<PlanEnvelope | null>(null);
   const [activeTask, setActiveTask] = useState<TaskExecutionState | null>(null);
   const [autoState, setAutoState] = useState<AutoState | null>(null);
+  const [planCancel, setPlanCancel] = useState<PlanCancelFact | null>(null);
   const [modeTransitions, setModeTransitions] = useState<ModeTransitionsContract | null>(null);
   const [computerEvents, setComputerEvents] = useState<ComputerActivityEvent[]>([]);
   const [modeBusy, setModeBusy] = useState(false);
@@ -404,9 +422,11 @@ export function useSessionRuntimeController({
       auto_state?: unknown;
       mode_transitions?: unknown;
       computer_events?: unknown;
+      plan_cancel?: unknown;
     };
     if (body.mode !== undefined || body.active_plan !== undefined || body.active_task !== undefined
-        || body.auto_state !== undefined || body.decision !== undefined || body.mode_transitions !== undefined) {
+        || body.auto_state !== undefined || body.decision !== undefined || body.mode_transitions !== undefined
+        || body.plan_cancel !== undefined) {
       initialStateAbortRef.current?.abort();
       workflowVersionRef.current += 1;
     }
@@ -442,6 +462,10 @@ export function useSessionRuntimeController({
     }
     if (body.computer_events !== undefined) {
       setComputerEvents(parseComputerEvents(body.computer_events));
+    }
+    if (body.plan_cancel !== undefined) {
+      observeWorkflow('planCancel', parsePlanCancel(body.plan_cancel));
+      setPlanCancel(parsePlanCancel(body.plan_cancel));
     }
   };
 
@@ -533,6 +557,7 @@ export function useSessionRuntimeController({
     setActivePlan(parsePlanEnvelope((session as { active_plan?: unknown } | undefined)?.active_plan));
     setActiveTask(parseTaskExecution((session as { active_task?: unknown } | undefined)?.active_task));
     setAutoState(parseAutoState((session as { auto_state?: unknown } | undefined)?.auto_state));
+    setPlanCancel(parsePlanCancel((session as { plan_cancel?: unknown } | undefined)?.plan_cancel));
     setModeTransitions(
       parseModeTransitions((session as { mode_transitions?: unknown } | undefined)?.mode_transitions),
     );
@@ -600,6 +625,7 @@ export function useSessionRuntimeController({
     setActivePlan(parsePlanEnvelope((session as { active_plan?: unknown } | undefined)?.active_plan));
     setActiveTask(parseTaskExecution((session as { active_task?: unknown } | undefined)?.active_task));
     setAutoState(parseAutoState((session as { auto_state?: unknown } | undefined)?.auto_state));
+    setPlanCancel(parsePlanCancel((session as { plan_cancel?: unknown } | undefined)?.plan_cancel));
     setModeTransitions(
       parseModeTransitions((session as { mode_transitions?: unknown } | undefined)?.mode_transitions),
     );
@@ -889,6 +915,7 @@ export function useSessionRuntimeController({
     setActivePlan(snapshot.activePlan);
     setActiveTask(snapshot.activeTask);
     if (snapshot.autoState !== undefined) setAutoState(snapshot.autoState);
+    if (snapshot.planCancel !== undefined) setPlanCancel(snapshot.planCancel);
     setModeTransitions(snapshot.modeTransitions);
   };
 
@@ -1004,6 +1031,7 @@ export function useSessionRuntimeController({
       if ('active_task' in body) snapshot.activeTask = parseTaskExecution(body.active_task);
       if ('auto_state' in body) snapshot.autoState = parseAutoState(body.auto_state);
       if ('mode_transitions' in body) snapshot.modeTransitions = parseModeTransitions(body.mode_transitions);
+      if ('plan_cancel' in body) snapshot.planCancel = parsePlanCancel(body.plan_cancel);
       if ('decision' in body) snapshot.decision = parseUiDecision(body.decision);
       // Результат действия принадлежит текущему запросу; SSE может опережать только его workflow.
       transportRef.current?.applySessionPayload(payload, { applyDisplay: false, applyRuntime: false });
@@ -1060,11 +1088,15 @@ export function useSessionRuntimeController({
           auto_state?: unknown;
           mode_transitions?: unknown;
           pending_decision?: unknown;
+          plan_cancel?: unknown;
         };
         setSessionMode(parseSessionMode(snapshot.mode));
         setActivePlan(parsePlanEnvelope(snapshot.active_plan));
         setActiveTask(parseTaskExecution(snapshot.active_task));
         setAutoState(parseAutoState(snapshot.auto_state));
+        if (snapshot.plan_cancel !== undefined) {
+          setPlanCancel(parsePlanCancel(snapshot.plan_cancel));
+        }
         // Absence clears to null: never keep the previous session's
         // transitions next to this session's mode.
         setModeTransitions(parseModeTransitions(snapshot.mode_transitions));
@@ -1126,6 +1158,7 @@ export function useSessionRuntimeController({
     activePlan,
     activeTask,
     autoState,
+    planCancel,
     modeTransitions,
     pendingDecision,
     decisionBusy,

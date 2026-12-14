@@ -333,6 +333,15 @@ class _SessionState:
     # after a restart no cancel is in flight, and the next generation
     # claims the slot before any new settlement can be recorded.
     run_stop_generation_id: str | None = None
+    # Typed settlement of the last plan-cancel attempt for the current
+    # plan/task ({attempted, settled, unconfirmed, plan_id, task_id,
+    # reason_code}), or None when no cancel was attempted for it. Like
+    # run_stop it is workflow state, not a transient cancel response:
+    # an unconfirmed stop must survive resync and a second tab instead
+    # of the plan being presented as cancelled. The fact names its
+    # plan/task, so currency is checked against the workflow identity
+    # itself (see record_plan_cancel); a new plan/task clears it.
+    plan_cancel: dict[str, JSONValue] | None = None
     computer_events: list[dict[str, JSONValue]] = field(default_factory=list)
     created_at: str = field(default_factory=_utc_iso_now)
     updated_at: str = field(default_factory=_utc_iso_now)
@@ -365,6 +374,64 @@ def _normalize_run_stop(value: object) -> dict[str, JSONValue] | None:
     return _copy_run_stop({str(key): item for key, item in value.items()})
 
 
+def _copy_plan_cancel(
+    plan_cancel: dict[str, JSONValue] | None,
+) -> dict[str, JSONValue] | None:
+    if plan_cancel is None:
+        return None
+    return dict(plan_cancel)
+
+
+def _normalize_plan_cancel(value: object) -> dict[str, JSONValue] | None:
+    """Only a dict fact is stored; anything else is no fact (None)."""
+    if not isinstance(value, dict):
+        return None
+    return {str(key): item for key, item in value.items()}
+
+
+_PLAN_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+
+
+def _workflow_plan_task_ids(
+    plan: dict[str, JSONValue] | None,
+    task: dict[str, JSONValue] | None,
+) -> tuple[str | None, str | None]:
+    plan_id = plan.get("plan_id") if isinstance(plan, dict) else None
+    task_id = task.get("task_id") if isinstance(task, dict) else None
+    return (
+        plan_id if isinstance(plan_id, str) and plan_id else None,
+        task_id if isinstance(task_id, str) and task_id else None,
+    )
+
+
+def _plan_cancel_reconciled(
+    plan_cancel: dict[str, JSONValue] | None,
+    plan: dict[str, JSONValue] | None,
+    task: dict[str, JSONValue] | None,
+) -> dict[str, JSONValue] | None:
+    """Settle an unconfirmed fact when its execution reaches terminal.
+
+    A cancel that timed out leaves the fact unconfirmed; when the
+    runner later publishes the terminal plan/task for the same
+    plan/task ids, that publication is the settlement evidence, so
+    the fact stops claiming the stop is unconfirmed. A terminal
+    state for a different plan/task settles nothing.
+    """
+    if plan_cancel is None or plan_cancel.get("unconfirmed") is not True:
+        return plan_cancel
+    plan_id, task_id = _workflow_plan_task_ids(plan, task)
+    if plan_cancel.get("plan_id") != plan_id:
+        return plan_cancel
+    fact_task_id = plan_cancel.get("task_id")
+    if fact_task_id is not None and task_id is not None and fact_task_id != task_id:
+        return plan_cancel
+    plan_terminal = isinstance(plan, dict) and plan.get("status") in _PLAN_TERMINAL_STATUSES
+    task_terminal = isinstance(task, dict) and task.get("status") in _PLAN_TERMINAL_STATUSES
+    if not (plan_terminal or task_terminal):
+        return plan_cancel
+    return {**plan_cancel, "settled": True, "unconfirmed": False, "reason_code": None}
+
+
 def _workflow_payload(
     session_id: str,
     *,
@@ -374,6 +441,7 @@ def _workflow_payload(
     auto_state: dict[str, JSONValue] | None,
     auto_state_revision: int = 0,
     run_stop: dict[str, JSONValue] | None = None,
+    plan_cancel: dict[str, JSONValue] | None = None,
 ) -> dict[str, JSONValue]:
     """Session workflow snapshot with its mode transitions contract.
 
@@ -389,6 +457,7 @@ def _workflow_payload(
         "auto_state": dict(auto_state) if auto_state is not None else None,
         "auto_state_revision": auto_state_revision,
         "run_stop": _copy_run_stop(run_stop),
+        "plan_cancel": _copy_plan_cancel(plan_cancel),
         "mode_transitions": build_mode_transitions(
             current_mode=mode,
             active_plan=active_plan,
@@ -972,6 +1041,7 @@ class UIHub:
                             dict(state.auto_state) if isinstance(state.auto_state, dict) else None
                         ),
                         run_stop=_copy_run_stop(state.run_stop),
+                        plan_cancel=_copy_plan_cancel(state.plan_cancel),
                     ),
                 )
             items.sort(
@@ -1061,6 +1131,7 @@ class UIHub:
                     active_task=(dict(item.active_task) if item.active_task is not None else None),
                     auto_state=normalize_auto_state(item.auto_state),
                     run_stop=_normalize_run_stop(item.run_stop),
+                    plan_cancel=_normalize_plan_cancel(item.plan_cancel),
                     created_at=created_at,
                     updated_at=restored_updated_at,
                 )
@@ -1117,6 +1188,7 @@ class UIHub:
                 "active_task": dict(state.active_task) if state.active_task is not None else None,
                 "auto_state": dict(state.auto_state) if state.auto_state is not None else None,
                 "run_stop": _copy_run_stop(state.run_stop),
+                "plan_cancel": _copy_plan_cancel(state.plan_cancel),
                 "computer_events": list(state.computer_events),
                 "computer_summary": build_computer_activity_summary(state.computer_events),
             }
@@ -1439,6 +1511,7 @@ class UIHub:
                 auto_state=state.auto_state,
                 auto_state_revision=state.auto_state_revision,
                 run_stop=state.run_stop,
+                plan_cancel=state.plan_cancel,
             )
         return self._build_event("session.workflow", payload)
 
@@ -1483,6 +1556,7 @@ class UIHub:
                 "auto_state": dict(state.auto_state) if state.auto_state is not None else None,
                 "auto_state_revision": state.auto_state_revision,
                 "run_stop": _copy_run_stop(state.run_stop),
+                "plan_cancel": _copy_plan_cancel(state.plan_cancel),
             }
 
     async def start_plan_task_if_possible(
@@ -1513,6 +1587,7 @@ class UIHub:
                     "active_task": None,
                     "auto_state": None,
                     "run_stop": None,
+                    "plan_cancel": None,
                 }
                 reason = "plan_not_found"
             else:
@@ -1554,11 +1629,17 @@ class UIHub:
                         state.mode,
                         state.active_plan,
                         state.active_task,
+                        state.plan_cancel,
                         state.updated_at,
                     )
                     state.mode = normalized_mode
                     state.active_plan = normalized_plan
                     state.active_task = normalized_task
+                    # A new execution occupies the plan_cancel slot: a
+                    # previous task's settlement (settled or not) is
+                    # not a fact about this task, and a late record
+                    # for the old task is refused by its guard.
+                    state.plan_cancel = None
                     state.updated_at = _utc_iso_now()
                     try:
                         cancelled = await self._persist_session_locked(session_id)
@@ -1569,6 +1650,7 @@ class UIHub:
                             state.mode,
                             state.active_plan,
                             state.active_task,
+                            state.plan_cancel,
                             state.updated_at,
                         ) = previous
                         raise
@@ -1581,6 +1663,7 @@ class UIHub:
                         auto_state=state.auto_state,
                         auto_state_revision=state.auto_state_revision,
                         run_stop=state.run_stop,
+                        plan_cancel=state.plan_cancel,
                     )
                     subscribers = list(state.subscribers.values())
                     event = self._build_event("session.workflow", payload)
@@ -1595,6 +1678,7 @@ class UIHub:
                         auto_state=state.auto_state,
                         auto_state_revision=state.auto_state_revision,
                         run_stop=state.run_stop,
+                        plan_cancel=state.plan_cancel,
                     )
         if event is not None:
             self._publish_to_subscribers(subscribers, event)
@@ -1651,6 +1735,7 @@ class UIHub:
                 auto_state=next_state.auto_state,
                 auto_state_revision=next_state.auto_state_revision,
                 run_stop=next_state.run_stop,
+                plan_cancel=next_state.plan_cancel,
             )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
@@ -1733,6 +1818,7 @@ class UIHub:
                 auto_state=next_state.auto_state,
                 auto_state_revision=next_state.auto_state_revision,
                 run_stop=next_state.run_stop,
+                plan_cancel=next_state.plan_cancel,
             )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
@@ -1761,7 +1847,7 @@ class UIHub:
         as the current workflow fact (see ``record_run_stop``).
         Publishes/persists only when a fact was actually cleared.
         """
-        payload, _ = await self._set_session_workflow(
+        payload, _, _ = await self._set_session_workflow(
             session_id,
             run_stop=None,
             run_stop_generation_id=generation_id,
@@ -1785,10 +1871,36 @@ class UIHub:
         persisted snapshot) or claims after (and clears the fact).
         Returns True when the fact is the session's current one.
         """
-        _, recorded = await self._set_session_workflow(
+        _, recorded, _ = await self._set_session_workflow(
             session_id,
             run_stop=run_stop,
             run_stop_generation_id=generation_id,
+        )
+        return recorded
+
+    async def record_plan_cancel(
+        self,
+        session_id: str,
+        *,
+        plan_cancel: dict[str, JSONValue],
+    ) -> bool:
+        """Record a plan-cancel settlement iff it is still current.
+
+        The fact names its plan/task; the write is refused under the
+        hub lock when the workflow has moved on to a different plan
+        or task (a settlement that arrives after a new plan/execute
+        belongs to the old execution only and must not become the
+        current workflow fact). Returns True when recorded.
+        """
+        plan_id = plan_cancel.get("plan_id")
+        task_id = plan_cancel.get("task_id")
+        _, _, recorded = await self._set_session_workflow(
+            session_id,
+            plan_cancel=plan_cancel,
+            plan_cancel_guard=(
+                plan_id if isinstance(plan_id, str) and plan_id else None,
+                task_id if isinstance(task_id, str) and task_id else None,
+            ),
         )
         return recorded
 
@@ -1801,14 +1913,16 @@ class UIHub:
         active_task: dict[str, JSONValue] | None | object = _UNSET,
         auto_state: dict[str, JSONValue] | None | object = _UNSET,
         run_stop: dict[str, JSONValue] | None | object = _UNSET,
+        plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
     ) -> dict[str, JSONValue]:
-        payload, _ = await self._set_session_workflow(
+        payload, _, _ = await self._set_session_workflow(
             session_id,
             mode=mode,
             active_plan=active_plan,
             active_task=active_task,
             auto_state=auto_state,
             run_stop=run_stop,
+            plan_cancel=plan_cancel,
         )
         return payload
 
@@ -1823,7 +1937,9 @@ class UIHub:
         run_stop: dict[str, JSONValue] | None | object = _UNSET,
         run_stop_generation_id: str | None = None,
         claim_run_stop_generation: bool = False,
-    ) -> tuple[dict[str, JSONValue], bool]:
+        plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
+        plan_cancel_guard: tuple[str | None, str | None] | None = None,
+    ) -> tuple[dict[str, JSONValue], bool, bool]:
         cancelled = False
         subscribers: list[_SubscriberState] = []
         event: dict[str, JSONValue] | None = None
@@ -1845,6 +1961,7 @@ class UIHub:
                 state.auto_state_revision,
                 state.run_stop,
                 state.run_stop_generation_id,
+                state.plan_cancel,
                 state.updated_at,
             )
             changed = False
@@ -1893,6 +2010,47 @@ class UIHub:
                     if state.run_stop != next_run_stop:
                         state.run_stop = next_run_stop
                         changed = True
+            plan_cancel_applied = plan_cancel is _UNSET
+            if plan_cancel is not _UNSET:
+                if plan_cancel_guard is not None and plan_cancel_guard != _workflow_plan_task_ids(
+                    state.active_plan, state.active_task
+                ):
+                    # Superseded plan/task: its settlement stays in
+                    # the cancel response only, never in the workflow.
+                    plan_cancel_applied = False
+                else:
+                    plan_cancel_applied = True
+                    next_plan_cancel = _normalize_plan_cancel(plan_cancel)
+                    if state.plan_cancel != next_plan_cancel:
+                        state.plan_cancel = next_plan_cancel
+                        changed = True
+            else:
+                # A new plan (or clearing the plan) supersedes the
+                # previous fact; so does a different task for the same
+                # plan. Clearing only the task (mode switch) keeps it:
+                # the plan it names is still the current one.
+                previous_plan_id, previous_task_id = _workflow_plan_task_ids(
+                    previous[1], previous[2]
+                )
+                current_plan_id, current_task_id = _workflow_plan_task_ids(
+                    state.active_plan, state.active_task
+                )
+                if state.plan_cancel is not None and (
+                    current_plan_id != previous_plan_id
+                    or (
+                        current_task_id is not None
+                        and previous_task_id is not None
+                        and current_task_id != previous_task_id
+                    )
+                ):
+                    state.plan_cancel = None
+                    changed = True
+            reconciled_plan_cancel = _plan_cancel_reconciled(
+                state.plan_cancel, state.active_plan, state.active_task
+            )
+            if reconciled_plan_cancel != state.plan_cancel:
+                state.plan_cancel = reconciled_plan_cancel
+                changed = True
             payload: dict[str, JSONValue] = _workflow_payload(
                 session_id,
                 mode=state.mode,
@@ -1901,6 +2059,7 @@ class UIHub:
                 auto_state=state.auto_state,
                 auto_state_revision=state.auto_state_revision,
                 run_stop=state.run_stop,
+                plan_cancel=state.plan_cancel,
             )
             if changed:
                 state.updated_at = _utc_iso_now()
@@ -1919,6 +2078,7 @@ class UIHub:
                         state.auto_state_revision,
                         state.run_stop,
                         state.run_stop_generation_id,
+                        state.plan_cancel,
                         state.updated_at,
                     ) = previous
                     raise
@@ -1938,7 +2098,7 @@ class UIHub:
             self._publish_to_subscribers(subscribers, event)
         if cancelled:
             raise asyncio.CancelledError()
-        return payload, run_stop_applied
+        return payload, run_stop_applied, plan_cancel_applied
 
     async def append_message(
         self,
@@ -2255,6 +2415,7 @@ class UIHub:
                         auto_state=state.auto_state,
                         auto_state_revision=state.auto_state_revision,
                         run_stop=state.run_stop,
+                        plan_cancel=state.plan_cancel,
                     ),
                 )
                 self._append_event_record_locked(state, workflow_event)
@@ -2275,6 +2436,7 @@ class UIHub:
         decision: dict[str, JSONValue] | None,
         expected_decision_id: str | None = None,
         expected_decision_status: str | None = None,
+        plan_cancel: dict[str, JSONValue] | None | object = _UNSET,
     ) -> bool:
         async with self._lock:
             previous = self._sessions.get(session_id)
@@ -2288,11 +2450,24 @@ class UIHub:
                     or current.get("status") != expected_decision_status
                 ):
                     return False
+            if plan_cancel is not _UNSET:
+                next_plan_cancel = _normalize_plan_cancel(plan_cancel)
+            elif (
+                _workflow_plan_task_ids(active_plan, active_task)[0]
+                != _workflow_plan_task_ids(previous.active_plan, previous.active_task)[0]
+            ):
+                # A different (or cleared) plan supersedes the fact.
+                next_plan_cancel = None
+            else:
+                next_plan_cancel = _plan_cancel_reconciled(
+                    previous.plan_cancel, active_plan, active_task
+                )
             next_state = replace(
                 previous,
                 mode=self._normalize_mode(mode),
                 active_plan=dict(active_plan) if active_plan is not None else None,
                 active_task=dict(active_task) if active_task is not None else None,
+                plan_cancel=next_plan_cancel,
                 decision_packet=dict(decision) if decision is not None else None,
                 last_decision_id=str(decision["id"]) if decision is not None else None,
                 updated_at=_utc_iso_now(),
@@ -2316,6 +2491,7 @@ class UIHub:
                         auto_state=next_state.auto_state,
                         auto_state_revision=next_state.auto_state_revision,
                         run_stop=next_state.run_stop,
+                        plan_cancel=next_state.plan_cancel,
                     ),
                 ),
             ]
@@ -3055,6 +3231,7 @@ class UIHub:
                 ),
                 auto_state=normalize_auto_state(restored.auto_state),
                 run_stop=_normalize_run_stop(restored.run_stop),
+                plan_cancel=_normalize_plan_cancel(restored.plan_cancel),
                 created_at=restored.created_at,
                 updated_at=restored.updated_at,
             )
@@ -3162,6 +3339,7 @@ class UIHub:
             active_task=(dict(state.active_task) if state.active_task is not None else None),
             auto_state=(dict(state.auto_state) if state.auto_state is not None else None),
             run_stop=_copy_run_stop(state.run_stop),
+            plan_cancel=_copy_plan_cancel(state.plan_cancel),
         )
 
     async def _persist_session_state_locked(

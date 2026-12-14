@@ -6,6 +6,7 @@ from aiohttp import web
 
 from core.mwv.verifier_runtime import has_canonical_repo_verifier
 from server.http.common.auth import _require_owner
+from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import SessionApprovalStore
@@ -29,6 +30,28 @@ from server.http_api import (
 )
 from server.ui_hub import UIHub
 from shared.models import JSONValue
+
+
+async def _active_generation_payload(
+    request: web.Request, session_id: str
+) -> dict[str, JSONValue] | None:
+    """Live chat generation fact for resync snapshots.
+
+    ``{stream_id, cancelling}`` while a generation is registered for
+    the session, else None. This is registry state, not workflow
+    state: it is read at snapshot time and never persisted, so a
+    tab recovering from a lost SSE stream learns which generation
+    is active (and whether its cancel is already in flight) from
+    the snapshot instead of inferring it from HTTP answers.
+    """
+    registry: ChatCancellationRegistry = request.app["chat_cancellation_registry"]
+    snapshot = await registry.snapshot(session_id)
+    if snapshot is None:
+        return None
+    return {
+        "stream_id": str(snapshot["stream_id"]),
+        "cancelling": bool(snapshot["cancelling"]),
+    }
 
 
 async def handle_ui_status(request: web.Request) -> web.Response:
@@ -65,6 +88,8 @@ async def handle_ui_status(request: web.Request) -> web.Response:
             "auto_state": auto_state,
             "auto_state_revision": workflow.get("auto_state_revision", 0),
             "run_stop": workflow.get("run_stop"),
+            "plan_cancel": workflow.get("plan_cancel"),
+            "active_generation": await _active_generation_payload(request, session_id),
             # Resync snapshot: mode and its transitions travel together,
             # built from the same normalized values as the payload.
             "mode_transitions": build_mode_transitions(
@@ -104,6 +129,8 @@ async def handle_ui_state(request: web.Request) -> web.Response:
         "auto_state": auto_state,
         "auto_state_revision": workflow.get("auto_state_revision", 0),
         "run_stop": workflow.get("run_stop"),
+        "plan_cancel": workflow.get("plan_cancel"),
+        "active_generation": await _active_generation_payload(request, session_id),
         # Resync snapshot: mode and its transitions travel together,
         # built from the same normalized values as the payload, so a
         # client recovering from a lost SSE event restores the mode
@@ -246,6 +273,7 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
             "active_plan": _normalize_plan_payload(updated.get("active_plan")),
             "active_task": _normalize_task_payload(updated.get("active_task")),
             "auto_state": _normalize_auto_state(updated.get("auto_state")),
+            "plan_cancel": updated.get("plan_cancel"),
             "mode_transitions": build_mode_transitions(
                 current_mode=_normalize_mode_value(updated.get("mode"), default="ask"),
                 active_plan=_normalize_plan_payload(updated.get("active_plan")),

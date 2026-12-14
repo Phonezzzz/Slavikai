@@ -166,12 +166,36 @@ unconfirmed/unknown генерация считается остановленн
 опубликовал workflow-сброс) снимает устаревшее предупреждение, а
 поздние события остановленного и закрытых стримов — нет.
 
+Plan-cancel settlement и active_generation закрыты серверно и в UI:
+отмена плана утверждает `cancelled` только с доказательством —
+runner сам опубликовал terminal после доставленного сигнала в
+bounded wait 10 с, пауза `waiting_approval` снята отбрасыванием
+checkpoint/decision под agent lock, либо исполнения не было
+(draft/approved). Недоставленный сигнал (нет execution, выполняется
+другая задача), timeout settlement и завершение execution без
+terminal-публикации записывают typed факт `plan_cancel`
+(attempted/settled/unconfirmed/plan_id/task_id/reason_code) в
+workflow сессии (SSE `session.workflow`, `/ui/api/state`,
+`/ui/api/status`, персистится в SQLite аддитивной колонкой
+`plan_cancel_json`, старая БД без колонки читается как отсутствие
+факта, импорт сессии факт сбрасывает); план/задача остаются
+running, decision/checkpoint сохраняются, отмена доступна повторно.
+Поздняя terminal-публикация факт settled-ит, новый план/задача его
+сбрасывает, запоздалый settlement superseded плана/задачи текущим
+фактом не становится. UI классифицирует факт fail-closed и
+показывает неподтверждённую остановку плана отдельным
+предупреждением в PlanPanel, привязанным к plan/task id.
+`/ui/api/state` и `/ui/api/status` отдают `active_generation`
+({stream_id, cancelling} или null) из snapshot реестра генераций:
+resync восстанавливает живую генерацию и привязывает host-stop
+предупреждение/статус к её stream_id; UI парсит fail-closed
+(absent ничего не утверждает, present unreadable — unknown).
+
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
 ортогональный target — Execution seam. Также открыты отображение цели, действия,
 approval, effects, verification, процессов, состояния browser/bridge, STOP и финала.
-По честному отображению Run остаются серверные части: plan-cancel settlement,
-active_generation в `/ui/api/state`, effects/verification/outcome (K-7) и
+По честному отображению Run остаются effects/verification/outcome (K-7) и
 локальные Desktop-процессы вне bridge scope (их cleanup не входит в
 `run_stop` settlement) — этот срез их не закрывает.
 

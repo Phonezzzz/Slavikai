@@ -221,6 +221,11 @@ def _parse_imported_session(
         # A host-stop settlement describes processes on the exporting
         # host; it is not a fact about this deployment.
         _note("run_stops_cleared")
+    if raw.get("plan_cancel") is not None:
+        # A plan-cancel settlement describes an execution on the
+        # exporting host; nothing is executing for an imported
+        # session, so the fact must not travel with it.
+        _note("plan_cancels_cleared")
     return PersistedSession(
         session_id=session_id,
         principal_id=principal_id,
@@ -239,6 +244,7 @@ def _parse_imported_session(
         active_task=None,
         auto_state=None,
         run_stop=None,
+        plan_cancel=None,
     )
 
 
@@ -303,5 +309,6 @@ def _serialize_persisted_session(
             normalize_auto_state_fn(session.auto_state) if session.auto_state is not None else None
         ),
         "run_stop": dict(session.run_stop) if session.run_stop is not None else None,
+        "plan_cancel": dict(session.plan_cancel) if session.plan_cancel is not None else None,
     }
     return payload
