@@ -589,7 +589,34 @@ async def _handle_ui_send_impl(
                 fingerprint=idempotency_fingerprint,
             )
             if idempotency_state == "replay" and replay is not None:
-                response = json_response(replay.payload, status=replay.status)
+                # The stored payload is the old request's result, not a
+                # current snapshot: its artifact list predates finals
+                # delivered (and retention trims) since, and the client
+                # replaces its list with whatever this response carries.
+                # Refresh the list (and a display pointing into it) from
+                # the current hub projection so a replay can neither
+                # erase a newer artifact nor resurrect a trimmed one
+                # (DOT P2 on #377). The stored result itself - messages,
+                # decision, trace - is replayed unchanged.
+                replay_payload = dict(replay.payload)
+                if "artifacts" in replay_payload and replay_payload.get("lane") in (
+                    None,
+                    "chat",
+                ):
+                    current_artifacts = await hub.get_session_artifacts(session_id) or []
+                    replay_payload["artifacts"] = current_artifacts
+                    display = replay_payload.get("display")
+                    if isinstance(display, dict):
+                        display_artifact_id = display.get("artifact_id")
+                        if isinstance(display_artifact_id, str) and display_artifact_id not in {
+                            item.get("id") for item in current_artifacts
+                        }:
+                            replay_payload["display"] = {
+                                **display,
+                                "target": "chat",
+                                "artifact_id": None,
+                            }
+                response = json_response(replay_payload, status=replay.status)
                 response.headers[UI_SESSION_HEADER] = session_id
                 return response
             if idempotency_state == "conflict":

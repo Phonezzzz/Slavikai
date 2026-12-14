@@ -223,3 +223,56 @@ def test_artifact_append_survives_subscriber_overflow() -> None:
         assert "artifact.append" in types
 
     asyncio.run(run())
+
+
+def test_chat_send_idempotent_replay_refreshes_artifacts_from_current_projection() -> None:
+    """DOT P2 on #377: a stored chat/send payload must not resurrect a
+    stale artifact list over the tab's current one."""
+    from tests.ui_api.fakes import (
+        StreamNamedFileArtifactsAgent,
+        _create_client,
+        _select_local_model,
+    )
+
+    async def run() -> None:
+        client = await _create_client(StreamNamedFileArtifactsAgent())
+        try:
+            status_payload = await (await client.get("/ui/api/status")).json()
+            session_id = status_payload["session_id"]
+            await _select_local_model(client, session_id)
+            headers = {
+                "X-Slavik-Session": session_id,
+                "Idempotency-Key": "artifact-replay-1",
+            }
+            body = {"content": "napiši mini app clock.py celikom"}
+            first = await client.post("/ui/api/chat/send", json=body, headers=headers)
+            assert first.status == 200, await first.text()
+            first_payload = await first.json()
+            first_ids = [item["id"] for item in first_payload["artifacts"]]
+            assert first_ids
+
+            hub = client.app["ui_hub"]
+            # A newer final lands after the stored response; retention
+            # then trims the original artifact out of the projection.
+            for index in range(100):
+                await hub.append_session_artifact(
+                    session_id, _artifact(f"later-{index}", content=f"later-{index}")
+                )
+            current = await hub.get_session_artifacts(session_id)
+            assert current is not None
+            assert first_ids[0] not in [item["id"] for item in current]
+
+            replay = await client.post("/ui/api/chat/send", json=body, headers=headers)
+            assert replay.status == 200, await replay.text()
+            replay_payload = await replay.json()
+            assert [item["id"] for item in replay_payload["artifacts"]] == [
+                item["id"] for item in current
+            ]
+            # The stored display pointed at the trimmed artifact: the
+            # replay must not reopen a canvas that no longer exists.
+            assert replay_payload["display"]["artifact_id"] is None
+            assert replay_payload["display"]["target"] == "chat"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
