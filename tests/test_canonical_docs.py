@@ -28,13 +28,36 @@ def test_rules_require_team_document(filename: str) -> None:
         checker._check_canonical_docs(agents.replace(f"`{path}`", "") + f"\n## Other\n`{path}`")
 
 
-def test_missing_component_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def canonical_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setattr(checker, "ROOT", tmp_path)
     for path in checker.REQUIRED_CANONICAL_DOCS:
         target = tmp_path / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.touch()
-    (tmp_path / "docs/team/ENGINES.md").write_text("`core/removed.py`", encoding="utf-8")
+    (tmp_path / "docs/architecture/Architecture.md").touch()
+    schema = tmp_path / "docs/architecture/TASK_RUN_STORAGE_CONTRACT.md"
+    schema.write_text("Schema version — 7", encoding="utf-8")
+    store = tmp_path / "core/task_run_storage.py"
+    store.parent.mkdir()
+    store.write_text(
+        "conn.execute('PRAGMA   user_version=7')\n# conn.execute(\"PRAGMA user_version = 99\")\n",
+        encoding="utf-8",
+    )
     required = "\n".join(f"`{path}`" for path in checker.REQUIRED_CANONICAL_DOCS)
+    agents = "## Canonical rules\n" + required
+    checker._check_canonical_docs(agents)
+    return agents
+
+
+def test_schema_drift_rejected(tmp_path: Path, canonical_tree: str) -> None:
+    schema = tmp_path / "docs/architecture/TASK_RUN_STORAGE_CONTRACT.md"
+    schema.write_text("Schema version — 6", encoding="utf-8")
+    with pytest.raises(ValueError, match="task run schema documentation drift"):
+        checker._check_canonical_docs(canonical_tree)
+
+
+def test_missing_component_rejected(tmp_path: Path, canonical_tree: str) -> None:
+    (tmp_path / "docs/team/ENGINES.md").write_text("`core/removed.py`", encoding="utf-8")
     with pytest.raises(ValueError, match="missing docs/team/ENGINES.md: core/removed.py"):
-        checker._check_canonical_docs("## Canonical rules\n" + required)
+        checker._check_canonical_docs(canonical_tree)

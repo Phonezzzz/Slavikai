@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import re
 from pathlib import Path
@@ -66,11 +67,26 @@ def _check_canonical_docs(agents_text: str) -> None:
 
     # Проверяется последняя объявленная версия миграций, не корректность SQL.
     store = (ROOT / "core/task_run_storage.py").read_text(encoding="utf-8")
-    versions = re.findall(r'execute\("PRAGMA user_version = (\d+)"\)', store)
+    versions: list[int] = []
+    for node in ast.walk(ast.parse(store)):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "execute"
+            and node.args
+        ):
+            continue
+        sql = node.args[0]
+        if isinstance(sql, ast.Constant) and isinstance(sql.value, str):
+            match = re.fullmatch(
+                r"\s*PRAGMA\s+user_version\s*=\s*([0-9]+)\s*;?\s*", sql.value, re.I
+            )
+            if match:
+                versions.append(int(match[1]))
     _require(bool(versions), "no task run schema migrations found")
     doc = ROOT / "docs/architecture/TASK_RUN_STORAGE_CONTRACT.md"
     declared = re.findall(r"Schema version — (\d+)\b", doc.read_text(encoding="utf-8"))
-    _require(declared == [str(max(map(int, versions)))], "task run schema documentation drift")
+    _require(declared == [str(max(versions))], "task run schema documentation drift")
 
 
 def main() -> None:
