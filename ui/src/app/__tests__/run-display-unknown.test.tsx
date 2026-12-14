@@ -1253,4 +1253,302 @@ describe('unconfirmed host stop display (E06)', () => {
     });
     vi.unstubAllGlobals();
   });
+
+  // Fix-pass 7 (Codex P2 on #371): the warning is superseded only by
+  // a send that actually starts a generation. Every refusal before
+  // that leaves the server run_stop fact unconfirmed, so the warning
+  // must survive it; a fresher fact (settled/null workflow, a newer
+  // stream, a session change) bars restoring it afterwards.
+  const showWorkflowWarning = (
+    emitEvent: (type: string, payload: unknown) => void,
+  ) => {
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+    });
+  };
+  const errorResponse = (status: number, message: string) => ({
+    ok: false, status, headers: { get: () => null },
+    json: async () => ({ error: { message } }),
+  });
+
+  it('a pending-send conflict keeps the warning and sends nothing', async () => {
+    const fetchMock = vi.fn(() => Promise.resolve(jsonResponse({ messages: [] })));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    showWorkflowWarning(emitEvent);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // An empty send is refused before anything else and keeps it too.
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat({ content: '  ' } as never))
+        .toBe(false);
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // A previous send's unconfirmed key is still in localStorage.
+    localStorage.setItem('slavikai:pending-send:C', JSON.stringify({
+      key: 'old-key', fingerprint: 'deadbeef', regenerated: false,
+    }));
+    const confirmMock = vi.fn(() => false);
+    vi.stubGlobal('confirm', confirmMock);
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat({ content: 'another text' } as never))
+        .toBe(false);
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Discarding the old key is a separate action: still no
+    // generation started, so the warning stays.
+    confirmMock.mockReturnValue(true);
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat({ content: 'another text' } as never))
+        .toBe(false);
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(localStorage.getItem('slavikai:pending-send:C')).toBeNull();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The next send really starts a generation and clears it.
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat({ content: 'another text' } as never))
+        .toBe(true);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('neighbouring pre-HTTP send refusals keep the warning', async () => {
+    const fetchMock = vi.fn((url: string) => {
+      if (/\/messages\/last$/.test(url)) {
+        return Promise.resolve(errorResponse(409, 'cannot delete'));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    showWorkflowWarning(emitEvent);
+    // Storage refusal while persisting the pending-send identity.
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(() => { throw new Error('quota'); });
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat({ content: 'next' } as never))
+        .toBe(false);
+    });
+    setItem.mockRestore();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // A corrupt pending-send identity is refused before dispatch.
+    localStorage.setItem('slavikai:pending-send:C', 'not json');
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat({ content: 'next' } as never))
+        .toBe(false);
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Regeneration without a target answer.
+    localStorage.clear();
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat(
+        { content: 'again', regenerateLast: true } as never,
+      )).toBe(false);
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The regeneration delete is refused: the send itself never goes
+    // out and no generation starts.
+    localStorage.clear();
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat(
+        { content: 'again', regenerateLast: true, regenerationTargetId: 'm1' } as never,
+      )).toBe(false);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toContain('/messages/last');
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    vi.unstubAllGlobals();
+  });
+
+  it('HTTP refusal, lost connection and the 202 root gate keep the warning; a started generation clears it', async () => {
+    let mode: 'refuse' | 'network' | 'gate' | 'ok' = 'refuse';
+    const fetchMock = vi.fn(() => {
+      if (mode === 'refuse') {
+        return Promise.resolve(errorResponse(409, 'generation in progress'));
+      }
+      if (mode === 'network') {
+        return Promise.reject(new Error('connection lost'));
+      }
+      if (mode === 'gate') {
+        return Promise.resolve({ ...jsonResponse({ messages: [] }), status: 202 });
+      }
+      return Promise.resolve(jsonResponse({ messages: [] }));
+    });
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    showWorkflowWarning(emitEvent);
+    vi.stubGlobal('confirm', vi.fn(() => false));
+    const send = async () => {
+      let result = false;
+      await act(async () => {
+        result = await hook.result.current.handleSendChat({ content: 'next' } as never);
+      });
+      return result;
+    };
+    // The server refused before claiming the run_stop slot.
+    expect(await send()).toBe(false);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // No response, no stream, no workflow evidence of a start.
+    mode = 'network';
+    expect(await send()).toBe(false);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // 202 root gate: a decision exists, no generation started yet.
+    mode = 'gate';
+    expect(await send()).toBe(true);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    mode = 'ok';
+    expect(await send()).toBe(true);
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('a failure after an ok response does not restore the warning', async () => {
+    const fetchMock = vi.fn(() => Promise.resolve({
+      ok: true, status: 200, headers: { get: () => null },
+      json: async () => { throw new Error('bad json'); },
+    }));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    showWorkflowWarning(emitEvent);
+    await act(async () => {
+      expect(await hook.result.current.handleSendChat({ content: 'next' } as never))
+        .toBe(false);
+    });
+    // The generation ran; only its response body was unreadable.
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  // The fresher fact lands while the send request is in flight: the
+  // fetch mock applies it before answering with the refusal.
+  const refusedSendWithDuringFlight = (
+    duringFlight: (t: ReturnType<typeof connectTransport>) => void,
+  ) => {
+    let transport: ReturnType<typeof connectTransport> | null = null;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/ui/api/chat/send' && transport) {
+        duringFlight(transport);
+        return Promise.resolve(errorResponse(409, 'generation in progress'));
+      }
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    });
+    transport = connectTransport(fetchMock);
+    showWorkflowWarning(transport.emitEvent);
+    window.confirm = vi.fn(() => false);
+    return transport;
+  };
+  const sendRefused = async (t: ReturnType<typeof connectTransport>) => {
+    await act(async () => {
+      expect(await t.hook.result.current.handleSendChat({ content: 'next' } as never))
+        .toBe(false);
+    });
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+  };
+
+  it('a refused send does not resurrect the warning beside a newer stream', async () => {
+    // Another tab's generation starts while this request is refused.
+    const t = refusedSendWithDuringFlight((transport) => {
+      transport.emitEvent('chat.stream.start', { stream_id: 's2' });
+    });
+    await sendRefused(t);
+    vi.unstubAllGlobals();
+  });
+
+  it('a refused send does not resurrect the warning after a workflow reset', async () => {
+    const t = refusedSendWithDuringFlight((transport) => {
+      transport.emitEvent('session.workflow', {
+        session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+        auto_state: null, run_stop: null,
+      });
+    });
+    await sendRefused(t);
+    vi.unstubAllGlobals();
+  });
+
+  it('a refused send does not resurrect the warning after a session change', async () => {
+    const t = refusedSendWithDuringFlight((transport) => {
+      transport.hook.result.current.bridge.clearConversationState();
+    });
+    await sendRefused(t);
+    vi.unstubAllGlobals();
+  });
+
+  it('unknown host stop shows from cancel and workflow; a legacy fact survives the first stream only', async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise } = await t.startSend();
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's1',
+        // Attempted, but neither settled nor explicitly unconfirmed.
+        run_stop: { attempted: true, settled: true, stream_id: 's1' },
+      }));
+      await cancelPromise;
+    });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    await act(async () => {
+      t.resolveSend(jsonResponse({ messages: [] }));
+      await sendPromise;
+    });
+    vi.unstubAllGlobals();
+
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null,
+      run_stop: { attempted: true, settled: false, unconfirmed: false, stream_id: 's1' },
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: settledRunStop,
+    });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    // Legacy fact without stream_id in a fresh tab: the owner is
+    // unknown, so the first observed stream may be the stopped
+    // generation itself and must not clear it; the next one does.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: unconfirmedRunStop,
+    });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('chat.stream.start', { stream_id: 's1' });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('chat.stream.done', { stream_id: 's1' });
+    emitEvent('chat.stream.start', { stream_id: 's2' });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('a session change and an approval continuation clear the warning', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    showWorkflowWarning(emitEvent);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    act(() => {
+      hook.result.current.bridge.clearConversationState();
+    });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    // The approval continuation claims the run_stop slot; its
+    // decision workflow carries the explicit reset.
+    showWorkflowWarning(emitEvent);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    emitEvent('decision.packet', {
+      session_id: 'C', decision: null,
+      workflow: {
+        mode: 'ask', active_plan: null, active_task: null, auto_state: null,
+        run_stop: null,
+      },
+    });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
 });

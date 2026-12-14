@@ -300,7 +300,9 @@ export function useSessionTransport({
   // operations (rename, settings, bootstrap/select completion) clear
   // only the status message and must not hide this fact. It clears
   // only by the fact's own rules -- a settled/explicit-null workflow
-  // fact, a new send, a session change, or observation of a truly
+  // fact, a new send that actually starts a generation (a refusal
+  // before that restores it, see handleSendChat), a session change,
+  // or observation of a truly
   // newer stream generation (another tab's send may publish no
   // workflow reset at all: when the previous fact was still null,
   // claiming the slot changes nothing server-side, and a plain Ask
@@ -1244,19 +1246,17 @@ export function useSessionTransport({
     if (!trimmed && normalizedAttachments.length === 0) {
       return false;
     }
-    // A new send supersedes the previous run's host-stop warning and
-    // any cancel still in flight for the previous generation: its late
-    // response must not settle this send's UI.
-    sendGenerationRef.current += 1;
-    clearHostStopWarning();
-    // The stream this send starts has not been observed yet. Forget
-    // the previous generation's stream ids so the first SSE event of
-    // this send is its first observation, not a newer foreign
-    // generation: a cancel issued before that event must still own
-    // this send's answer (and its 504). A stream observed after this
-    // send's own stream remains a truly newer generation.
-    currentStreamIdRef.current = null;
-    lastSeenStreamIdRef.current = null;
+    // The previous run's host-stop warning is superseded only once
+    // this send actually starts a generation (the dispatch point
+    // below). Every refusal before that -- a pending-send conflict or
+    // a storage error in prepareClientSend, a failed regeneration
+    // delete, an HTTP refusal, a lost connection with no stream or
+    // workflow evidence of a start -- leaves the server fact
+    // unconfirmed, so the warning must survive it. Clearing early
+    // and not restoring lost the fact until the next workflow event
+    // (Codex P2 on #371).
+    let restoreHostStopWarning: (() => void) | null = null;
+    let generationStarted = false;
     setPendingUserMessage({ content: trimmed, attachments: normalizedAttachments, lane: 'chat' });
     setPendingSessionId(selectedConversation);
     setChatStreamingState(null);
@@ -1296,6 +1296,58 @@ export function useSessionTransport({
         markClientSendRegenerated(selectedConversation, pendingSend.key);
         applySessionPayload(deletePayload, { applyDisplay: false, snapshotBoundary });
       }
+      // Dispatch point: the local refusals are behind us. Snapshot
+      // the warning, then supersede it and any cancel still in
+      // flight for the previous generation: its late response must
+      // not settle this send's UI. The stream this send starts has
+      // not been observed yet; forget the previous generation's
+      // stream ids so the first SSE event of this send is its first
+      // observation, not a newer foreign generation: a cancel issued
+      // before that event must still own this send's answer (and its
+      // 504). A stream observed after this send's own stream remains
+      // a truly newer generation.
+      const warningSnapshot = {
+        shown: hostStopWarningRef.current,
+        ownerStreamId: hostStopWarningStreamIdRef.current,
+        lastSeenStreamId: lastSeenStreamIdRef.current,
+        epoch: conversationEpochRef.current,
+      };
+      sendGenerationRef.current += 1;
+      clearHostStopWarning();
+      const versionAfterClear = hostStopVersionRef.current;
+      currentStreamIdRef.current = null;
+      lastSeenStreamIdRef.current = null;
+      restoreHostStopWarning = () => {
+        // Restore the pre-send fact only while nothing fresher has
+        // superseded it: a started generation, a settled/null or
+        // re-shown workflow fact, a newer stream, or a session
+        // change all move the version/epoch and bar resurrection.
+        if (!warningSnapshot.shown || generationStarted
+          || conversationEpochRef.current !== warningSnapshot.epoch
+          || selectedConversationRef.current !== selectedConversation
+          || hostStopVersionRef.current !== versionAfterClear) {
+          return;
+        }
+        const observedStreamId = lastSeenStreamIdRef.current;
+        if (warningSnapshot.ownerStreamId !== null
+          && observedStreamId !== null
+          && observedStreamId !== warningSnapshot.ownerStreamId) {
+          // A newer generation was observed while this send was in
+          // flight; it supersedes the stopped one even though this
+          // request itself was refused.
+          return;
+        }
+        if (observedStreamId === null) {
+          // No stream was observed: put back the last-seen id too,
+          // so an unknown-owner warning still clears on the next
+          // stream instead of surviving its first observation.
+          lastSeenStreamIdRef.current = warningSnapshot.lastSeenStreamId;
+        }
+        hostStopWarningStreamIdRef.current = warningSnapshot.ownerStreamId;
+        hostStopWarningRef.current = true;
+        hostStopVersionRef.current += 1;
+        setHostStopWarning(UNCONFIRMED_HOST_STOP_MESSAGE);
+      };
       const response = await fetch('/ui/api/chat/send', {
         method: 'POST',
         headers: {
@@ -1305,10 +1357,15 @@ export function useSessionTransport({
         },
         body: requestBody,
       });
+      // A 202 is the root-approval gate: a decision was created, no
+      // generation started, and the previous run_stop fact was not
+      // claimed. Any other ok response means the generation ran.
+      generationStarted = response.ok && response.status !== 202;
       const responsePayload: unknown = await response.json();
       if (!response.ok) {
         if (window.confirm('Результат предыдущего запроса недоступен. Отбросить его ключ? Следующая отправка будет новым запросом и может повторить выполненную работу.')) {
           acknowledgeClientSend(selectedConversation, pendingSend.key);
+          restoreHostStopWarning?.();
           onStatusMessage('Ключ отброшен. Проверьте историю и отправьте запрос заново, если это нужно.');
           return false;
         }
@@ -1342,9 +1399,15 @@ export function useSessionTransport({
         consumeForceCanvasNext();
       }
       acknowledgeClientSend(selectedConversation, pendingSend.key);
+      // No-op once a generation started; on a 202 root gate it puts
+      // the still-unconfirmed fact back until the approval
+      // continuation actually starts (its claim/stream then clears
+      // it by the usual rules).
+      restoreHostStopWarning?.();
       return true;
     } catch (error) {
       interruptRunningTools();
+      restoreHostStopWarning?.();
       if (error instanceof PendingSendConflict && window.confirm('Предыдущий запрос мог выполниться. Отбросить его перед новой отправкой? Новая отправка может повторить выполненную работу.')) {
         acknowledgeClientSend(selectedConversation, error.key);
         onStatusMessage('Предыдущий запрос отброшен. Отправьте новый запрос отдельным действием.');
