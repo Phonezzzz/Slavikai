@@ -6,6 +6,7 @@ import type { Artifact } from './components/artifacts-sidebar';
 import { ChatSessionScreen } from './components/chat-session-screen';
 import { GlobalSettingsShell } from './components/global-settings-shell';
 import { EmbeddingNotice } from './components/embedding-notice';
+import { HostStopWarningBanner } from './components/host-stop-warning';
 import { HistorySidebar } from './components/history-sidebar';
 import { RepositoryPanel } from './components/repository-panel';
 import { SearchModal } from './components/search-modal';
@@ -641,6 +642,7 @@ export default function App() {
       <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
         <div className="flex min-w-0 flex-1 flex-col">
           <EmbeddingNotice key={settingsVersion} />
+          <HostStopWarningBanner message={transport.hostStopWarning} />
           <div className="min-h-0 flex-1">
           <ChatSessionScreen
             workflowPanel={runtime.sessionMode === 'plan' || runtime.sessionMode === 'act'

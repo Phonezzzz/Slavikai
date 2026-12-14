@@ -63,6 +63,7 @@ export type SessionTransportResult = {
   pendingUserMessage: PendingUserMessage | null;
   pendingSessionId: string | null;
   chatStreamingState: ChatStreamState | null;
+  hostStopWarning: string | null;
   canvasMessages: CanvasMessage[];
   pendingCanvasMessage: CanvasMessage | null;
   streamingAssistantCanvasMessage: CanvasMessage | null;
@@ -290,22 +291,26 @@ export function useSessionTransport({
     replaceToolActivity(interruptToolActivity(toolStreamActivityRef.current));
   };
   // Unconfirmed host stop (E06): the generation settled but the host
-  // processes may still be running. The warning is status state owned
-  // here; the version counter lets a resync snapshot that predates a
-  // local cancel/send avoid resurrecting or erasing it.
+  // processes may still be running. The warning is its own displayed
+  // state, separate from the general status message: unrelated
+  // operations (rename, settings, bootstrap/select completion) clear
+  // only the status message and must not hide this fact. It clears
+  // only by the fact's own rules -- a settled/explicit-null workflow
+  // fact, a new send, or a session change. The version counter lets a
+  // resync snapshot that predates a local cancel/send avoid
+  // resurrecting or erasing it.
+  const [hostStopWarning, setHostStopWarning] = useState<string | null>(null);
   const hostStopWarningRef = useRef(false);
   const hostStopVersionRef = useRef(0);
   const showHostStopWarning = () => {
     hostStopWarningRef.current = true;
     hostStopVersionRef.current += 1;
-    onStatusMessage(UNCONFIRMED_HOST_STOP_MESSAGE);
+    setHostStopWarning(UNCONFIRMED_HOST_STOP_MESSAGE);
   };
   const clearHostStopWarning = () => {
     hostStopVersionRef.current += 1;
-    if (hostStopWarningRef.current) {
-      hostStopWarningRef.current = false;
-      onStatusMessage(null);
-    }
+    hostStopWarningRef.current = false;
+    setHostStopWarning(null);
   };
   // Workflow-carried run_stop fact (session.workflow SSE, decision
   // workflow, resync state snapshot): an unconfirmed/unknown attempted
@@ -347,7 +352,10 @@ export function useSessionTransport({
   const streamGenerationRef = useRef(0);
   const lastSeenStreamIdRef = useRef<string | null>(null);
   const observeStreamId = (streamId: string) => {
-    if (!streamId || lastSeenStreamIdRef.current === streamId) {
+    // A late terminal/progress event of an already closed stream is
+    // not a new generation and must not stale a current cancel.
+    if (!streamId || lastSeenStreamIdRef.current === streamId
+      || closedStreamIdsRef.current.includes(streamId)) {
       return;
     }
     if (lastSeenStreamIdRef.current !== null) {
@@ -1197,6 +1205,14 @@ export function useSessionTransport({
     // response must not settle this send's UI.
     sendGenerationRef.current += 1;
     clearHostStopWarning();
+    // The stream this send starts has not been observed yet. Forget
+    // the previous generation's stream ids so the first SSE event of
+    // this send is its first observation, not a newer foreign
+    // generation: a cancel issued before that event must still own
+    // this send's answer (and its 504). A stream observed after this
+    // send's own stream remains a truly newer generation.
+    currentStreamIdRef.current = null;
+    lastSeenStreamIdRef.current = null;
     setPendingUserMessage({ content: trimmed, attachments: normalizedAttachments, lane: 'chat' });
     setPendingSessionId(selectedConversation);
     setChatStreamingState(null);
@@ -1275,12 +1291,9 @@ export function useSessionTransport({
       interruptRunningTools();
       await loadSessions();
       // A cancel that landed while this send was in flight may have
-      // raised the unconfirmed host-stop warning; the send's own
-      // success must not erase it with a clean status.
-      onStatusMessage(
-        extractGenerationErrorMessage(responsePayload)
-          ?? (hostStopWarningRef.current ? UNCONFIRMED_HOST_STOP_MESSAGE : null),
-      );
+      // raised the unconfirmed host-stop warning; it lives in its own
+      // state, so the send's clean status cannot erase it.
+      onStatusMessage(extractGenerationErrorMessage(responsePayload));
       if (forceCanvasForRequest) {
         consumeForceCanvasNext();
       }
@@ -1411,9 +1424,9 @@ export function useSessionTransport({
       // of being replaced by a clean stop.
       if (outcome.hostStop === 'unconfirmed' || outcome.hostStop === 'unknown') {
         showHostStopWarning();
+        onStatusMessage(null);
       } else {
-        hostStopWarningRef.current = false;
-        hostStopVersionRef.current += 1;
+        clearHostStopWarning();
         onStatusMessage(null);
       }
       return true;
@@ -1464,6 +1477,7 @@ export function useSessionTransport({
     pendingUserMessage,
     pendingSessionId,
     chatStreamingState,
+    hostStopWarning,
     canvasMessages,
     pendingCanvasMessage,
     streamingAssistantCanvasMessage,

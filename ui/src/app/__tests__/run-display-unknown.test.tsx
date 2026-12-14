@@ -1,8 +1,9 @@
 import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react';
-import { createElement, type ReactNode } from 'react';
+import { createElement, useState, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ComposerModes } from '../components/composer-modes';
+import { HostStopWarningBanner } from '../components/host-stop-warning';
 import { DecisionPanel } from '../components/decision-panel';
 import { PlanPanel } from '../components/plan-panel';
 import { getDecisionDisplayState } from '../decision-display';
@@ -468,7 +469,9 @@ describe('unconfirmed host stop display (E06)', () => {
     });
     expect(cancelled).toBe(true);
     expect(hook.result.current.sending).toBe(false);
-    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The warning is not the general status message.
+    expect(onStatusMessage).not.toHaveBeenCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
     // The send request settles afterwards; it must neither resurrect
     // sending nor erase the host-stop warning with a clean status.
     await act(async () => {
@@ -476,18 +479,19 @@ describe('unconfirmed host stop display (E06)', () => {
       await sendPromise;
     });
     expect(hook.result.current.sending).toBe(false);
-    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    expect(onStatusMessage).toHaveBeenLastCalledWith(null);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     vi.unstubAllGlobals();
   });
 
   it('restores the warning from session.workflow and clears it on a settled fact', () => {
     const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
-    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);
     emitEvent('session.workflow', {
       mode: 'ask', active_plan: null, active_task: null, auto_state: null,
       run_stop: unconfirmedRunStop,
     });
-    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     // A not-attempted fact claims nothing and does not erase the warning.
     onStatusMessage.mockClear();
     emitEvent('session.workflow', {
@@ -495,17 +499,18 @@ describe('unconfirmed host stop display (E06)', () => {
       run_stop: { attempted: false, settled: false, unconfirmed: false },
     });
     expect(onStatusMessage).not.toHaveBeenCalled();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     emitEvent('session.workflow', {
       mode: 'ask', active_plan: null, active_task: null, auto_state: null,
       run_stop: settledRunStop,
     });
-    expect(onStatusMessage).toHaveBeenLastCalledWith(null);
+    expect(hook.result.current.hostStopWarning).toBeNull();
     vi.unstubAllGlobals();
   });
 
   it('settled workflow fact alone shows no warning', () => {
     const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
-    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);
     emitEvent('session.workflow', {
       mode: 'ask', active_plan: null, active_task: null, auto_state: null,
       run_stop: settledRunStop,
@@ -514,6 +519,7 @@ describe('unconfirmed host stop display (E06)', () => {
       mode: 'ask', active_plan: null, active_task: null, auto_state: null,
       run_stop: null,
     });
+    expect(hook.result.current.hostStopWarning).toBeNull();
     expect(onStatusMessage).not.toHaveBeenCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
     vi.unstubAllGlobals();
   });
@@ -531,22 +537,22 @@ describe('unconfirmed host stop display (E06)', () => {
       }
       return Promise.reject(new Error(`unexpected fetch ${url}`));
     });
-    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    const { hook, emitEvent } = connectTransport(fetchMock);
     emitEvent('session.resync_required', {});
-    await waitFor(() => expect(onStatusMessage)
-      .toHaveBeenCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE));
+    await waitFor(() => expect(hook.result.current.hostStopWarning)
+      .toBe(UNCONFIRMED_HOST_STOP_MESSAGE));
     vi.unstubAllGlobals();
   });
 
   it('explicit run_stop:null clears the warning, an absent field does not', () => {
     const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
-    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);
     // Second tab: the warning is restored from the workflow fact...
     emitEvent('session.workflow', {
       session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
       auto_state: null, run_stop: unconfirmedRunStop,
     });
-    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     // ...an older payload without the field claims nothing...
     onStatusMessage.mockClear();
     emitEvent('session.workflow', {
@@ -554,25 +560,27 @@ describe('unconfirmed host stop display (E06)', () => {
       auto_state: null,
     });
     expect(onStatusMessage).not.toHaveBeenCalled();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     // ...and the fresh explicit reset (a new generation claimed the
     // slot in the other tab) clears it.
     emitEvent('session.workflow', {
       session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
       auto_state: null, run_stop: null,
     });
-    expect(onStatusMessage).toHaveBeenLastCalledWith(null);
+    expect(hook.result.current.hostStopWarning).toBeNull();
     // The decision-workflow path follows the same rule.
     emitEvent('session.workflow', {
       session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
       auto_state: null, run_stop: unconfirmedRunStop,
     });
-    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     onStatusMessage.mockClear();
     emitEvent('decision.packet', {
       session_id: 'C', decision: null,
       workflow: { mode: 'ask', active_plan: null, active_task: null, auto_state: null },
     });
     expect(onStatusMessage).not.toHaveBeenCalled();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     emitEvent('decision.packet', {
       session_id: 'C', decision: null,
       workflow: {
@@ -580,7 +588,7 @@ describe('unconfirmed host stop display (E06)', () => {
         run_stop: null,
       },
     });
-    expect(onStatusMessage).toHaveBeenLastCalledWith(null);
+    expect(hook.result.current.hostStopWarning).toBeNull();
     vi.unstubAllGlobals();
   });
 
@@ -598,23 +606,22 @@ describe('unconfirmed host stop display (E06)', () => {
       }
       return Promise.reject(new Error(`unexpected fetch ${url}`));
     });
-    const { onStatusMessage, emitEvent } = connectTransport(fetchMock);
+    const { hook, emitEvent } = connectTransport(fetchMock);
     emitEvent('session.workflow', {
       session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
       auto_state: null, run_stop: unconfirmedRunStop,
     });
-    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
-    onStatusMessage.mockClear();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     emitEvent('session.resync_required', {});
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
       '/ui/api/state', expect.anything(),
     ));
     // Let the snapshot land: no run_stop field, warning survives.
     await act(async () => { await Promise.resolve(); });
-    expect(onStatusMessage).not.toHaveBeenCalledWith(null);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     statePayload = { ...statePayload, run_stop: null };
     emitEvent('session.resync_required', {});
-    await waitFor(() => expect(onStatusMessage).toHaveBeenCalledWith(null));
+    await waitFor(() => expect(hook.result.current.hostStopWarning).toBeNull());
     vi.unstubAllGlobals();
   });
 
@@ -656,8 +663,7 @@ describe('unconfirmed host stop display (E06)', () => {
     await act(async () => {
       await hook.result.current.handleCancelChat();
     });
-    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
-    onStatusMessage.mockClear();
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     await act(async () => {
       resolveState?.(jsonResponse({
         session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
@@ -665,12 +671,13 @@ describe('unconfirmed host stop display (E06)', () => {
       }));
       await Promise.resolve();
     });
-    expect(onStatusMessage).not.toHaveBeenCalledWith(null);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     await act(async () => {
       resolveSend?.(jsonResponse({ messages: [] }));
       await sendPromise;
     });
-    expect(onStatusMessage).toHaveBeenLastCalledWith(UNCONFIRMED_HOST_STOP_MESSAGE);
+    expect(onStatusMessage).toHaveBeenLastCalledWith(null);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
     vi.unstubAllGlobals();
   });
 
@@ -740,6 +747,7 @@ describe('unconfirmed host stop display (E06)', () => {
     });
     expect(cancelled).toBe(false);
     expect(t.onStatusMessage).not.toHaveBeenCalled();
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
     // The new chat keeps its sending/streaming state.
     expect(t.hook.result.current.sending).toBe(true);
     expect(t.hook.result.current.chatStreamingState)
@@ -800,6 +808,7 @@ describe('unconfirmed host stop display (E06)', () => {
     });
     expect(cancelled).toBe(false);
     expect(t.onStatusMessage).not.toHaveBeenCalled();
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
     expect(t.hook.result.current.sending).toBe(true);
     expect(t.hook.result.current.chatStreamingState)
       .toEqual({ streamId: 's2', content: 'new answer' });
@@ -837,6 +846,7 @@ describe('unconfirmed host stop display (E06)', () => {
     });
     expect(cancelled).toBe(false);
     expect(t.onStatusMessage).not.toHaveBeenCalled();
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
     expect(t.hook.result.current.sending).toBe(true);
     await act(async () => {
       t.sendResolvers[1]?.(jsonResponse({ messages: [] }));
@@ -865,6 +875,7 @@ describe('unconfirmed host stop display (E06)', () => {
     expect(cancelled).toBe(true);
     expect(t.hook.result.current.sending).toBe(false);
     expect(t.hook.result.current.chatStreamingState).toBeNull();
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
     expect(t.onStatusMessage).toHaveBeenLastCalledWith(null);
     // A late delta from the cancelled stream must not resurrect it.
     t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'late' });
@@ -872,6 +883,164 @@ describe('unconfirmed host stop display (E06)', () => {
     await act(async () => {
       t.resolveSend(jsonResponse({ messages: [] }));
       await sendPromise;
+    });
+    vi.unstubAllGlobals();
+  });
+  it('unrelated status clearing cannot hide the warning banner', () => {
+    // App wiring: the banner renders transport.hostStopWarning while
+    // rename/settings/bootstrap/select completion only clear the
+    // general status message. A workflow fact restored before
+    // bootstrap/select finishes must survive their status clearing.
+    let emit: ((event: MessageEvent<string>) => void) | null = null;
+    vi.stubGlobal('EventSource', class {
+      set onmessage(handler: (event: MessageEvent<string>) => void) { emit = handler; }
+      set onopen(_handler: unknown) {}
+      set onerror(_handler: unknown) {}
+      close() {}
+    });
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new Error('no fetch expected'))));
+    let setStatusMessage: ((message: string | null) => void) | null = null;
+    const Harness = () => {
+      const [statusMessage, setStatus] = useState<string | null>(null);
+      setStatusMessage = setStatus;
+      const transport = useSessionTransport({
+        sessionHeader: 'X-Test', selectedConversation: 'C',
+        forceCanvasNext: false,
+        consumeForceCanvasNext: vi.fn(), onSessionIdChange: vi.fn(),
+        onStatusMessage: setStatus, onStreamWarning: vi.fn(),
+        onRuntimePayload: vi.fn(), onOpenStreamedArtifact: vi.fn(),
+        setArtifactViewerArtifactId: vi.fn(), loadSessions: async () => [],
+      });
+      return createElement(
+        'div', null,
+        createElement(HostStopWarningBanner, { message: transport.hostStopWarning }),
+        createElement('div', null, statusMessage ?? ''),
+      );
+    };
+    render(createElement(BrowserSubjectProvider, {
+      subject: 'a'.repeat(64), children: createElement(Harness),
+    }));
+    const emitEvent = (type: string, payload: unknown) => {
+      act(() => {
+        emit?.({ data: JSON.stringify({ type, payload }) } as MessageEvent<string>);
+      });
+    };
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: unconfirmedRunStop,
+    });
+    expect(screen.getByRole('alert').textContent).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Successful rename / folder move / download: setStatusMessage(null).
+    act(() => { setStatusMessage?.(null); });
+    expect(screen.getByRole('alert').textContent).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Another operation reports, then bootstrap/select completion
+    // clears the status after the workflow fact already restored it.
+    act(() => { setStatusMessage?.('Settings saved.'); });
+    act(() => { setStatusMessage?.(null); });
+    expect(screen.getByRole('alert').textContent).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // Only the fact's own rules clear it.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, run_stop: settledRunStop,
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  // Stream A finished, the user sent B and pressed cancel before B's
+  // first SSE event. B's stream.start during the cancel wait is the
+  // first observation of the already-sent B, not a newer generation.
+  const cancelBeforeFirstStreamEvent = async () => {
+    const t = deferredCancelTransport();
+    const { sendPromise: firstSend } = await t.startSend();
+    t.emitEvent('chat.stream.start', { stream_id: 's1' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's1', delta: 'answer A' });
+    t.emitEvent('chat.stream.done', { stream_id: 's1' });
+    await act(async () => {
+      t.sendResolvers[0]?.(jsonResponse({ messages: [] }));
+      await firstSend;
+    });
+    expect(t.hook.result.current.sending).toBe(false);
+    const { sendPromise: secondSend } = await t.startSend();
+    await waitFor(() => expect(t.sendResolvers).toHaveLength(2));
+    const cancelPromise = t.startCancel();
+    await waitFor(() => expect(t.fetchMock).toHaveBeenCalledWith(
+      '/ui/api/chat/cancel', expect.anything(),
+    ));
+    t.emitEvent('chat.stream.start', { stream_id: 's2' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's2', delta: 'answer B' });
+    return { t, secondSend, cancelPromise };
+  };
+
+  it('cancel before the first SSE event of the current send still applies', async () => {
+    const { t, secondSend, cancelPromise } = await cancelBeforeFirstStreamEvent();
+    let cancelled = false;
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's2',
+        run_stop: unconfirmedRunStop,
+      }));
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(true);
+    expect(t.hook.result.current.sending).toBe(false);
+    expect(t.hook.result.current.chatStreamingState).toBeNull();
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    await act(async () => {
+      t.sendResolvers[1]?.(jsonResponse({ messages: [] }));
+      await secondSend;
+    });
+    expect(t.hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    vi.unstubAllGlobals();
+  });
+
+  it('a 504 for a cancel before the first SSE event is shown', async () => {
+    const { t, secondSend, cancelPromise } = await cancelBeforeFirstStreamEvent();
+    let cancelled = true;
+    await act(async () => {
+      t.resolveCancel({
+        ok: false, status: 504, headers: { get: () => null },
+        json: async () => ({ error: { message: 'stop timeout' } }),
+      });
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(false);
+    expect(t.onStatusMessage).toHaveBeenLastCalledWith('stop timeout');
+    // The stop is unconfirmed: sending and B's stream stay visible.
+    expect(t.hook.result.current.sending).toBe(true);
+    expect(t.hook.result.current.chatStreamingState)
+      .toEqual({ streamId: 's2', content: 'answer B' });
+    await act(async () => {
+      t.sendResolvers[1]?.(jsonResponse({ messages: [] }));
+      await secondSend;
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it('a truly newer stream after the current send still stales its cancel', async () => {
+    const { t, secondSend, cancelPromise } = await cancelBeforeFirstStreamEvent();
+    // B was observed; a further generation (another tab) starts while
+    // B's cancel answer is still in flight.
+    t.emitEvent('chat.stream.start', { stream_id: 's3' });
+    t.emitEvent('chat.stream.delta', { stream_id: 's3', delta: 'answer C' });
+    t.onStatusMessage.mockClear();
+    let cancelled = true;
+    await act(async () => {
+      t.resolveCancel(jsonResponse({
+        cancelled: true, session_id: 'C', stream_id: 's2',
+        run_stop: unconfirmedRunStop,
+      }));
+      cancelled = await cancelPromise;
+    });
+    expect(cancelled).toBe(false);
+    expect(t.onStatusMessage).not.toHaveBeenCalled();
+    expect(t.hook.result.current.hostStopWarning).toBeNull();
+    expect(t.hook.result.current.sending).toBe(true);
+    expect(t.hook.result.current.chatStreamingState)
+      .toEqual({ streamId: 's3', content: 'answer C' });
+    await act(async () => {
+      t.sendResolvers[1]?.(jsonResponse({ messages: [] }));
+      await secondSend;
     });
     vi.unstubAllGlobals();
   });
