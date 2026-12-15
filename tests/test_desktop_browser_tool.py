@@ -151,14 +151,33 @@ class FakeResponse:
     status = 204
 
 
+class _EmptyMaskingFrame:
+    """Main frame of a page without fields: masking confirms zero."""
+
+    def wait_for_function(
+        self, script: str, *, arg: object = None, timeout: float | None = None
+    ) -> object:
+        del script, arg
+        assert timeout is not None and timeout > 0
+
+        class _Handle:
+            def json_value(self) -> dict[str, int]:
+                return {"count": 0}
+
+        return _Handle()
+
+    def is_detached(self) -> bool:
+        return False
+
+
 class InteractivePage:
     def __init__(self, *, url: str = "https://example.test/start") -> None:
         self.url = url
         self.closed = False
         self.front = False
         self.locators: dict[str, InteractiveLocator] = {}
-        # Нет iframe/полей ввода: маскировка password/OTP (E02-T04) ничего не делает.
-        self.frames: list[object] = []
+        # Главный фрейм без полей: маскировка (E02-T04) подтверждает ноль.
+        self.frames: list[object] = [_EmptyMaskingFrame()]
 
     def _locator_for(self, key: str) -> InteractiveLocator:
         return self.locators.setdefault(key, InteractiveLocator())
@@ -1008,41 +1027,71 @@ def test_browser_snapshot_scrubs_link_and_text_urls(tmp_path: Path) -> None:
 
 
 class _FieldState:
-    def __init__(self, value: str, *, sensitive: bool) -> None:
+    def __init__(self, value: str, *, sensitive: bool, contenteditable: bool = False) -> None:
         self.value = value
         self.sensitive = sensitive
+        self.contenteditable = contenteditable
         self.stash: str | None = None
 
 
 class _MaskingFrame:
-    """Emulates the masking JS semantics by script identity."""
+    """Emulates the masking JS semantics by script identity.
+
+    Masking must go through ``wait_for_function`` with the driver
+    timeout (E02 remainder); bare ``evaluate`` is deliberately not
+    implemented.
+    """
 
     def __init__(self, fields: list[_FieldState]) -> None:
         self.fields = fields
 
-    def evaluate(self, script: str, arg: object = None) -> int | None:
+    def wait_for_function(
+        self, script: str, *, arg: object = None, timeout: float | None = None
+    ) -> object:
         import tools.desktop_browser_tool as tool_module
 
+        assert timeout == tool_module.MASKING_JS_TIMEOUT_MS
+
+        class _Handle:
+            def __init__(self, count: int) -> None:
+                self.count = count
+
+            def json_value(self) -> dict[str, int]:
+                return {"count": self.count}
+
+        # A script without the contenteditable selector does not see
+        # contenteditable fields, like real querySelectorAll.
+        fields = [
+            field
+            for field in self.fields
+            if not field.contenteditable
+            or "isContentEditable" in script
+            or script == tool_module._RESTORE_SENSITIVE_JS
+        ]
         if script in (tool_module._MASK_SENSITIVE_JS, tool_module._MASK_ALL_TEXT_FIELDS_JS):
             strict = script == tool_module._MASK_ALL_TEXT_FIELDS_JS
             masked = 0
-            for field in self.fields:
+            for field in fields:
                 if (strict or field.sensitive) and field.value and field.stash is None:
                     field.stash, field.value = field.value, str(arg)
                     masked += 1
-            return masked
+            return _Handle(masked)
         if script in (tool_module._VERIFY_MASKED_JS, tool_module._VERIFY_ALL_MASKED_JS):
             strict = script == tool_module._VERIFY_ALL_MASKED_JS
-            return sum(
-                1
-                for field in self.fields
-                if (strict or field.sensitive) and field.value and field.value != str(arg)
+            return _Handle(
+                sum(
+                    1
+                    for field in fields
+                    if (strict or field.sensitive) and field.value and field.value != str(arg)
+                )
             )
         if script == tool_module._RESTORE_SENSITIVE_JS:
-            for field in self.fields:
+            restored = 0
+            for field in fields:
                 if field.stash is not None:
                     field.value, field.stash = field.stash, None
-            return None
+                    restored += 1
+            return _Handle(restored)
         raise AssertionError(f"unexpected script: {script[:40]}")
 
     def is_detached(self) -> bool:
@@ -1136,3 +1185,39 @@ def test_browser_read_and_find_strict_page_masks_plain_fields(tmp_path: Path) ->
     assert found.ok and found.data["strict_masking"] is True
     assert "mfa-246810" not in str(found.data)
     assert fields[0].value == "mfa-246810"
+
+
+def test_browser_read_and_find_mask_contenteditable(tmp_path: Path) -> None:
+    # E02 masking remainder: a sensitive contenteditable value must
+    # not reach the model through read/find inner_text; on a strict
+    # page even a plain contenteditable is masked. Restored after.
+    fields = [
+        _FieldState("ce-otp-112233", sensitive=True, contenteditable=True),
+        _FieldState("ce-note-445566", sensitive=False, contenteditable=True),
+    ]
+    page = _FieldPage(fields)
+    backend = _backend_with_page(tmp_path, page)
+
+    read = backend.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "read", "selector_type": "css", "selector": "main"},
+        )
+    )
+    assert read.ok
+    assert "ce-otp-112233" not in str(read.data)
+    assert "ce-note-445566" in str(read.data)
+    assert fields[0].value == "ce-otp-112233"
+
+    backend._strict_masking_pages.add("page-1")
+    found = backend.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "find", "selector_type": "text", "selector": "x"},
+        )
+    )
+    assert found.ok and found.data["strict_masking"] is True
+    assert "ce-otp-112233" not in str(found.data)
+    assert "ce-note-445566" not in str(found.data)
+    assert fields[0].value == "ce-otp-112233"
+    assert fields[1].value == "ce-note-445566"

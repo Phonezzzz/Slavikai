@@ -14,6 +14,7 @@ from playwright.sync_api import (
     Browser,
     BrowserContext,
     ElementHandle,
+    Frame,
     Locator,
     Page,
     Playwright,
@@ -82,6 +83,16 @@ _READ_ONLY_OPERATIONS: frozenset[str] = frozenset({"snapshot", "read", "find", "
 # fallback на устаревший кеш ``Page.url``).
 FRESH_URL_TIMEOUT_MS = 3_000
 
+# E02 masking remainder: mask/verify/restore JS runs through
+# ``wait_for_function`` with this driver timeout, never bare
+# ``evaluate`` (which has no timeout and would hang the single
+# Desktop executor on a page with a blocked main thread, holding
+# the profile lease). A timeout or JS error withholds the
+# observation (fail-closed); restore is still attempted, itself
+# bounded, and a failed restore also withholds the result instead
+# of silently leaving fields masked.
+MASKING_JS_TIMEOUT_MS = 3_000
+
 # E02-T10: захват browser_state вокруг click/submit. Опрос состояния
 # после действия идёт в пределах общего таймаута вызова; одно чтение
 # ограничено, чтобы зависший JS страницы не держал executor.
@@ -115,6 +126,21 @@ BROWSER_STATE_COUNT_PROBE_MS = 500
 # (pushState/hash) init-скрипт не перезапускают — токен стабилен.
 _DOCUMENT_ORIGIN_PROPERTY = "__slavikai_document_origin__"
 _DOCUMENT_TOKEN_PROPERTY = "__slavikai_document_token__"
+# E02 masking remainder: a closed shadow root is invisible to page JS
+# (``el.shadowRoot`` is null, exactly like no shadow root), so masking
+# cannot reach fields inside it and verify cannot confirm their
+# absence. The init script therefore wraps ``attachShadow`` before
+# any page script runs and records closed-root hosts in a closure
+# the page cannot mutate; only a sealed count accessor is exposed.
+# Strict masking withholds the observation when the count is
+# non-zero (or the accessor is missing: absence unconfirmed).
+# Honest limits: declarative shadow DOM
+# (``<template shadowrootmode="closed">``) and a root attached
+# through another realm's ``attachShadow`` bypass the registry;
+# current Playwright aria_snapshot/inner_text do not pierce closed
+# roots (checked on Chromium), so those stay a documented
+# remainder, not a claimed guarantee.
+_CLOSED_SHADOW_COUNT_PROPERTY = "__slavikai_closed_shadow_count__"
 _DOCUMENT_ORIGIN_INIT_SCRIPT = (
     "try { Object.defineProperty(window, "
     f'"{_DOCUMENT_ORIGIN_PROPERTY}", '
@@ -123,7 +149,20 @@ _DOCUMENT_ORIGIN_INIT_SCRIPT = (
     "try { Object.defineProperty(window, "
     f'"{_DOCUMENT_TOKEN_PROPERTY}", '
     "{ value: String(performance.timeOrigin) + ':' + Math.random() + ':' + Math.random(), "
-    "configurable: false, writable: false, enumerable: false }); } catch (e) {}"
+    "configurable: false, writable: false, enumerable: false }); } catch (e) {} "
+    "try { const closedHosts = new Set(); "
+    "const attachShadow = Element.prototype.attachShadow; "
+    "Element.prototype.attachShadow = function(init) { "
+    "const root = attachShadow.call(this, init); "
+    "if (init && init.mode === 'closed') closedHosts.add(this); "
+    "return root; }; "
+    "Object.defineProperty(window, "
+    f'"{_CLOSED_SHADOW_COUNT_PROPERTY}", '
+    "{ value: () => { for (const host of [...closedHosts]) "
+    "if (!host.isConnected) closedHosts.delete(host); "
+    "return closedHosts.size; }, "
+    "configurable: false, writable: false, enumerable: false }); "
+    "} catch (e) {}"
 )
 
 # E02-T04: Playwright aria_snapshot печатает value текстовых полей, включая
@@ -146,16 +185,45 @@ _DOCUMENT_ORIGIN_INIT_SCRIPT = (
 # страницы сессии не затронуты: обычный просмотр не теряет содержимое
 # полей, а выход из строгого режима — явное закрытие вкладки, не тихое
 # ослабление по таймеру или навигации.
+# Все скрипты маскировки возвращают объект ``{count: n}``: вызов идёт
+# через ``wait_for_function`` (driver timeout, см.
+# MASKING_JS_TIMEOUT_MS), а он поллит до truthy — голый 0 или
+# undefined заставили бы его повторять скрипт до таймаута.
+# contenteditable: aria_snapshot и inner_text печатают его текст как
+# обычный текст страницы, поэтому введённый секрет там утекал мимо
+# input/textarea. Маскируется только корень редактирования
+# (isContentEditable, родитель не редактируем): вложенные
+# contenteditable и contenteditable=false-острова покрыты корнем.
+# Маскируются только текстовые узлы (первый — маской, остальные —
+# пустыми), оригиналы в stash парами [узел, текст]: замена innerHTML
+# уничтожила бы потомков, включая shadow hosts, чьё shadow-содержимое
+# восстановлением innerHTML не вернуть.
 _MASK_SENSITIVE_JS = """(mask) => {
   const tokens = new Set(['current-password', 'new-password', 'one-time-code']);
+  const sensitive = (el) => {
+    const auto = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
+    return auto.some((token) => tokens.has(token));
+  };
+  const editableRoot = (el) =>
+    el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable);
   let masked = 0;
   const visit = (root) => {
     for (const el of root.querySelectorAll('input, textarea')) {
-      const auto = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
-      const sensitive = el.type === 'password' || auto.some((token) => tokens.has(token));
-      if (!sensitive || !el.value || el.__slavikaiMasked !== undefined) continue;
+      if (!(el.type === 'password' || sensitive(el))) continue;
+      if (!el.value || el.__slavikaiMasked !== undefined) continue;
       el.__slavikaiMasked = el.value;
       el.value = mask;
+      masked += 1;
+    }
+    for (const el of root.querySelectorAll('[contenteditable]')) {
+      if (!editableRoot(el) || !sensitive(el)) continue;
+      if (!el.textContent.trim() || el.__slavikaiMaskedContent !== undefined) continue;
+      const walker = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      const stash = [];
+      let node;
+      while ((node = walker.nextNode())) stash.push([node, node.data]);
+      el.__slavikaiMaskedContent = stash;
+      stash.forEach(([textNode], index) => { textNode.data = index === 0 ? mask : ''; });
       masked += 1;
     }
     for (const el of root.querySelectorAll('*')) {
@@ -163,46 +231,71 @@ _MASK_SENSITIVE_JS = """(mask) => {
     }
   };
   visit(document);
-  return masked;
+  return {count: masked};
 }"""
 _RESTORE_SENSITIVE_JS = """() => {
+  let restored = 0;
   const visit = (root) => {
     for (const el of root.querySelectorAll('input, textarea')) {
       if (el.__slavikaiMasked === undefined) continue;
       el.value = el.__slavikaiMasked;
       delete el.__slavikaiMasked;
+      restored += 1;
     }
+    // По всем элементам, не по [contenteditable]: атрибут могли снять
+    // во время чтения, а stash обязан восстановиться.
     for (const el of root.querySelectorAll('*')) {
+      if (el.__slavikaiMaskedContent !== undefined) {
+        for (const [textNode, data] of el.__slavikaiMaskedContent) textNode.data = data;
+        delete el.__slavikaiMaskedContent;
+        restored += 1;
+      }
       if (el.shadowRoot) visit(el.shadowRoot);
     }
   };
   visit(document);
+  return {count: restored};
 }"""
 # Проверка после маскировки: сколько чувствительных полей всё ещё держат
-# реальное значение (включая открытые shadow roots). Ноль — маскировка
-# подтверждена; иначе snapshot модели не уходит (fail-closed).
+# реальное значение (включая открытые shadow roots и чувствительные
+# contenteditable). Ноль — маскировка подтверждена; иначе snapshot
+# модели не уходит (fail-closed).
 _VERIFY_MASKED_JS = """(mask) => {
   const tokens = new Set(['current-password', 'new-password', 'one-time-code']);
+  const sensitive = (el) => {
+    const auto = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
+    return auto.some((token) => tokens.has(token));
+  };
+  const editableRoot = (el) =>
+    el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable);
   let exposed = 0;
   const visit = (root) => {
     for (const el of root.querySelectorAll('input, textarea')) {
-      const auto = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
-      const sensitive = el.type === 'password' || auto.some((token) => tokens.has(token));
-      if (sensitive && el.value && el.value !== mask) exposed += 1;
+      if ((el.type === 'password' || sensitive(el)) && el.value && el.value !== mask) {
+        exposed += 1;
+      }
+    }
+    for (const el of root.querySelectorAll('[contenteditable]')) {
+      if (!editableRoot(el) || !sensitive(el)) continue;
+      const text = el.textContent.trim();
+      if (text && text !== mask) exposed += 1;
     }
     for (const el of root.querySelectorAll('*')) {
       if (el.shadowRoot) visit(el.shadowRoot);
     }
   };
   visit(document);
-  return exposed;
+  return {count: exposed};
 }"""
 # Строгая маскировка для observation после ручного входа: ВСЕ непустые
-# текстовые поля (input и textarea, кроме file — ему value не присвоить),
-# включая открытые shadow roots. MFA-код в обычном поле без
-# autocomplete="one-time-code" структурно неотличим от любого текста,
-# поэтому после handoff модели не уходит ни одно введённое значение.
+# текстовые поля (input и textarea, кроме file — ему value не присвоить)
+# и ВСЕ непустые contenteditable-корни, включая открытые shadow roots.
+# MFA-код в обычном поле без autocomplete="one-time-code" структурно
+# неотличим от любого текста, поэтому после handoff модели не уходит
+# ни одно введённое значение.
 _MASK_ALL_TEXT_FIELDS_JS = """(mask) => {
+  const editableRoot = (el) =>
+    el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable);
   let masked = 0;
   const visit = (root) => {
     for (const el of root.querySelectorAll('input, textarea')) {
@@ -211,28 +304,56 @@ _MASK_ALL_TEXT_FIELDS_JS = """(mask) => {
       el.value = mask;
       masked += 1;
     }
+    for (const el of root.querySelectorAll('[contenteditable]')) {
+      if (!editableRoot(el)) continue;
+      if (!el.textContent.trim() || el.__slavikaiMaskedContent !== undefined) continue;
+      const walker = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      const stash = [];
+      let node;
+      while ((node = walker.nextNode())) stash.push([node, node.data]);
+      el.__slavikaiMaskedContent = stash;
+      stash.forEach(([textNode], index) => { textNode.data = index === 0 ? mask : ''; });
+      masked += 1;
+    }
     for (const el of root.querySelectorAll('*')) {
       if (el.shadowRoot) visit(el.shadowRoot);
     }
   };
   visit(document);
-  return masked;
+  return {count: masked};
 }"""
-# Подтверждение строгой маскировки: ни одно текстовое поле не держит
-# реальное значение. Ноль — snapshot безопасен; иначе он не уходит модели.
+# Подтверждение строгой маскировки: ни одно текстовое поле и ни один
+# contenteditable-корень не держат реальное значение, и в документе нет
+# зарегистрированных closed shadow roots (их содержимое маскировке
+# недоступно — отсутствие секретов подтвердить нельзя, observation
+# запрещён, а не молча пропущен). Отсутствующий accessor реестра —
+# тоже неподтверждённость. Ноль — snapshot безопасен.
 _VERIFY_ALL_MASKED_JS = """(mask) => {
+  const editableRoot = (el) =>
+    el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable);
   let exposed = 0;
   const visit = (root) => {
     for (const el of root.querySelectorAll('input, textarea')) {
       if (el.type === 'file') continue;
       if (el.value && el.value !== mask) exposed += 1;
     }
+    for (const el of root.querySelectorAll('[contenteditable]')) {
+      if (!editableRoot(el)) continue;
+      const text = el.textContent.trim();
+      if (text && text !== mask) exposed += 1;
+    }
     for (const el of root.querySelectorAll('*')) {
       if (el.shadowRoot) visit(el.shadowRoot);
     }
   };
   visit(document);
-  return exposed;
+  try {
+    const closedCount = window.__slavikai_closed_shadow_count__;
+    exposed += typeof closedCount === 'function' ? closedCount() : 1;
+  } catch (e) {
+    exposed += 1;
+  }
+  return {count: exposed};
 }"""
 
 
@@ -741,6 +862,33 @@ class PlaywrightBrowserBackend:
             "select|submit|wait|tabs|switch_tab|close_tab|download|close|login_handoff"
         )
 
+    @staticmethod
+    def _run_masking_js(frame: Frame, js: str, *, failure: str) -> int:
+        """One masking script in one frame, bounded by the driver.
+
+        ``wait_for_function`` with ``MASKING_JS_TIMEOUT_MS`` instead of
+        bare ``evaluate``: on a page whose main thread is blocked the
+        driver raises TimeoutError instead of hanging the executor.
+        The scripts return ``{count: n}`` (truthy even for zero, so
+        the poll runs the script exactly once). Any error, timeout
+        or malformed result is a static-message refusal — raw
+        Playwright/JS error text can embed page content and never
+        reaches the model.
+        """
+        try:
+            handle = frame.wait_for_function(
+                js, arg=SENSITIVE_VALUE_MASK, timeout=MASKING_JS_TIMEOUT_MS
+            )
+            value = handle.json_value()
+        except Exception as exc:  # noqa: BLE001 - mapped to static refusal
+            raise _SafeBrowserError(failure) from exc
+        if not isinstance(value, dict):
+            raise _SafeBrowserError(failure)
+        count = value.get("count")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise _SafeBrowserError(failure)
+        return count
+
     @contextlib.contextmanager
     def _masked_fields(
         self,
@@ -751,37 +899,81 @@ class PlaywrightBrowserBackend:
     ) -> Iterator[tuple[int, bool]]:
         """Mask field values for one model-visible read, then restore.
 
-        Strict masking (every non-empty text field) applies when
-        explicitly requested (observation after manual login) OR the
-        page is in the session strict set (the login page until it is
-        closed): an MFA code can sit in a plain field without
-        ``autocomplete``, and absence of secrets cannot be confirmed
-        otherwise. Otherwise only structurally sensitive fields
-        (password / password-or-OTP autocomplete, input and textarea,
-        including open shadow roots) are masked. Masking is verified
-        before the read: if any field still holds its real value the
-        read is withheld — an explicit refusal, not a fallback.
-        Yields ``(masked_count, strict)``.
+        Strict masking (every non-empty text field and contenteditable
+        root) applies when explicitly requested (observation after
+        manual login) OR the page is in the session strict set (the
+        login page until it is closed): an MFA code can sit in a plain
+        field without ``autocomplete``, and absence of secrets cannot
+        be confirmed otherwise. Strict masking also withholds the
+        read when the document holds a registered closed shadow root
+        (see ``_CLOSED_SHADOW_COUNT_PROPERTY``): its fields are
+        unreachable, so absence cannot be confirmed. Otherwise only
+        structurally sensitive fields (password / password-or-OTP
+        autocomplete on input, textarea and contenteditable roots,
+        including open shadow roots) are masked.
+
+        Masking is verified before AND after the read (a page script
+        or framework re-render can put the real value back during the
+        snapshot; a frame added during the read is verified too).
+        Every mask/verify/restore script is bounded by
+        ``MASKING_JS_TIMEOUT_MS``; a timeout or error withholds the
+        observation — an explicit refusal, not a fallback — and
+        restore is still attempted. A failed restore withholds the
+        result too: silently leaving ``[redacted]`` in the user's
+        form (submittable as-is) is worse than refusing. Yields
+        ``(masked_count, strict)``.
         """
         strict = mask_all_text_fields or page_id in self._strict_masking_pages
         mask_js = _MASK_ALL_TEXT_FIELDS_JS if strict else _MASK_SENSITIVE_JS
         verify_js = _VERIFY_ALL_MASKED_JS if strict else _VERIFY_MASKED_JS
+        unconfirmed = "sensitive field masking could not be confirmed; observation withheld"
         frames = list(page.frames)
+        if not frames:
+            # A live page always has at least its main frame; an empty
+            # list means masking would silently cover nothing.
+            raise _SafeBrowserError(unconfirmed)
         masked = 0
+        seen: list[Frame] = list(frames)
+        primary: BaseException | None = None
         try:
             for frame in frames:
-                masked += int(frame.evaluate(mask_js, SENSITIVE_VALUE_MASK))
+                masked += self._run_masking_js(frame, mask_js, failure=unconfirmed)
             for frame in frames:
-                exposed = int(frame.evaluate(verify_js, SENSITIVE_VALUE_MASK))
-                if exposed:
-                    raise _SafeBrowserError(
-                        "sensitive field masking could not be confirmed; observation withheld"
-                    )
+                if self._run_masking_js(frame, verify_js, failure=unconfirmed):
+                    raise _SafeBrowserError(unconfirmed)
             yield masked, strict
+            # Re-verify on the current frame set before the caller may
+            # use what it read: values restored by page JS during the
+            # read, or a frame added mid-read, withhold the result.
+            for frame in page.frames:
+                if frame not in seen:
+                    seen.append(frame)
+                if self._run_masking_js(frame, verify_js, failure=unconfirmed):
+                    raise _SafeBrowserError(unconfirmed)
+        except BaseException as exc:
+            # Первичная причина отказа сохраняется: на зависшей
+            # странице restore тоже упадёт по таймауту, но observation
+            # запрещена из-за неподтверждённой маскировки.
+            primary = exc
+            raise
         finally:
-            for frame in frames:
-                if not frame.is_detached():
-                    frame.evaluate(_RESTORE_SENSITIVE_JS)
+            restore_failure = "sensitive field masking could not be restored; observation withheld"
+            restore_failed = False
+            for frame in seen:
+                if frame.is_detached():
+                    continue
+                try:
+                    self._run_masking_js(frame, _RESTORE_SENSITIVE_JS, failure=restore_failure)
+                except _SafeBrowserError:
+                    if frame.is_detached():
+                        # The document went away mid-restore: nothing
+                        # left to restore in it.
+                        continue
+                    # Остальные фреймы всё равно восстанавливаем:
+                    # отказ по одному не оставляет маску в других.
+                    restore_failed = True
+            if restore_failed and primary is None:
+                raise _SafeBrowserError(restore_failure)
 
     def _observation(
         self,

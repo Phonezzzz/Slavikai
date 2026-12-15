@@ -406,12 +406,24 @@ Parent directories: dedicated profile/lease roots и owner-каталоги кв
 сверху вниз (O_NOFOLLOW + fstat owner + fchmod 0700 через fd); любой group/other-writable
 non-sticky предок над root — fail-closed отказ.
 Read/find `inner_text` идёт через ту же mask/verify/restore, что snapshot (strict на
-страницах ручного входа, структурно чувствительные input/textarea — иначе).
-Честный остаток (не закрыт, partial): generation target seam; strict-masking не покрывает
-contenteditable и closed shadow roots, у mask/verify/restore evaluate нет driver timeout;
-секрет в самом path-сегменте URL безопасным представлением не убирается; предки выше
-dedicated roots проверяются, но не затягиваются.
-Claim `runtime.browser.session_service` v11.
+страницах ручного входа, структурно чувствительные поля — иначе). Маскировка покрывает
+contenteditable-корни (strict — все непустые, иначе — с password/OTP autocomplete;
+маскируются текстовые узлы, оригиналы восстанавливаются). Mask/verify/restore идут
+через `wait_for_function` с driver timeout вместо голого `evaluate`: зависший main
+thread запрещает observation за ограниченное время, а не вешает executor; verify —
+до и после чтения по актуальному набору фреймов; пустой список фреймов — отказ;
+упавший restore запрещает результат, а не оставляет маску в форме пользователя.
+Strict-masking запрещает observation при зарегистрированном closed shadow root
+(init-скрипт контекста оборачивает `attachShadow` до скриптов страницы, запечатанный
+count-accessor): поля внутри недостижимы, отсутствие секретов не подтвердить.
+Честный остаток (не закрыт, partial): generation target seam; declarative closed
+shadow (`<template shadowrootmode>`) и `attachShadow` другого realm обходят реестр
+(текущие Playwright aria_snapshot/inner_text closed roots не пробивают — проверено
+на Chromium, это документированный остаток, не заявленная гарантия), non-strict
+masking при closed roots observation не запрещает; секрет в самом path-сегменте URL
+безопасным представлением не убирается; предки выше dedicated roots проверяются,
+но не затягиваются.
+Claim `runtime.browser.session_service` v12.
 
 ## Зависимости и порядок
 

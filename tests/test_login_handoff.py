@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from core.approval_policy import ApprovalContext, ApprovalRequired
 from core.browser_lease import BrowserProfileBusyError
@@ -68,62 +69,112 @@ LOGIN_URL = "https://login.example.test/signin"
 
 class _Field:
     def __init__(
-        self, name: str, *, sensitive: bool, value: str = "", maskable: bool = True
+        self,
+        name: str,
+        *,
+        sensitive: bool,
+        value: str = "",
+        maskable: bool = True,
+        contenteditable: bool = False,
     ) -> None:
         self.name = name
         self.sensitive = sensitive
         self.value = value
         self.maskable = maskable
+        self.contenteditable = contenteditable
         self.stash: str | None = None
 
 
+class _JSHandle:
+    def __init__(self, value: dict[str, int]) -> None:
+        self._value = value
+
+    def json_value(self) -> dict[str, int]:
+        return self._value
+
+
 class _Frame:
-    """Эмулирует DOM-семантику скриптов маскировки по их идентичности."""
+    """Эмулирует DOM-семантику скриптов маскировки по их идентичности.
+
+    Маскировка обязана идти через ``wait_for_function`` с driver
+    timeout (E02 remainder): голый ``evaluate`` без таймаута здесь
+    намеренно не реализован — его вызов упадёт AttributeError.
+    ``fail_on`` инжектит PlaywrightTimeoutError на выбранной фазе
+    (mask — после частичной маскировки, как зависший JS посреди
+    работы); текст ошибки несёт секрет, чтобы тест доказывал, что
+    он не утекает в результат.
+    """
 
     def __init__(self, page: _LoginPage) -> None:
         self.page = page
         self.detached = False
+        self.fail_on: str | None = None
 
     def _visible_fields(self, script: str) -> list[_Field]:
         # Скрипт без обхода shadowRoot полей в shadow DOM не видит — как в
-        # реальном Chromium с document.querySelectorAll.
-        fields = list(self.page.fields)
+        # реальном Chromium с document.querySelectorAll. Скрипт без
+        # contenteditable-селектора не видит contenteditable-полей.
+        fields = [
+            field
+            for field in self.page.fields
+            if not field.contenteditable
+            or "isContentEditable" in script
+            or script == desktop_browser_tool._RESTORE_SENSITIVE_JS
+        ]
         if "shadowRoot" in script:
             fields += self.page.shadow_fields
         return fields
 
-    def evaluate(self, script: str, arg: object = None) -> int | None:
-        if script == desktop_browser_tool._MASK_SENSITIVE_JS:
+    def _maybe_fail(self, phase: str) -> None:
+        if self.fail_on == phase:
+            raise PlaywrightTimeoutError(f"driver timeout near {PASSWORD}")
+
+    def wait_for_function(
+        self, script: str, *, arg: object = None, timeout: float | None = None
+    ) -> _JSHandle:
+        assert timeout == desktop_browser_tool.MASKING_JS_TIMEOUT_MS
+        if script in (
+            desktop_browser_tool._MASK_SENSITIVE_JS,
+            desktop_browser_tool._MASK_ALL_TEXT_FIELDS_JS,
+        ):
+            strict = script == desktop_browser_tool._MASK_ALL_TEXT_FIELDS_JS
             masked = 0
             for field in self._visible_fields(script):
-                if field.sensitive and field.maskable and field.value and field.stash is None:
+                if (
+                    (strict or field.sensitive)
+                    and field.maskable
+                    and field.value
+                    and field.stash is None
+                ):
                     field.stash, field.value = field.value, str(arg)
                     masked += 1
-            return masked
-        if script == desktop_browser_tool._VERIFY_MASKED_JS:
-            return sum(
+            self._maybe_fail("mask")
+            return _JSHandle({"count": masked})
+        if script in (
+            desktop_browser_tool._VERIFY_MASKED_JS,
+            desktop_browser_tool._VERIFY_ALL_MASKED_JS,
+        ):
+            self._maybe_fail("verify")
+            strict = script == desktop_browser_tool._VERIFY_ALL_MASKED_JS
+            exposed = sum(
                 1
                 for field in self._visible_fields(script)
-                if field.sensitive and field.value and field.value != str(arg)
+                if (strict or field.sensitive) and field.value and field.value != str(arg)
             )
-        if script == desktop_browser_tool._MASK_ALL_TEXT_FIELDS_JS:
-            masked = 0
-            for field in self._visible_fields(script):
-                if field.maskable and field.value and field.stash is None:
-                    field.stash, field.value = field.value, str(arg)
-                    masked += 1
-            return masked
-        if script == desktop_browser_tool._VERIFY_ALL_MASKED_JS:
-            return sum(
-                1
-                for field in self._visible_fields(script)
-                if field.value and field.value != str(arg)
-            )
+            if strict:
+                # Closed shadow roots маскировке недоступны: строгая
+                # проверка считает их неподтверждённостью.
+                assert "__slavikai_closed_shadow_count__" in script
+                exposed += self.page.closed_shadow_hosts
+            return _JSHandle({"count": exposed})
         if script == desktop_browser_tool._RESTORE_SENSITIVE_JS:
+            self._maybe_fail("restore")
+            restored = 0
             for field in self._visible_fields(script):
                 if field.stash is not None:
                     field.value, field.stash = field.stash, None
-            return None
+                    restored += 1
+            return _JSHandle({"count": restored})
         raise AssertionError(f"unexpected script: {script[:40]}")
 
     def is_detached(self) -> bool:
@@ -162,6 +213,7 @@ class _LoginPage:
             _Field("ShadowCode", sensitive=True),
         ]
         self.frames = [_Frame(self)]
+        self.closed_shadow_hosts = 0
 
     def locator(self, selector: str) -> _BodyLocator:
         assert selector == "body"
@@ -804,6 +856,144 @@ def test_handoff_resume_withheld_when_plain_field_unmaskable(
     tool.close()
 
 
+# --- E02 masking remainder: contenteditable, closed shadow, timeout -------
+
+
+def test_snapshot_masks_sensitive_contenteditable_only(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    # Обычный snapshot: contenteditable с autocomplete one-time-code —
+    # структурно чувствительный, маскируется; обычный contenteditable
+    # текст страницы остаётся видимым (структурная граница, не угадывание).
+    tool = _tool(tmp_path)
+    opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": LOGIN_URL}))
+    assert opened.ok
+    page = playwright.chromium.contexts[0].pages[0]
+    otp_editor = _Field("OtpEditor", sensitive=True, value=OTP, contenteditable=True)
+    note_editor = _Field("NoteEditor", sensitive=False, value="public note", contenteditable=True)
+    page.fields.extend([otp_editor, note_editor])
+
+    snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+
+    assert snapshot.ok
+    text = str(snapshot.data["snapshot"])
+    assert OTP not in text
+    assert "public note" in text
+    assert otp_editor.value == OTP  # восстановлено после снимка
+    assert note_editor.value == "public note"
+    tool.close()
+
+
+def test_handoff_resume_masks_plain_contenteditable(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    # Строгая маскировка после ручного входа: секрет, введённый в
+    # обычный contenteditable без autocomplete, не уходит в snapshot.
+    tool = _tool(tmp_path)
+    with pytest.raises(UserAuthRequired) as paused:
+        tool.handle(_handoff())
+    page = playwright.chromium.contexts[0].pages[0]
+    editor = _Field("Editor", sensitive=False, value=PLAIN_MFA, contenteditable=True)
+    page.fields.append(editor)
+    page.fields[1].value = PASSWORD
+    attempt = paused.value.request.attempt_id
+
+    result = tool.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "login_handoff", "url": LOGIN_URL},
+            user_auth_resume=attempt,
+        )
+    )
+
+    assert result.ok
+    assert PLAIN_MFA not in repr(result.data)
+    assert PASSWORD not in repr(result.data)
+    assert editor.value == PLAIN_MFA  # восстановлено
+    tool.close()
+
+
+def test_strict_observation_withheld_with_closed_shadow_root(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    # Closed shadow root маскировке недоступен: строгая observation
+    # запрещена явным отказом, а не молча пропущена. Поля при этом
+    # восстановлены (mask успел отработать до verify).
+    tool = _tool(tmp_path)
+    with pytest.raises(UserAuthRequired) as paused:
+        tool.handle(_handoff())
+    page = playwright.chromium.contexts[0].pages[0]
+    page.closed_shadow_hosts = 1
+    page.fields[1].value = PASSWORD
+    attempt = paused.value.request.attempt_id
+
+    result = tool.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "login_handoff", "url": LOGIN_URL},
+            user_auth_resume=attempt,
+        )
+    )
+
+    assert not result.ok
+    assert "masking could not be confirmed" in str(result.error)
+    assert "snapshot" not in result.data
+    assert PASSWORD not in repr(result.data)
+    assert page.fields[1].value == PASSWORD  # восстановлено
+    tool.close()
+
+
+@pytest.mark.parametrize("phase", ["mask", "verify", "restore"])
+def test_masking_driver_timeout_withholds_observation(
+    tmp_path: Path, playwright: _Playwright, phase: str
+) -> None:
+    # Driver timeout на любой фазе mask/verify/restore: observation
+    # запрещена, секрет из текста ошибки драйвера не утекает, снимка
+    # в результате нет. После mask/verify timeout поля восстановлены;
+    # после restore timeout поле остаётся замаскированным со stash, и
+    # следующий успешный snapshot восстанавливает оригинал.
+    tool = _tool(tmp_path)
+    opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": LOGIN_URL}))
+    assert opened.ok
+    page = playwright.chromium.contexts[0].pages[0]
+    page.type_credentials()
+    page.frames[0].fail_on = phase
+
+    snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+
+    assert not snapshot.ok
+    assert "snapshot" not in snapshot.data
+    assert PASSWORD not in repr(snapshot.data)
+    assert PASSWORD not in str(snapshot.error)
+    if phase == "restore":
+        assert "could not be restored" in str(snapshot.error)
+        assert page.fields[1].value == SENSITIVE_VALUE_MASK
+        assert page.fields[1].stash == PASSWORD
+        page.frames[0].fail_on = None
+        retry = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+        assert retry.ok
+        assert PASSWORD not in str(retry.data["snapshot"])
+        assert page.fields[1].value == PASSWORD  # stash восстановлен
+    else:
+        assert "masking could not be confirmed" in str(snapshot.error)
+        assert page.fields[1].value == PASSWORD  # restore отработал
+    tool.close()
+
+
+def test_init_script_registers_closed_shadow_roots(tmp_path: Path, playwright: _Playwright) -> None:
+    # Реестр closed shadow ставится init-скриптом контекста до
+    # скриптов страницы; поведение на реальном Chromium — opt-in
+    # e2e ниже.
+    tool = _tool(tmp_path)
+    opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": LOGIN_URL}))
+    assert opened.ok
+    scripts = playwright.chromium.contexts[0].init_scripts
+    assert len(scripts) == 1
+    assert "attachShadow" in scripts[0]
+    assert "__slavikai_closed_shadow_count__" in scripts[0]
+    tool.close()
+
+
 def test_failed_close_during_handoff_restart_keeps_lease(
     tmp_path: Path, playwright: _Playwright
 ) -> None:
@@ -1215,13 +1405,128 @@ def test_real_chromium_strict_observation_withheld_when_unmaskable(tmp_path: Pat
         opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
         assert opened.ok, opened.error
         backend, page_id, page = _backend_and_page(tool)
-        with pytest.raises(RuntimeError, match="masking could not be confirmed"):
+        with pytest.raises(ValueError, match="masking could not be confirmed"):
             backend._observation(
                 page_id,
                 page,
                 ToolRequest("desktop_browser", {"operation": "snapshot"}),
                 mask_all_text_fields=True,
             )
+    finally:
+        tool.close()
+        server.shutdown()
+
+
+CE_SECRET = "ce-plain-secret-31415"
+CE_OTP = "ce-otp-27182"
+CLOSED_PW = "closed-shadow-pw-16180"
+
+CONTENTEDITABLE_CLOSED_HTML = """<!doctype html><html><body><h1>Sign in</h1>
+<div id="ce" contenteditable="true"><b>ce-plain-</b>secret-31415</div>
+<div id="ce-otp" contenteditable="true" autocomplete="one-time-code">CE_OTP_VALUE</div>
+<div id="closed-host"></div>
+<script>
+  const root = document.getElementById('closed-host').attachShadow({mode: 'closed'});
+  root.innerHTML = '<input type="password" value="CLOSED_PW_VALUE">';
+</script>
+</body></html>
+""".replace("CE_OTP_VALUE", CE_OTP).replace("CLOSED_PW_VALUE", CLOSED_PW)
+
+
+class _ContenteditableClosedHandler(_FormHandler):
+    html = CONTENTEDITABLE_CLOSED_HTML
+
+
+@pytest.mark.skipif(
+    os.environ.get("SLAVIK_RUN_BROWSER_PERSISTENCE_E2E") != "1",
+    reason="real headless Chromium redaction check is opt-in",
+)
+def test_real_chromium_contenteditable_and_closed_shadow(tmp_path: Path) -> None:
+    # Реальный Chromium: чувствительный contenteditable маскируется в
+    # обычном snapshot, обычный виден; closed shadow в snapshot не
+    # пробивается, но строгая observation при нём запрещена (реестр
+    # init-скрипта); после удаления host строгая observation маскирует
+    # оба contenteditable и восстанавливает разметку.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ContenteditableClosedHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/login"
+    tool = _tool(tmp_path)
+    try:
+        opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
+        assert opened.ok, opened.error
+        backend, page_id, page = _backend_and_page(tool)
+
+        snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+        assert snapshot.ok, snapshot.error
+        text = str(snapshot.data["snapshot"])
+        assert CE_OTP not in text
+        assert CLOSED_PW not in text
+        assert CE_SECRET in text  # обычный contenteditable — текст страницы
+
+        with pytest.raises(ValueError, match="masking could not be confirmed"):
+            backend._observation(
+                page_id,
+                page,
+                ToolRequest("desktop_browser", {"operation": "snapshot"}),
+                mask_all_text_fields=True,
+            )
+
+        page.evaluate("() => document.getElementById('closed-host').remove()")
+        observation = backend._observation(
+            page_id,
+            page,
+            ToolRequest("desktop_browser", {"operation": "snapshot"}),
+            mask_all_text_fields=True,
+        )
+        text = str(observation["snapshot"])
+        assert CE_SECRET not in text and CE_OTP not in text
+        restored = page.evaluate(
+            "() => ({ce: document.getElementById('ce').innerHTML,"
+            " otp: document.getElementById('ce-otp').textContent})"
+        )
+        assert restored == {"ce": "<b>ce-plain-</b>secret-31415", "otp": CE_OTP}
+    finally:
+        tool.close()
+        server.shutdown()
+
+
+BUSY_HTML = """<!doctype html><html><body><h1>Busy</h1>
+<input type="password" value="busy-pw">
+<script>setTimeout(() => { while (true) {} }, 100);</script>
+</body></html>
+"""
+
+
+class _BusyHandler(_FormHandler):
+    html = BUSY_HTML
+
+
+@pytest.mark.skipif(
+    os.environ.get("SLAVIK_RUN_BROWSER_PERSISTENCE_E2E") != "1",
+    reason="real headless Chromium redaction check is opt-in",
+)
+def test_real_chromium_masking_timeout_on_busy_page(tmp_path: Path) -> None:
+    # Заблокированный main thread: mask/verify/restore ограничены
+    # driver timeout — snapshot запрещён за ограниченное время, а не
+    # висит на evaluate неограниченно.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _BusyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/login"
+    tool = _tool(tmp_path)
+    try:
+        opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
+        assert opened.ok, opened.error
+        time.sleep(0.5)  # main thread заблокирован
+        started = time.monotonic()
+        snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+        elapsed = time.monotonic() - started
+        assert not snapshot.ok
+        assert "masking could not be confirmed" in str(snapshot.error)
+        assert "snapshot" not in snapshot.data
+        # mask timeout + restore timeout, с запасом; не неограниченно.
+        assert elapsed < 2 * desktop_browser_tool.MASKING_JS_TIMEOUT_MS / 1000 + 5
     finally:
         tool.close()
         server.shutdown()
