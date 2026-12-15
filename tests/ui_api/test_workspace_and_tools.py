@@ -939,6 +939,11 @@ def test_ui_project_github_import_runs_after_approval(monkeypatch, tmp_path) -> 
             assert isinstance(content, str)
             assert "GitHub import completed" in content
             assert "Code=1, Docs=1" in content
+            assert payload.get("github_import") == {
+                "cloned": True,
+                "indexed": True,
+                "index_error_code": None,
+            }
         finally:
             await client.close()
 

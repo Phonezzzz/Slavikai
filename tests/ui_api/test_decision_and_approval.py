@@ -640,6 +640,7 @@ def test_ui_decision_respond_project_command_github_import_resumes_clone_and_ind
             assert data.get("command") == "github_import"
             assert data.get("repo_url") == "https://github.com/example/repo"
             assert data.get("root_applied") == str(target_path)
+            assert data.get("index_error_code") is None
             assert "GitHub import completed" in str(data.get("result"))
 
             workspace_root = await hub.get_workspace_root(session_id)

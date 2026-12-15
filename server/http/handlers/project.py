@@ -337,6 +337,8 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                     branch=branch,
                     target_path=target_path,
                 )
+                indexed: bool | None = None
+                index_error_code: str | None = None
                 if not cloned:
                     response_text = f"Командный режим (без MWV)\n{clone_result}"
                 else:
@@ -401,6 +403,15 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                     {
                         "session_id": session_id,
                         "lane": WORKSPACE_LANE,
+                        # Structured indexing status, same shape the
+                        # decision-resume path returns: a delegation
+                        # refusal is distinguishable by code, not only
+                        # by warning text; a successful clone stays ok.
+                        "github_import": {
+                            "cloned": cloned,
+                            "indexed": indexed,
+                            "index_error_code": index_error_code,
+                        },
                         "messages": messages,
                         "workspace_messages": workspace_messages,
                         "decision": _normalize_ui_decision(current_decision, session_id=session_id),
