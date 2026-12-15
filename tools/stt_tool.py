@@ -1,19 +1,30 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from config.stt_config import SttConfig
 from shared.models import JSONValue, ToolRequest, ToolResult
 from tools.http_client import HttpClient, HttpResult
+from tools.provider_key import resolve_tool_api_key
 
 SANDBOX_AUDIO = Path("sandbox/audio")
 SANDBOX_AUDIO.mkdir(parents=True, exist_ok=True)
 
 
 class SttTool:
-    def __init__(self, http_client: HttpClient, config: SttConfig | None = None) -> None:
+    def __init__(
+        self,
+        http_client: HttpClient,
+        config: SttConfig | None = None,
+        *,
+        api_key_provider: Callable[[], str | None] | None = None,
+    ) -> None:
         self.http = http_client
         self.config = config or SttConfig()
+        # Bounded credential handle (ADR-0007): when present it is the
+        # only key source, re-gated on every provider request.
+        self._api_key_provider = api_key_provider
 
     def handle(self, request: ToolRequest) -> ToolResult:
         file_path_raw = str(request.args.get("file_path") or "").strip()
@@ -28,7 +39,9 @@ class SttTool:
         if not file_path.exists():
             return ToolResult.failure("Файл не найден.")
 
-        api_key = self.config.resolve_api_key()
+        api_key, refusal = resolve_tool_api_key(self._api_key_provider, self.config.resolve_api_key)
+        if refusal is not None:
+            return refusal
         if not api_key:
             return ToolResult.failure(
                 "STT API key не задан (env OPENAI_API_KEY/STT_API_KEY или Settings → API Keys)."

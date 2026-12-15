@@ -63,7 +63,21 @@ PROVIDER_API_KEY_ENV: Final[dict[str, str]] = {
     "inception": "INCEPTION_API_KEY",
     "openai": "OPENAI_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    # Agent-internal tool providers (ADR-0007 route audit): the web
+    # search tool spends these keys, so they are owner credentials
+    # gated by the same resolver instead of tool-local env reads.
+    "serper": "SERPER_API_KEY",
+    "serpapi": "SERPAPI_API_KEY",
 }
+# Legacy key sources the agent-internal tools used to read themselves.
+# They stay owner credentials: the resolver reads them live (rotation
+# and revocation apply on the next request) and only after the
+# delegation gate. The STT alias is purpose-scoped so a legacy STT key
+# never becomes a chat/catalog credential.
+STT_LEGACY_API_KEY_ENV: Final[str] = "STT_API_KEY"
+WEB_SEARCH_LEGACY_API_KEY_PATH: Final[Path] = (
+    Path(__file__).resolve().parents[3] / "config" / "web_search_api_key.txt"
+)
 XAI_MODELS_ENDPOINT: Final[str] = "https://api.x.ai/v1/models"
 OPENROUTER_MODELS_ENDPOINT: Final[str] = "https://openrouter.ai/api/v1/models"
 DEEPSEEK_MODELS_ENDPOINT: Final[str] = "https://api.deepseek.com/models"
@@ -699,6 +713,20 @@ def _load_provider_env_api_key(provider: str) -> str | None:
     return normalized or None
 
 
+def _load_legacy_tool_api_key(provider: str, purpose: KeyPurpose) -> str | None:
+    """Legacy agent-internal tool key sources, read live per resolve."""
+    if provider == "openai" and purpose == "stt":
+        normalized = os.getenv(STT_LEGACY_API_KEY_ENV, "").strip()
+        return normalized or None
+    if provider in {"serper", "serpapi"}:
+        try:
+            normalized = WEB_SEARCH_LEGACY_API_KEY_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return normalized or None
+    return None
+
+
 def _resolve_provider_api_key(
     provider: str,
     *,
@@ -732,6 +760,10 @@ def _resolve_provider_api_key(
     if env_key is not None:
         access.require(provider, purpose)
         return env_key
+    legacy_key = _load_legacy_tool_api_key(provider, purpose)
+    if legacy_key is not None:
+        access.require(provider, purpose)
+        return legacy_key
     saved = (
         settings_api_keys
         if settings_api_keys is not None

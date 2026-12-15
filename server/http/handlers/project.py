@@ -354,6 +354,11 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                             owner_principal_id=owner_principal_id,
                             memory_root=api.PROJECT_ROOT / "memory",
                         ).vectors_db,
+                        embeddings_api_key_provider=_provider_key_handle(
+                            "openai",
+                            access=_key_access_for_request(request),
+                            purpose="embeddings",
+                        ),
                     )
                     await _publish_agent_activity(
                         hub,

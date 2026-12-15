@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import shlex
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 from urllib.parse import urlparse
@@ -115,6 +116,7 @@ def index_imported_project(
     *,
     workspace_root: Path | None = None,
     vectors_db_path: Path | None = None,
+    embeddings_api_key_provider: Callable[[], str | None] | None = None,
 ) -> tuple[bool, str]:
     try:
         tool_result = handle_project_request(
@@ -124,6 +126,9 @@ def index_imported_project(
             ),
             workspace_root=workspace_root,
             vectors_db_path=vectors_db_path,
+            # ADR-0007: indexing spends the embeddings key under the
+            # caller's principal, never a tool-local owner resolve.
+            embeddings_api_key_provider=embeddings_api_key_provider,
         )
     except Exception as exc:  # noqa: BLE001
         return False, f"project index exception: {exc}"

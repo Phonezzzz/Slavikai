@@ -9,6 +9,7 @@ from config.ui_embeddings_settings import load_ui_embeddings_settings, resolve_o
 from memory.vector_index import VectorIndex
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.sandbox import SandboxViolationError, normalize_sandbox_path
+from tools.provider_key import delegation_refusal, resolve_tool_api_key
 
 ALLOWED_EXTENSIONS: Final[tuple[str, ...]] = (".py", ".md", ".txt")
 IGNORED_DIRS: Final[set[str]] = {".git", "__pycache__", "venv", ".venv"}
@@ -40,6 +41,7 @@ def handle_project_request(
     *,
     workspace_root: Path | None = None,
     vectors_db_path: Path | str | None = None,
+    embeddings_api_key_provider: Callable[[], str | None] | None = None,
 ) -> ToolResult:
     # The caller binds its own workspace root and vectors DB (owner:
     # legacy sandbox/project + memory/vectors.db; member: its
@@ -54,12 +56,26 @@ def handle_project_request(
     if not db_path.parent.exists():
         db_path.parent.mkdir(parents=True, exist_ok=True)
     embeddings = load_ui_embeddings_settings()
+    # ADR-0007: the OpenAI embeddings key is an owner credential. With
+    # a bounded handle (scoped Agent / HTTP caller) it is gated before
+    # any indexing work and re-gated by VectorIndex on every provider
+    # request; without one (direct/local owner use) the legacy resolve
+    # applies. A local embeddings route never materializes the key.
+    openai_api_key: str | Callable[[], str | None] | None = None
+    if embeddings.provider == "openai":
+        if embeddings_api_key_provider is not None:
+            _key, refusal = resolve_tool_api_key(embeddings_api_key_provider, lambda: None)
+            if refusal is not None:
+                return refusal
+            openai_api_key = embeddings_api_key_provider
+        else:
+            openai_api_key = resolve_openai_api_key()
     index = VectorIndex(
         str(db_path),
         provider=embeddings.provider,
         local_model=embeddings.local_model,
         openai_model=embeddings.openai_model,
-        openai_api_key=resolve_openai_api_key(),
+        openai_api_key=openai_api_key,
     )
     try:
         return _dispatch_project_command(request, index, root)
@@ -74,8 +90,13 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Pa
     if cmd == "index":
         try:
             index.ensure_runtime_ready()
-        except RuntimeError as exc:
-            return ToolResult.failure(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            refusal = delegation_refusal(exc)
+            if refusal is not None:
+                return refusal
+            if isinstance(exc, RuntimeError):
+                return ToolResult.failure(str(exc))
+            raise
         path_str = args[0] if args else "."
         try:
             base = _normalize_path(path_str, root)
@@ -117,6 +138,11 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Pa
                     else:
                         indexed_docs += 1
                 except Exception as exc:  # noqa: BLE001
+                    refusal = delegation_refusal(exc)
+                    if refusal is not None:
+                        # Revoked/expired mid-index: stop, do not bury
+                        # the refusal in the skipped list as success.
+                        return refusal
                     skipped.append(f"{full_path}: {exc}")
 
         return ToolResult.success(
@@ -140,10 +166,21 @@ def _dispatch_project_command(request: ToolRequest, index: VectorIndex, root: Pa
             return ToolResult.failure("Пустой поисковый запрос.")
         try:
             index.ensure_runtime_ready()
-        except RuntimeError as exc:
-            return ToolResult.failure(str(exc))
-        results_code = index.search(query, namespace="code")
-        results_docs = index.search(query, namespace="docs")
+        except Exception as exc:  # noqa: BLE001
+            refusal = delegation_refusal(exc)
+            if refusal is not None:
+                return refusal
+            if isinstance(exc, RuntimeError):
+                return ToolResult.failure(str(exc))
+            raise
+        try:
+            results_code = index.search(query, namespace="code")
+            results_docs = index.search(query, namespace="docs")
+        except Exception as exc:  # noqa: BLE001
+            refusal = delegation_refusal(exc)
+            if refusal is not None:
+                return refusal
+            raise
         results = results_code + results_docs
         matches: list[dict[str, JSONValue]] = [
             {"path": item.path, "snippet": item.snippet, "score": round(item.score, 3)}
@@ -186,9 +223,11 @@ class ProjectTool:
         *,
         workspace_root_getter: Callable[[], Path | None] | None = None,
         vectors_db_path_getter: Callable[[], Path | str | None] | None = None,
+        embeddings_api_key_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self._workspace_root_getter = workspace_root_getter
         self._vectors_db_path_getter = vectors_db_path_getter
+        self._embeddings_api_key_provider = embeddings_api_key_provider
 
     def handle(self, request: ToolRequest) -> ToolResult:  # noqa: D401 - очевидно
         return handle_project_request(
@@ -197,4 +236,5 @@ class ProjectTool:
             vectors_db_path=(
                 self._vectors_db_path_getter() if self._vectors_db_path_getter else None
             ),
+            embeddings_api_key_provider=self._embeddings_api_key_provider,
         )

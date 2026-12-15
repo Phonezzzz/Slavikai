@@ -163,6 +163,10 @@ class _WorkspaceRunObservation:
 class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
     """SlavikAI Core v1.0 — Распределённый рассуждающий агент."""
 
+    def _tool_key_handle(self, provider: str, purpose: str) -> Callable[[], str | None] | None:
+        factory = getattr(self, "_tool_key_handle_factory", None)
+        return factory(provider, purpose) if factory is not None else None
+
     def compile_plan_steps(
         self,
         goal: str,
@@ -204,6 +208,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         chatgpt_plan: ChatGPTPlan | None = None,
         fallback_workspace_root: Path | str | None = None,
         fallback_sandbox_root: Path | str | None = None,
+        tool_key_handle_factory: Callable[[str, str], Callable[[], str | None]] | None = None,
     ) -> None:
         if workspace_access is not None and workspace_access.principal_id != user_id:
             raise ValueError("workspace principal mismatch")
@@ -348,7 +353,19 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             )
         self.desktop_policy_runtime = DesktopPolicyRuntime(persistent_desktop_rules)
         self.tool_registry = ToolRegistry(safe_block=SAFE_MODE_TOOLS_OFF)
-        self.web_tool = WebSearchTool()
+        # ADR-0007: agent-internal tools that spend provider keys
+        # (TTS/STT/image/web-search/project embeddings) receive bounded
+        # credential handles from the scoped factory, keyed by
+        # (provider, purpose); they never resolve owner keys
+        # themselves. None keeps direct/local owner construction.
+        self._tool_key_handle_factory = tool_key_handle_factory
+        self.web_tool = WebSearchTool(
+            api_key_provider_factory=(
+                (lambda provider: tool_key_handle_factory(provider, "web_search"))
+                if tool_key_handle_factory is not None
+                else None
+            )
+        )
         self._register_tools()
         if self.tools_enabled.get("safe_mode", False):
             self._apply_safe_mode(True)
@@ -678,6 +695,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                     else self.fallback_workspace_root
                 ),
                 vectors_db_path_getter=lambda: getattr(self, "_vectors_db_path", None),
+                embeddings_api_key_provider=self._tool_key_handle("openai", "embeddings"),
             ),
             enabled=self.tools_enabled.get("project", False),
             capability="exec",
@@ -691,7 +709,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         )
         register_tool(
             "image_generate",
-            ImageGenerateTool(),
+            ImageGenerateTool(api_key_provider=self._tool_key_handle("xai", "image")),
             enabled=self.tools_enabled.get("image_generate", False),
             capability="exec",
             risk_classes=["execute", "network", "external_side_effect"],
@@ -700,14 +718,14 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         tts_http_client = HttpClient(HttpConfig(max_bytes=20_000_000))
         register_tool(
             "tts",
-            TtsTool(tts_http_client),
+            TtsTool(tts_http_client, api_key_provider=self._tool_key_handle("openai", "tts")),
             enabled=self.tools_enabled.get("tts", False),
             capability="exec",
             risk_classes=["execute", "network", "external_side_effect"],
         )
         register_tool(
             "stt",
-            SttTool(http_client),
+            SttTool(http_client, api_key_provider=self._tool_key_handle("openai", "stt")),
             enabled=self.tools_enabled.get("stt", False),
             capability="exec",
             risk_classes=["execute", "network", "external_side_effect"],

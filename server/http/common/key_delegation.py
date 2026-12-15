@@ -7,7 +7,8 @@ gets the key solely through an explicit, bounded delegation grant that
 names the principal, the provider, the purpose, the issuing owner, and
 an expiry; a revoked or expired grant grants nothing. There is no
 wildcard provider or purpose: a grant for chat on one provider does
-not authorize catalog, embeddings, STT/TTS, or another provider.
+not authorize catalog, embeddings, STT/TTS, image generation,
+web search, or another provider.
 
 This module is the enforcement seam, not the delegation authority:
 grant storage, issuance/revocation UI, usage-limit counting, and audit
@@ -30,7 +31,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-KeyPurpose = Literal["chat", "catalog", "embeddings", "stt", "tts", "qualification"]
+KeyPurpose = Literal[
+    "chat", "catalog", "embeddings", "stt", "tts", "qualification", "image", "web_search"
+]
 
 
 class ProviderKeyDelegationRequired(PermissionError):

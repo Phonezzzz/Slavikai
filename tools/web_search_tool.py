@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlparse
 from config.web_search_config import WebSearchConfig
 from shared.models import JSONValue, ToolRequest, ToolResult
 from tools.http_client import HttpClient, HttpConfig, HttpResult
+from tools.provider_key import resolve_tool_api_key
 
 logger = logging.getLogger("SlavikAI.WebSearchTool")
 
@@ -33,7 +34,14 @@ class WebSearchTool:
         self,
         config: WebSearchConfig | None = None,
         http_client: HttpClient | None = None,
+        *,
+        api_key_provider_factory: Callable[[str], Callable[[], str | None]] | None = None,
     ) -> None:
+        # Bounded credential handles (ADR-0007): the factory issues a
+        # per-provider handle that re-resolves and re-gates the owner
+        # key on every search request. With a factory the raw key is
+        # never read into the config at construction.
+        self._api_key_provider_factory = api_key_provider_factory
         if config is not None:
             self.config = config
         else:
@@ -42,8 +50,11 @@ class WebSearchTool:
                 "Literal['serper', 'serpapi']",
                 provider_raw if provider_raw in {"serper", "serpapi"} else "serper",
             )
-            key_env = "SERPAPI_API_KEY" if provider == "serpapi" else "SERPER_API_KEY"
-            self.config = WebSearchConfig(provider=provider, api_key=os.getenv(key_env))
+            if api_key_provider_factory is not None:
+                self.config = WebSearchConfig(provider=provider)
+            else:
+                key_env = "SERPAPI_API_KEY" if provider == "serpapi" else "SERPER_API_KEY"
+                self.config = WebSearchConfig(provider=provider, api_key=os.getenv(key_env))
         self.http = http_client or HttpClient(
             HttpConfig(timeout=self.config.timeout, max_bytes=self.config.max_bytes)
         )
@@ -85,17 +96,26 @@ class WebSearchTool:
         )
 
     def _search_serper(self, query: str) -> ToolResult:
-        api_key = self._resolve_api_key()
-        if not api_key:
-            return ToolResult.failure("SERPER_API_KEY не задан. Установите ключ для web поиска.")
-
         payload = {"q": query, "num": self.config.top_k}
-        headers = {"X-API-KEY": api_key}
-        result: HttpResult = self._request_with_retry(
-            lambda: self.http.post_json(
-                SERPER_ENDPOINT, json=payload, headers=headers, timeout=self.config.timeout
+
+        def _attempt() -> HttpResult | ToolResult:
+            api_key, refusal = self._resolve_api_key_gated()
+            if refusal is not None:
+                return refusal
+            if not api_key:
+                return ToolResult.failure(
+                    "SERPER_API_KEY не задан. Установите ключ для web поиска."
+                )
+            return self.http.post_json(
+                SERPER_ENDPOINT,
+                json=payload,
+                headers={"X-API-KEY": api_key},
+                timeout=self.config.timeout,
             )
-        )
+
+        result = self._request_with_retry(_attempt)
+        if isinstance(result, ToolResult):
+            return result
         if not result.ok:
             if result.status_code in (401, 403):
                 return ToolResult.failure(
@@ -109,20 +129,26 @@ class WebSearchTool:
         return self._build_results_payload(result.data, provider="serper")
 
     def _search_serpapi(self, query: str) -> ToolResult:
-        api_key = self._resolve_api_key()
-        if not api_key:
-            return ToolResult.failure("SERPAPI_API_KEY не задан. Установите ключ для web поиска.")
+        def _attempt() -> HttpResult | ToolResult:
+            api_key, refusal = self._resolve_api_key_gated()
+            if refusal is not None:
+                return refusal
+            if not api_key:
+                return ToolResult.failure(
+                    "SERPAPI_API_KEY не задан. Установите ключ для web поиска."
+                )
+            params = {
+                "engine": "google",
+                "q": query,
+                "num": self.config.top_k,
+                "api_key": api_key,
+            }
+            url = f"{SERPAPI_ENDPOINT}?{urlencode(params)}"
+            return self.http.get_text(url, timeout=self.config.timeout)
 
-        params = {
-            "engine": "google",
-            "q": query,
-            "num": self.config.top_k,
-            "api_key": api_key,
-        }
-        url = f"{SERPAPI_ENDPOINT}?{urlencode(params)}"
-        result = self._request_with_retry(
-            lambda: self.http.get_text(url, timeout=self.config.timeout)
-        )
+        result = self._request_with_retry(_attempt)
+        if isinstance(result, ToolResult):
+            return result
         if not result.ok or not isinstance(result.data, str):
             error = result.error or "Ошибка поиска."
             return ToolResult.failure(
@@ -137,11 +163,20 @@ class WebSearchTool:
             return ToolResult.failure("Неверный формат ответа поиска.")
         return self._build_results_payload(data, provider="serpapi")
 
-    def _request_with_retry(self, request_fn: Callable[[], HttpResult]) -> HttpResult:
-        """Один повтор на timeout/5xx: внешние поиски иногда отвечают медленно."""
+    def _request_with_retry(
+        self, request_fn: Callable[[], HttpResult | ToolResult]
+    ) -> HttpResult | ToolResult:
+        """Один повтор на timeout/5xx: внешние поиски иногда отвечают медленно.
+
+        Each attempt re-resolves the key, so a delegation revoked
+        between attempts refuses the retry before egress instead of
+        spending a captured key.
+        """
         last: HttpResult | None = None
         for attempt in range(2):
             result = request_fn()
+            if isinstance(result, ToolResult):
+                return result
             if result.ok:
                 return result
             status_code = result.status_code
@@ -204,6 +239,14 @@ class WebSearchTool:
             },
             meta={"provider": provider},
         )
+
+    def _resolve_api_key_gated(self) -> tuple[str | None, ToolResult | None]:
+        handle = (
+            self._api_key_provider_factory(self.config.provider)
+            if self._api_key_provider_factory is not None
+            else None
+        )
+        return resolve_tool_api_key(handle, self._resolve_api_key)
 
     def _resolve_api_key(self) -> str | None:
         if self.config.api_key:

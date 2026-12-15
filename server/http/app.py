@@ -610,6 +610,17 @@ def create_app(
                     embeddings_openai_model=embeddings_settings.openai_model,
                     embeddings_openai_api_key=None,
                     embeddings_openai_api_key_provider=embeddings_key_handle,
+                    # Agent-internal tools (TTS/STT/image/web-search/
+                    # project embeddings) get bounded handles for
+                    # their own provider+purpose instead of resolving
+                    # owner keys themselves (ADR-0007 route audit).
+                    tool_key_handle_factory=lambda provider, purpose: (
+                        api._provider_key_handle(
+                            provider,
+                            access=key_access,
+                            purpose=purpose,
+                        )
+                    ),
                     desktop_policy_store=resolved_desktop_policy_store,
                     desktop_run_coordinator=desktop_run_coordinator,
                     **workspace_kwargs,

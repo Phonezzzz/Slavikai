@@ -3,21 +3,32 @@ from __future__ import annotations
 import hashlib
 import time
 import wave
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
 
 from config.tts_config import TtsConfig
 from shared.models import ToolRequest, ToolResult
 from tools.http_client import HttpClient, HttpResult
+from tools.provider_key import resolve_tool_api_key
 
 SANDBOX_AUDIO = Path("sandbox/audio")
 SANDBOX_AUDIO.mkdir(parents=True, exist_ok=True)
 
 
 class TtsTool:
-    def __init__(self, http_client: HttpClient, config: TtsConfig | None = None) -> None:
+    def __init__(
+        self,
+        http_client: HttpClient,
+        config: TtsConfig | None = None,
+        *,
+        api_key_provider: Callable[[], str | None] | None = None,
+    ) -> None:
         self.http = http_client
         self.config = config or TtsConfig()
+        # Bounded credential handle (ADR-0007): when present it is the
+        # only key source and is re-gated on every provider request.
+        self._api_key_provider = api_key_provider
 
     def handle(self, request: ToolRequest) -> ToolResult:
         text = str(request.args.get("text") or "").strip()
@@ -45,20 +56,24 @@ class TtsTool:
             return ToolResult.failure(
                 "TTS model не задан. Укажите модель или настройте OPENAI_TTS_MODEL."
             )
-        api_key = self.config.resolve_api_key()
-        if not api_key:
-            return ToolResult.failure(
-                "OpenAI API key не задан для TTS (env или Settings → API Keys)."
-            )
-
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Accept": f"audio/{fmt}",
-        }
-
         chunks = self._split_text(text, self.config.max_request_chars)
         audio_segments: list[bytes] = []
         for index, chunk in enumerate(chunks, start=1):
+            # Re-resolve (and re-gate) per chunk: revocation or expiry
+            # stops the next provider request, not just the next call.
+            api_key, refusal = resolve_tool_api_key(
+                self._api_key_provider, self.config.resolve_api_key
+            )
+            if refusal is not None:
+                return refusal
+            if not api_key:
+                return ToolResult.failure(
+                    "OpenAI API key не задан для TTS (env или Settings → API Keys)."
+                )
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Accept": f"audio/{fmt}",
+            }
             payload = {
                 "model": model,
                 "voice": voice,

@@ -360,9 +360,19 @@ settings. Отказ key gate внутри decision resume (memory save, tool
 approval, computer commit, plan execute, agent resume) восстанавливает
 decision в pending с явным delegation-кодом, а не оставляет её в executing. Grants по умолчанию не сконфигурированы: сама delegation authority
 (storage, выдача/отзыв, подсчёт лимитов, audit) — решение Owner/TD, сейчас
-это только injected seam. Agent-internal tools, сами резолвящие ключи
-(TTS/STT/image/web-search/project embeddings), ещё не principal-bound —
-нужен route audit ADR-0007.
+это только injected seam. Route audit ADR-0007 по agent-internal tools
+закрыт: TTS/STT/image/web-search/project embeddings (и индексация
+github-import) больше не резолвят ключи сами — scoped Agent выдаёт каждому
+tool bounded handle своего provider+purpose (openai/tts, openai/stt,
+xai/image, serper|serpapi/web_search, openai/embeddings), tool использует
+только handle (без env/saved/embedded refill) и пере-гейтит каждый provider
+request (TTS — по chunk, web-search — по retry attempt, embeddings — по
+запросу VectorIndex); без grant member/automation получает типизированный
+отказ `provider_key_delegation_required` до egress, owner работает, включая
+legacy-источники STT_API_KEY и config/web_search_api_key.txt (теперь их
+читает resolver за гейтом, live). Direct/local конструкция без handle
+сохраняет legacy self-resolution (только owner-процесс; static-agent режим
+остаётся owner-bound).
 
 **Приёмка.** Тест на двух principals: чтения, diagnostics и delegation одного недоступны
 другому; отказ явный, а не пустой результат. Для закрытого класса — выполнено тестами

@@ -68,6 +68,7 @@ from server.http_api import (
     _plan_revision_value,
     _plan_with_status,
     _principal_workspace_root,
+    _provider_key_handle,
     _resolve_agent,
     _resolve_github_target,
     _resolve_provider_api_key,
@@ -772,6 +773,11 @@ async def _complete_ui_decision(
                             owner_principal_id=owner_principal_id,
                             memory_root=PROJECT_ROOT / "memory",
                         ).vectors_db,
+                        embeddings_api_key_provider=_provider_key_handle(
+                            "openai",
+                            access=_key_access_for_request(request),
+                            purpose="embeddings",
+                        ),
                     )
                     if indexed:
                         response_text = f"GitHub import completed. {index_result}"

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
 from typing import Final
 
 from shared.models import ToolRequest, ToolResult
 from tools.http_client import HttpClient
+from tools.provider_key import resolve_tool_api_key
 
 logger = logging.getLogger("SlavikAI.ImageGenerateTool")
 
@@ -24,10 +26,14 @@ class ImageGenerateTool:
         *,
         api_key: str | None = None,
         endpoint: str | None = None,
+        api_key_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self.http_client = http_client or HttpClient()
         self._api_key_override = api_key
         self._endpoint_override = endpoint
+        # Bounded credential handle (ADR-0007): when present it is the
+        # only key source (no env/override refill), re-gated per request.
+        self._api_key_provider = api_key_provider
 
     def handle(self, request: ToolRequest) -> ToolResult:
         """
@@ -50,10 +56,15 @@ class ImageGenerateTool:
         if n < 1 or n > MAX_IMAGES_PER_REQUEST:
             return ToolResult.failure("n должен быть в диапазоне 1..10.")
 
-        api_key_raw = self._api_key_override
-        if api_key_raw is None:
-            api_key_raw = os.getenv("XAI_API_KEY", "")
-        api_key = str(api_key_raw).strip()
+        def _legacy_key() -> str | None:
+            if self._api_key_override is not None:
+                return self._api_key_override
+            return os.getenv("XAI_API_KEY", "")
+
+        api_key_raw, refusal = resolve_tool_api_key(self._api_key_provider, _legacy_key)
+        if refusal is not None:
+            return refusal
+        api_key = str(api_key_raw or "").strip()
         if not api_key:
             return ToolResult.failure("Не задан XAI_API_KEY для image_generate.")
 
