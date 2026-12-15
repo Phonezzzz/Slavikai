@@ -215,3 +215,13 @@ def test_tool_logger_rotates_by_size(tmp_path: Path, monkeypatch) -> None:
 
     assert log_path.exists()
     assert (tmp_path / "tool_calls.log.1").exists()
+
+
+def test_url_passwd_query_secret_is_redacted() -> None:
+    from shared.sanitize import redact_url_secrets
+
+    redacted = redact_url_secrets("https://example.test/login?passwd=hunter2&next=/home")
+    assert "hunter2" not in redacted
+    assert "passwd=" + "[secret]" in redacted
+    sanitized = sanitize_record({"url": "https://example.test/?passwd=hunter3"})
+    assert "hunter3" not in str(sanitized)

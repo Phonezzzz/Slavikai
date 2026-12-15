@@ -39,7 +39,7 @@ _COMMAND_ASSIGNMENT_RE = re.compile(
 )
 _URL_CREDENTIAL_RE = re.compile(r"(?i)(https?://[^\s:/@]+:)([^\s@]+)(@)")
 _URL_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:api[-_]?key|authorization|password|secret|token)=)([^&\s#]+)"
+    r"(?i)([?&](?:api[-_]?key|authorization|passwd|password|secret|token)=)([^&\s#]+)"
 )
 
 

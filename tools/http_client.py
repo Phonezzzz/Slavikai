@@ -13,7 +13,7 @@ from shared.models import JSONValue
 logger = logging.getLogger("SlavikAI.HTTPClient")
 
 _SENSITIVE_PARAM_RE = re.compile(
-    r"(?i)^(api_?key|key|token|secret|password|authorization|access_token)$"
+    r"(?i)^(api_?key|key|token|secret|passwd|password|authorization|access_token)$"
 )
 _URL_RE = re.compile(r"https?://[^\s\"']+")
 
