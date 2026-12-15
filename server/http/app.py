@@ -90,9 +90,13 @@ async def _neutral_server_header(_request: web.Request, response: web.StreamResp
     """Replace aiohttp's default Server header (Python/aiohttp versions).
 
     The default header fingerprints the runtime stack on every
-    response, including unauthenticated ones; a bare product name
-    carries no version. Registered via on_response_prepare so error
-    responses from the router/middleware are covered too.
+    application response, including unauthenticated ones; a bare
+    product name carries no version. Registered via
+    on_response_prepare so error responses from the router/middleware
+    are covered too. Scope limit: aiohttp answers HTTP parser errors
+    (malformed requests) before routing, without this hook, so those
+    keep the default header - a whole-ingress guarantee would need
+    the reverse proxy in front to strip it.
     """
     response.headers["Server"] = "SlavikAI"
 

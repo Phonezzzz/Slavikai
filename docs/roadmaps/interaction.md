@@ -347,7 +347,9 @@ startup-факт — `unknown`, а не молчаливый ok); `checks` от�
 наружу — только стабильные коды (enum state, machine-code step/reason_code),
 `Cache-Control: no-store`; version/build_sha в публичном payload отсутствуют
 (отпечаток сборки — только owner diagnostics, hex-only `build_sha`), заголовок
-`Server` нейтрален (`SlavikAI`, без версий Python/aiohttp) на всех ответах.
+`Server` нейтрален (`SlavikAI`, без версий Python/aiohttp) на ответах
+приложения (ошибки HTTP-парсера aiohttp отвечает до маршрутизации, без hook —
+там остаётся стандартный заголовок; гарантия на весь ingress — за reverse proxy).
 Claim `deployment.health_readiness` (partial — остаток: legacy UI и shim);
 метрики и log-контракт описаны ниже.
 
