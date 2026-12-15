@@ -556,8 +556,12 @@ def test_foreign_session_is_indistinguishable_from_missing(monkeypatch, tmp_path
     resource paths, the resolve lane, and the automation lane."""
 
     async def run() -> None:
-        client = await _start(monkeypatch, tmp_path)
+        agent = DummyAgent()
+        client = await _start(monkeypatch, tmp_path, agent=agent)
         try:
+            # Automation lane anti-oracle is the scoped-factory path;
+            # static mode refuses the automation principal outright.
+            await _use_scoped_provider(client, agent)
             hub = client.app["ui_hub"]
             owner_session = await hub.create_session(principal_id_for_email("owner@example.com"))
             missing_session = "missing-session-id"
@@ -1324,6 +1328,14 @@ def test_static_agent_refuses_member_and_automation(monkeypatch, tmp_path) -> No
                 )
                 assert automation.status == 403
                 assert (await automation.json())["error"]["code"] == "owner_required"
+            # The refusal happens before Run admission: no task run was
+            # recorded for the refused automation calls (DOT P2 #385).
+            import sqlite3
+
+            run_db = client.app["task_run_store"].path
+            with sqlite3.connect(run_db) as conn:
+                (run_count,) = conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()
+            assert run_count == 0
         finally:
             await client.close()
 

@@ -309,7 +309,8 @@ Static-agent режим (`create_app(agent=...)`, production `run_server` его
 использует) привязан к owner principal: предсобранный Agent несёт
 construction-time legacy roots/state (memory/vectors DB, fallback workspace,
 fs/image sandbox roots, фиксированный user_id), поэтому borrow member/
-automation principal'ом явно отклоняется (403 `owner_required`), а не
+automation principal'ом явно отклоняется (403 `owner_required`; на `/v1` — до
+мутации session/model/Run state), а не
 обслуживается из owner legacy roots; multi-principal обслуживание — только
 scoped factory (`agent=None`) с per-principal storage/fallback. Claim
 `identity.principal_isolation` (partial — остаток ниже не закрыт), тесты двух

@@ -104,7 +104,13 @@ class ScopedAgentProvider[T]:
     def static_principal_id(self) -> str | None:
         return self._shared_principal_id
 
-    def _check_static_scope(self, scope: AgentScope) -> None:
+    def assert_scope_allowed(self, scope: AgentScope) -> None:
+        """Refuse a foreign principal before any state mutation.
+
+        Handlers that admit/record work before borrowing the Agent
+        (session creation, model binding, Run admission) call this
+        first; the borrow itself re-checks as defense in depth.
+        """
         if self._shared_entry is not None and scope.principal_id != self._shared_principal_id:
             raise StaticAgentPrincipalError(
                 "Static agent is bound to another principal; "
@@ -120,7 +126,7 @@ class ScopedAgentProvider[T]:
         if self._closed:
             raise RuntimeError("Agent provider is closed")
         if self._shared_entry is not None:
-            self._check_static_scope(scope)
+            self.assert_scope_allowed(scope)
             self._borrow_for_current_task(self._shared_entry)
             return self._shared_entry.agent
         creation_lock = self._creation_locks.setdefault(scope, asyncio.Lock())

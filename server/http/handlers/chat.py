@@ -104,6 +104,13 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
         )
     explicit_session_id = next(iter(declared_session_ids), None)
     scope = _agent_scope(request, explicit_session_id)
+    # Static mode is bound to the owner principal: refuse a foreign
+    # principal before session creation, model binding or Run
+    # admission mutate any state (DOT P2 #385). The provider borrow
+    # re-checks as defense in depth.
+    cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"]).assert_scope_allowed(
+        scope
+    )
     session_id = scope.session_id
     runtime_session_id = session_id
     runtime_mode = parsed.runtime_mode
