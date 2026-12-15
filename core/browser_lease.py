@@ -363,6 +363,13 @@ def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None
             raise BrowserProfileLeaseError(
                 f"cannot inspect {what} root parent {ancestor}: {exc}"
             ) from exc
+        # A foreign-owned ancestor is never safe: its owner can chmod
+        # it writable and unlink the chain below, sticky bit or not
+        # (sticky restrains other users, not the directory owner).
+        if info.st_uid not in (0, os.geteuid()):
+            raise BrowserProfileLeaseError(
+                f"{what} root parent is owned by another user: {ancestor}"
+            )
         if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
             raise BrowserProfileLeaseError(
                 f"{what} root parent is group/other-writable: {ancestor}"
