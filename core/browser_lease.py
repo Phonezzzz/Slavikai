@@ -370,7 +370,7 @@ def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None
             raise BrowserProfileLeaseError(
                 f"{what} root parent is owned by another user: {ancestor}"
             )
-        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        if (info.st_mode & 0o022) and not (info.st_mode & stat.S_ISVTX):
             raise BrowserProfileLeaseError(
                 f"{what} root parent is group/other-writable: {ancestor}"
             )
