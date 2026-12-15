@@ -200,13 +200,16 @@ systemd-run, helper-а и (пересечением) target-ов. Общая г�
    Альтернатива внутри варианта 1 — отказаться от прямой записи и убивать
    только через `systemctl` (fallback в коде есть), но это изменение
    семантики kill и отдельная проверка надёжности.
-3. **Сокеты `XDG_RUNTIME_DIR` для GUI и systemd.** CUL/gdbus/systemctl нужны
-   connect к wayland/bus/at-spi/user-manager сокетам. Узкие гранты на
-   конкретные пути сокетов вычислимы при старте (имена из env, at-spi —
-   конвенциональный путь), но каждый такой грант у FS-части — это доступ к
-   session bus владельца (portal, indicator, a11y) из скомпрометированного
-   демона. Грант на весь `XDG_RUNTIME_DIR` недопустим: там все сокеты
-   сессии владельца.
+3. **Сокеты сессии Landlock на этом хосте не закрывает вообще.** Ограничение
+   pathname AF_UNIX connect через `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` появилось
+   только в ABI 9; хост даёт ABI 8. Отсутствие грантов на session-сокеты не
+   запрещает процессу подключаться к session bus/Wayland/at-spi: доступ к
+   сессии владельца из скомпрометированного демона сохраняется при любой
+   Landlock-матрице, и грантами он не выдаётся и не отзывается. Закрыть его
+   может только дополнительный механизм (seccomp-запрет новых connect после
+   предварительно установленного соединения, §5.1) или ядро с ABI 9+.
+   Грант на весь `XDG_RUNTIME_DIR` при этом по-прежнему недопустим как
+   FS-грант: там все сокеты и runtime-файлы сессии владельца.
 4. **Exec бинаря в HOME и неизвестная зона CUL.** Бинарь CUL по умолчанию в
    `~/.local/bin` — грант exec+read на файл внутри HOME; плюс неподтверждённые
    дефолты CUL/glib (`~/.config`, `~/.cache`, `/tmp`, dconf). Пока зона не
@@ -256,19 +259,31 @@ restrict — живых потоков ровно один, иначе отка�
 | `/proc/self/mountinfo`, `/proc/meminfo`, `/proc/uptime` | read_file | fs classify, diag |
 | `/proc` | **write_file** (map-файлы helper-а) — см. §3.1 | helper |
 | cgroup-поддерево user slice | read+**write** (`cgroup.kill`) — или отказ от прямой записи в пользу systemctl | process kill/reaper |
-| сокеты wayland/bus/at-spi (конкретные пути из env/конвенции) | connect (проверить, какой right требует pathname unix connect под Landlock на этом ядре) | CUL, gdbus, systemctl |
+| сокеты wayland/bus/at-spi | грантом не регулируется: pathname unix connect Landlock ABI 8 не ограничивает (RESOLVE_UNIX — ABI 9); доступ потомков работает без гранта, доступ скомпрометированного демона этим не закрыт | CUL, gdbus, systemctl |
 | `$XDG_RUNTIME_DIR/computer-use-linux/trees` | rw | CUL spill |
 | бинарь CUL (один файл), `gdbus`, `systemctl`, `systemd-run`, интерпретатор, дерево кода, system-библиотеки (`/usr`, `/lib*`, `/etc/ld.so*`) | read+exec | потомки |
 | `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/urandom` | как в system grants target-а | потомки |
 | HOME-дефолты CUL / `/tmp` | **неизвестно** — измерение обязательно до включения | CUL/glib |
 
 Открытые технические вопросы варианта, проверяемые только probe-ом на
-хосте: требует ли pathname unix connect write-right на сокет-файл; работает
-ли грант read_file на `/proc/self/mountinfo` (pid-специфичный inode);
-достаточно ли грантов на корни без грантов на предков (Landlock не имеет
-search-right, traversal не ограничивается — stat предков checkout-детекта
-при этом не запрещён, metadata Landlock не ограничивает); проходят ли
-landlock syscall-ы под действующим `SystemCallFilter=@system-service` unit-а.
+хосте: работает ли грант read_file на `/proc/self/mountinfo`
+(pid-специфичный inode); проходят ли landlock syscall-ы под действующим
+`SystemCallFilter=@system-service` unit-а.
+
+Отдельное обязательное изменение кода при любой узкой матрице — адаптация
+fd-walk: `_open_root()` на каждом запросе открывает `/` и всех предков root
+с `O_RDONLY|O_DIRECTORY` (`fs.py:225,967-975`), а такое открытие требует
+`READ_DIR`, которого матрица на предков не выдаёт, — host.fs встанет с
+EACCES до разрешённого каталога. Отсутствие search-right этот путь не
+спасает. Реализация обязана перевести негрантованных предков на `O_PATH`
+(с сохранением покомпонентного `O_NOFOLLOW` и mount-проверок; финальный
+root открывается `O_RDONLY` по гранту), а не грантить read_dir на `/` и
+предков (листинг HOME владельца — перевыдача). Тот же класс: `mkdir
+parents` trash-путей и per-request mkdir builtin workspace требуют
+`MAKE_DIR` на негрантованных родителях — каталоги предсоздаются до restrict,
+per-request mkdir убирается или заменяется проверкой существования.
+Negative/positive тест обязателен: реальный `host.fs` запрос и delete в
+trash после restrict в интеграционном демоне.
 
 ### 4.2. Недоступный Landlock: fail-closed, не degraded молча
 
@@ -319,7 +334,17 @@ Offline negative tests варианта: unit на построение ruleset 
   trash, `/proc/self/mountinfo|meminfo|uptime` read, дерево кода ro (только
   если нужно ленивым импортам; цель — без exec-грантов вообще). Никаких
   сокетов сессии, никакого `/proc` write, никакого cgroup write, никакого
-  exec потомков.
+  exec потомков. Session-сокеты worker-у закрывает не Landlock (ABI 8
+  pathname unix connect не ограничивает, §3.3), а seccomp: соединение с
+  broker-ом устанавливается до restrict, затем seccomp-фильтр запрещает
+  новые `connect` (и создание новых AF_UNIX сокетов для исходящих
+  соединений); accept клиентских соединений на уже bound listen-сокете
+  сохраняется. Цена честно фиксируется: reconnect к broker-у после его
+  смерти невозможен без рестарта worker-а (или заранее открытых запасных
+  соединений — выбор реализации, не молчаливая деградация). Negative test
+  обязателен: connect к session bus из worker-а после restrict отказывает.
+  Адаптация fd-walk на `O_PATH` для негрантованных предков (§4.1) нужна
+  worker-у в той же мере.
 - **Broker** (новый маленький процесс того же UID, user service или
   fork до restrict — см. §5.3): единственная поверхность spawn-а. Запускает
   CUL (тот же verified-fd trampoline), ретранслирует MCP stdio, выполняет
@@ -398,7 +423,9 @@ Broker не confined Landlock-ом: компрометация broker-а = пр�
 исключение, и claim обязан назвать его прямо. Формулировка claim после
 реализации и доказательств, по образцу DOT: «FS-операции worker-а
 OS-enforced Landlock-матрицей (roots, socket-dir, trash; config и остальной
-HOME недоступны процессу после старта, self-probe при старте); desktop и
+HOME недоступны процессу после старта, self-probe при старте), исходящие
+connect к сокетам сессии запрещены seccomp после предварительно
+установленного соединения с broker-ом; desktop и
 process spawn выполняет broker без OS FS-границы по закрытому протоколу —
 исключение, не доказанная изоляция; целевые процессы изолированы
 Landlock+seccomp+namespaces как раньше». До реализации и live-доказательств
@@ -430,8 +457,10 @@ FS-части write по `/proc` (helper id-map), write по cgroup-поддер
 доступ к сокетам сессии владельца. Скомпрометированный демон при варианте 1
 сохраняет именно те поверхности, ради закрытия которых делается изоляция;
 выигрыш варианта 1 — только закрытие чтения/записи файлов вне roots при
-сохранении session/process поверхностей. Split даёт worker-у узкую матрицу
-без exec и без сессии, а недоказанную часть изолирует в маленьком broker-е
+сохранении session/process поверхностей (session-сокеты Landlock ABI 8 не
+закрывает ни в одном варианте; в split их закрывает seccomp-запрет connect
+у worker-а). Split даёт worker-у узкую матрицу без exec и без сессии, а
+недоказанную часть изолирует в маленьком broker-е
 с закрытым протоколом и честно названным исключением в claim. Цена split —
 новый процесс, протокол и lifecycle; цена варианта 1 — широкая матрица,
 зависимость desktop от неизмеренной зоны CUL и перевыдача прав навсегда.
@@ -471,9 +500,11 @@ FS-части write по `/proc` (helper id-map), write по cgroup-поддер
    п.8.3. Desktop/process spawn временно отключаются typed при включённом
    confinement (честная деградация до broker-а) или срез идёт сразу с п.2 —
    порядок решает TD. Тесты: unit ruleset; интеграционный демон в
-   изолированных HOME/XDG: fs/trash/diag работают, прямой open вне матрицы
-   отказывает в главном потоке и в reaper-потоке, restrict при живых
-   соседних потоках = отказ старта, недоступный Landlock = отказ старта.
+   изолированных HOME/XDG: fs/trash/diag работают после restrict (fd-walk
+   на `O_PATH` по негрантованным предкам), прямой open вне матрицы
+   отказывает в главном потоке и в reaper-потоке, connect к session-сокету
+   из worker-а отказывает по seccomp, restrict при живых соседних потоках =
+   отказ старта, недоступный Landlock = отказ старта.
 2. **Broker**: процесс, протокол §5.2, CUL spawn+stdio relay, gdbus enum,
    process spawn/systemctl/cgroup примитивы, generation binding STOP.
    Тесты: fake-CUL desktop observe/control offline, process profile
@@ -507,7 +538,10 @@ mount-директивы unit-а сознательно отсутствуют �
 Landlock LSM активен на хосте, ABI 8.
 
 **Не подтверждено:** внутренности бинаря CUL и glib (HOME/tmp/dconf зона);
-поведение pathname unix connect и `/proc/self/mountinfo` гранта под
-Landlock на этом ядре; landlock syscall-ы под `SystemCallFilter=@system-service`;
-любой runtime-эффект обоих вариантов. Design не является доказательством
-изоляции; claim `runtime.host_bridge.daemon` остаётся `partial`.
+грант `/proc/self/mountinfo` под Landlock на этом ядре; seccomp-запрет
+connect поверх действующего `SystemCallFilter=@system-service` unit-а
+(композиция фильтров, accept-путь); landlock syscall-ы под тем же фильтром;
+любой runtime-эффект обоих вариантов. Факт ABI 8 / RESOLVE_UNIX только с
+ABI 9 — из документации ядра, на хосте probe-ом не перепроверялся. Design
+не является доказательством изоляции; claim `runtime.host_bridge.daemon`
+остаётся `partial`.
