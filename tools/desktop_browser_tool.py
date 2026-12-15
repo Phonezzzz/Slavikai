@@ -84,13 +84,20 @@ _READ_ONLY_OPERATIONS: frozenset[str] = frozenset({"snapshot", "read", "find", "
 FRESH_URL_TIMEOUT_MS = 3_000
 
 # E02 masking remainder: mask/verify/restore JS runs through
-# ``wait_for_function`` with this driver timeout, never bare
+# ``wait_for_function`` with a driver timeout, never bare
 # ``evaluate`` (which has no timeout and would hang the single
 # Desktop executor on a page with a blocked main thread, holding
-# the profile lease). A timeout or JS error withholds the
-# observation (fail-closed); restore is still attempted, itself
-# bounded, and a failed restore also withholds the result instead
-# of silently leaving fields masked.
+# the profile lease). This is one budget for all masking work of
+# an observation (mask + verify-before + verify-after across every
+# frame; the read itself is excluded, it has the request timeout),
+# not a per-call allowance that multiplies by frames and phases.
+# Restore cleanup gets a separate budget of the same size. A
+# timeout or JS error withholds the observation (fail-closed);
+# restore is still attempted within its budget, and a failed or
+# short restore withholds the result instead of silently leaving
+# fields masked. The JSHandle ``json_value`` read of the already
+# computed ``{count}`` result is a driver protocol read without
+# its own timeout parameter; the budget bounds the page-JS waits.
 MASKING_JS_TIMEOUT_MS = 3_000
 
 # E02-T10: захват browser_state вокруг click/submit. Опрос состояния
@@ -890,25 +897,37 @@ class PlaywrightBrowserBackend:
         )
 
     @staticmethod
-    def _run_masking_js(frame: Frame, js: str, *, failure: str) -> int:
+    def _run_masking_js(frame: Frame, js: str, *, failure: str, budget_seconds: list[float]) -> int:
         """One masking script in one frame, bounded by the driver.
 
-        ``wait_for_function`` with ``MASKING_JS_TIMEOUT_MS`` instead of
-        bare ``evaluate``: on a page whose main thread is blocked the
-        driver raises TimeoutError instead of hanging the executor.
-        The scripts return ``{count: n}`` (truthy even for zero, so
-        the poll runs the script exactly once). Any error, timeout
-        or malformed result is a static-message refusal — raw
+        ``wait_for_function`` instead of bare ``evaluate``: on a page
+        whose main thread is blocked the driver raises TimeoutError
+        instead of hanging the executor. ``budget_seconds`` is the
+        shared remaining masking budget of the observation (one
+        element, mutated): each call gets at most what is left, so
+        frames and phases cannot multiply the wait. An exhausted
+        budget refuses without calling the driver. The scripts
+        return ``{count: n}`` (truthy even for zero, so the poll
+        runs the script exactly once). Any error, timeout or
+        malformed result is a static-message refusal — raw
         Playwright/JS error text can embed page content and never
         reaches the model.
         """
+        remaining_ms = budget_seconds[0] * 1000
+        if remaining_ms <= 0:
+            raise _SafeBrowserError(failure)
+        started = time.monotonic()
         try:
             handle = frame.wait_for_function(
-                js, arg=SENSITIVE_VALUE_MASK, timeout=MASKING_JS_TIMEOUT_MS
+                js,
+                arg=SENSITIVE_VALUE_MASK,
+                timeout=min(float(MASKING_JS_TIMEOUT_MS), remaining_ms),
             )
             value = handle.json_value()
         except Exception as exc:  # noqa: BLE001 - mapped to static refusal
             raise _SafeBrowserError(failure) from exc
+        finally:
+            budget_seconds[0] -= time.monotonic() - started
         if not isinstance(value, dict):
             raise _SafeBrowserError(failure)
         count = value.get("count")
@@ -942,8 +961,9 @@ class PlaywrightBrowserBackend:
         Masking is verified before AND after the read (a page script
         or framework re-render can put the real value back during the
         snapshot; a frame added during the read is verified too).
-        Every mask/verify/restore script is bounded by
-        ``MASKING_JS_TIMEOUT_MS``; a timeout or error withholds the
+        Masking work shares one ``MASKING_JS_TIMEOUT_MS`` budget
+        across frames and phases (restore cleanup a separate one);
+        a timeout or error withholds the
         observation — an explicit refusal, not a fallback — and
         restore is still attempted. A failed restore withholds the
         result too: silently leaving ``[redacted]`` in the user's
@@ -969,13 +989,18 @@ class PlaywrightBrowserBackend:
         masked_by_frame: dict[int, int] = {}
         seen: list[Frame] = list(frames)
         primary: BaseException | None = None
+        budget = [MASKING_JS_TIMEOUT_MS / 1000]
         try:
             for frame in frames:
-                count = self._run_masking_js(frame, mask_js, failure=unconfirmed)
+                count = self._run_masking_js(
+                    frame, mask_js, failure=unconfirmed, budget_seconds=budget
+                )
                 masked_by_frame[id(frame)] = count
                 masked += count
             for frame in frames:
-                if self._run_masking_js(frame, verify_js, failure=unconfirmed):
+                if self._run_masking_js(
+                    frame, verify_js, failure=unconfirmed, budget_seconds=budget
+                ):
                     raise _SafeBrowserError(unconfirmed)
             yield masked, strict
             # Re-verify on the current frame set before the caller may
@@ -984,7 +1009,9 @@ class PlaywrightBrowserBackend:
             for frame in page.frames:
                 if frame not in seen:
                     seen.append(frame)
-                if self._run_masking_js(frame, verify_js, failure=unconfirmed):
+                if self._run_masking_js(
+                    frame, verify_js, failure=unconfirmed, budget_seconds=budget
+                ):
                     raise _SafeBrowserError(unconfirmed)
         except BaseException as exc:
             # Первичная причина отказа сохраняется: на зависшей
@@ -995,6 +1022,7 @@ class PlaywrightBrowserBackend:
         finally:
             restore_failure = "sensitive field masking could not be restored; observation withheld"
             restore_failed = False
+            restore_budget = [MASKING_JS_TIMEOUT_MS / 1000]
             for frame in seen:
                 if frame.is_detached():
                     # Документ ушёл целиком вместе с замаскированными
@@ -1002,7 +1030,10 @@ class PlaywrightBrowserBackend:
                     continue
                 try:
                     restored = self._run_masking_js(
-                        frame, _RESTORE_SENSITIVE_JS, failure=restore_failure
+                        frame,
+                        _RESTORE_SENSITIVE_JS,
+                        failure=restore_failure,
+                        budget_seconds=restore_budget,
                     )
                     if restored < masked_by_frame.get(id(frame), 0):
                         # Часть stash не подтверждена в актуальном

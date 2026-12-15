@@ -109,6 +109,8 @@ class _Frame:
         self.page = page
         self.detached = False
         self.fail_on: str | None = None
+        self.delay_seconds = 0.0
+        self.timeouts: list[float] = []
 
     def _visible_fields(self, script: str) -> list[_Field]:
         # Скрипт без обхода shadowRoot полей в shadow DOM не видит — как в
@@ -132,7 +134,11 @@ class _Frame:
     def wait_for_function(
         self, script: str, *, arg: object = None, timeout: float | None = None
     ) -> _JSHandle:
-        assert timeout == desktop_browser_tool.MASKING_JS_TIMEOUT_MS
+        assert timeout is not None
+        assert 0 < timeout <= desktop_browser_tool.MASKING_JS_TIMEOUT_MS
+        self.timeouts.append(timeout)
+        if self.delay_seconds:
+            time.sleep(self.delay_seconds)
         if script in (
             desktop_browser_tool._MASK_SENSITIVE_JS,
             desktop_browser_tool._MASK_ALL_TEXT_FIELDS_JS,
@@ -984,6 +990,34 @@ def test_masking_driver_timeout_withholds_observation(
     else:
         assert "masking could not be confirmed" in str(snapshot.error)
         assert page.fields[1].value == PASSWORD  # restore отработал
+    tool.close()
+
+
+def test_masking_budget_is_shared_across_phases(
+    tmp_path: Path, playwright: _Playwright, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT P2 #383: таймаут — один бюджет на всю маскировку
+    # observation, не по вызову на фазу/фрейм. Медленные mask+verify
+    # съедают бюджет, verify-after отказывает без вызова драйвера;
+    # restore идёт по отдельному бюджету и поля восстанавливает.
+    monkeypatch.setattr(desktop_browser_tool, "MASKING_JS_TIMEOUT_MS", 100)
+    tool = _tool(tmp_path)
+    opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": LOGIN_URL}))
+    assert opened.ok
+    page = playwright.chromium.contexts[0].pages[0]
+    page.type_credentials()
+    page.frames[0].delay_seconds = 0.06
+
+    snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+
+    assert not snapshot.ok
+    assert "masking could not be confirmed" in str(snapshot.error)
+    assert "snapshot" not in snapshot.data
+    assert PASSWORD not in repr(snapshot.data)
+    # mask получил полный бюджет, verify — только остаток.
+    assert page.frames[0].timeouts[0] == 100
+    assert page.frames[0].timeouts[1] < 100
+    assert page.fields[1].value == PASSWORD  # restore по своему бюджету
     tool.close()
 
 

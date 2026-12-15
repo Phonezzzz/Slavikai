@@ -1050,7 +1050,8 @@ class _MaskingFrame:
     ) -> object:
         import tools.desktop_browser_tool as tool_module
 
-        assert timeout == tool_module.MASKING_JS_TIMEOUT_MS
+        assert timeout is not None
+        assert 0 < timeout <= tool_module.MASKING_JS_TIMEOUT_MS
 
         class _Handle:
             def __init__(self, count: int) -> None:

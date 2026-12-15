@@ -409,7 +409,9 @@ Read/find `inner_text` идёт через ту же mask/verify/restore, что
 страницах ручного входа, структурно чувствительные поля — иначе). Маскировка покрывает
 contenteditable-корни (strict — все непустые, иначе — с password/OTP autocomplete;
 маскируются текстовые узлы, оригиналы восстанавливаются). Mask/verify/restore идут
-через `wait_for_function` с driver timeout вместо голого `evaluate`: зависший main
+через `wait_for_function` вместо голого `evaluate` с одним общим бюджетом
+driver timeout на все фреймы и фазы маскировки observation (restore cleanup —
+отдельный ограниченный бюджет; само чтение — по request timeout): зависший main
 thread запрещает observation за ограниченное время, а не вешает executor; verify —
 до и после чтения по актуальному набору фреймов; пустой список фреймов — отказ;
 упавший или короткий restore (restored < masked по фрейму: поле/узлы
