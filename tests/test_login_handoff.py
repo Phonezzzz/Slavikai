@@ -1699,6 +1699,104 @@ def test_real_chromium_closed_host_not_retained_by_registry(tmp_path: Path) -> N
         server.shutdown()
 
 
+NESTED_EDITABLE_HTML = """<!doctype html><html><body><h1>Sign in</h1>
+<div id="outer" contenteditable="true"><div contenteditable="false">
+<div id="inner" contenteditable="true">nested-secret-999</div></div></div>
+</body></html>
+"""
+
+
+class _NestedEditableHandler(_FormHandler):
+    html = NESTED_EDITABLE_HTML
+
+
+@pytest.mark.skipif(
+    os.environ.get("SLAVIK_RUN_BROWSER_PERSISTENCE_E2E") != "1",
+    reason="real headless Chromium redaction check is opt-in",
+)
+def test_real_chromium_nested_editable_roots_restore_original(tmp_path: Path) -> None:
+    # Codex P2 #383: внешний и внутренний (через false-остров)
+    # editable-корни делят текстовый узел. Узел stash-ит только
+    # внешний корень; строгая observation маскирует секрет и
+    # восстанавливает оригинал, а не маску поверх него.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NestedEditableHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/login"
+    tool = _tool(tmp_path)
+    try:
+        opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
+        assert opened.ok, opened.error
+        backend, page_id, page = _backend_and_page(tool)
+        observation = backend._observation(
+            page_id,
+            page,
+            ToolRequest("desktop_browser", {"operation": "snapshot"}),
+            mask_all_text_fields=True,
+        )
+        assert "nested-secret-999" not in str(observation["snapshot"])
+        assert observation["masked_sensitive_fields"] == 1
+        assert page.evaluate("() => document.getElementById('inner').textContent") == (
+            "nested-secret-999"
+        )
+    finally:
+        tool.close()
+        server.shutdown()
+
+
+@pytest.mark.skipif(
+    os.environ.get("SLAVIK_RUN_BROWSER_PERSISTENCE_E2E") != "1",
+    reason="real headless Chromium redaction check is opt-in",
+)
+def test_real_chromium_detached_closed_host_stays_registered(tmp_path: Path) -> None:
+    # Codex P2 #383: живой отсоединённый closed host не вычищается из
+    # реестра при создании второго компонента; после вставки в
+    # документ он считается, и строгая observation запрещена.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FormHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/login"
+    tool = _tool(tmp_path)
+    try:
+        opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
+        assert opened.ok, opened.error
+        backend, page_id, page = _backend_and_page(tool)
+        count = page.evaluate(
+            """() => {
+              const first = document.createElement('div');
+              first.attachShadow({mode: 'closed'}).innerHTML = '<p>1</p>';
+              const second = document.createElement('div');
+              second.attachShadow({mode: 'closed'}).innerHTML = '<p>2</p>';
+              window.__closedHosts = [first, second];
+              document.body.appendChild(first);
+              return window.__slavikai_closed_shadow_count__();
+            }"""
+        )
+        assert count == 1
+        with pytest.raises(ValueError, match="masking could not be confirmed"):
+            backend._observation(
+                page_id,
+                page,
+                ToolRequest("desktop_browser", {"operation": "snapshot"}),
+                mask_all_text_fields=True,
+            )
+        # Удаление из документа: живой host не считается, но запись
+        # сохраняется — повторная вставка снова считается.
+        count = page.evaluate(
+            """() => {
+              const [first] = window.__closedHosts;
+              first.remove();
+              const removed = window.__slavikai_closed_shadow_count__();
+              document.body.appendChild(first);
+              return [removed, window.__slavikai_closed_shadow_count__()];
+            }"""
+        )
+        assert count == [0, 1]
+    finally:
+        tool.close()
+        server.shutdown()
+
+
 # --- E02-T04 rework round 3: строгая маскировка как состояние сессии --------
 
 

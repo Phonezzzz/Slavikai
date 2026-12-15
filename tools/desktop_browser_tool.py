@@ -139,10 +139,12 @@ _DOCUMENT_TOKEN_PROPERTY = "__slavikai_document_token__"
 # absence. The init script therefore wraps ``attachShadow`` before
 # any page script runs and records closed-root hosts as WeakRefs in
 # a closure the page cannot mutate; only a sealed count accessor is
-# exposed. WeakRefs (pruned on attach and on count) so tracking
-# never retains a removed component or its shadow subtree on a
-# long-lived page, including non-strict observations that never
-# call the accessor.
+# exposed. WeakRefs so tracking never retains a removed component
+# or its shadow subtree on a long-lived page, including non-strict
+# observations that never call the accessor. Pruning removes only
+# dead WeakRefs: a live detached host may be inserted into the
+# document later and must stay registered; the accessor counts
+# currently connected hosts.
 # Strict masking withholds the observation when the count is
 # non-zero (or the accessor is missing: absence unconfirmed).
 # Honest limits: declarative shadow DOM
@@ -165,8 +167,9 @@ _DOCUMENT_ORIGIN_INIT_SCRIPT = (
     "const pruneClosedHosts = () => { let connected = 0; "
     "for (let i = closedHosts.length - 1; i >= 0; i--) { "
     "const host = closedHosts[i].deref(); "
-    "if (!host || !host.isConnected) closedHosts.splice(i, 1); "
-    "else connected += 1; } return connected; }; "
+    "if (!host) closedHosts.splice(i, 1); "
+    "else if (host.isConnected) connected += 1; } "
+    "return connected; }; "
     "const attachShadow = Element.prototype.attachShadow; "
     "Element.prototype.attachShadow = function(init) { "
     "const root = attachShadow.call(this, init); "
@@ -212,8 +215,14 @@ _DOCUMENT_ORIGIN_INIT_SCRIPT = (
 # Маскируются только текстовые узлы (первый — маской, остальные —
 # пустыми), оригиналы в stash парами [узел, текст]: замена innerHTML
 # уничтожила бы потомков, включая shadow hosts, чьё shadow-содержимое
-# восстановлением innerHTML не вернуть.
+# восстановлением innerHTML не вернуть. Вложенный editable-корень
+# через contenteditable=false-остров делит текстовые узлы с внешним:
+# узел stash-ит только первый корень в порядке документа, полностью
+# покрытый внутренний корень stash не получает и не считается —
+# иначе его stash сохранил бы уже маску и restore вернул бы маску
+# поверх восстановленного оригинала.
 _MASK_SENSITIVE_JS = """(mask) => {
+  const maskedTextNodes = new Set();
   const tokens = new Set(['current-password', 'new-password', 'one-time-code']);
   const sensitive = (el) => {
     const auto = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
@@ -236,7 +245,12 @@ _MASK_SENSITIVE_JS = """(mask) => {
       const walker = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const stash = [];
       let node;
-      while ((node = walker.nextNode())) stash.push([node, node.data]);
+      while ((node = walker.nextNode())) {
+        if (maskedTextNodes.has(node)) continue;
+        maskedTextNodes.add(node);
+        stash.push([node, node.data]);
+      }
+      if (!stash.length) continue;
       el.__slavikaiMaskedContent = stash;
       stash.forEach(([textNode], index) => { textNode.data = index === 0 ? mask : ''; });
       masked += 1;
@@ -328,6 +342,7 @@ _VERIFY_MASKED_JS = """(mask) => {
 # неотличим от любого текста, поэтому после handoff модели не уходит
 # ни одно введённое значение.
 _MASK_ALL_TEXT_FIELDS_JS = """(mask) => {
+  const maskedTextNodes = new Set();
   const editableRoot = (el) =>
     el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable);
   let masked = 0;
@@ -344,7 +359,12 @@ _MASK_ALL_TEXT_FIELDS_JS = """(mask) => {
       const walker = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const stash = [];
       let node;
-      while ((node = walker.nextNode())) stash.push([node, node.data]);
+      while ((node = walker.nextNode())) {
+        if (maskedTextNodes.has(node)) continue;
+        maskedTextNodes.add(node);
+        stash.push([node, node.data]);
+      }
+      if (!stash.length) continue;
       el.__slavikaiMaskedContent = stash;
       stash.forEach(([textNode], index) => { textNode.data = index === 0 ? mask : ''; });
       masked += 1;
