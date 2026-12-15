@@ -73,7 +73,6 @@ class OpenRouterBrain(Brain):
                 "OpenRouter provider is debug-only and does not support native tools."
             )
         cfg = self._resolve_config(config)
-        headers = self._build_headers(cfg)
         payload = {
             "model": cfg.model,
             "messages": [
@@ -90,7 +89,7 @@ class OpenRouterBrain(Brain):
             lambda: requests.post(
                 OPENROUTER_ENDPOINT,
                 json=payload,
-                headers=headers,
+                headers=self._build_headers(cfg),
                 timeout=DEFAULT_TIMEOUT,
             ),
             provider="openrouter",

@@ -297,9 +297,8 @@ class XAiBrain(Brain):
         if tools:
             raise RuntimeError("xAI provider supports web_search only, not generic native tools.")
         cfg = self._resolve_config(config)
-        headers = self._build_headers(cfg)
         if cfg.web_search_enabled:
-            return self._generate_with_responses_web_search(messages, cfg, headers)
+            return self._generate_with_responses_web_search(messages, cfg)
 
         payload = {
             "model": cfg.model,
@@ -317,7 +316,7 @@ class XAiBrain(Brain):
             lambda: requests.post(
                 self.base_url,
                 json=payload,
-                headers=headers,
+                headers=self._build_headers(cfg),
                 timeout=DEFAULT_TIMEOUT,
             ),
             provider="xai",
@@ -351,7 +350,6 @@ class XAiBrain(Brain):
         self,
         messages: list[LLMMessage],
         cfg: ModelConfig,
-        headers: dict[str, str],
         cancellation_token: asyncio.Event | None = None,
     ) -> LLMResult:
         payload: dict[str, JSONValue] = {
@@ -380,7 +378,7 @@ class XAiBrain(Brain):
                     lambda: requests.post(
                         endpoint,
                         json=payload,
-                        headers=headers,
+                        headers=self._build_headers(cfg),
                         timeout=DEFAULT_TIMEOUT,
                     ),
                     provider="xai",
@@ -390,7 +388,7 @@ class XAiBrain(Brain):
                     lambda: requests.post(
                         endpoint,
                         json=payload,
-                        headers=headers,
+                        headers=self._build_headers(cfg),
                         timeout=DEFAULT_TIMEOUT,
                         stream=True,
                     ),
@@ -467,7 +465,6 @@ class XAiBrain(Brain):
         return self._generate_with_responses_web_search(
             messages,
             cfg,
-            self._build_headers(cfg),
             cancellation_token,
         )
 

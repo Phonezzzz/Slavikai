@@ -226,7 +226,6 @@ class LocalHttpBrain(Brain):
         if tools and not self.native_tool_capability_for(config).allowed:
             raise RuntimeError("native_tools_required")
         cfg = self._resolve_config(config)
-        headers = self._build_headers(cfg)
         payload = self._build_chat_payload(cfg, messages, tools)
         # Never send the API key through a system proxy for loopback providers.
         proxies = proxies_for_provider_url(self.base_url)
@@ -235,7 +234,8 @@ class LocalHttpBrain(Brain):
             response = requests.post(
                 self.base_url,
                 json=payload,
-                headers=headers,
+                # Built per attempt: handle re-gates before each retry.
+                headers=self._build_headers(cfg),
                 timeout=DEFAULT_TIMEOUT,
                 allow_redirects=False,
                 proxies=proxies,
@@ -392,7 +392,7 @@ class LocalHttpBrain(Brain):
             return self.generate(messages, config=config, tools=tools)
         response = post_plain_completion(
             url=self.base_url,
-            headers=self._build_headers(cfg),
+            headers_provider=lambda: self._build_headers(cfg),
             payload=self._build_chat_payload(cfg, messages, tools),
             provider=cfg.provider,
             timeout=DEFAULT_TIMEOUT,

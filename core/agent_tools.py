@@ -503,7 +503,15 @@ class AgentToolsMixin:
         self, identity: str, main_config: ModelConfig, main_api_key: str | None
     ) -> None:
         self.validate_chat_approval(identity)
-        if self.main_config != main_config or self.main_api_key != main_api_key:
+        # With a bounded credential handle the raw key is not stored;
+        # compare against the handle's current value so an unchanged
+        # credential validates and a rotated/revoked one does not.
+        current_key = (
+            self._main_api_key_provider()
+            if self._main_api_key_provider is not None
+            else self.main_api_key
+        )
+        if self.main_config != main_config or current_key != main_api_key:
             raise ChatApprovalUnavailable("approval_continuation_unavailable")
 
     def paused_chat_model_config(

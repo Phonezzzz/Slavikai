@@ -205,14 +205,15 @@ class DeepSeekBrain(Brain):
         tools: list[ToolSpec] | None = None,
     ) -> LLMResult:
         cfg = self._resolve_config(config)
-        headers = self._build_headers()
         payload = self._build_payload(messages, cfg, tools=tools, stream=False)
 
+        # Headers inside the retry operation: the credential handle
+        # re-gates delegation before every attempt, not just the first.
         response = request_with_retry(
             lambda: requests.post(
                 DEEPSEEK_ENDPOINT,
                 json=payload,
-                headers=headers,
+                headers=self._build_headers(),
                 timeout=DEFAULT_TIMEOUT,
             ),
             provider="deepseek",

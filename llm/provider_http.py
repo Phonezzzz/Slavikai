@@ -5,7 +5,7 @@ import codecs
 import ipaddress
 import ssl
 import threading
-from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Generator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
@@ -237,7 +237,7 @@ def post_stream_lines(
 def post_plain_completion(
     *,
     url: str,
-    headers: dict[str, str],
+    headers_provider: Callable[[], dict[str, str]],
     payload: dict[str, JSONValue],
     provider: str,
     timeout: int,
@@ -252,7 +252,9 @@ def post_plain_completion(
             def attempt() -> requests.Response:
                 if cancellation_requested(cancellation_token):
                     raise GenerationCancelled("Provider request cancelled")
-                return operation.run(_post(url, headers, payload, timeout))
+                # Headers built per attempt so a bounded credential
+                # handle re-gates delegation before every retry.
+                return operation.run(_post(url, headers_provider(), payload, timeout))
 
             try:
                 return RetryPolicy(max_attempts=max_attempts).run(

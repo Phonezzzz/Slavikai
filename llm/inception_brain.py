@@ -124,13 +124,12 @@ class InceptionBrain(Brain):
         if tools:
             raise RuntimeError("Inception provider does not support native tools.")
         cfg = self._resolve_config(config)
-        headers = self._build_headers(cfg)
         payload = self._build_payload(messages, cfg, stream=False)
         response = request_with_retry(
             lambda: requests.post(
                 self.base_url,
                 json=payload,
-                headers=headers,
+                headers=self._build_headers(cfg),
                 timeout=DEFAULT_TIMEOUT,
             ),
             provider="inception",

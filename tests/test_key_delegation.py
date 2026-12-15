@@ -21,9 +21,10 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from config.http_server_config import HttpAuthConfig
 from core.agent_response import AgentResponse
+from core.agent_tools import AgentToolsMixin
 from core.decision.memory_save import build_memory_save_packet
 from llm.deepseek_brain import DeepSeekBrain
-from llm.types import ModelConfig
+from llm.types import LLMMessage, ModelConfig
 from memory.vector_index import VectorIndex
 from server.agent_provider import ScopedAgentProvider
 from server.http.app import create_app
@@ -547,3 +548,66 @@ def test_memory_decision_restored_pending_when_delegation_revoked(monkeypatch, t
             await client.close()
 
     asyncio.run(run())
+
+
+def test_approval_validation_uses_current_handle_value(monkeypatch) -> None:
+    """P1 class: approval binding compares via the handle, not raw.
+
+    Unchanged credential validates; revocation refuses instead of
+    comparing against a stored raw key (which no longer exists).
+    """
+    monkeypatch.setenv("DEEPSEEK_API_KEY", FIXTURE_KEY)
+    grants: list[ProviderKeyDelegation] = [_grant()]
+    access = KeyAccessContext(
+        principal_id=MEMBER_PRINCIPAL,
+        owner_principal_id=OWNER_PRINCIPAL,
+        delegations=lambda: tuple(grants),
+    )
+    agent = object.__new__(AgentToolsMixin)
+    agent.validate_chat_approval = lambda identity: None  # type: ignore[method-assign]
+    config = ModelConfig(provider="deepseek", model="deepseek-chat")
+    agent.main_config = config
+    agent.main_api_key = None
+    agent._main_api_key_provider = ui_settings._provider_key_handle(
+        "deepseek", access=access, purpose="chat"
+    )
+    agent.validate_chat_approval_model("approval-1", config, FIXTURE_KEY)
+
+    grants.clear()
+    with pytest.raises(ProviderKeyDelegationRequired):
+        agent.validate_chat_approval_model("approval-1", config, FIXTURE_KEY)
+
+
+def test_retry_attempt_regates_delegation(monkeypatch) -> None:
+    """P2 class: headers are built inside each HTTP attempt.
+
+    Revoking after a transient failure stops the retry before any
+    second egress with the captured key.
+    """
+    import requests as requests_lib
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", FIXTURE_KEY)
+    grants: list[ProviderKeyDelegation] = [_grant()]
+    access = KeyAccessContext(
+        principal_id=MEMBER_PRINCIPAL,
+        owner_principal_id=OWNER_PRINCIPAL,
+        delegations=lambda: tuple(grants),
+    )
+    brain = DeepSeekBrain(
+        api_key=None,
+        default_config=ModelConfig(provider="deepseek", model="deepseek-chat"),
+        api_key_provider=ui_settings._provider_key_handle(
+            "deepseek", access=access, purpose="chat"
+        ),
+    )
+    posts: list[object] = []
+
+    def _post(url, **kwargs):
+        posts.append(kwargs)
+        grants.clear()  # revoked while the first attempt fails
+        raise requests_lib.ConnectionError("transient")
+
+    monkeypatch.setattr("llm.deepseek_brain.requests.post", _post)
+    with pytest.raises(ProviderKeyDelegationRequired):
+        brain.generate([LLMMessage(role="user", content="hi")])
+    assert len(posts) == 1
