@@ -317,6 +317,39 @@ def test_redact_urls_in_text_consumes_bracketed_secret_tail() -> None:
         assert "magic" not in result
 
 
+def test_redact_urls_in_text_pathological_inputs_stay_linear() -> None:
+    # Codex P2 on #381: untrusted page text is scrubbed before
+    # truncation, so pathological shapes must stay linear and still
+    # fail closed (no secret tail). Threshold is generous: the linear
+    # implementation runs these in milliseconds, the quadratic peel
+    # took seconds at this size.
+    import time
+
+    from shared.sanitize import redact_urls_in_text
+
+    tail = ")" * 80_000
+    cases = {
+        f"go https://example.test/cb?xyzzy=magic-tail{tail} end": (
+            f"go https://example.test/cb?[redacted]{tail} end"
+        ),
+        " ".join(f"https://example.test/cb?xyzzy=magic-{i}" for i in range(5_000)): " ".join(
+            "https://example.test/cb?[redacted]" for _ in range(5_000)
+        ),
+        "https://example.test/cb?xyzzy=" + "([{'\"" * 10_000: (
+            "https://example.test/cb?[redacted]'\""
+        ),
+        "https://a:" * 10_000 + "?xyzzy=magic-prefix": None,
+        "go https://example.test/cb?xyzzy=magic-nested" + ")] }".replace(" ", "") * 10_000: None,
+    }
+    started = time.monotonic()
+    for raw, expected in cases.items():
+        result = redact_urls_in_text(raw)
+        assert "magic" not in result
+        if expected is not None:
+            assert result == expected
+    assert time.monotonic() - started < 2.0
+
+
 def test_sanitize_record_scrubs_urls_in_any_string_field() -> None:
     sanitized = sanitize_record(
         {

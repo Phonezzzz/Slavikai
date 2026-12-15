@@ -209,28 +209,36 @@ def redact_url_secrets(value: str) -> str:
 
 
 def redact_urls_in_text(value: str) -> str:
-    """Replace every absolute URL in free text with its safe representation."""
+    """Replace every absolute URL in free text with its safe representation.
+
+    Linear in the text length: the match regex has no nested
+    quantifiers, and the trailing-punctuation peel counts bracket
+    balance once and scans by index. Page text is untrusted and
+    scrubbing runs before truncation, so a pathological bracket tail
+    or many URLs must not turn into quadratic work (Codex P2 #381).
+    """
 
     def _sub(match: re.Match[str]) -> str:
         url = match.group(0)
-        trailing = ""
-        while url:
-            last = url[-1]
-            if last in ".,;:!?'\"\u0060":
-                trailing = last + trailing
-                url = url[:-1]
+        counts = {char: url.count(char) for char in "()[]{}"}
+        end = len(url)
+        while end > 0:
+            last = url[end - 1]
+            if last in ".,;:!?'\"`":
+                end -= 1
                 continue
             # A closing bracket belongs to the surrounding text only
             # when it is unbalanced inside the matched URL; a balanced
             # one can be part of the query/fragment and must be
-            # consumed with it, not left behind as a secret tail.
+            # consumed with it, not left behind as a secret tail
+            # (DOT P2 2026-12-15: fail closed on ambiguous boundary).
             opener = {")": "(", "]": "[", "}": "{"}.get(last)
-            if opener is not None and url.count(last) > url.count(opener):
-                trailing = last + trailing
-                url = url[:-1]
+            if opener is not None and counts[last] > counts[opener]:
+                counts[last] -= 1
+                end -= 1
                 continue
             break
-        return redact_url_secrets(url) + trailing
+        return redact_url_secrets(url[:end]) + url[end:]
 
     return _URL_IN_TEXT_RE.sub(_sub, value)
 
