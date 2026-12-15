@@ -1,40 +1,26 @@
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
 from typing import Any, cast
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
 from shared.models import JSONValue
+from shared.sanitize import redact_url_secrets, redact_urls_in_text
 
 logger = logging.getLogger("SlavikAI.HTTPClient")
 
-_SENSITIVE_PARAM_RE = re.compile(
-    r"(?i)^(api_?key|key|token|secret|passwd|password|authorization|access_token)$"
-)
-_URL_RE = re.compile(r"https?://[^\s\"']+")
-
 
 def _redact_url(url: str) -> str:
-    try:
-        parts = urlsplit(url)
-        if not parts.query:
-            return url
-        redacted = [
-            (key, "[REDACTED]" if _SENSITIVE_PARAM_RE.match(key) else value)
-            for key, value in parse_qsl(parts.query, keep_blank_values=True)
-        ]
-        query = urlencode(redacted)
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
-    except Exception:  # noqa: BLE001
-        return url
+    # Same safe representation as model-visible browser URLs: query
+    # values, fragment and userinfo never reach logs or error results,
+    # whatever the parameter is called.
+    return redact_url_secrets(url)
 
 
 def _redact_text(text: str) -> str:
-    return _URL_RE.sub(lambda match: _redact_url(match.group(0)), text)
+    return redact_urls_in_text(text)
 
 
 @dataclass

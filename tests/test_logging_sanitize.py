@@ -48,7 +48,9 @@ def test_tool_logger_redacts_secrets_embedded_in_command_arguments(tmp_path: Pat
     assert "hunter2" not in serialized
     assert "Bearer abc" not in serialized
     assert "user:pass@" not in serialized
-    assert serialized.count("[secret]") >= 4
+    assert serialized.count("[secret]") >= 3
+    # URL userinfo is dropped wholesale, not masked in place.
+    assert "https://example.test/path" in serialized
 
 
 def test_sanitizer_payload_keys_are_redacted_without_preview_hash_or_length() -> None:
@@ -109,7 +111,9 @@ def test_desktop_text_inputs_and_url_query_secrets_are_not_logged_plaintext() ->
         assert hashlib.sha256(value.encode()).hexdigest() not in serialized
     assert "sha256" not in serialized
     assert "bytes_count" not in serialized
-    assert "token=[secret]" in serialized
+    # Safe URL representation: query dropped wholesale (safe=yes too).
+    assert "https://example.test/?[redacted]" in serialized
+    assert "safe=yes" not in serialized
 
 
 def test_read_recent_does_not_read_whole_file(tmp_path: Path, monkeypatch) -> None:
@@ -222,6 +226,60 @@ def test_url_passwd_query_secret_is_redacted() -> None:
 
     redacted = redact_url_secrets("https://example.test/login?passwd=hunter2&next=/home")
     assert "hunter2" not in redacted
-    assert "passwd=" + "[secret]" in redacted
+    # Safe representation, not name-based masking: the whole query is
+    # dropped, including the innocent-looking ``next`` value.
+    assert redacted == "https://example.test/login?[redacted]"
     sanitized = sanitize_record({"url": "https://example.test/?passwd=hunter3"})
     assert "hunter3" not in str(sanitized)
+
+
+def test_model_visible_url_drops_unknown_query_fragment_and_userinfo() -> None:
+    # DOT P2 2026-12-15: a value under an unrecognized parameter name,
+    # in the fragment, or in userinfo must not survive just because the
+    # masker does not know the name. Encoded values and a bare
+    # name-only parameter are covered by dropping the query wholesale.
+    from shared.sanitize import redact_url_secrets, redact_urls_in_text
+
+    cases = {
+        "https://example.test/cb?xyzzy=magic-link-1": "https://example.test/cb?[redacted]",
+        "https://example.test/cb?xyzzy": "https://example.test/cb?[redacted]",
+        "https://example.test/cb?next=%2Fhome%3Fxyzzy%3Dmagic-2": (
+            "https://example.test/cb?[redacted]"
+        ),
+        "https://example.test/app#access_token=frag-secret": (
+            "https://example.test/app#[redacted]"
+        ),
+        "https://example.test/app#/route?xyzzy=frag-2": "https://example.test/app#[redacted]",
+        "https://user:pass-1@example.test:8443/app?x=1#y": (
+            "https://example.test:8443/app?[redacted]#[redacted]"
+        ),
+        "https://user@example.test/app": "https://example.test/app",
+        "https://example.test/plain/path": "https://example.test/plain/path",
+        "about:blank": "about:blank",
+        "data:text/html,<script>secret-1</script>": "data:[redacted]",
+        "/reset/confirm?xyzzy=rel-secret#frag": "/reset/confirm?[redacted]#[redacted]",
+    }
+    for raw, expected in cases.items():
+        assert redact_url_secrets(raw) == expected, raw
+    in_text = redact_urls_in_text(
+        "see https://example.test/cb?xyzzy=text-secret#frag and https://user:pw@example.test/ok."
+    )
+    assert "text-secret" not in in_text
+    assert "pw@" not in in_text
+    assert in_text == (
+        "see https://example.test/cb?[redacted]#[redacted] and https://example.test/ok."
+    )
+
+
+def test_sanitize_record_scrubs_urls_in_any_string_field() -> None:
+    sanitized = sanitize_record(
+        {
+            "output": "navigated to https://example.test/cb?xyzzy=log-secret#frag",
+            "command": "curl https://example.test/x?xyzzy=cmd-secret",
+            "nested": {"note": "https://user:pw@example.test/y?z=1"},
+        }
+    )
+    serialized = str(sanitized)
+    assert "log-secret" not in serialized
+    assert "cmd-secret" not in serialized
+    assert "pw@" not in serialized

@@ -369,8 +369,11 @@ Legacy UI и судьба shim остаются открытыми. В тот ж
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
 исправляются здесь же. Secret boundary результатов: input/select success не несёт введённое/
-выбранное значение, его длину или unsalted hash (только read-back `verified`), model-visible
-URL проходят общую URL-secret redaction, текст browser-исключений маппится в стабильные коды
+выбранное значение, его длину или unsalted hash (только read-back `verified`); model-visible
+URL — безопасное представление по умолчанию (`shared/sanitize.py`: scheme/host/port/path,
+userinfo, все query-значения и fragment убираются целиком, не по именам параметров; то же
+представление в navigate output/url, tabs/title, snapshot включая `/url:` ссылок, read/find,
+логах и http_client), текст browser-исключений маппится в стабильные коды
 (`profile_busy` распознаваем), а log-sanitize заменяет sensitive/payload поля
 (text/value/body/content/patch/base64/audio/bytes) redacted-маркером без preview/длины/hash.
 Desktop path consumers закрыты тем же classify: `DesktopPathSecurity._classify` даёт deny
@@ -383,9 +386,13 @@ lease удерживается (stranded), а не отпускается при
 Parent directories: dedicated profile/lease roots и owner-каталоги квалифицируются
 сверху вниз (O_NOFOLLOW + fstat owner + fchmod 0700 через fd); любой group/other-writable
 non-sticky предок над root — fail-closed отказ.
-Честный остаток того же аудита (не закрыт): generation target seam, strict-masking
-read/find; предки выше dedicated roots проверяются, но не затягиваются.
-Claim `runtime.browser.session_service` v10.
+Read/find `inner_text` идёт через ту же mask/verify/restore, что snapshot (strict на
+страницах ручного входа, структурно чувствительные input/textarea — иначе).
+Честный остаток (не закрыт, partial): generation target seam; strict-masking не покрывает
+contenteditable и closed shadow roots, у mask/verify/restore evaluate нет driver timeout;
+секрет в самом path-сегменте URL безопасным представлением не убирается; предки выше
+dedicated roots проверяются, но не затягиваются.
+Claim `runtime.browser.session_service` v11.
 
 ## Зависимости и порядок
 

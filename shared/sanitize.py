@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from shared.models import JSONValue
 
@@ -41,6 +42,7 @@ _URL_CREDENTIAL_RE = re.compile(r"(?i)(https?://[^\s:/@]+:)([^\s@]+)(@)")
 _URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api[-_]?key|authorization|passwd|password|secret|token)=)([^&\s#]+)"
 )
+_URL_IN_TEXT_RE = re.compile(r"(?i)\b(?:https?|wss?|ftp)://[^\s<>\"'()\[\]{}|]+")
 
 
 def _mask_value(value: Any) -> str:
@@ -104,14 +106,18 @@ def _sanitize_value(key: str | None, value: Any) -> JSONValue:
         return [_sanitize_value(key, v) for v in value]
 
     if isinstance(value, (str, bytes)):
-        if key_lower in {"command", "url"}:
-            return _redact_command_text(
-                value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
-            )
-        raw_bytes = _to_bytes(value)
+        text = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
+        if key_lower == "url":
+            return redact_url_secrets(text)
+        if key_lower == "command":
+            return _redact_command_text(text)
+        # Any other string can embed a URL (tool output, error text):
+        # scrub URL query/fragment/userinfo wherever it appears.
+        text = redact_urls_in_text(text)
+        raw_bytes = _to_bytes(text)
         if len(raw_bytes) > MAX_FIELD_PREVIEW:
-            return _truncate_payload(value)
-        return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
+            return _truncate_payload(text)
+        return text
 
     return str(value)
 
@@ -145,16 +151,75 @@ def _redact_argv(value: list[Any]) -> list[JSONValue]:
 
 
 def redact_url_secrets(value: str) -> str:
-    """Mask credentials/query secrets in a URL (same policy as log records).
+    """Safe model-visible representation of a URL.
 
-    For model-visible results: a page URL can carry ``?token=...`` after a
-    redirect even though credential URLs are refused on navigation.
+    A page URL can carry secrets after a redirect even though credential
+    URLs are refused on navigation, and the parameter name is not a
+    reliable signal (``?xyzzy=<magic-link>``, ``#access_token=...``).
+    So the representation keeps only scheme, host, port and path by
+    default: userinfo is dropped, every query value is dropped with the
+    whole query, and the fragment is dropped. Presence markers
+    (``?[redacted]`` / ``#[redacted]``) keep the fact that a query or
+    fragment existed without any of its content. A field may only pass
+    through under an explicit contract, never by name guessing.
+    Opaque schemes (``data:``, ``javascript:``, ``mailto:`` ...) carry
+    their payload in the path itself and collapse to ``scheme:[redacted]``;
+    ``about:blank`` is the one literal that passes. Unparseable input
+    fails closed. Internal URL checks and the owner-only login handoff
+    do not use this representation.
     """
-    return _redact_command_text(value)
+    if value == "about:blank":
+        return value
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return "[redacted-url]"
+    scheme = parts.scheme.lower()
+    if scheme and not parts.netloc and scheme not in {"http", "https", "ws", "wss", "ftp"}:
+        return f"{scheme}:[redacted]"
+    try:
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "[redacted-url]"
+    if parts.netloc and not host:
+        return "[redacted-url]"
+    netloc = ""
+    if host:
+        netloc = f"[{host}]" if ":" in host else host
+        if port:
+            netloc += f":{port}"
+    path = parts.path or ("/" if netloc else "")
+    if netloc:
+        out = f"{scheme}://{netloc}{path}" if scheme else f"//{netloc}{path}"
+    elif scheme:
+        out = f"{scheme}:{path}"
+    else:
+        out = path
+    if parts.query:
+        out += "?[redacted]"
+    if parts.fragment:
+        out += "#[redacted]"
+    return out or "[redacted-url]"
+
+
+def redact_urls_in_text(value: str) -> str:
+    """Replace every absolute URL in free text with its safe representation."""
+
+    def _sub(match: re.Match[str]) -> str:
+        url = match.group(0)
+        trailing = ""
+        while url and url[-1] in ".,;:!?":
+            trailing = url[-1] + trailing
+            url = url[:-1]
+        return redact_url_secrets(url) + trailing
+
+    return _URL_IN_TEXT_RE.sub(_sub, value)
 
 
 def _redact_command_text(value: str) -> str:
-    redacted = _COMMAND_SECRET_RE.sub(r"\1[secret]", value)
+    redacted = redact_urls_in_text(value)
+    redacted = _COMMAND_SECRET_RE.sub(r"\1[secret]", redacted)
     redacted = _COMMAND_ASSIGNMENT_RE.sub(r"\1=[secret]", redacted)
     redacted = _URL_CREDENTIAL_RE.sub(r"\1[secret]\3", redacted)
     return _URL_QUERY_SECRET_RE.sub(r"\1[secret]", redacted)

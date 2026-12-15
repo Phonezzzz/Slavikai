@@ -7,7 +7,16 @@ def test_redact_url_strips_sensitive_query_param() -> None:
     url = "https://serpapi.com/search.json?engine=google&q=hello&api_key=SECRETKEY"
     redacted = _redact_url(url)
     assert "SECRETKEY" not in redacted
-    assert "api_key=%5BREDACTED%5D" in redacted or "api_key=[REDACTED]" in redacted
+    # Safe representation: every query value is dropped, not only the
+    # recognized secret names (q=hello goes too).
+    assert redacted == "https://serpapi.com/search.json?[redacted]"
+
+
+def test_redact_url_drops_unknown_query_fragment_and_userinfo() -> None:
+    redacted = _redact_url("https://user:pw@example.test/cb?xyzzy=magic-1#frag-secret")
+    assert redacted == "https://example.test/cb?[redacted]#[redacted]"
+    text = _redact_text("GET https://example.test/cb?xyzzy=magic-2 failed")
+    assert "magic-2" not in text
 
 
 def test_redact_text_strips_sensitive_urls() -> None:

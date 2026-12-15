@@ -719,7 +719,9 @@ def test_browser_input_success_carries_no_value_length_or_hash(tmp_path: Path) -
     assert otp not in serialized
     assert hashlib.sha256(otp.encode()).hexdigest() not in serialized
     assert "url-secret-1" not in serialized
-    assert "token=" + "[secret]" in serialized
+    # Safe URL representation: query dropped wholesale, ``next`` too.
+    assert result.data["url"] == "https://example.test/login?[redacted]"
+    assert "/home" not in serialized
 
 
 def test_browser_select_success_carries_no_selected_raw_value(tmp_path: Path) -> None:
@@ -935,3 +937,202 @@ def test_partial_start_confirmed_cleanup_allows_close(
     assert context.closed and playwright.stopped
     assert backend._close_error is None
     backend.close()
+
+
+class _RedirectPage(InteractivePage):
+    """goto lands on a redirect target carrying unknown-name secrets."""
+
+    def goto(self, url: str, *, wait_until: str, timeout: float) -> FakeResponse:
+        assert wait_until == "domcontentloaded" and timeout > 0
+        self.url = "https://user:pw@example.test/callback?xyzzy=magic-9#frag-secret"
+        return FakeResponse()
+
+    def title(self) -> str:
+        return "Done https://example.test/cb?xyzzy=title-secret"
+
+
+def test_browser_navigate_redirect_url_is_safe_representation(tmp_path: Path) -> None:
+    # DOT P2 2026-12-15: the redirect result goes to output and url;
+    # unknown query names, fragment and userinfo must not survive.
+    page = _RedirectPage()
+    backend = _backend_with_page(tmp_path, page)
+    result = backend.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "navigate", "url": "https://example.test/start"},
+        )
+    )
+    assert result.ok
+    serialized = str(result.data)
+    for secret in ("magic-9", "frag-secret", "title-secret", "pw@"):
+        assert secret not in serialized
+    assert result.data["url"] == "https://example.test/callback?[redacted]#[redacted]"
+    assert result.data["output"] == (
+        "Browser navigated to https://example.test/callback?[redacted]#[redacted]."
+    )
+
+    tabs = backend.handle(ToolRequest("desktop_browser", {"operation": "tabs"}))
+    assert tabs.ok
+    assert "magic-9" not in str(tabs.data)
+    assert "title-secret" not in str(tabs.data)
+    assert tabs.data["items"][0]["url"] == "https://example.test/callback?[redacted]#[redacted]"
+
+
+class _SnapshotLocator(InteractiveLocator):
+    def aria_snapshot(self, *, timeout: float, mode: str) -> str:
+        assert timeout > 0 and mode == "ai"
+        return (
+            '- link "Reset":\n'
+            "  - /url: /reset/confirm?xyzzy=snap-secret#frag\n"
+            '- link "External":\n'
+            "  - /url: https://user:pw@example.test/cb?xyzzy=snap-2\n"
+            "- text: see https://example.test/x?xyzzy=snap-3"
+        )
+
+
+class _SnapshotPage(InteractivePage):
+    def locator(self, selector: str) -> InteractiveLocator:
+        return _SnapshotLocator()
+
+
+def test_browser_snapshot_scrubs_link_and_text_urls(tmp_path: Path) -> None:
+    page = _SnapshotPage(url="https://example.test/home?xyzzy=page-secret")
+    backend = _backend_with_page(tmp_path, page)
+    result = backend.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+    assert result.ok
+    serialized = str(result.data)
+    for secret in ("snap-secret", "snap-2", "snap-3", "page-secret", "pw@"):
+        assert secret not in serialized
+    assert "/url: /reset/confirm?[redacted]#[redacted]" in serialized
+    assert result.data["url"] == "https://example.test/home?[redacted]"
+
+
+class _FieldState:
+    def __init__(self, value: str, *, sensitive: bool) -> None:
+        self.value = value
+        self.sensitive = sensitive
+        self.stash: str | None = None
+
+
+class _MaskingFrame:
+    """Emulates the masking JS semantics by script identity."""
+
+    def __init__(self, fields: list[_FieldState]) -> None:
+        self.fields = fields
+
+    def evaluate(self, script: str, arg: object = None) -> int | None:
+        import tools.desktop_browser_tool as tool_module
+
+        if script in (tool_module._MASK_SENSITIVE_JS, tool_module._MASK_ALL_TEXT_FIELDS_JS):
+            strict = script == tool_module._MASK_ALL_TEXT_FIELDS_JS
+            masked = 0
+            for field in self.fields:
+                if (strict or field.sensitive) and field.value and field.stash is None:
+                    field.stash, field.value = field.value, str(arg)
+                    masked += 1
+            return masked
+        if script in (tool_module._VERIFY_MASKED_JS, tool_module._VERIFY_ALL_MASKED_JS):
+            strict = script == tool_module._VERIFY_ALL_MASKED_JS
+            return sum(
+                1
+                for field in self.fields
+                if (strict or field.sensitive) and field.value and field.value != str(arg)
+            )
+        if script == tool_module._RESTORE_SENSITIVE_JS:
+            for field in self.fields:
+                if field.stash is not None:
+                    field.value, field.stash = field.stash, None
+            return None
+        raise AssertionError(f"unexpected script: {script[:40]}")
+
+    def is_detached(self) -> bool:
+        return False
+
+
+class _FieldLocator(InteractiveLocator):
+    def __init__(self, fields: list[_FieldState]) -> None:
+        super().__init__()
+        self.fields = fields
+
+    def inner_text(self, *, timeout: float) -> str:
+        assert timeout > 0
+        return " ".join(field.value for field in self.fields)
+
+    def count(self) -> int:
+        return 1
+
+    def nth(self, index: int) -> InteractiveLocator:
+        assert index == 0
+        return self
+
+
+class _FieldPage(InteractivePage):
+    def __init__(self, fields: list[_FieldState]) -> None:
+        super().__init__(url="https://example.test/login")
+        self.fields = fields
+        self.frames = [_MaskingFrame(fields)]  # type: ignore[list-item]
+
+    def locator(self, selector: str) -> InteractiveLocator:
+        return _FieldLocator(self.fields)
+
+    def get_by_text(self, value: str, *, exact: bool) -> InteractiveLocator:
+        return _FieldLocator(self.fields)
+
+
+def test_browser_read_and_find_mask_sensitive_fields(tmp_path: Path) -> None:
+    # Strict-masking remainder: read/find inner_text must go through
+    # the same mask/verify/restore as snapshot.
+    fields = [_FieldState("otp-135790", sensitive=True), _FieldState("hello", sensitive=False)]
+    page = _FieldPage(fields)
+    backend = _backend_with_page(tmp_path, page)
+
+    read = backend.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "read", "selector_type": "css", "selector": "main"},
+        )
+    )
+    assert read.ok
+    assert "otp-135790" not in str(read.data)
+    assert read.data["masked_sensitive_fields"] == 1
+    assert read.data["strict_masking"] is False
+    assert fields[0].value == "otp-135790"  # restored after the read
+
+    found = backend.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "find", "selector_type": "text", "selector": "x"},
+        )
+    )
+    assert found.ok
+    assert "otp-135790" not in str(found.data)
+    assert fields[0].value == "otp-135790"
+
+
+def test_browser_read_and_find_strict_page_masks_plain_fields(tmp_path: Path) -> None:
+    # On a strict-masking (manual login) page even a plain field value
+    # must not reach the model through read/find.
+    fields = [_FieldState("mfa-246810", sensitive=False)]
+    page = _FieldPage(fields)
+    backend = _backend_with_page(tmp_path, page)
+    backend._strict_masking_pages.add("page-1")
+
+    read = backend.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "read", "selector_type": "css", "selector": "main"},
+        )
+    )
+    assert read.ok and read.data["strict_masking"] is True
+    assert "mfa-246810" not in str(read.data)
+    assert fields[0].value == "mfa-246810"
+
+    found = backend.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "find", "selector_type": "text", "selector": "x"},
+        )
+    )
+    assert found.ok and found.data["strict_masking"] is True
+    assert "mfa-246810" not in str(found.data)
+    assert fields[0].value == "mfa-246810"

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import mimetypes
 import os
+import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -38,7 +40,7 @@ from core.desktop_security import DesktopPathSecurity
 from core.postconditions import browser_expectation_digest
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from shared.models import JSONValue, ToolRequest, ToolResult
-from shared.sanitize import redact_url_secrets
+from shared.sanitize import redact_url_secrets, redact_urls_in_text
 
 __all__ = ["BrowserAutomationBackend", "DesktopBrowserTool", "PlaywrightBrowserBackend"]
 
@@ -148,7 +150,7 @@ _MASK_SENSITIVE_JS = """(mask) => {
   const tokens = new Set(['current-password', 'new-password', 'one-time-code']);
   let masked = 0;
   const visit = (root) => {
-    for (const el of root.querySelectorAll('input')) {
+    for (const el of root.querySelectorAll('input, textarea')) {
       const auto = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
       const sensitive = el.type === 'password' || auto.some((token) => tokens.has(token));
       if (!sensitive || !el.value || el.__slavikaiMasked !== undefined) continue;
@@ -183,7 +185,7 @@ _VERIFY_MASKED_JS = """(mask) => {
   const tokens = new Set(['current-password', 'new-password', 'one-time-code']);
   let exposed = 0;
   const visit = (root) => {
-    for (const el of root.querySelectorAll('input')) {
+    for (const el of root.querySelectorAll('input, textarea')) {
       const auto = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
       const sensitive = el.type === 'password' || auto.some((token) => tokens.has(token));
       if (sensitive && el.value && el.value !== mask) exposed += 1;
@@ -491,7 +493,12 @@ class PlaywrightBrowserBackend:
         if operation == "read":
             page_id, page = self._page(request)
             locator = _locator(page, request)
-            text = locator.inner_text(timeout=_timeout_ms(request))
+            # inner_text goes through the same mask/verify/restore as
+            # snapshot: a locator can target a field itself (textarea,
+            # strict-masking page), and its value must not reach the
+            # model just because the read path skipped masking.
+            with self._masked_fields(page_id, page) as (masked, strict):
+                text = redact_urls_in_text(locator.inner_text(timeout=_timeout_ms(request)))
             visible, truncated = _truncate(text)
             return ToolResult.success(
                 {
@@ -502,6 +509,8 @@ class PlaywrightBrowserBackend:
                     "text": visible,
                     "truncated": truncated,
                     "total_chars": len(text),
+                    "masked_sensitive_fields": masked,
+                    "strict_masking": strict,
                 }
             )
         if operation == "find":
@@ -732,6 +741,48 @@ class PlaywrightBrowserBackend:
             "select|submit|wait|tabs|switch_tab|close_tab|download|close|login_handoff"
         )
 
+    @contextlib.contextmanager
+    def _masked_fields(
+        self,
+        page_id: str,
+        page: Page,
+        *,
+        mask_all_text_fields: bool = False,
+    ) -> Iterator[tuple[int, bool]]:
+        """Mask field values for one model-visible read, then restore.
+
+        Strict masking (every non-empty text field) applies when
+        explicitly requested (observation after manual login) OR the
+        page is in the session strict set (the login page until it is
+        closed): an MFA code can sit in a plain field without
+        ``autocomplete``, and absence of secrets cannot be confirmed
+        otherwise. Otherwise only structurally sensitive fields
+        (password / password-or-OTP autocomplete, input and textarea,
+        including open shadow roots) are masked. Masking is verified
+        before the read: if any field still holds its real value the
+        read is withheld — an explicit refusal, not a fallback.
+        Yields ``(masked_count, strict)``.
+        """
+        strict = mask_all_text_fields or page_id in self._strict_masking_pages
+        mask_js = _MASK_ALL_TEXT_FIELDS_JS if strict else _MASK_SENSITIVE_JS
+        verify_js = _VERIFY_ALL_MASKED_JS if strict else _VERIFY_MASKED_JS
+        frames = list(page.frames)
+        masked = 0
+        try:
+            for frame in frames:
+                masked += int(frame.evaluate(mask_js, SENSITIVE_VALUE_MASK))
+            for frame in frames:
+                exposed = int(frame.evaluate(verify_js, SENSITIVE_VALUE_MASK))
+                if exposed:
+                    raise _SafeBrowserError(
+                        "sensitive field masking could not be confirmed; observation withheld"
+                    )
+            yield masked, strict
+        finally:
+            for frame in frames:
+                if not frame.is_detached():
+                    frame.evaluate(_RESTORE_SENSITIVE_JS)
+
     def _observation(
         self,
         page_id: str,
@@ -749,34 +800,21 @@ class PlaywrightBrowserBackend:
         MFA-код может лежать в обычном поле без ``autocomplete``, и
         подтвердить отсутствие секретов иначе нельзя.
         """
-        strict = mask_all_text_fields or page_id in self._strict_masking_pages
-        mask_js = _MASK_ALL_TEXT_FIELDS_JS if strict else _MASK_SENSITIVE_JS
-        verify_js = _VERIFY_ALL_MASKED_JS if strict else _VERIFY_MASKED_JS
-        frames = list(page.frames)
-        masked = 0
-        try:
-            for frame in frames:
-                masked += int(frame.evaluate(mask_js, SENSITIVE_VALUE_MASK))
-            # Маскировка подтверждается до снимка: если хоть одно поле
-            # (включая открытые shadow roots) осталось с реальным
-            # значением, snapshot модели не уходит — явный отказ, не fallback.
-            for frame in frames:
-                exposed = int(frame.evaluate(verify_js, SENSITIVE_VALUE_MASK))
-                if exposed:
-                    raise _SafeBrowserError(
-                        "sensitive field masking could not be confirmed; snapshot withheld"
-                    )
+        with self._masked_fields(page_id, page, mask_all_text_fields=mask_all_text_fields) as (
+            masked,
+            strict,
+        ):
             snapshot = page.locator("body").aria_snapshot(timeout=_timeout_ms(request), mode="ai")
-        finally:
-            for frame in frames:
-                if not frame.is_detached():
-                    frame.evaluate(_RESTORE_SENSITIVE_JS)
+        # aria_snapshot prints link targets (``- /url: ...``) and page
+        # text can embed absolute URLs: both get the safe URL
+        # representation, query/fragment/userinfo never reach the model.
+        snapshot = _scrub_snapshot_urls(snapshot)
         visible, truncated = _truncate(snapshot)
         return {
             "output": visible,
             "page_id": page_id,
             "url": redact_url_secrets(page.url),
-            "title": page.title(),
+            "title": redact_urls_in_text(page.title()),
             "snapshot": visible,
             "truncated": truncated,
             "total_chars": len(snapshot),
@@ -1016,7 +1054,7 @@ class PlaywrightBrowserBackend:
                 "operation": "navigate",
                 "page_id": page_id,
                 "url": redact_url_secrets(final_url),
-                "title": page.title(),
+                "title": redact_urls_in_text(page.title()),
                 "http_status": status,
                 "verified": True,
             }
@@ -1025,16 +1063,19 @@ class PlaywrightBrowserBackend:
     def _find(self, request: ToolRequest) -> ToolResult:
         page_id, page = self._page(request)
         locator = _locator(page, request)
-        total = locator.count()
         limit = _bounded_int(request.args.get("limit"), 20, 1, MAX_BROWSER_FIND_RESULTS)
         items: list[JSONValue] = []
-        for index in range(min(total, limit)):
-            item = locator.nth(index)
-            try:
-                text = item.inner_text(timeout=2000)[:1000]
-            except PlaywrightError:
-                text = ""
-            items.append({"index": index, "text": text, "visible": item.is_visible()})
+        # Same mask/verify/restore as snapshot/read: find items carry
+        # inner_text, which can be a field value on a strict page.
+        with self._masked_fields(page_id, page) as (masked, strict):
+            total = locator.count()
+            for index in range(min(total, limit)):
+                item = locator.nth(index)
+                try:
+                    text = redact_urls_in_text(item.inner_text(timeout=2000))[:1000]
+                except PlaywrightError:
+                    text = ""
+                items.append({"index": index, "text": text, "visible": item.is_visible()})
         return ToolResult.success(
             {
                 "output": f"Found {total} browser element(s).",
@@ -1044,6 +1085,8 @@ class PlaywrightBrowserBackend:
                 "items": items,
                 "total": total,
                 "truncated": total > limit,
+                "masked_sensitive_fields": masked,
+                "strict_masking": strict,
             }
         )
 
@@ -1527,11 +1570,28 @@ class PlaywrightBrowserBackend:
                 {
                     "page_id": page_id,
                     "url": redact_url_secrets(page.url),
-                    "title": page.title(),
+                    "title": redact_urls_in_text(page.title()),
                     "active": page_id == self._active_page_id,
                 }
             )
         return items
+
+
+_SNAPSHOT_URL_LINE_RE = re.compile(r"(?m)^(\s*- /url: )(\S+)\s*$")
+
+
+def _scrub_snapshot_urls(snapshot: str) -> str:
+    """Safe URL representation inside an aria_snapshot.
+
+    Link targets print as ``- /url: <href>`` and may be relative, so
+    they are rewritten line-wise (path kept, query/fragment dropped);
+    absolute URLs embedded in page text go through the shared scrub.
+    """
+    scrubbed = _SNAPSHOT_URL_LINE_RE.sub(
+        lambda match: match.group(1) + redact_url_secrets(match.group(2)),
+        snapshot,
+    )
+    return redact_urls_in_text(scrubbed)
 
 
 def _build_locator(
