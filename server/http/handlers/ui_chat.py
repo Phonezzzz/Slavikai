@@ -2013,6 +2013,12 @@ async def _handle_ui_send_impl(
                         detach_run_sink()
                 finally:
                     await cancellation_registry.finish(active_generation)
+                    if session_id is not None:
+                        # Early refusal before stream.start ends the
+                        # generation with no stream event: publish
+                        # the authoritative pair so tabs that
+                        # adopted it drop Stop/composer block.
+                        await hub.publish_generation_snapshot(session_id)
 
 
 async def _read_ui_send_payload(request: web.Request) -> dict[str, JSONValue] | web.Response:
@@ -2791,3 +2797,4 @@ async def handle_ui_approval_continue(
                     detach_run_sink()
             finally:
                 await registry.finish(generation)
+                await hub.publish_generation_snapshot(session_id)

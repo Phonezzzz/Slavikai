@@ -93,6 +93,7 @@ async def begin_session_end(
             return {"decision": decision}
     finally:
         await registry.finish(generation)
+        await hub.publish_generation_snapshot(session_id)
 
 
 async def _publish_close_notice(
@@ -277,3 +278,4 @@ async def resolve_session_end(
 
     finally:
         await registry.finish(generation)
+        await hub.publish_generation_snapshot(session_id)

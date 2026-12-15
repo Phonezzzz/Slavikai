@@ -267,3 +267,30 @@ def test_generation_snapshot_seq_orders_http_and_sse_snapshots() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_generation_finish_publishes_authoritative_removal() -> None:
+    """Early refusal before stream.start: finish + publish drops
+    the adopted generation for every tab, sequenced after it."""
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub = await _session(client)
+            generation = await _seed_cancelling_with_unconfirmed_stop(client, session_id, hub)
+            queue = await hub.subscribe(session_id)
+            registry = client.server.app["chat_cancellation_registry"]
+            await registry.finish(generation)
+            await hub.publish_generation_snapshot(session_id)
+            event = queue.get_nowait()
+            assert event["type"] == "session.workflow"
+            assert event["payload"]["active_generation"] is None
+            assert event["payload"]["run_stop"] == UNCONFIRMED
+            # Restart-safe seed: sequences are wall-time based, so a
+            # restarted server never reissues watermarked values.
+            assert event["payload"]["generation_snapshot_seq"] > 10**15
+            await hub.unsubscribe(session_id, queue)
+        finally:
+            await client.close()
+
+    asyncio.run(run())

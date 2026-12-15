@@ -333,6 +333,11 @@ export function useSessionTransport({
   // HTTP and SSE snapshots race across channels, and delivery
   // order does not prove freshness -- the server sequence does.
   const generationSnapshotSeqRef = useRef(0);
+  // Highest sequence actually applied: a snapshot rejected by the
+  // local capture guard raises the seen watermark (stale pairs
+  // stay out) but must not block the same pair arriving again
+  // over SSE, since it was never applied (Codex P2 on #382).
+  const generationSnapshotAppliedSeqRef = useRef(0);
   // Unconfirmed host stop (E06): the generation settled but the host
   // processes may still be running. The warning is its own displayed
   // state, separate from the general status message: unrelated
@@ -831,6 +836,7 @@ export function useSessionTransport({
     setActiveGeneration(null);
     snapshotAdoptedStreamIdRef.current = null;
     generationSnapshotSeqRef.current = 0;
+    generationSnapshotAppliedSeqRef.current = 0;
   };
 
   // Snapshot-load generation facts (initial load, session
@@ -853,18 +859,27 @@ export function useSessionTransport({
     // already seen (HTTP load vs SSE initial/replay, mutation
     // answer vs live workflow) must not close a generation or
     // settle its STOP warning, however late it was delivered.
-    // The watermark advances on sight, even when the local
-    // capture guard below then skips applying this pair.
+    // The seen watermark advances on sight, so a pair rejected
+    // by the local capture guard still keeps older pairs out --
+    // but the same sequence may apply when it arrives again,
+    // because the rejected copy never landed.
     const seq = facts.snapshotSeq;
-    if (typeof seq === 'number' && Number.isInteger(seq) && seq > 0) {
-      if (seq <= generationSnapshotSeqRef.current) {
+    const sequenced = typeof seq === 'number' && Number.isInteger(seq) && seq > 0;
+    if (sequenced) {
+      if (seq < generationSnapshotSeqRef.current
+        || seq === generationSnapshotAppliedSeqRef.current) {
         return;
       }
-      generationSnapshotSeqRef.current = seq;
+      generationSnapshotSeqRef.current = Math.max(
+        generationSnapshotSeqRef.current, seq,
+      );
     }
     if (capture && (capture.conversationEpoch !== conversationEpochRef.current
       || capture.hostStopVersion !== hostStopVersionRef.current)) {
       return;
+    }
+    if (sequenced) {
+      generationSnapshotAppliedSeqRef.current = seq;
     }
     const capturedLastSeen = capture
       ? capture.lastSeenStreamId

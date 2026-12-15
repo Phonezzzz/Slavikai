@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -748,7 +749,12 @@ class UIHub:
         # so no generation change can split the pair.
         self._lock = lock if lock is not None else asyncio.Lock()
         self._active_generation_provider = active_generation_provider
-        self._generation_snapshot_seq = 0
+        # Hybrid logical clock: seeded from wall time so a server
+        # restart never reissues sequences a still-open tab has
+        # already watermarked (its watermark survives reconnect).
+        # Pair changes are human-scale, so increments cannot catch
+        # up with a later restart's seed.
+        self._generation_snapshot_seq = int(time.time() * 1_000_000)
         self._generation_snapshot_by_session: dict[str, tuple[str, int]] = {}
         # E02-T04: фоновые задачи истечения pending decision по expires_at —
         # отмена run по второму дедлайну публикуется в SSE сразу, а не при
@@ -1844,6 +1850,37 @@ class UIHub:
                 generation_snapshot=self._generation_snapshot(session_id, state.run_stop),
             )
         return self._build_event("session.workflow", payload)
+
+    async def publish_generation_snapshot(self, session_id: str) -> None:
+        """Publish the current workflow pair as a session.workflow event.
+
+        A generation can end without any stream event (early
+        refusal before chat.stream.start): tabs that adopted it
+        from the claim snapshot would keep Stop and a blocked
+        composer forever. The authoritative removal is this
+        snapshot -- active_generation as the registry now reports
+        it (null, or a newer generation), run_stop beside it,
+        sequenced after the pair it supersedes.
+        """
+        async with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None:
+                return
+            payload: dict[str, JSONValue] = _workflow_payload(
+                session_id,
+                mode=state.mode,
+                active_plan=state.active_plan,
+                active_task=state.active_task,
+                auto_state=state.auto_state,
+                auto_state_revision=state.auto_state_revision,
+                run_stop=state.run_stop,
+                plan_cancel=state.plan_cancel,
+                generation_snapshot=self._generation_snapshot(session_id, state.run_stop),
+            )
+            event = self._build_event("session.workflow", payload)
+            self._append_event_record_locked(state, event)
+            subscribers = list(state.subscribers.values())
+        self._publish_to_subscribers(subscribers, event)
 
     async def get_events_since(
         self,

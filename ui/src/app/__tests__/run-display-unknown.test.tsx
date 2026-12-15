@@ -724,6 +724,41 @@ describe('unconfirmed host stop display (E06)', () => {
     vi.unstubAllGlobals();
   });
 
+  it('rejected snapshot sequence can still apply over SSE', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    const bridge = hook.result.current.bridge;
+    // HTTP load captures before fresher evidence; its snapshot
+    // (seq 10, live s1) is then rejected by the capture guard.
+    const staleCapture = bridge.captureGenerationSnapshot();
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, active_generation: null, run_stop: null,
+      generation_snapshot_seq: 9,
+    });
+    act(() => {
+      bridge.applyGenerationSnapshot({
+        activeGeneration: { stream_id: 's1', cancelling: false },
+        runStop: { ...unconfirmedRunStop, stream_id: 's1' },
+        snapshotSeq: 10,
+      }, staleCapture);
+    });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    // The same pair over SSE (same seq, never applied) must land:
+    // the rejected copy raised only the seen watermark.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null,
+      active_generation: { stream_id: 's1', cancelling: false },
+      run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      generation_snapshot_seq: 10,
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: false });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    vi.unstubAllGlobals();
+  });
+
   it('settled workflow fact alone shows no warning', () => {
     const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
     const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);
