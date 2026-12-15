@@ -346,7 +346,7 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                         phase="github.index.start",
                         detail=relative_target,
                     )
-                    indexed, index_result = api._index_imported_project(
+                    indexed, index_result, index_error_code = api._index_imported_project(
                         relative_target,
                         workspace_root=principal_root,
                         vectors_db_path=principal_storage_paths(
@@ -374,11 +374,12 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                             f"Index: {index_result}"
                         )
                     else:
+                        code_suffix = f" [{index_error_code}]" if index_error_code else ""
                         response_text = (
                             "Командный режим (без MWV)\n"
                             f"GitHub import completed with indexing errors: {repo_url}\n"
                             f"Path: {relative_target}\n"
-                            f"Index error: {index_result}"
+                            f"Index error: {index_result}{code_suffix}"
                         )
                 await hub.append_message(
                     session_id,

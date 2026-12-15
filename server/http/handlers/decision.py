@@ -765,7 +765,7 @@ async def _complete_ui_decision(
                 if not cloned:
                     response_text = f"GitHub import failed: {clone_result}"
                 else:
-                    indexed, index_result = _index_imported_project(
+                    indexed, index_result, index_error_code = _index_imported_project(
                         relative_target,
                         workspace_root=principal_root,
                         vectors_db_path=principal_storage_paths(
@@ -782,7 +782,10 @@ async def _complete_ui_decision(
                     if indexed:
                         response_text = f"GitHub import completed. {index_result}"
                     else:
-                        response_text = f"GitHub import completed (index warning: {index_result})"
+                        code_suffix = f" [{index_error_code}]" if index_error_code else ""
+                        response_text = (
+                            f"GitHub import completed (index warning: {index_result}{code_suffix})"
+                        )
                 assistant_message = hub.create_message(
                     role="assistant",
                     content=response_text,
@@ -801,6 +804,7 @@ async def _complete_ui_decision(
                         "target_path": str(target_path),
                         "relative_target": relative_target,
                         "result": response_text,
+                        "index_error_code": index_error_code if cloned else None,
                         "root_applied": str(target_path) if cloned else None,
                     },
                 }

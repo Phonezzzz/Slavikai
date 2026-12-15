@@ -411,3 +411,24 @@ def test_project_embeddings_owner_gets_handle_local_gets_no_key(tmp_path, monkey
     )
     assert result.ok, result.error
     assert _FakeIndex.instances[1].kwargs["openai_api_key"] is None
+
+
+def test_github_import_indexing_preserves_delegation_code(tmp_path, monkeypatch) -> None:
+    from server.http.common import github_import
+    from shared.models import ToolResult
+
+    monkeypatch.setattr(
+        github_import,
+        "handle_project_request",
+        lambda request, **kwargs: ToolResult.failure(
+            "refused", {"code": "provider_key_delegation_required"}
+        ),
+    )
+    indexed, _message, code = github_import.index_imported_project(
+        "github/example/repo",
+        workspace_root=tmp_path,
+        vectors_db_path=tmp_path / "vectors.db",
+        embeddings_api_key_provider=lambda: None,
+    )
+    assert not indexed
+    assert code == "provider_key_delegation_required"

@@ -117,7 +117,11 @@ def index_imported_project(
     workspace_root: Path | None = None,
     vectors_db_path: Path | None = None,
     embeddings_api_key_provider: Callable[[], str | None] | None = None,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str | None]:
+    """Index an imported project; the third value is the typed error
+    code (e.g. ``provider_key_delegation_required``) when indexing
+    failed with one, so callers can surface it structurally instead
+    of burying a delegation refusal in warning text."""
     try:
         tool_result = handle_project_request(
             ToolRequest(
@@ -131,11 +135,14 @@ def index_imported_project(
             embeddings_api_key_provider=embeddings_api_key_provider,
         )
     except Exception as exc:  # noqa: BLE001
-        return False, f"project index exception: {exc}"
+        code = getattr(exc, "code", None)
+        return False, f"project index exception: {exc}", code if isinstance(code, str) else None
     if not tool_result.ok:
         message = tool_result.error or "project index failed"
-        return False, message
+        meta = tool_result.meta if isinstance(tool_result.meta, dict) else {}
+        code = meta.get("code")
+        return False, message, code if isinstance(code, str) and code else None
     data = tool_result.data if isinstance(tool_result.data, dict) else {}
     indexed_code = data.get("indexed_code")
     indexed_docs = data.get("indexed_docs")
-    return True, f"Code={indexed_code}, Docs={indexed_docs}"
+    return True, f"Code={indexed_code}, Docs={indexed_docs}", None

@@ -574,8 +574,8 @@ def test_ui_decision_respond_project_command_github_import_resumes_clone_and_ind
         (target_path / "README.md").write_text("# test\n", encoding="utf-8")
         return True, "ok"
 
-    def fake_index(relative_path: str, **kwargs: object) -> tuple[bool, str]:
-        return True, "Code=1, Docs=1"
+    def fake_index(relative_path: str, **kwargs: object) -> tuple[bool, str, str | None]:
+        return True, "Code=1, Docs=1", None
 
     monkeypatch.setattr("server.http.handlers.decision._parse_github_import_args", fake_parse)
     monkeypatch.setattr("server.http.handlers.decision._resolve_github_target", fake_resolve)

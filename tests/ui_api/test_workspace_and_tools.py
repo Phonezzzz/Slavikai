@@ -891,7 +891,7 @@ def test_ui_project_github_import_runs_after_approval(monkeypatch, tmp_path) -> 
     )
     monkeypatch.setattr(
         "server.http_api._index_imported_project",
-        lambda relative_path, **kwargs: (True, f"Code=1, Docs=1 ({relative_path})"),
+        lambda relative_path, **kwargs: (True, f"Code=1, Docs=1 ({relative_path})", None),
     )
     monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", "admin-secret")
 
