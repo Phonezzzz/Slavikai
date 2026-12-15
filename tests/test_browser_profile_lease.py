@@ -751,3 +751,18 @@ def test_parent_outside_dedicated_root_is_refused(tmp_path: Path) -> None:
             lease_root=tmp_path / "leases",
             profile_root=tmp_path / "profiles",
         )
+
+
+def test_symlinked_root_parent_uses_target_permissions(tmp_path: Path) -> None:
+    # Gemini review: lstat on a symlinked ancestor sees the symlink's
+    # own 0777 mode and false-refuses; target permissions govern.
+    real = tmp_path / "real"
+    real.mkdir()
+    real.chmod(0o755)
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    lease = acquire_browser_profile_lease(_profile(), root=alias / "profiles")
+    try:
+        assert lease.profile_dir.parent.parent == (real / "profiles").resolve()
+    finally:
+        lease.release()

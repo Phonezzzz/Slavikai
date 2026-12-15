@@ -349,7 +349,9 @@ def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None
     while not os.path.lexists(ancestor) and ancestor.parent != ancestor:
         ancestor = ancestor.parent
     try:
-        info = os.lstat(ancestor)
+        # stat, not lstat: the ancestor may sit behind a symlink, and
+        # unlink/replace rights are governed by the target directory.
+        info = os.stat(ancestor)
     except OSError as exc:
         raise BrowserProfileLeaseError(
             f"cannot inspect {what} root parent {ancestor}: {exc}"
