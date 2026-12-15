@@ -825,3 +825,113 @@ def test_browser_input_select_recheck_cancellation_before_mutation(tmp_path: Pat
         assert not result.ok
         assert "cancelled" in str(result.error)
         assert all(locator.value == "" for locator in page.locators.values())
+
+
+class _PartialContext:
+    """Persistent context created, then a later start step fails."""
+
+    def __init__(self, *, close_error: Exception | None = None) -> None:
+        self.browser = object()
+        self.close_error = close_error
+        self.closed = False
+
+    def set_default_timeout(self, _ms: int) -> None:
+        pass
+
+    def add_init_script(self, *, script: str) -> None:
+        raise RuntimeError("init script failed")
+
+    def close(self) -> None:
+        self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
+
+
+class _PartialChromium:
+    def __init__(self, context: _PartialContext) -> None:
+        self.context = context
+
+    def launch_persistent_context(self, _dir: str, **_kw: object) -> _PartialContext:
+        return self.context
+
+
+class _PartialPlaywright:
+    def __init__(self, context: _PartialContext, *, stop_error: Exception | None = None) -> None:
+        self.chromium = _PartialChromium(context)
+        self.stop_error = stop_error
+        self.stopped = False
+
+    def start(self) -> _PartialPlaywright:
+        return self
+
+    def stop(self) -> None:
+        self.stopped = True
+        if self.stop_error is not None:
+            raise self.stop_error
+
+
+def _partial_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, playwright: _PartialPlaywright
+) -> PlaywrightBrowserBackend:
+    monkeypatch.setattr("tools.desktop_browser_tool.sync_playwright", lambda: playwright)
+    root = tmp_path / "profiles"
+    return PlaywrightBrowserBackend(
+        _security(tmp_path),
+        cancelled=lambda: False,
+        user_data_dir=root / "local" / "default",
+        profile_root=root,
+    )
+
+
+def test_partial_start_cleanup_failure_is_unconfirmed_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # E02 remainder: context created, add_init_script failed, cleanup
+    # context.close() also failed -> Chromium may be alive on the profile.
+    # _close_error must be set so close() never confirms and the service
+    # strands the lease instead of releasing it to a second Chromium.
+    context = _PartialContext(close_error=RuntimeError("context close failed"))
+    playwright = _PartialPlaywright(context)
+    backend = _partial_backend(tmp_path, monkeypatch, playwright)
+
+    with pytest.raises(RuntimeError, match="init script failed"):
+        backend.handle(ToolRequest("desktop_browser", {"operation": "start"}))
+
+    assert context.closed and playwright.stopped
+    assert backend._close_error is not None
+    with pytest.raises(RuntimeError, match="context close failed"):
+        backend.close()
+    with pytest.raises(Exception, match="not confirmed"):
+        backend.handle(ToolRequest("desktop_browser", {"operation": "start"}))
+
+
+def test_partial_start_playwright_stop_failure_is_unconfirmed_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _PartialContext()
+    playwright = _PartialPlaywright(context, stop_error=RuntimeError("stop failed"))
+    backend = _partial_backend(tmp_path, monkeypatch, playwright)
+
+    with pytest.raises(RuntimeError, match="init script failed"):
+        backend.handle(ToolRequest("desktop_browser", {"operation": "start"}))
+
+    assert context.closed
+    assert backend._close_error is not None
+    with pytest.raises(RuntimeError, match="stop failed"):
+        backend.close()
+
+
+def test_partial_start_confirmed_cleanup_allows_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Cleanup confirmed: no strand, close() is a clean no-op afterwards.
+    context = _PartialContext()
+    playwright = _PartialPlaywright(context)
+    backend = _partial_backend(tmp_path, monkeypatch, playwright)
+
+    with pytest.raises(RuntimeError, match="init script failed"):
+        backend.handle(ToolRequest("desktop_browser", {"operation": "start"}))
+
+    assert context.closed and playwright.stopped
+    assert backend._close_error is None
+    backend.close()

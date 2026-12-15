@@ -377,9 +377,15 @@ Desktop path consumers закрыты тем же classify: `DesktopPathSecurity
 private runtime roots (profile/lease/ChatGPT-plan) для policy default и desktop tools,
 ancestor — для mutation/recursive; held lease нельзя увести на новый inode, профиль нельзя
 скопировать наружу. Input/select перепроверяют отмену непосредственно перед мутацией.
+Partial-start cleanup: старт, упавший после создания context/browser, закрывает всё
+созданное; ошибка самого cleanup оставляет close неподтверждённым (`_close_error`),
+lease удерживается (stranded), а не отпускается при возможно живом orphan Chromium.
+Parent directories: dedicated profile/lease roots и owner-каталоги квалифицируются
+сверху вниз (O_NOFOLLOW + fstat owner + fchmod 0700 через fd); group/other-writable
+non-sticky предок над root — fail-closed отказ.
 Честный остаток того же аудита (не закрыт): generation target seam, strict-masking
-read/find, parent directories, partial-start cleanup.
-Claim `runtime.browser.session_service` v9.
+read/find, предки выше dedicated roots дальше ближайшего существующего.
+Claim `runtime.browser.session_service` v10.
 
 ## Зависимости и порядок
 

@@ -268,6 +268,8 @@ def acquire_browser_profile_lease(
         resolve_browser_profile_lease_path(profile, root=base),
         profile_dir=resolve_browser_profile_dir(profile, root=base),
         holder=f"{profile.owner_id}/{profile.profile_id}",
+        lease_root=browser_profile_lease_root(base),
+        profile_root=_canonical_root(base),
     )
 
 

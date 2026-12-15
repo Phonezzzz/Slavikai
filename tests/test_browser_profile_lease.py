@@ -706,3 +706,34 @@ def test_lease_is_recoverable_after_process_exit_without_release(tmp_path: Path)
         assert recovered.recovered_from_pid == previous_pid
     finally:
         recovered.release()
+
+
+def test_group_writable_lease_and_profile_parents_are_tightened(tmp_path: Path) -> None:
+    # E02 remainder: a group/other-writable parent lets another OS user
+    # unlink/replace the lease file or profile dir. Parents we own are
+    # qualified (O_NOFOLLOW+fstat+fchmod via fd) and tightened to 0700.
+    root = tmp_path / "profiles"
+    profile_dir = resolve_browser_profile_dir(_profile(), root=root)
+    lease_path = resolve_browser_profile_lease_path(_profile(), root=root)
+    profile_dir.parent.mkdir(parents=True)
+    lease_path.parent.mkdir(parents=True)
+    for directory in (root, profile_dir.parent, lease_path.parent.parent, lease_path.parent):
+        directory.chmod(0o777)
+    lease = acquire_browser_profile_lease(_profile(), root=root)
+    try:
+        for directory in (root, profile_dir.parent, lease_path.parent.parent, lease_path.parent):
+            assert stat.S_IMODE(os.lstat(directory).st_mode) == 0o700, directory
+    finally:
+        lease.release()
+
+
+def test_writable_root_parent_is_refused(tmp_path: Path) -> None:
+    # The dedicated roots themselves can be replaced if their parent is
+    # group/other-writable; that parent is not ours to chmod, so refuse.
+    root = tmp_path / "profiles"
+    tmp_path.chmod(0o777)
+    try:
+        with pytest.raises(BrowserProfileLeaseError):
+            acquire_browser_profile_lease(_profile(), root=root)
+    finally:
+        tmp_path.chmod(0o755)

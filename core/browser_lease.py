@@ -109,6 +109,8 @@ def acquire_profile_lease(
     *,
     profile_dir: Path,
     holder: str,
+    lease_root: Path | None = None,
+    profile_root: Path | None = None,
 ) -> BrowserProfileLease:
     """Take the active-writer lease for one profile directory.
 
@@ -126,7 +128,7 @@ def acquire_profile_lease(
         raise ValueError("lease holder must not be blank")
     lease_path = Path(lease_path)
     profile_dir = Path(profile_dir)
-    fd = _open_lease_file(lease_path)
+    fd = _open_lease_file(lease_path, lease_root=lease_root)
     try:
         _qualify_lease_file(fd, lease_path)
         previous_pid = _read_holder_pid(fd)
@@ -141,7 +143,7 @@ def acquire_profile_lease(
                     else " (holder pid unknown)"
                 )
             ) from exc
-        _validate_profile_dir(profile_dir)
+        _validate_profile_dir(profile_dir, profile_root=profile_root)
         _write_holder_record(
             fd,
             {
@@ -168,22 +170,21 @@ def acquire_profile_lease(
     )
 
 
-def _open_lease_file(lease_path: Path) -> int:
+def _open_lease_file(lease_path: Path, *, lease_root: Path | None = None) -> int:
     """Open the lease file once, never following a symlink or blocking.
 
-    The parent directory is created privately when missing and opened with
-    ``O_DIRECTORY | O_NOFOLLOW``; the lease file is then opened relative to
-    it with ``O_NOFOLLOW | O_NONBLOCK``, so the last component is checked
-    by the kernel instead of being resolved first, and a FIFO opens
-    without waiting for a writer (``fstat`` refuses it afterwards).
+    The parent chain (lease root, then owner directory) is created
+    privately when missing and qualified top-down — ``O_DIRECTORY |
+    O_NOFOLLOW`` open, ``fstat`` owner check, ``fchmod`` 0700 through
+    the fd — so a group/other-writable parent cannot let another OS
+    user unlink/replace the lease file. The lease file is then opened
+    relative to the qualified parent with ``O_NOFOLLOW | O_NONBLOCK``,
+    so the last component is checked by the kernel instead of being
+    resolved first, and a FIFO opens without waiting for a writer
+    (``fstat`` refuses it afterwards).
     """
     parent = lease_path.parent
-    try:
-        _make_private_dirs(parent)
-    except OSError as exc:
-        raise BrowserProfileLeaseError(
-            f"cannot create browser profile lease directory {parent}: {exc}"
-        ) from exc
+    _qualify_parent_chain(lease_root, parent, what="browser profile lease")
     try:
         dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
@@ -240,7 +241,7 @@ def _make_private_dirs(path: Path) -> None:
         os.chmod(component, _PRIVATE_DIR_MODE, follow_symlinks=False)
 
 
-def _validate_profile_dir(profile_dir: Path) -> None:
+def _validate_profile_dir(profile_dir: Path, *, profile_root: Path | None = None) -> None:
     """Health validation before a profile is used, including after a crash.
 
     The directory is created privately (``0700``, the mode Playwright
@@ -252,6 +253,7 @@ def _validate_profile_dir(profile_dir: Path) -> None:
     the dedicated profile root and is derived from profile identity, so it
     is ours by construction, and its browser state must stay private.
     """
+    _qualify_parent_chain(profile_root, profile_dir.parent, what="browser profile")
     try:
         info = os.lstat(profile_dir)
     except FileNotFoundError:
@@ -279,12 +281,7 @@ def _validate_profile_dir(profile_dir: Path) -> None:
             f"browser profile directory is not owned by this user: {profile_dir}"
         )
     if stat.S_IMODE(info.st_mode) != _PRIVATE_DIR_MODE:
-        try:
-            os.chmod(profile_dir, _PRIVATE_DIR_MODE, follow_symlinks=False)
-        except OSError as exc:
-            raise BrowserProfileLeaseError(
-                f"cannot make browser profile directory private {profile_dir}: {exc}"
-            ) from exc
+        _tighten_dir(profile_dir, what="browser profile")
     if not os.access(profile_dir, os.W_OK):
         raise BrowserProfileLeaseError(f"browser profile directory is not writable: {profile_dir}")
 
@@ -324,3 +321,67 @@ def _read_holder_pid(fd: int) -> int | None:
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     return pid
+
+
+def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None:
+    """Qualify the dedicated root and owner directory above a leaf.
+
+    Top-down: the root first, then the owner directory below it, so by
+    the time the owner directory is created/checked its parent is
+    already private and another OS user cannot swap components between
+    creation and qualification. Each directory we own is tightened to
+    0700 through an ``O_NOFOLLOW`` fd (the #378 socket-namespace
+    pattern); a foreign-owned component is refused. The nearest
+    existing ancestor above the root is not ours to chmod: if it is
+    group/other-writable without the sticky bit, the root itself could
+    be unlinked/replaced, so that is refused fail-closed. Without a
+    known root only the immediate parent is qualified.
+    """
+    if root is None:
+        _ensure_private_dir(parent, what=what)
+        return
+    root = Path(root)
+    ancestor = root.parent
+    while not os.path.lexists(ancestor) and ancestor.parent != ancestor:
+        ancestor = ancestor.parent
+    try:
+        info = os.lstat(ancestor)
+    except OSError as exc:
+        raise BrowserProfileLeaseError(
+            f"cannot inspect {what} root parent {ancestor}: {exc}"
+        ) from exc
+    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        raise BrowserProfileLeaseError(f"{what} root parent is group/other-writable: {ancestor}")
+    _ensure_private_dir(root, what=what)
+    if parent != root:
+        _ensure_private_dir(parent, what=what)
+
+
+def _ensure_private_dir(path: Path, *, what: str) -> None:
+    """Create ``path`` privately if missing, then qualify and tighten it."""
+    try:
+        _make_private_dirs(path)
+    except OSError as exc:
+        raise BrowserProfileLeaseError(f"cannot create {what} directory {path}: {exc}") from exc
+    _tighten_dir(path, what=what)
+
+
+def _tighten_dir(path: Path, *, what: str) -> None:
+    """Refuse a foreign-owned directory; fchmod ours to 0700 via fd."""
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise BrowserProfileLeaseError(f"{what} directory is unqualified: {path}: {exc}") from exc
+    try:
+        info = os.fstat(dir_fd)
+        if info.st_uid != os.geteuid():
+            raise BrowserProfileLeaseError(f"{what} directory is not owned by this user: {path}")
+        os.fchmod(dir_fd, _PRIVATE_DIR_MODE)
+    except BrowserProfileLeaseError:
+        raise
+    except OSError as exc:
+        raise BrowserProfileLeaseError(
+            f"cannot make {what} directory private {path}: {exc}"
+        ) from exc
+    finally:
+        os.close(dir_fd)

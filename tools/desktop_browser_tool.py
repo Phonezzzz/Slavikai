@@ -922,6 +922,8 @@ class PlaywrightBrowserBackend:
             headless_raw = request.args.get("headless")
             headless = headless_raw if isinstance(headless_raw, bool) else True
         playwright = sync_playwright().start()
+        context: BrowserContext | None = None
+        browser: Browser | None = None
         try:
             if self._user_data_dir is not None:
                 context = playwright.chromium.launch_persistent_context(
@@ -940,8 +942,30 @@ class PlaywrightBrowserBackend:
             # E02-T09 rework round 5: запечатать window.origin каждого
             # документа до скриптов страницы (см. _DOCUMENT_ORIGIN_*).
             context.add_init_script(script=_DOCUMENT_ORIGIN_INIT_SCRIPT)
-        except Exception:
-            playwright.stop()
+        except BaseException:
+            # Частичный старт: контекст/браузер уже могли подняться.
+            # Cleanup обязан закрыть всё созданное; если cleanup сам
+            # упал, закрытие Chromium не подтверждено — _close_error
+            # не даст close() подтвердить его задним числом, и
+            # BrowserService удержит profile lease (fail-closed), а не
+            # отпустит его при возможно живом orphan Chromium.
+            cleanup_error: Exception | None = None
+            if context is not None:
+                try:
+                    context.close()
+                except Exception as exc:  # noqa: BLE001 - сохраняется ниже
+                    cleanup_error = exc
+            if self._owns_browser and browser is not None:
+                try:
+                    browser.close()
+                except Exception as exc:  # noqa: BLE001 - сохраняется ниже
+                    cleanup_error = cleanup_error or exc
+            try:
+                playwright.stop()
+            except Exception as exc:  # noqa: BLE001 - сохраняется ниже
+                cleanup_error = cleanup_error or exc
+            if cleanup_error is not None:
+                self._close_error = cleanup_error
             raise
         self._playwright = playwright
         self._browser = browser
