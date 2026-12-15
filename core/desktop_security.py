@@ -6,7 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from shared.sandbox import crosses_nested_mount, read_mount_bindings, source_mount_root
+from shared.sandbox import (
+    crosses_nested_mount,
+    is_private_runtime_path,
+    read_mount_bindings,
+    source_mount_root,
+)
 
 ProtectionLevel = Literal["normal", "ask", "deny"]
 
@@ -157,6 +162,16 @@ class DesktopPathSecurity:
     ) -> tuple[ProtectionLevel, str]:
         if path == Path("/") or (mutation and path == self.home):
             return "deny", "filesystem_or_home_root"
+        # E02 secret boundary: private runtime state (browser profile /
+        # lease storage, ChatGPT-plan storage) is deny for every desktop
+        # path consumer — policy default and tools alike — regardless of
+        # how this security object was constructed. Cookies/session state
+        # are credentials-equivalent, and moving a held lease file would
+        # split the flock onto a new inode (two Chromium writers on one
+        # user_data_dir). Ancestors are deny for mutation/recursive
+        # operations, which would carry the private subtree with them.
+        if is_private_runtime_path(path, includes_descendants=mutation or includes_descendants):
+            return "deny", "private_runtime_state"
         if self.policy_store_root is not None and (
             _is_within(path, self.policy_store_root)
             or (includes_descendants and _is_within(self.policy_store_root, path))

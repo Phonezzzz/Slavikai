@@ -394,7 +394,12 @@ def test_tool_refuses_profile_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     tool = DesktopBrowserTool(_security(tmp_path), profile=_profile("alias"), profile_root=root)
     refused = tool.handle(_request("start"))
     assert not refused.ok
-    assert refused.error is not None and "symlink alias" in refused.error
+    # E02 secret boundary: raw validation text (profile paths) does not
+    # reach the model/log; only the stable message + type surface.
+    assert refused.error == "Browser automation failed (ValueError)."
+    assert str(root) not in refused.error
+    assert refused.meta is not None
+    assert refused.meta["reason_code"] == "browser_automation_failed"
     assert not recording.chromium.persistent_calls
 
 

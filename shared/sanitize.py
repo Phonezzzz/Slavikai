@@ -11,6 +11,8 @@ from shared.models import JSONValue
 SECRET_KEYS = {
     "api_key",
     "authorization",
+    "password",
+    "passwd",
     "x-api-key",
     "token",
     "secret",
@@ -73,19 +75,23 @@ def _truncate_payload(value: Any) -> dict[str, JSONValue]:
     }
 
 
-def _fingerprint_payload(value: Any) -> dict[str, JSONValue]:
-    raw_bytes = _to_bytes(value)
-    return {
-        "redacted": True,
-        "bytes_count": len(raw_bytes),
-        "sha256": _sha256_bytes(raw_bytes),
-    }
+def _redacted_payload() -> dict[str, JSONValue]:
+    # E02 secret boundary: sensitive/payload values (entered form values,
+    # file content, patches, base64/audio/bytes) can carry credentials.
+    # The log record keeps only the marker: no preview (plaintext), no
+    # length and no unsalted hash (a short password/OTP is brute-forceable
+    # offline from its sha256).
+    return {"redacted": True}
 
 
 def _sanitize_value(key: str | None, value: Any) -> JSONValue:
     key_lower = key.lower() if isinstance(key, str) else ""
     if key_lower in SECRET_KEYS:
         return _mask_value(value)
+    if key_lower in SENSITIVE_PAYLOAD_KEYS or key_lower in PAYLOAD_KEYS:
+        # Before dict/list recursion: a nested structure under a
+        # sensitive key must not leak its inner plaintext either.
+        return _redacted_payload()
 
     if isinstance(value, (bool, int, float)) or value is None:
         return value
@@ -103,9 +109,7 @@ def _sanitize_value(key: str | None, value: Any) -> JSONValue:
                 value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
             )
         raw_bytes = _to_bytes(value)
-        if key_lower in SENSITIVE_PAYLOAD_KEYS:
-            return _fingerprint_payload(value)
-        if key_lower in PAYLOAD_KEYS or len(raw_bytes) > MAX_FIELD_PREVIEW:
+        if len(raw_bytes) > MAX_FIELD_PREVIEW:
             return _truncate_payload(value)
         return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
 
@@ -138,6 +142,15 @@ def _redact_argv(value: list[Any]) -> list[JSONValue]:
             continue
         redacted.append(_redact_command_text(item))
     return redacted
+
+
+def redact_url_secrets(value: str) -> str:
+    """Mask credentials/query secrets in a URL (same policy as log records).
+
+    For model-visible results: a page URL can carry ``?token=...`` after a
+    redirect even though credential URLs are refused on navigation.
+    """
+    return _redact_command_text(value)
 
 
 def _redact_command_text(value: str) -> str:

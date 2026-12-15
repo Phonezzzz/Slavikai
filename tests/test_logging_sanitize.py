@@ -51,15 +51,36 @@ def test_tool_logger_redacts_secrets_embedded_in_command_arguments(tmp_path: Pat
     assert serialized.count("[secret]") >= 4
 
 
-def test_sanitizer_truncates_large_payload() -> None:
-    payload = "x" * 600
-    data = {"content": payload}
-    sanitized = sanitize_record(data)
-    content = sanitized["content"]
-    assert isinstance(content, dict)
-    assert content["bytes_count"] == len(payload.encode())
-    assert "…[truncated]" in content["preview"]
-    assert len(content["sha256"]) == 64
+def test_sanitizer_payload_keys_are_redacted_without_preview_hash_or_length() -> None:
+    # E02 secret boundary: content/patch/base64/audio/bytes can carry a
+    # credential (a written .env, a patch adding a key). No plaintext
+    # preview, no length, no unsalted hash may reach the log record.
+    import hashlib
+
+    secret = "hunter2-otp-987654"
+    for key in ("content", "patch", "base64", "audio", "bytes", "text", "value", "body"):
+        sanitized = sanitize_record({key: secret})
+        assert sanitized[key] == {"redacted": True}, key
+        serialized = str(sanitized)
+        assert secret not in serialized
+        assert hashlib.sha256(secret.encode()).hexdigest() not in serialized
+        assert str(len(secret.encode())) not in serialized
+
+
+def test_sanitizer_nested_sensitive_payload_does_not_leak_inner_plaintext() -> None:
+    sanitized = sanitize_record(
+        {"args": {"value": {"inner": "nested-secret"}, "content": ["list-secret"]}}
+    )
+    serialized = str(sanitized)
+    assert "nested-secret" not in serialized
+    assert "list-secret" not in serialized
+
+
+def test_sanitizer_masks_password_keys() -> None:
+    sanitized = sanitize_record({"password": "hunter2", "nested": {"passwd": "hunter3"}})
+    assert sanitized["password"] == "[secret]"
+    assert "hunter2" not in str(sanitized)
+    assert "hunter3" not in str(sanitized)
 
 
 def test_desktop_text_inputs_and_url_query_secrets_are_not_logged_plaintext() -> None:
@@ -80,6 +101,14 @@ def test_desktop_text_inputs_and_url_query_secrets_are_not_logged_plaintext() ->
     assert "clipboard secret" not in serialized
     assert "notification contents" not in serialized
     assert "abc123" not in serialized
+    # No fingerprint of the entered values either: an unsalted sha256 of
+    # a short password/OTP is offline brute-forceable from the log.
+    import hashlib
+
+    for value in ("private form value", "clipboard secret", "notification contents"):
+        assert hashlib.sha256(value.encode()).hexdigest() not in serialized
+    assert "sha256" not in serialized
+    assert "bytes_count" not in serialized
     assert "token=[secret]" in serialized
 
 

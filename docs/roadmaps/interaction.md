@@ -368,7 +368,18 @@ Legacy UI и судьба shim остаются открытыми. В тот ж
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
-исправляются здесь же.
+исправляются здесь же. Secret boundary результатов: input/select success не несёт введённое/
+выбранное значение, его длину или unsalted hash (только read-back `verified`), model-visible
+URL проходят общую URL-secret redaction, текст browser-исключений маппится в стабильные коды
+(`profile_busy` распознаваем), а log-sanitize заменяет sensitive/payload поля
+(text/value/body/content/patch/base64/audio/bytes) redacted-маркером без preview/длины/hash.
+Desktop path consumers закрыты тем же classify: `DesktopPathSecurity._classify` даёт deny
+private runtime roots (profile/lease/ChatGPT-plan) для policy default и desktop tools,
+ancestor — для mutation/recursive; held lease нельзя увести на новый inode, профиль нельзя
+скопировать наружу. Input/select перепроверяют отмену непосредственно перед мутацией.
+Честный остаток того же аудита (не закрыт): generation target seam, strict-masking
+read/find, parent directories, partial-start cleanup.
+Claim `runtime.browser.session_service` v9.
 
 ## Зависимости и порядок
 

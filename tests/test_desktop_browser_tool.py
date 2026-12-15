@@ -459,7 +459,8 @@ def test_browser_semantic_operations_share_page_and_verify_results(tmp_path: Pat
     assert found.data["items"] == [{"index": 0, "text": "item-0", "visible": True}]
     assert clicked.ok and clicked.data["requires_followup_observation"] is True
     assert entered.ok and entered.data["verified"] is True
-    assert selected.ok and selected.data["selected"] == ["LT"]
+    assert selected.ok and selected.data["verified"] is True
+    assert "selected" not in selected.data
     assert submitted.ok and submitted.data["requires_followup_observation"] is True
     assert waited.ok and waited.data["verified"] is True
     assert not invalid_wait.ok
@@ -679,3 +680,148 @@ def test_browser_read_only_operations_match_descriptor() -> None:
     # от него ни в одну сторону: лишняя операция в гарде сломала бы
     # state-changing путь, недостающая — вернула бы холодный запуск.
     assert _READ_ONLY_OPERATIONS == TOOL_METADATA["desktop_browser"].read_only_operations
+
+
+def _backend_with_page(tmp_path: Path, page: InteractivePage) -> PlaywrightBrowserBackend:
+    backend = PlaywrightBrowserBackend(_security(tmp_path), cancelled=lambda: False)
+    backend._browser = object()  # type: ignore[assignment]
+    backend._context = object()  # type: ignore[assignment]
+    backend._pages["page-1"] = page  # type: ignore[assignment]
+    backend._active_page_id = "page-1"
+    return backend
+
+
+def test_browser_input_success_carries_no_value_length_or_hash(tmp_path: Path) -> None:
+    # E02 secret boundary: the entered OTP/password, its length and its
+    # unsalted sha256 must not reach result.data (model + logs); the
+    # read-back ``verified`` fact stays. A query-token page URL is
+    # redacted by the shared URL-secret policy.
+    import hashlib
+
+    page = InteractivePage(url="https://example.test/login?token=url-secret-1&next=/home")
+    backend = _backend_with_page(tmp_path, page)
+    otp = "otp-987654"
+    result = backend.handle(
+        ToolRequest(
+            "desktop_browser",
+            {
+                "operation": "input",
+                "selector_type": "label",
+                "selector": "One-time code",
+                "value": otp,
+            },
+        )
+    )
+    assert result.ok and result.data["verified"] is True
+    assert "value_chars" not in result.data
+    assert "value_sha256" not in result.data
+    serialized = str(result.data)
+    assert otp not in serialized
+    assert hashlib.sha256(otp.encode()).hexdigest() not in serialized
+    assert "url-secret-1" not in serialized
+    assert "token=" + "[secret]" in serialized
+
+
+def test_browser_select_success_carries_no_selected_raw_value(tmp_path: Path) -> None:
+    page = InteractivePage(url="https://example.test/form?secret=url-secret-2")
+    backend = _backend_with_page(tmp_path, page)
+    result = backend.handle(
+        ToolRequest(
+            "desktop_browser",
+            {
+                "operation": "select",
+                "selector_type": "test_id",
+                "selector": "account",
+                "value": "selected-secret-value",
+            },
+        )
+    )
+    assert result.ok and result.data["verified"] is True
+    assert "selected" not in result.data
+    serialized = str(result.data)
+    assert "selected-secret-value" not in serialized
+    assert "url-secret-2" not in serialized
+
+
+class _RaisingBackend:
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+
+    def handle(self, request: ToolRequest) -> ToolResult:
+        raise self._exc
+
+    def close(self) -> None:
+        pass
+
+
+def test_browser_exception_text_with_secret_never_reaches_result(tmp_path: Path) -> None:
+    # Playwright/backend exception text can embed the entered value or a
+    # URL secret: only a stable message + exception type may surface.
+    from playwright.sync_api import Error as PlaywrightError
+
+    for exc in (
+        RuntimeError("fill failed for value otp-987654"),
+        ValueError("bad value otp-987654"),
+        OSError("cannot open https://example.test/?token=url-secret-3"),
+        PlaywrightError("Timeout filling otp-987654"),
+    ):
+        tool = DesktopBrowserTool(
+            _security(tmp_path), backend_factory=lambda exc=exc: _RaisingBackend(exc)
+        )
+        result = tool.handle(ToolRequest("desktop_browser", {"operation": "input"}))
+        assert not result.ok
+        serialized = f"{result.error} {result.data} {result.meta}"
+        assert "otp-987654" not in serialized
+        assert "url-secret-3" not in serialized
+        assert result.meta is not None
+        assert result.meta["reason_code"] == "browser_automation_failed"
+        assert result.meta["error_type"] == type(exc).__name__
+
+
+def test_browser_profile_busy_stays_recognizable_without_raw_text(tmp_path: Path) -> None:
+    from core.browser_lease import BrowserProfileBusyError
+
+    tool = DesktopBrowserTool(
+        _security(tmp_path),
+        backend_factory=lambda: _RaisingBackend(
+            BrowserProfileBusyError("profile_busy: held (pid 4242) /home/ki/secret-path")
+        ),
+    )
+    result = tool.handle(ToolRequest("desktop_browser", {"operation": "start"}))
+    assert not result.ok
+    assert result.error is not None and "profile_busy" in result.error
+    assert "4242" not in result.error
+    assert "secret-path" not in result.error
+    assert result.meta is not None and result.meta["reason_code"] == "profile_busy"
+
+
+def test_browser_input_select_recheck_cancellation_before_mutation(tmp_path: Path) -> None:
+    # STOP arriving while the element is verified must stop the fill /
+    # select itself, not only the next operation.
+    for operation in ("input", "select"):
+        page = InteractivePage()
+        calls = {"count": 0}
+
+        def cancelled(calls: dict[str, int] = calls) -> bool:
+            calls["count"] += 1
+            return calls["count"] > 1
+
+        backend = PlaywrightBrowserBackend(_security(tmp_path), cancelled=cancelled)
+        backend._browser = object()  # type: ignore[assignment]
+        backend._context = object()  # type: ignore[assignment]
+        backend._pages["page-1"] = page  # type: ignore[assignment]
+        backend._active_page_id = "page-1"
+        result = backend.handle(
+            ToolRequest(
+                "desktop_browser",
+                {
+                    "operation": operation,
+                    "selector_type": "label",
+                    "selector": "Field",
+                    "value": "must-not-be-entered",
+                },
+            )
+        )
+        assert not result.ok
+        assert "cancelled" in str(result.error)
+        assert all(locator.value == "" for locator in page.locators.values())

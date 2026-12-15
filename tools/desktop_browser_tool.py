@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import mimetypes
 import os
 import time
@@ -21,7 +20,11 @@ from playwright.sync_api import (
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from core.browser_lease import BrowserProfileLease
+from core.browser_lease import (
+    BrowserProfileBusyError,
+    BrowserProfileLease,
+    BrowserProfileLeaseError,
+)
 from core.browser_service import (
     BrowserAutomationBackend,
     BrowserProfile,
@@ -35,6 +38,7 @@ from core.desktop_security import DesktopPathSecurity
 from core.postconditions import browser_expectation_digest
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from shared.models import JSONValue, ToolRequest, ToolResult
+from shared.sanitize import redact_url_secrets
 
 __all__ = ["BrowserAutomationBackend", "DesktopBrowserTool", "PlaywrightBrowserBackend"]
 
@@ -42,6 +46,19 @@ MAX_BROWSER_TEXT_CHARS = 30_000
 MAX_BROWSER_FIND_RESULTS = 50
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 SENSITIVE_VALUE_MASK = "[redacted]"
+
+
+class _SafeBrowserError(ValueError):
+    """Internal browser error whose message is safe for model and logs.
+
+    E02 secret boundary: only static messages raise this type — never
+    interpolate an entered value, a page URL, a selector or a filesystem
+    path into it. ``DesktopBrowserTool.handle`` passes the message
+    through; every other exception is mapped to a stable code plus the
+    exception type, because Playwright/backend exception text can embed
+    the entered value or a URL secret.
+    """
+
 
 # E05-T03 fix-pass #3 (DOT [FINDING] P1 2026-12-08): операции, которые
 # только наблюдают уже открытую сессию. Они никогда не запускают
@@ -314,8 +331,41 @@ class DesktopBrowserTool:
                 )
         try:
             return self._service.handle(self._profile, request)
+        except BrowserProfileBusyError:
+            # Recognizable stable code (consumers/tests match
+            # ``profile_busy``); holder pid and raw text stay out.
+            return ToolResult.failure(
+                "profile_busy: browser profile is held by another run",
+                meta={"reason_code": "profile_busy", "error_type": "BrowserProfileBusyError"},
+            )
+        except _SafeBrowserError as exc:
+            return ToolResult.failure(
+                str(exc),
+                meta={"reason_code": "browser_error", "error_type": "_SafeBrowserError"},
+            )
+        except PlaywrightTimeoutError:
+            return ToolResult.failure(
+                "Browser operation timed out.",
+                meta={"reason_code": "browser_timeout", "error_type": "PlaywrightTimeoutError"},
+            )
+        except BrowserProfileLeaseError:
+            return ToolResult.failure(
+                "Browser profile lease could not be taken.",
+                meta={
+                    "reason_code": "profile_lease_error",
+                    "error_type": "BrowserProfileLeaseError",
+                },
+            )
         except (OSError, RuntimeError, ValueError, PlaywrightError) as exc:
-            return ToolResult.failure(f"Browser automation failed: {exc}")
+            # Raw exception text never reaches the model or the tool log:
+            # it can embed the entered value or a URL secret.
+            return ToolResult.failure(
+                f"Browser automation failed ({type(exc).__name__}).",
+                meta={
+                    "reason_code": "browser_automation_failed",
+                    "error_type": type(exc).__name__,
+                },
+            )
 
     def close(self) -> None:
         self._service.close(self._profile)
@@ -373,7 +423,7 @@ class PlaywrightBrowserBackend:
         if operation == "login_handoff":
             return self._login_handoff(request)
         if request.user_auth_resume is not None:
-            raise ValueError("user_auth_resume is only valid for login_handoff")
+            raise _SafeBrowserError("user_auth_resume is only valid for login_handoff")
         if operation == "start":
             self._ensure_started(request)
             return ToolResult.success(
@@ -448,7 +498,7 @@ class PlaywrightBrowserBackend:
                     "output": visible,
                     "operation": operation,
                     "page_id": page_id,
-                    "url": page.url,
+                    "url": redact_url_secrets(page.url),
                     "text": visible,
                     "truncated": truncated,
                     "total_chars": len(text),
@@ -490,8 +540,8 @@ class PlaywrightBrowserBackend:
                 "output": "Browser element clicked; inspect resulting page state.",
                 "operation": operation,
                 "page_id": page_id,
-                "before_url": before_url,
-                "url": url_after,
+                "before_url": redact_url_secrets(before_url),
+                "url": redact_url_secrets(url_after),
                 "requires_followup_observation": True,
             }
             if declaration is not None and capture is not None and settled:
@@ -511,6 +561,10 @@ class PlaywrightBrowserBackend:
             handle, element_failure = self._verified_element_handle(locator, request)
             if element_failure is not None:
                 return element_failure
+            # STOP recheck: element verification can wait; a cancellation
+            # that arrived during it must stop the mutation itself.
+            if self._cancelled():
+                return ToolResult.failure("Browser operation cancelled.")
             if handle is not None:
                 # Мутация привязана к проверенному элементу: handle.fill
                 # не разрешает селектор заново, смена документа между
@@ -528,10 +582,12 @@ class PlaywrightBrowserBackend:
                     "output": "Browser input filled and verified.",
                     "operation": operation,
                     "page_id": page_id,
-                    "url": page.url,
+                    "url": redact_url_secrets(page.url),
+                    # No value, length or hash: an unsalted sha256 of a
+                    # password/OTP is offline brute-forceable, and the
+                    # result goes to the model and logs. ``verified``
+                    # (read-back equality inside the tool) is the fact.
                     "verified": True,
-                    "value_chars": len(value),
-                    "value_sha256": hashlib.sha256(value.encode()).hexdigest(),
                 }
             )
         if operation == "select":
@@ -544,6 +600,8 @@ class PlaywrightBrowserBackend:
             handle, element_failure = self._verified_element_handle(locator, request)
             if element_failure is not None:
                 return element_failure
+            if self._cancelled():
+                return ToolResult.failure("Browser operation cancelled.")
             if handle is not None:
                 # Как и fill: выбор выполняется на проверенном элементе,
                 # без повторного разрешения селектора в новом документе.
@@ -564,8 +622,9 @@ class PlaywrightBrowserBackend:
                     "output": "Browser option selected and verified.",
                     "operation": operation,
                     "page_id": page_id,
-                    "url": page.url,
-                    "selected": selected,
+                    "url": redact_url_secrets(page.url),
+                    # Selected raw values stay out for the same reason
+                    # as input values; ``verified`` is the fact.
                     "verified": True,
                 }
             )
@@ -603,8 +662,8 @@ class PlaywrightBrowserBackend:
                 "output": "Browser form submitted; inspect resulting page state.",
                 "operation": operation,
                 "page_id": page_id,
-                "before_url": before_url,
-                "url": url_after,
+                "before_url": redact_url_secrets(before_url),
+                "url": redact_url_secrets(url_after),
                 "requires_followup_observation": True,
             }
             if declaration is not None and capture is not None and settled:
@@ -626,7 +685,7 @@ class PlaywrightBrowserBackend:
                     "output": f"Browser wait condition reached: {state}.",
                     "operation": operation,
                     "page_id": page_id,
-                    "url": page.url,
+                    "url": redact_url_secrets(page.url),
                     "state": state,
                     "verified": True,
                 }
@@ -648,7 +707,7 @@ class PlaywrightBrowserBackend:
                     "output": f"Switched to {page_id}.",
                     "operation": operation,
                     "page_id": page_id,
-                    "url": page.url,
+                    "url": redact_url_secrets(page.url),
                 }
             )
         if operation == "close_tab":
@@ -704,7 +763,7 @@ class PlaywrightBrowserBackend:
             for frame in frames:
                 exposed = int(frame.evaluate(verify_js, SENSITIVE_VALUE_MASK))
                 if exposed:
-                    raise RuntimeError(
+                    raise _SafeBrowserError(
                         "sensitive field masking could not be confirmed; snapshot withheld"
                     )
             snapshot = page.locator("body").aria_snapshot(timeout=_timeout_ms(request), mode="ai")
@@ -716,7 +775,7 @@ class PlaywrightBrowserBackend:
         return {
             "output": visible,
             "page_id": page_id,
-            "url": page.url,
+            "url": redact_url_secrets(page.url),
             "title": page.title(),
             "snapshot": visible,
             "truncated": truncated,
@@ -747,7 +806,7 @@ class PlaywrightBrowserBackend:
         # и страница входа не должна зависеть от уже закрытой вкладки.
         explicit_url = _optional_string(request, "url")
         if explicit_url is None:
-            raise ValueError("login_handoff requires url of the login page")
+            raise _SafeBrowserError("login_handoff requires url of the login page")
         url = _validated_url(explicit_url)
         page_id = f"page-{uuid.uuid4().hex[:10]}"
         # Тот же профиль, видимое окно: headless-контекст закрывается, lease нет.
@@ -755,7 +814,7 @@ class PlaywrightBrowserBackend:
         self._ensure_started(request, headless=False)
         context = self._context
         if context is None:
-            raise RuntimeError("browser context unavailable")
+            raise _SafeBrowserError("browser context unavailable")
         page = context.new_page()
         self._pages[page_id] = page
         self._active_page_id = page_id
@@ -853,7 +912,7 @@ class PlaywrightBrowserBackend:
 
     def _ensure_started(self, request: ToolRequest, *, headless: bool | None = None) -> None:
         if self._close_error is not None:
-            raise RuntimeError(
+            raise _SafeBrowserError(
                 "browser close was not confirmed; refusing to start another "
                 "Chromium on this profile"
             )
@@ -873,7 +932,7 @@ class PlaywrightBrowserBackend:
                 context.set_default_timeout(15_000)
                 browser = context.browser
                 if browser is None:
-                    raise RuntimeError("persistent browser context has no browser")
+                    raise _SafeBrowserError("persistent browser context has no browser")
             else:
                 browser = playwright.chromium.launch(headless=headless)
                 context = browser.new_context(accept_downloads=True)
@@ -891,7 +950,7 @@ class PlaywrightBrowserBackend:
     def _open(self, request: ToolRequest) -> ToolResult:
         context = self._context
         if context is None:
-            raise RuntimeError("browser context unavailable")
+            raise _SafeBrowserError("browser context unavailable")
         page = context.new_page()
         page_id = f"page-{uuid.uuid4().hex[:10]}"
         self._pages[page_id] = page
@@ -903,7 +962,7 @@ class PlaywrightBrowserBackend:
                     "output": f"Opened blank browser tab {page_id}.",
                     "operation": "new_tab",
                     "page_id": page_id,
-                    "url": page.url,
+                    "url": redact_url_secrets(page.url),
                 }
             )
         try:
@@ -929,10 +988,10 @@ class PlaywrightBrowserBackend:
             return ToolResult.failure("Browser navigation produced no page.")
         return ToolResult.success(
             {
-                "output": f"Browser navigated to {final_url}.",
+                "output": f"Browser navigated to {redact_url_secrets(final_url)}.",
                 "operation": "navigate",
                 "page_id": page_id,
-                "url": final_url,
+                "url": redact_url_secrets(final_url),
                 "title": page.title(),
                 "http_status": status,
                 "verified": True,
@@ -957,7 +1016,7 @@ class PlaywrightBrowserBackend:
                 "output": f"Found {total} browser element(s).",
                 "operation": "find",
                 "page_id": page_id,
-                "url": page.url,
+                "url": redact_url_secrets(page.url),
                 "items": items,
                 "total": total,
                 "truncated": total > limit,
@@ -982,7 +1041,7 @@ class PlaywrightBrowserBackend:
             download = download_info.value
             failure = download.failure()
             if failure:
-                return ToolResult.failure(f"Browser download failed: {failure}")
+                return ToolResult.failure("Browser download failed.")
             download.save_as(str(staging))
             size = staging.stat().st_size
             if size > MAX_DOWNLOAD_BYTES:
@@ -1000,7 +1059,7 @@ class PlaywrightBrowserBackend:
                 "output": f"Downloaded and verified {destination} ({size} bytes).",
                 "operation": "download",
                 "page_id": page_id,
-                "url": page.url,
+                "url": redact_url_secrets(page.url),
                 "path": str(destination),
                 "size_bytes": size,
                 "mime_type": mime,
@@ -1429,10 +1488,10 @@ class PlaywrightBrowserBackend:
         if page_id is None and not require_explicit:
             page_id = self._active_page_id
         if page_id is None:
-            raise ValueError("page_id is required; open a browser tab first")
+            raise _SafeBrowserError("page_id is required; open a browser tab first")
         page = self._pages.get(page_id)
         if page is None or page.is_closed():
-            raise ValueError(f"Unknown or closed browser page: {page_id}")
+            raise _SafeBrowserError("Unknown or closed browser page.")
         return page_id, page
 
     def _tab_items(self) -> list[JSONValue]:
@@ -1443,7 +1502,7 @@ class PlaywrightBrowserBackend:
             items.append(
                 {
                     "page_id": page_id,
-                    "url": page.url,
+                    "url": redact_url_secrets(page.url),
                     "title": page.title(),
                     "active": page_id == self._active_page_id,
                 }
@@ -1473,10 +1532,10 @@ def _build_locator(
     elif selector_type == "css":
         locator = scope.locator(selector)
     else:
-        raise ValueError("selector_type must be role|label|text|placeholder|test_id|css")
+        raise _SafeBrowserError("selector_type must be role|label|text|placeholder|test_id|css")
     if index is not None:
         if index < 0:
-            raise ValueError("index must be non-negative")
+            raise _SafeBrowserError("index must be non-negative")
         locator = locator.nth(index)
     return locator
 
@@ -1590,7 +1649,7 @@ def _optional_string(request: ToolRequest, key: str) -> str | None:
 def _required_string(request: ToolRequest, key: str, *, allow_empty: bool = False) -> str:
     raw = request.args.get(key)
     if not isinstance(raw, str) or (not allow_empty and not raw.strip()):
-        raise ValueError(f"{key} is required")
+        raise _SafeBrowserError(f"{key} is required")
     return raw if allow_empty else raw.strip()
 
 
@@ -1601,9 +1660,9 @@ def _required_url(request: ToolRequest) -> str:
 def _validated_url(url: str) -> str:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("Only absolute http/https browser URLs are allowed.")
+        raise _SafeBrowserError("Only absolute http/https browser URLs are allowed.")
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError("Credentials in browser URLs are not allowed.")
+        raise _SafeBrowserError("Credentials in browser URLs are not allowed.")
     return url
 
 
