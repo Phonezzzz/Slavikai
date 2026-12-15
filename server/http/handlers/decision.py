@@ -762,6 +762,7 @@ async def _complete_ui_decision(
                     branch=branch,
                     target_path=target_path,
                 )
+                index_error_code: str | None = None
                 if not cloned:
                     response_text = f"GitHub import failed: {clone_result}"
                 else:
@@ -804,7 +805,7 @@ async def _complete_ui_decision(
                         "target_path": str(target_path),
                         "relative_target": relative_target,
                         "result": response_text,
-                        "index_error_code": index_error_code if cloned else None,
+                        "index_error_code": index_error_code,
                         "root_applied": str(target_path) if cloned else None,
                     },
                 }
