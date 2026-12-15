@@ -312,9 +312,22 @@ fs/image sandbox roots, фиксированный user_id), поэтому borr
 automation principal'ом явно отклоняется (403 `owner_required`; на `/v1` — до
 мутации session/model/Run state), а не
 обслуживается из owner legacy roots; multi-principal обслуживание — только
-scoped factory (`agent=None`) с per-principal storage/fallback. Claim
-`identity.principal_isolation` (partial — остаток ниже не закрыт), тесты двух
-principals — `tests/test_principal_isolation_gates.py`.
+scoped factory (`agent=None`) с per-principal storage/fallback. Session
+file/artifact download и chat export привязаны к principal сессии: одно и то
+же относительное имя скачивается из root своего principal, авторизация по
+file list root не расширяет (имя, существующее только в чужом дереве, не
+находится), persisted чужой root при download заменяется собственным в обе
+стороны, чужие download/artifact пути отказывают как отсутствующая сессия,
+export несёт только сессии вызывающего. Остальные metadata reads проверены
+классом: списки сессий/folders — только свои; explicit-resource чтения
+(output, recovery runs/evidence, paused-model) — чужое неотличимо от
+отсутствующего; resolve-lane чтения (status/state, workspace
+root/browse/tree/file/git status/diff, session security, terminal
+get/stream, chat events) чужой session id отклоняют; desktop approvals,
+ChatGPT plan status и model capabilities — owner-only; bridge effects
+отклоняют чужой principal filter; memory items привязаны к subject
+вызывающего. Claim `identity.principal_isolation` (partial — остаток ниже
+не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`.
 
 **Остаток.** Claim остаётся partial. Существующие сессии member с уже
 установленным yolo/desktop не мигрируются молча — решение Owner, если такие
@@ -329,9 +342,9 @@ member+index как продуктовое решение в каноне не �
 сессии по клиентскому id отличимо от отказа (см. выше). `/healthz` публичен,
 но version/build_sha больше не отдаёт (только owner diagnostics, см. E08).
 Automation
-lane — один principal на токен (api и admin — разные principal). До расширения состава пользователей нужны проверки
-остальных чтений, delegation и metadata: наличие JWT не решает доступ к фактам
-другого principal.
+lane — один principal на токен (api и admin — разные principal). До расширения состава пользователей нужна проверка
+key delegation (ADR-0007): наличие JWT не решает доступ к ключам другого
+principal, application-level resolver principal/delegation не получает.
 
 **Приёмка.** Тест на двух principals: чтения, diagnostics и delegation одного недоступны
 другому; отказ явный, а не пустой результат. Для закрытого класса — выполнено тестами

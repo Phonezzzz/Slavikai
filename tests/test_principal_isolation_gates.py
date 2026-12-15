@@ -1340,3 +1340,285 @@ def test_static_agent_refuses_member_and_automation(monkeypatch, tmp_path) -> No
             await client.close()
 
     asyncio.run(run())
+
+
+def test_session_download_and_export_bind_to_principal_root(monkeypatch, tmp_path) -> None:
+    """Session download resolves relative to the session principal's root.
+
+    File-list authorization (the path is in the session's file list)
+    must not widen that root: a same-named file in another principal's
+    tree, a persisted foreign root, and a foreign session id all fail
+    to reach the other principal's content. Export carries only the
+    caller's own sessions.
+    """
+    legacy_root = _legacy_sandbox(monkeypatch, tmp_path)
+    member_root = _member_root(legacy_root)
+    member_root.mkdir(parents=True)
+    (legacy_root / "report.txt").write_text("owner report", encoding="utf-8")
+    (member_root / "report.txt").write_text("member report", encoding="utf-8")
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path)
+        try:
+            hub = client.app["ui_hub"]
+            owner_session = await hub.create_session(principal_id_for_email("owner@example.com"))
+            member_session = await hub.create_session(principal_id_for_email("member@example.com"))
+            await hub.merge_session_files(owner_session, ["report.txt"])
+            await hub.merge_session_files(member_session, ["report.txt", "owner-only.txt"])
+            await hub.append_session_artifact(
+                owner_session,
+                {
+                    "id": "owner-artifact",
+                    "kind": "output",
+                    "artifact_kind": "file",
+                    "title": "owner artifact",
+                    "content": "owner artifact content",
+                    "file_name": "owner-artifact.txt",
+                    "file_ext": "txt",
+                    "file_content": "owner artifact content",
+                    "display_target": "canvas",
+                },
+            )
+
+            # Same relative name in both trees: each principal downloads
+            # its own root's file.
+            owner_download = await client.get(
+                f"/ui/api/sessions/{owner_session}/files/download?path=report.txt",
+                headers=OWNER,
+            )
+            assert owner_download.status == 200
+            assert await owner_download.text() == "owner report"
+            member_download = await client.get(
+                f"/ui/api/sessions/{member_session}/files/download?path=report.txt",
+                headers=MEMBER,
+            )
+            assert member_download.status == 200
+            assert await member_download.text() == "member report"
+
+            # owner-only.txt is authorized by the member file list but
+            # exists only in the owner root: the download stays bound
+            # to the member root and finds nothing there.
+            member_owner_only = await client.get(
+                f"/ui/api/sessions/{member_session}/files/download?path=owner-only.txt",
+                headers=MEMBER,
+            )
+            assert member_owner_only.status == 404
+            assert (await member_owner_only.json())["error"]["code"] == ("session_file_not_found")
+
+            # A persisted foreign root (pre-separation state, poked past
+            # the set-time policy) is replaced by the caller's own root
+            # at download time, in both directions.
+            hub._sessions[member_session].workspace_root = str(legacy_root)
+            member_download = await client.get(
+                f"/ui/api/sessions/{member_session}/files/download?path=report.txt",
+                headers=MEMBER,
+            )
+            assert member_download.status == 200
+            assert await member_download.text() == "member report"
+            hub._sessions[owner_session].workspace_root = str(member_root)
+            owner_download = await client.get(
+                f"/ui/api/sessions/{owner_session}/files/download?path=report.txt",
+                headers=OWNER,
+            )
+            assert owner_download.status == 200
+            assert await owner_download.text() == "owner report"
+            hub._sessions[member_session].workspace_root = None
+            hub._sessions[owner_session].workspace_root = None
+
+            # Foreign download paths are indistinguishable from missing.
+            for suffix in (
+                "files/download?path=report.txt",
+                "artifacts/owner-artifact/download",
+                "artifacts/download-all",
+            ):
+                foreign = await client.get(
+                    f"/ui/api/sessions/{owner_session}/{suffix}", headers=MEMBER
+                )
+                missing = await client.get(
+                    f"/ui/api/sessions/missing-session-id/{suffix}", headers=MEMBER
+                )
+                foreign_payload = await foreign.json()
+                assert (foreign.status, foreign_payload) == (
+                    missing.status,
+                    await missing.json(),
+                )
+                assert foreign.status == 404
+                assert foreign_payload["error"]["code"] == "session_not_found"
+                assert "owner" not in json.dumps(foreign_payload)
+
+            # The owner's own artifact downloads still work.
+            artifact_download = await client.get(
+                f"/ui/api/sessions/{owner_session}/artifacts/owner-artifact/download",
+                headers=OWNER,
+            )
+            assert artifact_download.status == 200
+            assert await artifact_download.text() == "owner artifact content"
+            download_all = await client.get(
+                f"/ui/api/sessions/{owner_session}/artifacts/download-all",
+                headers=OWNER,
+            )
+            assert download_all.status == 200
+            assert await download_all.text() == "owner artifact content"
+
+            # Export carries only the caller's own sessions.
+            member_export = await client.get("/ui/api/settings/chats/export", headers=MEMBER)
+            assert member_export.status == 200
+            member_payload = await member_export.json()
+            assert [item["session_id"] for item in member_payload["sessions"]] == [member_session]
+            assert "owner artifact content" not in json.dumps(member_payload)
+            owner_export = await client.get("/ui/api/settings/chats/export", headers=OWNER)
+            assert owner_export.status == 200
+            owner_payload = await owner_export.json()
+            assert [item["session_id"] for item in owner_payload["sessions"]] == [owner_session]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_remaining_metadata_reads_are_principal_scoped(monkeypatch, tmp_path) -> None:
+    """Metadata reads not covered by the anti-oracle gate stay scoped.
+
+    Explicit-resource reads refuse a foreign session exactly like a
+    missing one; resolve-lane reads (session id in the header) refuse
+    a foreign id instead of serving the other principal's state;
+    installation metadata (desktop approvals, ChatGPT plan, model
+    capabilities) is owner-only; list reads carry only the caller's
+    own sessions/folders; bridge effects reject a foreign principal
+    filter; memory items are bound to the caller's subject.
+    """
+    legacy_root = _legacy_sandbox(monkeypatch, tmp_path)
+    member_root = _member_root(legacy_root)
+    member_root.mkdir(parents=True)
+    (member_root / "report.txt").write_text("member report", encoding="utf-8")
+    owner_id = principal_id_for_email("owner@example.com")
+    member_id = principal_id_for_email("member@example.com")
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path)
+        try:
+            hub = client.app["ui_hub"]
+            owner_session = await hub.create_session(owner_id)
+            member_session = await hub.create_session(member_id)
+            await hub.set_session_output(owner_session, "owner output")
+            await hub.create_folder("owner folder", owner_id)
+            await hub.create_folder("member folder", member_id)
+
+            # List reads carry only the caller's own records.
+            member_sessions = await client.get("/ui/api/sessions", headers=MEMBER)
+            assert member_sessions.status == 200
+            assert [item["session_id"] for item in (await member_sessions.json())["sessions"]] == [
+                member_session
+            ]
+            member_folders = await client.get("/ui/api/folders", headers=MEMBER)
+            assert member_folders.status == 200
+            assert [item["name"] for item in (await member_folders.json())["folders"]] == [
+                "member folder"
+            ]
+
+            # Explicit-resource metadata: foreign == missing.
+            for suffix in (
+                "output",
+                "runs/recovery",
+                "runs/00000000-0000-4000-8000-000000000001/recovery-evidence",
+            ):
+                foreign = await client.get(
+                    f"/ui/api/sessions/{owner_session}/{suffix}", headers=MEMBER
+                )
+                missing = await client.get(
+                    f"/ui/api/sessions/missing-session-id/{suffix}", headers=MEMBER
+                )
+                foreign_payload = await foreign.json()
+                assert (foreign.status, foreign_payload) == (
+                    missing.status,
+                    await missing.json(),
+                )
+                assert foreign.status == 404
+                assert foreign_payload["error"]["code"] == "session_not_found"
+                assert "owner output" not in json.dumps(foreign_payload)
+
+            # Paused-model metadata is bound to the header session owner.
+            foreign_paused = await client.get(
+                "/ui/api/session/paused-model-request",
+                headers={**MEMBER, "X-Slavik-Session": owner_session},
+            )
+            missing_paused = await client.get(
+                "/ui/api/session/paused-model-request",
+                headers={**MEMBER, "X-Slavik-Session": "missing-session-id"},
+            )
+            assert foreign_paused.status == missing_paused.status == 404
+            assert await foreign_paused.json() == await missing_paused.json()
+
+            # Resolve-lane reads refuse a foreign session id outright
+            # (a missing id would create the caller's own session, so
+            # only the foreign refusal is asserted here).
+            for path in (
+                "/ui/api/status",
+                "/ui/api/state",
+                "/ui/api/workspace/root",
+                "/ui/api/workspace/browse",
+                "/ui/api/workspace/tree",
+                "/ui/api/workspace/file?path=report.txt",
+                "/ui/api/workspace/git/status",
+                "/ui/api/workspace/git-diff",
+                "/ui/api/session/security",
+                "/ui/api/terminal",
+                "/ui/api/terminal/stream",
+            ):
+                foreign = await client.get(
+                    path, headers={**MEMBER, "X-Slavik-Session": owner_session}
+                )
+                assert foreign.status == 404, path
+                payload = await foreign.json()
+                assert payload["error"]["code"] == "session_not_found", path
+                assert str(legacy_root) not in json.dumps(payload), path
+            foreign_events = await client.get(
+                f"/ui/api/chat/events/{owner_session}", headers=MEMBER
+            )
+            assert foreign_events.status == 404
+            assert (await foreign_events.json())["error"]["code"] == "session_not_found"
+
+            # Installation metadata is owner-only.
+            for path in (
+                "/ui/api/desktop/approvals",
+                "/ui/api/chatgpt-plan",
+                f"/ui/api/sessions/{member_session}/model/capabilities",
+            ):
+                member_response = await client.get(path, headers=MEMBER)
+                assert member_response.status == 403, path
+                assert (await member_response.json())["error"]["code"] == ("owner_required"), path
+
+            # Bridge effects reject a foreign principal filter; the
+            # caller's own (empty) page still reads.
+            foreign_effects = await client.get(
+                f"/ui/api/bridge/effects?principal_id={owner_id}", headers=MEMBER
+            )
+            assert foreign_effects.status == 403
+            assert (await foreign_effects.json())["error"]["code"] == "forbidden"
+            own_effects = await client.get("/ui/api/bridge/effects", headers=MEMBER)
+            assert own_effects.status == 200
+
+            # Memory items are bound to the caller's own subject.
+            member_memory = await client.get("/ui/api/memory/items", headers=MEMBER)
+            owner_memory = await client.get("/ui/api/memory/items", headers=OWNER)
+            assert member_memory.status == owner_memory.status == 200
+            assert (await member_memory.json())["preferences_subject"] != (
+                await owner_memory.json()
+            )["preferences_subject"]
+
+            # The member's own metadata reads still work.
+            member_headers = {**MEMBER, "X-Slavik-Session": member_session}
+            member_status = await client.get("/ui/api/status", headers=member_headers)
+            assert member_status.status == 200
+            member_root_response = await client.get(
+                "/ui/api/workspace/root", headers=member_headers
+            )
+            assert member_root_response.status == 200
+            assert (await member_root_response.json())["root_path"] == str(member_root)
+            member_terminal = await client.get("/ui/api/terminal", headers=member_headers)
+            assert member_terminal.status == 200
+            assert str(legacy_root) not in json.dumps(await member_terminal.json())
+        finally:
+            await client.close()
+
+    asyncio.run(run())
