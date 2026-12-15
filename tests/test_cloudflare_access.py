@@ -271,13 +271,19 @@ def test_cloudflare_browser_lane_is_separate_from_bearer_automation(tmp_path: Pa
                 "member-token": VerifiedAccessClaims(email="member@example.com"),
             }
         )
+        agent = DummyAgent()
         app = create_app(
-            agent=DummyAgent(),
+            agent=agent,
             ui_storage=InMemoryUISessionStorage(),
             auth_config=auth_config,
             cloudflare_access_verifier=verifier,
             desktop_policy_store=DesktopPolicyStore(tmp_path / "desktop-approvals.json"),
         )
+        # Automation anti-oracle is the scoped-factory path; static mode
+        # is bound to the owner principal and refuses automation outright.
+        from server.agent_provider import ScopedAgentProvider
+
+        app["agent_provider"] = ScopedAgentProvider(factory=lambda _scope, _config: agent)
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
