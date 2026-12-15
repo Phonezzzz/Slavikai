@@ -759,6 +759,67 @@ describe('unconfirmed host stop display (E06)', () => {
     vi.unstubAllGlobals();
   });
 
+  it('server restart epoch adopts smaller seq, late old instance cannot return', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    const bridge = hook.result.current.bridge;
+    // Old instance: seq 20, live cancelling s1.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null,
+      active_generation: { stream_id: 's1', cancelling: true },
+      run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      generation_snapshot_seq: 20,
+      generation_snapshot_epoch: 'epoch-a',
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: true });
+    // Restart (clock may have moved backwards): the authoritative
+    // SSE initial snapshot carries a new epoch with seq 1 and the
+    // generation gone; it must land despite the smaller seq.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, active_generation: null, run_stop: null,
+      generation_snapshot_seq: 1,
+      generation_snapshot_epoch: 'epoch-b',
+    });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    // Late answer from the retired instance (HTTP or SSE) cannot
+    // resurrect s1 or move the watermark back.
+    const capture = bridge.captureGenerationSnapshot();
+    act(() => {
+      bridge.applyGenerationSnapshot({
+        activeGeneration: { stream_id: 's1', cancelling: true },
+        runStop: { ...unconfirmedRunStop, stream_id: 's1' },
+        snapshotSeq: 21,
+        snapshotEpoch: 'epoch-a',
+      }, capture);
+    });
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null,
+      active_generation: { stream_id: 's1', cancelling: true },
+      run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      generation_snapshot_seq: 22,
+      generation_snapshot_epoch: 'epoch-a',
+    });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    // New instance keeps working inside its epoch.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null,
+      active_generation: { stream_id: 's2', cancelling: false },
+      run_stop: { ...unconfirmedRunStop, stream_id: 's2' },
+      generation_snapshot_seq: 2,
+      generation_snapshot_epoch: 'epoch-b',
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's2', cancelling: false });
+    vi.unstubAllGlobals();
+  });
+
   it('settled workflow fact alone shows no warning', () => {
     const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
     const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);

@@ -868,6 +868,7 @@ async def _handle_ui_send_impl(
                 "plan_cancel": current_workflow.get("plan_cancel"),
                 "active_generation": current_workflow.get("active_generation"),
                 "generation_snapshot_seq": current_workflow.get("generation_snapshot_seq"),
+                "generation_snapshot_epoch": current_workflow.get("generation_snapshot_epoch"),
             }
             await _complete_idempotency(response_payload_root_gate, status=202)
             response = json_response(response_payload_root_gate, status=202)
@@ -1780,6 +1781,7 @@ async def _handle_ui_send_impl(
                 "plan_cancel": current_workflow.get("plan_cancel"),
                 "active_generation": current_workflow.get("active_generation"),
                 "generation_snapshot_seq": current_workflow.get("generation_snapshot_seq"),
+                "generation_snapshot_epoch": current_workflow.get("generation_snapshot_epoch"),
                 "computer_events": computer_events_blocking,
             }
             await _complete_idempotency(response_payload_blocking_decision, status=200)
@@ -1903,6 +1905,7 @@ async def _handle_ui_send_impl(
             "plan_cancel": current_workflow.get("plan_cancel"),
             "active_generation": current_workflow.get("active_generation"),
             "generation_snapshot_seq": current_workflow.get("generation_snapshot_seq"),
+            "generation_snapshot_epoch": current_workflow.get("generation_snapshot_epoch"),
             "computer_events": computer_events_final,
         }
         await _complete_idempotency(response_payload_final, status=200)
@@ -1961,6 +1964,7 @@ async def _handle_ui_send_impl(
             "plan_cancel": current_workflow.get("plan_cancel"),
             "active_generation": current_workflow.get("active_generation"),
             "generation_snapshot_seq": current_workflow.get("generation_snapshot_seq"),
+            "generation_snapshot_epoch": current_workflow.get("generation_snapshot_epoch"),
         }
         await _complete_idempotency(response_payload_cancelled, status=200)
         response = json_response(response_payload_cancelled)

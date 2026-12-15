@@ -61,6 +61,7 @@ type WorkflowSnapshot = {
   activeGeneration?: unknown;
   runStop?: unknown;
   generationSnapshotSeq?: unknown;
+  generationSnapshotEpoch?: unknown;
   // Not a workflow field: the cancel answer refused because the
   // shown plan/task was already replaced (nothing was stopped).
   // The snapshot beside it is the current workflow group.
@@ -141,11 +142,15 @@ const parseProvidedPlanCancel = (payload: unknown): Pick<WorkflowSnapshot, 'plan
 // absent fields claim nothing and must not clear fresher facts.
 const parseProvidedGenerationFacts = (
   payload: unknown,
-): Pick<WorkflowSnapshot, 'activeGeneration' | 'runStop' | 'generationSnapshotSeq'> => {
+): Pick<
+  WorkflowSnapshot,
+  'activeGeneration' | 'runStop' | 'generationSnapshotSeq' | 'generationSnapshotEpoch'
+> => {
   const body = payload as {
     active_generation?: unknown;
     run_stop?: unknown;
     generation_snapshot_seq?: unknown;
+    generation_snapshot_epoch?: unknown;
   };
   return {
     ...(body.active_generation === undefined
@@ -153,6 +158,8 @@ const parseProvidedGenerationFacts = (
     ...(body.run_stop === undefined ? {} : { runStop: body.run_stop }),
     ...(body.generation_snapshot_seq === undefined
       ? {} : { generationSnapshotSeq: body.generation_snapshot_seq }),
+    ...(body.generation_snapshot_epoch === undefined
+      ? {} : { generationSnapshotEpoch: body.generation_snapshot_epoch }),
   };
 };
 
@@ -764,6 +771,9 @@ export function useSessionRuntimeController({
         runStop: (session as { run_stop?: unknown } | undefined)?.run_stop,
         snapshotSeq: (session as { generation_snapshot_seq?: unknown } | undefined)
           ?.generation_snapshot_seq,
+        snapshotEpoch:
+          (session as { generation_snapshot_epoch?: unknown } | undefined)
+            ?.generation_snapshot_epoch,
       },
       generationCapture,
     });
@@ -843,6 +853,9 @@ export function useSessionRuntimeController({
         runStop: (session as { run_stop?: unknown } | undefined)?.run_stop,
         snapshotSeq: (session as { generation_snapshot_seq?: unknown } | undefined)
           ?.generation_snapshot_seq,
+        snapshotEpoch:
+          (session as { generation_snapshot_epoch?: unknown } | undefined)
+            ?.generation_snapshot_epoch,
       },
       generationCapture,
     });
@@ -1197,6 +1210,7 @@ export function useSessionRuntimeController({
               activeGeneration: updated.activeGeneration,
               runStop: updated.runStop,
               snapshotSeq: updated.generationSnapshotSeq,
+              snapshotEpoch: updated.generationSnapshotEpoch,
             },
             generationCapture,
           );
@@ -1319,6 +1333,7 @@ export function useSessionRuntimeController({
               activeGeneration: facts.activeGeneration,
               runStop: facts.runStop,
               snapshotSeq: facts.generationSnapshotSeq,
+              snapshotEpoch: facts.generationSnapshotEpoch,
             },
             generationCapture,
           );
@@ -1382,6 +1397,7 @@ export function useSessionRuntimeController({
           active_generation?: unknown;
           run_stop?: unknown;
           generation_snapshot_seq?: unknown;
+          generation_snapshot_epoch?: unknown;
         };
         // Initial/select frame: the state snapshot's generation
         // pair applies here too, under the transport freshness
@@ -1392,6 +1408,7 @@ export function useSessionRuntimeController({
               activeGeneration: snapshot.active_generation,
               runStop: snapshot.run_stop,
               snapshotSeq: snapshot.generation_snapshot_seq,
+              snapshotEpoch: snapshot.generation_snapshot_epoch,
             },
             generationCapture,
           );

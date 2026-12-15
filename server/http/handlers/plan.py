@@ -251,6 +251,7 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
             "plan_cancel": updated.get("plan_cancel"),
             "active_generation": updated.get("active_generation"),
             "generation_snapshot_seq": updated.get("generation_snapshot_seq"),
+            "generation_snapshot_epoch": updated.get("generation_snapshot_epoch"),
             "mode_transitions": _mode_transitions_payload(updated),
         }
     )
@@ -331,6 +332,7 @@ async def handle_ui_plan_approve(request: web.Request) -> web.Response:
             "plan_cancel": updated.get("plan_cancel"),
             "active_generation": updated.get("active_generation"),
             "generation_snapshot_seq": updated.get("generation_snapshot_seq"),
+            "generation_snapshot_epoch": updated.get("generation_snapshot_epoch"),
             "mode_transitions": _mode_transitions_payload(updated),
         }
     )
@@ -457,6 +459,7 @@ async def handle_ui_plan_edit(request: web.Request) -> web.Response:
             "plan_cancel": committed.get("plan_cancel"),
             "active_generation": committed.get("active_generation"),
             "generation_snapshot_seq": committed.get("generation_snapshot_seq"),
+            "generation_snapshot_epoch": committed.get("generation_snapshot_epoch"),
             "mode_transitions": _mode_transitions_payload(committed),
         }
     )
@@ -681,6 +684,7 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             "plan_cancel": workflow.get("plan_cancel"),
             "active_generation": workflow.get("active_generation"),
             "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
+            "generation_snapshot_epoch": workflow.get("generation_snapshot_epoch"),
             "mode_transitions": transition_contract,
         }
         await idempotency_store.complete(
@@ -868,6 +872,7 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         "plan_cancel": updated_workflow.get("plan_cancel"),
         "active_generation": updated_workflow.get("active_generation"),
         "generation_snapshot_seq": updated_workflow.get("generation_snapshot_seq"),
+        "generation_snapshot_epoch": updated_workflow.get("generation_snapshot_epoch"),
         "mode_transitions": _mode_transitions_payload(updated_workflow),
     }
     await idempotency_store.complete(
@@ -938,6 +943,7 @@ def _plan_cancel_response(
         "plan_cancel": workflow.get("plan_cancel"),
         "active_generation": workflow.get("active_generation"),
         "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
+        "generation_snapshot_epoch": workflow.get("generation_snapshot_epoch"),
         "mode_transitions": _mode_transitions_payload(workflow),
     }
     if reason_code is not None:

@@ -1359,6 +1359,7 @@ async def _complete_ui_decision(
                 "plan_cancel": workflow.get("plan_cancel"),
                 "active_generation": workflow.get("active_generation"),
                 "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
+                "generation_snapshot_epoch": workflow.get("generation_snapshot_epoch"),
                 "mode_transitions": _mode_transitions_payload(workflow),
             }
         )
@@ -1553,6 +1554,7 @@ async def _complete_ui_decision(
                 "plan_cancel": workflow.get("plan_cancel"),
                 "active_generation": workflow.get("active_generation"),
                 "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
+                "generation_snapshot_epoch": workflow.get("generation_snapshot_epoch"),
                 "mode_transitions": _mode_transitions_payload(workflow),
             }
         )
@@ -1732,6 +1734,7 @@ async def _complete_ui_decision(
                 "plan_cancel": workflow.get("plan_cancel"),
                 "active_generation": workflow.get("active_generation"),
                 "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
+                "generation_snapshot_epoch": workflow.get("generation_snapshot_epoch"),
                 "mode_transitions": _mode_transitions_payload(workflow),
             }
         )
@@ -2038,6 +2041,7 @@ async def _complete_ui_decision(
                     "plan_cancel": workflow.get("plan_cancel"),
                     "active_generation": workflow.get("active_generation"),
                     "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
+                    "generation_snapshot_epoch": workflow.get("generation_snapshot_epoch"),
                     "mode_transitions": _mode_transitions_payload(workflow),
                 }
             )
@@ -2064,6 +2068,7 @@ async def _complete_ui_decision(
             "plan_cancel": workflow.get("plan_cancel"),
             "active_generation": workflow.get("active_generation"),
             "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
+            "generation_snapshot_epoch": workflow.get("generation_snapshot_epoch"),
             "mode_transitions": _mode_transitions_payload(workflow),
         }
     )

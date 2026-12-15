@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -594,8 +593,9 @@ def _workflow_payload(
     auto_state_revision: int = 0,
     run_stop: dict[str, JSONValue] | None = None,
     plan_cancel: dict[str, JSONValue] | None = None,
-    generation_snapshot: tuple[ActiveGenerationSnapshot | None | object, int | None] = (
+    generation_snapshot: tuple[ActiveGenerationSnapshot | None | object, int | None, str | None] = (
         _UNSET,
+        None,
         None,
     ),
 ) -> dict[str, JSONValue]:
@@ -616,7 +616,11 @@ def _workflow_payload(
     must not close a generation (or clear/settle its STOP warning)
     from a snapshot older than one it already applied.
     """
-    active_generation, generation_snapshot_seq = generation_snapshot
+    (
+        active_generation,
+        generation_snapshot_seq,
+        generation_snapshot_epoch,
+    ) = generation_snapshot
     payload: dict[str, JSONValue] = {
         "session_id": session_id,
         "mode": mode,
@@ -640,6 +644,7 @@ def _workflow_payload(
             else None
         )
         payload["generation_snapshot_seq"] = generation_snapshot_seq
+        payload["generation_snapshot_epoch"] = generation_snapshot_epoch
     return payload
 
 
@@ -749,12 +754,12 @@ class UIHub:
         # so no generation change can split the pair.
         self._lock = lock if lock is not None else asyncio.Lock()
         self._active_generation_provider = active_generation_provider
-        # Hybrid logical clock: seeded from wall time so a server
-        # restart never reissues sequences a still-open tab has
-        # already watermarked (its watermark survives reconnect).
-        # Pair changes are human-scale, so increments cannot catch
-        # up with a later restart's seed.
-        self._generation_snapshot_seq = int(time.time() * 1_000_000)
+        # Explicit hub-instance epoch: sequences are only compared
+        # inside one instance, so a restart (even with the host
+        # clock moved backwards) never reissues a watermarked
+        # (epoch, seq) pair to a still-open tab.
+        self._generation_snapshot_epoch = uuid.uuid4().hex
+        self._generation_snapshot_seq = 0
         self._generation_snapshot_by_session: dict[str, tuple[str, int]] = {}
         # E02-T04: фоновые задачи истечения pending decision по expires_at —
         # отмена run по второму дедлайну публикуется в SSE сразу, а не при
@@ -773,7 +778,7 @@ class UIHub:
         self,
         session_id: str,
         run_stop: dict[str, JSONValue] | None = None,
-    ) -> tuple[ActiveGenerationSnapshot | None | object, int | None]:
+    ) -> tuple[ActiveGenerationSnapshot | None | object, int | None, str | None]:
         """Live-generation fact + freshness sequence for a snapshot.
 
         Must be called with the hub lock held (every snapshot
@@ -787,21 +792,24 @@ class UIHub:
         already applied a higher sequence must ignore an older
         pair whole, however late it was delivered. Rebuilding a
         snapshot of an unchanged pair keeps its sequence: a read
-        must not mutate observable state. (_UNSET, None) when no
-        provider is wired: the payload then carries no field and
-        claims nothing.
+        must not mutate observable state. (_UNSET, None, None)
+        when no provider is wired: the payload then carries no
+        field and claims nothing. The epoch identifies this hub
+        instance; clients compare sequences only within it, adopt
+        a new epoch only from an authoritative (SSE/resync)
+        snapshot, and retire the old one against late answers.
         """
         if self._active_generation_provider is None:
-            return _UNSET, None
+            return _UNSET, None, None
         active = self._active_generation_provider(session_id)
         signature = json.dumps([active, run_stop], sort_keys=True, default=str)
         cached = self._generation_snapshot_by_session.get(session_id)
         if cached is not None and cached[0] == signature:
-            return active, cached[1]
+            return active, cached[1], self._generation_snapshot_epoch
         self._generation_snapshot_seq += 1
         seq = self._generation_snapshot_seq
         self._generation_snapshot_by_session[session_id] = (signature, seq)
-        return active, seq
+        return active, seq, self._generation_snapshot_epoch
 
     def _new_session_state(self, principal_id: str) -> _SessionState:
         state = _SessionState(principal_id=principal_id)
@@ -1478,9 +1486,11 @@ class UIHub:
             chat_messages = self._messages_for_lane(state.messages, lane="chat")
             workspace_messages = self._messages_for_lane(state.messages, lane="workspace")
             chat_count, workspace_count, last_lane = self._session_lane_stats(state.messages)
-            active_generation, generation_snapshot_seq = self._generation_snapshot(
-                session_id, state.run_stop
-            )
+            (
+                active_generation,
+                generation_snapshot_seq,
+                generation_snapshot_epoch,
+            ) = self._generation_snapshot(session_id, state.run_stop)
             session_payload: dict[str, JSONValue] = {
                 "session_id": session_id,
                 "created_at": state.created_at,
@@ -1526,6 +1536,7 @@ class UIHub:
                     else None
                 )
                 session_payload["generation_snapshot_seq"] = generation_snapshot_seq
+                session_payload["generation_snapshot_epoch"] = generation_snapshot_epoch
             return session_payload
 
     async def get_session_decision(self, session_id: str) -> dict[str, JSONValue] | None:
@@ -1925,11 +1936,14 @@ class UIHub:
                 "run_stop": _copy_run_stop(state.run_stop),
                 "plan_cancel": _copy_plan_cancel(state.plan_cancel),
             }
-            active_generation, generation_snapshot_seq = self._generation_snapshot(
-                session_id, state.run_stop
-            )
+            (
+                active_generation,
+                generation_snapshot_seq,
+                generation_snapshot_epoch,
+            ) = self._generation_snapshot(session_id, state.run_stop)
             if active_generation is not _UNSET:
                 workflow["generation_snapshot_seq"] = generation_snapshot_seq
+                workflow["generation_snapshot_epoch"] = generation_snapshot_epoch
                 workflow["active_generation"] = (
                     dict(active_generation)  # type: ignore[arg-type]
                     if isinstance(active_generation, dict)

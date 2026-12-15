@@ -338,6 +338,8 @@ export function useSessionTransport({
   // stay out) but must not block the same pair arriving again
   // over SSE, since it was never applied (Codex P2 on #382).
   const generationSnapshotAppliedSeqRef = useRef(0);
+  const generationSnapshotEpochRef = useRef<string | null>(null);
+  const retiredGenerationSnapshotEpochsRef = useRef<Set<string>>(new Set());
   // Unconfirmed host stop (E06): the generation settled but the host
   // processes may still be running. The warning is its own displayed
   // state, separate from the general status message: unrelated
@@ -837,6 +839,8 @@ export function useSessionTransport({
     snapshotAdoptedStreamIdRef.current = null;
     generationSnapshotSeqRef.current = 0;
     generationSnapshotAppliedSeqRef.current = 0;
+    generationSnapshotEpochRef.current = null;
+    retiredGenerationSnapshotEpochsRef.current = new Set();
   };
 
   // Snapshot-load generation facts (initial load, session
@@ -863,6 +867,30 @@ export function useSessionTransport({
     // by the local capture guard still keeps older pairs out --
     // but the same sequence may apply when it arrives again,
     // because the rejected copy never landed.
+    const epoch = typeof facts.snapshotEpoch === 'string' && facts.snapshotEpoch
+      ? facts.snapshotEpoch
+      : null;
+    if (epoch !== null && epoch !== generationSnapshotEpochRef.current) {
+      if (retiredGenerationSnapshotEpochsRef.current.has(epoch)) {
+        return;
+      }
+      if (generationSnapshotEpochRef.current !== null
+        && !facts.epochAuthoritative) {
+        // A different instance over plain HTTP is either a late
+        // answer from the old process or the new process before
+        // its SSE/resync snapshot landed: neither may move the
+        // watermark. The authoritative snapshot adopts it.
+        return;
+      }
+      if (generationSnapshotEpochRef.current !== null) {
+        retiredGenerationSnapshotEpochsRef.current.add(
+          generationSnapshotEpochRef.current,
+        );
+      }
+      generationSnapshotEpochRef.current = epoch;
+      generationSnapshotSeqRef.current = 0;
+      generationSnapshotAppliedSeqRef.current = 0;
+    }
     const seq = facts.snapshotSeq;
     const sequenced = typeof seq === 'number' && Number.isInteger(seq) && seq > 0;
     if (sequenced) {
@@ -1296,6 +1324,10 @@ export function useSessionTransport({
             snapshotSeq:
               (statePayload as { generation_snapshot_seq?: unknown })
                 .generation_snapshot_seq,
+            snapshotEpoch:
+              (statePayload as { generation_snapshot_epoch?: unknown })
+                .generation_snapshot_epoch,
+            epochAuthoritative: true,
           },
           {
             hostStopVersion: capturedHostStopVersion,
@@ -1557,6 +1589,10 @@ export function useSessionTransport({
             snapshotSeq:
               (payload.workflow as { generation_snapshot_seq?: unknown })
                 .generation_snapshot_seq,
+            snapshotEpoch:
+              (payload.workflow as { generation_snapshot_epoch?: unknown })
+                .generation_snapshot_epoch,
+            epochAuthoritative: true,
           });
         }
         onRuntimePayload({
@@ -1604,6 +1640,10 @@ export function useSessionTransport({
           snapshotSeq:
             (payload as { generation_snapshot_seq?: unknown })
               .generation_snapshot_seq,
+          snapshotEpoch:
+            (payload as { generation_snapshot_epoch?: unknown })
+              .generation_snapshot_epoch,
+          epochAuthoritative: true,
         });
         onRuntimePayload(payload);
         return;

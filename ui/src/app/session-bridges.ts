@@ -43,6 +43,14 @@ export type GenerationSnapshotFacts = {
   // a stale pair delivered late cannot close a generation (or
   // settle its STOP warning) that a fresher snapshot restored.
   snapshotSeq?: unknown;
+  // Hub-instance epoch the sequence belongs to: sequences compare
+  // only inside one epoch, so a server restart (even with the
+  // host clock moved backwards) cannot reissue a watermarked
+  // pair. A new epoch is adopted only from an authoritative
+  // snapshot (SSE initial/live workflow, resync state); the old
+  // epoch is retired against late answers from that instance.
+  snapshotEpoch?: unknown;
+  epochAuthoritative?: boolean;
 };
 
 export type SessionTransportBridge = {

@@ -221,7 +221,7 @@ session GET/create (initial load, select/switch), SSE initial и live
 (hub читает peek реестра внутри своей snapshot-секции), поэтому смена
 поколения пару не расщепляет; reconnect subscribe+replay+initial
 snapshot — одна locked-секция (replay раньше snapshot, live позже).
-Каждый snapshot также несёт hub-monotonic `generation_snapshot_seq`,
+Каждый snapshot также несёт hub-monotonic `generation_snapshot_seq` и явный `generation_snapshot_epoch` экземпляра hub (seq сравнивается только внутри эпохи; новая эпоха принимается из авторитетного SSE/resync snapshot, старая retire-ится против запоздалых ответов, поэтому рестарт даже с ушедшими назад часами watermark не ломает),
 назначенный под тем же lock: он упорядочивает HTTP- и SSE-снимки между
 собой, поэтому устаревший initial/replay, доставленный после HTTP load,
 не закрывает восстановленную генерацию и не снимает её STOP warning.

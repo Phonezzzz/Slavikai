@@ -244,6 +244,13 @@ def test_generation_snapshot_seq_orders_http_and_sse_snapshots() -> None:
                 state = await (await client.get("/ui/api/state", headers=headers)).json()
                 status = await (await client.get("/ui/api/status", headers=headers)).json()
                 workflow_event = await hub.get_session_workflow_event(session_id)
+                epochs = {
+                    session["generation_snapshot_epoch"],
+                    state["generation_snapshot_epoch"],
+                    status["generation_snapshot_epoch"],
+                    workflow_event["payload"]["generation_snapshot_epoch"],
+                }
+                assert len(epochs) == 1 and epochs.pop()
                 return [
                     session["generation_snapshot_seq"],
                     state["generation_snapshot_seq"],
@@ -286,9 +293,7 @@ def test_generation_finish_publishes_authoritative_removal() -> None:
             assert event["type"] == "session.workflow"
             assert event["payload"]["active_generation"] is None
             assert event["payload"]["run_stop"] == UNCONFIRMED
-            # Restart-safe seed: sequences are wall-time based, so a
-            # restarted server never reissues watermarked values.
-            assert event["payload"]["generation_snapshot_seq"] > 10**15
+            assert event["payload"]["generation_snapshot_epoch"]
             await hub.unsubscribe(session_id, queue)
         finally:
             await client.close()
