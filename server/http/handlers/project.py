@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from typing import Literal, cast
@@ -348,7 +349,10 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                         phase="github.index.start",
                         detail=relative_target,
                     )
-                    indexed, index_result, index_error_code = api._index_imported_project(
+                    # Indexing walks the tree and may call the
+                    # embeddings provider: keep it off the event loop.
+                    indexed, index_result, index_error_code = await asyncio.to_thread(
+                        api._index_imported_project,
                         relative_target,
                         workspace_root=principal_root,
                         vectors_db_path=principal_storage_paths(

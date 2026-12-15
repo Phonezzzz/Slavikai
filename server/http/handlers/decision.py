@@ -766,7 +766,10 @@ async def _complete_ui_decision(
                 if not cloned:
                     response_text = f"GitHub import failed: {clone_result}"
                 else:
-                    indexed, index_result, index_error_code = _index_imported_project(
+                    # Indexing walks the tree and may call the
+                    # embeddings provider: keep it off the event loop.
+                    indexed, index_result, index_error_code = await asyncio.to_thread(
+                        _index_imported_project,
                         relative_target,
                         workspace_root=principal_root,
                         vectors_db_path=principal_storage_paths(
