@@ -21,7 +21,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from config.http_server_config import HttpAuthConfig
 from core.agent_response import AgentResponse
-from core.agent_tools import AgentToolsMixin
+from core.agent_tools import AgentToolsMixin, credential_fingerprint
 from core.decision.memory_save import build_memory_save_packet
 from llm.deepseek_brain import DeepSeekBrain
 from llm.types import LLMMessage, ModelConfig
@@ -571,7 +571,15 @@ def test_approval_validation_uses_current_handle_value(monkeypatch) -> None:
     agent._main_api_key_provider = ui_settings._provider_key_handle(
         "deepseek", access=access, purpose="chat"
     )
+    agent._main_api_key_fingerprint = credential_fingerprint(FIXTURE_KEY)
     agent.validate_chat_approval_model("approval-1", config, FIXTURE_KEY)
+
+    # Credential rotated while paused: both sides resolve the new
+    # key, but the configure-time fingerprint refuses continuation.
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "rotated-fixture-key")
+    with pytest.raises(Exception, match="approval_continuation_unavailable"):
+        agent.validate_chat_approval_model("approval-1", config, "rotated-fixture-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", FIXTURE_KEY)
 
     grants.clear()
     with pytest.raises(ProviderKeyDelegationRequired):

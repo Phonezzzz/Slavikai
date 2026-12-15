@@ -3,6 +3,7 @@ from __future__ import annotations
 # ruff: noqa: F401
 import asyncio
 import difflib
+import hashlib
 import json
 import logging
 import re
@@ -163,6 +164,16 @@ class PendingChatApproval:
     policy_application: PolicyApplication | None = None
     web_evidence: WebSearchEvidence | None = None
     record_in_history: bool = False
+
+
+def credential_fingerprint(api_key: str | None) -> str:
+    """Opaque binding to the credential a run was configured with.
+
+    Approval continuation must detect a credential/account change
+    while paused without retaining the raw key in the long-lived
+    Agent (bounded handle, ADR-0007).
+    """
+    return hashlib.sha256((api_key or "").encode()).hexdigest()
 
 
 class AgentToolsMixin:
@@ -503,15 +514,20 @@ class AgentToolsMixin:
         self, identity: str, main_config: ModelConfig, main_api_key: str | None
     ) -> None:
         self.validate_chat_approval(identity)
-        # With a bounded credential handle the raw key is not stored;
-        # compare against the handle's current value so an unchanged
-        # credential validates and a rotated/revoked one does not.
+        # With a bounded credential handle the raw key is not stored.
+        # The handle call re-gates the grant; the fingerprint fixed
+        # at configure time detects a credential/account change while
+        # paused, even though both sides now resolve the new key.
         current_key = (
             self._main_api_key_provider()
             if self._main_api_key_provider is not None
             else self.main_api_key
         )
-        if self.main_config != main_config or current_key != main_api_key:
+        if (
+            self.main_config != main_config
+            or credential_fingerprint(current_key) != self._main_api_key_fingerprint
+            or credential_fingerprint(main_api_key) != self._main_api_key_fingerprint
+        ):
             raise ChatApprovalUnavailable("approval_continuation_unavailable")
 
     def paused_chat_model_config(
@@ -1573,6 +1589,9 @@ class AgentToolsMixin:
         """Переинициализирует мозг с новыми настройками."""
         self.main_config = main_config
         self._main_api_key_provider = main_api_key_provider
+        self._main_api_key_fingerprint = credential_fingerprint(
+            main_api_key_provider() if main_api_key_provider is not None else main_api_key
+        )
         # Bounded handle: raw key is not retained.
         self.main_api_key = None if main_api_key_provider is not None else main_api_key
         self.brain = self._build_brain()

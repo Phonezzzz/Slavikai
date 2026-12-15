@@ -15,7 +15,7 @@ from config.tools_config import ToolsConfig, load_tools_config, save_tools_confi
 from core.agent_computer import AgentComputerRuntime
 from core.agent_memory import AgentMemoryMixin
 from core.agent_routing import AgentRoutingMixin
-from core.agent_tools import AgentToolsMixin, PendingChatApproval
+from core.agent_tools import AgentToolsMixin, PendingChatApproval, credential_fingerprint
 from core.approval_policy import ApprovalCategory, ApprovalRequest
 from core.auto_preset import AutoPresetRunner
 from core.browser_service import BrowserProfile
@@ -259,6 +259,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         # Bounded handle: raw key is not retained.
         self.main_api_key = None if main_api_key_provider is not None else main_api_key
         self._main_api_key_provider = main_api_key_provider
+        self._main_api_key_fingerprint = credential_fingerprint(
+            main_api_key_provider() if main_api_key_provider is not None else main_api_key
+        )
         self._native_tool_qualification: NativeToolQualification | None = None
         self.shell_config_path = str(DEFAULT_SHELL_CONFIG_PATH)
         self._external_brain = brain
