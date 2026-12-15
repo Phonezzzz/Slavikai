@@ -411,8 +411,11 @@ contenteditable-корни (strict — все непустые, иначе — �
 маскируются текстовые узлы, оригиналы восстанавливаются). Mask/verify/restore идут
 через `wait_for_function` вместо голого `evaluate` с одним общим бюджетом
 driver timeout на все фреймы и фазы маскировки observation (restore cleanup —
-отдельный ограниченный бюджет; само чтение — по request timeout): зависший main
-thread запрещает observation за ограниченное время, а не вешает executor; verify —
+отдельный ограниченный бюджет; само чтение — по request timeout; у
+`JSHandle.json_value()` для уже вычисленного count собственного таймаута нет, поэтому
+подтверждена граница ожиданий page JS, а не всего observation или освобождения
+executor): зависший main thread запрещает observation, а не вешает executor на
+masking evaluate; verify —
 до и после чтения по актуальному набору фреймов; пустой список фреймов — отказ;
 упавший или короткий restore (restored < masked по фрейму: поле/узлы
 contenteditable заменены страницей во время чтения и оригинал в актуальном документе
