@@ -92,6 +92,7 @@ async def handle_ui_status(request: web.Request) -> web.Response:
             "run_stop": workflow.get("run_stop"),
             "plan_cancel": workflow.get("plan_cancel"),
             "active_generation": await _active_generation_payload(request, session_id, workflow),
+            "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
             # Resync snapshot: mode and its transitions travel together,
             # built from the same normalized values as the payload.
             "mode_transitions": build_mode_transitions(
@@ -133,6 +134,7 @@ async def handle_ui_state(request: web.Request) -> web.Response:
         "run_stop": workflow.get("run_stop"),
         "plan_cancel": workflow.get("plan_cancel"),
         "active_generation": await _active_generation_payload(request, session_id, workflow),
+        "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
         # Resync snapshot: mode and its transitions travel together,
         # built from the same normalized values as the payload, so a
         # client recovering from a lost SSE event restores the mode
@@ -327,6 +329,7 @@ async def handle_ui_mode(request: web.Request) -> web.Response:
             "run_stop": updated.get("run_stop"),
             "plan_cancel": updated.get("plan_cancel"),
             "active_generation": updated.get("active_generation"),
+            "generation_snapshot_seq": updated.get("generation_snapshot_seq"),
             "mode_transitions": build_mode_transitions(
                 current_mode=_normalize_mode_value(updated.get("mode"), default="ask"),
                 active_plan=_normalize_plan_payload(updated.get("active_plan")),
@@ -496,6 +499,7 @@ async def handle_ui_runtime_init(request: web.Request) -> web.Response:
             "run_stop": workflow.get("run_stop"),
             "plan_cancel": workflow.get("plan_cancel"),
             "active_generation": workflow.get("active_generation"),
+            "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
             "mode_transitions": build_mode_transitions(
                 current_mode=_normalize_mode_value(workflow.get("mode"), default="ask"),
                 active_plan=_normalize_plan_payload(workflow.get("active_plan")),

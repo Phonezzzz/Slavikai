@@ -221,10 +221,14 @@ session GET/create (initial load, select/switch), SSE initial и live
 (hub читает peek реестра внутри своей snapshot-секции), поэтому смена
 поколения пару не расщепляет; reconnect subscribe+replay+initial
 snapshot — одна locked-секция (replay раньше snapshot, live позже).
+Каждый snapshot также несёт hub-monotonic `generation_snapshot_seq`,
+назначенный под тем же lock: он упорядочивает HTTP- и SSE-снимки между
+собой, поэтому устаревший initial/replay, доставленный после HTTP load,
+не закрывает восстановленную генерацию и не снимает её STOP warning.
 UI применяет пару на первом кадре (loaded conversation, initial
-state, workflow event) под freshness capture, сначала active
-generation, cancelling монотонен на поколение; absent ничего не
-утверждает, explicit null снимает. Экспорт сессии по-прежнему несёт
+state, workflow event) под freshness capture и этим seq-watermark,
+сначала active generation, cancelling монотонен на поколение; absent
+ничего не утверждает, снимает только свежий explicit null. Экспорт сессии по-прежнему несёт
 только `run_stop`: `active_generation` — живое состояние реестра и
 не персистится. Claim `ui.mode_presentation` v6, по-прежнему partial.
 

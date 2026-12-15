@@ -285,6 +285,9 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                             "run_stop": current_workflow.get("run_stop"),
                             "plan_cancel": current_workflow.get("plan_cancel"),
                             "active_generation": current_workflow.get("active_generation"),
+                            "generation_snapshot_seq": current_workflow.get(
+                                "generation_snapshot_seq"
+                            ),
                         },
                     )
                     response.headers[UI_SESSION_HEADER] = session_id
@@ -392,6 +395,7 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                         "run_stop": current_workflow.get("run_stop"),
                         "plan_cancel": current_workflow.get("plan_cancel"),
                         "active_generation": current_workflow.get("active_generation"),
+                        "generation_snapshot_seq": current_workflow.get("generation_snapshot_seq"),
                     },
                 )
                 response.headers[UI_SESSION_HEADER] = session_id
@@ -512,6 +516,7 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                         "run_stop": current_workflow.get("run_stop"),
                         "plan_cancel": current_workflow.get("plan_cancel"),
                         "active_generation": current_workflow.get("active_generation"),
+                        "generation_snapshot_seq": current_workflow.get("generation_snapshot_seq"),
                     }
                 )
                 response.headers[UI_SESSION_HEADER] = session_id
@@ -558,6 +563,7 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                     "run_stop": current_workflow.get("run_stop"),
                     "plan_cancel": current_workflow.get("plan_cancel"),
                     "active_generation": current_workflow.get("active_generation"),
+                    "generation_snapshot_seq": current_workflow.get("generation_snapshot_seq"),
                 },
             )
             response.headers[UI_SESSION_HEADER] = session_id

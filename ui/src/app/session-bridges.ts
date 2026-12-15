@@ -38,13 +38,18 @@ export type GenerationSnapshotCapture = {
 export type GenerationSnapshotFacts = {
   activeGeneration?: unknown;
   runStop?: unknown;
+  // Hub-monotonic sequence of the snapshot build, when the server
+  // sent one: orders HTTP and SSE snapshots against each other, so
+  // a stale pair delivered late cannot close a generation (or
+  // settle its STOP warning) that a fresher snapshot restored.
+  snapshotSeq?: unknown;
 };
 
 export type SessionTransportBridge = {
   captureGenerationSnapshot: () => GenerationSnapshotCapture;
   applyGenerationSnapshot: (
     facts: GenerationSnapshotFacts,
-    capture: GenerationSnapshotCapture,
+    capture?: GenerationSnapshotCapture,
   ) => void;
   applyLoadedConversation: (snapshot: {
     chatMessages: ChatMessage[];

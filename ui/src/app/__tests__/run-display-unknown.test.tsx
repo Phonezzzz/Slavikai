@@ -662,6 +662,68 @@ describe('unconfirmed host stop display (E06)', () => {
     vi.unstubAllGlobals();
   });
 
+  it('stale SSE snapshot cannot close a generation an HTTP load restored', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    const bridge = hook.result.current.bridge;
+    // HTTP session load (snapshot seq 10) restores live generation
+    // s1 from another tab with its unconfirmed STOP.
+    const capture = bridge.captureGenerationSnapshot();
+    act(() => {
+      bridge.applyLoadedConversation({
+        chatMessages: [], outputContent: null, files: [], artifacts: [],
+        generationFacts: {
+          activeGeneration: { stream_id: 's1', cancelling: true },
+          runStop: { ...unconfirmedRunStop, stream_id: 's1' },
+          snapshotSeq: 10,
+        },
+        generationCapture: capture,
+      });
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: true });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // An older initial/replay session.workflow (seq 9) delivered
+    // after the HTTP load must not close s1 or settle its warning:
+    // delivery order across channels is not freshness (Codex P2
+    // on #382).
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, active_generation: null,
+      run_stop: { ...settledRunStop, stream_id: 's1' },
+      generation_snapshot_seq: 9,
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: true });
+    expect(hook.result.current.canCancelGeneration).toBe(true);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // The actual SSE snapshot (seq 11) still shows s1 live: Stop
+    // survives the stale replay (DOT #382: fresh HTTP -> old
+    // replay -> actual SSE).
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null,
+      active_generation: { stream_id: 's1', cancelling: true },
+      run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+      generation_snapshot_seq: 11,
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: true });
+    expect(hook.result.current.canCancelGeneration).toBe(true);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // A fresher snapshot (seq 12) still closes it: explicit null
+    // from a fresh snapshot is the server saying it ended.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, active_generation: null,
+      run_stop: { ...settledRunStop, stream_id: 's1' },
+      generation_snapshot_seq: 12,
+    });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
   it('settled workflow fact alone shows no warning', () => {
     const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
     const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);

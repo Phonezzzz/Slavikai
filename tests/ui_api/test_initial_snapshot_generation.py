@@ -220,3 +220,50 @@ def test_snapshot_pair_read_under_the_shared_lock() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_generation_snapshot_seq_orders_http_and_sse_snapshots() -> None:
+    """Codex P2 on #382: delivery order across channels is not
+    freshness. The (active_generation, run_stop) pair carries a
+    hub-monotonic generation_snapshot_seq assigned under the
+    shared lock, so a client can tell a stale SSE initial/replay
+    pair from the fresher HTTP load that already restored a live
+    generation. Rebuilding an unchanged pair keeps its sequence:
+    a snapshot read must not mutate observable state."""
+
+    async def run() -> None:
+        client = await _create_client(DummyAgent())
+        try:
+            session_id, hub = await _session(client)
+            headers = {"X-Slavik-Session": session_id}
+
+            async def seqs_across_channels() -> list[int]:
+                session = (await (await client.get(f"/ui/api/sessions/{session_id}")).json())[
+                    "session"
+                ]
+                state = await (await client.get("/ui/api/state", headers=headers)).json()
+                status = await (await client.get("/ui/api/status", headers=headers)).json()
+                workflow_event = await hub.get_session_workflow_event(session_id)
+                return [
+                    session["generation_snapshot_seq"],
+                    state["generation_snapshot_seq"],
+                    status["generation_snapshot_seq"],
+                    workflow_event["payload"]["generation_snapshot_seq"],
+                ]
+
+            idle = await seqs_across_channels()
+            assert all(isinstance(seq, int) and seq > 0 for seq in idle)
+            assert len(set(idle)) == 1
+            generation = await _seed_cancelling_with_unconfirmed_stop(client, session_id, hub)
+            live = await seqs_across_channels()
+            assert len(set(live)) == 1
+            assert live[0] > idle[0]
+            registry = client.server.app["chat_cancellation_registry"]
+            await registry.finish(generation)
+            ended = await seqs_across_channels()
+            assert len(set(ended)) == 1
+            assert ended[0] > live[0]
+        finally:
+            await client.close()
+
+    asyncio.run(run())

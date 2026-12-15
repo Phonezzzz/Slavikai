@@ -329,6 +329,10 @@ export function useSessionTransport({
   const closedStreamIdsRef = useRef<string[]>([]);
   const currentStreamIdRef = useRef<string | null>(null);
   const lastSeenStreamIdRef = useRef<string | null>(null);
+  // Highest generation_snapshot_seq seen for this conversation:
+  // HTTP and SSE snapshots race across channels, and delivery
+  // order does not prove freshness -- the server sequence does.
+  const generationSnapshotSeqRef = useRef(0);
   // Unconfirmed host stop (E06): the generation settled but the host
   // processes may still be running. The warning is its own displayed
   // state, separate from the general status message: unrelated
@@ -826,6 +830,7 @@ export function useSessionTransport({
     activeGenerationRef.current = null;
     setActiveGeneration(null);
     snapshotAdoptedStreamIdRef.current = null;
+    generationSnapshotSeqRef.current = 0;
   };
 
   // Snapshot-load generation facts (initial load, session
@@ -842,14 +847,30 @@ export function useSessionTransport({
   });
   const applyGenerationSnapshot = (
     facts: GenerationSnapshotFacts,
-    capture: GenerationSnapshotCapture,
+    capture?: GenerationSnapshotCapture,
   ) => {
-    if (capture.conversationEpoch !== conversationEpochRef.current
-      || capture.hostStopVersion !== hostStopVersionRef.current) {
+    // Freshness across channels first: a snapshot older than one
+    // already seen (HTTP load vs SSE initial/replay, mutation
+    // answer vs live workflow) must not close a generation or
+    // settle its STOP warning, however late it was delivered.
+    // The watermark advances on sight, even when the local
+    // capture guard below then skips applying this pair.
+    const seq = facts.snapshotSeq;
+    if (typeof seq === 'number' && Number.isInteger(seq) && seq > 0) {
+      if (seq <= generationSnapshotSeqRef.current) {
+        return;
+      }
+      generationSnapshotSeqRef.current = seq;
+    }
+    if (capture && (capture.conversationEpoch !== conversationEpochRef.current
+      || capture.hostStopVersion !== hostStopVersionRef.current)) {
       return;
     }
-    applySnapshotActiveGeneration(facts.activeGeneration, capture.lastSeenStreamId);
-    applyWorkflowRunStop(facts.runStop, capture.lastSeenStreamId);
+    const capturedLastSeen = capture
+      ? capture.lastSeenStreamId
+      : lastSeenStreamIdRef.current;
+    applySnapshotActiveGeneration(facts.activeGeneration, capturedLastSeen);
+    applyWorkflowRunStop(facts.runStop, capturedLastSeen);
   };
 
   const applyLoadedConversation = (snapshot: {
@@ -1252,19 +1273,21 @@ export function useSessionTransport({
         // A local cancel/send during the GET is fresher than this
         // snapshot for the host-stop warning; the stale-workflow branch
         // above already skips snapshots overtaken by SSE workflow.
-        if (capturedHostStopVersion === hostStopVersionRef.current) {
-          // Active generation first: observing a newer live stream
-          // supersedes the previous warning before the snapshot's
-          // run_stop fact is read against the adopted stream.
-          applySnapshotActiveGeneration(
-            (statePayload as { active_generation?: unknown }).active_generation,
-            capturedLastSeenStreamId,
-          );
-          applyWorkflowRunStop(
-            (statePayload as { run_stop?: unknown }).run_stop,
-            capturedLastSeenStreamId,
-          );
-        }
+        applyGenerationSnapshot(
+          {
+            activeGeneration:
+              (statePayload as { active_generation?: unknown }).active_generation,
+            runStop: (statePayload as { run_stop?: unknown }).run_stop,
+            snapshotSeq:
+              (statePayload as { generation_snapshot_seq?: unknown })
+                .generation_snapshot_seq,
+          },
+          {
+            hostStopVersion: capturedHostStopVersion,
+            lastSeenStreamId: capturedLastSeenStreamId,
+            conversationEpoch: conversationEpochRef.current,
+          },
+        );
         applySnapshotPayload(runtimePayload);
         if (transitionsUnsafe) {
           scheduleDeferredResync();
@@ -1512,12 +1535,14 @@ export function useSessionTransport({
             (payload.workflow as { auto_state?: unknown }).auto_state,
             (payload.workflow as { auto_state_revision?: unknown }).auto_state_revision,
           );
-          applySnapshotActiveGeneration(
-            (payload.workflow as { active_generation?: unknown }).active_generation,
-          );
-          applyWorkflowRunStop(
-            (payload.workflow as { run_stop?: unknown }).run_stop,
-          );
+          applyGenerationSnapshot({
+            activeGeneration:
+              (payload.workflow as { active_generation?: unknown }).active_generation,
+            runStop: (payload.workflow as { run_stop?: unknown }).run_stop,
+            snapshotSeq:
+              (payload.workflow as { generation_snapshot_seq?: unknown })
+                .generation_snapshot_seq,
+          });
         }
         onRuntimePayload({
           decision: payload.decision,
@@ -1553,10 +1578,18 @@ export function useSessionTransport({
         // generation pair: active first (a newer live stream
         // supersedes an older warning), then the run_stop fact.
         // Absent active_generation (older server) claims nothing.
-        applySnapshotActiveGeneration(
-          (payload as { active_generation?: unknown }).active_generation,
-        );
-        applyWorkflowRunStop(payload.run_stop);
+        // The snapshot sequence orders this pair against HTTP
+        // snapshots: a stale initial/replay null delivered after
+        // an HTTP load restored a live generation must not close
+        // it (Codex P2 on #382).
+        applyGenerationSnapshot({
+          activeGeneration:
+            (payload as { active_generation?: unknown }).active_generation,
+          runStop: payload.run_stop,
+          snapshotSeq:
+            (payload as { generation_snapshot_seq?: unknown })
+              .generation_snapshot_seq,
+        });
         onRuntimePayload(payload);
         return;
       }
