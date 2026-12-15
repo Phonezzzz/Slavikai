@@ -780,3 +780,18 @@ def test_writable_grandparent_above_root_is_refused(tmp_path: Path) -> None:
             acquire_browser_profile_lease(_profile(), root=root)
     finally:
         grandparent.chmod(0o755)
+
+
+def test_symlink_hiding_writable_ancestor_is_refused(tmp_path: Path) -> None:
+    # Gemini review: abspath leaves symlinks unresolved, so a writable
+    # ancestor behind a symlinked component bypassed the check.
+    shared = tmp_path / "shared"
+    (shared / "sub").mkdir(parents=True)
+    shared.chmod(0o777)
+    alias = tmp_path / "alias"
+    alias.symlink_to(shared / "sub", target_is_directory=True)
+    try:
+        with pytest.raises(BrowserProfileLeaseError, match="group/other-writable"):
+            acquire_browser_profile_lease(_profile(), root=alias / "profiles")
+    finally:
+        shared.chmod(0o755)
