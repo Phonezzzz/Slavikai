@@ -227,6 +227,8 @@ class AgentRoutingMixin:
             confirmed_decision: bool = False,
             budget: RunBudget | None = None,
             run_mode: ExecutionMode | None = None,
+            stop_store: object | None = None,
+            stop_run_id: str | None = None,
         ) -> ToolGateway: ...
         def _append_report_block(
             self,

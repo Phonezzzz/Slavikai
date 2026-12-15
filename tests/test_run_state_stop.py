@@ -1,0 +1,544 @@
+"""E05-T07 (K-12): durable STOP fence, typed settlement and ToolGateway fence."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from core.run_state_stop import (
+    RUN_STOP_FENCE_ACTIVE,
+    RUN_STOP_FENCE_SCOPE_MISSING,
+    RUN_STOP_FENCE_UNAVAILABLE,
+    RunStopCapacityError,
+    RunStopCorruptError,
+    RunStopError,
+    RunStopForeignScopeError,
+    RunStopResult,
+    StopTargetRecord,
+    StopTargetReport,
+    StopTargetState,
+    UnifiedStop,
+    stop_fence_for,
+)
+from core.task_run_storage import TaskRunStore
+from core.tool_gateway import ToolGateway
+from shared.models import ToolRequest, ToolResult
+from shared.task_run import RunScope
+from tools.tool_logger import ToolCallLogger
+from tools.tool_registry import ToolRegistry
+
+SCOPE = RunScope("alice", "session-1")
+FINGERPRINT = "a" * 64
+
+
+def _store(path: Path, *, max_stop_records: int = 256) -> TaskRunStore:
+    return TaskRunStore(path, max_stop_records=max_stop_records)
+
+
+def _admitted(store: TaskRunStore, scope: RunScope = SCOPE):
+    return store.admit(
+        scope,
+        request_key="request-1",
+        goal="stop fencing",
+        mode="auto",
+        request_fingerprint=FINGERPRINT,
+    )
+
+
+def _registry(tmp_path: Path) -> tuple[ToolRegistry, list[str]]:
+    registry = ToolRegistry(call_logger=ToolCallLogger(tmp_path / "calls.jsonl"))
+    dispatched: list[str] = []
+
+    def handler(request: ToolRequest) -> ToolResult:
+        dispatched.append(request.name)
+        return ToolResult.success({"ok": True})
+
+    registry.register("probe_read", handler, capability="read")
+    registry.register("probe_write", handler, capability="write")
+    return registry, dispatched
+
+
+def _gateway(
+    registry: ToolRegistry,
+    stop: UnifiedStop,
+    *,
+    principal_id: str | None = "alice",
+    run_id: str | None,
+) -> ToolGateway:
+    return ToolGateway(
+        registry=registry,
+        stop_fence=stop,
+        stop_principal_id=principal_id,
+        stop_run_id=run_id,
+    )
+
+
+def test_unconfirmed_stop_survives_restart_and_refuses_every_tool(tmp_path: Path) -> None:
+    path = tmp_path / "runs.db"
+    store = _store(path)
+    run = _admitted(store)
+    stop = UnifiedStop(store)
+    registry, dispatched = _registry(tmp_path)
+    gateway = _gateway(registry, stop, run_id=run.task_run_id)
+
+    assert gateway.call(ToolRequest("probe_read")).ok
+    dispatched.clear()
+
+    result = stop.stop(
+        "alice",
+        run.task_run_id,
+        (StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout"),),
+    )
+    assert result.requested is True
+    assert result.stopped is False
+    assert result.unconfirmed is True
+    assert result.reason_code == "unconfirmed"
+    assert result.targets[0].state == StopTargetState.UNCONFIRMED
+
+    for tool_name in ("probe_read", "probe_write"):
+        refusal = gateway.call(ToolRequest(tool_name))
+        assert not refusal.ok
+        assert refusal.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+        assert refusal.meta["execution_started"] is False
+        assert refusal.meta["run_id"] == run.task_run_id
+    # A retry of the same call is refused by the same typed gate.
+    retry = gateway.call(ToolRequest("probe_read"))
+    assert not retry.ok
+    assert retry.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert dispatched == []
+
+    # Restart: the record and the dispatch ban are durable and unconfirmed.
+    restarted_store = _store(path)
+    restarted_stop = UnifiedStop(restarted_store)
+    status = restarted_stop.status("alice", run.task_run_id)
+    assert status.requested is True
+    assert status.stopped is False
+    assert status.unconfirmed is True
+    assert status.targets[0].state == StopTargetState.UNCONFIRMED
+    restarted_gateway = _gateway(registry, restarted_stop, run_id=run.task_run_id)
+    after_restart = restarted_gateway.call(ToolRequest("probe_read"))
+    assert not after_restart.ok
+    assert after_restart.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert dispatched == []
+
+    # Re-probe on the same run confirms settlement only with evidence.
+    settled = restarted_stop.stop(
+        "alice",
+        run.task_run_id,
+        (StopTargetReport("process", StopTargetState.CONFIRMED, "host_bridge:all_final"),),
+    )
+    assert settled.stopped is True
+    assert settled.unconfirmed is False
+    assert settled.reason_code == "settled"
+    assert settled.expected_targets == ("process",)
+    assert settled.targets[0].state == StopTargetState.CONFIRMED
+    assert settled.targets[0].evidence == "host_bridge:all_final"
+    # Settlement confirms completion but never lifts the permanent dispatch ban.
+    assert restarted_stop.dispatch_denied("alice", run.task_run_id) is True
+    after_settlement = restarted_gateway.call(ToolRequest("probe_read"))
+    assert not after_settlement.ok
+    assert after_settlement.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert after_settlement.meta["execution_started"] is False
+    assert dispatched == []
+    final_stop = UnifiedStop(_store(path))
+    final_gateway = _gateway(registry, final_stop, run_id=run.task_run_id)
+    assert final_stop.status("alice", run.task_run_id) == settled
+    final_refusal = final_gateway.call(ToolRequest("probe_write"))
+    assert not final_refusal.ok
+    assert final_refusal.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert dispatched == []
+
+
+def test_invalid_input_is_rejected_before_store_or_skipped_not_silently(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path / "runs.db")
+    stop = UnifiedStop(store)
+    with pytest.raises(RunStopError):
+        StopTargetReport("process", StopTargetState.UNCONFIRMED, "bad\nline")
+    assert stop.status("alice", "run-1").requested is False
+    with pytest.raises(TypeError):
+        stop_fence_for(object())
+    with pytest.raises(RunStopCorruptError) as bad_record:
+        StopTargetRecord(
+            "bad target", StopTargetState.UNCONFIRMED, "evidence", 1, "2026-12-16T00:00:00Z"
+        )
+    assert bad_record.value.code == "run_stop_corrupt"
+    with pytest.raises(RunStopCorruptError):
+        StopTargetRecord(
+            "process", StopTargetState.UNCONFIRMED, "bad\nline", 1, "2026-12-16T00:00:00Z"
+        )
+    with pytest.raises(RunStopError) as duplicate:
+        stop.stop(
+            "alice",
+            "dup-run",
+            (
+                StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),
+                StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout"),
+            ),
+        )
+    assert duplicate.value.code == "run_stop_duplicate_target"
+    assert stop.status("alice", "dup-run").requested is False
+
+
+def test_missing_evidence_and_no_targets_never_claim_stopped(tmp_path: Path) -> None:
+    store = _store(tmp_path / "runs.db")
+    stop = UnifiedStop(store)
+
+    empty = stop.stop("alice", "opaque-run")
+    assert empty.requested is True
+    assert empty.stopped is False
+    assert empty.unconfirmed is True
+    assert empty.reason_code == "no_targets"
+    assert empty.targets == ()
+    assert stop.dispatch_denied("alice", "opaque-run") is True
+
+    no_evidence = stop.stop(
+        "alice",
+        "opaque-run",
+        (StopTargetReport("desktop", StopTargetState.CONFIRMED, None),),
+    )
+    assert no_evidence.stopped is False
+    assert no_evidence.unconfirmed is True
+    assert no_evidence.targets[0].state == StopTargetState.UNCONFIRMED
+    assert no_evidence.targets[0].evidence == "confirmation_without_evidence"
+    assert stop.dispatch_denied("alice", "opaque-run") is True
+
+    with pytest.raises(RunStopError) as unexpected:
+        stop.stop(
+            "alice",
+            "opaque-run",
+            (StopTargetReport("browser", StopTargetState.CONFIRMED, "closed"),),
+        )
+    assert unexpected.value.code == "run_stop_unexpected_target"
+    blank_evidence = stop.stop(
+        "alice",
+        "opaque-run",
+        (StopTargetReport("desktop", StopTargetState.CONFIRMED, "   "),),
+    )
+    assert blank_evidence.expected_targets == ("desktop",)
+    assert blank_evidence.stopped is False
+    assert blank_evidence.unconfirmed is True
+
+
+def test_repeat_stop_is_idempotent_and_confirmed_proof_is_sticky(tmp_path: Path) -> None:
+    store = _store(tmp_path / "runs.db")
+    stop = UnifiedStop(store)
+    reports = (
+        StopTargetReport("desktop", StopTargetState.CONFIRMED, "host_bridge:closed"),
+        StopTargetReport("process", StopTargetState.CONFIRMED, "host_bridge:all_final"),
+    )
+
+    first = stop.stop("alice", "run-1", reports)
+    assert first.stopped is True
+    assert {(row.target, row.version) for row in first.targets} == {
+        ("desktop", 1),
+        ("process", 1),
+    }
+    second = stop.stop("alice", "run-1", reports)
+    assert second == first
+    assert {(row.target, row.version) for row in second.targets} == {
+        ("desktop", 1),
+        ("process", 1),
+    }
+
+    downgrade = stop.stop(
+        "alice",
+        "run-1",
+        (
+            StopTargetReport("desktop", StopTargetState.UNCONFIRMED, "lost-proof"),
+            StopTargetReport("process", StopTargetState.CONFIRMED, "other-evidence"),
+        ),
+    )
+    assert downgrade == first
+
+    unconfirmed = stop.stop(
+        "alice",
+        "run-2",
+        (StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout"),),
+    )
+    repeated = stop.stop(
+        "alice",
+        "run-2",
+        (StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout-again"),),
+    )
+    assert repeated == unconfirmed
+
+
+def test_foreign_principal_cannot_stop_confirm_or_read_another_run(tmp_path: Path) -> None:
+    store = _store(tmp_path / "runs.db")
+    run = _admitted(store)
+    stop = UnifiedStop(store)
+
+    with pytest.raises(RunStopForeignScopeError) as foreign_stop:
+        stop.stop(
+            "bob",
+            run.task_run_id,
+            (StopTargetReport("process", StopTargetState.CONFIRMED, "forged"),),
+        )
+    assert foreign_stop.value.code == "run_stop_foreign_scope"
+    assert stop.status("alice", run.task_run_id).requested is False
+
+    stop.stop(
+        "alice",
+        run.task_run_id,
+        (StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout"),),
+    )
+    with pytest.raises(RunStopForeignScopeError):
+        stop.stop(
+            "bob",
+            run.task_run_id,
+            (StopTargetReport("process", StopTargetState.CONFIRMED, "forged"),),
+        )
+    with pytest.raises(RunStopForeignScopeError):
+        stop.status("bob", run.task_run_id)
+    with pytest.raises(RunStopForeignScopeError):
+        stop.dispatch_denied("bob", run.task_run_id)
+    still_open = stop.status("alice", run.task_run_id)
+    assert still_open.unconfirmed is True
+    assert still_open.stopped is False
+
+    settled = stop.stop(
+        "alice",
+        run.task_run_id,
+        (StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),),
+    )
+    assert settled.stopped is True
+    with pytest.raises(RunStopForeignScopeError):
+        stop.stop(
+            "bob",
+            run.task_run_id,
+            (StopTargetReport("process", StopTargetState.CONFIRMED, "forged"),),
+        )
+    assert stop.status("alice", run.task_run_id) == settled
+
+    # Bob's own run fence under his principal is independent and cannot affect Alice.
+    bob = stop.stop(
+        "bob",
+        "bob-run",
+        (StopTargetReport("process", StopTargetState.CONFIRMED, "bob-confirmed"),),
+    )
+    assert bob.stopped is True
+    assert stop.status("alice", run.task_run_id) == settled
+
+
+def test_partial_target_records_are_not_settlement(tmp_path: Path) -> None:
+    store = _store(tmp_path / "runs.db")
+    stop = UnifiedStop(store)
+
+    partial = stop.stop(
+        "alice",
+        "run-1",
+        (StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),),
+        expected_targets=("desktop", "process"),
+    )
+    assert partial.requested is True
+    assert partial.stopped is False
+    assert partial.unconfirmed is True
+    assert partial.reason_code == "unconfirmed"
+    assert partial.expected_targets == ("desktop", "process")
+    assert [(row.target, row.state) for row in partial.targets] == [
+        ("process", StopTargetState.CONFIRMED),
+    ]
+    assert stop.dispatch_denied("alice", "run-1") is True
+
+    # Simulate a crash between expected-set creation and the second target write.
+    store.request_run_stop("alice", "run-2", ("desktop", "process"))
+    store.record_run_stop(
+        "alice", "run-2", "desktop", StopTargetState.CONFIRMED, "host_bridge:closed"
+    )
+    after_crash = stop.status("alice", "run-2")
+    assert after_crash.requested is True
+    assert after_crash.stopped is False
+    assert after_crash.unconfirmed is True
+    assert after_crash.expected_targets == ("desktop", "process")
+    assert [row.target for row in after_crash.targets] == ["desktop"]
+
+    # Re-probe the missing target; settlement only after every expected target.
+    settled = stop.stop(
+        "alice",
+        "run-2",
+        (StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),),
+    )
+    assert settled.stopped is True
+    assert settled.unconfirmed is False
+    assert settled.reason_code == "settled"
+    assert settled.expected_targets == ("desktop", "process")
+    assert [row.target for row in settled.targets] == ["desktop", "process"]
+    assert stop.dispatch_denied("alice", "run-2") is True
+
+
+def test_capacity_is_bounded_per_run_fail_closed_and_never_evicts_risk(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "runs.db"
+    store = _store(path, max_stop_records=1)
+    stop = UnifiedStop(store)
+    registry, dispatched = _registry(tmp_path)
+
+    first = stop.stop(
+        "alice",
+        "run-1",
+        (StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout"),),
+        expected_targets=("desktop", "process"),
+    )
+    assert first.requested is True
+    assert first.stopped is False
+    assert first.unconfirmed is True
+    assert first.expected_targets == ("desktop", "process")
+    assert [row.target for row in first.targets] == ["process"]
+    assert stop.dispatch_denied("alice", "run-1") is True
+
+    # Capacity is exhausted for this run's second target. The refusal leaves
+    # the fence marker in place, so admission stays closed fail-closed.
+    with pytest.raises(RunStopCapacityError) as overflow:
+        stop.stop(
+            "alice",
+            "run-1",
+            (StopTargetReport("desktop", StopTargetState.CONFIRMED, "closed"),),
+        )
+    assert overflow.value.code == "run_stop_capacity_exceeded"
+    after_overflow = stop.status("alice", "run-1")
+    assert after_overflow.requested is True
+    assert after_overflow.stopped is False
+    assert after_overflow.unconfirmed is True
+    assert after_overflow.expected_targets == ("desktop", "process")
+    assert [row.target for row in after_overflow.targets] == ["process"]
+    assert stop.dispatch_denied("alice", "run-1") is True
+    gateway = _gateway(registry, stop, run_id="run-1")
+    refused = gateway.call(ToolRequest("probe_read"))
+    assert not refused.ok
+    assert refused.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert refused.meta["execution_started"] is False
+    assert dispatched == []
+
+    # Existing risk record is preserved; nothing was evicted or confirmed.
+    assert stop.status("alice", "run-1") == after_overflow
+    # Repeating the same expected target at capacity updates it without a new row.
+    retried = stop.stop(
+        "alice",
+        "run-1",
+        (StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout-again"),),
+    )
+    assert retried == after_overflow
+
+    # A fresh process reads the same durable fence and still refuses dispatch.
+    restarted = UnifiedStop(_store(path, max_stop_records=1))
+    assert restarted.status("alice", "run-1") == after_overflow
+    restarted_gateway = _gateway(registry, restarted, run_id="run-1")
+    after_restart = restarted_gateway.call(ToolRequest("probe_read"))
+    assert not after_restart.ok
+    assert after_restart.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert dispatched == []
+
+    # Per-run capacity does not block a new run from opening its own fence.
+    other = stop.stop(
+        "bob",
+        "run-2",
+        (StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),),
+    )
+    assert other.stopped is True
+    assert other.unconfirmed is False
+    assert other.expected_targets == ("process",)
+    assert stop.dispatch_denied("alice", "run-1") is True
+    assert stop.dispatch_denied("bob", "run-2") is True
+
+
+def test_gateway_fails_closed_when_fence_is_unavailable_or_scope_missing(tmp_path: Path) -> None:
+    registry, dispatched = _registry(tmp_path)
+
+    class _BrokenStore:
+        def request_run_stop(
+            self, principal_id: str, run_id: str, expected_targets: object = ()
+        ) -> bool:
+            raise RuntimeError("unavailable")
+
+        def record_run_stop(
+            self, principal_id: str, run_id: str, target: str, state: object, evidence: str
+        ) -> object:
+            raise RuntimeError("unavailable")
+
+        def run_stop_requested(self, principal_id: str, run_id: str) -> bool:
+            raise RuntimeError("unavailable")
+
+        def run_stop_records(self, principal_id: str, run_id: str) -> tuple[object, ...]:
+            raise RuntimeError("unavailable")
+
+        def run_stop_status(self, principal_id: str, run_id: str) -> RunStopResult:
+            raise RuntimeError("unavailable")
+
+    broken_gateway = ToolGateway(
+        registry=registry,
+        stop_fence=UnifiedStop(_BrokenStore()),  # type: ignore[arg-type]
+        stop_principal_id="alice",
+        stop_run_id="run-1",
+    )
+    unavailable = broken_gateway.call(ToolRequest("probe_read"))
+    assert not unavailable.ok
+    assert unavailable.meta["reason_code"] == RUN_STOP_FENCE_UNAVAILABLE
+    assert unavailable.meta["execution_started"] is False
+    assert dispatched == []
+
+    stop = UnifiedStop(_store(tmp_path / "runs.db"))
+    missing_scope = _gateway(registry, stop, run_id=None).call(ToolRequest("probe_read"))
+    assert not missing_scope.ok
+    assert missing_scope.meta["reason_code"] == RUN_STOP_FENCE_SCOPE_MISSING
+    assert missing_scope.meta["execution_started"] is False
+    assert dispatched == []
+
+
+def test_agent_gateway_uses_durable_stop_fence(tmp_path: Path) -> None:
+    from core.agent import Agent
+    from llm.brain_base import Brain
+    from llm.types import LLMResult, ModelConfig
+    from shared.models import LLMMessage
+
+    class _StaticBrain(Brain):
+        def generate(
+            self, messages: list[LLMMessage], config: ModelConfig | None = None
+        ) -> LLMResult:
+            del messages, config
+            return LLMResult(text="ok")
+
+    agent = Agent(
+        brain=_StaticBrain(),
+        memory_companion_db_path=str(tmp_path / "mc.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+    )
+    store = _store(tmp_path / "runs.db")
+    run = store.admit(
+        RunScope(agent.user_id, "session-1"),
+        request_key="request-1",
+        goal="stop fencing",
+        mode="auto",
+        request_fingerprint=FINGERPRINT,
+    )
+    dispatched: list[str] = []
+
+    def handler(request: ToolRequest) -> ToolResult:
+        dispatched.append(request.name)
+        return ToolResult.success({"ok": True})
+
+    agent.tool_registry.register("synthetic_probe", handler, capability="read")
+    agent._run_stop_store = store
+    unscoped_gateway = agent._build_tool_gateway()
+    assert unscoped_gateway.stop_fence is None
+    assert unscoped_gateway.call(ToolRequest("synthetic_probe")).ok
+    dispatched.clear()
+    agent._active_desktop_run_id = run.task_run_id
+    gateway = agent._build_tool_gateway()
+
+    assert gateway.call(ToolRequest("synthetic_probe")).ok
+    dispatched.clear()
+    stop = UnifiedStop(store)
+    stop.stop(
+        agent.user_id,
+        run.task_run_id,
+        (StopTargetReport("desktop", StopTargetState.UNCONFIRMED, "kill-unconfirmed"),),
+    )
+    refused = gateway.call(ToolRequest("synthetic_probe"))
+    assert not refused.ok
+    assert refused.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert refused.meta["execution_started"] is False
+    assert dispatched == []

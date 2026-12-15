@@ -173,9 +173,36 @@ K-7: snapshot, продолжение вместо перезапуска, от�
 `host.process.stop` для процессов моста. E06 доставляет факт в UI и различает
 подтверждённую отмену плана и неизвестный исход. См. [границы STOP](../refinement/interaction-stop-ttl-seam.md).
 
-**Осталось по принятому K-12.** Общий запрет dispatch и retry, durable fence и
-unresolved kill после рестарта, подтверждение каждого target и идемпотентность Run STOP.
-Execution отвечает за семантику, Interaction за подключение целей.
+**Срез Execution (этот PR).** Семантика K-12 реализована в Execution:
+`TaskRunStore` v8 хранит durable STOP-запись по `(principal_id, run_id, target)`
+с состоянием `unconfirmed|confirmed`, bounded evidence, зафиксированным при STOP
+набором ожидаемых целей (`expected_targets`) и bounded per-run capacity на записи
+целей (`RunStopCapacityError`, без вытеснения живого риска); запись переживает рестарт.
+`core/run_state_stop.py` (`UnifiedStop`) даёт typed результат по каждому target:
+без доказательства или при частичной записи ожидаемых целей — `stopped: false` +
+`unconfirmed`; settlement = все цели зафиксированного набора подтверждены;
+повторный STOP идемпотентен, подтверждённое доказательство не перезаписывается,
+чужой principal не может остановить, подтвердить или прочитать чужой run.
+`ToolGateway` проверяет fence до каждого вызова и retry для всех инструментов и
+отказывает типизированно (`run_stop_fence_active`; scope-missing и
+store-unavailable — fail-closed). Запрет dispatch необратим: он ставится при любом
+STOP (включая `unconfirmed`) и сохраняется после settlement; settlement лишь
+подтверждает завершение целей. Маркер fence записывается до записей целей, поэтому
+переполнение ёмкости оставляет admission закрытым и после рестарта. Покрытие:
+`tests/test_run_state_stop.py`.
+Claim — `runtime.execution.unified_stop_fence` (partial).
+
+**Осталось target / wiring Interaction.** Серверный cancel и адаптеры целей
+(host bridge process/desktop, browser) ещё не вызывают `UnifiedStop.stop` с
+реальным evidence по каждому target и не привязывают единый `run_id`
+(`task_run_id` для admitted run). Для non-captured Desktop-пути Interaction
+должен установить `agent._run_stop_store` (seam уже есть в `_build_tool_gateway`);
+для Auto-пути хранилище и `task_run_id` берутся из `CaptureBinding`. До этого
+wiring'а production-путь STOP не заявляет подтверждённый settlement по всем целям:
+durable fence и ToolGateway-запрет работают только для подключённого
+хранилища/скоупа. Автоматического стартового сканирования и re-probe по таймеру
+нет (только чтение при dispatch и повторный STOP). Execution отвечает за семантику,
+Interaction за подключение целей.
 
 ### E03-T10 — STOP/TTL и остаток приёмки (запись — Interaction)
 

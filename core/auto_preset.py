@@ -93,6 +93,7 @@ from core.run_state_recovery import (
     read_durable_pause,
     restore_pause,
 )
+from core.run_state_stop import stop_fence_for
 from core.skills.index import SkillResolution
 from core.skills.runtime import skill_run_metadata, skill_run_report
 from core.tool_gateway import AutoFileEffects
@@ -731,6 +732,25 @@ class AutoPresetRunner:
                 self.parent._build_tool_gateway(budget=run_budget),
                 auto_file_effects=frame.file_effects,
             )
+            stop_store = (
+                frame.capture_binding.store
+                if frame.capture_binding is not None
+                else getattr(self.parent, "_run_stop_store", None)
+            )
+            if stop_store is not None:
+                stop_fence = stop_fence_for(stop_store)
+                if stop_fence is not None:
+                    stop_run_id = (
+                        frame.capture_binding.run.task_run_id
+                        if frame.capture_binding is not None
+                        else frame.run_id
+                    )
+                    gateway = replace(
+                        gateway,
+                        stop_fence=stop_fence,
+                        stop_principal_id=frame.principal_id,
+                        stop_run_id=stop_run_id,
+                    )
             if recorder is not None and gateway.run_policy is not None:
                 # The policy that actually executes this run, hashed as its
                 # canonical projection — not a second guess from runtime state.

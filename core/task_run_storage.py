@@ -14,6 +14,20 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
+from core.run_state_stop import (
+    MAX_STOP_RECORDS,
+    RunStopCapacityError,
+    RunStopCorruptError,
+    RunStopError,
+    RunStopForeignScopeError,
+    RunStopResult,
+    StopTargetRecord,
+    StopTargetState,
+    build_run_stop_result,
+    validate_stop_evidence,
+    validate_stop_scope,
+    validate_stop_target,
+)
 from shared.models import JSONValue
 from shared.task_run import (
     MAX_RUN_STATE_PAYLOAD_BYTES,
@@ -101,6 +115,34 @@ _ADMISSION_SCHEMA = (
 # E05-T04: durable operating state of a run. Append-only records: a new fact is a
 # new version of its kind, never an UPDATE, and every payload carries its digest
 # so a corrupted record fails the read closed instead of degrading to empty.
+_RUN_STOP_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS run_stop_requests (
+        principal_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        expected_targets TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        PRIMARY KEY (principal_id, run_id)
+    );""",
+    """CREATE TABLE IF NOT EXISTS run_stop_records (
+        principal_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        target TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('unconfirmed','confirmed')),
+        evidence TEXT NOT NULL,
+        version INTEGER NOT NULL CHECK (version >= 1),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (principal_id, run_id, target),
+        FOREIGN KEY (principal_id, run_id)
+        REFERENCES run_stop_requests(principal_id, run_id)
+    );""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_stop_request_delete
+    BEFORE DELETE ON run_stop_requests
+    BEGIN SELECT RAISE(ABORT, 'immutable run stop'); END;""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_stop_record_delete
+    BEFORE DELETE ON run_stop_records
+    BEGIN SELECT RAISE(ABORT, 'immutable run stop'); END;""",
+)
+
 _RUN_STATE_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS run_state_records (
         task_run_id TEXT NOT NULL REFERENCES task_runs(task_run_id),
@@ -134,7 +176,10 @@ class RunAlreadyAdmittedError(RunConflictError):
 class TaskRunStore:
     """Transactional admission/transition authority; runtime adoption is a separate slice."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, max_stop_records: int = MAX_STOP_RECORDS) -> None:
+        if type(max_stop_records) is not int or max_stop_records < 1:
+            raise ValueError("Invalid STOP fence capacity")
+        self._max_stop_records = max_stop_records
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -145,13 +190,14 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7}:
+            if version in {3, 4, 5, 6, 7, 8}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
                     publication=version >= 5,
                     snapshot_digest=version >= 6,
                     run_state=version >= 7,
+                    stop_fence=version >= 8,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -161,6 +207,8 @@ class TaskRunStore:
                     self._upgrade_snapshot_digest(conn)
                 if version < 7:
                     self._upgrade_run_state(conn)
+                if version < 8:
+                    self._upgrade_stop_fence(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -169,6 +217,7 @@ class TaskRunStore:
                 self._upgrade_publication(conn)
                 self._upgrade_snapshot_digest(conn)
                 self._upgrade_run_state(conn)
+                self._upgrade_stop_fence(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -183,6 +232,7 @@ class TaskRunStore:
             self._upgrade_publication(conn)
             self._upgrade_snapshot_digest(conn)
             self._upgrade_run_state(conn)
+            self._upgrade_stop_fence(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -222,6 +272,7 @@ class TaskRunStore:
         publication: bool = False,
         snapshot_digest: bool = False,
         run_state: bool = False,
+        stop_fence: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -306,6 +357,22 @@ class TaskRunStore:
                 "payload_sha256",
                 "created_at",
             )
+        if stop_fence:
+            columns["run_stop_requests"] = (
+                "principal_id",
+                "run_id",
+                "expected_targets",
+                "requested_at",
+            )
+            columns["run_stop_records"] = (
+                "principal_id",
+                "run_id",
+                "target",
+                "state",
+                "evidence",
+                "version",
+                "updated_at",
+            )
         tables = {
             row[0]
             for row in conn.execute(
@@ -328,6 +395,11 @@ class TaskRunStore:
             required |= {
                 "immutable_run_state_update",
                 "immutable_run_state_delete",
+            }
+        if stop_fence:
+            required |= {
+                "immutable_run_stop_request_delete",
+                "immutable_run_stop_record_delete",
             }
         if capture:
             required |= {
@@ -466,6 +538,12 @@ class TaskRunStore:
         for statement in _RUN_STATE_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 7")
+
+    @staticmethod
+    def _upgrade_stop_fence(conn: sqlite3.Connection) -> None:
+        for statement in _RUN_STOP_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 8")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -1496,6 +1574,218 @@ class TaskRunStore:
             else:
                 state = replace(state, outcome=RunOutcomeState.from_payload(payload))
         return state
+
+    # E05-T07 / K-12: durable STOP fence keyed by (principal_id, run_id, target).
+    # Records are bounded, never evicted and read back after a restart; an
+    # unconfirmed target stays unconfirmed until evidence confirms it.
+    @staticmethod
+    def _check_stop_run_owner(conn: sqlite3.Connection, principal_id: str, run_id: str) -> None:
+        row = conn.execute(
+            "SELECT t.principal_id FROM task_runs r JOIN task_revisions t "
+            "ON t.task_id = r.task_id AND t.revision = r.task_revision "
+            "WHERE r.task_run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if row is not None and row[0] != principal_id:
+            raise RunStopForeignScopeError()
+
+    @staticmethod
+    def _serialize_stop_expected_targets(expected_targets: Sequence[str]) -> str:
+        validated = tuple(sorted({validate_stop_target(target) for target in expected_targets}))
+        return json.dumps(list(validated), separators=(",", ":"))
+
+    @staticmethod
+    def _parse_stop_expected_targets(raw: object) -> tuple[str, ...]:
+        try:
+            data = json.loads(str(raw))
+            if not isinstance(data, list):
+                raise ValueError("expected targets must be a list")
+            validated = tuple(validate_stop_target(target) for target in data)
+        except RunStopError as exc:
+            raise RunStopCorruptError() from exc
+        except Exception as exc:  # noqa: BLE001 - any malformed row is corrupt
+            raise RunStopCorruptError() from exc
+        if tuple(sorted(set(validated))) != validated:
+            raise RunStopCorruptError()
+        return validated
+
+    def _stop_row_count(self, conn: sqlite3.Connection, principal_id: str, run_id: str) -> int:
+        return int(
+            conn.execute(
+                "SELECT count(*) FROM run_stop_records WHERE principal_id = ? AND run_id = ?",
+                (principal_id, run_id),
+            ).fetchone()[0]
+        )
+
+    @staticmethod
+    def _stop_record_from_row(row: sqlite3.Row) -> StopTargetRecord:
+        try:
+            state = StopTargetState(str(row["state"]))
+            return StopTargetRecord(
+                target=str(row["target"]),
+                state=state,
+                evidence=str(row["evidence"]),
+                version=int(row["version"]),
+                updated_at=str(row["updated_at"]),
+            )
+        except RunStopCorruptError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - any malformed row is corrupt
+            raise RunStopCorruptError() from exc
+
+    def request_run_stop(
+        self,
+        principal_id: str,
+        run_id: str,
+        expected_targets: Sequence[str] = (),
+    ) -> bool:
+        """Durably open the permanent dispatch fence and fix expected targets.
+
+        The fence marker is always written: capacity limits target outcome
+        records, not the right to close admission fail-closed.
+        """
+        principal, run = validate_stop_scope(principal_id, run_id)
+        serialized_expected = self._serialize_stop_expected_targets(expected_targets)
+        checked_expected = self._parse_stop_expected_targets(serialized_expected)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_stop_run_owner(conn, principal, run)
+            existing = conn.execute(
+                "SELECT expected_targets FROM run_stop_requests "
+                "WHERE principal_id = ? AND run_id = ?",
+                (principal, run),
+            ).fetchone()
+            if existing is not None:
+                stored_expected = self._parse_stop_expected_targets(existing["expected_targets"])
+                if not stored_expected and checked_expected:
+                    conn.execute(
+                        "UPDATE run_stop_requests SET expected_targets = ? "
+                        "WHERE principal_id = ? AND run_id = ?",
+                        (serialized_expected, principal, run),
+                    )
+                return False
+            conn.execute(
+                "INSERT INTO run_stop_requests "
+                "(principal_id, run_id, expected_targets, requested_at) "
+                "VALUES (?, ?, ?, ?)",
+                (principal, run, serialized_expected, datetime.now(UTC).isoformat()),
+            )
+            return True
+
+    def record_run_stop(
+        self,
+        principal_id: str,
+        run_id: str,
+        target: str,
+        state: StopTargetState,
+        evidence: str,
+    ) -> StopTargetRecord:
+        """Record one target outcome; confirmed proof is sticky and idempotent."""
+        principal, run = validate_stop_scope(principal_id, run_id)
+        checked_target = validate_stop_target(target)
+        if not isinstance(state, StopTargetState):
+            raise RunStopCorruptError()
+        checked_evidence = validate_stop_evidence(evidence)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_stop_run_owner(conn, principal, run)
+            request_row = conn.execute(
+                "SELECT expected_targets FROM run_stop_requests "
+                "WHERE principal_id = ? AND run_id = ?",
+                (principal, run),
+            ).fetchone()
+            if request_row is None:
+                raise RunStopError("run_stop_not_requested")
+            expected_targets = self._parse_stop_expected_targets(request_row["expected_targets"])
+            if checked_target not in expected_targets:
+                raise RunStopError("run_stop_unexpected_target")
+            existing = conn.execute(
+                "SELECT target, state, evidence, version, updated_at "
+                "FROM run_stop_records "
+                "WHERE principal_id = ? AND run_id = ? AND target = ?",
+                (principal, run, checked_target),
+            ).fetchone()
+            needed = 1 if existing is None else 0
+            if (
+                needed
+                and self._stop_row_count(conn, principal, run) + needed > self._max_stop_records
+            ):
+                raise RunStopCapacityError()
+            now = datetime.now(UTC).isoformat()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO run_stop_records "
+                    "(principal_id, run_id, target, state, evidence, version, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 1, ?)",
+                    (principal, run, checked_target, state.value, checked_evidence, now),
+                )
+                return StopTargetRecord(checked_target, state, checked_evidence, 1, now)
+            previous = self._stop_record_from_row(existing)
+            if previous.state == StopTargetState.CONFIRMED or previous.state == state:
+                return previous
+            version = previous.version + 1
+            conn.execute(
+                "UPDATE run_stop_records "
+                "SET state = ?, evidence = ?, version = ?, updated_at = ? "
+                "WHERE principal_id = ? AND run_id = ? AND target = ?",
+                (state.value, checked_evidence, version, now, principal, run, checked_target),
+            )
+            return StopTargetRecord(checked_target, state, checked_evidence, version, now)
+
+    def run_stop_requested(self, principal_id: str, run_id: str) -> bool:
+        principal, run = validate_stop_scope(principal_id, run_id)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._check_stop_run_owner(conn, principal, run)
+            row = conn.execute(
+                "SELECT 1 FROM run_stop_requests WHERE principal_id = ? AND run_id = ?",
+                (principal, run),
+            ).fetchone()
+            return row is not None
+
+    def run_stop_records(self, principal_id: str, run_id: str) -> tuple[StopTargetRecord, ...]:
+        principal, run = validate_stop_scope(principal_id, run_id)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._check_stop_run_owner(conn, principal, run)
+            rows = conn.execute(
+                "SELECT target, state, evidence, version, updated_at "
+                "FROM run_stop_records "
+                "WHERE principal_id = ? AND run_id = ? ORDER BY target",
+                (principal, run),
+            ).fetchall()
+        return tuple(self._stop_record_from_row(row) for row in rows)
+
+    def run_stop_status(self, principal_id: str, run_id: str) -> RunStopResult:
+        principal, run = validate_stop_scope(principal_id, run_id)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._check_stop_run_owner(conn, principal, run)
+            request_row = conn.execute(
+                "SELECT expected_targets FROM run_stop_requests "
+                "WHERE principal_id = ? AND run_id = ?",
+                (principal, run),
+            ).fetchone()
+            requested = request_row is not None
+            expected_targets = (
+                self._parse_stop_expected_targets(request_row["expected_targets"])
+                if request_row is not None
+                else ()
+            )
+            rows = conn.execute(
+                "SELECT target, state, evidence, version, updated_at "
+                "FROM run_stop_records "
+                "WHERE principal_id = ? AND run_id = ? ORDER BY target",
+                (principal, run),
+            ).fetchall()
+        records = tuple(self._stop_record_from_row(row) for row in rows)
+        return build_run_stop_result(
+            principal,
+            run,
+            requested=requested,
+            expected_targets=expected_targets,
+            records=records,
+        )
 
     @staticmethod
     def _owned_row(conn: sqlite3.Connection, scope: RunScope, run_id: str) -> sqlite3.Row:

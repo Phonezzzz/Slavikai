@@ -39,6 +39,7 @@ from core.mwv.models import (
 from core.rule_engine import PolicyApplication
 from core.run_contract import RunBudget, RunSpec, build_run_spec
 from core.run_state_recovery import DurablePauseRefused
+from core.run_state_stop import stop_fence_for
 from core.skills.candidates import CandidateDraft, sanitize_text, suggest_patterns
 from core.skills.index import SkillMatch, SkillMatchDecision, SkillResolution
 from core.skills.models import SkillRisk
@@ -1016,6 +1017,8 @@ class AgentToolsMixin:
         confirmed_decision: bool = False,
         budget: RunBudget | None = None,
         run_mode: ExecutionMode | None = None,
+        stop_store: object | None = None,
+        stop_run_id: str | None = None,
     ) -> ToolGateway:
         # E01-T02: the run carries its own policy snapshot, built here
         # from the runtime state. The global ToolRegistry mode is no
@@ -1040,6 +1043,12 @@ class AgentToolsMixin:
         combined_pre: Callable[[ToolRequest], object | None] | None
         has_pre = pre_call is not None or computer_log is not None
         combined_pre = _combined_pre_call if has_pre else None
+        resolved_stop_store = (
+            stop_store if stop_store is not None else getattr(self, "_run_stop_store", None)
+        )
+        candidate_stop_fence = stop_fence_for(resolved_stop_store)
+        effective_stop_run_id = stop_run_id or getattr(self, "_active_desktop_run_id", None)
+        stop_fence = candidate_stop_fence if effective_stop_run_id is not None else None
 
         return ToolGateway(
             self.tool_registry,
@@ -1060,6 +1069,9 @@ class AgentToolsMixin:
             ),
             workspace_principal_id=self.user_id,
             run_policy=spec.policy,
+            stop_fence=stop_fence,
+            stop_principal_id=self.user_id,
+            stop_run_id=effective_stop_run_id,
         )
 
     def _track_tool_error(self, request: ToolRequest, result: ToolResult) -> None:

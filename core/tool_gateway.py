@@ -15,6 +15,12 @@ from core.approval_policy import (
     decide_request,
 )
 from core.managed_workspace import ManagedWorkspacePool, WorkspaceAccess
+from core.run_state_stop import (
+    RUN_STOP_FENCE_ACTIVE,
+    RUN_STOP_FENCE_SCOPE_MISSING,
+    RUN_STOP_FENCE_UNAVAILABLE,
+    UnifiedStop,
+)
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.tool_capture import ToolCaptureFault
@@ -129,6 +135,45 @@ class ToolGateway:
     workspace_principal_id: str | None = None
     auto_file_effects: AutoFileEffects | None = None
     run_policy: RunPolicy | None = None
+    # E05-T07 / K-12: durable STOP fence scoped to (principal_id, run_id).
+    # The gateway is the single execution gate, so every tool and retry is
+    # refused typed while the run has an unsettled STOP.
+    stop_fence: UnifiedStop | None = None
+    stop_principal_id: str | None = None
+    stop_run_id: str | None = None
+
+    def _stop_fence_refusal(self) -> ToolResult | None:
+        if self.stop_fence is None:
+            return None
+        if not self.stop_principal_id or not self.stop_run_id:
+            return ToolResult.failure(
+                "STOP fence scope is missing; tool dispatch is refused.",
+                meta={
+                    "reason_code": RUN_STOP_FENCE_SCOPE_MISSING,
+                    "execution_started": False,
+                },
+            )
+        try:
+            denied = self.stop_fence.dispatch_denied(self.stop_principal_id, self.stop_run_id)
+        except Exception as exc:  # noqa: BLE001 - unreadable fence must fail closed
+            logger.warning("STOP fence unavailable: %s", type(exc).__name__)
+            return ToolResult.failure(
+                "STOP fence is unavailable; tool dispatch is refused.",
+                meta={
+                    "reason_code": RUN_STOP_FENCE_UNAVAILABLE,
+                    "execution_started": False,
+                },
+            )
+        if not denied:
+            return None
+        return ToolResult.failure(
+            "Run STOP is not settled; new tool dispatch and retries are refused.",
+            meta={
+                "reason_code": RUN_STOP_FENCE_ACTIVE,
+                "execution_started": False,
+                "run_id": self.stop_run_id,
+            },
+        )
 
     def _workspace_binding(self, request: ToolRequest) -> WorkspaceBinding | None:
         if request.name not in _WORKSPACE_OPERATIONS:
@@ -219,6 +264,9 @@ class ToolGateway:
         return self.call(replace(request, user_auth_resume=pause.attempt_id))
 
     def call(self, request: ToolRequest) -> ToolResult:
+        fence_refusal = self._stop_fence_refusal()
+        if fence_refusal is not None:
+            return fence_refusal
         binding: WorkspaceBinding | None = None
         workspace_access = self.workspace_access
         try:

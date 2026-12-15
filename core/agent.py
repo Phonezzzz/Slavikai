@@ -433,6 +433,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self.decision_handler = DecisionHandler()
         self._pending_chat_approval: PendingChatApproval | None = None
         self._active_desktop_run_id: str | None = None
+        # E05-T07 / K-12 seam: Interaction sets the durable TaskRunStore here
+        # so the ToolGateway STOP fence also covers non-captured runs.
+        self._run_stop_store: object | None = None
         self.last_approval_request: ApprovalRequest | None = None
         self.last_user_auth_request: UserAuthRequest | None = None
         self.last_approval_source_endpoint: str | None = None
