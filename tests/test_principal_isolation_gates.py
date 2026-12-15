@@ -1363,7 +1363,7 @@ def test_session_download_and_export_bind_to_principal_root(monkeypatch, tmp_pat
             hub = client.app["ui_hub"]
             owner_session = await hub.create_session(principal_id_for_email("owner@example.com"))
             member_session = await hub.create_session(principal_id_for_email("member@example.com"))
-            await hub.merge_session_files(owner_session, ["report.txt"])
+            await hub.merge_session_files(owner_session, ["report.txt", "owner-only.txt"])
             await hub.merge_session_files(member_session, ["report.txt", "owner-only.txt"])
             await hub.append_session_artifact(
                 owner_session,
@@ -1395,9 +1395,18 @@ def test_session_download_and_export_bind_to_principal_root(monkeypatch, tmp_pat
             assert member_download.status == 200
             assert await member_download.text() == "member report"
 
-            # owner-only.txt is authorized by the member file list but
-            # exists only in the owner root: the download stays bound
-            # to the member root and finds nothing there.
+            # owner-only.txt (created by _legacy_sandbox) exists only
+            # in the owner root, not in the member root: the owner
+            # downloads it, while the member file list authorizing the
+            # same name does not widen the member root to reach it.
+            assert (legacy_root / "owner-only.txt").is_file()
+            assert not (member_root / "owner-only.txt").exists()
+            owner_only_download = await client.get(
+                f"/ui/api/sessions/{owner_session}/files/download?path=owner-only.txt",
+                headers=OWNER,
+            )
+            assert owner_only_download.status == 200
+            assert await owner_only_download.text() == "owner only"
             member_owner_only = await client.get(
                 f"/ui/api/sessions/{member_session}/files/download?path=owner-only.txt",
                 headers=MEMBER,
