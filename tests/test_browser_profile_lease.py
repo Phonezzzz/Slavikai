@@ -34,6 +34,7 @@ from core.browser_lease import (
     BrowserProfileBusyError,
     BrowserProfileLease,
     BrowserProfileLeaseError,
+    acquire_profile_lease,
 )
 from core.browser_service import (
     BrowserProfile,
@@ -737,3 +738,16 @@ def test_writable_root_parent_is_refused(tmp_path: Path) -> None:
             acquire_browser_profile_lease(_profile(), root=root)
     finally:
         tmp_path.chmod(0o755)
+
+
+def test_parent_outside_dedicated_root_is_refused(tmp_path: Path) -> None:
+    # Gemini review: _qualify_parent_chain must not tighten arbitrary
+    # directories when parent is not under the declared root.
+    with pytest.raises(BrowserProfileLeaseError, match="not under"):
+        acquire_profile_lease(
+            tmp_path / "elsewhere" / "x.lease",
+            profile_dir=tmp_path / "profiles" / "local" / "default",
+            holder="test",
+            lease_root=tmp_path / "leases",
+            profile_root=tmp_path / "profiles",
+        )

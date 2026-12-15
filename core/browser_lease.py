@@ -341,6 +341,10 @@ def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None
         _ensure_private_dir(parent, what=what)
         return
     root = Path(root)
+    if parent != root and root not in parent.parents:
+        raise BrowserProfileLeaseError(
+            f"{what} parent {parent} is not under its dedicated root {root}"
+        )
     ancestor = root.parent
     while not os.path.lexists(ancestor) and ancestor.parent != ancestor:
         ancestor = ancestor.parent
@@ -376,7 +380,8 @@ def _tighten_dir(path: Path, *, what: str) -> None:
         info = os.fstat(dir_fd)
         if info.st_uid != os.geteuid():
             raise BrowserProfileLeaseError(f"{what} directory is not owned by this user: {path}")
-        os.fchmod(dir_fd, _PRIVATE_DIR_MODE)
+        if stat.S_IMODE(info.st_mode) != _PRIVATE_DIR_MODE:
+            os.fchmod(dir_fd, _PRIVATE_DIR_MODE)
     except BrowserProfileLeaseError:
         raise
     except OSError as exc:

@@ -416,7 +416,7 @@ class PlaywrightBrowserBackend:
         # E02-T04 rework: ошибка неподтверждённого закрытия Chromium. Пока она
         # сохранена, close() не превращается в подтверждённое закрытие, а
         # новый контекст на этом профиле не стартует.
-        self._close_error: Exception | None = None
+        self._close_error: BaseException | None = None
 
     def handle(self, request: ToolRequest) -> ToolResult:
         operation = _operation(request, default="snapshot")
@@ -949,20 +949,20 @@ class PlaywrightBrowserBackend:
             # не даст close() подтвердить его задним числом, и
             # BrowserService удержит profile lease (fail-closed), а не
             # отпустит его при возможно живом orphan Chromium.
-            cleanup_error: Exception | None = None
+            cleanup_error: BaseException | None = None
             if context is not None:
                 try:
                     context.close()
-                except Exception as exc:  # noqa: BLE001 - сохраняется ниже
+                except BaseException as exc:  # noqa: BLE001 - сохраняется ниже
                     cleanup_error = exc
             if self._owns_browser and browser is not None:
                 try:
                     browser.close()
-                except Exception as exc:  # noqa: BLE001 - сохраняется ниже
+                except BaseException as exc:  # noqa: BLE001 - сохраняется ниже
                     cleanup_error = cleanup_error or exc
             try:
                 playwright.stop()
-            except Exception as exc:  # noqa: BLE001 - сохраняется ниже
+            except BaseException as exc:  # noqa: BLE001 - сохраняется ниже
                 cleanup_error = cleanup_error or exc
             if cleanup_error is not None:
                 self._close_error = cleanup_error
