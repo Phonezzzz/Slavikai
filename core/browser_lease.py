@@ -340,7 +340,8 @@ def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None
     if root is None:
         _ensure_private_dir(parent, what=what)
         return
-    root = Path(root)
+    root = Path(os.path.abspath(root))
+    parent = Path(os.path.abspath(parent))
     if parent != root and root not in parent.parents:
         raise BrowserProfileLeaseError(
             f"{what} parent {parent} is not under its dedicated root {root}"
