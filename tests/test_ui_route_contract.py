@@ -10,6 +10,7 @@ ROUTE_REG_PATTERN = re.compile(
 )
 
 REQUIRED_CANONICAL_PATHS = {
+    "/ui/api/runtime/init",
     "/ui/api/settings",
     "/ui/api/tts/speak",
     "/ui/api/stt/transcribe",
@@ -22,6 +23,7 @@ LEGACY_FORBIDDEN_PATTERNS = {
     r"/ui/api/session/policy\b",
     r"/ui/api/workspace/settings\b",
     r"/ui/api/project/command\b",
+    r"/ui/api/init\b",
 }
 
 
@@ -133,7 +135,6 @@ def test_workspace_ui_entrypoints_use_computer_copy() -> None:
         Path("ui/src/app/components/history-sidebar.tsx"): [': "Workspace";', ">Workspace<"],
         Path("ui/src/features/workspace/workspace-toolbar.tsx"): ["Open Workspace Root"],
         Path("ui/src/features/workspace/workspace-explorer.tsx"): ["Workspace is empty."],
-        Path("ui/src/app/components/Sidebar.tsx"): ["Рабочее пространство"],
     }
     found: dict[str, list[str]] = {}
     for source, markers in sources.items():

@@ -47,13 +47,6 @@ export default defineConfig({
             return "vendor-icons";
           }
 
-          if (id.includes("node_modules/jszip/")) {
-            return "vendor-zip";
-          }
-
-          if (id.includes("node_modules/@radix-ui/")) {
-            return "vendor-radix";
-          }
 
           if (
             id.includes("node_modules/clsx/") ||

@@ -110,7 +110,7 @@ def test_ui_runtime_init_preserves_session_history() -> None:
             assert len(messages_before) >= 2
 
             init_resp = await client.post(
-                "/ui/api/init",
+                "/ui/api/runtime/init",
                 headers={"X-Slavik-Session": session_id},
                 json={"confirm": True, "force": True},
             )

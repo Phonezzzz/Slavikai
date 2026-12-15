@@ -383,7 +383,7 @@ legacy-источники STT_API_KEY и config/web_search_api_key.txt (тепе
 **Дополнительная приёмка (target).** Проверить сохранность данных при clean и полное восстановление согласованной копии на пустом экземпляре с отключёнными эффектами.
 
 **Факт.** Часть эксплуатации и UI-чистки принадлежит Interaction: deployment, наблюдаемость,
-удаление legacy UI (есть `make check-no-legacy-ui`), судьба shim `server/http_api.py`.
+удаление legacy UI (пятый срез ниже, guard `make check-no-legacy-ui`), судьба shim `server/http_api.py`.
 Удаление идёт к владельцу удаляемой подсистемы; «lane cleanup» чужого кода не существует.
 
 **Первый срез.** Честная readiness в `/healthz`: HTTP 200 — liveness, пока процесс
@@ -397,7 +397,7 @@ startup-факт — `unknown`, а не молчаливый ok); `checks` от�
 `Server` нейтрален (`SlavikAI`, без версий Python/aiohttp) на ответах
 приложения (ошибки HTTP-парсера aiohttp отвечает до маршрутизации, без hook —
 там остаётся стандартный заголовок; гарантия на весь ingress — за reverse proxy).
-Claim `deployment.health_readiness` (partial — остаток: legacy UI и shim);
+Claim `deployment.health_readiness` (partial — остаток: shim);
 метрики и log-контракт описаны ниже.
 
 **Второй срез.** Аутентифицированная детальная диагностика `GET /ui/api/diagnostics`:
@@ -421,7 +421,7 @@ Legacy free-text записи честно помечаются `event=legacy`, 
 email и абсолютных путей (страховочная граница для legacy, не гарантия).
 Formatter ставится при старте сервера в одной точке; внешняя конфигурация
 логирования не перебивается. Мигрированы auth-отказы, diagnostics probe,
-startup-факты workspace/UI/env. Legacy UI и shim остаются открытыми. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт unknown/probe_timeout, а не доказанную недоступность.
+startup-факты workspace/UI/env. Legacy UI удалён пятым срезом ниже; shim остаётся открытым. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт unknown/probe_timeout, а не доказанную недоступность.
 
 **Четвёртый срез.** Bounded metrics-контракт (`server/metrics.py`):
 in-process счётчики поверх тех же стабильных кодов, что health,
@@ -436,7 +436,19 @@ diagnostics (owner + проверенная identity; local bypass и Bearer
 не открывают). Scope честно процессный: счётчики с нуля при старте,
 reset на рестарте, персистентности и кросс-процессной агрегации
 нет; не сработавшая серия отдаётся как `0`, а не опускается.
-Legacy UI и судьба shim остаются открытыми. В тот же срез закрыт DOT P2 2026-12-14 по log-контракту: `log_event` обезличивает запись на месте (allowlisted `exc_type`, не raw `exc_info`), поэтому внешний handler с обычным formatter'ом traceback и текст исключения записать не может.
+Legacy UI удалён пятым срезом ниже; судьба shim остаётся открытой. В тот же срез закрыт DOT P2 2026-12-14 по log-контракту: `log_event` обезличивает запись на месте (allowlisted `exc_type`, не raw `exc_info`), поэтому внешний handler с обычным formatter'ом traceback и текст исключения записать не может.
+
+**Пятый срез.** Удаление legacy UI: import graph от `ui/src/main.tsx` доказал
+недостижимость `ChatArea.tsx`, `ChatCanvas.tsx`, `Sidebar.tsx`,
+`figma/ImageWithFallback.tsx` и `workspace-context.ts`; `dropdown-menu.tsx`
+импортировался только мёртвым `Sidebar`. Этот класс удалён целиком вместе с
+зависимостями `jszip` и `@radix-ui/react-dropdown-menu`, чьи единственные
+потребители были внутри удалённого кода, и их Vite chunks. Недокументированный
+alias `POST /ui/api/init`, дублировавший canonical `/ui/api/runtime/init` и не
+используемый UI, удалён; `/slavik/*` automation API не является legacy UI и
+сохранён. `make check-no-legacy-ui` теперь запрещает возврат удалённых путей и
+alias, а не только каталоги `ui/src/legacy` и `ui_archive/legacy-ui`. Claim
+`deployment.health_readiness` остаётся partial только из-за судьбы shim.
 
 ### Поддержание E02
 

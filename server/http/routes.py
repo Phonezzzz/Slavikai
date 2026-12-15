@@ -61,7 +61,6 @@ def register_routes(app: web.Application) -> None:
     app.router.add_get("/ui/api/state", workflow.handle_ui_state)
     app.router.add_post("/ui/api/mode", workflow.handle_ui_mode)
     app.router.add_post("/ui/api/runtime/init", workflow.handle_ui_runtime_init)
-    app.router.add_post("/ui/api/init", workflow.handle_ui_runtime_init)
     app.router.add_post("/ui/api/plan/draft", plan.handle_ui_plan_draft)
     app.router.add_post("/ui/api/plan/approve", plan.handle_ui_plan_approve)
     app.router.add_post("/ui/api/plan/edit", plan.handle_ui_plan_edit)

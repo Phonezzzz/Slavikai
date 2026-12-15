@@ -231,8 +231,7 @@ Transient background status failure сохраняет ранее подтвер
 
 Browser hints не grants и не persisted preferences. Existing pending-send protocol
 identity/hash остаётся отдельным session-bound lifecycle state и этим срезом не меняется.
-Unimported legacy Sidebar.tsx не является production folders UI; server-owned folders
-в HistorySidebar сохраняют существующий principal scope.
+Server-owned folders в HistorySidebar сохраняют существующий principal scope.
 
 ## Embeddings defaults и загрузка моделей
 
