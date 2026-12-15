@@ -381,10 +381,10 @@ Partial-start cleanup: старт, упавший после создания co
 созданное; ошибка самого cleanup оставляет close неподтверждённым (`_close_error`),
 lease удерживается (stranded), а не отпускается при возможно живом orphan Chromium.
 Parent directories: dedicated profile/lease roots и owner-каталоги квалифицируются
-сверху вниз (O_NOFOLLOW + fstat owner + fchmod 0700 через fd); group/other-writable
+сверху вниз (O_NOFOLLOW + fstat owner + fchmod 0700 через fd); любой group/other-writable
 non-sticky предок над root — fail-closed отказ.
 Честный остаток того же аудита (не закрыт): generation target seam, strict-masking
-read/find, предки выше dedicated roots дальше ближайшего существующего.
+read/find; предки выше dedicated roots проверяются, но не затягиваются.
 Claim `runtime.browser.session_service` v10.
 
 ## Зависимости и порядок

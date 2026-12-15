@@ -331,11 +331,11 @@ def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None
     already private and another OS user cannot swap components between
     creation and qualification. Each directory we own is tightened to
     0700 through an ``O_NOFOLLOW`` fd (the #378 socket-namespace
-    pattern); a foreign-owned component is refused. The nearest
-    existing ancestor above the root is not ours to chmod: if it is
-    group/other-writable without the sticky bit, the root itself could
-    be unlinked/replaced, so that is refused fail-closed. Without a
-    known root only the immediate parent is qualified.
+    pattern); a foreign-owned component is refused. Every existing
+    ancestor above the root is checked: ancestors are not ours to
+    chmod, and a group/other-writable non-sticky one could unlink/
+    replace the whole chain below it, so that is refused fail-closed.
+    Without a known root only the immediate parent is qualified.
     """
     if root is None:
         _ensure_private_dir(parent, what=what)
@@ -346,19 +346,25 @@ def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None
         raise BrowserProfileLeaseError(
             f"{what} parent {parent} is not under its dedicated root {root}"
         )
-    ancestor = root.parent
-    while not os.path.lexists(ancestor) and ancestor.parent != ancestor:
-        ancestor = ancestor.parent
-    try:
-        # stat, not lstat: the ancestor may sit behind a symlink, and
-        # unlink/replace rights are governed by the target directory.
-        info = os.stat(ancestor)
-    except OSError as exc:
-        raise BrowserProfileLeaseError(
-            f"cannot inspect {what} root parent {ancestor}: {exc}"
-        ) from exc
-    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
-        raise BrowserProfileLeaseError(f"{what} root parent is group/other-writable: {ancestor}")
+    # Every existing ancestor above the root, not just the nearest:
+    # a writable grandparent lets another OS user replace the whole
+    # chain below it. Ancestors are not ours to chmod, so a
+    # group/other-writable non-sticky one is refused fail-closed.
+    # stat, not lstat: an ancestor may sit behind a symlink, and
+    # unlink/replace rights are governed by the target directory.
+    for ancestor in root.parents:
+        if not os.path.lexists(ancestor):
+            continue
+        try:
+            info = os.stat(ancestor)
+        except OSError as exc:
+            raise BrowserProfileLeaseError(
+                f"cannot inspect {what} root parent {ancestor}: {exc}"
+            ) from exc
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            raise BrowserProfileLeaseError(
+                f"{what} root parent is group/other-writable: {ancestor}"
+            )
     _ensure_private_dir(root, what=what)
     if parent != root:
         _ensure_private_dir(parent, what=what)

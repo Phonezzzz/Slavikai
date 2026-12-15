@@ -766,3 +766,17 @@ def test_symlinked_root_parent_uses_target_permissions(tmp_path: Path) -> None:
         assert lease.profile_dir.parent.parent == (real / "profiles").resolve()
     finally:
         lease.release()
+
+
+def test_writable_grandparent_above_root_is_refused(tmp_path: Path) -> None:
+    # Gemini review: checking only the nearest existing ancestor misses
+    # a writable grandparent that can replace the whole chain below it.
+    grandparent = tmp_path / "shared"
+    root = grandparent / "state" / "profiles"
+    root.parent.mkdir(parents=True)
+    grandparent.chmod(0o777)
+    try:
+        with pytest.raises(BrowserProfileLeaseError, match="group/other-writable"):
+            acquire_browser_profile_lease(_profile(), root=root)
+    finally:
+        grandparent.chmod(0o755)
