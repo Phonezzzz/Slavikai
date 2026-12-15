@@ -115,7 +115,7 @@ non-regular lock и чужой UID отказываются typed `BridgeConfigE
 неизвестные params typed `invalid_params`, как остальные capabilities. Claim
 `runtime.host_bridge.daemon` v34, по-прежнему partial.
 
-**Пакет.** `docs/refinement/E03-T11.md`.
+**Пакет.** `docs/refinement/E03-T11.md`. Design границы FS-изоляции демона (grant matrix, self-Landlock vs split, решение TD/Owner): `docs/refinement/e03-t11-daemon-fs-boundary-design.md`.
 
 ### E06 — modes, policy и UI
 
