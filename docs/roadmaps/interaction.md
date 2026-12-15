@@ -213,6 +213,21 @@ resync восстанавливает живую генерацию и прив�
 не выдумывают, свежий explicit null и terminal его снимают, закрытый
 стрим не воскресает.
 
+Initial/select/reconnect snapshot несёт ту же пару с первого кадра:
+session GET/create (initial load, select/switch), SSE initial и live
+`session.workflow`, state/status, ответы mode/plan/decision/runtime-init
+и chat/project snapshot отдают `active_generation` рядом с `run_stop`,
+прочитанные под одним lock, общим для UI hub и реестра генераций
+(hub читает peek реестра внутри своей snapshot-секции), поэтому смена
+поколения пару не расщепляет; reconnect subscribe+replay+initial
+snapshot — одна locked-секция (replay раньше snapshot, live позже).
+UI применяет пару на первом кадре (loaded conversation, initial
+state, workflow event) под freshness capture, сначала active
+generation, cancelling монотонен на поколение; absent ничего не
+утверждает, explicit null снимает. Экспорт сессии по-прежнему несёт
+только `run_stop`: `active_generation` — живое состояние реестра и
+не персистится. Claim `ui.mode_presentation` v6, по-прежнему partial.
+
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
 ортогональный target — Execution seam. Также открыто полное отображение цели, действия,

@@ -1355,6 +1355,9 @@ async def _complete_ui_decision(
                 "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
                 "active_task": _normalize_task_payload(workflow.get("active_task")),
                 "auto_state": _normalize_auto_state(workflow.get("auto_state")),
+                "run_stop": workflow.get("run_stop"),
+                "plan_cancel": workflow.get("plan_cancel"),
+                "active_generation": workflow.get("active_generation"),
                 "mode_transitions": _mode_transitions_payload(workflow),
             }
         )
@@ -1545,6 +1548,9 @@ async def _complete_ui_decision(
                 "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
                 "active_task": _normalize_task_payload(workflow.get("active_task")),
                 "auto_state": _normalize_auto_state(workflow.get("auto_state")),
+                "run_stop": workflow.get("run_stop"),
+                "plan_cancel": workflow.get("plan_cancel"),
+                "active_generation": workflow.get("active_generation"),
                 "mode_transitions": _mode_transitions_payload(workflow),
             }
         )
@@ -1720,6 +1726,9 @@ async def _complete_ui_decision(
                 "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
                 "active_task": _normalize_task_payload(workflow.get("active_task")),
                 "auto_state": _normalize_auto_state(workflow.get("auto_state")),
+                "run_stop": workflow.get("run_stop"),
+                "plan_cancel": workflow.get("plan_cancel"),
+                "active_generation": workflow.get("active_generation"),
                 "mode_transitions": _mode_transitions_payload(workflow),
             }
         )
@@ -2022,6 +2031,9 @@ async def _complete_ui_decision(
                     "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
                     "active_task": _normalize_task_payload(workflow.get("active_task")),
                     "auto_state": _normalize_auto_state(workflow.get("auto_state")),
+                    "run_stop": workflow.get("run_stop"),
+                    "plan_cancel": workflow.get("plan_cancel"),
+                    "active_generation": workflow.get("active_generation"),
                     "mode_transitions": _mode_transitions_payload(workflow),
                 }
             )
@@ -2044,6 +2056,9 @@ async def _complete_ui_decision(
             "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
             "active_task": _normalize_task_payload(workflow.get("active_task")),
             "auto_state": _normalize_auto_state(workflow.get("auto_state")),
+            "run_stop": workflow.get("run_stop"),
+            "plan_cancel": workflow.get("plan_cancel"),
+            "active_generation": workflow.get("active_generation"),
             "mode_transitions": _mode_transitions_payload(workflow),
         }
     )

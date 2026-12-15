@@ -9,7 +9,11 @@ import type {
   CanvasMessage,
   CanvasSendPayload,
 } from './components/canvas';
-import type { SessionTransportBridge } from './session-bridges';
+import type {
+  GenerationSnapshotCapture,
+  GenerationSnapshotFacts,
+  SessionTransportBridge,
+} from './session-bridges';
 import {
   buildArtifactsFromSources,
   buildCanvasMessages,
@@ -527,15 +531,21 @@ export function useSessionTransport({
       && currentStreamIdRef.current !== fact.streamId) {
       return;
     }
+    // Cancelling is monotonic for one generation (the token never
+    // unsets): a snapshot built before the cancel landed must not
+    // downgrade a fresher cancelling:true back to false.
+    const cancelling = fact.cancelling
+      || (activeGenerationRef.current?.streamId === fact.streamId
+        && activeGenerationRef.current.cancelling);
     if (closedStreamIdsRef.current.includes(fact.streamId)) {
       if (activeGenerationRef.current?.streamId === fact.streamId) {
-        const next = { streamId: fact.streamId, cancelling: fact.cancelling };
+        const next = { streamId: fact.streamId, cancelling };
         activeGenerationRef.current = next;
         setActiveGeneration(next);
       }
       return;
     }
-    const next = { streamId: fact.streamId, cancelling: fact.cancelling };
+    const next = { streamId: fact.streamId, cancelling };
     activeGenerationRef.current = next;
     setActiveGeneration(next);
     observeStreamId(fact.streamId);
@@ -818,11 +828,37 @@ export function useSessionTransport({
     snapshotAdoptedStreamIdRef.current = null;
   };
 
+  // Snapshot-load generation facts (initial load, session
+  // select/switch, create, mutation answers): captured at fetch
+  // start, applied only if no fresher host-stop evidence and no
+  // session change landed meanwhile. Active generation first:
+  // observing a newer live stream supersedes the previous
+  // warning before the snapshot's run_stop fact is read against
+  // the adopted stream (same order as the resync snapshot).
+  const captureGenerationSnapshot = (): GenerationSnapshotCapture => ({
+    hostStopVersion: hostStopVersionRef.current,
+    lastSeenStreamId: lastSeenStreamIdRef.current,
+    conversationEpoch: conversationEpochRef.current,
+  });
+  const applyGenerationSnapshot = (
+    facts: GenerationSnapshotFacts,
+    capture: GenerationSnapshotCapture,
+  ) => {
+    if (capture.conversationEpoch !== conversationEpochRef.current
+      || capture.hostStopVersion !== hostStopVersionRef.current) {
+      return;
+    }
+    applySnapshotActiveGeneration(facts.activeGeneration, capture.lastSeenStreamId);
+    applyWorkflowRunStop(facts.runStop, capture.lastSeenStreamId);
+  };
+
   const applyLoadedConversation = (snapshot: {
     chatMessages: ChatMessage[];
     outputContent: string | null;
     files: string[];
     artifacts: SessionArtifactRecord[];
+    generationFacts?: GenerationSnapshotFacts;
+    generationCapture?: GenerationSnapshotCapture;
   }) => {
     const recovered = recoveredMessagesRef.current;
     recoveredMessagesRef.current = null;
@@ -858,6 +894,14 @@ export function useSessionTransport({
       // The merge above cannot express deletions the recovered snapshot
       // already reflected; a fresh reload reconciles both directions.
       void refreshMessagesRef.current?.();
+    }
+    // First frame of the loaded/selected session: the snapshot's
+    // live generation and unconfirmed STOP apply with the rest of
+    // the load, not only after a later resync. After the message
+    // merge above, whose streaming-state reset must not clear the
+    // adopted generation.
+    if (snapshot.generationFacts && snapshot.generationCapture) {
+      applyGenerationSnapshot(snapshot.generationFacts, snapshot.generationCapture);
     }
   };
 
@@ -1468,6 +1512,9 @@ export function useSessionTransport({
             (payload.workflow as { auto_state?: unknown }).auto_state,
             (payload.workflow as { auto_state_revision?: unknown }).auto_state_revision,
           );
+          applySnapshotActiveGeneration(
+            (payload.workflow as { active_generation?: unknown }).active_generation,
+          );
           applyWorkflowRunStop(
             (payload.workflow as { run_stop?: unknown }).run_stop,
           );
@@ -1502,6 +1549,13 @@ export function useSessionTransport({
         workflowSnapshotVersion += 1;
         resetDeferredResync();
         recordObservedAuto(payload.auto_state, payload.auto_state_revision);
+        // Initial/reconnect and live workflow snapshots carry the
+        // generation pair: active first (a newer live stream
+        // supersedes an older warning), then the run_stop fact.
+        // Absent active_generation (older server) claims nothing.
+        applySnapshotActiveGeneration(
+          (payload as { active_generation?: unknown }).active_generation,
+        );
         applyWorkflowRunStop(payload.run_stop);
         onRuntimePayload(payload);
         return;
@@ -1967,6 +2021,8 @@ export function useSessionTransport({
     handleSendChat,
     handleCancelChat,
     bridge: {
+      captureGenerationSnapshot,
+      applyGenerationSnapshot,
       applyLoadedConversation,
       applySessionPayload,
       clearConversationState,

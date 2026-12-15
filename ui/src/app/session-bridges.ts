@@ -24,12 +24,35 @@ export type RuntimePayloadSnapshot = {
   autoState: AutoState | null;
 };
 
+// Freshness token for a snapshot load carrying the generation
+// facts (active_generation + run_stop): captured when the fetch
+// starts, read by the transport when it lands, so a snapshot
+// overtaken by fresher SSE/cancel evidence cannot resurrect or
+// erase either fact.
+export type GenerationSnapshotCapture = {
+  hostStopVersion: number;
+  lastSeenStreamId: string | null;
+  conversationEpoch: number;
+};
+
+export type GenerationSnapshotFacts = {
+  activeGeneration?: unknown;
+  runStop?: unknown;
+};
+
 export type SessionTransportBridge = {
+  captureGenerationSnapshot: () => GenerationSnapshotCapture;
+  applyGenerationSnapshot: (
+    facts: GenerationSnapshotFacts,
+    capture: GenerationSnapshotCapture,
+  ) => void;
   applyLoadedConversation: (snapshot: {
     chatMessages: ChatMessage[];
     outputContent: string | null;
     files: string[];
     artifacts: SessionArtifactRecord[];
+    generationFacts?: GenerationSnapshotFacts;
+    generationCapture?: GenerationSnapshotCapture;
   }) => void;
   applySessionPayload: (
     payload: unknown,

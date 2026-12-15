@@ -864,6 +864,9 @@ async def _handle_ui_send_impl(
                 "active_plan": _normalize_plan_payload(current_workflow.get("active_plan")),
                 "active_task": _normalize_task_payload(current_workflow.get("active_task")),
                 "auto_state": _normalize_auto_state(current_workflow.get("auto_state")),
+                "run_stop": current_workflow.get("run_stop"),
+                "plan_cancel": current_workflow.get("plan_cancel"),
+                "active_generation": current_workflow.get("active_generation"),
             }
             await _complete_idempotency(response_payload_root_gate, status=202)
             response = json_response(response_payload_root_gate, status=202)
@@ -1772,6 +1775,9 @@ async def _handle_ui_send_impl(
                 "active_plan": _normalize_plan_payload(current_workflow.get("active_plan")),
                 "active_task": _normalize_task_payload(current_workflow.get("active_task")),
                 "auto_state": _normalize_auto_state(current_workflow.get("auto_state")),
+                "run_stop": current_workflow.get("run_stop"),
+                "plan_cancel": current_workflow.get("plan_cancel"),
+                "active_generation": current_workflow.get("active_generation"),
                 "computer_events": computer_events_blocking,
             }
             await _complete_idempotency(response_payload_blocking_decision, status=200)
@@ -1891,6 +1897,9 @@ async def _handle_ui_send_impl(
             "active_plan": _normalize_plan_payload(current_workflow.get("active_plan")),
             "active_task": _normalize_task_payload(current_workflow.get("active_task")),
             "auto_state": _normalize_auto_state(current_workflow.get("auto_state")),
+            "run_stop": current_workflow.get("run_stop"),
+            "plan_cancel": current_workflow.get("plan_cancel"),
+            "active_generation": current_workflow.get("active_generation"),
             "computer_events": computer_events_final,
         }
         await _complete_idempotency(response_payload_final, status=200)
@@ -1945,6 +1954,9 @@ async def _handle_ui_send_impl(
             "active_plan": _normalize_plan_payload(current_workflow.get("active_plan")),
             "active_task": _normalize_task_payload(current_workflow.get("active_task")),
             "auto_state": _normalize_auto_state(current_workflow.get("auto_state")),
+            "run_stop": current_workflow.get("run_stop"),
+            "plan_cancel": current_workflow.get("plan_cancel"),
+            "active_generation": current_workflow.get("active_generation"),
         }
         await _complete_idempotency(response_payload_cancelled, status=200)
         response = json_response(response_payload_cancelled)

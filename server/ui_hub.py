@@ -28,7 +28,7 @@ from server.ui_session_storage import (
     split_persisted_session_domains,
 )
 from shared.auto_models import AUTO_RUN_TERMINAL_STATUSES, normalize_auto_state
-from shared.models import JSONValue
+from shared.models import ActiveGenerationSnapshot, JSONValue
 from shared.session_domain import (
     ChatThread,
     WorkspaceSession,
@@ -592,14 +592,21 @@ def _workflow_payload(
     auto_state_revision: int = 0,
     run_stop: dict[str, JSONValue] | None = None,
     plan_cancel: dict[str, JSONValue] | None = None,
+    active_generation: ActiveGenerationSnapshot | None | object = _UNSET,
 ) -> dict[str, JSONValue]:
     """Session workflow snapshot with its mode transitions contract.
 
     mode and mode_transitions travel together in every session.workflow
     payload: a tab that learns a new mode from another tab must receive
     the matching transitions in the same event, never a stale contract.
+    active_generation and run_stop travel together the same way: both
+    are read under the hub lock (shared with the generation registry
+    in the wired app), so the pair is one consistent cut. The field
+    is absent only when no generation provider is wired (hub-only
+    embedding): absent claims nothing, explicit None is the server
+    saying no generation is live.
     """
-    return {
+    payload: dict[str, JSONValue] = {
         "session_id": session_id,
         "mode": mode,
         "active_plan": dict(active_plan) if active_plan is not None else None,
@@ -615,6 +622,13 @@ def _workflow_payload(
             auto_state=auto_state,
         ),
     }
+    if active_generation is not _UNSET:
+        payload["active_generation"] = (
+            dict(active_generation)  # type: ignore[arg-type]
+            if isinstance(active_generation, dict)
+            else None
+        )
+    return payload
 
 
 def _auto_state_is_historical(
@@ -667,6 +681,10 @@ class UIHub:
         on_session_pruned: Callable[[str, str], None] | None = None,
         default_model_getter: Callable[[], tuple[str, str] | None] | None = None,
         workspace_root_policy: Callable[[str, str | None], str | None] | None = None,
+        lock: asyncio.Lock | None = None,
+        active_generation_provider: (
+            Callable[[str], ActiveGenerationSnapshot | None] | None
+        ) = None,
     ) -> None:
         self._workspace_root_policy = workspace_root_policy
         self._storage: UISessionStorage = storage or InMemoryUISessionStorage()
@@ -712,7 +730,13 @@ class UIHub:
         )
         self._default_model_getter = default_model_getter
         self._on_session_pruned = on_session_pruned
-        self._lock = asyncio.Lock()
+        # The app passes one lock shared with the chat cancellation
+        # registry plus its synchronous snapshot peek: snapshot
+        # builders below read active_generation under this lock, in
+        # the same section as run_stop and the rest of the workflow,
+        # so no generation change can split the pair.
+        self._lock = lock if lock is not None else asyncio.Lock()
+        self._active_generation_provider = active_generation_provider
         # E02-T04: фоновые задачи истечения pending decision по expires_at —
         # отмена run по второму дедлайну публикуется в SSE сразу, а не при
         # следующем GET сессии.
@@ -725,6 +749,22 @@ class UIHub:
     def legacy_principal_id(self) -> str:
         """Owner principal id sessions are normalized against."""
         return self._legacy_principal_id
+
+    def _active_generation_snapshot(
+        self, session_id: str
+    ) -> ActiveGenerationSnapshot | None | object:
+        """Live-generation fact for a snapshot being built.
+
+        Must be called with the hub lock held (every snapshot
+        builder does): the provider is the registry's synchronous
+        peek and the registry mutates under the same shared lock,
+        so the fact cannot change between the workflow read and
+        this one. _UNSET when no provider is wired: the payload
+        then carries no field and claims nothing.
+        """
+        if self._active_generation_provider is None:
+            return _UNSET
+        return self._active_generation_provider(session_id)
 
     def _new_session_state(self, principal_id: str) -> _SessionState:
         state = _SessionState(principal_id=principal_id)
@@ -1401,7 +1441,8 @@ class UIHub:
             chat_messages = self._messages_for_lane(state.messages, lane="chat")
             workspace_messages = self._messages_for_lane(state.messages, lane="workspace")
             chat_count, workspace_count, last_lane = self._session_lane_stats(state.messages)
-            return {
+            active_generation = self._active_generation_snapshot(session_id)
+            session_payload: dict[str, JSONValue] = {
                 "session_id": session_id,
                 "created_at": state.created_at,
                 "updated_at": state.updated_at,
@@ -1435,6 +1476,15 @@ class UIHub:
                 "computer_events": list(state.computer_events),
                 "computer_summary": build_computer_activity_summary(state.computer_events),
             }
+            if active_generation is not _UNSET:
+                # Initial/select snapshot: the live generation and
+                # the run_stop fact above were read in this same
+                # locked section, so the first frame shows the same
+                # pair /ui/api/state and status report.
+                session_payload["active_generation"] = (
+                    dict(active_generation) if isinstance(active_generation, dict) else None
+                )
+            return session_payload
 
     async def get_session_decision(self, session_id: str) -> dict[str, JSONValue] | None:
         async with self._lock:
@@ -1755,6 +1805,7 @@ class UIHub:
                 auto_state_revision=state.auto_state_revision,
                 run_stop=state.run_stop,
                 plan_cancel=state.plan_cancel,
+                active_generation=self._active_generation_snapshot(session_id),
             )
         return self._build_event("session.workflow", payload)
 
@@ -1792,7 +1843,7 @@ class UIHub:
     async def get_session_workflow(self, session_id: str) -> dict[str, JSONValue]:
         async with self._lock:
             state = self._sessions.get(session_id) or _SessionState()
-            return {
+            workflow: dict[str, JSONValue] = {
                 "mode": state.mode,
                 "active_plan": dict(state.active_plan) if state.active_plan is not None else None,
                 "active_task": dict(state.active_task) if state.active_task is not None else None,
@@ -1801,6 +1852,12 @@ class UIHub:
                 "run_stop": _copy_run_stop(state.run_stop),
                 "plan_cancel": _copy_plan_cancel(state.plan_cancel),
             }
+            active_generation = self._active_generation_snapshot(session_id)
+            if active_generation is not _UNSET:
+                workflow["active_generation"] = (
+                    dict(active_generation) if isinstance(active_generation, dict) else None
+                )
+            return workflow
 
     async def start_plan_task_if_possible(
         self,
@@ -1909,6 +1966,7 @@ class UIHub:
                         auto_state_revision=state.auto_state_revision,
                         run_stop=state.run_stop,
                         plan_cancel=state.plan_cancel,
+                        active_generation=self._active_generation_snapshot(session_id),
                     )
                     subscribers = list(state.subscribers.values())
                     event = self._build_event("session.workflow", payload)
@@ -1924,6 +1982,7 @@ class UIHub:
                         auto_state_revision=state.auto_state_revision,
                         run_stop=state.run_stop,
                         plan_cancel=state.plan_cancel,
+                        active_generation=self._active_generation_snapshot(session_id),
                     )
         if event is not None:
             self._publish_to_subscribers(subscribers, event)
@@ -1938,6 +1997,7 @@ class UIHub:
                 active_plan=None,
                 active_task=None,
                 auto_state=None,
+                active_generation=self._active_generation_snapshot(session_id),
             )
         return succeeded, payload, reason
 
@@ -1989,6 +2049,7 @@ class UIHub:
                 auto_state_revision=next_state.auto_state_revision,
                 run_stop=next_state.run_stop,
                 plan_cancel=next_state.plan_cancel,
+                active_generation=self._active_generation_snapshot(session_id),
             )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
@@ -2080,6 +2141,7 @@ class UIHub:
                 auto_state_revision=next_state.auto_state_revision,
                 run_stop=next_state.run_stop,
                 plan_cancel=next_state.plan_cancel,
+                active_generation=self._active_generation_snapshot(session_id),
             )
             event = self._build_event("session.workflow", payload)
             subscribers = list(next_state.subscribers.values())
@@ -2257,6 +2319,7 @@ class UIHub:
                         auto_state_revision=state.auto_state_revision,
                         run_stop=state.run_stop,
                         plan_cancel=state.plan_cancel,
+                        active_generation=self._active_generation_snapshot(session_id),
                     ),
                     False,
                     False,
@@ -2367,6 +2430,7 @@ class UIHub:
                 auto_state_revision=state.auto_state_revision,
                 run_stop=state.run_stop,
                 plan_cancel=state.plan_cancel,
+                active_generation=self._active_generation_snapshot(session_id),
             )
             if changed:
                 state.updated_at = _utc_iso_now()
@@ -2620,6 +2684,82 @@ class UIHub:
             self._flush_pending_resync(subscriber)
         return queue
 
+    async def subscribe_with_initial_snapshot(
+        self,
+        session_id: str,
+        *,
+        last_event_id: str | None,
+    ) -> tuple[
+        asyncio.Queue[dict[str, JSONValue]],
+        list[dict[str, JSONValue]],
+        bool,
+        dict[str, JSONValue],
+        dict[str, JSONValue],
+    ]:
+        """Subscribe and build the reconnect snapshot in one lock section.
+
+        Returns (queue, replay_events, stale_last_event_id,
+        status_event, workflow_event). Registering the subscriber,
+        slicing the replay buffer and reading status/workflow --
+        active_generation and run_stop included -- happen under the
+        same lock acquisition, so every event queued live after
+        this point is strictly newer than the snapshot and every
+        replayed event strictly older. Building the snapshot after
+        subscribing (the old sequence) let an event published in
+        between land in the live queue yet predate the snapshot,
+        so its stale workflow could overwrite the fresh one.
+        """
+        queue: asyncio.Queue[dict[str, JSONValue]] = asyncio.Queue(
+            maxsize=self._subscriber_queue_maxsize
+        )
+        normalized_last_id = (
+            last_event_id.strip()
+            if isinstance(last_event_id, str) and last_event_id.strip()
+            else None
+        )
+        async with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None:
+                raise KeyError(session_id)
+            subscriber = _SubscriberState(session_id=session_id, queue=queue)
+            state.subscribers[queue] = subscriber
+            self._flush_pending_resync(subscriber)
+            self._trim_event_buffer_locked(state)
+            replay: list[dict[str, JSONValue]] = []
+            stale_last_event_id = False
+            if normalized_last_id is not None:
+                if not state.event_buffer:
+                    stale_last_event_id = True
+                else:
+                    events = list(state.event_buffer)
+                    replay_start = -1
+                    for idx, record in enumerate(events):
+                        if record.event_id == normalized_last_id:
+                            replay_start = idx + 1
+                            break
+                    if replay_start < 0:
+                        stale_last_event_id = True
+                    else:
+                        replay = [dict(record.event) for record in events[replay_start:]]
+            status_event = self._build_event(
+                "status", self._status_payload(session_id, state.status_state)
+            )
+            workflow_event = self._build_event(
+                "session.workflow",
+                _workflow_payload(
+                    session_id,
+                    mode=state.mode,
+                    active_plan=state.active_plan,
+                    active_task=state.active_task,
+                    auto_state=state.auto_state,
+                    auto_state_revision=state.auto_state_revision,
+                    run_stop=state.run_stop,
+                    plan_cancel=state.plan_cancel,
+                    active_generation=self._active_generation_snapshot(session_id),
+                ),
+            )
+        return queue, replay, stale_last_event_id, status_event, workflow_event
+
     async def unsubscribe(
         self,
         session_id: str,
@@ -2723,6 +2863,7 @@ class UIHub:
                         auto_state_revision=state.auto_state_revision,
                         run_stop=state.run_stop,
                         plan_cancel=state.plan_cancel,
+                        active_generation=self._active_generation_snapshot(session_id),
                     ),
                 )
                 self._append_event_record_locked(state, workflow_event)
@@ -2809,6 +2950,7 @@ class UIHub:
                         auto_state_revision=next_state.auto_state_revision,
                         run_stop=next_state.run_stop,
                         plan_cancel=next_state.plan_cancel,
+                        active_generation=self._active_generation_snapshot(session_id),
                     ),
                 ),
             ]

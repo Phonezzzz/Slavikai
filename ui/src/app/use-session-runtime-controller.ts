@@ -55,6 +55,11 @@ type WorkflowSnapshot = {
   autoState?: AutoState | null;
   modeTransitions: ModeTransitionsContract | null;
   planCancel?: PlanCancelFact | null;
+  // Raw generation facts from the same snapshot, applied through
+  // the transport bridge under its freshness capture. Absent
+  // (older payload) claims nothing.
+  activeGeneration?: unknown;
+  runStop?: unknown;
   // Not a workflow field: the cancel answer refused because the
   // shown plan/task was already replaced (nothing was stopped).
   // The snapshot beside it is the current workflow group.
@@ -131,6 +136,19 @@ const parseProvidedPlanCancel = (payload: unknown): Pick<WorkflowSnapshot, 'plan
   return body.plan_cancel === undefined ? {} : { planCancel: parsePlanCancel(body.plan_cancel) };
 };
 
+// Generation pair from a workflow snapshot payload, provided-only:
+// absent fields claim nothing and must not clear fresher facts.
+const parseProvidedGenerationFacts = (
+  payload: unknown,
+): Pick<WorkflowSnapshot, 'activeGeneration' | 'runStop'> => {
+  const body = payload as { active_generation?: unknown; run_stop?: unknown };
+  return {
+    ...(body.active_generation === undefined
+      ? {} : { activeGeneration: body.active_generation }),
+    ...(body.run_stop === undefined ? {} : { runStop: body.run_stop }),
+  };
+};
+
 const setSessionModelRemote = async (
   sessionId: string,
   sessionHeader: string,
@@ -179,6 +197,7 @@ const setSessionModeRemote = async (
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
     ...parseProvidedPlanCancel(payload),
+    ...parseProvidedGenerationFacts(payload),
     modeTransitions: parseModeTransitions(
       (payload as { mode_transitions?: unknown }).mode_transitions,
     ),
@@ -208,6 +227,7 @@ const draftPlanRemote = async (
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
     ...parseProvidedPlanCancel(payload),
+    ...parseProvidedGenerationFacts(payload),
     modeTransitions: parseModeTransitions(
       (payload as { mode_transitions?: unknown }).mode_transitions,
     ),
@@ -237,6 +257,7 @@ const approvePlanRemote = async (
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
     ...parseProvidedPlanCancel(payload),
+    ...parseProvidedGenerationFacts(payload),
     modeTransitions: parseModeTransitions(
       (payload as { mode_transitions?: unknown }).mode_transitions,
     ),
@@ -271,6 +292,7 @@ const executePlanRemote = async (
     activeTask: parseTaskExecution((payload as { active_task?: unknown }).active_task),
     ...parseProvidedAutoState(payload),
     ...parseProvidedPlanCancel(payload),
+    ...parseProvidedGenerationFacts(payload),
     modeTransitions: parseModeTransitions(
       (payload as { mode_transitions?: unknown }).mode_transitions,
     ),
@@ -329,6 +351,7 @@ const cancelPlanRemote = async (
     activeTask: parseTaskExecution(body.active_task),
     ...parseProvidedAutoState(payload),
     ...parseProvidedPlanCancel(payload),
+    ...parseProvidedGenerationFacts(payload),
     modeTransitions: parseModeTransitions(body.mode_transitions),
     ...(mismatch ? { planCancelMismatch: true } : {}),
   };
@@ -673,6 +696,7 @@ export function useSessionRuntimeController({
     generation: number,
   ): Promise<SelectedModel | null> => {
     const workflowVersion = workflowVersionRef.current;
+    const generationCapture = transportRef.current?.captureGenerationSnapshot();
     const [sessionResponse, outputResponse, filesResponse] =
       await Promise.all([
         fetch(`/ui/api/sessions/${encodeURIComponent(sessionId)}`, {
@@ -727,6 +751,12 @@ export function useSessionRuntimeController({
       outputContent: parseSessionOutput((outputPayload as { output?: unknown }).output).content,
       files: parseSessionFiles((filesPayload as { files?: unknown }).files),
       artifacts: parseSessionArtifacts((session as { artifacts?: unknown } | undefined)?.artifacts),
+      generationFacts: {
+        activeGeneration: (session as { active_generation?: unknown } | undefined)
+          ?.active_generation,
+        runStop: (session as { run_stop?: unknown } | undefined)?.run_stop,
+      },
+      generationCapture,
     });
     if (securityRequestRef.current === securityRequest) setSessionSecuritySummary(securitySummary);
     setWorkspaceRoot(
@@ -757,6 +787,7 @@ export function useSessionRuntimeController({
     selectedModel: SelectedModel | null;
   }> => {
     const workflowVersion = workflowVersionRef.current;
+    const generationCapture = transportRef.current?.captureGenerationSnapshot();
     const response = await fetch('/ui/api/sessions', {
       method: 'POST',
     });
@@ -797,6 +828,12 @@ export function useSessionRuntimeController({
       outputContent: parseSessionOutput((session as { output?: unknown } | undefined)?.output).content,
       files: parseSessionFiles((session as { files?: unknown } | undefined)?.files),
       artifacts: parseSessionArtifacts((session as { artifacts?: unknown } | undefined)?.artifacts),
+      generationFacts: {
+        activeGeneration: (session as { active_generation?: unknown } | undefined)
+          ?.active_generation,
+        runStop: (session as { run_stop?: unknown } | undefined)?.run_stop,
+      },
+      generationCapture,
     });
     const sessionModel = parseSelectedModel(session?.selected_model);
     setWorkspaceRoot(
@@ -1122,6 +1159,7 @@ export function useSessionRuntimeController({
     if (!selectedConversation || cancelRequestRef.current
         || (!cancellation && (workflowRequestRef.current || decisionRequestRef.current))) return;
     const generation = reconcileGuardRef.current.snapshot();
+    const generationCapture = transportRef.current?.captureGenerationSnapshot();
     initialStateAbortRef.current?.abort();
     const token = Symbol('workflow-request');
     const version = workflowVersionRef.current;
@@ -1142,6 +1180,12 @@ export function useSessionRuntimeController({
       if (!current()) return;
       if (canApplyWorkflow(updated, version)) {
         applyWorkflowSnapshot(updated);
+        if (generationCapture) {
+          transportRef.current?.applyGenerationSnapshot(
+            { activeGeneration: updated.activeGeneration, runStop: updated.runStop },
+            generationCapture,
+          );
+        }
         if (updated.planCancelMismatch) {
           // The shown plan was already replaced and nothing was
           // stopped; the applied group is the current plan, so a
@@ -1209,6 +1253,7 @@ export function useSessionRuntimeController({
       return;
     }
     const generation = reconcileGuardRef.current.snapshot();
+    const generationCapture = transportRef.current?.captureGenerationSnapshot();
     const decisionId = pendingDecision.id;
     const token = Symbol('decision-request');
     const version = workflowVersionRef.current;
@@ -1250,7 +1295,16 @@ export function useSessionRuntimeController({
       if ('decision' in body) snapshot.decision = parseUiDecision(body.decision);
       // Результат действия принадлежит текущему запросу; SSE может опережать только его workflow.
       transportRef.current?.applySessionPayload(payload, { applyDisplay: false, applyRuntime: false });
-      if (canApplyWorkflow(snapshot, version)) applyRuntimePayload(payload);
+      if (canApplyWorkflow(snapshot, version)) {
+        applyRuntimePayload(payload);
+        if (generationCapture) {
+          const facts = parseProvidedGenerationFacts(payload);
+          transportRef.current?.applyGenerationSnapshot(
+            { activeGeneration: facts.activeGeneration, runStop: facts.runStop },
+            generationCapture,
+          );
+        }
+      }
       const resumedWorkspaceRoot = parseDecisionResumeWorkspaceRoot(
         (payload as { resume?: unknown }).resume,
       );
@@ -1286,6 +1340,7 @@ export function useSessionRuntimeController({
       }
       resyncFetchInFlightRef.current = true;
       const workflowVersion = workflowVersionRef.current;
+      const generationCapture = transportRef.current?.captureGenerationSnapshot();
       try {
         const stateResponse = await fetch('/ui/api/state', {
           signal: controller.signal,
@@ -1305,7 +1360,21 @@ export function useSessionRuntimeController({
           mode_transitions?: unknown;
           pending_decision?: unknown;
           plan_cancel?: unknown;
+          active_generation?: unknown;
+          run_stop?: unknown;
         };
+        // Initial/select frame: the state snapshot's generation
+        // pair applies here too, under the transport freshness
+        // capture, whichever of session load / state lands first.
+        if (generationCapture) {
+          transportRef.current?.applyGenerationSnapshot(
+            {
+              activeGeneration: snapshot.active_generation,
+              runStop: snapshot.run_stop,
+            },
+            generationCapture,
+          );
+        }
         // Per-field freshness on top of the abort above: a field a
         // fresher workflow/decision/load observation already
         // claimed keeps that value; the rest still restores.

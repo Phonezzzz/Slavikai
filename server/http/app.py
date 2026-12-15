@@ -528,7 +528,14 @@ def create_app(
     app["bridge_effect_store"] = bridge_effect_store or BridgeEffectStore(
         api.PROJECT_ROOT / ".run" / "bridge_effects.db"
     )
-    app["chat_cancellation_registry"] = ChatCancellationRegistry()
+    # One lock for the generation registry and the UI hub, plus the
+    # registry's synchronous peek as the hub's snapshot provider:
+    # every snapshot (initial/select session, state/status, SSE
+    # initial/workflow) then reads active_generation and run_stop
+    # in one locked section, with no generation change in between.
+    generation_snapshot_lock = asyncio.Lock()
+    chat_cancellation_registry = ChatCancellationRegistry(lock=generation_snapshot_lock)
+    app["chat_cancellation_registry"] = chat_cancellation_registry
     app["run_stop_caller"] = _build_run_stop_caller(app)
     app["desktop_health_reader"] = _build_desktop_health_reader(app)
     app["plan_cancellation_registry"] = PlanCancellationRegistry()
@@ -565,6 +572,8 @@ def create_app(
         legacy_principal_id=owner_principal_id,
         legacy_principal_aliases=_legacy_owner_principal_aliases(),
         on_session_pruned=_on_session_pruned,
+        lock=generation_snapshot_lock,
+        active_generation_provider=chat_cancellation_registry.snapshot_now,
     )
 
     async def _load_session_model(session_id: str) -> ModelConfig | None:

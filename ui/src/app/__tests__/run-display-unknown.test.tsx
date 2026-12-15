@@ -582,6 +582,86 @@ describe('unconfirmed host stop display (E06)', () => {
     vi.unstubAllGlobals();
   });
 
+  it('initial workflow snapshot restores generation and STOP together', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    // First frame after (re)connect: the initial session.workflow
+    // snapshot carries both facts; the tab adopts the live
+    // cancelling generation and shows its unconfirmed STOP.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null,
+      active_generation: { stream_id: 's1', cancelling: true },
+      run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: true });
+    expect(hook.result.current.generationActive).toBe(true);
+    expect(hook.result.current.generationCancelling).toBe(true);
+    // Server-side cancelling can be joined/repeated (idempotent).
+    expect(hook.result.current.canCancelGeneration).toBe(true);
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // A snapshot built before the cancel must not downgrade the
+    // cancelling flag of the same generation.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null,
+      active_generation: { stream_id: 's1', cancelling: false },
+      run_stop: { ...unconfirmedRunStop, stream_id: 's1' },
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: true });
+    // Explicit null + settled fact: both clear together.
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, active_generation: null,
+      run_stop: { ...settledRunStop, stream_id: 's1' },
+    });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('loaded conversation snapshot applies the pair, stale capture does not', () => {
+    const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
+    const { hook, emitEvent } = connectTransport(fetchMock);
+    const bridge = hook.result.current.bridge;
+    // Session select/load: facts captured at fetch start land with
+    // the loaded conversation.
+    const capture = bridge.captureGenerationSnapshot();
+    act(() => {
+      bridge.applyLoadedConversation({
+        chatMessages: [], outputContent: null, files: [], artifacts: [],
+        generationFacts: {
+          activeGeneration: { stream_id: 's1', cancelling: false },
+          runStop: { ...unconfirmedRunStop, stream_id: 's1' },
+        },
+        generationCapture: capture,
+      });
+    });
+    expect(hook.result.current.activeGeneration)
+      .toEqual({ streamId: 's1', cancelling: false });
+    expect(hook.result.current.hostStopWarning).toBe(UNCONFIRMED_HOST_STOP_MESSAGE);
+    // A capture taken before fresher evidence (the settled fact
+    // below) must not resurrect the warning or the generation.
+    const staleCapture = bridge.captureGenerationSnapshot();
+    emitEvent('session.workflow', {
+      session_id: 'C', mode: 'ask', active_plan: null, active_task: null,
+      auto_state: null, active_generation: null,
+      run_stop: { ...settledRunStop, stream_id: 's1' },
+    });
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    act(() => {
+      bridge.applyGenerationSnapshot({
+        activeGeneration: { stream_id: 's1', cancelling: false },
+        runStop: { ...unconfirmedRunStop, stream_id: 's1' },
+      }, staleCapture);
+    });
+    expect(hook.result.current.activeGeneration).toBeNull();
+    expect(hook.result.current.hostStopWarning).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
   it('settled workflow fact alone shows no warning', () => {
     const fetchMock = vi.fn(() => Promise.reject(new Error('no fetch expected')));
     const { hook, onStatusMessage, emitEvent } = connectTransport(fetchMock);

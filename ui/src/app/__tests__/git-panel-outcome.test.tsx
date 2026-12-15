@@ -61,6 +61,10 @@ const gitDecision: UiDecision = {
 
 const renderRepositoryActions = () => {
   const transport: SessionTransportBridge = {
+    captureGenerationSnapshot: vi.fn(() => ({
+      hostStopVersion: 0, lastSeenStreamId: null, conversationEpoch: 0,
+    })),
+    applyGenerationSnapshot: vi.fn(),
     applyLoadedConversation: vi.fn(),
     applySessionPayload: vi.fn(() => ({ lane: 'chat' as const })),
     clearConversationState: vi.fn(),

@@ -2369,11 +2369,14 @@ def test_ui_events_stream_replay_live_race_delivers_event_once() -> None:
                     "payload": {"session_id": session_id, "phase": "anchor"},
                 },
             )
-            original_get_events_since = hub.get_events_since
+            original_subscribe = hub.subscribe_with_initial_snapshot
 
-            async def racing_get_events_since(sid, *, last_event_id):
-                # Published after subscribe, before the replay read: the
-                # event lands in both the replay and the live queue.
+            async def racing_subscribe(sid, *, last_event_id):
+                # Subscribe+replay+snapshot are one locked section, so
+                # an event published right after it is live-only: it
+                # postdates the snapshot and is delivered exactly
+                # once, after it -- never in both replay and queue.
+                result = await original_subscribe(sid, last_event_id=last_event_id)
                 await hub.publish(
                     sid,
                     {
@@ -2382,9 +2385,9 @@ def test_ui_events_stream_replay_live_race_delivers_event_once() -> None:
                         "payload": {"session_id": sid, "phase": "raced"},
                     },
                 )
-                return await original_get_events_since(sid, last_event_id=last_event_id)
+                return result
 
-            hub.get_events_since = racing_get_events_since  # type: ignore[method-assign]
+            hub.subscribe_with_initial_snapshot = racing_subscribe  # type: ignore[method-assign]
             stream_resp = await client.get(
                 f"/ui/api/chat/events/{session_id}",
                 headers={"Last-Event-ID": "anchor-1"},
@@ -2400,7 +2403,7 @@ def test_ui_events_stream_replay_live_race_delivers_event_once() -> None:
             ]
             assert len(raced) == 1
             types = [event.get("type") for event in events]
-            assert types[:3] == ["agent.activity", "status", "session.workflow"]
+            assert types[:3] == ["status", "session.workflow", "agent.activity"]
             stream_resp.close()
         finally:
             await client.close()

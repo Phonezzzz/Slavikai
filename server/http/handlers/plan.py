@@ -247,7 +247,9 @@ async def handle_ui_plan_draft(request: web.Request) -> web.Response:
             "active_plan": _normalize_plan_payload(updated.get("active_plan")),
             "active_task": _normalize_task_payload(updated.get("active_task")),
             "audit_usage": usage,
+            "run_stop": updated.get("run_stop"),
             "plan_cancel": updated.get("plan_cancel"),
+            "active_generation": updated.get("active_generation"),
             "mode_transitions": _mode_transitions_payload(updated),
         }
     )
@@ -324,7 +326,9 @@ async def handle_ui_plan_approve(request: web.Request) -> web.Response:
             "mode": _normalize_mode_value(updated.get("mode"), default="plan"),
             "active_plan": _normalize_plan_payload(updated.get("active_plan")),
             "active_task": _normalize_task_payload(updated.get("active_task")),
+            "run_stop": updated.get("run_stop"),
             "plan_cancel": updated.get("plan_cancel"),
+            "active_generation": updated.get("active_generation"),
             "mode_transitions": _mode_transitions_payload(updated),
         }
     )
@@ -447,6 +451,10 @@ async def handle_ui_plan_edit(request: web.Request) -> web.Response:
             "mode": _normalize_mode_value(committed.get("mode"), default="plan"),
             "active_plan": _normalize_plan_payload(committed.get("active_plan")),
             "active_task": _normalize_task_payload(committed.get("active_task")),
+            "run_stop": committed.get("run_stop"),
+            "plan_cancel": committed.get("plan_cancel"),
+            "active_generation": committed.get("active_generation"),
+            "mode_transitions": _mode_transitions_payload(committed),
         }
     )
     response.headers[UI_SESSION_HEADER] = session_id
@@ -666,6 +674,9 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             "mode": mode,
             "active_plan": plan,
             "active_task": active_task,
+            "run_stop": workflow.get("run_stop"),
+            "plan_cancel": workflow.get("plan_cancel"),
+            "active_generation": workflow.get("active_generation"),
             "mode_transitions": transition_contract,
         }
         await idempotency_store.complete(
@@ -849,7 +860,9 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         "mode": _normalize_mode_value(updated_workflow.get("mode"), default="act"),
         "active_plan": _normalize_plan_payload(updated_workflow.get("active_plan")),
         "active_task": _normalize_task_payload(updated_workflow.get("active_task")),
+        "run_stop": updated_workflow.get("run_stop"),
         "plan_cancel": updated_workflow.get("plan_cancel"),
+        "active_generation": updated_workflow.get("active_generation"),
         "mode_transitions": _mode_transitions_payload(updated_workflow),
     }
     await idempotency_store.complete(
@@ -916,7 +929,9 @@ def _plan_cancel_response(
         "mode": _normalize_mode_value(workflow.get("mode"), default="ask"),
         "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
         "active_task": _normalize_task_payload(workflow.get("active_task")),
+        "run_stop": workflow.get("run_stop"),
         "plan_cancel": workflow.get("plan_cancel"),
+        "active_generation": workflow.get("active_generation"),
         "mode_transitions": _mode_transitions_payload(workflow),
     }
     if reason_code is not None:

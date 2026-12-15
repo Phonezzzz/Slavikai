@@ -57,7 +57,21 @@ async def _handle_ui_events_stream(
         else None
     )
     try:
-        queue = await hub.subscribe(session_id)
+        # Subscribe, replay slice and the initial status/workflow
+        # snapshot (active_generation + run_stop included) are one
+        # locked section in the hub: replayed events predate the
+        # snapshot, live-queued events postdate it, and no event
+        # can land in both or slip between snapshot and queue.
+        (
+            queue,
+            replay_events,
+            stale_last_event_id,
+            initial_status_event,
+            initial_workflow_event,
+        ) = await hub.subscribe_with_initial_snapshot(
+            session_id,
+            last_event_id=last_event_id,
+        )
     except KeyError:
         return error_response(
             status=404,
@@ -79,13 +93,7 @@ async def _handle_ui_events_stream(
     await response.prepare(request)
     # Replay before the fresh snapshots: buffered events predate the
     # snapshot, so writing the snapshot first would let stale replayed
-    # status/workflow overwrite it. Events published between subscribe and
-    # the replay read land in both the replay and the live queue; their ids
-    # are remembered so the live loop does not deliver them twice.
-    replay_events, stale_last_event_id = await hub.get_events_since(
-        session_id,
-        last_event_id=last_event_id,
-    )
+    # status/workflow overwrite it.
     replayed_event_ids: set[str] = set()
     for replay_event in replay_events:
         replay_id = replay_event.get("id")
@@ -100,10 +108,8 @@ async def _handle_ui_events_stream(
             resync_only=True,
         )
         await response.write(_encode_sse_event(resync_event))
-    initial_status_event = await hub.get_session_status_event(session_id)
     if _event_matches_lane(initial_status_event, lane):
         await response.write(_encode_sse_event(initial_status_event))
-    initial_workflow_event = await hub.get_session_workflow_event(session_id)
     if _event_matches_lane(initial_workflow_event, lane):
         await response.write(_encode_sse_event(initial_workflow_event))
 

@@ -36,6 +36,7 @@ from server.http_api import (
     _decision_is_pending_blocking,
     _decision_workflow_context,
     _model_not_selected_response,
+    _normalize_auto_state,
     _normalize_mode_value,
     _normalize_plan_payload,
     _normalize_task_payload,
@@ -280,6 +281,10 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                             "active_task": _normalize_task_payload(
                                 current_workflow.get("active_task")
                             ),
+                            "auto_state": _normalize_auto_state(current_workflow.get("auto_state")),
+                            "run_stop": current_workflow.get("run_stop"),
+                            "plan_cancel": current_workflow.get("plan_cancel"),
+                            "active_generation": current_workflow.get("active_generation"),
                         },
                     )
                     response.headers[UI_SESSION_HEADER] = session_id
@@ -383,6 +388,10 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                         "mode": _normalize_mode_value(current_workflow.get("mode"), default="ask"),
                         "active_plan": _normalize_plan_payload(current_workflow.get("active_plan")),
                         "active_task": _normalize_task_payload(current_workflow.get("active_task")),
+                        "auto_state": _normalize_auto_state(current_workflow.get("auto_state")),
+                        "run_stop": current_workflow.get("run_stop"),
+                        "plan_cancel": current_workflow.get("plan_cancel"),
+                        "active_generation": current_workflow.get("active_generation"),
                     },
                 )
                 response.headers[UI_SESSION_HEADER] = session_id
@@ -499,6 +508,10 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                         "mode": _normalize_mode_value(current_workflow.get("mode"), default="ask"),
                         "active_plan": _normalize_plan_payload(current_workflow.get("active_plan")),
                         "active_task": _normalize_task_payload(current_workflow.get("active_task")),
+                        "auto_state": _normalize_auto_state(current_workflow.get("auto_state")),
+                        "run_stop": current_workflow.get("run_stop"),
+                        "plan_cancel": current_workflow.get("plan_cancel"),
+                        "active_generation": current_workflow.get("active_generation"),
                     }
                 )
                 response.headers[UI_SESSION_HEADER] = session_id
@@ -541,6 +554,10 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                     "mode": _normalize_mode_value(current_workflow.get("mode"), default="ask"),
                     "active_plan": _normalize_plan_payload(current_workflow.get("active_plan")),
                     "active_task": _normalize_task_payload(current_workflow.get("active_task")),
+                    "auto_state": _normalize_auto_state(current_workflow.get("auto_state")),
+                    "run_stop": current_workflow.get("run_stop"),
+                    "plan_cancel": current_workflow.get("plan_cancel"),
+                    "active_generation": current_workflow.get("active_generation"),
                 },
             )
             response.headers[UI_SESSION_HEADER] = session_id

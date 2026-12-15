@@ -3,13 +3,26 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, TypedDict
 
 from shared.tool_capture import ToolCaptureContext
 from shared.workspace_binding import WorkspaceBinding, WorkspaceFileBudget
 
 JSONPrimitive = str | bytes | int | float | bool | None
 JSONValue = JSONPrimitive | Sequence["JSONValue"] | Mapping[str, "JSONValue"]
+
+
+class ActiveGenerationSnapshot(TypedDict):
+    """Typed live-generation fact carried by UI snapshots.
+
+    ``cancelling`` is the generation token state at snapshot time:
+    a cancel was requested but the generation has not finished.
+    Absence of the field in a payload claims nothing; an explicit
+    ``None`` beside it is the server saying no generation is live.
+    """
+
+    stream_id: str
+    cancelling: bool
 
 
 class ToolResultStatus(StrEnum):

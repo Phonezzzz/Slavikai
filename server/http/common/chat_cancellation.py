@@ -5,6 +5,7 @@ import threading
 from dataclasses import dataclass, field
 
 from llm.cancellation import cancel_generation
+from shared.models import ActiveGenerationSnapshot
 
 
 class GenerationRunBinding:
@@ -68,7 +69,7 @@ class ChatCancellationMismatch:
     stopping a generation the user never saw.
     """
 
-    active_generation: dict[str, object] | None
+    active_generation: ActiveGenerationSnapshot | None
 
 
 class ChatGenerationAlreadyActive(RuntimeError):
@@ -87,10 +88,16 @@ _MAX_RETAINED_CANCELLED = 128
 class ChatCancellationRegistry:
     """Хранит ровно одну активную генерацию на UI-сессию."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, lock: asyncio.Lock | None = None) -> None:
         self._active: dict[str, ActiveChatGeneration] = {}
         self._cancelled: dict[str, ActiveChatGeneration] = {}
-        self._lock = asyncio.Lock()
+        # The app wires one lock shared with UIHub: generation
+        # mutations (start/finish/cancel-token) and workflow
+        # mutations (run_stop claim/record) then exclude snapshot
+        # reads of either store, so a snapshot pairing
+        # active_generation with run_stop is one consistent cut,
+        # never facts from two different generations.
+        self._lock = lock if lock is not None else asyncio.Lock()
 
     async def start(self, *, session_id: str, stream_id: str) -> ActiveChatGeneration:
         generation = ActiveChatGeneration(
@@ -153,7 +160,7 @@ class ChatCancellationRegistry:
                     active_generation={
                         "stream_id": generation.stream_id,
                         "cancelling": generation.token.is_set(),
-                    }
+                    },
                 )
             generation.token.set()
             self._cancelled[session_id] = generation
@@ -165,24 +172,28 @@ class ChatCancellationRegistry:
             close_errors=tuple(close_errors),
         )
 
-    async def snapshot(self, session_id: str) -> dict[str, object] | None:
-        """Typed active-generation fact for resync snapshots.
+    def snapshot_now(self, session_id: str) -> ActiveGenerationSnapshot | None:
+        """Synchronous active-generation fact; caller holds the lock.
 
-        ``{"stream_id": ..., "cancelling": bool}`` while a generation
-        is live, else None. Read under the registry lock together
-        with the ``finished`` check, so a generation that already
-        settled is never reported as active; ``cancelling`` is the
-        token state at snapshot time (a cancel was requested but the
-        generation has not finished yet).
+        UIHub calls this while holding the shared hub/registry lock
+        and building the rest of the snapshot, so the generation
+        fact and the workflow facts (run_stop included) are read in
+        one locked section. A generation that already settled is
+        never reported as active; ``cancelling`` is the token state
+        at snapshot time.
         """
+        generation = self._active.get(session_id)
+        if generation is None or generation.finished.is_set():
+            return None
+        return {
+            "stream_id": generation.stream_id,
+            "cancelling": generation.token.is_set(),
+        }
+
+    async def snapshot(self, session_id: str) -> ActiveGenerationSnapshot | None:
+        """Typed active-generation fact for resync snapshots."""
         async with self._lock:
-            generation = self._active.get(session_id)
-            if generation is None or generation.finished.is_set():
-                return None
-            return {
-                "stream_id": generation.stream_id,
-                "cancelling": generation.token.is_set(),
-            }
+            return self.snapshot_now(session_id)
 
     async def is_active(self, session_id: str) -> bool:
         async with self._lock:
