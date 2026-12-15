@@ -412,10 +412,13 @@ contenteditable-корни (strict — все непустые, иначе — �
 через `wait_for_function` с driver timeout вместо голого `evaluate`: зависший main
 thread запрещает observation за ограниченное время, а не вешает executor; verify —
 до и после чтения по актуальному набору фреймов; пустой список фреймов — отказ;
-упавший restore запрещает результат, а не оставляет маску в форме пользователя.
-Strict-masking запрещает observation при зарегистрированном closed shadow root
-(init-скрипт контекста оборачивает `attachShadow` до скриптов страницы, запечатанный
-count-accessor): поля внутри недостижимы, отсутствие секретов не подтвердить.
+упавший или короткий restore (restored < masked по фрейму: поле/узлы
+contenteditable заменены страницей во время чтения и оригинал в актуальном документе
+не подтверждён) запрещает результат, а не оставляет маску в форме с потерянным
+оригиналом. Strict-masking запрещает observation при зарегистрированном closed
+shadow root (init-скрипт контекста оборачивает `attachShadow` до скриптов страницы,
+WeakRef-реестр с запечатанным count-accessor — удалённые компоненты не удерживаются):
+поля внутри недостижимы, отсутствие секретов не подтвердить.
 Честный остаток (не закрыт, partial): generation target seam; declarative closed
 shadow (`<template shadowrootmode>`) и `attachShadow` другого realm обходят реестр
 (текущие Playwright aria_snapshot/inner_text closed roots не пробивают — проверено

@@ -130,8 +130,12 @@ _DOCUMENT_TOKEN_PROPERTY = "__slavikai_document_token__"
 # (``el.shadowRoot`` is null, exactly like no shadow root), so masking
 # cannot reach fields inside it and verify cannot confirm their
 # absence. The init script therefore wraps ``attachShadow`` before
-# any page script runs and records closed-root hosts in a closure
-# the page cannot mutate; only a sealed count accessor is exposed.
+# any page script runs and records closed-root hosts as WeakRefs in
+# a closure the page cannot mutate; only a sealed count accessor is
+# exposed. WeakRefs (pruned on attach and on count) so tracking
+# never retains a removed component or its shadow subtree on a
+# long-lived page, including non-strict observations that never
+# call the accessor.
 # Strict masking withholds the observation when the count is
 # non-zero (or the accessor is missing: absence unconfirmed).
 # Honest limits: declarative shadow DOM
@@ -150,17 +154,21 @@ _DOCUMENT_ORIGIN_INIT_SCRIPT = (
     f'"{_DOCUMENT_TOKEN_PROPERTY}", '
     "{ value: String(performance.timeOrigin) + ':' + Math.random() + ':' + Math.random(), "
     "configurable: false, writable: false, enumerable: false }); } catch (e) {} "
-    "try { const closedHosts = new Set(); "
+    "try { const closedHosts = []; "
+    "const pruneClosedHosts = () => { let connected = 0; "
+    "for (let i = closedHosts.length - 1; i >= 0; i--) { "
+    "const host = closedHosts[i].deref(); "
+    "if (!host || !host.isConnected) closedHosts.splice(i, 1); "
+    "else connected += 1; } return connected; }; "
     "const attachShadow = Element.prototype.attachShadow; "
     "Element.prototype.attachShadow = function(init) { "
     "const root = attachShadow.call(this, init); "
-    "if (init && init.mode === 'closed') closedHosts.add(this); "
+    "if (init && init.mode === 'closed') { "
+    "pruneClosedHosts(); closedHosts.push(new WeakRef(this)); } "
     "return root; }; "
     "Object.defineProperty(window, "
     f'"{_CLOSED_SHADOW_COUNT_PROPERTY}", '
-    "{ value: () => { for (const host of [...closedHosts]) "
-    "if (!host.isConnected) closedHosts.delete(host); "
-    "return closedHosts.size; }, "
+    "{ value: pruneClosedHosts, "
     "configurable: false, writable: false, enumerable: false }); "
     "} catch (e) {}"
 )
@@ -233,12 +241,23 @@ _MASK_SENSITIVE_JS = """(mask) => {
   visit(document);
   return {count: masked};
 }"""
+# Restore считается только когда оригинал подтверждённо вернулся в
+# актуальное содержимое документа: stash удаляется после проверки.
+# Если страница/редактор заменили узлы во время чтения
+# (replaceChildren новым узлом с маской), сохранённые текстовые
+# узлы отсоединены — запись в них оригинал в форму не возвращает и
+# restored не считается; stash остаётся. То же для input/textarea:
+# присвоение value может молча не сработать (getter-only), поэтому
+# значение перечитывается. Элемент, целиком заменённый/удалённый во
+# время чтения, restore-скрипт вообще не видит — это ловит Python
+# сравнением restored >= masked по каждому фрейму.
 _RESTORE_SENSITIVE_JS = """() => {
   let restored = 0;
   const visit = (root) => {
     for (const el of root.querySelectorAll('input, textarea')) {
       if (el.__slavikaiMasked === undefined) continue;
       el.value = el.__slavikaiMasked;
+      if (el.value !== el.__slavikaiMasked) continue;
       delete el.__slavikaiMasked;
       restored += 1;
     }
@@ -246,9 +265,17 @@ _RESTORE_SENSITIVE_JS = """() => {
     // во время чтения, а stash обязан восстановиться.
     for (const el of root.querySelectorAll('*')) {
       if (el.__slavikaiMaskedContent !== undefined) {
-        for (const [textNode, data] of el.__slavikaiMaskedContent) textNode.data = data;
-        delete el.__slavikaiMaskedContent;
-        restored += 1;
+        const stash = el.__slavikaiMaskedContent;
+        const attached = stash.every(
+          ([textNode]) => textNode.isConnected && el.contains(textNode)
+        );
+        if (attached) {
+          for (const [textNode, data] of stash) textNode.data = data;
+          if (stash.every(([textNode, data]) => textNode.data === data)) {
+            delete el.__slavikaiMaskedContent;
+            restored += 1;
+          }
+        }
       }
       if (el.shadowRoot) visit(el.shadowRoot);
     }
@@ -920,7 +947,13 @@ class PlaywrightBrowserBackend:
         observation — an explicit refusal, not a fallback — and
         restore is still attempted. A failed restore withholds the
         result too: silently leaving ``[redacted]`` in the user's
-        form (submittable as-is) is worse than refusing. Yields
+        form (submittable as-is) is worse than refusing. Restore is
+        counted per frame against what masking stashed there: a
+        field or contenteditable node replaced/removed by page JS
+        during the read cannot be confirmed restored (the restore
+        script cannot even see a detached stash), so a shortfall
+        withholds the result instead of reporting success while the
+        mask stays in the form and the original is lost. Yields
         ``(masked_count, strict)``.
         """
         strict = mask_all_text_fields or page_id in self._strict_masking_pages
@@ -933,11 +966,14 @@ class PlaywrightBrowserBackend:
             # list means masking would silently cover nothing.
             raise _SafeBrowserError(unconfirmed)
         masked = 0
+        masked_by_frame: dict[int, int] = {}
         seen: list[Frame] = list(frames)
         primary: BaseException | None = None
         try:
             for frame in frames:
-                masked += self._run_masking_js(frame, mask_js, failure=unconfirmed)
+                count = self._run_masking_js(frame, mask_js, failure=unconfirmed)
+                masked_by_frame[id(frame)] = count
+                masked += count
             for frame in frames:
                 if self._run_masking_js(frame, verify_js, failure=unconfirmed):
                     raise _SafeBrowserError(unconfirmed)
@@ -961,9 +997,18 @@ class PlaywrightBrowserBackend:
             restore_failed = False
             for frame in seen:
                 if frame.is_detached():
+                    # Документ ушёл целиком вместе с замаскированными
+                    # полями: восстанавливать нечего, shortfall нет.
                     continue
                 try:
-                    self._run_masking_js(frame, _RESTORE_SENSITIVE_JS, failure=restore_failure)
+                    restored = self._run_masking_js(
+                        frame, _RESTORE_SENSITIVE_JS, failure=restore_failure
+                    )
+                    if restored < masked_by_frame.get(id(frame), 0):
+                        # Часть stash не подтверждена в актуальном
+                        # документе (узлы/поля заменены во время
+                        # чтения): маска могла остаться в форме.
+                        restore_failed = True
                 except _SafeBrowserError:
                     if frame.is_detached():
                         # The document went away mid-restore: nothing

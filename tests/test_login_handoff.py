@@ -170,8 +170,15 @@ class _Frame:
         if script == desktop_browser_tool._RESTORE_SENSITIVE_JS:
             self._maybe_fail("restore")
             restored = 0
+            shortfall = self.fail_on == "restore_shortfall"
             for field in self._visible_fields(script):
                 if field.stash is not None:
+                    if shortfall:
+                        # Узлы поля заменены во время чтения: stash не
+                        # подтверждён в документе, restore его не
+                        # считает и не удаляет.
+                        shortfall = False
+                        continue
                     field.value, field.stash = field.stash, None
                     restored += 1
             return _JSHandle({"count": restored})
@@ -980,6 +987,34 @@ def test_masking_driver_timeout_withholds_observation(
     tool.close()
 
 
+def test_restore_shortfall_withholds_observation(tmp_path: Path, playwright: _Playwright) -> None:
+    # Codex P2 #383: поле/узлы заменены страницей во время чтения —
+    # restore не подтвердил оригинал в актуальном документе.
+    # Observation запрещена, а не успешна с маской в форме; stash
+    # сохранён, следующий snapshot восстанавливает оригинал.
+    tool = _tool(tmp_path)
+    opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": LOGIN_URL}))
+    assert opened.ok
+    page = playwright.chromium.contexts[0].pages[0]
+    page.type_credentials()
+    page.frames[0].fail_on = "restore_shortfall"
+
+    snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+
+    assert not snapshot.ok
+    assert "could not be restored" in str(snapshot.error)
+    assert "snapshot" not in snapshot.data
+    assert PASSWORD not in repr(snapshot.data)
+    assert page.fields[1].stash == PASSWORD
+
+    page.frames[0].fail_on = None
+    retry = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+    assert retry.ok
+    assert PASSWORD not in str(retry.data["snapshot"])
+    assert page.fields[1].value == PASSWORD
+    tool.close()
+
+
 def test_init_script_registers_closed_shadow_roots(tmp_path: Path, playwright: _Playwright) -> None:
     # Реестр closed shadow ставится init-скриптом контекста до
     # скриптов страницы; поведение на реальном Chromium — opt-in
@@ -991,6 +1026,10 @@ def test_init_script_registers_closed_shadow_roots(tmp_path: Path, playwright: _
     assert len(scripts) == 1
     assert "attachShadow" in scripts[0]
     assert "__slavikai_closed_shadow_count__" in scripts[0]
+    # Реестр не удерживает удалённые closed hosts сильными ссылками
+    # (Codex P2 #383): только WeakRef.
+    assert "WeakRef" in scripts[0]
+    assert "closedHosts.add" not in scripts[0]
     tool.close()
 
 
@@ -1527,6 +1566,100 @@ def test_real_chromium_masking_timeout_on_busy_page(tmp_path: Path) -> None:
         assert "snapshot" not in snapshot.data
         # mask timeout + restore timeout, с запасом; не неограниченно.
         assert elapsed < 2 * desktop_browser_tool.MASKING_JS_TIMEOUT_MS / 1000 + 5
+    finally:
+        tool.close()
+        server.shutdown()
+
+
+REPLACED_NODES_HTML = """<!doctype html><html><body><h1>Sign in</h1>
+<input id="pw" type="password" value="PW_VALUE">
+<div id="ce" contenteditable="true" autocomplete="one-time-code">CE_OTP_VALUE</div>
+</body></html>
+""".replace("PW_VALUE", PASSWORD).replace("CE_OTP_VALUE", CE_OTP)
+
+
+class _ReplacedNodesHandler(_FormHandler):
+    html = REPLACED_NODES_HTML
+
+
+@pytest.mark.skipif(
+    os.environ.get("SLAVIK_RUN_BROWSER_PERSISTENCE_E2E") != "1",
+    reason="real headless Chromium redaction check is opt-in",
+)
+def test_real_chromium_restore_shortfall_on_replaced_nodes(tmp_path: Path) -> None:
+    # Codex P2 #383, реальный Chromium: страница заменяет input и
+    # дочерние узлы contenteditable между маскировкой и restore
+    # (новые узлы содержат маску, verify проходит). Restore не может
+    # подтвердить оригинал в актуальном документе — observation
+    # запрещена, а не успешна с маской в форме и потерянным
+    # оригиналом.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ReplacedNodesHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/login"
+    tool = _tool(tmp_path)
+    try:
+        opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
+        assert opened.ok, opened.error
+        backend, page_id, page = _backend_and_page(tool)
+        with pytest.raises(ValueError, match="could not be restored"):
+            with backend._masked_fields(page_id, page):
+                page.evaluate(
+                    """() => {
+                      const pw = document.getElementById('pw');
+                      const clone = pw.cloneNode();
+                      clone.value = '[redacted]';
+                      pw.replaceWith(clone);
+                      document.getElementById('ce')
+                        .replaceChildren(document.createTextNode('[redacted]'));
+                    }"""
+                )
+    finally:
+        tool.close()
+        server.shutdown()
+
+
+@pytest.mark.skipif(
+    os.environ.get("SLAVIK_RUN_BROWSER_PERSISTENCE_E2E") != "1",
+    reason="real headless Chromium redaction check is opt-in",
+)
+def test_real_chromium_closed_host_not_retained_by_registry(tmp_path: Path) -> None:
+    # Codex P2 #383: реестр closed shadow держит WeakRef, поэтому
+    # удалённый host собирается GC без вызова count-accessor и без
+    # strict observation (обычные snapshot/read/find accessor не
+    # дёргают). Сильный Set удерживал бы host навсегда.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FormHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/login"
+    tool = _tool(tmp_path)
+    try:
+        opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
+        assert opened.ok, opened.error
+        _backend, _page_id, page = _backend_and_page(tool)
+        page.evaluate(
+            """() => {
+              window.__closedCollected = false;
+              window.__closedRegistry = new FinalizationRegistry(() => {
+                window.__closedCollected = true;
+              });
+              let host = document.createElement('div');
+              host.attachShadow({mode: 'closed'}).innerHTML = '<p>x</p>';
+              document.body.appendChild(host);
+              window.__closedRegistry.register(host);
+              host.remove();
+              host = null;
+            }"""
+        )
+        cdp = page.context.new_cdp_session(page)
+        collected = False
+        for _ in range(20):
+            cdp.send("HeapProfiler.collectGarbage")
+            page.wait_for_timeout(100)
+            if page.evaluate("() => window.__closedCollected"):
+                collected = True
+                break
+        assert collected
     finally:
         tool.close()
         server.shutdown()
