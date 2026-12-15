@@ -8,7 +8,7 @@ from typing import cast
 import pytest
 from aiohttp import web
 
-from server.http.handlers.health import handle_health
+from server.http.handlers.health import _sanitized_build_sha, handle_health
 
 
 class _Request:
@@ -103,15 +103,25 @@ def test_health_unknown_startup_state_is_degraded_not_ok(tmp_path: Path) -> None
     assert payload["checks"]["workspace_execution"] == "unknown"
 
 
-def test_health_build_sha_only_when_hex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_health_never_reports_version_or_build_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unauthenticated surface: no build fingerprint, even when the
+    # deployment stamps SLAVIK_BUILD_SHA. Absent keys, not nulls.
     monkeypatch.setenv("SLAVIK_BUILD_SHA", "7e562dd3c2a4584b92a1c4903fe98dbcf02d4acb")
     _, payload, _ = _health(tmp_path, ui_built=True, startup={"state": "available"})
-    assert payload["build_sha"] == "7e562dd3c2a4584b92a1c4903fe98dbcf02d4acb"
+    assert "version" not in payload
+    assert "build_sha" not in payload
+    assert "7e562dd3" not in json.dumps(payload)
+
+
+def test_sanitized_build_sha_only_when_hex(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The hex filter now guards the owner diagnostics surface.
+    monkeypatch.setenv("SLAVIK_BUILD_SHA", "7e562dd3c2a4584b92a1c4903fe98dbcf02d4acb")
+    assert _sanitized_build_sha() == "7e562dd3c2a4584b92a1c4903fe98dbcf02d4acb"
 
     monkeypatch.setenv("SLAVIK_BUILD_SHA", "not-a-sha; rm -rf /")
-    _, payload, _ = _health(tmp_path, ui_built=True, startup={"state": "available"})
-    assert payload["build_sha"] is None
+    assert _sanitized_build_sha() is None
 
     monkeypatch.delenv("SLAVIK_BUILD_SHA", raising=False)
-    _, payload, _ = _health(tmp_path, ui_built=True, startup={"state": "available"})
-    assert payload["build_sha"] is None
+    assert _sanitized_build_sha() is None

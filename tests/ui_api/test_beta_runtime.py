@@ -11,14 +11,20 @@ from server.embedding_download import EmbeddingDownloadManager
 from .fakes import *
 
 
-def test_health_endpoint_reports_version_and_ui_state() -> None:
+def test_health_endpoint_reports_ui_state_without_version() -> None:
     async def run() -> None:
         client = await _create_client(DummyAgent())
         try:
             response = await client.get("/healthz")
             assert response.status == 200
             payload = await response.json()
-            assert isinstance(payload.get("version"), str)
+            # Unauthenticated: no build fingerprint in the payload and
+            # no runtime versions in the Server header.
+            assert "version" not in payload
+            assert "build_sha" not in payload
+            server_header = response.headers.get("Server", "")
+            assert "Python" not in server_header
+            assert "aiohttp" not in server_header
             assert isinstance(payload.get("ui_built"), bool)
             # Honest readiness: ok only when the UI is built and no
             # configured component is unavailable; liveness stays 200.

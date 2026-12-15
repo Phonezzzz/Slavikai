@@ -86,6 +86,17 @@ _DOTENV_LOAD_ATTEMPTED = False
 logger = logging.getLogger("SlavikAI.HttpAPI")
 
 
+async def _neutral_server_header(_request: web.Request, response: web.StreamResponse) -> None:
+    """Replace aiohttp's default Server header (Python/aiohttp versions).
+
+    The default header fingerprints the runtime stack on every
+    response, including unauthenticated ones; a bare product name
+    carries no version. Registered via on_response_prepare so error
+    responses from the router/middleware are covered too.
+    """
+    response.headers["Server"] = "SlavikAI"
+
+
 def _load_project_dotenv() -> None:
     global _DOTENV_LOAD_ATTEMPTED
     if _DOTENV_LOAD_ATTEMPTED:
@@ -194,6 +205,7 @@ def create_app(
         client_max_size=config_max_bytes,
         middlewares=[api.auth_gate_middleware],
     )
+    app.on_response_prepare.append(_neutral_server_header)
     app["auth_config"] = resolved_auth_config
     chatgpt_plan: ChatGPTPlan | None = None
     if (

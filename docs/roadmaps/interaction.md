@@ -319,8 +319,9 @@ member+index как продуктовое решение в каноне не �
 (принять как есть / ограничить member-index managed pool / запретить index member),
 поведение до решения не меняется; index даёт member workspace-write/git по любому
 каталогу вне home, доступному процессу, кроме private runtime paths. Создание
-сессии по клиентскому id отличимо от отказа (см. выше). `/healthz` публичен и
-отдаёт version/build_sha. Automation
+сессии по клиентскому id отличимо от отказа (см. выше). `/healthz` публичен,
+но version/build_sha больше не отдаёт (только owner diagnostics, см. E08).
+Automation
 lane — один principal на токен (api и admin — разные principal). Static-agent режим
 остаётся отдельной поверхностью. До расширения состава пользователей нужны проверки
 остальных чтений, delegation и metadata: наличие JWT не решает доступ к фактам
@@ -343,9 +344,12 @@ lane — один principal на токен (api и admin — разные princ
 когда UI собран и изолированное workspace-исполнение доступно либо легитимно
 `not_configured`, иначе `degraded` (нет UI, workspace unavailable, нераспознанный
 startup-факт — `unknown`, а не молчаливый ok); `checks` отдаёт состояние компонентов; workspace-компонента — только стартовая квалификация (`workspace_execution.scope=startup` в payload), текущая готовность backend не заявляется и на публичный запрос не перепроверяется;
-наружу — только стабильные коды (enum state, machine-code step/reason_code, hex-only
-`build_sha`), `Cache-Control: no-store`. Claim `deployment.health_readiness` (partial):
-version/build_sha остаются публичными для operator smoke; метрики и log-контракт описаны ниже.
+наружу — только стабильные коды (enum state, machine-code step/reason_code),
+`Cache-Control: no-store`; version/build_sha в публичном payload отсутствуют
+(отпечаток сборки — только owner diagnostics, hex-only `build_sha`), заголовок
+`Server` нейтрален (`SlavikAI`, без версий Python/aiohttp) на всех ответах.
+Claim `deployment.health_readiness` (partial — остаток: legacy UI и shim);
+метрики и log-контракт описаны ниже.
 
 **Второй срез.** Аутентифицированная детальная диагностика `GET /ui/api/diagnostics`:
 только owner с проверенной identity (Cloudflare Access или browser cookie; local bypass —
@@ -354,7 +358,8 @@ member получает 403). Workspace-компонента перепрове�
 повторная квалификация профиля + `check_current` staging pool, single-flight и короткий
 кэш) рядом со стартовым фактом, поэтому потеря backend после старта видна; отсутствующий/
 упавший/таймаутнувший probe — `unknown`, не молчаливый ok. Наружу — только стабильные
-коды, без путей, сообщений, principal id и email; `Cache-Control: no-store`.
+коды, без путей, сообщений, principal id и email; здесь же живут `version` и
+hex-only `build_sha` (публичный `/healthz` их не отдаёт); `Cache-Control: no-store`.
 
 **Третий срез.** Структурированный log-контракт Interaction-поверхностей
 (`server/observability.py`): JSON-lines, стабильные зарегистрированные

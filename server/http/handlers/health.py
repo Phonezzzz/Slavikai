@@ -52,8 +52,13 @@ def _public_workspace_execution(startup: object, *, scope: str = "startup") -> d
     return public
 
 
-def _public_build_sha() -> str | None:
-    """Only a hex commit id is published; arbitrary env text is not."""
+def _sanitized_build_sha() -> str | None:
+    """Only a hex commit id is reported; arbitrary env text is not.
+
+    Diagnostics-only: the unauthenticated /healthz payload carries
+    neither version nor build_sha, so an anonymous caller cannot
+    fingerprint the deployed build.
+    """
     raw = build_sha()
     if raw is not None and _SHA_PATTERN.match(raw):
         return raw
@@ -155,11 +160,12 @@ async def handle_health(request: web.Request) -> web.Response:
     workspace = _public_workspace_execution(request.app.get("workspace_execution_startup"))
     degraded = not ui_built or workspace["state"] in {"unavailable", "unknown"}
     increment_metric("health_observations_total", status="degraded" if degraded else "ok")
+    # No version/build_sha here: this surface is unauthenticated and
+    # must not fingerprint the deployed build. Both fields live on
+    # the owner-only diagnostics surface below.
     response = json_response(
         {
             "status": "degraded" if degraded else "ok",
-            "version": VERSION,
-            "build_sha": _public_build_sha(),
             "ui_built": ui_built,
             "checks": {
                 "ui": "ok" if ui_built else "unavailable",
@@ -199,7 +205,7 @@ async def handle_ui_diagnostics(request: web.Request) -> web.Response:
         {
             "status": "degraded" if degraded else "ok",
             "version": VERSION,
-            "build_sha": _public_build_sha(),
+            "build_sha": _sanitized_build_sha(),
             "ui_built": ui_built,
             "checks": {
                 "ui": "ok" if ui_built else "unavailable",

@@ -39,8 +39,9 @@ def main() -> int:
         print("ERROR: beta smoke check received an incomplete response", file=sys.stderr)
         return 1
     print(
-        f"OK: SlavikAI {health.get('version', 'unknown')} is healthy at {base_url}; "
-        "the Bearer automation models endpoint is authenticated and ready."
+        f"OK: SlavikAI is healthy at {base_url} (status=ok; /healthz "
+        "deliberately reports no version); the authenticated models "
+        "endpoint is ready."
     )
     return 0
 

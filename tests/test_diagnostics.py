@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import cast
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -18,6 +19,7 @@ from server.http.common.request_identity import (
 )
 from server.http.handlers.health import handle_ui_diagnostics
 from server.ui_session_storage import InMemoryUISessionStorage
+from server.version import VERSION
 
 TEST_API_TOKEN = "diagnostics-test-token"  # noqa: S105 - test fixture
 
@@ -113,6 +115,9 @@ def test_diagnostics_owner_current_available(tmp_path: Path) -> None:
         "current": {"state": "available", "scope": "current"},
     }
     assert payload["auth"] == {"role": "owner", "method": "cookie"}
+    # Build identity lives here, behind verified owner identity -
+    # the unauthenticated /healthz payload carries neither field.
+    assert payload["version"] == VERSION
     assert cache == "no-store"
     # No principal id or email leaves the process.
     assert "principal_secret_id" not in json.dumps(payload)
@@ -344,3 +349,24 @@ def test_diagnostics_probe_unknown_timeout_passthrough(tmp_path: Path) -> None:
     assert current["state"] == "unknown"
     assert current["reason_code"] == "probe_timeout"
     assert payload["status"] == "degraded"
+
+
+def test_diagnostics_build_sha_only_when_hex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SLAVIK_BUILD_SHA", "7e562dd3c2a4584b92a1c4903fe98dbcf02d4acb")
+    status, payload, _ = _diagnostics(
+        tmp_path,
+        identity=_identity("owner", "cookie"),
+        probe=lambda: {"state": "available"},
+    )
+    assert status == 200
+    assert payload["build_sha"] == "7e562dd3c2a4584b92a1c4903fe98dbcf02d4acb"
+
+    monkeypatch.setenv("SLAVIK_BUILD_SHA", "not-a-sha; rm -rf /")
+    _, payload, _ = _diagnostics(
+        tmp_path,
+        identity=_identity("owner", "cookie"),
+        probe=lambda: {"state": "available"},
+    )
+    assert payload["build_sha"] is None
