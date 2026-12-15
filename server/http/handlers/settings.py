@@ -25,8 +25,6 @@ from server.http.common.auth import (
 )
 from server.http.common.key_delegation import (
     KeyAccessContext,
-    ProviderKeyDelegation,
-    ProviderKeyDelegationRequired,
 )
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
@@ -738,29 +736,24 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
         agent_provider = cast(ScopedAgentProvider[api.AgentProtocol], request.app["agent_provider"])
 
         def _apply_embeddings(agent: api.AgentProtocol, scope: AgentScope) -> None:
-            # Resolve the embeddings key for this agent's principal
-            # only; a member agent without an embeddings delegation
-            # gets no key (use then fails explicitly), never the
-            # owner's key broadcast from an owner settings change.
-            embeddings_api_key: str | None = None
-            if next_embeddings_settings.provider == "openai":
-                delegations_raw = request.app.get("provider_key_delegations", ())
-                try:
-                    embeddings_api_key = api._resolve_provider_api_key(
-                        "openai",
-                        access=KeyAccessContext(
-                            principal_id=scope.principal_id,
-                            owner_principal_id=_owner_principal_id(request.app["auth_config"]),
-                            delegations=tuple(
-                                grant
-                                for grant in delegations_raw
-                                if isinstance(grant, ProviderKeyDelegation)
-                            ),
-                        ),
-                        purpose="embeddings",
-                    )
-                except ProviderKeyDelegationRequired:
-                    embeddings_api_key = None
+            # Bounded handle for this agent's principal only: a member
+            # agent without an embeddings delegation gets a handle
+            # whose use fails explicitly, never the owner's raw key
+            # broadcast from an owner settings change; expiry and
+            # revocation stop the existing Agent at the next request.
+            embeddings_key_handle = (
+                api._provider_key_handle(
+                    "openai",
+                    access=KeyAccessContext(
+                        principal_id=scope.principal_id,
+                        owner_principal_id=_owner_principal_id(request.app["auth_config"]),
+                        delegations=lambda: request.app.get("provider_key_delegations", ()),
+                    ),
+                    purpose="embeddings",
+                )
+                if next_embeddings_settings.provider == "openai"
+                else None
+            )
             embeddings_model_for_agent = (
                 next_embeddings_settings.local_model
                 if next_embeddings_settings.provider == "local"
@@ -773,7 +766,7 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
                     provider=next_embeddings_settings.provider,
                     local_model=next_embeddings_settings.local_model,
                     openai_model=next_embeddings_settings.openai_model,
-                    openai_api_key=embeddings_api_key,
+                    openai_api_key=embeddings_key_handle,
                 )
             elif callable(set_embeddings_model):
                 set_embeddings_model(embeddings_model_for_agent)

@@ -67,6 +67,7 @@ class DummyAgent:
         main_api_key=None,
         *,
         persist: bool = True,
+        main_api_key_provider=None,
     ) -> None:
         del main_config, main_api_key, persist
 
@@ -738,6 +739,7 @@ def test_chat_completions_uses_runtime_global_main_config_for_scoped_default_age
             main_api_key: str | None = None,
             *,
             persist: bool = True,
+            main_api_key_provider=None,
         ) -> None:
             del main_api_key, persist
             self.main_config = main_config
@@ -1238,7 +1240,9 @@ def test_api_session_context_is_owned_and_fail_closed(monkeypatch, tmp_path, fau
 
 def test_api_explicit_session_keeps_initial_default_model(monkeypatch, tmp_path) -> None:
     class CapturingAgent(DummyAgent):
-        def reconfigure_models(self, main_config, main_api_key=None, *, persist=True):
+        def reconfigure_models(
+            self, main_config, main_api_key=None, *, persist=True, main_api_key_provider=None
+        ):
             self.main_config = main_config
 
     async def run() -> None:

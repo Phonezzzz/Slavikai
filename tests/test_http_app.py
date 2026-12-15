@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from config.http_server_config import HttpAuthConfig, HttpServerConfig
 from config.ui_embeddings_settings import UIEmbeddingsSettings
 from llm.types import ModelConfig
 from server.agent_provider import AgentScope
 from server.http import app as http_app
+from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.ui_session_storage import InMemoryUISessionStorage
 
 TEST_API_TOKEN = "test-http-app-token"
@@ -47,8 +50,6 @@ def test_create_app_invokes_dotenv_loader(monkeypatch) -> None:
 
 def test_run_server_loads_dotenv_before_auth_validation(monkeypatch, tmp_path) -> None:
     from threading import Event
-
-    import pytest
 
     from core.task_run_storage import open_task_run_server
 
@@ -198,7 +199,11 @@ def test_create_app_passes_ui_embeddings_settings_to_scoped_agent(monkeypatch) -
     assert factory.kwargs is not None
     assert factory.kwargs["embeddings_provider"] == "openai"
     assert factory.kwargs["embeddings_openai_model"] == "text-embedding-3-small"
-    assert factory.kwargs["embeddings_openai_api_key"] == "openai-test-key"
+    # Bounded handle instead of the raw key in the long-lived Agent;
+    # principal-a has no embeddings delegation, so using it refuses.
+    assert factory.kwargs["embeddings_openai_api_key"] is None
+    with pytest.raises(ProviderKeyDelegationRequired):
+        factory.kwargs["embeddings_openai_api_key_provider"]()
     assert factory.kwargs["user_id"] == "principal-a"
     assert str(factory.kwargs["memory_db_path"]).endswith("/memory.db")
     assert str(factory.kwargs["vectors_db_path"]).endswith("/vectors.db")

@@ -39,6 +39,7 @@ from server.http_api import (
     _model_not_selected_response,
     _parse_chat_request,
     _principal_workspace_root,
+    _provider_key_handle,
     _resolve_provider_api_key,
     _workspace_root_for_session,
 )
@@ -248,18 +249,20 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                     error_type="invalid_request_error",
                     code="owner_required",
                 )
-            if explicit_session_id is not None and await hub.get_session_model(session_id) is None:
-                await hub.set_session_model(
-                    session_id, execution_config.provider, execution_config.model
-                )
-                model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
-                await model_state.set_session_override(session_id, execution_config)
+            # Gate before persisting the session model: a delegation
+            # refusal must not leave mutated session state behind.
             execution_key = _resolve_provider_api_key(
                 execution_config.provider,
                 access=key_access,
                 purpose="chat",
                 embedded_api_key=execution_config.api_key,
             )
+            if explicit_session_id is not None and await hub.get_session_model(session_id) is None:
+                await hub.set_session_model(
+                    session_id, execution_config.provider, execution_config.model
+                )
+                model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
+                await model_state.set_session_override(session_id, execution_config)
 
             async def request_context() -> tuple[
                 tuple[dict[str, bool], dict[str, JSONValue]], Path
@@ -354,7 +357,17 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             previous_decision_packet = getattr(agent, "last_decision_packet", None)
             agent.response_preferences = ResponsePreferences()
             agent.set_session_context(session_id, approved_categories)
-            agent.reconfigure_models(execution_config, main_api_key=execution_key, persist=False)
+            agent.reconfigure_models(
+                execution_config,
+                main_api_key=None,
+                persist=False,
+                main_api_key_provider=_provider_key_handle(
+                    execution_config.provider,
+                    access=key_access,
+                    purpose="chat",
+                    embedded_api_key=execution_config.api_key,
+                ),
+            )
             agent.apply_runtime_tools_enabled(security_snapshot[0])
             agent.apply_runtime_workspace_root(str(accepted_root))
             agent.set_runtime_state(

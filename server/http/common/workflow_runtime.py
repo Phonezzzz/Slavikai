@@ -47,11 +47,10 @@ from llm.types import ModelConfig, is_chatgpt_plan_provider
 from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common.key_delegation import (
     KeyAccessContext,
-    ProviderKeyDelegation,
     ProviderKeyDelegationRequired,
 )
 from server.http.common.plan_cancellation import PlanCancellationRegistry
-from server.http.common.ui_settings import _resolve_provider_api_key
+from server.http.common.ui_settings import _provider_key_handle, _resolve_provider_api_key
 from server.http.common.workflow_state import plan_hash_payload
 from server.principal_storage import (
     is_foreign_principal_workspace,
@@ -1167,25 +1166,18 @@ async def run_plan_runner(
             # ADR-0007 gate on every plan (re)start, including resume:
             # a revoked delegation must not keep spending the owner
             # key through an already-constructed agent brain.
-            delegations_raw = app.get("provider_key_delegations", ())
-            plan_api_key = (
+            plan_key_access = KeyAccessContext(
+                principal_id=principal_id,
+                owner_principal_id=getattr(hub, "legacy_principal_id", principal_id),
+                delegations=lambda: app.get("provider_key_delegations", ()),
+            )
+            if main_config is not None:
                 _resolve_provider_api_key(
                     main_config.provider,
-                    access=KeyAccessContext(
-                        principal_id=principal_id,
-                        owner_principal_id=getattr(hub, "legacy_principal_id", principal_id),
-                        delegations=tuple(
-                            grant
-                            for grant in delegations_raw
-                            if isinstance(grant, ProviderKeyDelegation)
-                        ),
-                    ),
+                    access=plan_key_access,
                     purpose="chat",
                     embedded_api_key=main_config.api_key,
                 )
-                if main_config is not None
-                else None
-            )
             agent = await provider.get_for_current_task(scope, main_config)
             if main_config is not None and is_chatgpt_plan_provider(main_config.provider):
                 subscription = cast(ChatGPTPlan | None, app.get("chatgpt_plan"))
@@ -1205,8 +1197,14 @@ async def run_plan_runner(
             ):
                 reconfigure_models(
                     main_config,
-                    main_api_key=plan_api_key,
+                    main_api_key=None,
                     persist=False,
+                    main_api_key_provider=_provider_key_handle(
+                        main_config.provider,
+                        access=plan_key_access,
+                        purpose="chat",
+                        embedded_api_key=main_config.api_key,
+                    ),
                 )
             approved_categories = await session_store.get_categories(scope)
             set_session_context = getattr(agent, "set_session_context", None)

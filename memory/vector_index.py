@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, cast
@@ -45,7 +46,7 @@ class VectorIndex:
         provider: EmbeddingsProvider = "local",
         local_model: str = DEFAULT_LOCAL_EMBEDDINGS_MODEL,
         openai_model: str = DEFAULT_OPENAI_EMBEDDINGS_MODEL,
-        openai_api_key: str | None = None,
+        openai_api_key: str | Callable[[], str | None] | None = None,
         openai_base_url: str = DEFAULT_OPENAI_BASE_URL,
         openai_timeout_seconds: int = 30,
     ):
@@ -68,7 +69,14 @@ class VectorIndex:
         self.local_model = selected_local_model
         self.openai_model = selected_openai_model
         self.model_name = self.local_model if self.provider == "local" else self.openai_model
-        self.openai_api_key = openai_api_key.strip() if isinstance(openai_api_key, str) else None
+        # A callable is a bounded credential handle (ADR-0007): it is
+        # invoked on every provider request so an expired/revoked
+        # delegation stops working instead of the raw key living in
+        # this long-lived index. A plain string keeps direct/local
+        # owner construction working.
+        self.openai_api_key_source = (
+            openai_api_key.strip() or None if isinstance(openai_api_key, str) else openai_api_key
+        )
         base = openai_base_url.strip() if isinstance(openai_base_url, str) else ""
         self.openai_base_url = base or DEFAULT_OPENAI_BASE_URL
         self.openai_timeout_seconds = openai_timeout_seconds
@@ -79,6 +87,11 @@ class VectorIndex:
         self.conn = ThreadLocalSQLiteConnection(db_path)
         self.model: SentenceTransformer | None = None
         self._init_db()
+
+    @property
+    def openai_api_key(self) -> str | None:
+        source = self.openai_api_key_source
+        return source() if callable(source) else source
 
     @classmethod
     def is_local_model_loaded(cls, model_name: str) -> bool:
@@ -339,7 +352,12 @@ class VectorIndex:
         if self.provider == "local":
             return self.model is not None or self.is_local_model_loaded(self.local_model)
         if self.provider == "openai":
-            return bool(self.openai_api_key)
+            try:
+                return bool(self.openai_api_key)
+            except PermissionError:
+                # Delegation refused: not ready, and the refusal stays
+                # explicit on the paths that actually spend the key.
+                return False
         return False
 
     def _ensure_local_model(self) -> SentenceTransformer:
@@ -372,7 +390,8 @@ class VectorIndex:
         return self._encode_openai(texts)
 
     def _encode_openai(self, texts: list[str]) -> np.ndarray:
-        if not self.openai_api_key:
+        api_key = self.openai_api_key
+        if not api_key:
             raise RuntimeError(
                 "OpenAI embeddings provider требует API key "
                 "(providers.openai.api_key или OPENAI_API_KEY)."
@@ -382,7 +401,7 @@ class VectorIndex:
             response = requests.post(
                 endpoint,
                 headers={
-                    "Authorization": f"Bearer {self.openai_api_key}",
+                    "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
                 json={"model": self.openai_model, "input": texts},

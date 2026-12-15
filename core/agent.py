@@ -182,6 +182,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         enable_tools: dict[str, bool] | None = None,
         main_config: ModelConfig | None = None,
         main_api_key: str | None = None,
+        main_api_key_provider: Callable[[], str | None] | None = None,
         brain_manager: BrainManager | None = None,
         user_id: str = "local",
         memory_db_path: str | None = None,
@@ -193,6 +194,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         embeddings_local_model: str = "all-MiniLM-L6-v2",
         embeddings_openai_model: str = "text-embedding-3-small",
         embeddings_openai_api_key: str | None = None,
+        embeddings_openai_api_key_provider: Callable[[], str | None] | None = None,
         desktop_policy_store: DesktopPolicyStore | None = None,
         desktop_home: Path | None = None,
         desktop_run_coordinator: DesktopRunCoordinator | None = None,
@@ -254,7 +256,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             else None
         )
         self.main_config = main_config
-        self.main_api_key = main_api_key
+        # Bounded handle: raw key is not retained.
+        self.main_api_key = None if main_api_key_provider is not None else main_api_key
+        self._main_api_key_provider = main_api_key_provider
         self._native_tool_qualification: NativeToolQualification | None = None
         self.shell_config_path = str(DEFAULT_SHELL_CONFIG_PATH)
         self._external_brain = brain
@@ -358,7 +362,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             provider=embeddings_provider,
             local_model=embeddings_local_model,
             openai_model=embeddings_openai_model,
-            openai_api_key=embeddings_openai_api_key,
+            openai_api_key=embeddings_openai_api_key_provider or embeddings_openai_api_key,
         )
         self._canonical_store = (
             CanonicalAtomStore(canonical_atoms_db_path)
@@ -511,6 +515,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         main_brain = create_brain(
             self.main_config,
             api_key=self.main_api_key,
+            api_key_provider=self._main_api_key_provider,
             qualification=self._native_tool_qualification,
             chatgpt_plan=self._chatgpt_plan,
             principal=self.user_id,
@@ -981,7 +986,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             provider="local",
             local_model=normalized,
             openai_model=self.vectors.openai_model,
-            openai_api_key=self.vectors.openai_api_key,
+            openai_api_key=self.vectors.openai_api_key_source,
         )
 
     def set_embeddings_config(
@@ -990,7 +995,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         provider: Literal["local", "openai"],
         local_model: str,
         openai_model: str,
-        openai_api_key: str | None,
+        openai_api_key: str | Callable[[], str | None] | None,
     ) -> None:
         normalized_provider = provider.strip().lower()
         normalized_local_model = local_model.strip()
@@ -1005,7 +1010,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             self.vectors.provider == normalized_provider
             and self.vectors.local_model == normalized_local_model
             and self.vectors.openai_model == normalized_openai_model
-            and self.vectors.openai_api_key == openai_api_key
+            and self.vectors.openai_api_key_source == openai_api_key
         ):
             return
 

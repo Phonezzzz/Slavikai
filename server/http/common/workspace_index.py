@@ -86,8 +86,13 @@ def index_workspace_root(
     # The owner OpenAI key is resolved only for the openai embeddings
     # route and only under this principal's access (ADR-0007); a local
     # route never materializes it.
-    openai_api_key = (
+    # Gate upfront (explicit 403 before any indexing work), then hand
+    # the index a bounded handle so expiry/revocation mid-index stops
+    # the next embeddings request instead of spending a captured key.
+    if embeddings.provider == "openai":
         resolve_provider_api_key("openai", access=access, purpose="embeddings")
+    openai_api_key = (
+        (lambda: resolve_provider_api_key("openai", access=access, purpose="embeddings"))
         if embeddings.provider == "openai"
         else None
     )

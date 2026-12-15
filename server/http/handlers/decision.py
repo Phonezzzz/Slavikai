@@ -21,6 +21,7 @@ from core.desktop_policy import (
 from server.agent_provider import ScopedAgentProvider
 from server.http.common.auth import _owner_principal_id, _request_principal_id, _require_owner
 from server.http.common.idempotency import fingerprint_json_payload
+from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import AgentProtocol
@@ -52,6 +53,7 @@ from server.http_api import (
     _decision_with_status,
     _ensure_session_owned,
     _index_imported_project,
+    _key_access_for_request,
     _load_effective_session_security,
     _normalize_auto_state,
     _normalize_json_value,
@@ -68,6 +70,7 @@ from server.http_api import (
     _principal_workspace_root,
     _resolve_agent,
     _resolve_github_target,
+    _resolve_provider_api_key,
     _resolve_workspace_root_candidate,
     _run_plan_runner,
     _serialize_approval_request,
@@ -1052,6 +1055,18 @@ async def _complete_ui_decision(
         error_raw = parsed_resume_payload.get("error")
         resume_error: str | None = None
         if isinstance(error_raw, dict):
+            # A delegation refusal from the resumed send is retryable:
+            # propagate its code so the decision is restored to
+            # pending instead of being resolved as a failed resume.
+            if error_raw.get("code") == ProviderKeyDelegationRequired.code:
+                details_raw = error_raw.get("details")
+                return {
+                    "ok": False,
+                    "source_endpoint": source_endpoint,
+                    "error": ProviderKeyDelegationRequired.code,
+                    "details": details_raw if isinstance(details_raw, dict) else {},
+                    "resume_started": False,
+                }
             message_raw = error_raw.get("message")
             if isinstance(message_raw, str) and message_raw.strip():
                 resume_error = message_raw.strip()
@@ -1284,6 +1299,17 @@ async def _complete_ui_decision(
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         task_payload["task_packet"] = _serialize_task_packet_payload(compiled_packet)
+        # ADR-0007 preflight before the plan task starts: without a
+        # chat delegation the decision stays pending (restored by the
+        # dispatch wrapper) instead of a started-then-failed plan.
+        plan_main_config = await request.app["runtime_model_resolver"].resolve_main(session_id)
+        if plan_main_config is not None:
+            _resolve_provider_api_key(
+                plan_main_config.provider,
+                access=_key_access_for_request(request),
+                purpose="chat",
+                embedded_api_key=plan_main_config.api_key,
+            )
         started, _, start_error = await hub.start_plan_task_if_possible(
             session_id,
             expected_mode="plan",
@@ -1819,22 +1845,40 @@ async def _complete_ui_decision(
             actual_decision=normalized_latest,
         )
 
-    if is_session_end_decision(current_decision):
-        resume = await resolve_session_end(
-            request, session_id, current_decision, choice, edited_action, request_cancellation
-        )
-    elif decision_type == "plan_execute":
-        resume = await _resolve_plan_execute_decision()
-    elif decision_type == "tool_approval":
-        resume = await _resolve_tool_decision()
-    elif decision_type == "user_auth":
-        resume = await _resolve_user_auth_decision()
-    elif decision_type == "computer_commit":
-        resume = await _resolve_computer_commit_decision()
-    elif decision_type == "memory_save":
-        resume = await _resolve_memory_save_decision()
-    else:
-        resume = await _resolve_agent_decision()
+    try:
+        if is_session_end_decision(current_decision):
+            resume = await resolve_session_end(
+                request,
+                session_id,
+                current_decision,
+                choice,
+                edited_action,
+                request_cancellation,
+            )
+        elif decision_type == "plan_execute":
+            resume = await _resolve_plan_execute_decision()
+        elif decision_type == "tool_approval":
+            resume = await _resolve_tool_decision()
+        elif decision_type == "user_auth":
+            resume = await _resolve_user_auth_decision()
+        elif decision_type == "computer_commit":
+            resume = await _resolve_computer_commit_decision()
+        elif decision_type == "memory_save":
+            resume = await _resolve_memory_save_decision()
+        else:
+            resume = await _resolve_agent_decision()
+    except ProviderKeyDelegationRequired as exc:
+        # The decision already moved pending -> executing. A key-gate
+        # refusal from any resume branch (memory save, tool approval,
+        # computer commit, plan execute, ...) is retryable once access
+        # is restored: report it through the validation-restore path
+        # below instead of stranding the decision in "executing".
+        resume = {
+            "ok": False,
+            "error": ProviderKeyDelegationRequired.code,
+            "details": {"provider": exc.provider, "purpose": exc.purpose},
+            "resume_started": False,
+        }
 
     current_context_raw = current_decision.get("context")
     current_context = current_context_raw if isinstance(current_context_raw, dict) else {}
@@ -1889,6 +1933,7 @@ async def _complete_ui_decision(
         "session_end_cancelled",
         "session_end_state_changed",
         "model_access_denied",
+        ProviderKeyDelegationRequired.code,
         "user_auth_attempt_expired",
         "user_auth_retry_unavailable",
     }
@@ -1939,6 +1984,10 @@ async def _complete_ui_decision(
             "session_end_cancelled": "Подготовка отменена. Сессия остаётся открытой.",
             "session_end_state_changed": "Текущий запрос изменился. Обновите состояние сессии.",
             "model_access_denied": "Нет доступа к выбранной модели.",
+            ProviderKeyDelegationRequired.code: (
+                "Для использования ключа провайдера нужно явное "
+                "делегирование владельца этому principal."
+            ),
             "user_auth_attempt_expired": (
                 "Попытка входа истекла, окно закрыто. Нажми «Повторить вход»."
             ),
@@ -1953,7 +2002,7 @@ async def _complete_ui_decision(
                 503
                 if resume_error_code == "memory_write_failed"
                 else 403
-                if resume_error_code == "model_access_denied"
+                if resume_error_code in {"model_access_denied", ProviderKeyDelegationRequired.code}
                 else 409
             ),
             message=message_by_code.get(

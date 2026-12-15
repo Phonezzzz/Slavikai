@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Final
 
 import requests
@@ -27,9 +27,24 @@ DEFAULT_TIMEOUT: Final[int] = 30
 class OpenRouterBrain(Brain):
     """Клиент OpenRouter, совместимый с интерфейсом Brain."""
 
-    def __init__(self, api_key: str | None, default_config: ModelConfig) -> None:
-        self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
+    def __init__(
+        self,
+        api_key: str | None,
+        default_config: ModelConfig,
+        api_key_provider: Callable[[], str | None] | None = None,
+    ) -> None:
+        # Bounded credential handle: raw key never stored, env
+        # fallback must not refill it; handle re-gates per request.
+        self._api_key_provider = api_key_provider
+        self.api_key = (
+            None if api_key_provider is not None else (api_key or os.getenv("OPENROUTER_API_KEY"))
+        )
         self.default_config = default_config
+
+    def _current_api_key(self) -> str | None:
+        if self._api_key_provider is not None:
+            return self._api_key_provider()
+        return self.api_key
 
     def _resolve_config(self, override: ModelConfig | None) -> ModelConfig:
         if override:
@@ -37,10 +52,11 @@ class OpenRouterBrain(Brain):
         return self.default_config
 
     def _build_headers(self, config: ModelConfig) -> dict[str, str]:
-        if not self.api_key:
+        api_key = self._current_api_key()
+        if not api_key:
             raise RuntimeError("Не задан OpenRouter API key (env OPENROUTER_API_KEY).")
         headers = {
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         headers.update(config.extra_headers)

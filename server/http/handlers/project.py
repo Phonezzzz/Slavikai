@@ -43,6 +43,7 @@ from server.http_api import (
     _normalize_task_payload,
     _normalize_ui_decision,
     _parse_github_import_args,
+    _provider_key_handle,
     _publish_agent_activity,
     _resolve_agent_for_ui_session,
     _resolve_provider_api_key,
@@ -430,13 +431,23 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
             ui_decision: dict[str, JSONValue] | None = None
             try:
                 model_config = _workspace_inception_runtime_config(selected_main_config)
-                api_key = _resolve_provider_api_key(
+                _resolve_provider_api_key(
                     selected_model["provider"],
                     access=_key_access_for_request(request),
                     purpose="chat",
                     embedded_api_key=model_config.api_key,
                 )
-                agent.reconfigure_models(model_config, main_api_key=api_key, persist=False)
+                agent.reconfigure_models(
+                    model_config,
+                    main_api_key=None,
+                    persist=False,
+                    main_api_key_provider=_provider_key_handle(
+                        selected_model["provider"],
+                        access=_key_access_for_request(request),
+                        purpose="chat",
+                        embedded_api_key=selected_main_config.api_key,
+                    ),
+                )
             except ProviderKeyDelegationRequired:
                 raise
             except Exception as exc:  # noqa: BLE001

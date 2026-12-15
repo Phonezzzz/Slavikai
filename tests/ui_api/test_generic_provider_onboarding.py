@@ -44,9 +44,18 @@ class CompletionAgent(CaptureConfigAgent):
         super().__init__()
         self.brain = None
 
-    def reconfigure_models(self, main_config, main_api_key=None, *, persist=True) -> None:
-        super().reconfigure_models(main_config, main_api_key=main_api_key, persist=persist)
-        self.brain = create_brain(main_config, api_key=main_api_key)
+    def reconfigure_models(
+        self, main_config, main_api_key=None, *, persist=True, main_api_key_provider=None
+    ):
+        super().reconfigure_models(
+            main_config,
+            main_api_key=main_api_key,
+            persist=persist,
+            main_api_key_provider=main_api_key_provider,
+        )
+        self.brain = create_brain(
+            main_config, api_key=main_api_key, api_key_provider=main_api_key_provider
+        )
 
     def respond(self, messages) -> AgentResponse:
         assert self.brain is not None

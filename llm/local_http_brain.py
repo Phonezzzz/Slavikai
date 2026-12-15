@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import closing
 from typing import Final
 
@@ -152,6 +152,7 @@ class LocalHttpBrain(Brain):
         api_key: str | None = None,
         native_tools: bool = True,
         qualification: NativeToolQualification | None = None,
+        api_key_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self.supports_native_tools = native_tools
         self.supports_streaming_tools = native_tools
@@ -163,8 +164,15 @@ class LocalHttpBrain(Brain):
             or os.getenv("LOCAL_LLM_URL")
             or DEFAULT_LOCAL_ENDPOINT
         )
-        self.api_key = api_key or default_config.api_key
-        if self.api_key is None and not is_custom_provider_id(default_config.provider):
+        # Bounded credential handle: no raw key stored, no embedded/
+        # env refill; the handle re-gates on every provider request.
+        self._api_key_provider = api_key_provider
+        self.api_key = None if api_key_provider is not None else (api_key or default_config.api_key)
+        if (
+            self.api_key is None
+            and api_key_provider is None
+            and not is_custom_provider_id(default_config.provider)
+        ):
             self.api_key = os.getenv("LOCAL_LLM_API_KEY")
 
     def request_binding(self, config: ModelConfig | None = None) -> str:
@@ -203,8 +211,9 @@ class LocalHttpBrain(Brain):
 
     def _build_headers(self, config: ModelConfig) -> dict[str, str]:
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        api_key = self._api_key_provider() if self._api_key_provider is not None else self.api_key
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         headers.update(config.extra_headers)
         return headers
 

@@ -350,9 +350,15 @@ principal и purpose, owner principal использует свой ключ (en
 и чужой scope ничего не дают), без grant — явный отказ
 `403 provider_key_delegation_required` до конструирования scoped Agent и
 Run admission, без секрета и oracle наличия ключа в ошибке; catalog,
-embeddings, STT и qualification гейтятся своим purpose, embeddings-ключ
-неделегированному агенту не выдаётся и не broadcast'ится при смене owner
-settings. Grants по умолчанию не сконфигурированы: сама delegation authority
+embeddings, STT и qualification гейтятся своим purpose. Долгоживущий Agent
+держит не raw key, а bounded credential handle: chat brain и embeddings
+index пере-резолвят и пере-гейтят ключ на каждый provider request, поэтому
+expiry/revocation останавливает уже сконструированного агента на следующем
+запросе (без env refill и egress после отзыва), а embeddings handle выдаётся
+по principal каждого агента, а не broadcast'ится raw key при смене owner
+settings. Отказ key gate внутри decision resume (memory save, tool
+approval, computer commit, plan execute, agent resume) восстанавливает
+decision в pending с явным delegation-кодом, а не оставляет её в executing. Grants по умолчанию не сконфигурированы: сама delegation authority
 (storage, выдача/отзыв, подсчёт лимитов, audit) — решение Owner/TD, сейчас
 это только injected seam. Agent-internal tools, сами резолвящие ключи
 (TTS/STT/image/web-search/project embeddings), ещё не principal-bound —

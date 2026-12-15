@@ -15,10 +15,9 @@ records are separate Owner/TD decisions (ADR-0007 leaves the storage
 and handle protocol open). Until that authority exists the application
 is constructed with no grants, so every non-owner use fails closed
 with :class:`ProviderKeyDelegationRequired` instead of silently
-spending the owner's key. ``max_requests`` records the limit a grant
-was issued under; counting it belongs to the issuing authority, so a
-grant carrying a limit must only be injected by an authority that
-enforces it.
+spending the owner's key. A grant carrying ``max_requests`` is
+rejected outright: no counting authority exists yet, and accepting a
+limit the seam cannot enforce would silently widen the grant.
 
 Errors never carry the secret, the principal id, or whether a key is
 configured for a credential-backed provider.
@@ -26,6 +25,7 @@ configured for a credential-backed provider.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
@@ -68,8 +68,10 @@ class ProviderKeyDelegation:
             object.__setattr__(self, field_name, value.strip())
         if self.expires_at.tzinfo is None:
             raise ValueError("expires_at must be timezone-aware")
-        if self.max_requests is not None and self.max_requests <= 0:
-            raise ValueError("max_requests must be positive when set")
+        if self.max_requests is not None:
+            raise ValueError(
+                "max_requests grants are not accepted until a counting delegation authority exists"
+            )
 
     def allows(
         self,
@@ -104,7 +106,19 @@ class KeyAccessContext:
 
     principal_id: str
     owner_principal_id: str
-    delegations: tuple[ProviderKeyDelegation, ...] = ()
+    # A tuple for one-shot checks, or a callable read on every check
+    # so a bounded credential handle sees revocation (the authority
+    # replacing the grant set) as well as expiry, instead of the
+    # snapshot taken when the handle was issued.
+    delegations: (
+        tuple[ProviderKeyDelegation, ...] | Callable[[], Iterable[ProviderKeyDelegation]]
+    ) = ()
+
+    def current_delegations(self) -> tuple[ProviderKeyDelegation, ...]:
+        source = self.delegations
+        if callable(source):
+            return tuple(grant for grant in source() if isinstance(grant, ProviderKeyDelegation))
+        return source
 
     @property
     def is_owner_principal(self) -> bool:
@@ -122,7 +136,7 @@ class KeyAccessContext:
                 purpose=purpose,
                 now=moment,
             )
-            for grant in self.delegations
+            for grant in self.current_delegations()
         )
 
     def require(self, provider: str, purpose: str) -> None:

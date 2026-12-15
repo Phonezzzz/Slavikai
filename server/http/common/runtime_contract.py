@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Protocol, cast
 
 import requests
@@ -30,6 +30,7 @@ from server.http.common.ui_settings import (
     CUSTOM_PROVIDER_PREFIX,
     _build_model_config,
     _load_provider_instance,
+    _provider_key_handle,
     _resolve_provider_api_key,
 )
 from server.http.handlers.chatgpt_plan import require_chatgpt_plan
@@ -143,6 +144,7 @@ class AgentProtocol(Protocol):
         main_api_key: str | None = None,
         *,
         persist: bool = True,
+        main_api_key_provider: Callable[[], str | None] | None = None,
     ) -> None: ...
 
     def set_runtime_state(
@@ -340,23 +342,28 @@ async def _get_scoped_agent(
     # revoked delegation refuses the request instead of leaving the
     # previously configured brain usable through this path.
     provider.assert_scope_allowed(scope)
-    main_api_key = (
+    if main_config is not None:
         _resolve_provider_api_key(
             main_config.provider,
             access=access,
             purpose="chat",
             embedded_api_key=main_config.api_key,
         )
-        if main_config is not None
-        else None
-    )
     agent = await provider.get_for_current_task(scope, main_config)
     if main_config is not None:
         async with provider.lock_for(scope):
             agent.reconfigure_models(
                 main_config,
-                main_api_key=main_api_key,
+                # Raw key is not stored in the long-lived Agent; the
+                # handle re-gates delegation on every provider request.
+                main_api_key=None,
                 persist=False,
+                main_api_key_provider=_provider_key_handle(
+                    main_config.provider,
+                    access=access,
+                    purpose="chat",
+                    embedded_api_key=main_config.api_key,
+                ),
             )
     return agent
 

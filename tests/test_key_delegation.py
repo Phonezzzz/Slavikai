@@ -20,7 +20,11 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from config.http_server_config import HttpAuthConfig
+from core.agent_response import AgentResponse
+from core.decision.memory_save import build_memory_save_packet
+from llm.deepseek_brain import DeepSeekBrain
 from llm.types import ModelConfig
+from memory.vector_index import VectorIndex
 from server.agent_provider import ScopedAgentProvider
 from server.http.app import create_app
 from server.http.common import ui_settings
@@ -32,6 +36,7 @@ from server.http.common.key_delegation import (
 from server.http.common.request_identity import VerifiedAccessClaims
 from server.ui_session_storage import InMemoryUISessionStorage
 from shared.identity import principal_id_for_email
+from shared.models import ToolResult
 from tests.test_cloudflare_access import StubAccessVerifier
 from tests.ui_api.fakes import DummyAgent
 
@@ -178,6 +183,13 @@ def test_local_and_embedded_keys(monkeypatch, tmp_path: Path) -> None:
     )
 
 
+def test_grant_with_unenforceable_request_limit_is_rejected() -> None:
+    # DOT P2: a limit the seam cannot count must not be accepted as
+    # if it bounded the grant.
+    with pytest.raises(ValueError, match="max_requests"):
+        _grant(max_requests=10)
+
+
 def test_grant_requires_timezone_aware_expiry() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         _grant(expires_at=datetime.now())  # noqa: DTZ005 - naive on purpose
@@ -207,10 +219,18 @@ class _RecordingAgent(DummyAgent):
     def __init__(self) -> None:
         super().__init__()
         self.configured_keys: list[str | None] = []
+        self.configured_raw_keys: list[str | None] = []
 
-    def reconfigure_models(self, main_config, main_api_key=None, *, persist=True):
+    def reconfigure_models(
+        self, main_config, main_api_key=None, *, persist=True, main_api_key_provider=None
+    ):
         del main_config, persist
-        self.configured_keys.append(main_api_key)
+        self.configured_raw_keys.append(main_api_key)
+        # The long-lived Agent holds a bounded handle, not the raw
+        # key; resolving it here proves the grant at configure time.
+        self.configured_keys.append(
+            main_api_key_provider() if main_api_key_provider is not None else main_api_key
+        )
 
 
 async def _start(
@@ -317,6 +337,7 @@ def test_member_and_automation_chat_refused_without_delegation(monkeypatch, tmp_
             )
             assert owner.status == 200
             assert FIXTURE_KEY in agent.configured_keys
+            assert FIXTURE_KEY not in agent.configured_raw_keys
             assert FIXTURE_KEY not in json.dumps(await owner.json())
         finally:
             await client.close()
@@ -339,6 +360,7 @@ def test_delegated_member_chat_works_within_grant_scope(monkeypatch, tmp_path) -
             )
             assert member.status == 200
             assert FIXTURE_KEY in agent.configured_keys
+            assert FIXTURE_KEY not in agent.configured_raw_keys
             assert FIXTURE_KEY not in json.dumps(await member.json())
 
             # The chat grant does not widen to catalog or to the
@@ -357,6 +379,170 @@ def test_delegated_member_chat_works_within_grant_scope(monkeypatch, tmp_path) -
             assert (await automation.json())["error"]["code"] == (
                 "provider_key_delegation_required"
             )
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_bounded_handle_stops_brain_and_embeddings_after_revocation(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """P1 class: an existing Agent must not keep spending a grant.
+
+    The brain and the embeddings index hold a handle that re-gates
+    on every provider request; revoking (or expiring) the grant
+    stops the next request, with no egress and no env refill.
+    """
+    monkeypatch.setenv("DEEPSEEK_API_KEY", FIXTURE_KEY)
+    monkeypatch.setenv("OPENAI_API_KEY", FIXTURE_KEY)
+    grants: list[ProviderKeyDelegation] = [
+        _grant(),
+        _grant(delegation_id="grant-emb", provider="openai", purpose="embeddings"),
+    ]
+    access = KeyAccessContext(
+        principal_id=MEMBER_PRINCIPAL,
+        owner_principal_id=OWNER_PRINCIPAL,
+        delegations=lambda: tuple(grants),
+    )
+    brain = DeepSeekBrain(
+        api_key=None,
+        default_config=ModelConfig(provider="deepseek", model="deepseek-chat"),
+        api_key_provider=ui_settings._provider_key_handle(
+            "deepseek", access=access, purpose="chat"
+        ),
+    )
+    assert brain.api_key is None  # raw key never stored, env not refilled
+    assert brain._build_headers()["Authorization"] == (f"Bearer {FIXTURE_KEY}")
+
+    posts: list[object] = []
+
+    class _Response:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"index": 0, "embedding": [0.1, 0.2]}]}
+
+    def _post(url, **kwargs):
+        posts.append(kwargs)
+        return _Response()
+
+    monkeypatch.setattr("memory.vector_index.requests.post", _post)
+    index = VectorIndex(
+        str(tmp_path / "vectors.db"),
+        provider="openai",
+        openai_api_key=ui_settings._provider_key_handle(
+            "openai", access=access, purpose="embeddings"
+        ),
+    )
+    try:
+        assert index.is_runtime_ready()
+        index._encode_openai(["hello"])
+        assert len(posts) == 1
+
+        grants.clear()  # revocation: authority replaces the grant set
+        with pytest.raises(ProviderKeyDelegationRequired):
+            brain._build_headers()
+        assert not index.is_runtime_ready()
+        with pytest.raises(ProviderKeyDelegationRequired):
+            index._encode_openai(["hello"])
+        assert len(posts) == 1  # no egress after revocation
+
+        grants.append(_grant(expires_at=datetime.now(UTC) - timedelta(minutes=1)))
+        with pytest.raises(ProviderKeyDelegationRequired):
+            brain._build_headers()
+    finally:
+        index.close()
+
+
+class _MemorySaveAgent(_RecordingAgent):
+    def __init__(self) -> None:
+        super().__init__()
+        self.applied: list[dict] = []
+
+    @staticmethod
+    def _preview(text: str) -> dict:
+        return {
+            "text": text,
+            "claims": [
+                {
+                    "claim_type": "fact",
+                    "stable_key": "fact:confirmed",
+                    "value_json": {"text": text},
+                    "confidence": 0.9,
+                    "summary_text": text,
+                }
+            ],
+        }
+
+    def respond(self, messages) -> AgentResponse:
+        text = messages[-1].content if messages else ""
+        return AgentResponse(build_memory_save_packet(self._preview(text)).to_json())
+
+    def build_memory_save_preview(self, text, *, source_kind, source_id=None, lang_hint=None):
+        del source_kind, source_id, lang_hint
+        return self._preview(text)
+
+    def apply_confirmed_memory_save(self, proposed_action, *, source_kind, source_id=None):
+        del source_kind, source_id
+        self.applied.append(dict(proposed_action))
+        return ToolResult.success({"claims": [], "index_status": "complete"})
+
+
+def test_memory_decision_restored_pending_when_delegation_revoked(monkeypatch, tmp_path) -> None:
+    """P2 class: key-gate refusal must not strand a decision.
+
+    Confirming after revocation answers the explicit delegation
+    refusal and leaves the decision pending; restoring the grant
+    lets the same confirmation succeed exactly once.
+    """
+    agent = _MemorySaveAgent()
+
+    async def run() -> None:
+        client, _scopes = await _start(monkeypatch, tmp_path, agent, delegations=(_grant(),))
+        try:
+            hub = client.app["ui_hub"]
+            session_id = await hub.create_session(MEMBER_PRINCIPAL)
+            preview = await client.post(
+                "/ui/api/chat/send",
+                headers={**MEMBER, "X-Slavik-Session": session_id},
+                json={"content": "remember this"},
+            )
+            assert preview.status == 200
+            decision = (await preview.json())["decision"]
+            assert decision["decision_type"] == "memory_save"
+            assert decision["status"] == "pending"
+
+            client.app["provider_key_delegations"] = ()
+            refused = await client.post(
+                "/ui/api/decision/respond",
+                headers={**MEMBER, "X-Slavik-Session": session_id},
+                json={
+                    "session_id": session_id,
+                    "decision_id": decision["id"],
+                    "choice": "confirm",
+                },
+            )
+            assert refused.status == 403
+            refused_payload = await refused.json()
+            assert refused_payload["error"]["code"] == ("provider_key_delegation_required")
+            assert FIXTURE_KEY not in json.dumps(refused_payload)
+            assert agent.applied == []
+            current = await hub.get_session_decision(session_id)
+            assert current["status"] == "pending"
+
+            client.app["provider_key_delegations"] = (_grant(),)
+            confirmed = await client.post(
+                "/ui/api/decision/respond",
+                headers={**MEMBER, "X-Slavik-Session": session_id},
+                json={
+                    "session_id": session_id,
+                    "decision_id": decision["id"],
+                    "choice": "confirm",
+                },
+            )
+            assert confirmed.status == 200
+            assert len(agent.applied) == 1
         finally:
             await client.close()
 

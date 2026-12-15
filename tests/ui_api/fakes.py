@@ -187,7 +187,9 @@ class DummyAgent:
     def respond(self, messages, *, auto_capture=None) -> AgentResponse:
         return AgentResponse("ok")
 
-    def reconfigure_models(self, main_config, main_api_key=None, *, persist=True) -> None:
+    def reconfigure_models(
+        self, main_config, main_api_key=None, *, persist=True, main_api_key_provider=None
+    ) -> None:
         del main_config, main_api_key, persist
 
     def update_tools_enabled(self, state: dict[str, bool]) -> None:
@@ -546,11 +548,16 @@ class CaptureConfigAgent(DummyAgent):
         self.last_api_key: str | None = None
         self.last_web_search_enabled: bool | None = None
 
-    def reconfigure_models(self, main_config, main_api_key=None, *, persist=True) -> None:
+    def reconfigure_models(
+        self, main_config, main_api_key=None, *, persist=True, main_api_key_provider=None
+    ) -> None:
         del persist
         self.last_provider = getattr(main_config, "provider", None)
         self.last_model = getattr(main_config, "model", None)
-        self.last_api_key = main_api_key
+        # Bounded handle, not raw key: resolve to prove the grant.
+        self.last_api_key = (
+            main_api_key_provider() if main_api_key_provider is not None else main_api_key
+        )
         self.last_web_search_enabled = getattr(main_config, "web_search_enabled", None)
 
 
@@ -832,7 +839,9 @@ class DecisionEchoAgent:
             )
         )
 
-    def reconfigure_models(self, main_config, main_api_key=None, *, persist=True) -> None:
+    def reconfigure_models(
+        self, main_config, main_api_key=None, *, persist=True, main_api_key_provider=None
+    ) -> None:
         del main_config, main_api_key, persist
 
 
@@ -887,7 +896,9 @@ class DecisionOnlyForSessionAAgent:
             )
         )
 
-    def reconfigure_models(self, main_config, main_api_key=None, *, persist=True) -> None:
+    def reconfigure_models(
+        self, main_config, main_api_key=None, *, persist=True, main_api_key_provider=None
+    ) -> None:
         del main_config, main_api_key, persist
 
 

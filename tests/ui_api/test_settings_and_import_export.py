@@ -538,11 +538,16 @@ def test_settings_update_applies_embeddings_config_live(monkeypatch) -> None:
             assert agent.embeddings_provider == "openai"
             assert agent.embeddings_openai_model == "text-embedding-3-small"
             assert agent.set_calls
-            assert agent.set_calls[-1] == {
+            last_call = dict(agent.set_calls[-1])
+            # Bounded handle instead of the raw key; resolving it
+            # proves the owner grant for this agent's principal.
+            handle = last_call.pop("openai_api_key")
+            assert callable(handle)
+            assert handle() == "openai-env-test-key"
+            assert last_call == {
                 "provider": "openai",
                 "local_model": "all-MiniLM-L6-v2",
                 "openai_model": "text-embedding-3-small",
-                "openai_api_key": "openai-env-test-key",
             }
         finally:
             await client.close()

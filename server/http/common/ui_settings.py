@@ -5,6 +5,7 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -745,6 +746,37 @@ def _resolve_provider_api_key(
         access.require(provider, purpose)
         return embedded
     return None
+
+
+def _provider_key_handle(
+    provider: str,
+    *,
+    access: KeyAccessContext,
+    purpose: KeyPurpose = "chat",
+    embedded_api_key: str | None = None,
+    api_keys_path: Path = API_KEYS_PATH,
+) -> Callable[[], str | None]:
+    """Bounded credential handle: re-resolve (and re-gate) per use.
+
+    Long-lived consumers (a scoped Agent's brain, its embeddings
+    index) hold this callable instead of the raw key, so an expired
+    or revoked delegation stops working at the next provider request
+    instead of lasting until the Agent is rebuilt (ADR-0007: the rule
+    is checked on each use or via a bounded handle). Key rotation is
+    picked up the same way. The initial resolve at issuance is the
+    caller's job, so construction-time refusal stays explicit.
+    """
+
+    def _handle() -> str | None:
+        return _resolve_provider_api_key(
+            provider,
+            access=access,
+            purpose=purpose,
+            embedded_api_key=embedded_api_key,
+            api_keys_path=api_keys_path,
+        )
+
+    return _handle
 
 
 def _provider_api_key_source(

@@ -1560,10 +1560,13 @@ class AgentToolsMixin:
         main_api_key: str | None = None,
         *,
         persist: bool = True,
+        main_api_key_provider: Callable[[], str | None] | None = None,
     ) -> None:
         """Переинициализирует мозг с новыми настройками."""
         self.main_config = main_config
-        self.main_api_key = main_api_key
+        self._main_api_key_provider = main_api_key_provider
+        # Bounded handle: raw key is not retained.
+        self.main_api_key = None if main_api_key_provider is not None else main_api_key
         self.brain = self._build_brain()
         if self._native_tool_qualification is not None and (
             not isinstance(self.brain, LocalHttpBrain)

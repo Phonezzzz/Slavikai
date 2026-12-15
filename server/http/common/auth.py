@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from aiohttp import web
 
 from config.http_server_config import HttpAuthConfig
-from server.http.common.key_delegation import KeyAccessContext, ProviderKeyDelegation
+from server.http.common.key_delegation import KeyAccessContext
 from server.http.common.request_identity import (
     CloudflareAccessTokenError,
     CloudflareAccessVerifier,
@@ -296,17 +296,16 @@ def _key_access_for_request(request: web.Request) -> KeyAccessContext:
     explicit grant a non-owner principal fails closed at the resolver
     (ADR-0007). A missing principal is never the owner.
     """
-    delegations_raw = request.app.get("provider_key_delegations", ())
-    delegations = tuple(
-        grant for grant in delegations_raw if isinstance(grant, ProviderKeyDelegation)
-    )
-    auth_config = request.app.get("auth_config")
+    app = request.app
+    auth_config = app.get("auth_config")
     return KeyAccessContext(
         principal_id=_request_principal_id(request) or "",
         # No auth config means no provable owner principal: fail
         # closed rather than guess one.
         owner_principal_id=(_owner_principal_id(auth_config) if auth_config is not None else ""),
-        delegations=delegations,
+        # Read live: a credential handle built from this context must
+        # observe revocation, not the grant set at request time.
+        delegations=lambda: app.get("provider_key_delegations", ()),
     )
 
 

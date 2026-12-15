@@ -149,6 +149,27 @@ class SettingsRuntimeBindings:
             api_keys_path=self._api_keys_path(),
         )
 
+    def provider_key_handle(
+        self,
+        provider: str,
+        *,
+        access: KeyAccessContext,
+        purpose: KeyPurpose = "chat",
+        embedded_api_key: str | None = None,
+    ) -> Callable[[], str | None]:
+        # Bounded credential handle (ADR-0007): re-resolve and
+        # re-gate on every use, with the api-keys path read live.
+        def _handle() -> str | None:
+            return ui_settings._resolve_provider_api_key(
+                provider,
+                access=access,
+                purpose=purpose,
+                embedded_api_key=embedded_api_key,
+                api_keys_path=self._api_keys_path(),
+            )
+
+        return _handle
+
     def provider_api_key_source(
         self,
         provider: str,

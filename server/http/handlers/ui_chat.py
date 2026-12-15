@@ -84,6 +84,7 @@ from server.http_api import (
     _normalize_plan_payload,
     _normalize_task_payload,
     _normalize_ui_decision,
+    _provider_key_handle,
     _publish_agent_activity,
     _publish_canvas_stream,
     _publish_chat_protocol_event,
@@ -1146,7 +1147,15 @@ async def _handle_ui_send_impl(
             )
             try:
                 agent.reconfigure_models(
-                    execution_model_config, main_api_key=execution_api_key, persist=False
+                    execution_model_config,
+                    main_api_key=None,
+                    persist=False,
+                    main_api_key_provider=_provider_key_handle(
+                        execution_model_config.provider,
+                        access=key_access,
+                        purpose="chat",
+                        embedded_api_key=execution_model_config.api_key,
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001
                 error_payload: dict[str, JSONValue] = {
@@ -2506,6 +2515,10 @@ async def handle_ui_approval_continue(
                             embedded_api_key=selected_config.api_key,
                         ),
                     )
+            except ProviderKeyDelegationRequired:
+                # Retryable once delegation is restored; the decision
+                # layer restores pending for this code.
+                return not_started(ProviderKeyDelegationRequired.code)
             except (ChatApprovalUnavailable, ChatGPTPlanError, ValueError, PermissionError):
                 return not_started("approval_continuation_unavailable")
             resume_security = None

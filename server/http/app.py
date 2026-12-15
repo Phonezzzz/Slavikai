@@ -514,29 +514,28 @@ def create_app(
             key_access = KeyAccessContext(
                 principal_id=scope.principal_id,
                 owner_principal_id=owner_principal_id,
-                delegations=tuple(provider_key_delegations),
+                # Live read: handles issued here must observe
+                # revocation, not the grant set at construction.
+                delegations=lambda: app.get("provider_key_delegations", provider_key_delegations),
             )
             # Main key first: a non-owner without a chat delegation is
             # refused before any Agent (and its brain) is constructed,
             # so the brain env fallback can never refill the owner key.
-            main_api_key = api._resolve_provider_api_key(
+            api._resolve_provider_api_key(
                 main_config.provider,
                 access=key_access,
                 purpose="chat",
                 embedded_api_key=main_config.api_key,
             )
-            embeddings_api_key: str | None = None
-            if embeddings_settings.provider == "openai":
-                try:
-                    embeddings_api_key = api._resolve_provider_api_key(
-                        "openai", access=key_access, purpose="embeddings"
-                    )
-                except ProviderKeyDelegationRequired:
-                    # Withhold the key; embeddings use then fails
-                    # explicitly in VectorIndex instead of spending the
-                    # owner key, without blocking a delegated/local
-                    # chat agent from being constructed.
-                    embeddings_api_key = None
+            # Embeddings key is a bounded handle, never the raw key:
+            # without an embeddings delegation its use fails
+            # explicitly in VectorIndex, and expiry/revocation stops
+            # an already-constructed Agent at the next request.
+            embeddings_key_handle = (
+                api._provider_key_handle("openai", access=key_access, purpose="embeddings")
+                if embeddings_settings.provider == "openai"
+                else None
+            )
             storage = principal_storage_paths(
                 principal_id=scope.principal_id,
                 owner_principal_id=owner_principal_id,
@@ -593,7 +592,13 @@ def create_app(
                 "AgentProtocol",
                 agent_factory(
                     main_config=main_config,
-                    main_api_key=main_api_key,
+                    main_api_key=None,
+                    main_api_key_provider=api._provider_key_handle(
+                        main_config.provider,
+                        access=key_access,
+                        purpose="chat",
+                        embedded_api_key=main_config.api_key,
+                    ),
                     user_id=scope.principal_id,
                     memory_db_path=str(storage.memory_db),
                     vectors_db_path=str(storage.vectors_db),
@@ -603,7 +608,8 @@ def create_app(
                     embeddings_provider=embeddings_settings.provider,
                     embeddings_local_model=embeddings_settings.local_model,
                     embeddings_openai_model=embeddings_settings.openai_model,
-                    embeddings_openai_api_key=embeddings_api_key,
+                    embeddings_openai_api_key=None,
+                    embeddings_openai_api_key_provider=embeddings_key_handle,
                     desktop_policy_store=resolved_desktop_policy_store,
                     desktop_run_coordinator=desktop_run_coordinator,
                     **workspace_kwargs,

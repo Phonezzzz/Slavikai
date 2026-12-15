@@ -347,6 +347,7 @@ def test_ui_session_resolution_uses_request_principal_and_session_scope() -> Non
                 main_api_key: str | None = None,
                 *,
                 persist: bool = True,
+                main_api_key_provider=None,
             ) -> None:
                 del main_config, main_api_key, persist
 

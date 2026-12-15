@@ -206,9 +206,14 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
                 error_type="invalid_request_error",
                 code="provider_key_missing",
             )
-        agent.reconfigure_models(config, main_api_key=key, persist=False)
+        key_handle = api._provider_key_handle(
+            config.provider, access=key_access, purpose="qualification"
+        )
+        agent.reconfigure_models(
+            config, main_api_key=None, persist=False, main_api_key_provider=key_handle
+        )
         current = _context_validator(config, key, key_access)
-        probe = LocalHttpBrain(config, api_key=key)
+        probe = LocalHttpBrain(config, api_key=None, api_key_provider=key_handle)
         if not isinstance(agent.brain, LocalHttpBrain) or (
             agent.brain.request_binding(config) != probe.request_binding(config)
         ):
