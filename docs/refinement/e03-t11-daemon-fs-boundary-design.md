@@ -230,11 +230,20 @@ process-helper-а, причём пункты 1–3 — не косметика, 
 
 ### 4.1. Точка применения и grant matrix
 
-`restrict_self` после загрузки config и конструкторов сервисов, до
-`serve_forever`; config в гранты не входит (после старта не нужен — это
-прямой выигрыш: скомпрометированный демон не перечитает config и не получит
-новые roots). Сокет/lock/run-base уже созданы; bind до restrict или после —
-bind внутри socket-dir гранта.
+`restrict_self` после загрузки config, но **до запуска любого фонового
+потока** и до `serve_forever`. Landlock ограничивает вызывающий поток и его
+будущих потомков, но не уже существующие соседние потоки того же процесса:
+конструктор `HostProcessService` сегодня безусловно стартует reaper-поток
+(`process.py:1998-2001`), и restrict после конструкторов оставил бы reaper
+вне границы в том же адресном пространстве, а self-probe главного потока
+показал бы отказ, не доказав confinement всего демона, как требует Q1.
+Поэтому реализация обязана: restrict в главном потоке до конструкторов,
+стартующих потоки (старт reaper-а и прочих фоновых потоков переносится после
+restrict; потоки, созданные после, наследуют домен), и аудит в точке
+restrict — живых потоков ровно один, иначе отказ старта. Config в гранты не
+входит (после старта не нужен — прямой выигрыш: скомпрометированный демон
+не перечитает config и не получит новые roots). Сокет/lock/run-base
+создаются до restrict; bind — внутри socket-dir гранта.
 
 Гранты (handled_access_fs — полный набор прав ABI, иначе не перечисленные
 права не запрещены; урок helper-а `spawn_helper.py:88-172`):
@@ -273,9 +282,10 @@ Landlock (ABI отсутствует, ruleset не применился, self-pr
 выдумывать PASS.
 
 Self-probe при старте после restrict: попытка открыть заведомо запрещённый
-путь (config-файл, `~/.ssh`) обязана дать EACCES; успех открытия = отказ
-старта. Это доказательство на самом демоне, а не на тестовом child-е, как
-требует Q1.
+путь (config-файл, `~/.ssh`) обязана дать EACCES и в главном потоке, и в
+потоке, созданном после restrict (reaper); успех открытия = отказ старта.
+Вместе с аудитом «один поток в точке restrict» это доказательство на самом
+демоне целиком, а не на тестовом child-е, как требует Q1.
 
 ### 4.3. Судьба desktop child и цена
 
@@ -303,7 +313,9 @@ Offline negative tests варианта: unit на построение ruleset 
 - **Worker** (сегодняшний демон минус spawn-поверхности): fs, diag-чтения,
   process-реестр и reaper-логика, desktop-политика (observe/control
   семантика, PD-002, скриншоты, stopped-marks), effect-проекция. Применяет
-  self-Landlock после загрузки config с узкой матрицей: roots, socket-dir,
+  self-Landlock после загрузки config и до запуска любого фонового потока
+  (та же дисциплина, что §4.1: restrict в главном потоке, аудит одного
+  потока, reaper стартует после restrict и наследует домен) с узкой матрицей: roots, socket-dir,
   trash, `/proc/self/mountinfo|meminfo|uptime` read, дерево кода ro (только
   если нужно ленивым импортам; цель — без exec-грантов вообще). Никаких
   сокетов сессии, никакого `/proc` write, никакого cgroup write, никакого
@@ -334,10 +346,24 @@ Offline negative tests варианта: unit на построение ruleset 
 - Lifecycle: broker стартует до worker-а или форкается worker-ом до
   restrict; worker при старте проверяет живость broker-а и его версию;
   смерть broker-а = desktop/process capabilities недоступны typed, fs/diag
-  продолжают работать (деградация по capability, не молчаливая). Restart
-  worker-а не убивает CUL/process target-ы broker-а без явного STOP;
-  orphan sweep process scope остаётся обязанностью broker-а при его старте,
-  как сегодня у демона.
+  продолжают работать (деградация по capability, не молчаливая).
+  **Сверка после рестарта worker-а обязательна.** Реестры run-ов живут в
+  памяти worker-а, а CUL/process target-ы при рестарте только worker-а
+  остаются живы в broker-е: без сверки новый worker не сможет адресовать
+  прежний CUL через STOP по `(principal_id, run_id)` и сможет создать
+  второй backend рядом с живым старым. Поэтому broker при spawn записывает
+  binding handle-а (`principal_id`, `run_id`, generation, время spawn), а
+  worker при старте, до допуска новой desktop/process работы, запрашивает
+  `broker.live_handles` и по каждой записи либо восстанавливает привязку в
+  свой реестр (STOP снова адресуем), либо подтверждённо завершает цель,
+  которую восстановить нельзя; неизвестные handle-ы без binding-а
+  завершаются. Это аналог сегодняшнего startup orphan sweep
+  (`process.py:3453-3504`), перенесённый на старт worker-а, а не только
+  broker-а. Симметрично при рестарте broker-а: CUL умирает по PDEATHSIG,
+  process scope переживают broker-а, и sweep scope своего namespace при
+  старте broker-а (как сегодня у демона) остаётся его обязанностью; worker
+  после потери broker-а помечает handle-ы недоступными typed и не считает
+  их settlement подтверждённым без сверки.
 - STOP (K-12): семантика и ownership binding `(principal_id, run_id)`
   остаются у worker-а/Execution; broker — исполнитель примитивов
   (killpg CUL, systemctl kill scope, cgroup.kill) с generation binding:
@@ -446,11 +472,15 @@ FS-части write по `/proc` (helper id-map), write по cgroup-поддер
    confinement (честная деградация до broker-а) или срез идёт сразу с п.2 —
    порядок решает TD. Тесты: unit ruleset; интеграционный демон в
    изолированных HOME/XDG: fs/trash/diag работают, прямой open вне матрицы
-   отказывает, недоступный Landlock = отказ старта.
+   отказывает в главном потоке и в reaper-потоке, restrict при живых
+   соседних потоках = отказ старта, недоступный Landlock = отказ старта.
 2. **Broker**: процесс, протокол §5.2, CUL spawn+stdio relay, gdbus enum,
    process spawn/systemctl/cgroup примитивы, generation binding STOP.
    Тесты: fake-CUL desktop observe/control offline, process profile
-   run/poll/kill, orphan sweep, смерть broker-а = typed недоступность
+   run/poll/kill, orphan sweep, рестарт worker-а при живых целях broker-а
+   (сверка live_handles: привязка восстановлена и STOP адресуем, либо цель
+   подтверждённо завершена до допуска новой работы; второй CUL рядом со
+   старым не создаётся), смерть broker-а = typed недоступность
    capabilities при живом fs. Гейты штатные; claim/roadmap обновляются
    только по доказанному.
 3. **Owner-live проверка** с согласием: doctor, observe+скриншот, control
