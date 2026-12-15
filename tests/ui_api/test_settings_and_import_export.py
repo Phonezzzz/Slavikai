@@ -1053,3 +1053,148 @@ def test_ui_tts_speak_success_with_relative_tool_path(monkeypatch, tmp_path) -> 
             await client.close()
 
     asyncio.run(run())
+
+
+def test_ui_tts_speak_readback_refuses_symlinked_audio_root(monkeypatch, tmp_path) -> None:
+    """DOT P2 (#390): HTTP readback itself, not only path derivation.
+
+    The audio root is a symlink into a foreign tree holding the named
+    file. The fd-based opener must refuse it like a missing file
+    instead of following the root into the foreign tree; there is no
+    separate is_symlink() pathname check to race against the open.
+    """
+    foreign_dir = tmp_path / "foreign" / "audio"
+    foreign_dir.mkdir(parents=True)
+    (foreign_dir / "tts_test.mp3").write_bytes(b"foreign-mp3")
+    linked_root = tmp_path / "sandbox" / "audio"
+    linked_root.parent.mkdir(parents=True)
+    linked_root.symlink_to(foreign_dir, target_is_directory=True)
+    monkeypatch.setattr("server.http.handlers.settings._SANDBOX_AUDIO_ROOT", linked_root)
+
+    async def run() -> None:
+        client = await _create_client(TtsAgent(audio_path=linked_root / "tts_test.mp3"))
+        try:
+            response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
+            assert response.status == 502
+            payload = await response.json()
+            assert payload["error"]["code"] == "tts_failed"
+            assert b"foreign-mp3" not in str(payload).encode()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_ui_tts_speak_readback_refuses_symlinked_file_and_oversize(monkeypatch, tmp_path) -> None:
+    """Planted symlink name and over-cap bytes fail on the HTTP branch,
+    preserving the previous 502/tts_failed error contract."""
+    audio_dir = tmp_path / "sandbox" / "audio"
+    audio_dir.mkdir(parents=True)
+    foreign = tmp_path / "foreign.mp3"
+    foreign.write_bytes(b"foreign-mp3")
+    (audio_dir / "tts_link.mp3").symlink_to(foreign)
+    (audio_dir / "tts_big.mp3").write_bytes(b"12345678")
+    monkeypatch.setattr("server.http.handlers.settings._SANDBOX_AUDIO_ROOT", audio_dir.resolve())
+    monkeypatch.setattr("server.http_api.MAX_TTS_AUDIO_BYTES", 4)
+
+    async def run() -> None:
+        for name in ("tts_link.mp3", "tts_big.mp3"):
+            client = await _create_client(TtsAgent(audio_path=audio_dir / name))
+            try:
+                response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
+                assert response.status == 502, name
+                payload = await response.json()
+                assert payload["error"]["code"] == "tts_failed", name
+            finally:
+                await client.close()
+
+    asyncio.run(run())
+
+
+def test_ui_tts_speak_readback_uses_agent_principal_root(monkeypatch, tmp_path) -> None:
+    """A scoped Agent's file reads from its own audio root; a foreign
+    principal's path with the same basename is not served."""
+    member_sandbox = tmp_path / "sandbox-principals" / "member-hash"
+    member_audio = member_sandbox / "audio"
+    member_audio.mkdir(parents=True)
+    (member_audio / "tts_test.mp3").write_bytes(b"member-mp3")
+    owner_audio = tmp_path / "sandbox" / "audio"
+    owner_audio.mkdir(parents=True)
+    (owner_audio / "tts_test.mp3").write_bytes(b"owner-mp3")
+    monkeypatch.setattr("server.http.handlers.settings._SANDBOX_AUDIO_ROOT", owner_audio.resolve())
+
+    async def run() -> None:
+        agent = TtsAgent(audio_path=member_audio / "tts_test.mp3")
+        agent.fallback_sandbox_root = member_sandbox  # type: ignore[attr-defined]
+        client = await _create_client(agent)
+        try:
+            response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
+            assert response.status == 200
+            assert await response.read() == b"member-mp3"
+        finally:
+            await client.close()
+
+        foreign_agent = TtsAgent(audio_path=owner_audio / "tts_test.mp3")
+        foreign_agent.fallback_sandbox_root = member_sandbox  # type: ignore[attr-defined]
+        client = await _create_client(foreign_agent)
+        try:
+            response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
+            assert response.status == 502
+            payload = await response.json()
+            assert payload["error"]["code"] == "tts_failed"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_ui_tts_speak_readback_symlink_loop_is_502_not_500(monkeypatch, tmp_path) -> None:
+    """Gemini finding (#390): Path.resolve() on a symlink loop raises
+    RuntimeError/OSError; the readback must answer its controlled
+    502 tts_failed, not an unhandled 500."""
+    audio_dir = tmp_path / "sandbox" / "audio"
+    audio_dir.mkdir(parents=True)
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    monkeypatch.setattr("server.http.handlers.settings._SANDBOX_AUDIO_ROOT", audio_dir.resolve())
+
+    async def run() -> None:
+        client = await _create_client(TtsAgent(audio_path=loop / "tts_test.mp3"))
+        try:
+            response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
+            assert response.status == 502
+            payload = await response.json()
+            assert payload["error"]["code"] == "tts_failed"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_ui_tts_speak_readback_system_error_is_502(monkeypatch, tmp_path) -> None:
+    """EMFILE/EIO propagated by the fd opener is a controlled 502
+    tts_failed on the HTTP branch, not a 500 and not "not found"."""
+    import errno
+
+    audio_dir = tmp_path / "sandbox" / "audio"
+    audio_dir.mkdir(parents=True)
+    (audio_dir / "tts_test.mp3").write_bytes(b"fake-mp3")
+    monkeypatch.setattr("server.http.handlers.settings._SANDBOX_AUDIO_ROOT", audio_dir.resolve())
+
+    def emfile(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        del args, kwargs
+        raise OSError(errno.EMFILE, "too many open files")
+
+    monkeypatch.setattr("server.http.handlers.settings.read_audio_bytes", emfile)
+
+    async def run() -> None:
+        client = await _create_client(TtsAgent(audio_path=audio_dir / "tts_test.mp3"))
+        try:
+            response = await client.post("/ui/api/tts/speak", json={"text": "Привет"})
+            assert response.status == 502
+            payload = await response.json()
+            assert payload["error"]["code"] == "tts_failed"
+        finally:
+            await client.close()
+
+    asyncio.run(run())

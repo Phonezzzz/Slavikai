@@ -32,14 +32,37 @@ from server.http.common.runtime_contract import (
     _agent_scope,
     _resolve_agent,
 )
-from server.http.common.workspace_runtime import _read_workspace_file_bytes
 from server.http.handlers.chatgpt_plan import chatgpt_plan_context
 from server.preferences_store import PERSONAL_FIELDS, PreferencesConflictError, PreferencesStore
 from server.ui_hub import UIHub
 from shared.models import JSONValue
+from tools.audio_storage import read_audio_bytes
 
 logger = logging.getLogger("SlavikAI.HttpAPI")
-_SANDBOX_AUDIO_ROOT = Path("sandbox/audio").resolve()
+#: Legacy owner audio area, used only when the resolved Agent carries
+#: no per-principal sandbox root (static/direct owner construction).
+#: Deliberately not resolve()d: resolving a symlinked ``sandbox/audio``
+#: at import would hand the fd opener the foreign target directory
+#: itself, defeating its O_NOFOLLOW root check.
+_SANDBOX_AUDIO_ROOT = Path("sandbox/audio")
+
+
+def _agent_audio_root(agent: object) -> Path:
+    """Audio root of the Agent that produced the TTS file.
+
+    A scoped Agent binds TTS/STT to ``<fallback_sandbox_root>/audio``
+    (owner ``sandbox/audio``, member ``sandbox-principals/<hash>/audio``
+    outside the owner's tool area, managed pool ``<managed>/audio``),
+    so the readback must validate against that same root — never the
+    shared legacy root, which would both reject a managed owner's
+    file and accept a path the caller's tool could not have written.
+    The root is not resolve()d here: the fd-based read below refuses
+    a symlinked audio directory instead of following it.
+    """
+    sandbox_root = getattr(agent, "fallback_sandbox_root", None)
+    if isinstance(sandbox_root, (str, Path)) and str(sandbox_root).strip():
+        return Path(sandbox_root) / "audio"
+    return _SANDBOX_AUDIO_ROOT
 
 
 async def handle_ui_provider_probe(request: web.Request) -> web.Response:
@@ -1054,29 +1077,52 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
             code="tts_failed",
         )
 
+    audio_root = _agent_audio_root(agent)
     candidate = Path(file_path_raw.strip())
     try:
-        audio_rel = candidate.relative_to(_SANDBOX_AUDIO_ROOT)
+        audio_rel = candidate.relative_to(audio_root)
     except ValueError:
-        # The stock TtsTool returns a path relative to the server working
-        # directory (SANDBOX_AUDIO = Path("sandbox/audio")); resolve it
+        # The legacy TtsTool returns a path relative to the server
+        # working directory (sandbox/audio/tts_….mp3); resolve it
         # against the working directory first, as the pre-SEC-04 code
         # did. The fd-based read below re-validates the result, so
-        # resolve() here only maps the name, it grants nothing.
+        # resolve() here only maps the name, it grants nothing. A
+        # scoped tool returns its own principal root, so a foreign
+        # principal's audio path never maps into this root.
         try:
-            audio_rel = candidate.resolve().relative_to(_SANDBOX_AUDIO_ROOT)
-        except ValueError:
+            audio_rel = candidate.resolve().relative_to(audio_root.resolve())
+        except (ValueError, OSError, RuntimeError):
+            # resolve() can also fail on a symlink loop (RuntimeError)
+            # or an unreadable component (OSError): same controlled
+            # 502 as a foreign path, never an unhandled 500.
             return error_response(
                 status=502,
                 message="TTS tool вернул недопустимый путь аудиофайла.",
                 error_type="upstream_error",
                 code="tts_failed",
             )
+    if len(audio_rel.parts) != 1:
+        # TTS writes a single basename into the audio root; anything
+        # nested is not a file this tool produced.
+        return error_response(
+            status=502,
+            message="TTS tool вернул недопустимый путь аудиофайла.",
+            error_type="upstream_error",
+            code="tts_failed",
+        )
     try:
-        audio_bytes = _read_workspace_file_bytes(
-            str(audio_rel),
-            workspace_root=_SANDBOX_AUDIO_ROOT,
-            max_download_bytes=api.MAX_TTS_AUDIO_BYTES,
+        # Same fd-based audio opener as STT: the root itself and the
+        # file are opened O_NOFOLLOW and pinned by fd, so a symlinked
+        # audio root (or one swapped in after the path mapping above)
+        # fails closed as a missing file instead of redirecting the
+        # readback into another principal's tree. No separate
+        # is_symlink() pathname check: it would validate one object
+        # and read another. The byte cap is enforced on the bytes
+        # actually read from the pinned fd.
+        audio_bytes = read_audio_bytes(
+            audio_root,
+            audio_rel.name,
+            max_bytes=api.MAX_TTS_AUDIO_BYTES,
         )
     except FileNotFoundError:
         return error_response(
@@ -1089,6 +1135,15 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
         return error_response(
             status=502,
             message=f"TTS tool вернул недопустимый путь аудиофайла: {exc}",
+            error_type="upstream_error",
+            code="tts_failed",
+        )
+    except OSError:
+        # System error (EMFILE/EIO) from the fd opener, propagated
+        # instead of masked as not-found: same controlled 502.
+        return error_response(
+            status=502,
+            message="Не удалось прочитать аудиофайл TTS.",
             error_type="upstream_error",
             code="tts_failed",
         )

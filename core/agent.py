@@ -721,14 +721,30 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         tts_http_client = HttpClient(HttpConfig(max_bytes=20_000_000))
         register_tool(
             "tts",
-            TtsTool(tts_http_client, api_key_provider=self._tool_key_handle("openai", "tts")),
+            TtsTool(
+                tts_http_client,
+                api_key_provider=self._tool_key_handle("openai", "tts"),
+                audio_root_getter=lambda: (
+                    self.fallback_sandbox_root / "audio"
+                    if self.fallback_sandbox_root is not None
+                    else None
+                ),
+            ),
             enabled=self.tools_enabled.get("tts", False),
             capability="exec",
             risk_classes=["execute", "network", "external_side_effect"],
         )
         register_tool(
             "stt",
-            SttTool(http_client, api_key_provider=self._tool_key_handle("openai", "stt")),
+            SttTool(
+                http_client,
+                api_key_provider=self._tool_key_handle("openai", "stt"),
+                audio_root_getter=lambda: (
+                    self.fallback_sandbox_root / "audio"
+                    if self.fallback_sandbox_root is not None
+                    else None
+                ),
+            ),
             enabled=self.tools_enabled.get("stt", False),
             capability="exec",
             risk_classes=["execute", "network", "external_side_effect"],

@@ -9,11 +9,12 @@ from pathlib import Path
 
 from config.tts_config import TtsConfig
 from shared.models import ToolRequest, ToolResult
+from tools.audio_storage import LEGACY_AUDIO_ROOT, resolve_audio_root, write_audio
 from tools.http_client import HttpClient, HttpResult
 from tools.provider_key import resolve_tool_api_key
 
-SANDBOX_AUDIO = Path("sandbox/audio")
-SANDBOX_AUDIO.mkdir(parents=True, exist_ok=True)
+#: Legacy owner audio area; scoped Agents bind a per-principal root.
+SANDBOX_AUDIO = LEGACY_AUDIO_ROOT
 
 
 class TtsTool:
@@ -23,9 +24,15 @@ class TtsTool:
         config: TtsConfig | None = None,
         *,
         api_key_provider: Callable[[], str | None] | None = None,
+        audio_root_getter: Callable[[], Path | None] | None = None,
     ) -> None:
         self.http = http_client
         self.config = config or TtsConfig()
+        # Per-principal audio root bound by the owning Agent (owner:
+        # sandbox/audio; member: sandbox-principals/<hash>/audio,
+        # outside the owner's tool area). None keeps the legacy
+        # shared root for direct/local owner construction only.
+        self._audio_root_getter = audio_root_getter
         # Bounded credential handle (ADR-0007): when present it is the
         # only key source and is re-gated on every provider request.
         self._api_key_provider = api_key_provider
@@ -103,9 +110,13 @@ class TtsTool:
             return ToolResult.failure(str(exc))
 
         file_name = self._build_filename(text, fmt)
-        file_path = SANDBOX_AUDIO / file_name
         try:
-            file_path.write_bytes(audio_data)
+            # O_EXCL|O_NOFOLLOW write inside the caller's own audio
+            # root: a symlinked root or target name cannot redirect
+            # the synthesis into another principal's tree.
+            file_path = write_audio(
+                resolve_audio_root(self._audio_root_getter), file_name, audio_data
+            )
         except Exception as exc:  # noqa: BLE001
             return ToolResult.failure(f"Ошибка записи файла озвучки: {exc}")
 

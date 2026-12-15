@@ -168,13 +168,13 @@ TOOL_METADATA: dict[str, ToolMetadata] = {
     ),
     "stt": ToolMetadata(
         description=(
-            "Transcribe an audio file from sandbox/audio through the configured STT provider."
+            "Transcribe an audio file from the caller's own audio area through the STT provider."
         ),
         parameters_schema=_schema(
             {
                 "file_path": {
                     "type": "string",
-                    "description": "Audio filename or path under sandbox/audio.",
+                    "description": "Audio filename in the caller's own audio area (basename).",
                 },
                 "language": {
                     "type": "string",

@@ -368,8 +368,29 @@ root/browse/tree/file/git status/diff, session security, terminal
 get/stream, chat events) чужой session id отклоняют; desktop approvals,
 ChatGPT plan status и model capabilities — owner-only; bridge effects
 отклоняют чужой principal filter; memory items привязаны к subject
-вызывающего. Claim `identity.principal_isolation` (partial — остаток ниже
-не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`.
+вызывающего. TTS/STT audio storage теперь per-principal: scoped Agent
+привязывает audio tools к `<fallback_sandbox_root>/audio` (owner —
+legacy `sandbox/audio`, member/automation —
+`sandbox-principals/<hash>/audio` вне owner `sandbox/` tool area,
+managed pool — `<managed root>/audio`): синтез пишет и transcription
+читает по basename только внутри root вызывающего, одно и то же имя
+держит контент своего principal, файл только в чужом root (или названный
+чужим/traversal путём) неотличим от отсутствующего, symlinked audio
+root и подсаженный symlink на имя файла fail-closed
+(`O_NOFOLLOW` dir/file, `O_EXCL` create, fstat regular), а не редиректят
+чтение/запись через principals. Owner-only HTTP TTS readback валидирует
+путь против audio root агента-производителя (legacy `sandbox/audio` —
+только static/direct owner construction) и читает тем же fd-based
+audio opener, что и STT (`O_NOFOLLOW` на root и файл, лимит — по
+фактически прочитанным байтам): symlinked root, включая подменённый
+после проверки пути, отклоняется как отсутствующий файл, отдельной
+pathname-проверки `is_symlink()` нет; HTTP STT остаётся owner-only и
+без диска (multipart bytes). Отдельных audio list/delete/download endpoints нет: листинг/
+чтение/запись audio — через fs tool в sandbox-области вызывающего,
+session download/export привязаны к principal сессии. Claim
+`identity.principal_isolation` v14 (partial — остаток ниже
+не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
+audio — `tests/test_principal_audio_isolation.py`.
 
 **Остаток.** Claim остаётся partial. Существующие сессии member с уже
 установленным yolo/desktop не мигрируются молча — решение Owner, если такие
@@ -383,7 +404,11 @@ member+index как продуктовое решение в каноне не �
 каталогу вне home, доступному процессу, кроме private runtime paths. Создание
 сессии по клиентскому id отличимо от отказа (см. выше). `/healthz` публичен,
 но version/build_sha больше не отдаёт (только owner diagnostics, см. E08).
-Automation
+Audio-файлы, которые member/automation синтез успел записать в ранее
+общий `sandbox/audio` до разделения, остаются в области owner и не
+мигрируются. Direct/local конструкция audio tools без привязанного root
+сохраняет legacy общий `sandbox/audio` (только owner-процесс;
+static-agent режим остаётся owner-bound). Automation
 lane — один principal на токен (api и admin — разные principal). Key
 delegation (ADR-0007) закрыта на уровне application resolver: он получает
 principal и purpose, owner principal использует свой ключ (env, сохранённый
