@@ -271,6 +271,52 @@ def test_model_visible_url_drops_unknown_query_fragment_and_userinfo() -> None:
     )
 
 
+def test_redact_urls_in_text_consumes_bracketed_secret_tail() -> None:
+    # DOT P2 2026-12-15 on #381: brackets/quotes are legal inside a
+    # query or fragment; stopping the match there left the secret tail
+    # in read/find text, titles and logs.
+    from shared.sanitize import redact_urls_in_text
+
+    cases = {
+        "go https://example.test/cb?xyzzy=(magic-1) end": (
+            "go https://example.test/cb?[redacted] end"
+        ),
+        "go https://example.test/cb?xyzzy=[magic-2] end": (
+            "go https://example.test/cb?[redacted] end"
+        ),
+        "go https://example.test/app#frag={magic-3} end": (
+            "go https://example.test/app#[redacted] end"
+        ),
+        "go https://example.test/cb?xyzzy='magic-4' end": (
+            "go https://example.test/cb?[redacted]' end"
+        ),
+        # Surrounding punctuation is not part of the URL and survives.
+        "(see https://example.test/plain)": "(see https://example.test/plain)",
+        "[link](https://example.test/cb?xyzzy=magic-5)": (
+            "[link](https://example.test/cb?[redacted])"
+        ),
+        '"https://example.test/cb?xyzzy=magic-6"': '"https://example.test/cb?[redacted]"',
+        # Commas, dots, semicolons and pipes inside the query are
+        # consumed with it; only sentence punctuation after the URL
+        # is peeled back into the text.
+        "go https://example.test/cb?xyzzy=magic-7,more.end;tail|pipe end": (
+            "go https://example.test/cb?[redacted] end"
+        ),
+        "go https://example.test/cb?xyzzy=magic-8. Next": (
+            "go https://example.test/cb?[redacted]. Next"
+        ),
+        "<https://example.test/cb?xyzzy=magic-9>": "<https://example.test/cb?[redacted]>",
+        "`https://example.test/cb?xyzzy=magic-10`": "`https://example.test/cb?[redacted]`",
+        "go https://example.test/app#frag=(magic-11),x end": (
+            "go https://example.test/app#[redacted] end"
+        ),
+    }
+    for raw, expected in cases.items():
+        result = redact_urls_in_text(raw)
+        assert result == expected, raw
+        assert "magic" not in result
+
+
 def test_sanitize_record_scrubs_urls_in_any_string_field() -> None:
     sanitized = sanitize_record(
         {

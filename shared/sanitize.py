@@ -42,7 +42,12 @@ _URL_CREDENTIAL_RE = re.compile(r"(?i)(https?://[^\s:/@]+:)([^\s@]+)(@)")
 _URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api[-_]?key|authorization|passwd|password|secret|token)=)([^&\s#]+)"
 )
-_URL_IN_TEXT_RE = re.compile(r"(?i)\b(?:https?|wss?|ftp)://[^\s<>\"'()\[\]{}|]+")
+# Free-text URL boundary is ambiguous: brackets, quotes and pipes are
+# legal inside a query/fragment, so stopping at them would leave the
+# tail of a secret in the text (DOT P2 2026-12-15 on #381). Consume
+# everything up to whitespace/angle brackets and peel only trailing
+# punctuation that cannot belong to the URL (see redact_urls_in_text).
+_URL_IN_TEXT_RE = re.compile(r"(?i)\b(?:https?|wss?|ftp)://[^\s<>]+")
 
 
 def _mask_value(value: Any) -> str:
@@ -209,9 +214,22 @@ def redact_urls_in_text(value: str) -> str:
     def _sub(match: re.Match[str]) -> str:
         url = match.group(0)
         trailing = ""
-        while url and url[-1] in ".,;:!?":
-            trailing = url[-1] + trailing
-            url = url[:-1]
+        while url:
+            last = url[-1]
+            if last in ".,;:!?'\"\u0060":
+                trailing = last + trailing
+                url = url[:-1]
+                continue
+            # A closing bracket belongs to the surrounding text only
+            # when it is unbalanced inside the matched URL; a balanced
+            # one can be part of the query/fragment and must be
+            # consumed with it, not left behind as a secret tail.
+            opener = {")": "(", "]": "[", "}": "{"}.get(last)
+            if opener is not None and url.count(last) > url.count(opener):
+                trailing = last + trailing
+                url = url[:-1]
+                continue
+            break
         return redact_url_secrets(url) + trailing
 
     return _URL_IN_TEXT_RE.sub(_sub, value)
