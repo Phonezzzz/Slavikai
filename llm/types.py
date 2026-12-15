@@ -23,8 +23,22 @@ def is_chatgpt_plan_provider(provider: str) -> bool:
     return re.fullmatch(r"chatgpt-plan-[0-9a-f]{32}", provider) is not None
 
 
+ContextLimitSource = Literal["verified_capability", "route_configuration"]
+
+
 @dataclass(frozen=True)
 class ModelConfig:
+    """Конфигурация одного маршрута модели.
+
+    K-13: лимит маршрута задаётся явно и с источником. ``context_limit_tokens``
+    — полный проверенный/сконфигурированный лимит контекста в токенах,
+    ``input_budget_chars`` — отдельный явный бюджет сериализованного входа
+    в символах для char-pipeline. Одно из другого не выводится: пересчёт
+    chars <-> tokens по предполагаемому отношению запрещён. ``max_tokens``
+    — резерв ответа в токенах, а не лимит входа. Отсутствие лимитов —
+    честный unknown, а не значение по умолчанию.
+    """
+
     provider: str
     model: str
     temperature: float = 0.7
@@ -41,6 +55,31 @@ class ModelConfig:
     reasoning_summary_wait: bool | None = None
     diffusing: bool | None = None
     web_search_enabled: bool = False
+    context_limit_tokens: int | None = None
+    input_budget_chars: int | None = None
+    context_limit_source: ContextLimitSource | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("max_tokens", "context_limit_tokens", "input_budget_chars"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive int when configured")
+        has_limit = self.context_limit_tokens is not None or self.input_budget_chars is not None
+        if has_limit and self.context_limit_source not in (
+            "verified_capability",
+            "route_configuration",
+        ):
+            raise ValueError("context_limit_source is required when a route limit is configured")
+        if not has_limit and self.context_limit_source is not None:
+            raise ValueError("context_limit_source requires a configured route limit")
+        if (
+            self.context_limit_tokens is not None
+            and self.max_tokens is not None
+            and self.max_tokens >= self.context_limit_tokens
+        ):
+            raise ValueError("max_tokens output reserve must leave room within context limit")
 
 
 CacheAccounting = Literal["subset_of_prompt"]

@@ -15,8 +15,10 @@ Boundaries, mirroring the seam contract:
   system prompt, serialize schemas and set limits afterwards; those
   bytes are not visible here and are not claimed.
 - Chars, not tokens, and no invented budget: ``over_budget`` is ``None``
-  unless the caller explicitly configured ``budget_chars`` (the model
-  context limit source is TD contract K-13).
+  unless an explicit char budget is known — either ``budget_chars`` or a
+  ``RouteContextBudget`` with ``input_budget_chars`` (K-13,
+  ``llm/route_limits.py``). A token-only limit stays ``partial`` and
+  yields no char verdict; chars are never converted to tokens.
 - Wiring (passing the observer into the loop) is Execution composition;
   this module deliberately does not import ``core.tool_loop``.
 """
@@ -26,7 +28,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from llm.prefix_stability import (
     PrefixSegment,
@@ -35,6 +37,7 @@ from llm.prefix_stability import (
     compare_prefixes,
     tool_schemas_segment,
 )
+from llm.route_limits import RouteContextBudget
 from llm.types import ToolSpec
 from shared.models import LLMMessage
 
@@ -69,6 +72,11 @@ class GenerationObservation:
     tool_count: int
     prefix: PrefixStabilityReport | None
     over_budget: bool | None
+    budget_chars: int | None = None
+    budget_state: Literal["unknown", "partial", "known", "explicit_chars"] = "unknown"
+    context_limit_tokens: int | None = None
+    output_reserve_tokens: int | None = None
+    limit_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +87,7 @@ class GenerationObserverSummary:
     max_total_chars: int
     min_prefix_reuse_ratio: float | None
     over_budget_iterations: int
+    unknown_budget_iterations: int
     last: GenerationObservation | None
 
 
@@ -90,15 +99,34 @@ class GenerationObserver:
     per-iteration history.
     """
 
-    def __init__(self, *, budget_chars: int | None = None) -> None:
-        if budget_chars is not None and budget_chars <= 0:
+    def __init__(
+        self,
+        *,
+        budget_chars: int | None = None,
+        route_budget: RouteContextBudget | None = None,
+    ) -> None:
+        if budget_chars is not None and (
+            isinstance(budget_chars, bool) or not isinstance(budget_chars, int) or budget_chars <= 0
+        ):
             raise ValueError("budget_chars must be > 0 when configured")
-        self._budget_chars = budget_chars
+        if (
+            route_budget is not None
+            and budget_chars is not None
+            and route_budget.input_budget_chars != budget_chars
+        ):
+            raise ValueError("budget_chars conflicts with route_budget input_budget_chars")
+        self._route_budget = route_budget
+        self._budget_chars = (
+            budget_chars
+            if budget_chars is not None
+            else (route_budget.input_budget_chars if route_budget is not None else None)
+        )
         self._previous: PrefixSnapshot | None = None
         self._observations = 0
         self._max_total_chars = 0
         self._min_reuse: float | None = None
         self._over_budget_iterations = 0
+        self._unknown_budget_iterations = 0
         self._last: GenerationObservation | None = None
 
     def __call__(self, view: GenerationRequestViewLike) -> GenerationObservation:
@@ -123,6 +151,21 @@ class GenerationObserver:
             tool_count=len(view.tools or ()),
             prefix=prefix,
             over_budget=over_budget,
+            budget_chars=self._budget_chars,
+            budget_state=(
+                self._route_budget.state
+                if self._route_budget is not None
+                else ("explicit_chars" if self._budget_chars is not None else "unknown")
+            ),
+            context_limit_tokens=(
+                self._route_budget.context_limit_tokens if self._route_budget is not None else None
+            ),
+            output_reserve_tokens=(
+                self._route_budget.output_reserve_tokens if self._route_budget is not None else None
+            ),
+            limit_source=(
+                self._route_budget.limit_source if self._route_budget is not None else None
+            ),
         )
         self._previous = snapshot
         self._observations += 1
@@ -132,6 +175,8 @@ class GenerationObserver:
             self._min_reuse = reuse if self._min_reuse is None else min(self._min_reuse, reuse)
         if over_budget:
             self._over_budget_iterations += 1
+        if over_budget is None:
+            self._unknown_budget_iterations += 1
         self._last = observation
         return observation
 
@@ -141,6 +186,7 @@ class GenerationObserver:
             max_total_chars=self._max_total_chars,
             min_prefix_reuse_ratio=self._min_reuse,
             over_budget_iterations=self._over_budget_iterations,
+            unknown_budget_iterations=self._unknown_budget_iterations,
             last=self._last,
         )
 

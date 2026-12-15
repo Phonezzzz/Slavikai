@@ -36,6 +36,9 @@ def model_config_from_dict(data: dict[str, Any]) -> ModelConfig:
         reasoning_summary_wait=data.get("reasoning_summary_wait"),
         diffusing=data.get("diffusing"),
         web_search_enabled=web_search_enabled,
+        context_limit_tokens=data.get("context_limit_tokens"),
+        input_budget_chars=data.get("input_budget_chars"),
+        context_limit_source=data.get("context_limit_source"),
     )
 
 

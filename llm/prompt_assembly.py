@@ -13,11 +13,13 @@ Slice 1 измеряет компоненты запроса, Slice 8 сжима
 Что это НЕ делает
 -----------------
 - Не выдумывает источник полного бюджета: ``total_budget_chars`` —
-  обязательный явный аргумент, источника лимита контекста модели в
-  репозитории нет (K-13, TD). Fallback запрещён.
-- Не пересчитывает output reserve из токенов в символы: резерв задаётся
-  вызывающей стороной уже в chars; ``max_tokens`` провайдера — другая
-  единица, и молчаливая конверсия занижала бы или завышала бюджет.
+  обязательный явный аргумент; источник лимита маршрута — K-13
+  (``llm/route_limits.py``: явная конфигурация/capability с источником,
+  без значений — unknown). Fallback запрещён.
+- Не пересчитывает output reserve из токенов в символы: в legacy-плане
+  резерв задаётся вызывающей стороной уже в chars, в route-плане резерв
+  остаётся отдельно в токенах, а ``input_budget_chars`` — бюджет именно
+  входа; молчаливая конверсия занижала бы или завышала бюджет.
 - Не обрезает фиксированные компоненты и не решает политику при
   infeasible плане: если fixed + reserve не оставляют истории ни одного
   символа, результат — явный факт ``feasible=False`` с размером
@@ -41,12 +43,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from llm.context_checkpoint import MemoryProvenanceRef
 from llm.context_pipeline import ContextPipelineResult, run_context_pipeline
 from llm.prefix_stability import PrefixSnapshot
 from llm.prompt_budget import BudgetUnit
 from llm.prompt_budget import tool_schemas_chars as measure_tool_schemas_chars
+from llm.route_limits import RouteContextBudget
 from llm.types import ToolSpec
 from llm.working_set import DEFAULT_MIN_STUB_CHARS
 from shared.models import JSONValue, LLMMessage
@@ -225,3 +229,51 @@ def assemble_context(
         min_stub_chars=min_stub_chars,
     )
     return AssembledContextResult(plan=plan, pipeline=pipeline)
+
+
+@dataclass(frozen=True)
+class RoutePromptAssemblyPlan:
+    """План assembly по бюджету маршрута K-13.
+
+    ``state="unknown"`` — char-бюджет входа не задан: план не строится и
+    гарантия допуска не выдаётся (это не infeasible и не превышение).
+    ``feasible``/``infeasible`` — план построен по явному
+    ``input_budget_chars``; резерв ответа при этом остаётся в токенах в
+    ``route_budget.output_reserve_tokens`` и в символы не пересчитывается.
+    """
+
+    state: Literal["unknown", "feasible", "infeasible"]
+    route_budget: RouteContextBudget
+    plan: PromptAssemblyPlan | None
+
+
+def plan_route_prompt_assembly(
+    route_budget: RouteContextBudget,
+    *,
+    system_texts: Sequence[str] = (),
+    memory_slot_texts: Sequence[str] = (),
+    tools: Sequence[ToolSpec] | None = None,
+    policy_texts: Sequence[str] = (),
+) -> RoutePromptAssemblyPlan:
+    """Спланировать assembly по маршруту: tools считаются до отправки.
+
+    Фиксированные компоненты (system, memory slots, tool schemas,
+    policy) измеряются по фактическим текстам/схемам; остаток явного
+    char-бюджета входа — бюджет истории. Токенный лимит без
+    ``input_budget_chars`` плана не даёт: пересчёт запрещён.
+    """
+    if route_budget.input_budget_chars is None:
+        return RoutePromptAssemblyPlan(state="unknown", route_budget=route_budget, plan=None)
+    plan = plan_from_texts(
+        total_budget_chars=route_budget.input_budget_chars,
+        system_texts=system_texts,
+        memory_slot_texts=memory_slot_texts,
+        tools=tools,
+        policy_texts=policy_texts,
+        output_reserve_chars=0,
+    )
+    return RoutePromptAssemblyPlan(
+        state="feasible" if plan.feasible else "infeasible",
+        route_budget=route_budget,
+        plan=plan,
+    )

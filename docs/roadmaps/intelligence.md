@@ -2,7 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-Сверено с `2d66ec9c`. Датированные срезы показывают границы доказательства.
+Сверено с `3ae51aed`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -134,9 +134,12 @@ stale/unknown явными фактами, обязательное содерж
   итерации измеряется тело запроса, которое builder провайдера (`prepare_provider_payload`)
   передаёт в отправку, включая tool schemas и провайдерские поля (`tool_choice`, `max_tokens`,
   `thinking`, `stream`); резерв ответа виден как значение `max_tokens` в токенах и в символы не
-  пересчитывается. Вердикт `over_budget` выносится только при явно переданном бюджете;
-  источника лимита контекста модели в репозитории нет (K-13), поэтому в production
-  `budget_chars`/`over_budget` = `None`.
+  пересчитывается. Вердикт `over_budget` выносится только при явно известном char-бюджете:
+  Slice 19 дал источник K-13 внутри Intelligence (`llm/route_limits.py` +
+  `ModelConfig.context_limit_tokens`/`input_budget_chars`/`context_limit_source`,
+  roundtrip в `config/model_store.py`), но значения по конкретным маршрутам ещё не
+  заданы и wiring в production не подключён, поэтому там по-прежнему
+  `budget_chars`/`over_budget` = `None` (явный unknown, не гарантия допуска).
 - Граница этого среза: Auto Run (`core/auto_preset.py`) вызывает тот же `AgentToolLoop` без
   callback и замеров не даёт; проба и отправка собирают payload одним builder'ом, и тест
   сверяет замер с телом mock POST, но это не один объект, измеренный в точке отправки.
@@ -173,6 +176,21 @@ Slice 12 дал отчёт configured vs effective capability маршрута
 unknown, а не выдуманная таблица). Граница: cache control и pinning
 не включаются, live acceptance по-прежнему требует разрешённого
 маршрута Owner.
+Slice 19 дал доступную часть K-13 внутри Intelligence: явный лимит
+маршрута в конфигурации (`context_limit_tokens` — полный лимит в
+токенах, `input_budget_chars` — отдельный бюджет сериализованного
+входа в символах, `context_limit_source` обязателен при заданном
+лимите; `max_tokens` — резерв ответа отдельно в токенах и обязан
+оставлять место внутри лимита), валидацию при создании/загрузке
+конфига, roundtrip в model store и вывод бюджета
+(`llm/route_limits.py`: unknown/partial/known, токенный бюджет входа =
+лимит минус резерв, пересчёт chars<->tokens запрещён — токенный лимит
+без char-бюджета даёт partial и никакого char-вердикта). Отчёт
+capability показывает состояние бюджета явными кодами
+`context_budget_unknown`/`context_budget_partial`. Граница: значения
+лимитов по конкретным маршрутам не заданы (не копируются из
+документации провайдеров), live-проверка capability не проводилась,
+runtime wiring и transform — Execution; до этого observe-only.
 
 
 
@@ -191,8 +209,9 @@ schemas; в runtime не подключено, порядок сборки не 
 ограничивают отдельные части, но не весь запрос. Диагностический замер отдельно собранного тела
 запроса на каждой итерации chat tool loop (DeepSeek, local OpenAI-compatible HTTP) есть; он в
 символах и предназначен для диагностики, а не для admission или compaction. Auto Run не
-покрыт. Проверенное значение лимита маршрута (K-13) пока не подключено, поэтому в production
-`budget_chars`/`over_budget` = `None` и вердикт не выносится.
+покрыт. Источник лимита маршрута K-13 реализован в Slice 19 (см. выше), но значения по
+маршрутам не заданы и production wiring не подключён, поэтому в production по-прежнему
+`budget_chars`/`over_budget` = `None` и вердикт не выносится (явный unknown).
 
 Slice 17 дал consumer для observer-seam Execution (`on_generation_request`,
 каждая итерация tool loop, frozen копии adapter input): `llm/generation_observer.py`
@@ -201,8 +220,16 @@ stability против предыдущей итерации Slice 6, over_budge
 заданном бюджете) и bounded агрегат без роста памяти на длинном loop.
 Граница: observe-only, измеряется adapter input, а не provider body (system
 инжекция адаптера и лимиты не видны); wiring в loop — композиция Execution,
-источник бюджета — K-13 (Intelligence + Execution), transform/compaction по-прежнему требует
-transform-seam.
+transform/compaction по-прежнему требует transform-seam.
+Slice 19 подключил observer и assembly к бюджету маршрута K-13:
+`GenerationObserver(route_budget=...)` выносит вердикт только при известном
+`input_budget_chars`, различает unknown/partial/known, считает
+unknown-итерации отдельно и отклоняет конфликтующий явный `budget_chars`;
+`plan_route_prompt_assembly` считает system/memory/tools/policy до отправки
+по явному char-бюджету входа, резерв ответа остаётся в токенах, а при
+неизвестном бюджете план не строится (`state="unknown"`, не infeasible и не
+превышение). Граница: значения лимитов по маршрутам и wiring в loop/Auto Run
+не подключены; замер того же объекта в точке отправки — отдельный evidence.
 
 **Приёмка.** Замер совпадает с фактически отправленным телом запроса (system, memory slots,
 history, tool schemas, provider-specific поля, резерв ответа) в точке отправки и покрывает
