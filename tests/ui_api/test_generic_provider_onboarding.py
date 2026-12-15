@@ -359,9 +359,12 @@ def test_settings_models_skip_custom_probe(monkeypatch: pytest.MonkeyPatch, tmp_
 
     def fake_fetch_provider_models(
         provider_name: str,
+        *,
+        access: object,
         allow_local_fallback: bool = True,
         discovery_only: bool = False,
     ) -> tuple[list[str], str | None]:
+        del access
         return [f"{provider_name}-model"], None
 
     monkeypatch.setattr(ui_settings, "_probe_openai_models", fake_probe)

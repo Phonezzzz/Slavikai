@@ -63,6 +63,9 @@ from server.http.common.auth import (
     _extract_ui_session_id as _extract_ui_session_id,
 )
 from server.http.common.auth import (
+    _key_access_for_request as _key_access_for_request,
+)
+from server.http.common.auth import (
     _principal_id_from_token as _principal_id_from_token,
 )
 from server.http.common.auth import (
@@ -86,6 +89,7 @@ from server.http.common.auth import (
 from server.http.common.auth import (
     auth_gate_middleware as auth_gate_middleware,
 )
+from server.http.common.key_delegation import ProviderKeyDelegation
 from server.http.common.responses import (
     error_response as _error_response,
 )
@@ -496,7 +500,9 @@ _publish_agent_activity = _ui_runtime._publish_agent_activity
 _WORKSPACE_RUNTIME = workspace_runtime_bindings.WorkspaceRuntimeBindings(
     workspace_root_getter=lambda: WORKSPACE_ROOT,
     load_embeddings_settings_fn=_load_embeddings_settings,
-    resolve_provider_api_key_fn=lambda provider: _resolve_provider_api_key(provider),
+    resolve_provider_api_key_fn=lambda provider, **kwargs: _resolve_provider_api_key(
+        provider, **kwargs
+    ),
     index_enabled_env=INDEX_ENABLED_ENV,
     workspace_index_ignored_dirs=WORKSPACE_INDEX_IGNORED_DIRS,
     workspace_index_allowed_extensions=WORKSPACE_INDEX_ALLOWED_EXTENSIONS,
@@ -536,6 +542,7 @@ def create_app(
     task_run_store: TaskRunStore | None = None,
     auth_config: HttpAuthConfig | None = None,
     desktop_policy_store: DesktopPolicyStore | None = None,
+    provider_key_delegations: tuple[ProviderKeyDelegation, ...] = (),
 ) -> web.Application:
     from server.http.app import create_app as _create_app
 
@@ -546,6 +553,7 @@ def create_app(
         task_run_store=task_run_store,
         auth_config=auth_config,
         desktop_policy_store=desktop_policy_store,
+        provider_key_delegations=provider_key_delegations,
     )
 
 

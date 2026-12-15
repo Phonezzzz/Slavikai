@@ -19,8 +19,9 @@ from llm.types import is_chatgpt_plan_provider
 from server import http_api as api
 from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common import ui_settings
-from server.http.common.auth import _request_identity, _require_owner
+from server.http.common.auth import _key_access_for_request, _request_identity, _require_owner
 from server.http.common.chat_cancellation import ChatCancellationRegistry
+from server.http.common.key_delegation import KeyAccessContext, ProviderKeyDelegationRequired
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.http.common.model_config_snapshot import build_model_config_snapshot
 from server.http.common.plan_cancellation import PlanCancellationRegistry
@@ -253,7 +254,12 @@ async def handle_ui_models(request: web.Request) -> web.Response:
             continue
         catalog_status: str | None = None
         if instance is not None:
-            key = api._resolve_provider_api_key(provider)
+            try:
+                key = api._resolve_provider_api_key(
+                    provider, access=_key_access_for_request(request), purpose="catalog"
+                )
+            except ProviderKeyDelegationRequired:
+                key = None
             if key:
                 models, catalog_status, error_text = await asyncio.to_thread(
                     ui_settings._probe_openai_models,
@@ -272,11 +278,16 @@ async def handle_ui_models(request: web.Request) -> web.Response:
                 models, error_text = await asyncio.to_thread(
                     api._fetch_provider_models,
                     provider,
+                    access=_key_access_for_request(request),
                     allow_local_fallback=False,
                     discovery_only=discovery_only,
                 )
             else:
-                models, error_text = await asyncio.to_thread(api._fetch_provider_models, provider)
+                models, error_text = await asyncio.to_thread(
+                    api._fetch_provider_models,
+                    provider,
+                    access=_key_access_for_request(request),
+                )
         catalog_source = "unverified"
         if provider == "inception" and not discovery_only:
             catalog_source = "documented"
@@ -362,8 +373,10 @@ async def _chatgpt_plan_model_catalog(request: web.Request, provider: str) -> we
     return response
 
 
-def _fetch_local_ollama_models() -> tuple[list[str], str | None]:
-    return api._fetch_provider_models("local", allow_local_fallback=False)
+def _fetch_local_ollama_models(
+    access: KeyAccessContext,
+) -> tuple[list[str], str | None]:
+    return api._fetch_provider_models("local", access=access, allow_local_fallback=False)
 
 
 def _start_ollama_process() -> None:
@@ -389,13 +402,16 @@ def _start_ollama_process() -> None:
 
 
 def _wait_for_local_ollama(
+    access: KeyAccessContext,
     *,
-    fetch_models: Callable[[], tuple[list[str], str | None]] = _fetch_local_ollama_models,
+    fetch_models: Callable[
+        [KeyAccessContext], tuple[list[str], str | None]
+    ] = _fetch_local_ollama_models,
 ) -> tuple[list[str], str | None]:
     deadline = time.monotonic() + OLLAMA_STARTUP_TIMEOUT_SECONDS
     last_error: str | None = None
     while time.monotonic() < deadline:
-        models, error_text = fetch_models()
+        models, error_text = fetch_models(access)
         if error_text is None:
             return models, None
         last_error = error_text
@@ -403,8 +419,8 @@ def _wait_for_local_ollama(
     return [], last_error or "Ollama не ответил до истечения таймаута запуска."
 
 
-def _start_local_ollama_runtime() -> dict[str, JSONValue]:
-    models, error_text = _fetch_local_ollama_models()
+def _start_local_ollama_runtime(access: KeyAccessContext) -> dict[str, JSONValue]:
+    models, error_text = _fetch_local_ollama_models(access)
     if error_text is None:
         return {"status": "already_running", "models": models}
     try:
@@ -421,7 +437,7 @@ def _start_local_ollama_runtime() -> dict[str, JSONValue]:
             "models": [],
             "error": f"Не удалось запустить Ollama: {exc}",
         }
-    models, wait_error = _wait_for_local_ollama()
+    models, wait_error = _wait_for_local_ollama(access)
     if wait_error is not None:
         return {"status": "error", "models": [], "error": wait_error}
     return {"status": "started", "models": models}
@@ -433,7 +449,7 @@ async def handle_ui_local_ollama_start(request: web.Request) -> web.Response:
     owner_error = _require_owner(request)
     if owner_error is not None:
         return owner_error
-    result = await asyncio.to_thread(_start_local_ollama_runtime)
+    result = await asyncio.to_thread(_start_local_ollama_runtime, _key_access_for_request(request))
     if result.get("status") == "error":
         error_raw = result.get("error")
         message = error_raw if isinstance(error_raw, str) else "Не удалось запустить Ollama."
@@ -522,7 +538,18 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
             return chatgpt_plan_error(exc)
         models, fetch_error = list(catalog), None
     elif instance is not None:
-        key = api._resolve_provider_api_key(provider)
+        try:
+            key = api._resolve_provider_api_key(
+                provider, access=_key_access_for_request(request), purpose="catalog"
+            )
+        except ProviderKeyDelegationRequired as exc:
+            return error_response(
+                status=403,
+                message=str(exc),
+                error_type="invalid_request_error",
+                code=ProviderKeyDelegationRequired.code,
+                details={"provider": exc.provider, "purpose": exc.purpose},
+            )
         if not key:
             return error_response(
                 status=400,
@@ -541,7 +568,11 @@ async def handle_ui_session_model(request: web.Request) -> web.Response:
                 code="invalid_api_key",
             )
     else:
-        models, fetch_error = await asyncio.to_thread(api._fetch_provider_models, provider)
+        models, fetch_error = await asyncio.to_thread(
+            api._fetch_provider_models,
+            provider,
+            access=_key_access_for_request(request),
+        )
     if fetch_error and _load_provider_instance(provider) is None:
         # Raw catalog fetch errors can carry endpoint details of the
         # installation configuration; a member only needs to know

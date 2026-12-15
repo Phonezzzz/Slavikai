@@ -13,7 +13,11 @@ from aiohttp import web
 from core.response_preferences import ResponsePreferences
 from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, TaskRunStore
 from server.agent_provider import ScopedAgentProvider, StaticAgentPrincipalError
-from server.http.common.auth import _owner_principal_id, _request_principal_id
+from server.http.common.auth import (
+    _key_access_for_request,
+    _owner_principal_id,
+    _request_principal_id,
+)
 from server.http.common.chat_payload import (
     _project_agent_response,
 )
@@ -145,6 +149,37 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             code="tool_calling_not_supported",
         )
 
+    key_access = _key_access_for_request(request)
+    # A foreign session keeps its anti-oracle 404: the delegation
+    # preflight must not answer before the ownership refusal.
+    foreign_session = (
+        explicit_session_id is not None
+        and await hub.get_session_access(explicit_session_id, scope.principal_id) == "forbidden"
+    )
+    preflight_config = (
+        None
+        if foreign_session
+        else await cast(
+            RuntimeModelResolverProtocol, request.app["runtime_model_resolver"]
+        ).resolve_main(explicit_session_id)
+    )
+    if preflight_config is not None:
+        try:
+            _require_scoped_provider_access(request, preflight_config.provider, preflight_config)
+        except PermissionError:
+            return error_response(
+                status=403,
+                message="Owner access required for custom provider.",
+                error_type="invalid_request_error",
+                code="owner_required",
+            )
+        _resolve_provider_api_key(
+            preflight_config.provider,
+            access=key_access,
+            purpose="chat",
+            embedded_api_key=preflight_config.api_key,
+        )
+
     if explicit_session_id is not None:
         principal_id = _request_principal_id(request)
         if principal_id is None:
@@ -219,7 +254,12 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 )
                 model_state = cast(RuntimeModelStateProtocol, request.app["runtime_model_state"])
                 await model_state.set_session_override(session_id, execution_config)
-            execution_key = _resolve_provider_api_key(execution_config.provider)
+            execution_key = _resolve_provider_api_key(
+                execution_config.provider,
+                access=key_access,
+                purpose="chat",
+                embedded_api_key=execution_config.api_key,
+            )
 
             async def request_context() -> tuple[
                 tuple[dict[str, bool], dict[str, JSONValue]], Path
@@ -247,7 +287,13 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                     await resolver.resolve_main(explicit_session_id) == execution_config
                     and await session_store.get_categories(scope) == approved_categories
                     and await request_context() == (security_snapshot, accepted_root)
-                    and _resolve_provider_api_key(execution_config.provider) == execution_key
+                    and _resolve_provider_api_key(
+                        execution_config.provider,
+                        access=key_access,
+                        purpose="chat",
+                        embedded_api_key=execution_config.api_key,
+                    )
+                    == execution_key
                 )
 
             if not command_lane:

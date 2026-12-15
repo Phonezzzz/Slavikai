@@ -19,7 +19,15 @@ from llm.retry import ProviderRequestError
 from llm.types import ModelConfig, is_custom_provider_id
 from server import http_api as api
 from server.agent_provider import ScopedAgentProvider
-from server.http.common.auth import _ensure_session_owned, _require_owner
+from server.http.common.auth import (
+    _ensure_session_owned,
+    _key_access_for_request,
+    _require_owner,
+)
+from server.http.common.key_delegation import (
+    KeyAccessContext,
+    ProviderKeyDelegationRequired,
+)
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
     AgentProtocol,
@@ -41,7 +49,9 @@ def _revision(path: Path) -> tuple[int, int, int, int] | None:
     return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
 
 
-def _context_validator(config: ModelConfig, key: str) -> Callable[[], bool]:
+def _context_validator(
+    config: ModelConfig, key: str, access: KeyAccessContext
+) -> Callable[[], bool]:
     # Замыкание не удерживает Request/Agent или raw secret. Проверка ревизий
     # не позволяет rotation away/back оживить старое proof.
     provider_id, endpoint = config.provider, config.base_url
@@ -52,7 +62,9 @@ def _context_validator(config: ModelConfig, key: str) -> Callable[[], bool]:
     def current() -> bool:
         try:
             instance = _load_provider_instance(provider_id)
-            current_key = api._resolve_provider_api_key(provider_id)
+            current_key = api._resolve_provider_api_key(
+                provider_id, access=access, purpose="qualification"
+            )
             return (
                 tuple(_revision(path) for path in paths) == revisions
                 and instance is not None
@@ -61,7 +73,12 @@ def _context_validator(config: ModelConfig, key: str) -> Callable[[], bool]:
                 and hashlib.sha256(current_key.encode()).digest() == digest
                 and tuple(_revision(path) for path in paths) == revisions
             )
-        except (OSError, ValueError, ApiKeyStoreError):
+        except (
+            OSError,
+            ValueError,
+            ApiKeyStoreError,
+            ProviderKeyDelegationRequired,
+        ):
             return False
 
     return current
@@ -104,7 +121,13 @@ async def handle_model_capabilities(request: web.Request) -> web.Response:
             "can_check": (
                 not provider.is_static
                 and not lock.locked()
-                and bool(api._resolve_provider_api_key(config.provider))
+                and bool(
+                    api._resolve_provider_api_key(
+                        config.provider,
+                        access=_key_access_for_request(request),
+                        purpose="qualification",
+                    )
+                )
                 and (agent is None or agent.last_approval_request is None)
             ),
         }
@@ -172,7 +195,10 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
                 error_type="conflict_error",
                 code="qualification_context_changed",
             )
-        key = api._resolve_provider_api_key(config.provider)
+        key_access = _key_access_for_request(request)
+        key = api._resolve_provider_api_key(
+            config.provider, access=key_access, purpose="qualification"
+        )
         if not key:
             return error_response(
                 status=400,
@@ -181,7 +207,7 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
                 code="provider_key_missing",
             )
         agent.reconfigure_models(config, main_api_key=key, persist=False)
-        current = _context_validator(config, key)
+        current = _context_validator(config, key, key_access)
         probe = LocalHttpBrain(config, api_key=key)
         if not isinstance(agent.brain, LocalHttpBrain) or (
             agent.brain.request_binding(config) != probe.request_binding(config)

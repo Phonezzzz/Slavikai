@@ -179,7 +179,7 @@ def test_create_app_passes_ui_embeddings_settings_to_scoped_agent(monkeypatch) -
     monkeypatch.setattr(
         http_app.api,
         "_resolve_provider_api_key",
-        lambda provider: "openai-test-key" if provider == "openai" else None,
+        lambda provider, **kwargs: "openai-test-key" if provider == "openai" else None,
     )
 
     app = http_app.create_app(

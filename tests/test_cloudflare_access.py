@@ -543,7 +543,8 @@ def test_workspace_index_uses_principal_vector_store(
 ) -> None:
     captured_paths: list[Path] = []
 
-    def capture_index(_root: Path, *, vectors_db_path: Path) -> dict[str, object]:
+    def capture_index(_root: Path, *, vectors_db_path: Path, access: object) -> dict[str, object]:
+        del access
         captured_paths.append(vectors_db_path)
         return {
             "ok": True,

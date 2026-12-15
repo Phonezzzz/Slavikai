@@ -305,7 +305,7 @@ def test_ui_models_strict_local_does_not_return_fallback(monkeypatch) -> None:
 def test_ui_local_ollama_start_returns_models(monkeypatch) -> None:
     monkeypatch.setattr(
         "server.http.handlers.sessions._start_local_ollama_runtime",
-        lambda: {"status": "started", "models": ["llama3.1:8b"]},
+        lambda access: {"status": "started", "models": ["llama3.1:8b"]},
     )
 
     async def run() -> None:
@@ -326,7 +326,7 @@ def test_ui_local_ollama_start_returns_models(monkeypatch) -> None:
 def test_ui_session_model_accepts_inception_mercury_2(monkeypatch) -> None:
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["mercury-2"], None)
+        lambda provider, **kwargs: (["mercury-2"], None)
         if provider == "inception"
         else (["local-default"], None),
     )
@@ -358,7 +358,7 @@ def test_ui_session_model_accepts_inception_mercury_2(monkeypatch) -> None:
 def test_ui_session_model_updates_runtime_override_and_delete_clears_it(monkeypatch) -> None:
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["local-default"], None),
+        lambda provider, **kwargs: (["local-default"], None),
     )
 
     async def run() -> None:
@@ -762,7 +762,7 @@ def test_ui_chat_send_uses_global_runtime_model_when_session_override_missing() 
 def test_ui_chat_send_prefers_session_runtime_override_over_global_runtime(monkeypatch) -> None:
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["local-default"], None),
+        lambda provider, **kwargs: (["local-default"], None),
     )
 
     async def run() -> None:
@@ -803,7 +803,7 @@ def test_ui_chat_send_prefers_session_runtime_override_over_global_runtime(monke
 def test_ui_chat_send_web_search_sets_transient_xai_model_flag(monkeypatch) -> None:
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["grok-test"], None) if provider == "xai" else ([], None),
+        lambda provider, **kwargs: (["grok-test"], None) if provider == "xai" else ([], None),
     )
 
     async def run() -> None:
@@ -840,7 +840,7 @@ def test_ui_chat_send_web_search_sets_transient_xai_model_flag(monkeypatch) -> N
 def test_ui_chat_send_web_search_sets_transient_non_xai_model_flag(monkeypatch) -> None:
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["local-default"], None) if provider == "local" else ([], None),
+        lambda provider, **kwargs: (["local-default"], None) if provider == "local" else ([], None),
     )
 
     async def run() -> None:
@@ -875,7 +875,7 @@ def test_ui_chat_send_web_search_sets_transient_non_xai_model_flag(monkeypatch) 
 def test_ui_project_command_uses_session_runtime_override_over_global_runtime(monkeypatch) -> None:
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["local-default"], None),
+        lambda provider, **kwargs: (["local-default"], None),
     )
 
     async def run() -> None:
@@ -1738,7 +1738,7 @@ def test_ui_chat_send_uses_restored_session_model_as_runtime_override(
 ) -> None:
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["local-default"], None),
+        lambda provider, **kwargs: (["local-default"], None),
     )
 
     async def run() -> None:

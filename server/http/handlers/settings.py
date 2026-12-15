@@ -12,14 +12,21 @@ from config.memory_config import MemoryConfig
 from config.ui_embeddings_settings import UIEmbeddingsSettings
 from core.approval_policy import ApprovalRequired
 from server import http_api as api
-from server.agent_provider import AgentApplyFailure, ScopedAgentProvider
+from server.agent_provider import AgentApplyFailure, AgentScope, ScopedAgentProvider
 from server.http.common import ui_settings
 from server.http.common.auth import (
     _is_admin_bearer,
+    _key_access_for_request,
+    _owner_principal_id,
     _request_identity,
     _request_principal_id,
     _require_owner,
     _resolve_ui_session_id_for_principal,
+)
+from server.http.common.key_delegation import (
+    KeyAccessContext,
+    ProviderKeyDelegation,
+    ProviderKeyDelegationRequired,
 )
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
@@ -696,7 +703,9 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
         )
         if model_changed:
             models, fetch_error = api._fetch_provider_models(
-                model_provider, allow_local_fallback=False
+                model_provider,
+                access=_key_access_for_request(request),
+                allow_local_fallback=False,
             )
             if (
                 fetch_error is not None
@@ -728,7 +737,30 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
     if next_embeddings_settings is not None:
         agent_provider = cast(ScopedAgentProvider[api.AgentProtocol], request.app["agent_provider"])
 
-        def _apply_embeddings(agent: api.AgentProtocol) -> None:
+        def _apply_embeddings(agent: api.AgentProtocol, scope: AgentScope) -> None:
+            # Resolve the embeddings key for this agent's principal
+            # only; a member agent without an embeddings delegation
+            # gets no key (use then fails explicitly), never the
+            # owner's key broadcast from an owner settings change.
+            embeddings_api_key: str | None = None
+            if next_embeddings_settings.provider == "openai":
+                delegations_raw = request.app.get("provider_key_delegations", ())
+                try:
+                    embeddings_api_key = api._resolve_provider_api_key(
+                        "openai",
+                        access=KeyAccessContext(
+                            principal_id=scope.principal_id,
+                            owner_principal_id=_owner_principal_id(request.app["auth_config"]),
+                            delegations=tuple(
+                                grant
+                                for grant in delegations_raw
+                                if isinstance(grant, ProviderKeyDelegation)
+                            ),
+                        ),
+                        purpose="embeddings",
+                    )
+                except ProviderKeyDelegationRequired:
+                    embeddings_api_key = None
             embeddings_model_for_agent = (
                 next_embeddings_settings.local_model
                 if next_embeddings_settings.provider == "local"
@@ -741,12 +773,12 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
                     provider=next_embeddings_settings.provider,
                     local_model=next_embeddings_settings.local_model,
                     openai_model=next_embeddings_settings.openai_model,
-                    openai_api_key=api._resolve_provider_api_key("openai"),
+                    openai_api_key=embeddings_api_key,
                 )
             elif callable(set_embeddings_model):
                 set_embeddings_model(embeddings_model_for_agent)
 
-        failures = await agent_provider.apply_to_existing(_apply_embeddings)
+        failures = await agent_provider.apply_to_existing_scoped(_apply_embeddings)
         _log_agent_apply_failures("embeddings", failures)
 
     return _settings_response(request)
@@ -1083,7 +1115,9 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
     owner_error = _require_owner(request)
     if owner_error is not None:
         return owner_error
-    api_key = api._resolve_provider_api_key("openai")
+    api_key = api._resolve_provider_api_key(
+        "openai", access=_key_access_for_request(request), purpose="stt"
+    )
     if not api_key:
         return error_response(
             status=409,

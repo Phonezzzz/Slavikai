@@ -45,6 +45,11 @@ from llm.brain_base import Brain
 from llm.chatgpt_plan import ChatGPTPlan, ChatGPTPlanError
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 from server.agent_provider import AgentScope, ScopedAgentProvider
+from server.http.common.key_delegation import (
+    KeyAccessContext,
+    ProviderKeyDelegation,
+    ProviderKeyDelegationRequired,
+)
 from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.ui_settings import _resolve_provider_api_key
 from server.http.common.workflow_state import plan_hash_payload
@@ -1158,6 +1163,29 @@ async def run_plan_runner(
                         session_id, active_plan=failed_plan, active_task=failed_task
                     )
                 return False
+            provider.assert_scope_allowed(scope)
+            # ADR-0007 gate on every plan (re)start, including resume:
+            # a revoked delegation must not keep spending the owner
+            # key through an already-constructed agent brain.
+            delegations_raw = app.get("provider_key_delegations", ())
+            plan_api_key = (
+                _resolve_provider_api_key(
+                    main_config.provider,
+                    access=KeyAccessContext(
+                        principal_id=principal_id,
+                        owner_principal_id=getattr(hub, "legacy_principal_id", principal_id),
+                        delegations=tuple(
+                            grant
+                            for grant in delegations_raw
+                            if isinstance(grant, ProviderKeyDelegation)
+                        ),
+                    ),
+                    purpose="chat",
+                    embedded_api_key=main_config.api_key,
+                )
+                if main_config is not None
+                else None
+            )
             agent = await provider.get_for_current_task(scope, main_config)
             if main_config is not None and is_chatgpt_plan_provider(main_config.provider):
                 subscription = cast(ChatGPTPlan | None, app.get("chatgpt_plan"))
@@ -1177,7 +1205,7 @@ async def run_plan_runner(
             ):
                 reconfigure_models(
                     main_config,
-                    main_api_key=_resolve_provider_api_key(main_config.provider),
+                    main_api_key=plan_api_key,
                     persist=False,
                 )
             approved_categories = await session_store.get_categories(scope)
@@ -1440,7 +1468,9 @@ async def run_plan_runner(
             failed_task["execution"] = {
                 "runner": failure_runner,
                 "status": "failed",
-                "error": exc.code if isinstance(exc, ChatGPTPlanError) else str(exc),
+                "error": exc.code
+                if isinstance(exc, (ChatGPTPlanError, ProviderKeyDelegationRequired))
+                else str(exc),
             }
             await hub.set_session_workflow(
                 session_id,

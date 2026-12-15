@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from server.http.common.key_delegation import KeyAccessContext
 from server.http.common.workspace_index import index_workspace_root
 
 
@@ -49,6 +50,7 @@ def _index(
         vectors_db_path=root / "vectors.db",
         load_embeddings_settings=_load_settings,
         resolve_provider_api_key=lambda provider: None,
+        access=KeyAccessContext(principal_id="owner", owner_principal_id="owner"),
         index_enabled_env="INDEX_ENABLED",
         ignored_dirs={"venv", "__pycache__", ".git", "node_modules", "dist", "build"},
         allowed_extensions={".py", ".md", ".txt"},
@@ -99,6 +101,7 @@ def test_index_workspace_root_reports_disabled(monkeypatch) -> None:
         vectors_db_path=Path("unused-vectors.db"),
         load_embeddings_settings=_load_settings,
         resolve_provider_api_key=lambda provider: None,
+        access=KeyAccessContext(principal_id="owner", owner_principal_id="owner"),
         index_enabled_env="INDEX_ENABLED_DISABLED_BY_ENV",
         ignored_dirs=set(),
         allowed_extensions={".py"},

@@ -834,7 +834,7 @@ def test_ui_chat_send_uses_api_key_from_env(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr("server.http_api.UI_SETTINGS_PATH", ui_settings_path)
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["grok-4x"], None)
+        lambda provider, **kwargs: (["grok-4x"], None)
         if provider == "openrouter"
         else (["local-default"], None),
     )

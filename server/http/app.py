@@ -55,6 +55,11 @@ from server.http.common.auth import _legacy_owner_principal_aliases, _owner_prin
 from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.desktop_health import DesktopHealthReader
 from server.http.common.idempotency import IdempotencyStore
+from server.http.common.key_delegation import (
+    KeyAccessContext,
+    ProviderKeyDelegation,
+    ProviderKeyDelegationRequired,
+)
 from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.request_identity import (
     CloudflareAccessJWTVerifier,
@@ -104,6 +109,17 @@ async def _static_agent_refusal_middleware(
     """
     try:
         return await handler(request)
+    except ProviderKeyDelegationRequired as exc:
+        # ADR-0007 fail-closed refusal, wherever the resolver raised
+        # it. The payload names only provider/purpose: no secret, no
+        # principal id, no key-presence signal.
+        return error_response(
+            status=403,
+            message=str(exc),
+            error_type="invalid_request_error",
+            code=ProviderKeyDelegationRequired.code,
+            details={"provider": exc.provider, "purpose": exc.purpose},
+        )
     except StaticAgentPrincipalError:
         return error_response(
             status=403,
@@ -231,6 +247,7 @@ def create_app(
     auth_config: HttpAuthConfig | None = None,
     cloudflare_access_verifier: CloudflareAccessVerifier | None = None,
     desktop_policy_store: DesktopPolicyStore | None = None,
+    provider_key_delegations: tuple[ProviderKeyDelegation, ...] = (),
 ) -> web.Application:
     _load_project_dotenv()
     config_max_bytes = max_request_bytes or DEFAULT_MAX_REQUEST_BYTES
@@ -241,6 +258,10 @@ def create_app(
     )
     app.on_response_prepare.append(_neutral_server_header)
     app["auth_config"] = resolved_auth_config
+    # ADR-0007 seam: explicit owner grants injected by the (future)
+    # delegation authority. Empty by default, so non-owner provider
+    # key use fails closed until that authority exists.
+    app["provider_key_delegations"] = tuple(provider_key_delegations)
     chatgpt_plan: ChatGPTPlan | None = None
     if (
         resolved_auth_config.browser_auth_mode == "cloudflare"
@@ -264,6 +285,9 @@ def create_app(
     )
     app["runtime_model_state"] = runtime_model_state
     owner_principal_id = _owner_principal_id(resolved_auth_config)
+    for grant in provider_key_delegations:
+        if grant.owner_principal_id != owner_principal_id:
+            raise ValueError("provider key delegation was issued by a different owner principal")
     desktop_run_coordinator = DesktopRunCoordinator()
     app["desktop_run_coordinator"] = desktop_run_coordinator
     plan_loop_checkpoints = PlanLoopCheckpoints()
@@ -487,6 +511,32 @@ def create_app(
             if main_config is None:
                 raise RuntimeError("Не выбрана модель. Укажите model id в настройках.")
             embeddings_settings = api._load_embeddings_settings()
+            key_access = KeyAccessContext(
+                principal_id=scope.principal_id,
+                owner_principal_id=owner_principal_id,
+                delegations=tuple(provider_key_delegations),
+            )
+            # Main key first: a non-owner without a chat delegation is
+            # refused before any Agent (and its brain) is constructed,
+            # so the brain env fallback can never refill the owner key.
+            main_api_key = api._resolve_provider_api_key(
+                main_config.provider,
+                access=key_access,
+                purpose="chat",
+                embedded_api_key=main_config.api_key,
+            )
+            embeddings_api_key: str | None = None
+            if embeddings_settings.provider == "openai":
+                try:
+                    embeddings_api_key = api._resolve_provider_api_key(
+                        "openai", access=key_access, purpose="embeddings"
+                    )
+                except ProviderKeyDelegationRequired:
+                    # Withhold the key; embeddings use then fails
+                    # explicitly in VectorIndex instead of spending the
+                    # owner key, without blocking a delegated/local
+                    # chat agent from being constructed.
+                    embeddings_api_key = None
             storage = principal_storage_paths(
                 principal_id=scope.principal_id,
                 owner_principal_id=owner_principal_id,
@@ -543,7 +593,7 @@ def create_app(
                 "AgentProtocol",
                 agent_factory(
                     main_config=main_config,
-                    main_api_key=api._resolve_provider_api_key(main_config.provider),
+                    main_api_key=main_api_key,
                     user_id=scope.principal_id,
                     memory_db_path=str(storage.memory_db),
                     vectors_db_path=str(storage.vectors_db),
@@ -553,7 +603,7 @@ def create_app(
                     embeddings_provider=embeddings_settings.provider,
                     embeddings_local_model=embeddings_settings.local_model,
                     embeddings_openai_model=embeddings_settings.openai_model,
-                    embeddings_openai_api_key=api._resolve_provider_api_key("openai"),
+                    embeddings_openai_api_key=embeddings_api_key,
                     desktop_policy_store=resolved_desktop_policy_store,
                     desktop_run_coordinator=desktop_run_coordinator,
                     **workspace_kwargs,

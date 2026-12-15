@@ -22,6 +22,7 @@ from core.task_run_storage import RunConflictError, TaskRunStore
 from llm.types import LLMResult, LLMUsage, ToolCall
 from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common.auth import _principal_id_from_token
+from server.http.common.key_delegation import KeyAccessContext
 from server.http.common.ui_settings import _resolve_provider_api_key
 from server.http_api import create_app
 from server.ui_session_storage import InMemoryUISessionStorage, SQLiteUISessionStorage
@@ -893,7 +894,12 @@ def test_a_restarted_run_pauses_again_and_a_live_approval_finishes_it(
             assert restart_config is not None
             agent2.reconfigure_models(
                 restart_config,
-                main_api_key=_resolve_provider_api_key(restart_config.provider),
+                main_api_key=_resolve_provider_api_key(
+                    restart_config.provider,
+                    access=KeyAccessContext(
+                        principal_id="local_unauth", owner_principal_id="local_unauth"
+                    ),
+                ),
                 persist=False,
             )
             resumed = await second.post(

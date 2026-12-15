@@ -342,9 +342,21 @@ member+index как продуктовое решение в каноне не �
 сессии по клиентскому id отличимо от отказа (см. выше). `/healthz` публичен,
 но version/build_sha больше не отдаёт (только owner diagnostics, см. E08).
 Automation
-lane — один principal на токен (api и admin — разные principal). До расширения состава пользователей нужна проверка
-key delegation (ADR-0007): наличие JWT не решает доступ к ключам другого
-principal, application-level resolver principal/delegation не получает.
+lane — один principal на токен (api и admin — разные principal). Key
+delegation (ADR-0007) закрыта на уровне application resolver: он получает
+principal и purpose, owner principal использует свой ключ (env, сохранённый
+или embedded в persisted model config), member/automation — только по явному
+ограниченному grant (principal + provider + purpose + срок; revoked/expired
+и чужой scope ничего не дают), без grant — явный отказ
+`403 provider_key_delegation_required` до конструирования scoped Agent и
+Run admission, без секрета и oracle наличия ключа в ошибке; catalog,
+embeddings, STT и qualification гейтятся своим purpose, embeddings-ключ
+неделегированному агенту не выдаётся и не broadcast'ится при смене owner
+settings. Grants по умолчанию не сконфигурированы: сама delegation authority
+(storage, выдача/отзыв, подсчёт лимитов, audit) — решение Owner/TD, сейчас
+это только injected seam. Agent-internal tools, сами резолвящие ключи
+(TTS/STT/image/web-search/project embeddings), ещё не principal-bound —
+нужен route audit ADR-0007.
 
 **Приёмка.** Тест на двух principals: чтения, diagnostics и delegation одного недоступны
 другому; отказ явный, а не пустой результат. Для закрытого класса — выполнено тестами

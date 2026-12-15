@@ -16,6 +16,7 @@ from core import agent_tools
 from llm.types import ModelConfig
 from memory import session_summarizer
 from server.http.common import chat_payload, ui_settings
+from server.http.common.key_delegation import KeyAccessContext, KeyPurpose
 from server.http.common.model_config_snapshot import build_model_config_snapshot
 from shared.models import JSONValue
 
@@ -39,9 +40,12 @@ class SettingsRuntimeBindings:
     def _model_config_path(self) -> Path:
         return self.model_config_path_getter()
 
-    def provider_auth_headers(self, provider: str) -> tuple[dict[str, str], str | None]:
+    def provider_auth_headers(
+        self, provider: str, *, access: KeyAccessContext
+    ) -> tuple[dict[str, str], str | None]:
         return ui_settings._provider_auth_headers(
             provider,
+            access=access,
             api_keys_path=self._api_keys_path(),
         )
 
@@ -49,11 +53,13 @@ class SettingsRuntimeBindings:
         self,
         provider: str,
         *,
+        access: KeyAccessContext,
         allow_local_fallback: bool = True,
         discovery_only: bool = False,
     ) -> tuple[list[str], str | None]:
         return ui_settings._fetch_provider_models(
             provider,
+            access=access,
             api_keys_path=self._api_keys_path(),
             allow_local_fallback=allow_local_fallback,
             discovery_only=discovery_only,
@@ -129,10 +135,16 @@ class SettingsRuntimeBindings:
         self,
         provider: str,
         *,
+        access: KeyAccessContext,
+        purpose: KeyPurpose = "chat",
+        embedded_api_key: str | None = None,
         settings_api_keys: dict[str, str] | None = None,
     ) -> str | None:
         return ui_settings._resolve_provider_api_key(
             provider,
+            access=access,
+            purpose=purpose,
+            embedded_api_key=embedded_api_key,
             settings_api_keys=settings_api_keys,
             api_keys_path=self._api_keys_path(),
         )

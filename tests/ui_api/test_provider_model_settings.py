@@ -99,7 +99,7 @@ def test_api_key_used_in_next_request(
     )
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["review-model"], None),
+        lambda provider, **kwargs: (["review-model"], None),
     )
 
     async def run() -> None:
@@ -223,7 +223,7 @@ def test_model_selection_applied(
     _isolate_settings_paths(monkeypatch, tmp_path)
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["model-a", "model-b"], None),
+        lambda provider, **kwargs: (["model-a", "model-b"], None),
     )
 
     async def run() -> None:
@@ -323,8 +323,10 @@ def test_environment_api_key_takes_priority_over_saved_file(
     monkeypatch.setenv("OPENROUTER_API_KEY", "environment-key")
 
     from server import http_api
+    from server.http.common.key_delegation import KeyAccessContext
 
-    assert http_api._resolve_provider_api_key("openrouter") == "environment-key"
+    owner = KeyAccessContext(principal_id="owner", owner_principal_id="owner")
+    assert http_api._resolve_provider_api_key("openrouter", access=owner) == "environment-key"
     assert http_api._provider_api_key_source("openrouter") == "env"
 
 

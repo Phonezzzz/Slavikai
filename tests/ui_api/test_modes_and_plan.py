@@ -1315,7 +1315,7 @@ def test_ui_chat_send_in_ask_mode_does_not_require_root_gate_for_action_text() -
 def test_ui_models_endpoint(monkeypatch) -> None:
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: ([f"{provider}-1", f"{provider}-2"], None),
+        lambda provider, **kwargs: ([f"{provider}-1", f"{provider}-2"], None),
     )
 
     async def run() -> None:
@@ -1512,7 +1512,7 @@ def test_ui_chat_send_appends_guidance_for_auto_missing_target_path() -> None:
 def test_ui_session_model_not_found_suggests_closest(monkeypatch) -> None:
     monkeypatch.setattr(
         "server.http_api._fetch_provider_models",
-        lambda provider: (["grok-4", "grok-3-mini"], None)
+        lambda provider, **kwargs: (["grok-4", "grok-3-mini"], None)
         if provider == "xai"
         else (["local-default"], None),
     )

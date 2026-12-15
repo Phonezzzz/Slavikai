@@ -13,6 +13,7 @@ from server import http_api as api
 from server.agent_provider import AgentScope
 from server.http.app import create_app
 from server.http.common import ui_settings
+from server.http.common.key_delegation import KeyAccessContext
 from server.http.common.request_identity import VerifiedAccessClaims
 from server.ui_session_storage import InMemoryUISessionStorage
 from tests.fake_provider_http import FakeHttpResponse
@@ -29,7 +30,11 @@ def test_corrupt_key_store_revokes_context(monkeypatch, tmp_path):
     from server.http.handlers.qualification import _context_validator
 
     config, calls = setup(monkeypatch, tmp_path)
-    current = _context_validator(config, "fixture-key")
+    current = _context_validator(
+        config,
+        "fixture-key",
+        KeyAccessContext(principal_id="owner", owner_principal_id="owner"),
+    )
     assert current()
     api.API_KEYS_PATH.write_text("{broken", encoding="utf-8")
     assert not current()
@@ -44,7 +49,7 @@ def setup(monkeypatch, tmp_path, *, malformed=False, rotate=False):
     monkeypatch.setattr("server.http.app.load_model_configs", lambda: None)
     monkeypatch.setattr(
         "server.http.common.runtime_contract._resolve_provider_api_key",
-        lambda provider: api._resolve_provider_api_key(provider),
+        lambda provider, **kwargs: api._resolve_provider_api_key(provider, **kwargs),
     )
     monkeypatch.setenv("OPENAI_API_KEY", "")
     provider = ui_settings._save_provider_instance(

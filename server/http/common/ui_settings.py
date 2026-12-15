@@ -39,6 +39,11 @@ from llm.types import (
 from llm.types import (
     CUSTOM_PROVIDER_PREFIX as CUSTOM_PROVIDER_PREFIX,
 )
+from server.http.common.key_delegation import (
+    KeyAccessContext,
+    KeyPurpose,
+    ProviderKeyDelegationRequired,
+)
 from shared.models import JSONValue
 
 SUPPORTED_MODEL_PROVIDERS: Final[set[str]] = {"xai", "openrouter", "local", "inception", "deepseek"}
@@ -330,30 +335,41 @@ def _provider_models_endpoint(provider: str) -> str:
 def _provider_auth_headers(
     provider: str,
     *,
+    access: KeyAccessContext,
     api_keys_path: Path = API_KEYS_PATH,
 ) -> tuple[dict[str, str], str | None]:
     if provider == "xai":
-        api_key = _resolve_provider_api_key("xai", api_keys_path=api_keys_path)
+        api_key = _resolve_provider_api_key(
+            "xai", access=access, purpose="catalog", api_keys_path=api_keys_path
+        )
         if not api_key:
             return {}, "Не задан XAI_API_KEY или сохранённый xAI API-ключ."
         return {"Authorization": f"Bearer {api_key}"}, None
     if provider == "openrouter":
-        api_key = _resolve_provider_api_key("openrouter", api_keys_path=api_keys_path)
+        api_key = _resolve_provider_api_key(
+            "openrouter", access=access, purpose="catalog", api_keys_path=api_keys_path
+        )
         if not api_key:
             return {}, "Не задан OPENROUTER_API_KEY или сохранённый OpenRouter API-ключ."
         return {"Authorization": f"Bearer {api_key}"}, None
     if provider == "local":
-        api_key = _resolve_provider_api_key("local", api_keys_path=api_keys_path)
+        api_key = _resolve_provider_api_key(
+            "local", access=access, purpose="catalog", api_keys_path=api_keys_path
+        )
         if not api_key:
             return {}, None
         return {"Authorization": f"Bearer {api_key}"}, None
     if provider == "inception":
-        api_key = _resolve_provider_api_key("inception", api_keys_path=api_keys_path)
+        api_key = _resolve_provider_api_key(
+            "inception", access=access, purpose="catalog", api_keys_path=api_keys_path
+        )
         if not api_key:
             return {}, "Не задан INCEPTION_API_KEY или сохранённый Inception API-ключ."
         return {"Authorization": f"Bearer {api_key}"}, None
     if provider == "deepseek":
-        api_key = _resolve_provider_api_key("deepseek", api_keys_path=api_keys_path)
+        api_key = _resolve_provider_api_key(
+            "deepseek", access=access, purpose="catalog", api_keys_path=api_keys_path
+        )
         if not api_key:
             return {}, "Не задан DEEPSEEK_API_KEY или сохранённый DeepSeek API-ключ."
         return {"Authorization": f"Bearer {api_key}"}, None
@@ -391,13 +407,21 @@ def _parse_models_payload(payload: object, *, discovery_only: bool = False) -> l
 def _fetch_provider_models(
     provider: str,
     *,
+    access: KeyAccessContext,
     api_keys_path: Path = API_KEYS_PATH,
     allow_local_fallback: bool = True,
     discovery_only: bool = False,
 ) -> tuple[list[str], str | None]:
     instance = _load_provider_instance(provider)
     if instance is not None:
-        key = _resolve_provider_api_key(provider, api_keys_path=api_keys_path)
+        try:
+            key = _resolve_provider_api_key(
+                provider, access=access, purpose="catalog", api_keys_path=api_keys_path
+            )
+        except ProviderKeyDelegationRequired:
+            # Catalog use of the owner key needs its own grant; the row
+            # error stays explicit without revealing key configuration.
+            return [], "Каталог провайдера недоступен без делегирования ключа владельца."
         if not key:
             return [], "Для провайдера не сохранён API-ключ."
         models, status, error = _probe_openai_models(
@@ -411,7 +435,12 @@ def _fetch_provider_models(
         url = _provider_models_endpoint(provider)
     except ValueError as exc:
         return [], str(exc)
-    headers, auth_error = _provider_auth_headers(provider, api_keys_path=api_keys_path)
+    try:
+        headers, auth_error = _provider_auth_headers(
+            provider, access=access, api_keys_path=api_keys_path
+        )
+    except ProviderKeyDelegationRequired:
+        return [], "Каталог провайдера недоступен без делегирования ключа владельца."
     if auth_error:
         return [], auth_error
     try:
@@ -672,13 +701,35 @@ def _load_provider_env_api_key(provider: str) -> str | None:
 def _resolve_provider_api_key(
     provider: str,
     *,
+    access: KeyAccessContext,
+    purpose: KeyPurpose = "chat",
+    embedded_api_key: str | None = None,
     settings_api_keys: dict[str, str] | None = None,
     api_keys_path: Path = API_KEYS_PATH,
 ) -> str | None:
+    """Resolve an owner provider key for one principal and purpose.
+
+    ADR-0007: the owner principal may use its configured key; any
+    other principal needs an explicit bounded delegation for exactly
+    this provider and purpose, otherwise the refusal is explicit
+    (:class:`ProviderKeyDelegationRequired`), never a silent owner
+    key and never a bare ``None`` that a brain would refill from the
+    process environment. Credential-backed providers are gated
+    whether or not a key is currently configured, so the refusal does
+    not oracle key presence. The local provider and unknown providers
+    carry no owner credential by themselves: they are gated only when
+    a key actually exists (env, saved, or embedded in the persisted
+    model config), which is then an owner credential like any other.
+    """
     if is_chatgpt_plan_provider(provider):
+        # No provider key exists on this route; the subscription grant
+        # is owner-checked separately (require_chatgpt_plan).
         return None
+    if provider in PROVIDER_API_KEY_ENV and provider != "local":
+        access.require(provider, purpose)
     env_key = _load_provider_env_api_key(provider)
     if env_key is not None:
+        access.require(provider, purpose)
         return env_key
     saved = (
         settings_api_keys
@@ -686,7 +737,14 @@ def _resolve_provider_api_key(
         else _load_provider_api_keys(api_keys_path=api_keys_path)
     )
     saved_key = saved.get(provider, "").strip()
-    return saved_key or None
+    if saved_key:
+        access.require(provider, purpose)
+        return saved_key
+    embedded = (embedded_api_key or "").strip()
+    if embedded:
+        access.require(provider, purpose)
+        return embedded
+    return None
 
 
 def _provider_api_key_source(
@@ -756,13 +814,15 @@ def _provider_settings_payload(
         }
 
     def _key_status(provider: str) -> dict[str, JSONValue]:
+        # Presence metadata for the owner/admin settings surface only;
+        # the key itself is never materialized for a payload.
         return {
-            "api_key_set": _resolve_provider_api_key(
+            "api_key_set": _provider_api_key_source(
                 provider,
                 settings_api_keys=saved_api_keys,
                 api_keys_path=api_keys_path,
             )
-            is not None,
+            != "missing",
             "api_key_stored": bool(saved_api_keys.get(provider, "").strip()),
             "api_key_source": _provider_api_key_source(
                 provider,
@@ -835,17 +895,17 @@ def _provider_settings_payload(
 
 def _tts_settings_payload(*, api_keys_path: Path = API_KEYS_PATH) -> dict[str, JSONValue]:
     config = TtsConfig()
-    api_key = _resolve_provider_api_key("openai", api_keys_path=api_keys_path)
+    api_key_source = _provider_api_key_source("openai", api_keys_path=api_keys_path)
     model = config.resolve_model()
     voice = config.resolve_voice()
     format_value = config.resolve_format()
     return {
         "provider": "openai",
         "api_key_env": "OPENAI_API_KEY",
-        "api_key_set": api_key is not None,
+        "api_key_set": api_key_source != "missing",
         "endpoint": OPENAI_TTS_ENDPOINT,
         "model": model,
         "voice": voice,
         "format": format_value,
-        "api_key_source": _provider_api_key_source("openai", api_keys_path=api_keys_path),
+        "api_key_source": api_key_source,
     }

@@ -24,7 +24,7 @@ from llm.chatgpt_plan import ChatGPTPlanError
 from llm.stream_model import Done, Error, StreamEvent, TextDelta
 from llm.types import ModelConfig
 from server.agent_provider import ScopedAgentProvider
-from server.http.common.auth import _request_principal_id
+from server.http.common.auth import _key_access_for_request, _request_principal_id
 from server.http.common.chat_cancellation import (
     ActiveChatGeneration,
     ChatCancellationMismatch,
@@ -43,6 +43,7 @@ from server.http.common.idempotency import (
     fingerprint_json_payload,
     normalize_idempotency_key,
 )
+from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.http.common.responses import error_response, json_response
 from server.http.common.run_stop import (
     REASON_NO_BOUND_RUN,
@@ -695,6 +696,15 @@ async def _handle_ui_send_impl(
                 error_type="conflict_error",
                 code="session_model_changed",
             )
+        except ProviderKeyDelegationRequired as exc:
+            await _abort_idempotency()
+            return error_response(
+                status=403,
+                message=str(exc),
+                error_type="invalid_request_error",
+                code=ProviderKeyDelegationRequired.code,
+                details={"provider": exc.provider, "purpose": exc.purpose},
+            )
         except PermissionError:
             await _abort_idempotency()
             return error_response(
@@ -927,7 +937,13 @@ async def _handle_ui_send_impl(
         execution_model_config = _inception_runtime_config_for_lane(selected_main_config, lane)
         if web_search:
             execution_model_config = replace(execution_model_config, web_search_enabled=True)
-        execution_api_key = _resolve_provider_api_key(selected_model["provider"])
+        key_access = _key_access_for_request(request)
+        execution_api_key = _resolve_provider_api_key(
+            execution_model_config.provider,
+            access=key_access,
+            purpose="chat",
+            embedded_api_key=execution_model_config.api_key,
+        )
         execution_security = await _load_effective_session_security(hub=hub, session_id=session_id)
         accepted_history: list[dict[str, JSONValue]] = []
 
@@ -941,7 +957,13 @@ async def _handle_ui_send_impl(
                 and await session_store.get_categories(approval_scope) == approved_categories
                 and await request.app["runtime_model_resolver"].resolve_main(session_id)
                 == selected_main_config
-                and _resolve_provider_api_key(selected_model["provider"]) == execution_api_key
+                and _resolve_provider_api_key(
+                    selected_model["provider"],
+                    access=key_access,
+                    purpose="chat",
+                    embedded_api_key=execution_model_config.api_key,
+                )
+                == execution_api_key
                 and await _load_effective_session_security(hub=hub, session_id=session_id)
                 == execution_security
             )
@@ -2477,7 +2499,12 @@ async def handle_ui_approval_continue(
                     agent.validate_chat_approval_model(
                         identity,
                         expected_config,
-                        _resolve_provider_api_key(selected_config.provider),
+                        _resolve_provider_api_key(
+                            selected_config.provider,
+                            access=_key_access_for_request(request),
+                            purpose="chat",
+                            embedded_api_key=selected_config.api_key,
+                        ),
                     )
             except (ChatApprovalUnavailable, ChatGPTPlanError, ValueError, PermissionError):
                 return not_started("approval_continuation_unavailable")

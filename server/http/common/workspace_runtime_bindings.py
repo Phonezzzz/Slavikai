@@ -9,6 +9,7 @@ from aiohttp import web
 
 from config.ui_embeddings_settings import UIEmbeddingsSettings
 from server.http.common import workspace_index, workspace_paths, workspace_runtime
+from server.http.common.key_delegation import KeyAccessContext
 from server.ui_hub import UIHub
 from shared.models import JSONValue, ToolRequest, ToolResult
 from shared.workspace_binding import WorkspaceUnavailable
@@ -19,7 +20,7 @@ from tools.workspace_tools import workspace_root_context
 class WorkspaceRuntimeBindings:
     workspace_root_getter: Callable[[], Path]
     load_embeddings_settings_fn: Callable[[], UIEmbeddingsSettings]
-    resolve_provider_api_key_fn: Callable[[str], str | None]
+    resolve_provider_api_key_fn: Callable[..., str | None]
     index_enabled_env: str
     workspace_index_ignored_dirs: set[str]
     workspace_index_allowed_extensions: set[str]
@@ -73,12 +74,14 @@ class WorkspaceRuntimeBindings:
         root: Path,
         *,
         vectors_db_path: Path,
+        access: KeyAccessContext,
     ) -> dict[str, JSONValue]:
         return workspace_index.index_workspace_root(
             root=root,
             vectors_db_path=vectors_db_path,
             load_embeddings_settings=self.load_embeddings_settings_fn,
             resolve_provider_api_key=self.resolve_provider_api_key_fn,
+            access=access,
             index_enabled_env=self.index_enabled_env,
             ignored_dirs=self.workspace_index_ignored_dirs,
             allowed_extensions=self.workspace_index_allowed_extensions,

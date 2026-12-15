@@ -9,7 +9,12 @@ from config.tools_config import DEFAULT_TOOLS_STATE
 from core.approval_policy import ApprovalCategory, ApprovalRequired
 from core.managed_workspace import ManagedWorkspacePool
 from server import http_api as api
-from server.http.common.auth import _owner_principal_id, _request_principal_id, _require_owner
+from server.http.common.auth import (
+    _key_access_for_request,
+    _owner_principal_id,
+    _request_principal_id,
+    _require_owner,
+)
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
     AgentProtocol,
@@ -259,7 +264,11 @@ async def handle_ui_workspace_index_run(request: web.Request) -> web.Response:
         memory_root=api.PROJECT_ROOT / "memory",
     )
     try:
-        stats = _index_workspace_root(root_path, vectors_db_path=storage.vectors_db)
+        stats = _index_workspace_root(
+            root_path,
+            vectors_db_path=storage.vectors_db,
+            access=_key_access_for_request(request),
+        )
     except ValueError as exc:
         return error_response(
             status=400,

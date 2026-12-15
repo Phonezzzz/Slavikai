@@ -193,12 +193,26 @@ class ScopedAgentProvider[T]:
     async def apply_to_existing(
         self, callback: Callable[[T], None]
     ) -> tuple[AgentApplyFailure, ...]:
+        return await self.apply_to_existing_scoped(lambda agent, _scope: callback(agent))
+
+    async def apply_to_existing_scoped(
+        self, callback: Callable[[T, AgentScope], None]
+    ) -> tuple[AgentApplyFailure, ...]:
+        """Apply to each existing agent with its principal scope.
+
+        Credential-bearing settings (embeddings key) must be resolved
+        per agent principal, never broadcast to every scoped agent.
+        The static agent reports its bound owner scope.
+        """
         if self._shared_entry is not None:
-            if self._shared_lock is None:
+            if self._shared_lock is None or self._shared_principal_id is None:
                 raise RuntimeError("Static agent lock is unavailable")
+            static_scope = AgentScope(
+                principal_id=self._shared_principal_id, session_id="__static__"
+            )
             async with self._shared_lock:
                 try:
-                    callback(self._shared_entry.agent)
+                    callback(self._shared_entry.agent, static_scope)
                 except Exception as exc:  # noqa: BLE001
                     return (AgentApplyFailure(scope=None, error=exc),)
             return ()
@@ -209,7 +223,7 @@ class ScopedAgentProvider[T]:
                 if self._agents.get(scope) is not entry:
                     continue
                 try:
-                    callback(entry.agent)
+                    callback(entry.agent, scope)
                 except Exception as exc:  # noqa: BLE001
                     failures.append(AgentApplyFailure(scope=scope, error=exc))
                     if self._agents.get(scope) is entry:

@@ -17,7 +17,13 @@ from llm.capabilities import NativeToolQualification
 from llm.stream_model import StreamEvent
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 from server.agent_provider import AgentScope, ScopedAgentProvider
-from server.http.common.auth import _ensure_session_owned, _request_identity, _request_principal_id
+from server.http.common.auth import (
+    _ensure_session_owned,
+    _key_access_for_request,
+    _request_identity,
+    _request_principal_id,
+)
+from server.http.common.key_delegation import KeyAccessContext
 from server.http.common.responses import error_response as _error_response
 from server.http.common.ui_runtime import _set_current_plan_step_status
 from server.http.common.ui_settings import (
@@ -327,13 +333,29 @@ async def _get_scoped_agent(
     provider: ScopedAgentProvider[AgentProtocol],
     scope: AgentScope,
     main_config: ModelConfig | None,
+    access: KeyAccessContext,
 ) -> AgentProtocol:
+    # Static-principal refusal keeps precedence; then the key is
+    # resolved (ADR-0007 gate) before borrowing/reconfiguring, so a
+    # revoked delegation refuses the request instead of leaving the
+    # previously configured brain usable through this path.
+    provider.assert_scope_allowed(scope)
+    main_api_key = (
+        _resolve_provider_api_key(
+            main_config.provider,
+            access=access,
+            purpose="chat",
+            embedded_api_key=main_config.api_key,
+        )
+        if main_config is not None
+        else None
+    )
     agent = await provider.get_for_current_task(scope, main_config)
     if main_config is not None:
         async with provider.lock_for(scope):
             agent.reconfigure_models(
                 main_config,
-                main_api_key=_resolve_provider_api_key(main_config.provider),
+                main_api_key=main_api_key,
                 persist=False,
             )
     return agent
@@ -356,6 +378,7 @@ async def _resolve_agent(
             provider=provider,
             scope=scope,
             main_config=main_config,
+            access=_key_access_for_request(request),
         )
     except RuntimeError as exc:
         if "Не выбрана модель" in str(exc):
@@ -380,6 +403,7 @@ async def _resolve_agent_for_base_http(
             provider=provider,
             scope=scope,
             main_config=main_config,
+            access=_key_access_for_request(request),
         )
     except RuntimeError as exc:
         if "Не выбрана модель" in str(exc):
@@ -534,6 +558,7 @@ async def _resolve_agent_for_ui_session(
             provider=provider,
             scope=scope,
             main_config=main_config,
+            access=_key_access_for_request(request),
         )
         return agent, main_config
     except RuntimeError as exc:

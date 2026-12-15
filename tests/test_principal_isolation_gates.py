@@ -311,7 +311,7 @@ def test_automation_trace_requires_ownership_or_admin(monkeypatch, tmp_path) -> 
 def test_ollama_start_and_stt_are_owner_only(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(
         "server.http.handlers.sessions._start_local_ollama_runtime",
-        lambda: {"status": "started", "models": ["llama3.1:8b"]},
+        lambda access: {"status": "started", "models": ["llama3.1:8b"]},
     )
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     ui_settings_path = tmp_path / "ui_settings.json"

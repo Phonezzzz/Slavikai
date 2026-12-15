@@ -7,6 +7,7 @@ from typing import Final
 
 from config.ui_embeddings_settings import UIEmbeddingsSettings
 from memory.vector_index import VectorIndex
+from server.http.common.key_delegation import KeyAccessContext
 from shared.models import JSONValue
 from shared.sandbox import is_private_runtime_path
 from shared.sandbox_execution import SANDBOX_EXECUTION_MESSAGE
@@ -64,7 +65,8 @@ def index_workspace_root(
     root: Path,
     vectors_db_path: Path,
     load_embeddings_settings: Callable[[], UIEmbeddingsSettings],
-    resolve_provider_api_key: Callable[[str], str | None],
+    resolve_provider_api_key: Callable[..., str | None],
+    access: KeyAccessContext,
     index_enabled_env: str,
     ignored_dirs: set[str],
     allowed_extensions: set[str],
@@ -81,12 +83,20 @@ def index_workspace_root(
         }
 
     embeddings = load_embeddings_settings()
+    # The owner OpenAI key is resolved only for the openai embeddings
+    # route and only under this principal's access (ADR-0007); a local
+    # route never materializes it.
+    openai_api_key = (
+        resolve_provider_api_key("openai", access=access, purpose="embeddings")
+        if embeddings.provider == "openai"
+        else None
+    )
     vector_index = VectorIndex(
         str(vectors_db_path),
         provider=embeddings.provider,
         local_model=embeddings.local_model,
         openai_model=embeddings.openai_model,
-        openai_api_key=resolve_provider_api_key("openai"),
+        openai_api_key=openai_api_key,
     )
     try:
         return _index_workspace_root_with_index(

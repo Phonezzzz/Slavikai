@@ -9,13 +9,14 @@ from aiohttp import web
 from llm.chatgpt_plan import ChatGPTPlanError
 from llm.types import ModelConfig
 from server import http_api as api
-from server.http.common.auth import _owner_principal_id
+from server.http.common.auth import _key_access_for_request, _owner_principal_id
 from server.http.common.chat_payload import (
     _extract_decision_payload,
     _normalize_trace_id,
     _project_agent_response,
     _ui_messages_to_llm,
 )
+from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
     RuntimeModelStateProtocol,
@@ -143,6 +144,14 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
                 message=str(exc),
                 error_type="conflict_error",
                 code="session_model_changed",
+            )
+        except ProviderKeyDelegationRequired as exc:
+            return error_response(
+                status=403,
+                message=str(exc),
+                error_type="invalid_request_error",
+                code=ProviderKeyDelegationRequired.code,
+                details={"provider": exc.provider, "purpose": exc.purpose},
             )
         except PermissionError:
             return error_response(
@@ -421,8 +430,15 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
             ui_decision: dict[str, JSONValue] | None = None
             try:
                 model_config = _workspace_inception_runtime_config(selected_main_config)
-                api_key = _resolve_provider_api_key(selected_model["provider"])
+                api_key = _resolve_provider_api_key(
+                    selected_model["provider"],
+                    access=_key_access_for_request(request),
+                    purpose="chat",
+                    embedded_api_key=model_config.api_key,
+                )
                 agent.reconfigure_models(model_config, main_api_key=api_key, persist=False)
+            except ProviderKeyDelegationRequired:
+                raise
             except Exception as exc:  # noqa: BLE001
                 return error_response(
                     status=400,
