@@ -166,6 +166,11 @@ def test_chat_captures_only_current_principal_preferences(monkeypatch, tmp_path:
                 }
             ),
         )
+        # Multi-principal chat is the scoped-factory path; static mode
+        # is bound to the owner principal and refuses member/automation.
+        from server.agent_provider import ScopedAgentProvider
+
+        app["agent_provider"] = ScopedAgentProvider(factory=lambda _scope, _config: agent)
         await app["runtime_model_state"].set_global_main(
             ModelConfig(provider="local", model="test")
         )

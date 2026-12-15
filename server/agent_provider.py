@@ -37,6 +37,19 @@ class _AgentEntry[T]:
         self.idle.set()
 
 
+class StaticAgentPrincipalError(PermissionError):
+    """A static (shared-instance) Agent was borrowed by a foreign principal.
+
+    The static Agent carries construction-time roots and state (legacy
+    memory/vectors DBs, fallback workspace and fs/image sandbox roots,
+    fixed user_id) that belong to exactly one principal. Serving any
+    other principal from it would silently share those legacy roots, so
+    the borrow is refused explicitly instead. Multi-principal serving
+    uses the scoped factory (``create_app(agent=None)``), which binds
+    per-principal storage and fallback roots.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class AgentApplyFailure:
     scope: AgentScope | None
@@ -63,18 +76,40 @@ class ScopedAgentProvider[T]:
         self._retirement_timeout_seconds = retirement_timeout_seconds
         self._shared_entry: _AgentEntry[T] | None = None
         self._shared_lock: asyncio.Lock | None = None
+        self._shared_principal_id: str | None = None
         self._closed = False
 
     @classmethod
-    def from_instance(cls, agent: T) -> ScopedAgentProvider[T]:
+    def from_instance(cls, agent: T, *, principal_id: str) -> ScopedAgentProvider[T]:
+        """Static mode: one pre-built Agent bound to exactly one principal.
+
+        ``principal_id`` is required: an unbound static Agent would be
+        borrowable by every principal while carrying the construction
+        principal's legacy roots and mutable state.
+        """
+        normalized = principal_id.strip()
+        if not normalized:
+            raise ValueError("principal_id must be non-empty")
         provider = cls(factory=lambda _scope, _config: agent)
         provider._shared_entry = _AgentEntry(agent)
         provider._shared_lock = asyncio.Lock()
+        provider._shared_principal_id = normalized
         return provider
 
     @property
     def is_static(self) -> bool:
         return self._shared_entry is not None
+
+    @property
+    def static_principal_id(self) -> str | None:
+        return self._shared_principal_id
+
+    def _check_static_scope(self, scope: AgentScope) -> None:
+        if self._shared_entry is not None and scope.principal_id != self._shared_principal_id:
+            raise StaticAgentPrincipalError(
+                "Static agent is bound to another principal; "
+                "multi-principal serving requires the scoped agent factory."
+            )
 
     async def get_for_current_task(
         self,
@@ -85,6 +120,7 @@ class ScopedAgentProvider[T]:
         if self._closed:
             raise RuntimeError("Agent provider is closed")
         if self._shared_entry is not None:
+            self._check_static_scope(scope)
             self._borrow_for_current_task(self._shared_entry)
             return self._shared_entry.agent
         creation_lock = self._creation_locks.setdefault(scope, asyncio.Lock())
@@ -103,6 +139,12 @@ class ScopedAgentProvider[T]:
         if self._closed:
             return None
         if self._shared_entry is not None:
+            # Cleanup/decision paths probe for an existing agent: a
+            # foreign principal simply has none here. Returning None
+            # keeps session cleanup working without granting access to
+            # the bound principal's agent or its legacy roots.
+            if scope.principal_id != self._shared_principal_id:
+                return None
             self._borrow_for_current_task(self._shared_entry)
             return self._shared_entry.agent
         creation_lock = self._creation_locks.setdefault(scope, asyncio.Lock())

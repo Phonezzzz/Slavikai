@@ -82,6 +82,21 @@ async def _start(monkeypatch, tmp_path: Path, agent=None) -> TestClient:
     return client
 
 
+async def _use_scoped_provider(client: TestClient, agent) -> None:
+    """Serve every principal through the scoped factory (production
+    path): static mode is bound to the owner principal and refuses
+    member/automation borrows, so multi-principal agent execution in
+    these gates goes through a scoped provider wrapping the fake. A
+    global main model is set because the scoped factory, unlike static
+    mode, requires a selected model to build an agent."""
+    from server.agent_provider import ScopedAgentProvider
+
+    client.app["agent_provider"] = ScopedAgentProvider(factory=lambda _scope, _config: agent)
+    await client.app["runtime_model_state"].set_global_main(
+        ModelConfig(provider="ollama", model="test")
+    )
+
+
 def _hostile_import_payload(session_id: str) -> dict[str, object]:
     return {
         "mode": "merge",
@@ -241,6 +256,7 @@ def test_automation_trace_requires_ownership_or_admin(monkeypatch, tmp_path) -> 
     async def run() -> None:
         client = await _start(monkeypatch, tmp_path, agent=agent)
         try:
+            await _use_scoped_provider(client, agent)
             hub = client.app["ui_hub"]
             # Owner session owns owner-trace-id through its message.
             owner_session = await hub.create_session(principal_id_for_email("owner@example.com"))
@@ -769,6 +785,7 @@ def test_member_sandbox_workspace_is_isolated_from_owner(monkeypatch, tmp_path) 
     async def run() -> None:
         client = await _start(monkeypatch, tmp_path, agent=agent)
         try:
+            await _use_scoped_provider(client, agent)
             hub = client.app["ui_hub"]
             owner_session = await hub.create_session(principal_id_for_email("owner@example.com"))
             member_session = await hub.create_session(principal_id_for_email("member@example.com"))
@@ -1026,6 +1043,7 @@ def test_automation_without_session_uses_own_workspace_root(monkeypatch, tmp_pat
     async def run() -> None:
         client = await _start(monkeypatch, tmp_path, agent=agent)
         try:
+            await _use_scoped_provider(client, agent)
             await client.app["runtime_model_state"].set_global_main(
                 ModelConfig(provider="ollama", model="test")
             )
@@ -1265,3 +1283,48 @@ def test_project_index_new_principal_without_dirs(monkeypatch, tmp_path) -> None
     assert result.ok, result
     assert member_root.is_dir()
     assert vectors_db.is_file()
+
+
+class _PinnedMemoryAgent(DummyAgent):
+    """Static agent whose pinned memory is the owner's legacy store."""
+
+    def list_pinned_memory_atoms(self, limit):
+        return [{"stable_key": "owner-pinned-secret", "text": "owner only"}]
+
+
+def test_static_agent_refuses_member_and_automation(monkeypatch, tmp_path) -> None:
+    """Static mode carries the owner's legacy roots/state: member and
+    automation principals are refused explicitly, never served from the
+    owner's memory; the owner keeps working."""
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path, agent=_PinnedMemoryAgent())
+        try:
+            owner = await client.get("/ui/api/memory/pinned", headers=OWNER)
+            assert owner.status == 200
+            assert "owner-pinned-secret" in json.dumps(await owner.json())
+
+            member = await client.get("/ui/api/memory/pinned", headers=MEMBER)
+            assert member.status == 403
+            member_payload = await member.json()
+            assert member_payload["error"]["code"] == "owner_required"
+            assert "owner-pinned-secret" not in json.dumps(member_payload)
+
+            await client.app["runtime_model_state"].set_global_main(
+                ModelConfig(provider="ollama", model="test")
+            )
+            for headers in (API_BEARER, ADMIN_BEARER):
+                automation = await client.post(
+                    "/v1/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": "slavik",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                assert automation.status == 403
+                assert (await automation.json())["error"]["code"] == "owner_required"
+        finally:
+            await client.close()
+
+    asyncio.run(run())

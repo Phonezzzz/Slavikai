@@ -7,7 +7,7 @@ import os
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -44,7 +44,11 @@ from host_bridge.daemon import BridgeConfigError, resolve_socket_path
 from llm.chatgpt_plan import ChatGPTPlan
 from llm.types import ModelConfig
 from server import http_api as api
-from server.agent_provider import AgentScope, ScopedAgentProvider
+from server.agent_provider import (
+    AgentScope,
+    ScopedAgentProvider,
+    StaticAgentPrincipalError,
+)
 from server.bridge_client import BridgeClient
 from server.embedding_download import EmbeddingDownloadManager
 from server.http.common.auth import _legacy_owner_principal_aliases, _owner_principal_id
@@ -56,6 +60,7 @@ from server.http.common.request_identity import (
     CloudflareAccessJWTVerifier,
     CloudflareAccessVerifier,
 )
+from server.http.common.responses import error_response
 from server.http.common.run_stop import RunStopCaller
 from server.http.common.runtime_contract import AgentProtocol, SessionApprovalStore
 from server.http.common.runtime_model_state import (
@@ -84,6 +89,31 @@ except Exception:  # noqa: BLE001
 _DOTENV_LOAD_ATTEMPTED = False
 
 logger = logging.getLogger("SlavikAI.HttpAPI")
+
+
+@web.middleware
+async def _static_agent_refusal_middleware(
+    request: web.Request,
+    handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+) -> web.StreamResponse:
+    """Explicit 403 when a non-owner borrows the static Agent.
+
+    The static Agent is bound to the owner principal and carries the
+    legacy roots; member/automation principals are refused rather than
+    silently served from the owner's memory/workspace state.
+    """
+    try:
+        return await handler(request)
+    except StaticAgentPrincipalError:
+        return error_response(
+            status=403,
+            message=(
+                "Static agent mode serves the owner principal only; "
+                "multi-principal serving requires the scoped agent factory."
+            ),
+            error_type="invalid_request_error",
+            code="owner_required",
+        )
 
 
 async def _neutral_server_header(_request: web.Request, response: web.StreamResponse) -> None:
@@ -207,7 +237,7 @@ def create_app(
     resolved_auth_config = auth_config or resolve_http_auth_config()
     app = web.Application(
         client_max_size=config_max_bytes,
-        middlewares=[api.auth_gate_middleware],
+        middlewares=[api.auth_gate_middleware, _static_agent_refusal_middleware],
     )
     app.on_response_prepare.append(_neutral_server_header)
     app["auth_config"] = resolved_auth_config
@@ -532,7 +562,13 @@ def create_app(
 
         app["agent_provider"] = ScopedAgentProvider(factory=_factory)
     else:
-        app["agent_provider"] = ScopedAgentProvider.from_instance(agent)
+        # Static mode: the pre-built Agent carries construction-time
+        # legacy roots/state, so it is bound to the owner principal.
+        # Member/automation borrows are refused explicitly; the scoped
+        # factory above is the multi-principal path.
+        app["agent_provider"] = ScopedAgentProvider.from_instance(
+            agent, principal_id=owner_principal_id
+        )
     app["session_store"] = SessionApprovalStore()
     app["idempotency_store"] = IdempotencyStore()
     app["task_run_store"] = task_run_store or TaskRunStore(

@@ -12,7 +12,7 @@ from aiohttp import web
 
 from core.response_preferences import ResponsePreferences
 from core.task_run_storage import RunAlreadyAdmittedError, RunConflictError, TaskRunStore
-from server.agent_provider import ScopedAgentProvider
+from server.agent_provider import ScopedAgentProvider, StaticAgentPrincipalError
 from server.http.common.auth import _owner_principal_id, _request_principal_id
 from server.http.common.chat_payload import (
     _project_agent_response,
@@ -362,6 +362,10 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 if isinstance(decision_type_raw, str) and decision_type_raw.strip()
                 else None
             )
+    except StaticAgentPrincipalError:
+        # Explicit refusal (403 via the static-agent middleware), not a
+        # generic agent failure.
+        raise
     except Exception as exc:  # noqa: BLE001
         return error_response(
             status=500,

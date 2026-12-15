@@ -243,7 +243,7 @@ def test_plan_shutdown_retains_active_agent_until_worker_finishes(
     async def run():
         owner = Owner()
         provider = (
-            ScopedAgentProvider.from_instance(owner)
+            ScopedAgentProvider.from_instance(owner, principal_id="principal")
             if static
             else ScopedAgentProvider(
                 factory=lambda scope, config: owner, retirement_timeout_seconds=0.01

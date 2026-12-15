@@ -13,7 +13,11 @@ from core.desktop_policy import DesktopPolicyStore
 from core.desktop_runtime import DesktopRunCoordinator
 from llm.brain_base import Brain
 from llm.types import LLMResult, ModelConfig, ToolSpec
-from server.agent_provider import AgentScope, ScopedAgentProvider
+from server.agent_provider import (
+    AgentScope,
+    ScopedAgentProvider,
+    StaticAgentPrincipalError,
+)
 from server.http.common.runtime_contract import (
     SessionApprovalStore,
     _agent_lock_for_request,
@@ -454,3 +458,28 @@ def test_agent_memory_vectors_and_runtime_state_are_principal_session_isolated(
         await provider.close()
 
     asyncio.run(_run())
+
+
+def test_static_agent_bound_to_one_principal() -> None:
+    """Static mode: only the bound principal borrows the shared Agent;
+    a foreign principal is refused on borrow and sees no existing agent
+    on cleanup probes; an unbound static agent cannot be constructed."""
+    import pytest
+
+    agent = object()
+    provider = ScopedAgentProvider.from_instance(agent, principal_id="owner-1")
+    assert provider.is_static
+    assert provider.static_principal_id == "owner-1"
+
+    async def run() -> None:
+        owner_scope = AgentScope(principal_id="owner-1", session_id="s1")
+        member_scope = AgentScope(principal_id="member-1", session_id="s2")
+        assert await provider.get_for_current_task(owner_scope, None) is agent
+        assert await provider.get_existing_for_current_task(owner_scope) is agent
+        with pytest.raises(StaticAgentPrincipalError):
+            await provider.get_for_current_task(member_scope, None)
+        assert await provider.get_existing_for_current_task(member_scope) is None
+
+    asyncio.run(run())
+    with pytest.raises(ValueError):
+        ScopedAgentProvider.from_instance(agent, principal_id="  ")

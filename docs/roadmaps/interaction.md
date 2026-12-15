@@ -304,14 +304,20 @@ sandbox-сессия не читает/не пишет/не browse'ит owner tr
 root, обычный fs tool owner не читает/не пишет member файлы, persisted чужой
 sandbox root в любую сторону заменяется собственным; automation без сессии
 работает в root своего principal; project tool индексирует/ищет только root и
-vectors DB вызывающего, fs tool ограничен sandbox-областью вызывающего. Claim
+vectors DB вызывающего, fs tool ограничен sandbox-областью вызывающего.
+Static-agent режим (`create_app(agent=...)`, production `run_server` его не
+использует) привязан к owner principal: предсобранный Agent несёт
+construction-time legacy roots/state (memory/vectors DB, fallback workspace,
+fs/image sandbox roots, фиксированный user_id), поэтому borrow member/
+automation principal'ом явно отклоняется (403 `owner_required`), а не
+обслуживается из owner legacy roots; multi-principal обслуживание — только
+scoped factory (`agent=None`) с per-principal storage/fallback. Claim
 `identity.principal_isolation` (partial — остаток ниже не закрыт), тесты двух
 principals — `tests/test_principal_isolation_gates.py`.
 
 **Остаток.** Claim остаётся partial. Существующие сессии member с уже
 установленным yolo/desktop не мигрируются молча — решение Owner, если такие
-существуют. Static-agent режим сохраняет legacy roots как отдельная
-поверхность. Member с index-профилем
+существуют. Member с index-профилем
 может выбрать root вне домашней директории: аудит 2026-12-14 показал, что это
 семантика профиля по построению (index обязан быть вне home, home для index закрыт,
 `workspace_paths.py`), а member сохраняет index намеренно; но комбинация
@@ -322,8 +328,7 @@ member+index как продуктовое решение в каноне не �
 сессии по клиентскому id отличимо от отказа (см. выше). `/healthz` публичен,
 но version/build_sha больше не отдаёт (только owner diagnostics, см. E08).
 Automation
-lane — один principal на токен (api и admin — разные principal). Static-agent режим
-остаётся отдельной поверхностью. До расширения состава пользователей нужны проверки
+lane — один principal на токен (api и admin — разные principal). До расширения состава пользователей нужны проверки
 остальных чтений, delegation и metadata: наличие JWT не решает доступ к фактам
 другого principal.
 
