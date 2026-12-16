@@ -763,7 +763,7 @@ def create_app(
 def run_server(config: HttpServerConfig) -> None:
     install_structured_logging()
     _load_project_dotenv()
-    auth_config = ensure_http_auth_boot_config()
+    auth_config = ensure_http_auth_boot_config(host=config.host)
     path = api.PROJECT_ROOT / ".run" / "task_runs.db"
     with (
         open_task_run_server(path) as task_run_store,

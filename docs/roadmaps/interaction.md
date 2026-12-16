@@ -543,6 +543,28 @@ alias `POST /ui/api/init`, дублировавший canonical `/ui/api/runtime
 alias, а не только каталоги `ui/src/legacy` и `ui_archive/legacy-ui`. Claim
 `deployment.health_readiness` остаётся partial только из-за судьбы shim.
 
+**Шестой срез.** Deployment boot fail-closed: local bypass
+(`SLAVIK_ALLOW_UNAUTH_LOCAL=true`, owner identity без проверки) разрешён
+только на доказуемо loopback bind (`127.0.0.0/8`, `::1`, `localhost`);
+wildcard/LAN/hostname/пустой host — отказ до bind, hostname не резолвится.
+Cloudflare-режим внешний bind не запрещает (явный opt-in оператора за
+TLS-прокси/туннелем). Placeholder-значения из собственных доков (team
+domain, AUD, owner email) boot отвергает вместо «здорового» сервера с
+мёртвым browser login. Дефолты быстрого пути — loopback везде: `PROD_HOST`,
+`deploy-example`, DEPLOYMENT/README/.env.example; systemd-пример пинит
+`SLAVIK_ALLOW_UNAUTH_LOCAL=false` + `SLAVIK_BROWSER_AUTH=cloudflare` и
+`UMask=0077`. `port` 1..65535, `max_request_bytes` > 0, bool не int, пустой
+host запрещён на всех путях конструкции конфига. Smoke (`smoke_beta.py`)
+проверяет негативы: Bearer → `/ui/api/settings` = 401, unauth →
+diagnostics/metrics = 401, в `/healthz` нет version/build_sha; bypass-сервер
+smoke не проходит, Bearer по plaintext HTTP на не-loopback не отправляется.
+Seam зафиксирован в доках честно: member-allowlist живёт в политике
+Cloudflare Access (код проверить не может, ручная проверка входа
+member/не-member — операторская), TLS/непубликация origin — прокси/туннель,
+boot JWKS не пробует, `/healthz` готовность auth не заявляет. Claim
+`deployment.health_readiness` остаётся partial: судьба shim (TD) и
+дополнительная приёмка clean/backup-restore открыты.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

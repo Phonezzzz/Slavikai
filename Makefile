@@ -26,7 +26,7 @@ PROD_APP_PID_FILE := $(RUN_DIR)/slavikai-prod.pid
 PROD_APP_LOG_FILE := $(RUN_DIR)/slavikai-prod.log
 UI_PID_FILE := $(RUN_DIR)/ui-server.pid
 UI_LOG_FILE := $(RUN_DIR)/ui-server.log
-PROD_HOST ?= 0.0.0.0
+PROD_HOST ?= 127.0.0.1
 PROD_PORT ?= 8000
 CLOUDFLARE_ORIGIN_PORT ?= 8000
 DEV_HOST ?= 127.0.0.1
@@ -362,7 +362,7 @@ deploy-example:
 	@echo "  cp .env.example .env"
 	@echo "  # Set Cloudflare Access identity variables, SLAVIK_API_TOKEN, and DEEPSEEK_API_KEY"
 	@echo "  make install-beta"
-	@echo "  make run-prod PROD_HOST=0.0.0.0 PROD_PORT=8000"
+	@echo "  make run-prod PROD_HOST=127.0.0.1 PROD_PORT=8000"
 	@echo "  SLAVIK_API_TOKEN=*** make smoke-prod"
 
 .PHONY: ui-install

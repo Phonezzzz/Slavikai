@@ -63,8 +63,11 @@ def test_run_server_loads_dotenv_before_auth_validation(monkeypatch, tmp_path) -
 
     monkeypatch.setattr(http_app, "_load_project_dotenv", lambda: calls.append("dotenv"))
 
-    def _ensure_auth() -> HttpAuthConfig:
+    def _ensure_auth(*, host: str | None = None) -> HttpAuthConfig:
         calls.append("auth")
+        # run_server must prove the bind host to boot validation so a
+        # local bypass on an external interface refuses before bind.
+        assert host == HttpServerConfig().host
         return auth_config
 
     def _create_app(**kwargs):  # noqa: ANN003, ANN202

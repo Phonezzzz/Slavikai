@@ -11,6 +11,12 @@ WorkingDirectory=/opt/slavikai
 EnvironmentFile=/opt/slavikai/.env
 Environment=SLAVIK_HTTP_HOST=127.0.0.1
 Environment=SLAVIK_HTTP_PORT=8000
+# Pin the auth mode in the unit, not only in .env: a stray
+# SLAVIK_ALLOW_UNAUTH_LOCAL=true in .env must not turn the
+# production service into an unauthenticated owner endpoint.
+Environment=SLAVIK_ALLOW_UNAUTH_LOCAL=false
+Environment=SLAVIK_BROWSER_AUTH=cloudflare
+UMask=0077
 ExecStart=/opt/slavikai/venv-prod/bin/python -m server
 Restart=on-failure
 RestartSec=3

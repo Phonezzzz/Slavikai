@@ -60,8 +60,13 @@ export OPENAI_API_KEY="..."
 Запуск сервера:
 
 ```bash
-make run-prod PROD_HOST=0.0.0.0 PROD_PORT=8000
+make run-prod PROD_HOST=127.0.0.1 PROD_PORT=8000
 ```
+
+Backend по умолчанию слушает только `127.0.0.1` за Cloudflare Access (туннель/TLS-прокси); внешний bind — только явный opt-in оператора, когда прокси/туннель на другом хосте и origin закрыт от всех, кроме него, и при выключенном `SLAVIK_ALLOW_UNAUTH_LOCAL` (bypass на не-loopback адресе сервер отвергает при старте). Значения-примеры из блока выше
+(`your-team.cloudflareaccess.com`, `your-access-application-aud`,
+`owner@example.com`) сервер отвергает при старте: замени их реальными
+team domain, AUD приложения Access и email владельца.
 
 Cloudflare email OTP остаётся единственным browser login: origin проверяет Access JWT через
 team JWKS, включая signature, `iss`, `aud`, `exp`, `nbf` и email. `/v1/*` и `/slavik/*`
@@ -69,8 +74,23 @@ team JWKS, включая signature, `iss`, `aud`, `exp`, `nbf` и email. `/v1/*
 аутентифицирует `/ui/api/*` и не должен передаваться browser UI.
 
 Для локальной разработки без auth можно явно задать
-`SLAVIK_ALLOW_UNAUTH_LOCAL=true`. Этот режим предназначен только для loopback/local development;
-на публичном интерфейсе его не использовать.
+`SLAVIK_ALLOW_UNAUTH_LOCAL=true`. Этот режим предназначен только для loopback/local development:
+сервер отказывается стартовать с bypass на любом не-loopback адресе
+(включая bind на все интерфейсы, LAN-адрес и hostname), проверка — до bind.
+
+Границы ответственности, которые код проверить не может:
+
+- Состав закрытой группы (member-allowlist) живёт в политике приложения
+  Cloudflare Access, а не в коде: origin доверяет подписанному Access JWT и
+  различает только owner по `SLAVIK_OWNER_EMAIL`, остальных вошедших считает
+  member. Оператор обязан держать политику Access закрытой и вручную
+  проверить вход member и отказ не-member.
+- TLS и непубликация origin port — ответственность туннеля/reverse proxy;
+  код не терминирует TLS и не знает, виден ли его порт снаружи.
+- При старте сервер не пробует JWKS team domain (нет сетевой зависимости
+  boot): опечатка в AUD/team domain ловится отказом на placeholder-значениях
+  и ручной проверкой входа через Access, а не стартом. `/healthz` готовность
+  auth не заявляет — зелёный healthz не означает, что browser login работает.
 
 ## 3) HTTP-конфиг (опционально)
 
@@ -78,7 +98,7 @@ team JWKS, включая signature, `iss`, `aud`, `exp`, `nbf` и email. `/v1/*
 
 ```json
 {
-  "host": "0.0.0.0",
+  "host": "127.0.0.1",
   "port": 8000,
   "max_request_bytes": 1000000
 }
@@ -99,7 +119,12 @@ make smoke-prod
 ```
 
 UI-проверку выполняй через домен за Cloudflare Access; прямой Bearer-запрос к `/ui/api/*`
-должен возвращать `401`.
+должен возвращать `401`. `make smoke-prod` проверяет это автоматически:
+Bearer → `/ui/api/settings` = `401`, без auth → `/ui/api/diagnostics` и
+`/ui/api/metrics` = `401`, в `/healthz` нет `version`/`build_sha`; сервер с
+включённым local bypass smoke не проходит. Bearer-токен smoke не отправляет
+по plaintext HTTP на не-loopback адрес. Browser login smoke не доказывает —
+нужен реальный вход через Access (owner и member).
 
 `/v1/models` возвращает один публичный proxy model id `slavik`. Реальный provider/model
 выбирается в Settings и не является публичным model id этого API.
@@ -150,7 +175,9 @@ make logs-prod
 ## 6) systemd
 
 Используй `deploy/slavikai.service.example`: он запускает `venv-prod`, читает
-секреты из `/opt/slavikai/.env` и по умолчанию слушает только localhost.
+секреты из `/opt/slavikai/.env`, слушает только localhost и пинит в unit
+`SLAVIK_ALLOW_UNAUTH_LOCAL=false` + `SLAVIK_BROWSER_AUTH=cloudflare`
+(случайный bypass в `.env` production-службу не откроет), `UMask=0077`.
 
 После добавления:
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from dataclasses import dataclass
@@ -15,12 +16,32 @@ DEFAULT_PATH = Path("config/http_server.json")
 DEFAULT_ALLOW_UNAUTH_LOCAL = False
 BrowserAuthMode = Literal["token", "cloudflare"]
 
+# Placeholder values copied verbatim from the deployment docs
+# (docs/for-humans/DEPLOYMENT.md, README.md, .env.example). Booting with
+# them yields a healthy-looking server whose browser login can never
+# succeed, so boot refuses them instead of starting degraded-silently.
+_PLACEHOLDER_ISSUERS = frozenset({"https://your-team.cloudflareaccess.com"})
+_PLACEHOLDER_AUDS = frozenset({"your-access-application-aud"})
+_PLACEHOLDER_OWNER_EMAILS = frozenset({"owner@example.com"})
+
 
 @dataclass(frozen=True)
 class HttpServerConfig:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES
+
+    def __post_init__(self) -> None:
+        # Every construction path (JSON file, env overrides, direct)
+        # gets the same fail-closed shape: an empty host would make
+        # aiohttp bind all interfaces, bool is not an int here, and
+        # out-of-range numbers must refuse boot, not bind weirdly.
+        if not isinstance(self.host, str) or not self.host.strip():
+            raise ValueError("http_server.host должен быть непустой строкой.")
+        if type(self.port) is not int or not 1 <= self.port <= 65535:
+            raise ValueError("http_server.port должен быть int в диапазоне 1..65535.")
+        if type(self.max_request_bytes) is not int or self.max_request_bytes <= 0:
+            raise ValueError("http_server.max_request_bytes должен быть int > 0.")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -53,12 +74,8 @@ def load_http_server_config(path: Path = DEFAULT_PATH) -> HttpServerConfig:
     host = data.get("host", DEFAULT_HOST)
     port = data.get("port", DEFAULT_PORT)
     max_request_bytes = data.get("max_request_bytes", DEFAULT_MAX_REQUEST_BYTES)
-    if not isinstance(host, str) or not host.strip():
+    if not isinstance(host, str):
         raise ValueError("http_server.host должен быть непустой строкой.")
-    if not isinstance(port, int):
-        raise ValueError("http_server.port должен быть int.")
-    if not isinstance(max_request_bytes, int):
-        raise ValueError("http_server.max_request_bytes должен быть int.")
     return HttpServerConfig(
         host=host.strip(),
         port=port,
@@ -117,12 +134,51 @@ def resolve_http_auth_config() -> HttpAuthConfig:
     )
 
 
-def ensure_http_auth_boot_config(auth_config: HttpAuthConfig | None = None) -> HttpAuthConfig:
+def is_loopback_host(host: object) -> bool:
+    """True only for a provably loopback bind host, fail-closed.
+
+    127.0.0.0/8, ::1 and the literal name ``localhost`` qualify.
+    Everything else -- wildcard binds, LAN/public addresses, other
+    hostnames (never resolved: DNS answers are not a boot-time proof),
+    empty or non-string values -- is not loopback.
+    """
+    if not isinstance(host, str):
+        return False
+    candidate = host.strip()
+    if candidate.casefold() == "localhost":
+        return True
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+def ensure_http_auth_boot_config(
+    auth_config: HttpAuthConfig | None = None,
+    *,
+    host: str | None = None,
+) -> HttpAuthConfig:
+    """Validate auth config before bind; refuse unsafe combinations.
+
+    ``host`` is the address the server is about to bind. The local
+    unauthenticated bypass grants owner identity, so it is accepted
+    only on a provably loopback host; a missing host proves nothing
+    and is refused the same way. Cloudflare mode may bind externally
+    as an explicit operator opt-in (TLS proxy/tunnel in front).
+    """
     resolved = auth_config or resolve_http_auth_config()
-    if not resolved.allow_unauth_local and not resolved.api_token:
-        raise RuntimeError("SLAVIK_API_TOKEN is required unless SLAVIK_ALLOW_UNAUTH_LOCAL=true.")
     if resolved.allow_unauth_local:
+        if not is_loopback_host(host):
+            raise RuntimeError(
+                "SLAVIK_ALLOW_UNAUTH_LOCAL=true is only allowed on a loopback "
+                f"host, refusing to boot on {host!r}. Bind 127.0.0.1/::1 or "
+                "disable the bypass and configure Cloudflare Access."
+            )
         return resolved
+    if not resolved.api_token:
+        raise RuntimeError("SLAVIK_API_TOKEN is required unless SLAVIK_ALLOW_UNAUTH_LOCAL=true.")
     if resolved.browser_auth_mode != "cloudflare":
         raise RuntimeError(
             "SLAVIK_BROWSER_AUTH=token is not supported for server boot; "
@@ -130,10 +186,25 @@ def ensure_http_auth_boot_config(auth_config: HttpAuthConfig | None = None) -> H
         )
     if not resolved.cloudflare_access_issuer:
         raise RuntimeError("SLAVIK_CLOUDFLARE_ACCESS_TEAM_DOMAIN is required.")
+    if resolved.cloudflare_access_issuer.strip().rstrip("/").casefold() in _PLACEHOLDER_ISSUERS:
+        raise RuntimeError(
+            "SLAVIK_CLOUDFLARE_ACCESS_TEAM_DOMAIN still holds the documentation "
+            "placeholder; set the real Cloudflare Access team domain."
+        )
     if not resolved.cloudflare_access_aud:
         raise RuntimeError("SLAVIK_CLOUDFLARE_ACCESS_AUD is required.")
+    if resolved.cloudflare_access_aud.strip().casefold() in _PLACEHOLDER_AUDS:
+        raise RuntimeError(
+            "SLAVIK_CLOUDFLARE_ACCESS_AUD still holds the documentation "
+            "placeholder; set the real Access application AUD."
+        )
     if normalize_email(resolved.owner_email) is None:
         raise RuntimeError("SLAVIK_OWNER_EMAIL is required and must be a valid email.")
+    if normalize_email(resolved.owner_email) in _PLACEHOLDER_OWNER_EMAILS:
+        raise RuntimeError(
+            "SLAVIK_OWNER_EMAIL still holds the documentation placeholder; "
+            "set the real owner email."
+        )
     return resolved
 
 

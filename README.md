@@ -63,8 +63,13 @@ SLAVIK_API_TOKEN=replace-with-the-same-token make smoke-prod
 
 - Не публикуй origin port: browser UI должен быть доступен только через Cloudflare Access;
   `SLAVIK_API_TOKEN` используется отдельно для `/v1` automation.
-- За пределами localhost используй reverse proxy с TLS и оставляй backend на
-  `127.0.0.1`, если внешний bind не нужен.
+- Backend по умолчанию слушает только `127.0.0.1` за Cloudflare Access (туннель/TLS-прокси); внешний bind — только явный opt-in оператора, когда прокси/туннель на другом хосте и origin закрыт от всех, кроме него, и при выключенном `SLAVIK_ALLOW_UNAUTH_LOCAL` (bypass на не-loopback адресе сервер отвергает при старте).
+- Значения-примеры Cloudflare Access из быстрого запуска сервер отвергает при
+  старте — замени реальными. Member-allowlist живёт в политике Cloudflare
+  Access (код её не проверяет): держи политику закрытой и вручную проверь
+  вход owner/member и отказ не-member. `/healthz` готовность auth не
+  заявляет; `make smoke-prod` проверяет границы Bearer/unauth, но browser
+  login доказывает только реальный вход через Access.
 - Пример systemd unit: [`deploy/slavikai.service.example`](deploy/slavikai.service.example).
 - Полная инструкция: [`docs/for-humans/DEPLOYMENT.md`](docs/for-humans/DEPLOYMENT.md).
 

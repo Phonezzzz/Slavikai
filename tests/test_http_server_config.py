@@ -12,6 +12,7 @@ from config.http_server_config import (
     HttpAuthConfig,
     HttpServerConfig,
     ensure_http_auth_boot_config,
+    is_loopback_host,
     load_http_server_config,
     resolve_http_auth_config,
     resolve_http_server_config,
@@ -120,12 +121,12 @@ def test_cloudflare_auth_config_requires_complete_verified_identity_contract(
         "team.cloudflareaccess.com",
     )
     monkeypatch.setenv("SLAVIK_CLOUDFLARE_ACCESS_AUD", "application-aud")
-    monkeypatch.setenv("SLAVIK_OWNER_EMAIL", "Owner@Example.COM")
+    monkeypatch.setenv("SLAVIK_OWNER_EMAIL", "Owner@Slavikai.Test")
 
     resolved = ensure_http_auth_boot_config(resolve_http_auth_config())
 
     assert resolved.cloudflare_access_issuer == "https://team.cloudflareaccess.com"
-    assert resolved.owner_email == "owner@example.com"
+    assert resolved.owner_email == "owner@slavikai.test"
 
 
 def test_cloudflare_browser_auth_is_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -144,10 +145,10 @@ def test_explicit_local_bypass_does_not_require_cloudflare_config(
         browser_auth_mode="cloudflare",
         cloudflare_access_issuer="https://team.cloudflareaccess.com",
         cloudflare_access_aud="application-aud",
-        owner_email="owner@example.com",
+        owner_email="owner@slavikai.test",
     )
 
-    assert ensure_http_auth_boot_config(config) == config
+    assert ensure_http_auth_boot_config(config, host="127.0.0.1") == config
 
 
 def test_token_browser_mode_is_rejected_for_server_boot() -> None:
@@ -172,3 +173,145 @@ def test_cloudflare_auth_config_rejects_invalid_owner_email(owner_email: str) ->
 
     with pytest.raises(RuntimeError, match="must be a valid email"):
         ensure_http_auth_boot_config(config)
+
+
+def _bypass_config() -> HttpAuthConfig:
+    return HttpAuthConfig(api_token="", allow_unauth_local=True)
+
+
+def _cloudflare_config(**overrides: str) -> HttpAuthConfig:
+    fields = {
+        "api_token": "automation-token",
+        "browser_auth_mode": "cloudflare",
+        "cloudflare_access_issuer": "https://team.cloudflareaccess.com",
+        "cloudflare_access_aud": "application-aud",
+        "owner_email": "owner@slavikai.test",
+    }
+    fields.update(overrides)
+    return HttpAuthConfig(**fields)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["0.0.0.0", "::", "192.168.1.10", "10.0.0.5", "example.com", "myhost.local", "", "   "],
+)
+def test_local_bypass_refuses_non_loopback_bind(host: str) -> None:
+    with pytest.raises(RuntimeError, match="only allowed on a loopback"):
+        ensure_http_auth_boot_config(_bypass_config(), host=host)
+
+
+def test_local_bypass_refuses_when_host_is_not_proven() -> None:
+    with pytest.raises(RuntimeError, match="only allowed on a loopback"):
+        ensure_http_auth_boot_config(_bypass_config())
+
+
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1", "127.0.0.2", "127.255.0.9", "::1", "[::1]", "localhost", "LOCALHOST"]
+)
+def test_local_bypass_allows_loopback_bind(host: str) -> None:
+    config = _bypass_config()
+    assert ensure_http_auth_boot_config(config, host=host) == config
+    assert is_loopback_host(host)
+
+
+@pytest.mark.parametrize("host", [None, 123, "0.0.0.0", "::", "localhost.evil.test"])
+def test_is_loopback_host_fails_closed(host: object) -> None:
+    assert not is_loopback_host(host)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "example.com"])
+def test_cloudflare_mode_allows_explicit_external_bind(host: str) -> None:
+    config = _cloudflare_config()
+    assert ensure_http_auth_boot_config(config, host=host) == config
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        (
+            {"cloudflare_access_issuer": "https://your-team.cloudflareaccess.com"},
+            "TEAM_DOMAIN still holds",
+        ),
+        ({"cloudflare_access_aud": "your-access-application-aud"}, "AUD still holds"),
+        ({"owner_email": "owner@example.com"}, "OWNER_EMAIL still holds"),
+        ({"owner_email": "Owner@Example.COM"}, "OWNER_EMAIL still holds"),
+    ],
+)
+def test_cloudflare_boot_refuses_documentation_placeholders(
+    overrides: dict[str, str], match: str
+) -> None:
+    with pytest.raises(RuntimeError, match=match):
+        ensure_http_auth_boot_config(_cloudflare_config(**overrides), host="127.0.0.1")
+
+
+def test_placeholder_team_domain_via_env_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SLAVIK_API_TOKEN", "automation-token")
+    monkeypatch.setenv("SLAVIK_BROWSER_AUTH", "cloudflare")
+    monkeypatch.delenv("SLAVIK_ALLOW_UNAUTH_LOCAL", raising=False)
+    monkeypatch.setenv("SLAVIK_CLOUDFLARE_ACCESS_TEAM_DOMAIN", "your-team.cloudflareaccess.com")
+    monkeypatch.setenv("SLAVIK_CLOUDFLARE_ACCESS_AUD", "your-access-application-aud")
+    monkeypatch.setenv("SLAVIK_OWNER_EMAIL", "owner@example.com")
+
+    with pytest.raises(RuntimeError, match="placeholder"):
+        ensure_http_auth_boot_config(resolve_http_auth_config(), host="127.0.0.1")
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536, True, False])
+def test_http_server_config_rejects_out_of_range_port(port: object) -> None:
+    with pytest.raises(ValueError, match="port"):
+        HttpServerConfig(port=port)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("max_bytes", [0, -100, True, False])
+def test_http_server_config_rejects_non_positive_max_request_bytes(
+    max_bytes: object,
+) -> None:
+    with pytest.raises(ValueError, match="max_request_bytes"):
+        HttpServerConfig(max_request_bytes=max_bytes)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("host", ["", "   "])
+def test_http_server_config_rejects_empty_host(host: str) -> None:
+    with pytest.raises(ValueError, match="host"):
+        HttpServerConfig(host=host)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"host": "127.0.0.1", "port": 0, "max_request_bytes": 100},
+        {"host": "127.0.0.1", "port": 65536, "max_request_bytes": 100},
+        {"host": "127.0.0.1", "port": True, "max_request_bytes": 100},
+        {"host": "127.0.0.1", "port": 8000, "max_request_bytes": 0},
+        {"host": "127.0.0.1", "port": 8000, "max_request_bytes": True},
+    ],
+)
+def test_load_http_server_config_rejects_out_of_range_numbers(
+    tmp_path: Path, payload: dict[str, object]
+) -> None:
+    path = tmp_path / "http_server.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_http_server_config(path)
+
+
+@pytest.mark.parametrize(
+    ("env_name", "value"),
+    [
+        ("SLAVIK_HTTP_PORT", "0"),
+        ("SLAVIK_HTTP_PORT", "65536"),
+        ("SLAVIK_HTTP_PORT", "-1"),
+        ("SLAVIK_HTTP_MAX_REQUEST_BYTES", "0"),
+        ("SLAVIK_HTTP_MAX_REQUEST_BYTES", "-5"),
+    ],
+)
+def test_resolve_http_server_config_rejects_out_of_range_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_name: str, value: str
+) -> None:
+    path = tmp_path / "http_server.json"
+    path.write_text(json.dumps(HttpServerConfig().to_dict()), encoding="utf-8")
+    monkeypatch.setenv(env_name, value)
+    with pytest.raises(ValueError):
+        resolve_http_server_config(path)
