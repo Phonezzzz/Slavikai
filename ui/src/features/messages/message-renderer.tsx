@@ -69,6 +69,11 @@ export function MessageRenderer({
   }
 
   const isUser = message.message.role === 'user';
+  const meta = message.meta ?? message.message.runtimeMeta;
+  const trace = context === 'chat' && message.message.role === 'assistant'
+    && (meta?.isFinal ?? !message.message.transient) && !blocks.some(isRenderableToolBlock)
+    ? meta?.traceId?.trim() : undefined;
+  const traceKey = 'response-' + trace;
   const attachments = message.message.attachments ?? [];
   const collapseUserMessage =
     context === 'chat' && isUser && shouldCollapseUserContent(message.message.content);
@@ -166,6 +171,16 @@ export function MessageRenderer({
             </div>
           ) : null}
         </div>
+        {trace && (
+          <ToolBlock
+            traceId={trace}
+            summary="Response details"
+            report={null}
+            neutral
+            open={Boolean(detailsOpenByKey[detailsKey(message.message.messageId, traceKey)])}
+            onToggle={() => toggleDetails(traceKey)}
+          />
+        )}
         {collapseUserMessage ? (
           <button
             type="button"

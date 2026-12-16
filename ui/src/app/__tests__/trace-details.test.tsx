@@ -1,4 +1,5 @@
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { MessageRenderer } from '../../features/messages/message-renderer';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ToolBlock } from '../../features/messages/blocks/tool-block';
 import { VerifierBlock } from '../../features/messages/blocks/verifier-block';
@@ -71,4 +72,22 @@ it.each([0, 1])('cancels the sibling when request %i fails', async failed => {
   expect(signals).toHaveLength(2);
   expect(signals[1 - failed].aborted).toBe(true);
   expect(screen.queryByText(/private/)).toBeNull();
+});
+
+it('opens saved trace calls on demand without claiming tool use in history', async () => {
+  const traceId = 'saved';
+  const request = vi.fn(async (url: string) => new Response(JSON.stringify(
+    url.includes('/tool-calls/') ? { tool_calls: [{ tool_name: 'read_file' }] } : { events: [] },
+  )));
+  vi.stubGlobal('fetch', request);
+  render(<MessageRenderer context="chat" message={{
+    kind: 'message',
+    message: { id: 'm', messageId: 'm', role: 'assistant', content: 'Done' },
+    meta: { messageId: 'm', lane: 'chat', traceId, isFinal: true, mwvReport: null },
+  }} />);
+  expect(screen.queryByText('Execution')).toBeNull();
+  expect(request).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Response details' }));
+  await screen.findByText('read_file');
+  expect(request.mock.calls.map(([url]) => url)).toContain(`/ui/api/tool-calls/${traceId}`);
 });

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronDown, Loader2, Wrench, XCircle } from 'lucide-react';
+import { AlertTriangle, Info, CheckCircle2, ChevronDown, Loader2, Wrench, XCircle } from 'lucide-react';
 
 import { useTraceDetails } from '../use-trace-details';
 import { DetailsPanel } from './details-panel';
@@ -11,6 +11,7 @@ type ToolBlockProps = {
   open: boolean;
   onToggle: () => void;
   report: Record<string, unknown> | null;
+  neutral?: boolean;
   activity?: ToolActivity | null;
 };
 
@@ -45,7 +46,7 @@ const readPayload = (call: Record<string, unknown>): unknown => {
   return null;
 };
 
-export function ToolBlock({ traceId, summary, open, onToggle, report, activity }: ToolBlockProps) {
+export function ToolBlock({ traceId, summary, open, onToggle, report, activity, neutral }: ToolBlockProps) {
   const { loading, error, diagnostics } = useTraceDetails(open, traceId);
 
   const detailBody = useMemo(() => {
@@ -149,6 +150,18 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity }
         return null;
     }
   }, [activity]);
+
+  if (neutral) {
+    return (
+      <div>
+        <button type="button" className="message-diagnostic-toggle" title={summary}
+          aria-label={summary} aria-expanded={open} onClick={onToggle}>
+          <Info className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+        <DetailsPanel open={open}>{detailBody}</DetailsPanel>
+      </div>
+    );
+  }
 
   if (activity) {
     return (
