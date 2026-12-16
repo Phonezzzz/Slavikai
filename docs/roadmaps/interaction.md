@@ -690,8 +690,11 @@ Partial-start cleanup: старт, упавший после создания co
 lease удерживается (stranded), а не отпускается при возможно живом orphan Chromium.
 Parent directories: один top-down fd-walk от anchor до owner-каталога
 (openat/mkdirat относительно parent fd, O_PATH|O_DIRECTORY|O_NOFOLLOW, fstat через
-удерживаемый fd) квалифицирует каждый компонент без повторного pathname-resolve между
-проверкой и использованием; предки выше dedicated root квалифицируются, но не
+удерживаемый fd) квалифицирует каждый компонент, а lease-файл открывается и profile
+leaf создаётся/валидируется относительно квалифицированного parent fd, который
+возвращает walk: проверка и использование привязаны к одному inode каталога, parent
+pathname между ними не переразрешается; profile-каталог по-прежнему передаётся
+Chromium по pathname при запуске — привязка на границе потребителя не заявляется; предки выше dedicated root квалифицируются, но не
 затягиваются (чужие и group/other-writable non-sticky — fail-closed отказ), созданный
 walk-ом предок делается 0700, а компонент, planted в mkdir-гонке под sticky writable
 предком, квалифицируется как pre-existing (foreign/writable/symlink — отказ, не

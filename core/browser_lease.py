@@ -184,13 +184,10 @@ def _open_lease_file(lease_path: Path, *, lease_root: Path | None = None) -> int
     (``fstat`` refuses it afterwards).
     """
     parent = lease_path.parent
-    _qualify_parent_chain(lease_root, parent, what="browser profile lease")
-    try:
-        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as exc:
-        raise BrowserProfileLeaseError(
-            f"browser profile lease directory is unqualified: {parent}: {exc}"
-        ) from exc
+    # The lease file is opened relative to the very parent fd the
+    # qualification walk verified — the parent pathname is never
+    # re-resolved between check and use.
+    dir_fd = _qualify_parent_chain(lease_root, parent, what="browser profile lease")
     try:
         return os.open(
             lease_path.name,
@@ -253,37 +250,68 @@ def _validate_profile_dir(profile_dir: Path, *, profile_root: Path | None = None
     the dedicated profile root and is derived from profile identity, so it
     is ours by construction, and its browser state must stay private.
     """
-    _qualify_parent_chain(profile_root, profile_dir.parent, what="browser profile")
+    # The leaf is created and validated relative to the qualified
+    # parent fd, never by re-resolving the profile pathname.
+    parent_fd = _qualify_parent_chain(profile_root, profile_dir.parent, what="browser profile")
     try:
-        info = os.lstat(profile_dir)
-    except FileNotFoundError:
+        name = profile_dir.name
+        if not name:
+            raise BrowserProfileLeaseError(
+                f"browser profile directory is unqualified: {profile_dir}"
+            )
         try:
-            _make_private_dirs(profile_dir)
-            info = os.lstat(profile_dir)
+            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            try:
+                os.mkdir(name, _PRIVATE_DIR_MODE, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise BrowserProfileLeaseError(
+                    f"cannot create browser profile directory {profile_dir}: {exc}"
+                ) from exc
+            try:
+                info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise BrowserProfileLeaseError(
+                    f"cannot create browser profile directory {profile_dir}: {exc}"
+                ) from exc
         except OSError as exc:
             raise BrowserProfileLeaseError(
-                f"cannot create browser profile directory {profile_dir}: {exc}"
+                f"cannot inspect browser profile directory {profile_dir}: {exc}"
             ) from exc
-    except OSError as exc:
-        raise BrowserProfileLeaseError(
-            f"cannot inspect browser profile directory {profile_dir}: {exc}"
-        ) from exc
-    if stat.S_ISLNK(info.st_mode):
-        raise BrowserProfileLeaseError(
-            f"browser profile directory must not be a symlink: {profile_dir}"
-        )
-    if not stat.S_ISDIR(info.st_mode):
-        raise BrowserProfileLeaseError(
-            f"browser profile directory is not a directory: {profile_dir}"
-        )
-    if info.st_uid != os.geteuid():
-        raise BrowserProfileLeaseError(
-            f"browser profile directory is not owned by this user: {profile_dir}"
-        )
-    if stat.S_IMODE(info.st_mode) != _PRIVATE_DIR_MODE:
-        _tighten_dir(profile_dir, what="browser profile")
-    if not os.access(profile_dir, os.W_OK):
-        raise BrowserProfileLeaseError(f"browser profile directory is not writable: {profile_dir}")
+        if stat.S_ISLNK(info.st_mode):
+            raise BrowserProfileLeaseError(
+                f"browser profile directory must not be a symlink: {profile_dir}"
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise BrowserProfileLeaseError(
+                f"browser profile directory is not a directory: {profile_dir}"
+            )
+        if info.st_uid != os.geteuid():
+            raise BrowserProfileLeaseError(
+                f"browser profile directory is not owned by this user: {profile_dir}"
+            )
+        if stat.S_IMODE(info.st_mode) != _PRIVATE_DIR_MODE:
+            try:
+                os.chmod(name, _PRIVATE_DIR_MODE, dir_fd=parent_fd, follow_symlinks=False)
+                tightened = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise BrowserProfileLeaseError(
+                    f"cannot make browser profile directory private {profile_dir}: {exc}"
+                ) from exc
+            if (tightened.st_dev, tightened.st_ino) != (info.st_dev, info.st_ino) or stat.S_IMODE(
+                tightened.st_mode
+            ) != _PRIVATE_DIR_MODE:
+                raise BrowserProfileLeaseError(
+                    f"cannot make browser profile directory private {profile_dir}"
+                )
+        if not os.access(name, os.W_OK, dir_fd=parent_fd):
+            raise BrowserProfileLeaseError(
+                f"browser profile directory is not writable: {profile_dir}"
+            )
+    finally:
+        os.close(parent_fd)
 
 
 def _write_holder_record(fd: int, record: dict[str, object]) -> None:
@@ -323,7 +351,7 @@ def _read_holder_pid(fd: int) -> int | None:
     return pid
 
 
-def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None:
+def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> int:
     """Qualify the dedicated root and owner directory above a leaf.
 
     One top-down fd walk from the filesystem anchor to ``parent``:
@@ -344,10 +372,20 @@ def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None
     everything below it are dedicated: foreign-owned is refused,
     ours is tightened to 0700. Without a known root only the
     immediate parent is qualified.
+
+    Returns an open fd for the qualified parent directory; the
+    caller owns it and must close it. Leaf operations relative to
+    this fd bind to the directory inode that was qualified, not to
+    whatever the pathname resolves to later.
     """
     if root is None:
         _ensure_private_dir(parent, what=what)
-        return
+        try:
+            return os.open(parent, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            raise BrowserProfileLeaseError(
+                f"{what} directory is unqualified: {parent}: {exc}"
+            ) from exc
     # resolve, not abspath: a symlinked component must not hide a
     # writable ancestor behind a private-looking lexical chain. The
     # walk below then sees only real components of the resolved
@@ -394,8 +432,10 @@ def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None
                 raise
             os.close(dir_fd)
             dir_fd = next_fd
-    finally:
+    except BaseException:
         os.close(dir_fd)
+        raise
+    return dir_fd
 
 
 def _open_or_create_component(

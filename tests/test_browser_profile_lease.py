@@ -937,3 +937,69 @@ def test_file_ancestor_above_root_is_refused(tmp_path: Path) -> None:
             lease_root=blocker / "leases",
             profile_root=tmp_path / "profiles",
         )
+
+
+def test_lease_file_opens_relative_to_qualified_parent_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DOT P2 on #428: qualifying the chain and then re-opening the
+    # parent by pathname would not bind check to use. Swap the lease
+    # parent directory between qualification and the lease-file open:
+    # the file must land in the qualified (moved) directory, not in
+    # whatever the pathname resolves to afterwards.
+    root = tmp_path / "profiles"
+    lease_parent = browser_profile_lease_root(root) / "local"
+    moved = lease_parent.with_name("local-moved")
+    real_open = os.open
+    swapped = False
+
+    def swapping_open(
+        path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        nonlocal swapped
+        if str(path).endswith(".lease") and dir_fd is not None and not swapped:
+            swapped = True
+            lease_parent.rename(moved)
+            lease_parent.mkdir(mode=0o700)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    lease = acquire_browser_profile_lease(_profile(), root=root)
+    try:
+        assert swapped
+        assert (moved / lease.lease_path.name).is_file()
+        assert not (lease_parent / lease.lease_path.name).exists()
+    finally:
+        lease.release()
+
+
+def test_profile_leaf_created_relative_to_qualified_parent_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same binding for the profile leaf: swap the profile parent
+    # between qualification and leaf creation; the profile directory
+    # must be created in the qualified (moved) parent.
+    root = tmp_path / "profiles"
+    profile_parent = root / "local"
+    moved = profile_parent.with_name("local-moved")
+    real_stat = os.stat
+    swapped = False
+
+    def swapping_stat(
+        path: str, *, dir_fd: int | None = None, follow_symlinks: bool = True
+    ) -> os.stat_result:
+        nonlocal swapped
+        if path == "default" and dir_fd is not None and not swapped:
+            swapped = True
+            profile_parent.rename(moved)
+            profile_parent.mkdir(mode=0o700)
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "stat", swapping_stat)
+    lease = acquire_browser_profile_lease(_profile(), root=root)
+    try:
+        assert swapped
+        assert (moved / "default").is_dir()
+        assert not (profile_parent / "default").exists()
+    finally:
+        lease.release()
