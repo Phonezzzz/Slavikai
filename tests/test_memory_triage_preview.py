@@ -4,7 +4,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from memory.categorized_memory_store import CategorizedMemoryStore
-from memory.triage import TriagePlan, TriageSuggestion, triage_apply, triage_preview
+from memory.triage import (
+    TriagePlan,
+    TriageSuggestion,
+    triage_apply,
+    triage_preview,
+    triage_undo,
+)
 from shared.memory_category_models import MemoryCategory, MemoryItem
 
 
@@ -127,3 +133,22 @@ def test_triage_collision_skips_without_deleting(tmp_path: Path) -> None:
     assert store.get_item(existing.id) == existing
     kept = store.get_item(inbox.id)
     assert kept is not None and kept.category is MemoryCategory.INBOX
+
+
+def test_triage_undo_collision_is_named(tmp_path: Path) -> None:
+    store = CategorizedMemoryStore(tmp_path / "mem.db")
+    inbox = store.add_item(MemoryCategory.INBOX, "same text", "agent")
+    plan = _forged_plan(inbox.id, MemoryCategory.FACTS)
+    applied = triage_apply(store=store, plan=plan, tx_id="tx-1")
+    assert applied.applied == [inbox.id]
+    # В inbox появилась запись с тем же fingerprint (source=triage).
+    blocker = store.add_item(MemoryCategory.INBOX, "same text", "triage")
+
+    result = triage_undo(store=store, tx_id="tx-1")
+
+    assert result.restored == []
+    assert result.skipped_collision == [inbox.id]
+    assert result.to_dict()["skipped_collision"] == [inbox.id]
+    assert store.get_item(blocker.id) == blocker
+    kept = store.get_item(inbox.id)
+    assert kept is not None and kept.category is MemoryCategory.FACTS

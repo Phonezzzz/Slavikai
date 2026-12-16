@@ -110,11 +110,13 @@ class TriageApplyResult:
 class TriageUndoResult:
     tx_id: str
     restored: list[str] = field(default_factory=list)
+    skipped_collision: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, JSONValue]:
         return {
             "tx_id": self.tx_id,
             "restored": list(self.restored),
+            "skipped_collision": list(self.skipped_collision),
         }
 
 
@@ -216,6 +218,7 @@ def triage_undo(
         raise ValueError("tx_id обязателен")
     timestamp = _ensure_utc(now) if now else datetime.now(UTC)
     restored: list[str] = []
+    skipped_collision: list[str] = []
     for item in _iter_all_items(store):
         if item.category == MemoryCategory.INBOX:
             continue
@@ -239,10 +242,16 @@ def triage_undo(
                 triaged_at=None,
             )
         except CategorizedFingerprintCollision:
+            # В inbox уже есть запись с тем же fingerprint: исход назван
+            # явно, обе записи целы, повторный undo возможен после
+            # устранения дубля.
+            skipped_collision.append(item.id)
             continue
         if updated is not None:
             restored.append(updated.id)
-    return TriageUndoResult(tx_id=resolved_tx_id, restored=restored)
+    return TriageUndoResult(
+        tx_id=resolved_tx_id, restored=restored, skipped_collision=skipped_collision
+    )
 
 
 def _suggest_for_item(item: MemoryItem, policy: TriagePolicy) -> TriageSuggestion:

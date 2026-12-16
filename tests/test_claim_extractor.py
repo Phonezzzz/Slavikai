@@ -179,3 +179,64 @@ def test_extractor_config_rejects_negative_llm_cap() -> None:
 
     with pytest.raises(ValueError, match="llm_max_claims_per_call"):
         ExtractorConfig(llm_max_claims_per_call=-1)
+
+
+def _only_key(text: str) -> str:
+    claims = ClaimExtractor().extract(_payload(text))
+    assert len(claims) == 1
+    return claims[0].stable_key
+
+
+def test_russian_facts_do_not_collapse_to_general() -> None:
+    cat = _only_key("запомни: мой кот рыжий")
+    dog = _only_key("запомни: моя собака чёрная")
+    assert cat != dog
+    assert not cat.endswith(":general")
+    assert not dog.endswith(":general")
+    # Тот же текст — та же идентичность (support, а не новый атом).
+    assert _only_key("запомни: мой кот рыжий") == cat
+
+
+def test_russian_preferences_do_not_collapse() -> None:
+    tea = _only_key("запомни: я предпочитаю чай")
+    coffee = _only_key("запомни: я предпочитаю кофе")
+    assert tea != coffee
+    assert tea.startswith("preference:h_")
+    # Известные hint-ключи не меняются.
+    assert _only_key("запомни: я предпочитаю короткие ответы") == ("preference:response_length")
+
+
+def test_mixed_language_facts_keep_identity() -> None:
+    cat = _only_key("запомни: мой кот is рыжий")
+    dog = _only_key("запомни: моя собака is чёрная")
+    assert cat != dog
+    assert "_h_" in cat
+
+
+def test_long_facts_with_same_prefix_do_not_collapse() -> None:
+    prefix = "запомни: " + "очень длинный факт про кота " * 4
+    assert _only_key(prefix + "рыжий") != _only_key(prefix + "чёрный")
+
+
+def test_ascii_stable_keys_unchanged() -> None:
+    assert _only_key("remember: my laptop hostname is alpha") == (
+        "fact:my_laptop_hostname_is_alpha"
+    )
+
+
+def test_ascii_boundary_truncation_key_unchanged() -> None:
+    # 80-й символ slug — разделитель: прежний ключ с trailing "_"
+    # обязан сохраниться байт-в-байт.
+    value = "a" * 79 + " b"
+    key = _only_key(f"remember i prefer {value}")
+    assert key == "preference:" + "a" * 79 + "_"
+
+
+def test_emoji_identity_does_not_collapse() -> None:
+    assert _only_key("запомни: ☕") != _only_key("запомни: 🍺")
+
+
+def test_nfc_equivalent_text_same_key() -> None:
+    precomposed = "запомни: йога по утрам"
+    decomposed = "запомни: и\u0306ога по утрам"
+    assert _only_key(precomposed) == _only_key(decomposed)

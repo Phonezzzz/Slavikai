@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from llm.brain_base import Brain
@@ -101,7 +103,9 @@ class ClaimExtractor:
         # fallback explicit capture: deterministic fact claim
         if is_explicit and not claims:
             normalized = _normalize_text(text)
-            stable_key = _normalize_stable_key(ClaimType.FACT, normalized[:80])
+            stable_key = _normalize_stable_key(
+                ClaimType.FACT, normalized[:80], identity_text=normalized
+            )
             claims.append(
                 _build_claim(
                     claim_type=ClaimType.FACT,
@@ -241,16 +245,34 @@ def _policy_key_hint(value: str) -> str:
     return value
 
 
-def _normalize_stable_key(claim_type: ClaimType, raw_key: str) -> str:
-    key = _normalize_text(raw_key).lower()
+def _normalize_stable_key(
+    claim_type: ClaimType, raw_key: str, *, identity_text: str | None = None
+) -> str:
+    key = unicodedata.normalize("NFC", _normalize_text(raw_key).lower())
     ascii_key = key.encode("ascii", errors="ignore").decode("ascii")
-    if not ascii_key:
-        ascii_key = "general"
     slug = _NON_WORD.sub("_", ascii_key).strip("_")
-    slug = _MULTI_SPACE.sub("_", slug)
+    # ASCII-путь байт-в-байт как раньше, включая trailing "_" на
+    # границе truncation: strip только на hash-ветке ниже.
+    slug = _MULTI_SPACE.sub("_", slug)[:80]
+    identity = (
+        unicodedata.normalize("NFC", _normalize_text(identity_text).lower())
+        if identity_text
+        else key
+    )
+    # Не-ASCII буквы раньше вырезались: разные русские факты и
+    # предпочтения схлопывались в один *:general (или в общий ASCII
+    # остаток смешанного текста) и спорили как contradict по одному
+    # ключу. Детерминированный hash исходного текста сохраняет
+    # идентичность: тот же текст — тот же ключ, разный — разный.
+    # Чисто ASCII ключи не меняются.
+    # Значимый не-ASCII контент: буквы/цифры и символы (emoji), но не
+    # типографская пунктуация — «кавычки» в ASCII-тексте ключ не меняют.
+    if any(not char.isascii() and unicodedata.category(char)[0] not in "PZ" for char in identity):
+        digest = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        base = slug.strip("_")
+        slug = f"{base}_h_{digest}" if base else f"h_{digest}"
     if not slug:
         slug = "general"
-    slug = slug[:80]
     return f"{claim_type.value}:{slug}"
 
 
