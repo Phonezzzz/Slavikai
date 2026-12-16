@@ -698,7 +698,7 @@ const parseSessionArtifact = (item: unknown): SessionArtifactRecord | null => {
   const versionKnown = (candidate as { versionKnown?: unknown }).versionKnown !== false
     && (candidate.version === undefined
       || (typeof candidate.version === 'number'
-        && Number.isInteger(candidate.version)
+        && Number.isSafeInteger(candidate.version)
         && candidate.version >= 1));
   return {
     id: candidate.id.trim(),

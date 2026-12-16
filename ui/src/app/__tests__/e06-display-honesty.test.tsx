@@ -254,6 +254,7 @@ describe('artifact version placeholder honesty', () => {
     const known = artifact(3, 'newer');
     const corrupt = artifact(2.5, 'corrupt');
     expect(corrupt.versionKnown).toBe(false);
+    expect(artifact(2 ** 53, 'unsafe').versionKnown).toBe(false);
     // Unknown incoming cannot prove it is newer: the known record stays.
     expect(mergeSessionArtifact([known], corrupt)).toEqual([known]);
     // A proven version replaces an unproven existing record.
