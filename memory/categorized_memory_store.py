@@ -17,6 +17,22 @@ _CURSOR_SEP: Final[str] = "|"
 _UNSET: Final[object] = object()
 
 
+class CategorizedFingerprintCollision(ValueError):
+    """Update столкнулся с другой записью той же категории и fingerprint.
+
+    Исход явный: ни обновляемая, ни конфликтующая запись не удаляется и
+    не перезаписывается молча (прежний INSERT OR REPLACE удалял вторую).
+    """
+
+    def __init__(self, item_id: str, category: MemoryCategory) -> None:
+        super().__init__(
+            f"categorized item {item_id} collides with an existing "
+            f"{category.value} item with the same fingerprint"
+        )
+        self.item_id = item_id
+        self.category = category
+
+
 @dataclass(frozen=True)
 class ListPage:
     items: list[MemoryItem]
@@ -64,7 +80,14 @@ class CategorizedMemoryStore:
             triaged_from=None,
             triaged_at=None,
         )
-        self._insert(record)
+        try:
+            self._insert(record)
+        except sqlite3.IntegrityError:
+            # Конкурентный add той же записи: идемпотентный возврат существующей.
+            existing = self._get_by_fingerprint(category, fingerprint)
+            if existing is None:
+                raise
+            return existing
         return record
 
     def get_by_fingerprint(self, category: MemoryCategory, fingerprint: str) -> MemoryItem | None:
@@ -157,7 +180,12 @@ class CategorizedMemoryStore:
             triaged_from=next_triaged_from,
             triaged_at=next_triaged_at,
         )
-        self._replace(updated)
+        try:
+            changed = self._update(updated)
+        except sqlite3.IntegrityError as exc:
+            raise CategorizedFingerprintCollision(item_id, new_category) from exc
+        if not changed:
+            return None
         return updated
 
     def get_item(self, item_id: str) -> MemoryItem | None:
@@ -252,18 +280,23 @@ class CategorizedMemoryStore:
                 payload,
             )
 
-    def _replace(self, item: MemoryItem) -> None:
+    def _update(self, item: MemoryItem) -> bool:
+        # UPDATE, а не INSERT OR REPLACE: нарушение unique
+        # (category, fingerprint) обязано откатить транзакцию, а не
+        # удалить конфликтующую запись.
         payload = _serialize_item(item)
         with self.conn:
-            self.conn.execute(
+            cur = self.conn.execute(
                 """
-                INSERT OR REPLACE INTO memory_item (
-                    id, category, created_at, updated_at, title, content, tags,
-                    source, fingerprint, meta, triaged_from, triaged_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                UPDATE memory_item SET
+                    category = ?, created_at = ?, updated_at = ?, title = ?,
+                    content = ?, tags = ?, source = ?, fingerprint = ?,
+                    meta = ?, triaged_from = ?, triaged_at = ?
+                WHERE id = ?
                 """,
-                payload,
+                (*payload[1:], payload[0]),
             )
+        return cur.rowcount > 0
 
     def _get_by_fingerprint(self, category: MemoryCategory, fingerprint: str) -> MemoryItem | None:
         row = self.conn.execute(

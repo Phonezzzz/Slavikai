@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
-from memory.categorized_memory_store import ListPage
-from shared.memory_category_models import MemoryCategory, MemoryItem
+from memory.categorized_memory_store import CategorizedFingerprintCollision, ListPage
+from shared.memory_category_models import DANGEROUS_CATEGORIES, MemoryCategory, MemoryItem
 from shared.models import JSONValue
 
 TriageConfidence = Literal["low", "medium", "high"]
@@ -25,6 +25,9 @@ class TriageSuggestion:
             raise ValueError("TriageSuggestion.item_id должен быть непустым")
         if not self.reason.strip():
             raise ValueError("TriageSuggestion.reason должен быть непустым")
+        # Dangerous выводится из категории: флаг вызывающего (в т.ч. из
+        # клиентского плана) не может выключить гейт rules/preferences.
+        object.__setattr__(self, "dangerous", self.proposed_category in DANGEROUS_CATEGORIES)
 
     def to_dict(self) -> dict[str, JSONValue]:
         return {
@@ -90,6 +93,7 @@ class TriageApplyResult:
     applied: list[str] = field(default_factory=list)
     blocked_dangerous: list[str] = field(default_factory=list)
     skipped_missing: list[str] = field(default_factory=list)
+    skipped_collision: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, JSONValue]:
         return {
@@ -98,6 +102,7 @@ class TriageApplyResult:
             "applied": list(self.applied),
             "blocked_dangerous": list(self.blocked_dangerous),
             "skipped_missing": list(self.skipped_missing),
+            "skipped_collision": list(self.skipped_collision),
         }
 
 
@@ -154,10 +159,11 @@ def triage_apply(
     applied: list[str] = []
     blocked_dangerous: list[str] = []
     skipped_missing: list[str] = []
+    skipped_collision: list[str] = []
     for suggestion in plan.suggestions:
         if suggestion.proposed_category == MemoryCategory.INBOX:
             continue
-        if suggestion.dangerous and not allow_dangerous:
+        if suggestion.proposed_category in DANGEROUS_CATEGORIES and not allow_dangerous:
             blocked_dangerous.append(suggestion.item_id)
             continue
         item = store.get_item(suggestion.item_id)
@@ -171,14 +177,20 @@ def triage_apply(
         next_meta["triage_tx_id"] = resolved_tx_id
         next_meta["triage_plan_id"] = plan.plan_id
         next_meta["triage_applied_at"] = timestamp.isoformat()
-        updated = store.update_item(
-            suggestion.item_id,
-            category=suggestion.proposed_category,
-            source="triage",
-            meta=next_meta,
-            triaged_from=MemoryCategory.INBOX.value,
-            triaged_at=timestamp,
-        )
+        try:
+            updated = store.update_item(
+                suggestion.item_id,
+                category=suggestion.proposed_category,
+                source="triage",
+                meta=next_meta,
+                triaged_from=MemoryCategory.INBOX.value,
+                triaged_at=timestamp,
+            )
+        except CategorizedFingerprintCollision:
+            # В целевой категории уже есть запись с тем же fingerprint:
+            # ни одна из записей не удаляется, исход назван явно.
+            skipped_collision.append(suggestion.item_id)
+            continue
         if updated is None:
             skipped_missing.append(suggestion.item_id)
             continue
@@ -189,6 +201,7 @@ def triage_apply(
         applied=applied,
         blocked_dangerous=blocked_dangerous,
         skipped_missing=skipped_missing,
+        skipped_collision=skipped_collision,
     )
 
 
@@ -216,14 +229,17 @@ def triage_undo(
             continue
         next_meta = dict(meta)
         next_meta["triage_undone_at"] = timestamp.isoformat()
-        updated = store.update_item(
-            item.id,
-            category=MemoryCategory.INBOX,
-            source="triage",
-            meta=next_meta,
-            triaged_from=None,
-            triaged_at=None,
-        )
+        try:
+            updated = store.update_item(
+                item.id,
+                category=MemoryCategory.INBOX,
+                source="triage",
+                meta=next_meta,
+                triaged_from=None,
+                triaged_at=None,
+            )
+        except CategorizedFingerprintCollision:
+            continue
         if updated is not None:
             restored.append(updated.id)
     return TriageUndoResult(tx_id=resolved_tx_id, restored=restored)
@@ -262,7 +278,7 @@ def _build_suggestion(
     confidence: TriageConfidence,
     reason: str,
 ) -> TriageSuggestion:
-    dangerous = category in (MemoryCategory.RULES, MemoryCategory.PREFERENCES)
+    dangerous = category in DANGEROUS_CATEGORIES
     if dangerous and confidence == "high":
         confidence = "medium"
     return TriageSuggestion(

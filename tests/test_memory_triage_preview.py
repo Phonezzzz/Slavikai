@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
-from memory.triage import triage_preview
+from memory.categorized_memory_store import CategorizedMemoryStore
+from memory.triage import TriagePlan, TriageSuggestion, triage_apply, triage_preview
 from shared.memory_category_models import MemoryCategory, MemoryItem
 
 
@@ -76,3 +78,52 @@ def test_rules_preferences_not_high_without_marker() -> None:
         assert suggestion.proposed_category is MemoryCategory.INBOX
         assert suggestion.confidence != "high"
         assert suggestion.dangerous is False
+
+
+def _forged_plan(item_id: str, category: MemoryCategory) -> TriagePlan:
+    # Клиентский план с выключенным dangerous-флагом для dangerous-категории.
+    return TriagePlan(
+        plan_id="forged",
+        created_at=datetime(2025, 4, 1, tzinfo=UTC),
+        suggestions=[
+            TriageSuggestion(
+                item_id=item_id,
+                proposed_category=category,
+                confidence="high",
+                reason="client",
+                dangerous=False,
+            )
+        ],
+    )
+
+
+def test_triage_dangerous_derived_from_category_not_client_flag(tmp_path: Path) -> None:
+    store = CategorizedMemoryStore(tmp_path / "mem.db")
+    item = store.add_item(MemoryCategory.INBOX, "always run tests", "agent")
+    plan = _forged_plan(item.id, MemoryCategory.RULES)
+
+    assert plan.suggestions[0].dangerous is True
+    result = triage_apply(store=store, plan=plan, allow_dangerous=False)
+    assert result.applied == []
+    assert result.blocked_dangerous == [item.id]
+    kept = store.get_item(item.id)
+    assert kept is not None and kept.category is MemoryCategory.INBOX
+
+    allowed = triage_apply(store=store, plan=plan, allow_dangerous=True)
+    assert allowed.applied == [item.id]
+
+
+def test_triage_collision_skips_without_deleting(tmp_path: Path) -> None:
+    store = CategorizedMemoryStore(tmp_path / "mem.db")
+    existing = store.add_item(MemoryCategory.FACTS, "same text", "triage")
+    inbox = store.add_item(MemoryCategory.INBOX, "same text", "agent")
+    plan = _forged_plan(inbox.id, MemoryCategory.FACTS)
+
+    result = triage_apply(store=store, plan=plan)
+
+    assert result.applied == []
+    assert result.skipped_collision == [inbox.id]
+    assert result.to_dict()["skipped_collision"] == [inbox.id]
+    assert store.get_item(existing.id) == existing
+    kept = store.get_item(inbox.id)
+    assert kept is not None and kept.category is MemoryCategory.INBOX

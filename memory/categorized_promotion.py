@@ -55,16 +55,13 @@ from typing import Final, Literal
 from memory.canonical_aggregator import CanonicalAggregator
 from memory.canonical_atom_store import CanonicalAtomStore
 from shared.canonical_atom_models import AtomStatus, CanonicalAtom, Claim, ClaimType, utc_now_iso
-from shared.memory_category_models import MemoryCategory, MemoryItem
+from shared.memory_category_models import DANGEROUS_CATEGORIES, MemoryCategory, MemoryItem
 from shared.models import JSONValue
 
 PROMOTION_SOURCE_KIND: Final[str] = "categorized_item"
 # Подтверждён дословный текст записи, а не доверие к её источнику:
 # confirm — authority (K-8), confidence не выводится из source.
 PROMOTION_CONFIDENCE: Final[float] = 0.9
-DANGEROUS_CATEGORIES: Final[frozenset[MemoryCategory]] = frozenset(
-    {MemoryCategory.RULES, MemoryCategory.PREFERENCES}
-)
 _CATEGORY_CLAIM_TYPES: Final[dict[MemoryCategory, ClaimType]] = {
     MemoryCategory.FACTS: ClaimType.FACT,
     MemoryCategory.NOTES: ClaimType.FACT,

@@ -142,6 +142,14 @@ principal-scoping у хранилищ разные, а смысловая гра
    `blocked_stale_preview` без записи — изменившуюся запись надо
    показать заново. Привязка к principal остаётся за сервером
    Interaction при подключении UI.
+   Slice 32 закрыл целостность categorized staging: dangerous-граница
+   triage выводится из категории (единый `DANGEROUS_CATEGORIES` в
+   `shared/memory_category_models.py`, promotion и triage используют
+   один источник), флаг клиентского плана гейт rules/preferences не
+   выключает; `update_item` — UPDATE вместо INSERT OR REPLACE:
+   коллизия fingerprint в целевой категории даёт явный
+   `CategorizedFingerprintCollision` (triage — `skipped_collision`),
+   ни одна staging-запись не удаляется молча.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.

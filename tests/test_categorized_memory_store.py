@@ -3,7 +3,12 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from memory.categorized_memory_store import CategorizedMemoryStore
+import pytest
+
+from memory.categorized_memory_store import (
+    CategorizedFingerprintCollision,
+    CategorizedMemoryStore,
+)
 from shared.memory_category_models import MemoryCategory
 
 
@@ -86,3 +91,29 @@ def test_list_items_cursor_paginates(tmp_path: Path) -> None:
     assert first.next_cursor is not None
     second = store.list_items(MemoryCategory.INBOX, limit=2, cursor=first.next_cursor)
     assert len(second.items) == 1
+
+
+def test_update_item_collision_does_not_delete_other_item(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    alpha = store.add_item(MemoryCategory.FACTS, "alpha", "agent")
+    beta = store.add_item(MemoryCategory.FACTS, "beta", "agent")
+
+    with pytest.raises(CategorizedFingerprintCollision):
+        store.update_item(alpha.id, content="beta")
+
+    # Ни одна запись не удалена и не перезаписана молча.
+    assert store.get_item(alpha.id) == alpha
+    assert store.get_item(beta.id) == beta
+
+
+def test_update_item_category_move_collision_is_explicit(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    existing = store.add_item(MemoryCategory.FACTS, "same text", "triage")
+    inbox = store.add_item(MemoryCategory.INBOX, "same text", "agent")
+
+    with pytest.raises(CategorizedFingerprintCollision):
+        store.update_item(inbox.id, category=MemoryCategory.FACTS, source="triage")
+
+    assert store.get_item(existing.id) == existing
+    moved = store.get_item(inbox.id)
+    assert moved is not None and moved.category is MemoryCategory.INBOX

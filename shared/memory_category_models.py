@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Final, Literal
 
 from shared.models import JSONValue
 
@@ -17,6 +17,13 @@ class MemoryCategory(StrEnum):
     PREFERENCES = "preferences"
     RULES = "rules"
     GLOSSARY = "glossary"
+
+
+# Единственный источник dangerous-границы staging: triage и promotion
+# выводят её из категории, а не доверяют флагу вызывающего.
+DANGEROUS_CATEGORIES: Final[frozenset[MemoryCategory]] = frozenset(
+    {MemoryCategory.RULES, MemoryCategory.PREFERENCES}
+)
 
 
 @dataclass(frozen=True)
