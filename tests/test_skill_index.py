@@ -44,7 +44,7 @@ def test_skill_index_match(tmp_path: Path) -> None:
                 "risk": "low",
                 "tests": [],
                 "path": "skills/alpha/skill.md",
-                "content_hash": "hash",
+                "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             },
             {
                 "id": "beta",
@@ -56,7 +56,7 @@ def test_skill_index_match(tmp_path: Path) -> None:
                 "risk": "medium",
                 "tests": [],
                 "path": "skills/beta/skill.md",
-                "content_hash": "hash2",
+                "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             },
         ],
     )
@@ -89,7 +89,7 @@ def test_skill_index_ambiguous_same_score(tmp_path: Path) -> None:
                 "risk": "low",
                 "tests": [],
                 "path": "skills/alpha/skill.md",
-                "content_hash": "hash",
+                "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             },
             {
                 "id": "beta",
@@ -101,7 +101,7 @@ def test_skill_index_ambiguous_same_score(tmp_path: Path) -> None:
                 "risk": "medium",
                 "tests": [],
                 "path": "skills/beta/skill.md",
-                "content_hash": "hash2",
+                "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             },
         ],
     )
@@ -129,10 +129,23 @@ def test_skill_index_deprecated(tmp_path: Path) -> None:
                 "risk": "low",
                 "tests": [],
                 "path": "skills/legacy/skill.md",
-                "content_hash": "hash",
+                "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "deprecated": True,
                 "replaced_by": "modern",
-            }
+            },
+            {
+                "id": "modern",
+                "version": "1.0.0",
+                "title": "Modern",
+                "entrypoints": [],
+                "patterns": [],
+                "requires": [],
+                "supporting": True,
+                "risk": "low",
+                "tests": [],
+                "path": "skills/modern/skill.md",
+                "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            },
         ],
     )
     manifest = load_manifest(path=manifest_path, dev_mode=False)
@@ -143,3 +156,72 @@ def test_skill_index_deprecated(tmp_path: Path) -> None:
     assert decision.match is not None
     assert decision.match.entry.id == "legacy"
     assert decision.replaced_by == "modern"
+
+
+def _valid_entry(**overrides: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "id": "alpha",
+        "version": "1.0.0",
+        "title": "Alpha",
+        "entrypoints": ["tool_a"],
+        "patterns": ["alpha"],
+        "requires": [],
+        "risk": "low",
+        "tests": [],
+        "path": "skills/alpha/skill.md",
+        "content_hash": "a" * 64,
+    }
+    entry.update(overrides)
+    return entry
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"version": "latest"},
+        {"entrypoints": []},
+        {"patterns": []},
+        {"path": "../../etc/passwd"},
+        {"path": "/etc/passwd"},
+        {"content_hash": "bogus"},
+        {"deprecated": True},
+        {"replaced_by": "beta"},
+        {"unknown_key": 1},
+        {"id": "Alpha!"},
+        {"dependencies": ["beta", "beta"]},
+    ],
+)
+def test_manifest_rejects_schema_violations(tmp_path: Path, overrides: dict[str, object]) -> None:
+    path = tmp_path / "skills.manifest.json"
+    _write_manifest(path, [_valid_entry(**overrides)])
+    with pytest.raises(SkillManifestError):
+        load_manifest(path, dev_mode=False)
+
+
+def test_manifest_rejects_dangling_replaced_by(tmp_path: Path) -> None:
+    path = tmp_path / "skills.manifest.json"
+    _write_manifest(path, [_valid_entry(deprecated=True, replaced_by="ghost")])
+    with pytest.raises(SkillManifestError, match="replaced_by missing"):
+        load_manifest(path, dev_mode=False)
+
+
+def test_deprecated_supporting_dependency_is_not_injected(tmp_path: Path) -> None:
+    path = tmp_path / "skills.manifest.json"
+    _write_manifest(
+        path,
+        [
+            _valid_entry(dependencies=["helper"]),
+            _valid_entry(
+                id="helper",
+                supporting=True,
+                entrypoints=[],
+                patterns=[],
+                deprecated=True,
+                replaced_by="alpha",
+                path="skills/helper/skill.md",
+            ),
+        ],
+    )
+    manifest = load_manifest(path, dev_mode=False)
+    with pytest.raises(Exception, match="deprecated"):
+        SkillIndex(manifest)

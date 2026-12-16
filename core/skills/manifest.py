@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,33 @@ DEFAULT_SKILLS_ROOT = Path(__file__).resolve().parents[2] / "skills"
 DEFAULT_MANIFEST_PATH = DEFAULT_SKILLS_ROOT / "_generated" / "skills.manifest.json"
 DEFAULT_BUILD_SCRIPT = DEFAULT_SKILLS_ROOT / "tools" / "build_manifest.py"
 SUPPORTED_MANIFEST_VERSION = 2
+
+# Runtime-парсер обязан быть не слабее schema/lint (Slice 38): manifest
+# генерируется из front matter, но повреждённый/подменённый manifest не
+# должен инжектить skill, который lint бы отклонил.
+_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
+_VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
+_CONTENT_HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
+_KNOWN_MANIFEST_KEYS = frozenset({"manifest_version", "skills"})
+_KNOWN_ENTRY_KEYS = frozenset(
+    {
+        "id",
+        "version",
+        "title",
+        "entrypoints",
+        "patterns",
+        "requires",
+        "dependencies",
+        "supporting",
+        "risk",
+        "tests",
+        "deprecated",
+        "replaced_by",
+        "path",
+        "content_hash",
+        "instructions",
+    }
+)
 
 
 class SkillManifestError(RuntimeError):
@@ -53,6 +81,9 @@ def _rebuild_manifest(manifest_path: Path) -> None:
 def _parse_manifest(data: object) -> SkillManifest:
     if not isinstance(data, dict):
         raise SkillManifestError("Manifest payload must be an object")
+    unknown = sorted(set(data) - _KNOWN_MANIFEST_KEYS)
+    if unknown:
+        raise SkillManifestError(f"unknown manifest keys: {unknown}")
     manifest_version = data.get("manifest_version")
     if not isinstance(manifest_version, int):
         raise SkillManifestError("manifest_version must be an integer")
@@ -74,11 +105,29 @@ def _parse_manifest(data: object) -> SkillManifest:
             raise SkillManifestError(f"duplicate skill id in manifest: {entry.id}")
         seen_ids.add(entry.id)
         skills.append(entry)
+    by_id = {entry.id: entry for entry in skills}
+    for entry in skills:
+        if entry.replaced_by is None:
+            continue
+        replacement = by_id.get(entry.replaced_by)
+        if replacement is None:
+            raise SkillManifestError(
+                f"skill {entry.id} replaced_by missing skill {entry.replaced_by}"
+            )
+        if replacement.deprecated:
+            raise SkillManifestError(
+                f"skill {entry.id} replaced_by deprecated skill {entry.replaced_by}"
+            )
     return SkillManifest(manifest_version=manifest_version, skills=skills)
 
 
 def _parse_entry(raw: dict[str, object]) -> SkillEntry:
+    unknown = sorted(set(raw) - _KNOWN_ENTRY_KEYS)
+    if unknown:
+        raise SkillManifestError(f"unknown skill entry keys: {unknown}")
     skill_id = _require_str(raw, "id")
+    if _ID_PATTERN.fullmatch(skill_id) is None:
+        raise SkillManifestError(f"skill id does not match schema pattern: {skill_id}")
     version = _require_str(raw, "version")
     title = _require_str(raw, "title")
     entrypoints = _require_str_list(raw, "entrypoints")
@@ -95,6 +144,32 @@ def _parse_entry(raw: dict[str, object]) -> SkillEntry:
         raise SkillManifestError("instructions must be a non-empty string")
     deprecated = _optional_bool(raw, "deprecated", False)
     replaced_by = _optional_str(raw, "replaced_by")
+    if _VERSION_PATTERN.fullmatch(version) is None:
+        raise SkillManifestError(f"skill {skill_id} version is not semver: {version}")
+    if not supporting and (not entrypoints or not patterns):
+        raise SkillManifestError(
+            f"workflow skill {skill_id} requires non-empty entrypoints and patterns"
+        )
+    if len(set(dependencies)) != len(dependencies) or any(
+        _ID_PATTERN.fullmatch(dep) is None for dep in dependencies
+    ):
+        raise SkillManifestError(f"skill {skill_id} dependencies are invalid")
+    if deprecated and replaced_by is None:
+        raise SkillManifestError(f"deprecated skill {skill_id} requires replaced_by")
+    if replaced_by is not None and not deprecated:
+        raise SkillManifestError(f"skill {skill_id} sets replaced_by but is not deprecated")
+    if replaced_by == skill_id:
+        raise SkillManifestError(f"skill {skill_id} replaces itself")
+    if _CONTENT_HASH_PATTERN.fullmatch(content_hash) is None:
+        raise SkillManifestError(f"skill {skill_id} content_hash is not a sha256 hex digest")
+    path_parts = Path(path).parts
+    if (
+        Path(path).is_absolute()
+        or ".." in path_parts
+        or not path.startswith("skills/")
+        or not path.endswith("/skill.md")
+    ):
+        raise SkillManifestError(f"skill {skill_id} path escapes skills root: {path}")
     return SkillEntry(
         id=skill_id,
         version=version,

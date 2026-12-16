@@ -444,6 +444,12 @@ Slice 18 закрыл lifecycle кандидатов `_candidates`: cap точн
 `max_length` в `sanitize_text` — ошибка вызывающего. Автоактивации кандидатов
 по-прежнему нет.
 
+Slice 38 (2026-12-17): runtime-парсер манифеста не слабее schema/lint —
+неизвестные ключи, id/semver паттерны, workflow без entrypoints/patterns,
+deprecated без replaced_by, висячий/deprecated replaced_by, path вне
+`skills/.../skill.md`, не-sha256 content_hash отклоняются при загрузке;
+deprecated supporting dependency не инжектится (runtime resolve и lint).
+
 ## Зависимости и порядок
 
 Порядок — намеренный, не очередь.

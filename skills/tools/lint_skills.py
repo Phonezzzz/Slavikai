@@ -92,6 +92,8 @@ def _lint_skill_graph(fronts: dict[str, SkillFrontMatter]) -> list[str]:
                 errors.append(f"Skill {front.id} depends on missing skill {dependency_id}")
             elif not dependency.supporting:
                 errors.append(f"Skill {front.id} dependency {dependency_id} is not supporting")
+            elif dependency.deprecated:
+                errors.append(f"Skill {front.id} dependency {dependency_id} is deprecated")
         if front.replaced_by is not None:
             if not front.deprecated:
                 errors.append(f"Skill {front.id} sets replaced_by but is not deprecated")

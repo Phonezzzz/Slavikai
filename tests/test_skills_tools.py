@@ -277,7 +277,7 @@ def test_runtime_manifest_rejects_duplicate_ids_and_empty_list_items(
         "risk": "low",
         "tests": [],
         "path": "skills/alpha/skill.md",
-        "content_hash": "hash",
+        "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "instructions": "Do alpha.",
     }
     path = tmp_path / "skills.manifest.json"

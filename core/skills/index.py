@@ -112,6 +112,10 @@ class SkillIndex:
                     raise SkillResolutionError(
                         f"Skill {entry.id} dependency {dependency_id} is not supporting"
                     )
+                if dependency.deprecated:
+                    raise SkillResolutionError(
+                        f"Skill {entry.id} dependency {dependency_id} is deprecated"
+                    )
                 _visit(dependency)
                 if dependency.id not in supporting_ids:
                     supporting.append(dependency)
