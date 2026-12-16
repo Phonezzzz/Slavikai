@@ -623,6 +623,14 @@ class CanonicalAtomStore:
         if self._vectors_path is None:
             raise ValueError("canonical_vector_binding_required")
         with self.transaction():
+            if not stable_key:
+                # Corrupt NULL/empty-path row: no canonical atom can
+                # own it, recovery cleanup deletes it outright.
+                self.conn.execute(
+                    "DELETE FROM atom_vectors.vectors "
+                    "WHERE namespace = 'atoms' AND (path IS NULL OR path = '')"
+                )
+                return True
             current = self.get_by_stable_key(stable_key)
             if current is not None and current.status is not AtomStatus.DEPRECATED:
                 return False
@@ -674,10 +682,15 @@ class CanonicalAtomStore:
                 "atom_vectors.vectors WHERE namespace = ? ORDER BY id DESC LIMIT -1 OFFSET ?)",
                 (namespace, max_records),
             )
+            # Total cap is enforced inside the atoms namespace only:
+            # publishing a memory atom must never evict code/docs rows
+            # owned by other namespaces (recovery republishes every
+            # atom, which would otherwise flush them silently).
             self.conn.execute(
                 "DELETE FROM atom_vectors.vectors WHERE id IN (SELECT id FROM "
-                "atom_vectors.vectors ORDER BY id DESC LIMIT -1 OFFSET ?)",
-                (max_total_records,),
+                "atom_vectors.vectors WHERE namespace = ? "
+                "ORDER BY id DESC LIMIT -1 OFFSET ?)",
+                (namespace, max_total_records),
             )
             return True
 

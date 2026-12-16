@@ -49,11 +49,15 @@
    Граница: вызывающий обязан передать полный набор атомов; сведение хранилищ и promotion
    решаются соответственно Intelligence в рамках мандата и Owner, live embedding provider не проверялся.
    Slice 23 закрыл recovery-границу Slice 14: `rebuild_from_store` читает полный набор
-   атомов principal-store курсорной пагинацией (без молчаливого лимита `list_atoms`),
-   remote embeddings provider без явного `allow_remote_egress=True` отклоняется до
-   первого encode (восстановление не становится тихим массовым egress), частичный сбой
-   sync попадает в `problems` отчёта, а не в тихий частичный индекс, чужие namespace
-   (code/docs) не трогаются; `verify_from_store` — та же полнота без мутаций.
+   атомов principal-store курсорной пагинацией внутри одной immediate-транзакции
+   (snapshot без молчаливого лимита `list_atoms` и без пропуска конкурентной записи
+   позади курсора), remote embeddings provider в обоих массовых путях
+   (`rebuild_from_store` и прямой `rebuild`) без явного `allow_remote_egress=True`
+   отклоняется до первого encode (восстановление не становится тихим массовым egress),
+   частичный сбой sync попадает в `problems` отчёта, а не в тихий частичный индекс,
+   cleanup чинит corrupt-meta/NULL-path строки namespace `atoms`, total-cap prune
+   публикации атома ограничен namespace `atoms` и не вытесняет чужие namespace
+   (code/docs); `verify_from_store` — та же полнота без мутаций.
    Граница: wiring recovery entrypoint в runtime — отдельный запрос владельцам
    Execution/Interaction; live remote provider не проверялся.
 4. Провенанс: retrieval объясним ссылкой на источник и ревизию; правка curated memory не меняет

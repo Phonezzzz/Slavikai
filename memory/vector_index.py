@@ -275,13 +275,27 @@ class VectorIndex:
                 raise ValueError(f"vector meta is not a JSON object for {path}")
             records.append(
                 VectorRecord(
-                    path=path,
+                    path=path or "",
                     content=content or "",
                     embedding=bytes(embedding or b""),
                     meta=meta,
                 )
             )
         return records
+
+    def list_namespace_paths(self, namespace: str = "default") -> list[str]:
+        """Raw paths of a namespace, tolerant of corrupt meta/NULL path.
+
+        Recovery cleanup must be able to remove exactly the damaged
+        rows ``list_namespace`` refuses to parse; NULL paths surface
+        as "" so callers can name and delete them.
+        """
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT path FROM vectors WHERE namespace = ? ORDER BY id ASC",
+            (namespace,),
+        )
+        return [row[0] or "" for row in cur.fetchall()]
 
     def delete_path(self, path: str, namespace: str = "default") -> int:
         with self.conn:

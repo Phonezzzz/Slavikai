@@ -302,3 +302,58 @@ def test_rebuild_from_store_is_principal_scoped(tmp_path, monkeypatch) -> None:
     member_report = AtomEmbeddingIndex(member_vectors, member_store).rebuild_from_store()
     assert member_report.indexed == ("preference:member",)
     assert [r.path for r in owner_vectors.list_namespace("atoms")] == ["preference:owner"]
+
+
+def test_rebuild_from_store_repairs_corrupt_rows(tmp_path, monkeypatch) -> None:
+    vectors, store, index = _index(tmp_path, monkeypatch)
+    store.upsert(_named_atom("preference:a", "one"))
+    with vectors.conn:
+        vectors.conn.execute(
+            "INSERT INTO vectors(namespace, path, content, embedding, meta) "
+            "VALUES ('atoms', 'ghost', 'x', X'0000803F', 'not-json')"
+        )
+        vectors.conn.execute(
+            "INSERT INTO vectors(namespace, path, content, embedding, meta) "
+            "VALUES ('atoms', NULL, 'x', X'0000803F', '{}')"
+        )
+
+    report = index.rebuild_from_store()
+    assert report.verified
+    assert report.indexed == ("preference:a",)
+    assert set(report.removed_stale) == {"ghost", ""}
+
+
+def test_rebuild_total_cap_never_evicts_other_namespaces(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "memory.vector_index.VectorIndex.load_local_model",
+        lambda _self, _name: HashModel(),
+    )
+    vectors = VectorIndex(str(tmp_path / "vec.db"), max_total_records=5)
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    for number in range(4):
+        vectors.index_text(f"docs/{number}", "hello", namespace="docs")
+    for number in range(4):
+        store.upsert(_named_atom(f"preference:{number}", f"value-{number}"))
+
+    report = AtomEmbeddingIndex(vectors, store).rebuild_from_store()
+    assert report.verified
+    assert len(vectors.list_namespace("docs")) == 4
+
+
+def test_direct_rebuild_remote_guard_and_empty_store(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "memory.vector_index.VectorIndex.load_local_model",
+        lambda _self, _name: HashModel(),
+    )
+    vectors = VectorIndex(str(tmp_path / "vec.db"), provider="openai", openai_api_key="secret")
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    index = AtomEmbeddingIndex(vectors, store)
+
+    # Пустой store: encode не было бы, guard не срабатывает.
+    assert index.rebuild_from_store().verified
+
+    atom = store.upsert(_named_atom("preference:a", "one"))
+    with pytest.raises(VectorRebuildEgressError):
+        index.rebuild([atom])
+    with pytest.raises(VectorRebuildEgressError):
+        index.rebuild_from_store(allow_remote_egress="false")  # type: ignore[arg-type]

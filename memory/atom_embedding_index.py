@@ -73,7 +73,9 @@ class AtomEmbeddingIndex:
             max_total_records=self._vector_index.max_total_records,
         )
 
-    def rebuild(self, atoms: list[CanonicalAtom]) -> VectorRebuildReport:
+    def rebuild(
+        self, atoms: list[CanonicalAtom], *, allow_remote_egress: bool = False
+    ) -> VectorRebuildReport:
         """Rebuild the whole ``atoms`` namespace from the canonical atoms.
 
         The caller must pass the complete atom set: rows whose stable_key
@@ -84,6 +86,16 @@ class AtomEmbeddingIndex:
         as verify problems, never silently indexed from stale content.
         """
         unique = _unique_atoms(atoms)
+        if (
+            self._vector_index.provider != "local"
+            and allow_remote_egress is not True
+            and any(atom.status is not AtomStatus.DEPRECATED for atom in unique)
+        ):
+            raise VectorRebuildEgressError(
+                "vector rebuild with remote embeddings provider "
+                f"{self._vector_index.provider!r} requires explicit "
+                "allow_remote_egress=True"
+            )
         synced = 0
         skipped: list[str] = []
         failures: list[str] = []
@@ -91,7 +103,9 @@ class AtomEmbeddingIndex:
             try:
                 published = self.sync_atom(atom)
             except Exception as exc:  # noqa: BLE001 - report, never silent partial
-                failures.append(f"sync failed for {atom.stable_key}: {type(exc).__name__}")
+                failures.append(
+                    f"sync failed for {atom.stable_key}: {type(exc).__name__}: {str(exc)[:120]}"
+                )
                 continue
             if published:
                 synced += 1
@@ -99,14 +113,17 @@ class AtomEmbeddingIndex:
                 skipped.append(atom.stable_key)
         expected = {atom.stable_key for atom in unique if atom.status is not AtomStatus.DEPRECATED}
         removed: list[str] = []
-        for record in self._vector_index.list_namespace(self.namespace):
-            if record.path in expected or record.path in removed:
+        # Raw paths: cleanup must remove corrupt-meta / NULL-path rows
+        # that the strict list_namespace refuses to parse, otherwise
+        # recovery cannot repair exactly the damage it exists for.
+        for path in self._vector_index.list_namespace_paths(self.namespace):
+            if path in expected or path in removed:
                 continue
             # Only delete when canonical state agrees the row is stale;
             # an atom created/reactivated after the input snapshot keeps
             # its vector and verify reports it as unexpected.
-            if self._store.clear_vector_if_stale(record.path):
-                removed.append(record.path)
+            if self._store.clear_vector_if_stale(path):
+                removed.append(path)
         report = self._verify(unique)
         return VectorRebuildReport(
             requested=len(unique),
@@ -130,26 +147,24 @@ class AtomEmbeddingIndex:
         (code/docs) are untouched; the store/vector paths are already
         principal-scoped by construction.
         """
-        if self._vector_index.provider != "local" and not allow_remote_egress:
-            raise VectorRebuildEgressError(
-                "vector rebuild with remote embeddings provider "
-                f"{self._vector_index.provider!r} requires explicit "
-                "allow_remote_egress=True"
-            )
-        return self.rebuild(self._all_atoms())
+        return self.rebuild(self._all_atoms(), allow_remote_egress=allow_remote_egress is True)
 
     def verify_from_store(self) -> VectorRebuildReport:
         """Verify-only recovery check over the complete principal store."""
         return self.verify(self._all_atoms())
 
     def _all_atoms(self) -> list[CanonicalAtom]:
+        # One immediate transaction = one snapshot: a concurrent
+        # insert behind the cursor or an atom_id-changing update must
+        # not produce a verified report over a silently partial set.
         atoms: list[CanonicalAtom] = []
         after: str | None = None
-        while True:
-            page, after = self._store.list_page(after=after, limit=100)
-            atoms.extend(page)
-            if after is None:
-                return atoms
+        with self._store.transaction():
+            while True:
+                page, after = self._store.list_page(after=after, limit=100)
+                atoms.extend(page)
+                if after is None:
+                    return atoms
 
     def verify(self, atoms: list[CanonicalAtom]) -> VectorRebuildReport:
         """Verify-only pass: does the persisted index match these atoms?"""
