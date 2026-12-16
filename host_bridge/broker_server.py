@@ -120,6 +120,7 @@ class _CulChild:
         self.stderr_chars = 0
         self.lock = threading.Lock()  # one stdio frame in flight
         self.state_lock = threading.Lock()
+        self.kill_signalled = False
 
     def stderr_text(self) -> str:
         with self.state_lock:
@@ -752,6 +753,15 @@ class BrokerServer:
         """
         proc = child.proc
         pgid = proc.pid
+        with child.state_lock:
+            already_signalled = child.kill_signalled
+            child.kill_signalled = True
+        if already_signalled:
+            # Repeat STOP after an unconfirmed kill: re-probe only.
+            # The numeric PGID may have been recycled by an unrelated
+            # group; never signal it again (same discipline as the
+            # worker-local _kill_tree).
+            return proc.poll() is not None and not self._group_alive(pgid)
         try:
             if proc.poll() is None:
                 self._signal_group(pgid, signal.SIGTERM)
@@ -962,6 +972,21 @@ class BrokerServer:
             self._spawning.add(handle.handle_id)
         token = CancelToken(deadline=time.monotonic() + 30.0)
         run_base = self._socket_dir / "host-bridge-proc"
+        # Broker-private spec dir: sibling of the socket dir, outside
+        # the confined worker's Landlock RW grant on socket_dir.
+        spec_dir = self._socket_dir.parent / "host-bridge-broker-specs"
+        try:
+            spec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            spec_fd = os.open(spec_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                info = os.fstat(spec_fd)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                    raise BrokerError("spawn_failed", "broker spec dir is unqualified")
+                os.fchmod(spec_fd, 0o700)
+            finally:
+                os.close(spec_fd)
+        except OSError as exc:
+            raise BrokerError("spawn_failed", f"broker spec dir unusable: {exc}") from exc
         try:
             args = self._process_service._validate_args(profile, slot_values, token)
             spec_path = prepare_process_spawn(
@@ -971,6 +996,7 @@ class BrokerServer:
                 args,
                 process_id=process_id,
                 run_base=run_base,
+                spec_dir=spec_dir,
                 timeout_s=timeout_s,
                 token=token,
             )

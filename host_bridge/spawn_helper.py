@@ -1228,6 +1228,14 @@ def main(argv: list[str]) -> int:
     run_dir = spec_path.parent
     try:
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        # Split mode keeps the spec outside the worker-writable run
+        # dir; the broker-written spec names the run dir (status/
+        # tails) explicitly. Validate shape before trusting it.
+        raw_run_dir = spec.get("run_dir") if isinstance(spec, dict) else None
+        if isinstance(raw_run_dir, str) and raw_run_dir:
+            candidate = Path(raw_run_dir)
+            if candidate.is_absolute() and candidate.name == str(spec.get("process_id", "")):
+                run_dir = candidate
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         # The daemon waits on status.json; write a failure marker so it
         # does not hang until the spawn timeout.

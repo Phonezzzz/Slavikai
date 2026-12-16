@@ -1486,9 +1486,15 @@ class BrokerProcessSpawner:
         name = signal.Signals(sig).name
         if name not in ("SIGTERM", "SIGKILL"):
             raise SpawnError(f"broker systemctl kill signal is an enum; {name} is not in it")
-        self._systemctl(
-            "kill_scope", unit_name=handle.unit_name, sig=name, timeout_s=max(timeout_s, 1.0)
-        )
+        try:
+            self._systemctl(
+                "kill_scope", unit_name=handle.unit_name, sig=name, timeout_s=max(timeout_s, 1.0)
+            )
+        except (BrokerUnavailable, BrokerRemoteError):
+            # Best-effort signal: confirmation is cgroup_empty, which
+            # stays False. Raising here would abort the shared STOP
+            # before desktop targets are stopped (K-12).
+            pass
 
     def kill_all(self, handle: SpawnHandle, *, timeout_s: float = 5.0) -> None:
         """SIGKILL the whole cgroup subtree via the broker primitive."""
@@ -2084,6 +2090,7 @@ def prepare_process_spawn(
     run_base: Path,
     timeout_s: int,
     token: CancelToken,
+    spec_dir: Path | None = None,
 ) -> Path:
     """Create run_dir/tmp, compute grants, write the helper spec.
 
@@ -2127,7 +2134,15 @@ def prepare_process_spawn(
         "outer_uid": os.getuid(),
         "outer_gid": os.getgid(),
     }
-    spec_path = run_dir / "spec.json"
+    # Split mode: the spec (argv/env/grants) lives OUTSIDE the
+    # worker-writable run dir — a confined worker holds a Landlock
+    # RW grant on the whole socket dir, so a spec there could be
+    # rewritten between broker preparation and helper read,
+    # bypassing the closed protocol. Status/tails stay in run_dir.
+    if spec_dir is not None:
+        spec_path = spec_dir / f"spec-{process_id}.json"
+    else:
+        spec_path = run_dir / "spec.json"
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
     spec_path.chmod(0o600)
     return spec_path
