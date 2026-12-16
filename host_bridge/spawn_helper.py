@@ -439,6 +439,43 @@ def _write_atomic(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _open_run_dir_fd(run_dir: Path) -> int | None:
+    """Qualified run_dir fd (no symlink, own UID) or None.
+
+    Split mode: run_dir sits in the worker-writable socket dir, so
+    status/tail writes go relative to this fd — a component swapped
+    for a symlink after spawn cannot redirect supervisor writes.
+    """
+    try:
+        fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid():
+        os.close(fd)
+        return None
+    return fd
+
+
+def _write_atomic_at(dir_fd: int, name: str, data: bytes) -> None:
+    tmp_name = f".{name}.tmp-{os.getpid()}"
+    fd = os.open(
+        tmp_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600, dir_fd=dir_fd
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
 def _iso_now() -> str:
     from datetime import datetime
 
@@ -847,6 +884,7 @@ class _Supervisor:
         self.status_path = run_dir / "status.json"
         self.stdout_path = run_dir / "stdout"
         self.stderr_path = run_dir / "stderr"
+        self.run_dir_fd = _open_run_dir_fd(run_dir)
         self.child_pid: int | None = None
         self.helper_pid = os.getpid()
         self.started_at = ""
@@ -900,22 +938,26 @@ class _Supervisor:
         # the flush, or the daemon cannot tell the two apart.
         self.generation += 1
         try:
-            _write_atomic(
-                self.status_path,
-                json.dumps(self._status(state, **extra)).encode("utf-8"),
-            )
+            payload = json.dumps(self._status(state, **extra)).encode("utf-8")
+            if self.run_dir_fd is not None:
+                _write_atomic_at(self.run_dir_fd, "status.json", payload)
+            else:
+                _write_atomic(self.status_path, payload)
         except OSError:
             pass
 
     def _flush_tails(self) -> None:
-        try:
-            _write_atomic(self.stdout_path, self.stdout_tail.bytes())
-        except OSError:
-            pass
-        try:
-            _write_atomic(self.stderr_path, self.stderr_tail.bytes())
-        except OSError:
-            pass
+        for name, path, tail in (
+            ("stdout", self.stdout_path, self.stdout_tail),
+            ("stderr", self.stderr_path, self.stderr_tail),
+        ):
+            try:
+                if self.run_dir_fd is not None:
+                    _write_atomic_at(self.run_dir_fd, name, tail.bytes())
+                else:
+                    _write_atomic(path, tail.bytes())
+            except OSError:
+                pass
 
     def _kill_tree(self, *, sigkill: bool) -> None:
         # Process group only — never the scope cgroup: this

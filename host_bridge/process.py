@@ -2080,6 +2080,59 @@ def profiles_digest(profiles: tuple[ProcessProfile, ...]) -> str:
     return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _qualify_run_dirs(run_base: Path, process_id: str) -> None:
+    """Create run_base/<id>/tmp through qualified directory fds."""
+    try:
+        run_base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        base_fd = os.open(run_base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ProcessError("spawn_failed", f"run base is unqualified: {exc}") from exc
+    try:
+        info = os.fstat(base_fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise ProcessError("spawn_failed", "run base is not owned by the broker UID")
+        os.fchmod(base_fd, 0o700)
+        for name in (process_id,):
+            try:
+                os.mkdir(name, 0o700, dir_fd=base_fd)
+            except FileExistsError:
+                pass
+            run_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=base_fd,
+            )
+            try:
+                info = os.fstat(run_fd)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                    raise ProcessError("spawn_failed", "run dir is not owned by the broker UID")
+                os.fchmod(run_fd, 0o700)
+                try:
+                    os.mkdir("tmp", 0o700, dir_fd=run_fd)
+                except FileExistsError:
+                    pass
+                tmp_fd = os.open(
+                    "tmp",
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=run_fd,
+                )
+                try:
+                    info = os.fstat(tmp_fd)
+                    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                        raise ProcessError(
+                            "spawn_failed", "run tmp dir is not owned by the broker UID"
+                        )
+                    os.fchmod(tmp_fd, 0o700)
+                finally:
+                    os.close(tmp_fd)
+            finally:
+                os.close(run_fd)
+    except OSError as exc:
+        raise ProcessError("spawn_failed", f"run dir is unqualified: {exc}") from exc
+    finally:
+        os.close(base_fd)
+
+
 def prepare_process_spawn(
     fs_service: HostFsService,
     registry: RootsRegistry,
@@ -2104,9 +2157,17 @@ def prepare_process_spawn(
         raise ProcessError("spawn_failed", "profile cwd root is unknown")
     cwd = root.path.joinpath(*profile.cwd_parts)
     run_dir = run_base / process_id
-    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp_dir = run_dir / "tmp"
-    tmp_dir.mkdir(mode=0o700, exist_ok=True)
+    if spec_dir is not None:
+        # Broker mode: run_base lives in the worker-writable socket
+        # dir. Qualify every component through O_NOFOLLOW fds and
+        # create children relative to them, so a symlink planted by
+        # a compromised worker cannot redirect broker writes
+        # outside the FS matrix.
+        _qualify_run_dirs(run_base, process_id)
+    else:
+        run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp_dir.mkdir(mode=0o700, exist_ok=True)
     grants = _system_grants()
     grants.extend(_compute_cwd_grants(fs_service, registry, profile, token=token))
     tmp_st = tmp_dir.lstat()
@@ -3782,7 +3843,10 @@ class HostProcessService:
             if run_dir is None and record.handle is not None:
                 run_dir = record.handle.run_dir
             if run_dir is not None:
-                shutil.rmtree(run_dir, ignore_errors=True)
+                if run_dir.is_symlink():
+                    run_dir.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(run_dir, ignore_errors=True)
 
     def reap_orphans(self) -> None:
         """Kill leftover bridge scopes and stale run dirs (E03-T06).
@@ -3831,7 +3895,11 @@ class HostProcessService:
             if run_dir in live_dirs:
                 continue
             try:
-                shutil.rmtree(run_dir)
+                if run_dir.is_symlink():
+                    # Never rmtree through a planted symlink.
+                    run_dir.unlink()
+                else:
+                    shutil.rmtree(run_dir)
             except OSError as exc:
                 raise BridgeConfigError(
                     f"orphan sweep cannot remove stale run dir {run_dir}: {exc}"
