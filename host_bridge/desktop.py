@@ -3977,7 +3977,10 @@ class HostDesktopService:
             # process created already carries 0o700 (mkdir mode is
             # only masked by umask group/other bits, which 0o700
             # lacks). Chmod only a pre-existing wrong-mode dir.
-            if stat.S_IMODE(os.stat(path.parent).st_mode) != 0o700:
+            parent_stat = os.lstat(path.parent)
+            if stat.S_ISLNK(parent_stat.st_mode) or not stat.S_ISDIR(parent_stat.st_mode):
+                raise OSError("screenshots dir is not a real directory")
+            if stat.S_IMODE(parent_stat.st_mode) != 0o700:
                 os.chmod(path.parent, 0o700)
         except OSError as exc:
             # DOT [FINDING] 2026-12-04 21:48 (P2): str(exc) carries the

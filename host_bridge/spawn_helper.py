@@ -939,23 +939,23 @@ class _Supervisor:
         self.generation += 1
         try:
             payload = json.dumps(self._status(state, **extra)).encode("utf-8")
-            if self.run_dir_fd is not None:
-                _write_atomic_at(self.run_dir_fd, "status.json", payload)
-            else:
-                _write_atomic(self.status_path, payload)
+            if self.run_dir_fd is None:
+                # No qualified run_dir fd: never fall back to pathname
+                # writes (symlink swap would redirect them).
+                return
+            _write_atomic_at(self.run_dir_fd, "status.json", payload)
         except OSError:
             pass
 
     def _flush_tails(self) -> None:
-        for name, path, tail in (
-            ("stdout", self.stdout_path, self.stdout_tail),
-            ("stderr", self.stderr_path, self.stderr_tail),
+        for name, tail in (
+            ("stdout", self.stdout_tail),
+            ("stderr", self.stderr_tail),
         ):
             try:
-                if self.run_dir_fd is not None:
-                    _write_atomic_at(self.run_dir_fd, name, tail.bytes())
-                else:
-                    _write_atomic(path, tail.bytes())
+                if self.run_dir_fd is None:
+                    continue
+                _write_atomic_at(self.run_dir_fd, name, tail.bytes())
             except OSError:
                 pass
 

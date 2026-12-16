@@ -258,6 +258,14 @@ class BrokerClient:
                 _readable, writable, _error = select.select([], [fd], [], remaining)
                 if not writable:
                     raise BrokerRequestTimeout("broker send exceeded the request deadline")
+                # SO_SNDTIMEO bounds this write without disturbing
+                # the reader thread's blocking read (select alone
+                # only guarantees one writable byte).
+                sock.setsockopt(
+                    socket.SOL_SOCKET,
+                    socket.SO_SNDTIMEO,
+                    struct.pack("ll", int(remaining), int((remaining % 1) * 1_000_000)),
+                )
                 try:
                     written = os.write(fd, view)
                 except BlockingIOError:
