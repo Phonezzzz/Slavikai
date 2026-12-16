@@ -290,8 +290,6 @@ def _state_lease(root: Path, run_dir: Path, *, allow_incomplete: bool = False) -
     writing memory) are not covered and must also be stopped.
     """
     _assert_stopped(root, run_dir)
-    if not allow_incomplete:
-        _assert_no_incomplete_restore(root)
     state_dir = root / ".run"
     created_state_dir = not os.path.lexists(state_dir)
     if state_dir.is_symlink():
@@ -313,6 +311,10 @@ def _state_lease(root: Path, run_dir: Path, *, allow_incomplete: bool = False) -
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise StateBackupError("another state operation is already running") from exc
+        # Checked under the lock: a restore that crashed while this
+        # operation waited must not be backed up as valid state.
+        if not allow_incomplete:
+            _assert_no_incomplete_restore(root)
         task_path = state_dir / "task_runs.db"
         if os.path.lexists(task_path):
             task_fd = os.open(
@@ -548,8 +550,10 @@ def _collect_tree(
 
 def _collect_memory(root: Path, entries: dict[str, Entry]) -> None:
     memory = _check_ancestors_not_symlinks(root, "memory")
-    if not memory.is_dir() or memory.is_symlink():
+    if not os.path.lexists(memory):
         return
+    if memory.is_symlink() or not memory.is_dir():
+        raise StateBackupError("memory is not a directory")
     found = False
 
     def add_db(path: Path, rel: str) -> None:

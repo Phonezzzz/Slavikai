@@ -515,3 +515,30 @@ def test_backup_refuses_staged_snapshot_over_file_cap(
     with pytest.raises(state_backup.StateBackupError, match="staged state file"):
         state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
     assert not (tmp_path / "backup.tar.gz").exists()
+
+
+def test_backup_refuses_symlinked_memory_root(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    real_memory = tmp_path / "real-memory"
+    _make_db(real_memory / "memory.db", "memory")
+    import shutil
+
+    shutil.rmtree(root / "memory")
+    (root / "memory").symlink_to(real_memory, target_is_directory=True)
+    with pytest.raises(state_backup.StateBackupError, match="memory is not"):
+        state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    assert not (tmp_path / "backup.tar.gz").exists()
+
+
+def test_state_lease_checks_incomplete_restore_under_lock(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    # Marker appears after the pre-lock check would have run; entering
+    # the lease must still refuse.
+    _write(root / ".run" / state_backup.RESTORE_MARKER_NAME, "{}")
+    with pytest.raises(state_backup.StateBackupError, match="incomplete restore"):
+        with state_backup._state_lease(root, root / ".run"):
+            pass
+    with state_backup._state_lease(root, root / ".run", allow_incomplete=True):
+        pass
