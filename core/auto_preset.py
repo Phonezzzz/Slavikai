@@ -336,9 +336,27 @@ def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
     are not idempotent. The claim is written first; a store that cannot take it
     refuses the resume instead of risking a second execution.
     """
+    from core.task_run_storage import ApprovalGrantRefusedError
+    from shared.task_run import ApprovalGrantExpectation
+
     continuation = state.continuation
     if continuation is None:  # pragma: no cover - restore_pause guarantees one
         raise DurablePauseRefused("auto_continuation_unavailable")
+    paused_call = continuation.paused_call
+    subject = continuation.pending_subject
+    if paused_call is None or subject is None or state.policy is None:
+        # The record cannot name the operation, its exact subject and the
+        # permission scope it was shown under: no grant can authorize it.
+        raise DurablePauseRefused("resume_subject_unavailable")
+    expectation = ApprovalGrantExpectation(
+        continuation_version=state.continuation_version,
+        call_id=paused_call.call_id,
+        tool=paused_call.tool,
+        subject_digest=subject.digest,
+        request_sha256=paused_call.request_sha256,
+        policy_sha256=state.policy.sha256,
+        required_categories=paused_call.required_categories,
+    )
     claimed = replace(continuation, claimed=True, paused_call=None)
     claimer = getattr(binding.store, "claim_pause", None)
     if claimer is None:  # pragma: no cover - the durable store always claims
@@ -349,7 +367,12 @@ def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
             binding.run.task_run_id,
             expected_version=state.continuation_version,
             continuation=claimed,
+            approval=expectation,
         )
+    except ApprovalGrantRefusedError as exc:
+        # A typed refusal of the one-time grant is final for this answer: it
+        # writes nothing, and the same pause can still be re-approved later.
+        raise DurablePauseRefused(exc.code) from exc
     except Exception as exc:
         raise DurablePauseRefused("resume_pause_not_claimed") from exc
     if not won:

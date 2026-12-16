@@ -35,6 +35,8 @@ from shared.task_run import (
     MAX_RUN_STATE_REFS,
     RUN_STATE_KINDS,
     RUN_STATE_SCHEMA_VERSION,
+    ApprovalGrant,
+    ApprovalGrantExpectation,
     ProducerKind,
     ProducerReport,
     RunApprovalState,
@@ -144,6 +146,31 @@ _RUN_STOP_SCHEMA = (
     BEGIN SELECT RAISE(ABORT, 'immutable run stop'); END;""",
 )
 
+_RUN_APPROVAL_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS run_approval_grants (
+        grant_id TEXT PRIMARY KEY NOT NULL,
+        principal_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        task_run_id TEXT NOT NULL REFERENCES task_runs(task_run_id),
+        attempt_id TEXT NOT NULL,
+        call_id TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        subject_digest TEXT NOT NULL,
+        request_sha256 TEXT NOT NULL,
+        continuation_version INTEGER NOT NULL CHECK (continuation_version >= 1),
+        policy_sha256 TEXT NOT NULL,
+        required_categories TEXT NOT NULL,
+        issued_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        revoked_at TEXT,
+        UNIQUE (task_run_id, continuation_version)
+    );""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_approval_grant_delete
+    BEFORE DELETE ON run_approval_grants
+    BEGIN SELECT RAISE(ABORT, 'immutable approval grant'); END;""",
+)
+
 _RUN_STATE_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS run_state_records (
         task_run_id TEXT NOT NULL REFERENCES task_runs(task_run_id),
@@ -174,6 +201,18 @@ class RunAlreadyAdmittedError(RunConflictError):
     pass
 
 
+class ApprovalGrantRefusedError(RunConflictError):
+    """A one-time approval grant cannot authorize this resume.
+
+    The code is stable so callers can map it to their own refusal; every code
+    means no effect happened and the pause is still pending.
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 class TaskRunStore:
     """Transactional admission/transition authority; runtime adoption is a separate slice."""
 
@@ -191,7 +230,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8}:
+            if version in {3, 4, 5, 6, 7, 8, 9}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -199,6 +238,7 @@ class TaskRunStore:
                     snapshot_digest=version >= 6,
                     run_state=version >= 7,
                     stop_fence=version >= 8,
+                    approval_grants=version >= 9,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -210,6 +250,8 @@ class TaskRunStore:
                     self._upgrade_run_state(conn)
                 if version < 8:
                     self._upgrade_stop_fence(conn)
+                if version < 9:
+                    self._upgrade_approval_grants(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -219,6 +261,7 @@ class TaskRunStore:
                 self._upgrade_snapshot_digest(conn)
                 self._upgrade_run_state(conn)
                 self._upgrade_stop_fence(conn)
+                self._upgrade_approval_grants(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -234,6 +277,7 @@ class TaskRunStore:
             self._upgrade_snapshot_digest(conn)
             self._upgrade_run_state(conn)
             self._upgrade_stop_fence(conn)
+            self._upgrade_approval_grants(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -274,6 +318,7 @@ class TaskRunStore:
         snapshot_digest: bool = False,
         run_state: bool = False,
         stop_fence: bool = False,
+        approval_grants: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -358,6 +403,25 @@ class TaskRunStore:
                 "payload_sha256",
                 "created_at",
             )
+        if approval_grants:
+            columns["run_approval_grants"] = (
+                "grant_id",
+                "principal_id",
+                "session_id",
+                "task_run_id",
+                "attempt_id",
+                "call_id",
+                "tool",
+                "subject_digest",
+                "request_sha256",
+                "continuation_version",
+                "policy_sha256",
+                "required_categories",
+                "issued_at",
+                "expires_at",
+                "consumed_at",
+                "revoked_at",
+            )
         if stop_fence:
             columns["run_stop_requests"] = (
                 "principal_id",
@@ -402,6 +466,8 @@ class TaskRunStore:
                 "immutable_run_stop_request_delete",
                 "immutable_run_stop_record_delete",
             }
+        if approval_grants:
+            required.add("immutable_approval_grant_delete")
         if capture:
             required |= {
                 "immutable_operation_update",
@@ -545,6 +611,12 @@ class TaskRunStore:
         for statement in _RUN_STOP_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 8")
+
+    @staticmethod
+    def _upgrade_approval_grants(conn: sqlite3.Connection) -> None:
+        for statement in _RUN_APPROVAL_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 9")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -1104,6 +1176,8 @@ class TaskRunStore:
         expected_version: int,
         expected_continuation_version: int,
         continuation: RunContinuationState,
+        approval: ApprovalGrantExpectation,
+        grant_id: str | None = None,
     ) -> TaskRun | None:
         """Leave recovery and consume the pause in one transaction, or write nothing.
 
@@ -1135,6 +1209,15 @@ class TaskRunStore:
             ).fetchone()[0]
             if int(latest) != expected_continuation_version:
                 return None
+            self._consume_approval_grant(
+                conn,
+                scope,
+                task_run_id,
+                expectation=approval,
+                expected_continuation_version=expected_continuation_version,
+                grant_id=grant_id,
+                now=datetime.now(UTC),
+            )
             conn.execute(
                 "INSERT INTO run_state_records "
                 "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
@@ -1383,6 +1466,8 @@ class TaskRunStore:
         *,
         expected_version: int,
         continuation: RunContinuationState,
+        approval: ApprovalGrantExpectation,
+        grant_id: str | None = None,
     ) -> bool:
         """Append the claimed pause only if it is still the record just read.
 
@@ -1404,6 +1489,15 @@ class TaskRunStore:
             ).fetchone()[0]
             if int(current) != expected_version:
                 return False
+            self._consume_approval_grant(
+                conn,
+                scope,
+                task_run_id,
+                expectation=approval,
+                expected_continuation_version=expected_version,
+                grant_id=grant_id,
+                now=datetime.now(UTC),
+            )
             conn.execute(
                 "INSERT INTO run_state_records "
                 "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
@@ -1436,6 +1530,182 @@ class TaskRunStore:
             "entries": self._bounded_list([a.to_payload() for a in approvals], "approvals")
         }
         return self._append_run_state(scope, task_run_id, "approvals", payload)
+
+    def record_approval_grant(
+        self, scope: RunScope, task_run_id: str, grant: ApprovalGrant
+    ) -> None:
+        """Persist the one authority a restart resume may consume.
+
+        A new pause of the same run revokes every earlier unconsumed grant in
+        the same transaction: an answer for an older decision cannot fall
+        through to a newer pause.
+        """
+        if not isinstance(grant, ApprovalGrant):
+            raise TypeError("ApprovalGrant required")
+        if grant.task_run_id != task_run_id:
+            raise ValueError("Approval grant names a different run")
+        now = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run_row = self._owned_row(conn, scope, task_run_id)
+            latest = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM run_state_records "
+                "WHERE task_run_id = ? AND kind = 'continuation'",
+                (task_run_id,),
+            ).fetchone()[0]
+            if int(latest) != grant.continuation_version:
+                raise ValueError("Approval grant does not name the current pause")
+            conn.execute(
+                "UPDATE run_approval_grants SET revoked_at = ? "
+                "WHERE principal_id = ? AND session_id = ? AND task_run_id = ? "
+                "AND consumed_at IS NULL AND revoked_at IS NULL",
+                (now, scope.principal_id, scope.session_id, task_run_id),
+            )
+            conn.execute(
+                "INSERT INTO run_approval_grants "
+                "(grant_id, principal_id, session_id, task_run_id, attempt_id, call_id, tool, "
+                "subject_digest, request_sha256, continuation_version, policy_sha256, "
+                "required_categories, issued_at, expires_at, consumed_at, revoked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+                (
+                    grant.grant_id,
+                    scope.principal_id,
+                    scope.session_id,
+                    task_run_id,
+                    run_row["attempt_id"],
+                    grant.call_id,
+                    grant.tool,
+                    grant.subject_digest,
+                    grant.request_sha256,
+                    grant.continuation_version,
+                    grant.policy_sha256,
+                    canonical_json(list(grant.required_categories)),
+                    grant.issued_at,
+                    grant.expires_at,
+                ),
+            )
+
+    def approval_grant(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        continuation_version: int | None = None,
+        grant_id: str | None = None,
+    ) -> ApprovalGrant | None:
+        """Read one grant in the run's scope without consuming it."""
+        if (continuation_version is None) == (grant_id is None):
+            raise ValueError("Name exactly one approval grant")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._owned_row(conn, scope, task_run_id)
+            if grant_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM run_approval_grants WHERE principal_id = ? "
+                    "AND session_id = ? AND task_run_id = ? AND grant_id = ?",
+                    (scope.principal_id, scope.session_id, task_run_id, grant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM run_approval_grants WHERE principal_id = ? "
+                    "AND session_id = ? AND task_run_id = ? AND continuation_version = ?",
+                    (
+                        scope.principal_id,
+                        scope.session_id,
+                        task_run_id,
+                        continuation_version,
+                    ),
+                ).fetchone()
+        if row is None:
+            return None
+        return ApprovalGrant(
+            grant_id=row["grant_id"],
+            task_run_id=row["task_run_id"],
+            call_id=row["call_id"],
+            tool=row["tool"],
+            subject_digest=row["subject_digest"],
+            request_sha256=row["request_sha256"],
+            continuation_version=int(row["continuation_version"]),
+            policy_sha256=row["policy_sha256"],
+            required_categories=tuple(json.loads(row["required_categories"])),
+            issued_at=row["issued_at"],
+            expires_at=row["expires_at"],
+            consumed_at=row["consumed_at"],
+            revoked_at=row["revoked_at"],
+        )
+
+    def revoke_approval_grant(self, scope: RunScope, task_run_id: str, grant_id: str) -> bool:
+        """Revoke an unconsumed grant; a consumed or missing grant changes nothing."""
+        now = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._owned_row(conn, scope, task_run_id)
+            cursor = conn.execute(
+                "UPDATE run_approval_grants SET revoked_at = ? "
+                "WHERE principal_id = ? AND session_id = ? AND task_run_id = ? "
+                "AND grant_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                (now, scope.principal_id, scope.session_id, task_run_id, grant_id),
+            )
+            return cursor.rowcount == 1
+
+    def _consume_approval_grant(
+        self,
+        conn: sqlite3.Connection,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        expectation: ApprovalGrantExpectation,
+        expected_continuation_version: int,
+        grant_id: str | None,
+        now: datetime,
+    ) -> None:
+        if expectation.continuation_version != expected_continuation_version:
+            raise ApprovalGrantRefusedError("approval_grant_mismatch")
+        if grant_id is not None:
+            row = conn.execute(
+                "SELECT * FROM run_approval_grants WHERE principal_id = ? "
+                "AND session_id = ? AND task_run_id = ? AND grant_id = ?",
+                (scope.principal_id, scope.session_id, task_run_id, grant_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM run_approval_grants WHERE principal_id = ? "
+                "AND session_id = ? AND task_run_id = ? AND continuation_version = ?",
+                (
+                    scope.principal_id,
+                    scope.session_id,
+                    task_run_id,
+                    expectation.continuation_version,
+                ),
+            ).fetchone()
+        if row is None:
+            raise ApprovalGrantRefusedError("approval_grant_unavailable")
+        if row["consumed_at"] is not None:
+            raise ApprovalGrantRefusedError("approval_grant_consumed")
+        if row["revoked_at"] is not None:
+            raise ApprovalGrantRefusedError("approval_grant_revoked")
+        expires_at = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+        if now >= expires_at:
+            raise ApprovalGrantRefusedError("approval_grant_expired")
+        stored_categories = tuple(json.loads(row["required_categories"]))
+        if (
+            int(row["continuation_version"]) != expectation.continuation_version
+            or row["call_id"] != expectation.call_id
+            or row["tool"] != expectation.tool
+            or row["subject_digest"] != expectation.subject_digest
+            or row["request_sha256"] != expectation.request_sha256
+            or row["policy_sha256"] != expectation.policy_sha256
+            or stored_categories != expectation.required_categories
+        ):
+            raise ApprovalGrantRefusedError("approval_grant_mismatch")
+        cursor = conn.execute(
+            "UPDATE run_approval_grants SET consumed_at = ? "
+            "WHERE principal_id = ? AND session_id = ? AND task_run_id = ? "
+            "AND grant_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+            (now.isoformat(), scope.principal_id, scope.session_id, task_run_id, row["grant_id"]),
+        )
+        if cursor.rowcount != 1:
+            raise ApprovalGrantRefusedError("approval_grant_consumed")
 
     def record_processes(
         self, scope: RunScope, task_run_id: str, refs: Sequence[RunProcessRef]

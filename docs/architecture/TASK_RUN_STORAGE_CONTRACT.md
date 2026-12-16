@@ -135,13 +135,22 @@ Foreign и missing IDs дают одинаковый unavailable error. Reattach
 Session prune не вызывает удаление task/run DB: session attachment не является lifetime.
 
 DB создаётся mode 0600, новый parent directory — 0700; file symlink отклоняется.
-Existing parent directory должен быть доверенным bootstrap directory. Schema version — 8.
-SQLite `PRAGMA user_version` и версия сериализованного RunState различны. В `core/task_run_storage.py` последовательные расширения v2→v3 (producer report), v3→v4 (bounded tool capture), v4→v5 (workspace publication evidence), v5→v6 (publication snapshot digest), v6→v7 (RunState, проверка `tests/test_run_state_records.py::test_existing_store_upgrades_to_run_state_schema`) и v7→v8 (durable STOP fence K-12: `run_stop_requests` с зафиксированным `expected_targets`/`run_stop_records`, постоянный dispatch-запрет, per-run bounded capacity записей целей с durable маркером fence при переполнении, проверка `tests/test_run_state_stop.py`)
+Existing parent directory должен быть доверенным bootstrap directory. Schema version — 9.
+SQLite `PRAGMA user_version` и версия сериализованного RunState различны. В `core/task_run_storage.py` последовательные расширения v2→v3 (producer report), v3→v4 (bounded tool capture), v4→v5 (workspace publication evidence), v5→v6 (publication snapshot digest), v6→v7 (RunState, проверка `tests/test_run_state_records.py::test_existing_store_upgrades_to_run_state_schema`) v7→v8 (durable STOP fence K-12: `run_stop_requests` с зафиксированным `expected_targets`/`run_stop_records`, постоянный dispatch-запрет, per-run bounded capacity записей целей с durable маркером fence при переполнении, проверка `tests/test_run_state_stop.py`) и v8→v9 (одноразовые approval grants E05-T06: `run_approval_grants`, привязка к principal/session/run attempt, call_id, subject/request digest, continuation version, policy hash и required categories, срок, revocation и consumption; проверка `tests/test_approval_grants.py`)
 выполняются транзакционно после проверки исходной shipped schema. Старые IDs/state/history сохраняются; неизвестная/посторонняя
 schema отклоняется. Ни reset, ни backfill результата из prose/logs не выполняются.
 Никакие raw tool payloads или secrets не копируются в events; reason — bounded code.
 Accepted goal может содержать sensitive data, поэтому DB подчиняется private storage scope,
 а не operational log permissions. Encryption-at-rest здесь не реализована.
+
+E05-T06: pause writer создаёт одну строку `run_approval_grants` в той же БД, что и
+continuation/approval. Resume читает grant только из этой таблицы (не из процесса-broker)
+и атомарно погашает его в транзакции claim/`RECOVERY_REQUIRED → RUNNING`: при истечении,
+revocation, повторном использовании или расхождении версии/субъекта/policy/категорий
+запись не меняется и typed `ApprovalGrantRefusedError` возвращается до эффекта. Новая
+пауза того же run в той же транзакции отзывает прежние невыполненные grants. TTL grant —
+15 минут, отдельно от TTL decision packet. Остаток: передача ссылки на grant и версии
+паузы в decision/resume payload и wiring Interaction не входят в этот срез.
 
 Producer-report и scoped workspace_run capture описаны ниже; полный canonical tool payload
 storage для остальных consumers, retention/GC, tombstones,

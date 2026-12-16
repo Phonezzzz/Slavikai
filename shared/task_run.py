@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 
 
@@ -195,6 +196,15 @@ def _record_mapping(value: object, where: str, keys: set[str]) -> dict[str, obje
 def _record_bounded(payload: dict[str, object]) -> None:
     if len(canonical_json(payload).encode("utf-8")) > MAX_RUN_STATE_PAYLOAD_BYTES:
         raise RunStateCorruptError(f"запись RunState больше {MAX_RUN_STATE_PAYLOAD_BYTES} байт")
+
+
+def _parse_record_time(value: str, label: str) -> None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RunStateCorruptError(f"{label}: ожидался ISO timestamp") from exc
+    if parsed.tzinfo is None:
+        raise RunStateCorruptError(f"{label}: timestamp без timezone")
 
 
 @dataclass(frozen=True)
@@ -750,6 +760,97 @@ class RunApprovalState:
             decision=_record_text(data["decision"], "approval.decision", limit=16),
             recorded_at=_record_text(data["recorded_at"], "approval.recorded_at", limit=64),
         )
+
+
+@dataclass(frozen=True)
+class ApprovalGrant:
+    """A single-use, expiring grant for one exact paused operation.
+
+    The row is owned by the canonical approval store, not by the process that
+    showed the decision: it survives a restart and is the only authority a
+    resume may consume. ``continuation_version`` binds the grant to the pause
+    revision the user was asked about; ``policy_sha256`` and the required
+    categories bind the permission scope.
+    """
+
+    grant_id: str
+    task_run_id: str
+    call_id: str
+    tool: str
+    subject_digest: str
+    request_sha256: str
+    continuation_version: int
+    policy_sha256: str
+    required_categories: tuple[str, ...]
+    issued_at: str
+    expires_at: str
+    consumed_at: str | None = None
+    revoked_at: str | None = None
+
+    def __post_init__(self) -> None:
+        for value, label in (
+            (self.grant_id, "approval_grant.grant_id"),
+            (self.task_run_id, "approval_grant.task_run_id"),
+            (self.call_id, "approval_grant.call_id"),
+            (self.tool, "approval_grant.tool"),
+        ):
+            _record_text(value, label)
+        _record_digest(self.subject_digest, "approval_grant.subject_digest")
+        _record_digest(self.request_sha256, "approval_grant.request_sha256")
+        _record_digest(self.policy_sha256, "approval_grant.policy_sha256")
+        if type(self.continuation_version) is not int or self.continuation_version < 1:
+            raise RunStateCorruptError("approval_grant.continuation_version: ожидалось целое >= 1")
+        if not isinstance(self.required_categories, tuple):
+            raise RunStateCorruptError("approval_grant.required_categories: ожидался tuple")
+        for category in self.required_categories:
+            _record_text(category, "approval_grant.required_categories", limit=64)
+        for value, label in (
+            (self.issued_at, "approval_grant.issued_at"),
+            (self.expires_at, "approval_grant.expires_at"),
+        ):
+            _record_text(value, label, limit=64)
+            _parse_record_time(value, label)
+        for optional_value, optional_label in (
+            (self.consumed_at, "approval_grant.consumed_at"),
+            (self.revoked_at, "approval_grant.revoked_at"),
+        ):
+            if optional_value is not None:
+                _record_text(optional_value, optional_label, limit=64)
+                _parse_record_time(optional_value, optional_label)
+        if self.consumed_at is not None and self.revoked_at is not None:
+            raise RunStateCorruptError("approval_grant: consumption и revocation взаимоисключимы")
+
+
+@dataclass(frozen=True)
+class ApprovalGrantExpectation:
+    """The exact pause facts a consume must match.
+
+    Built from the pause record just proved, never from the grant itself: an
+    equality check between two copies of one row proves nothing.
+    """
+
+    continuation_version: int
+    call_id: str
+    tool: str
+    subject_digest: str
+    request_sha256: str
+    policy_sha256: str
+    required_categories: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.continuation_version) is not int or self.continuation_version < 1:
+            raise ValueError("approval expectation version must be positive")
+        for value in (self.call_id, self.tool):
+            if not isinstance(value, str) or not value:
+                raise ValueError("approval expectation identity must be text")
+        for value in (self.subject_digest, self.request_sha256, self.policy_sha256):
+            if not isinstance(value, str) or len(value) != 64:
+                raise ValueError("approval expectation digest must be sha256")
+        if not isinstance(self.required_categories, tuple):
+            raise ValueError("approval expectation categories must be a tuple")
+
+
+APPROVAL_GRANT_TTL_SECONDS = 15 * 60
 
 
 @dataclass(frozen=True)

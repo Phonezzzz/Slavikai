@@ -43,7 +43,7 @@ from core.run_state_stop import stop_fence_for
 from core.skills.candidates import CandidateDraft, sanitize_text, suggest_patterns
 from core.skills.index import SkillMatch, SkillMatchDecision, SkillResolution
 from core.skills.models import SkillRisk
-from core.task_run_storage import RunConflictError
+from core.task_run_storage import ApprovalGrantRefusedError, RunConflictError
 from core.tool_gateway import ToolGateway
 from core.tool_loop import (
     AgentToolLoop,
@@ -90,7 +90,13 @@ from shared.models import (
 from shared.policy_models import PolicyAction, PolicyRule, PolicyScope
 from shared.sandbox import normalize_sandbox_path
 from shared.sandbox_execution import sandbox_execution_failure
-from shared.task_run import RunScope, RunState, RunStateCorruptError, TaskRun
+from shared.task_run import (
+    ApprovalGrantExpectation,
+    RunScope,
+    RunState,
+    RunStateCorruptError,
+    TaskRun,
+)
 from shared.tool_capture import CaptureBinding
 from tools.tool_registry import ExecutionMode
 from tools.workspace_tools import MAX_FILE_BYTES, WORKSPACE_ROOT
@@ -552,6 +558,18 @@ class AgentToolsMixin:
         assert pending is not None
         return pending.task_run
 
+    @staticmethod
+    def _approval_grant_refusal(code: str) -> ChatApprovalUnavailable:
+        """Map an Execution grant refusal to a retryable decision code.
+
+        The decision layer already knows these codes: the answer stays pending
+        and the pause is not claimed. The exact grant code remains available to
+        the store and to tests, not as an unhandled HTTP error.
+        """
+        if code in {"approval_grant_consumed", "approval_grant_revoked"}:
+            return ChatApprovalUnavailable("resume_already_claimed")
+        return ChatApprovalUnavailable("resume_subject_unavailable")
+
     def resume_restarted_auto_run(
         self,
         run_id: str,
@@ -582,6 +600,21 @@ class AgentToolsMixin:
         continuation = state.continuation
         if continuation is None:  # pragma: no cover - the prover requires one
             raise ChatApprovalUnavailable("auto_continuation_unavailable")
+        paused_call = continuation.paused_call
+        subject = continuation.pending_subject
+        if paused_call is None or subject is None or state.policy is None:
+            raise ChatApprovalUnavailable("resume_subject_unavailable")
+        # The expectation is built from the proved record, not from the grant:
+        # the one-time grant is what the consume compares against.
+        expectation = ApprovalGrantExpectation(
+            continuation_version=state.continuation_version,
+            call_id=paused_call.call_id,
+            tool=paused_call.tool,
+            subject_digest=subject.digest,
+            request_sha256=paused_call.request_sha256,
+            policy_sha256=state.policy.sha256,
+            required_categories=paused_call.required_categories,
+        )
         # One write leaves recovery and consumes the pause on the exact revisions
         # the prover read: a loser writes nothing and never dispatches.
         claimed = replace(continuation, claimed=True, paused_call=None)
@@ -592,7 +625,10 @@ class AgentToolsMixin:
                 expected_version=run.version,
                 expected_continuation_version=state.continuation_version,
                 continuation=claimed,
+                approval=expectation,
             )
+        except ApprovalGrantRefusedError as exc:
+            raise self._approval_grant_refusal(exc.code) from exc
         except (LookupError, RunConflictError, RunStateCorruptError) as exc:
             raise ChatApprovalUnavailable("approval_continuation_unavailable") from exc
         if claimed_run is None:

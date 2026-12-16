@@ -20,14 +20,17 @@ import json
 import logging
 import re
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, cast
+from uuid import uuid4
 
 from core.run_contract import run_policy_state
 from core.run_outcome import RunOutcome, run_outcome_state
 from shared.task_run import (
+    APPROVAL_GRANT_TTL_SECONDS,
     CONTINUATION_SCHEMA_VERSION,
     MAX_PENDING_SUBJECT_BYTES,
+    ApprovalGrant,
     PausedCallFacts,
     PendingSubject,
     RunApprovalState,
@@ -314,6 +317,7 @@ class RunOperatingStateRecorder:
         self._run_id = run_id
         self._log = logger or _log
         self._policy_recorded = False
+        self._policy_sha256: str | None = None
         self._outcome_recorded = False
 
     @classmethod
@@ -339,11 +343,15 @@ class RunOperatingStateRecorder:
         if self._policy_recorded or policy is None:
             return self._policy_recorded
         # An unrecorded policy stays unrecorded so a later frame can retry;
-        # only a write that landed pins the hash the caller keeps.
+        # only a write that landed pins the hash the caller keeps. The hash is
+        # also the scope a later approval grant is bound to.
+        policy_state = run_policy_state(policy)
         self._policy_recorded = self._write(
             "policy",
-            lambda: self._store.record_policy(self._scope, self._run_id, run_policy_state(policy)),
+            lambda: self._store.record_policy(self._scope, self._run_id, policy_state),
         )
+        if self._policy_recorded:
+            self._policy_sha256 = policy_state.sha256
         return self._policy_recorded
 
     def record_postconditions(self, postconditions: Sequence[Postcondition]) -> None:
@@ -408,6 +416,8 @@ class RunOperatingStateRecorder:
 
         pending_call = continuation.pending_calls[0] if continuation.pending_calls else None
         subject: PendingSubject | None = None
+        paused_call: PausedCallFacts | None = None
+        continuation_version: int | None = None
         try:
             subject = _pending_subject(continuation.approval, call=pending_call)
             # Only an approval pause is replayable: a manual user-auth pause
@@ -464,10 +474,12 @@ class RunOperatingStateRecorder:
         except Exception as exc:  # noqa: BLE001 - recording never stops a run
             self._log.warning("run state not recorded (continuation): %s", exc)
         else:
-            self._write(
-                "continuation",
-                lambda: self._store.record_continuation(self._scope, self._run_id, state),
-            )
+            try:
+                continuation_version = self._store.record_continuation(
+                    self._scope, self._run_id, state
+                )
+            except Exception as exc:  # noqa: BLE001 - recording never stops a run
+                self._log.warning("run state not recorded (continuation): %s", exc)
         try:
             if subject is None:
                 subject = _pending_subject(request, call=pending_call)
@@ -483,6 +495,48 @@ class RunOperatingStateRecorder:
                 "approval",
                 lambda: self._store.record_approvals(self._scope, self._run_id, (approval,)),
             )
+            grant_writer = getattr(self._store, "record_approval_grant", None)
+            policy_sha256 = self._policy_sha256
+            if policy_sha256 is None:
+                # A restarted process records a new pause without replaying the
+                # start policy write. The run's own durable policy is the same
+                # authority the resume will compare against.
+                reader = getattr(self._store, "run_state", None)
+                if callable(reader):
+                    try:
+                        durable = reader(self._scope, self._run_id)
+                    except Exception as exc:  # noqa: BLE001 - no proof, no grant
+                        self._log.warning("approval grant policy unavailable: %s", exc)
+                    else:
+                        if durable is not None and durable.policy is not None:
+                            policy_sha256 = durable.policy.sha256
+            if (
+                continuation_version is not None
+                and subject is not None
+                and paused_call is not None
+                and policy_sha256 is not None
+                and callable(grant_writer)
+            ):
+                issued_at = datetime.now(UTC)
+                grant = ApprovalGrant(
+                    grant_id=uuid4().hex,
+                    task_run_id=self._run_id,
+                    call_id=paused_call.call_id,
+                    tool=paused_call.tool,
+                    subject_digest=subject.digest,
+                    request_sha256=paused_call.request_sha256,
+                    continuation_version=continuation_version,
+                    policy_sha256=policy_sha256,
+                    required_categories=paused_call.required_categories,
+                    issued_at=issued_at.isoformat(),
+                    expires_at=(
+                        issued_at + timedelta(seconds=APPROVAL_GRANT_TTL_SECONDS)
+                    ).isoformat(),
+                )
+                self._write(
+                    "approval grant",
+                    lambda: grant_writer(self._scope, self._run_id, grant),
+                )
 
     def note_policy_change(self, *, pinned: str, current: str) -> None:
         """A resumed frame runs under a different policy than it started with.
