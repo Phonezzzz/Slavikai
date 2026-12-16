@@ -20,6 +20,8 @@ LOCK_COMPILE := $(LOCK_VENV_DIR)/bin/pip-compile
 LOCK_SYNC := $(LOCK_VENV_DIR)/bin/pip-sync
 
 RUN_DIR ?= .run
+BACKUP_FILE ?=
+CONFIRM ?=
 APP_PID_FILE := $(RUN_DIR)/slavikai-ui.pid
 APP_LOG_FILE := $(RUN_DIR)/slavikai-ui.log
 PROD_APP_PID_FILE := $(RUN_DIR)/slavikai-prod.pid
@@ -96,8 +98,16 @@ help:
 	@echo "  make ui-logs          Tail UI server log"
 	@echo "  make ui-clean         Remove UI dist and UI pid/log"
 	@echo
-	@echo "Cleanup:"
-	@echo "  make clean           Remove caches and .run/"
+	@echo "Cleanup / state:"
+	@echo "  make clean           Remove caches/build/ephemeral pid+log; keep state"
+	@echo "  make clean-runtime-state CONFIRM=DELETE-RUNTIME-STATE"
+	@echo "                       Delete .run state only (destructive, server stopped)"
+	@echo "  make backup-state BACKUP_FILE=/path/outside-checkout.tar.gz"
+	@echo "                       Back up project-local state (server stopped)"
+	@echo "  make restore-state BACKUP_FILE=/path/archive.tar.gz"
+	@echo "                       Restore into empty state only; never overwrites"
+	@echo "  make restore-state-rollback CONFIRM=ROLLBACK-RESTORE"
+	@echo "                       Roll back a crashed restore (marker/staging)"
 	@echo "  make clean-venv      Remove venv/ (destructive)"
 
 $(VENV_PY):
@@ -633,31 +643,28 @@ logs-prod:
 
 .PHONY: ui-clean
 ui-clean:
-	rm -rf ui/dist
-	rm -f "$(UI_PID_FILE)" "$(UI_LOG_FILE)"
+	"$(PYTHON)" scripts/state_backup.py clean-ui --root . --run-dir "$(RUN_DIR)"
 
 .PHONY: clean
 clean:
-	rm -rf \
-		.coverage \
-		htmlcov \
-		.pytest_cache \
-		.mypy_cache \
-		.ruff_cache \
-		.cache \
-		build \
-		dist \
-		__pycache__ \
-		ui/dist \
-		ui/.vite \
-		"$(RUN_DIR)"
-	find . -type d -name "__pycache__" -prune -exec rm -rf {} +
-	find . -type f \( -name "*.pyc" -o -name "*.pyo" -o -name "*.tsbuildinfo" \) -delete
+	"$(PYTHON)" scripts/state_backup.py clean --root . --run-dir "$(RUN_DIR)"
+
+.PHONY: clean-runtime-state
+clean-runtime-state:
+	"$(PYTHON)" scripts/state_backup.py clean-runtime-state --root . --run-dir "$(RUN_DIR)" --confirm "$(CONFIRM)"
+
+.PHONY: backup-state
+backup-state:
+	"$(PYTHON)" scripts/state_backup.py backup --root . --run-dir "$(RUN_DIR)" --output "$(BACKUP_FILE)"
+
+.PHONY: restore-state
+restore-state:
+	"$(PYTHON)" scripts/state_backup.py restore --root . --run-dir "$(RUN_DIR)" --archive "$(BACKUP_FILE)"
+
+.PHONY: restore-state-rollback
+restore-state-rollback:
+	"$(PYTHON)" scripts/state_backup.py restore-rollback --root . --run-dir "$(RUN_DIR)" --confirm "$(CONFIRM)"
 
 .PHONY: clean-venv
 clean-venv:
-	@if [[ -z "$(VENV_DIR)" || "$(VENV_DIR)" == "/" || "$(VENV_DIR)" == "." ]]; then \
-		echo "Refusing to remove VENV_DIR='$(VENV_DIR)'"; \
-		exit 1; \
-	fi
-	rm -rf "$(VENV_DIR)"
+	"$(PYTHON)" scripts/state_backup.py clean-venv --root . --venv-dir "$(VENV_DIR)"

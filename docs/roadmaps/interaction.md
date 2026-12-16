@@ -473,7 +473,7 @@ legacy-источники STT_API_KEY и config/web_search_api_key.txt (тепе
 
 ### E08 — deployment, observability и UI-аудиты
 
-**Дополнительная приёмка (target).** Проверить сохранность данных при clean и полное восстановление согласованной копии на пустом экземпляре с отключёнными эффектами.
+**Дополнительная приёмка (target).** Проверить сохранность данных при clean и полное восстановление согласованной копии на пустом экземпляре с отключёнными эффектами. Project-local часть закрыта седьмым срезом ниже; полное восстановление внешних credentials/workspace roots и effects-disabled boot остаются seam.
 
 **Факт.** Часть эксплуатации и UI-чистки принадлежит Interaction: deployment, наблюдаемость,
 удаление legacy UI (пятый срез ниже, guard `make check-no-legacy-ui`), судьба shim `server/http_api.py`.
@@ -572,7 +572,33 @@ Cloudflare Access (код проверить не может, ручная пр�
 member/не-member — операторская), TLS/непубликация origin — прокси/туннель,
 boot JWKS не пробует, `/healthz` готовность auth не заявляет. Claim
 `deployment.health_readiness` остаётся partial: судьба shim (TD) и
-дополнительная приёмка clean/backup-restore открыты.
+дополнительная приёмка clean/backup-restore открыты до седьмого среза ниже.
+
+**Седьмой срез.** Clean/backup-restore честность и безопасность данных:
+`make clean` больше не удаляет `.run` и durable state — только кэши, build
+output и ephemeral pid/log/CI, при живом сервере по pid-файлу отказывает до
+удаления, `RUN_DIR` валидируется как прямой `.run`-потомок корня, source
+cache sweep не заходит в data roots. Удаление runtime state вынесено в
+`make clean-runtime-state CONFIRM=DELETE-RUNTIME-STATE` (только `.run`,
+сервер остановлен); `ui-clean` не сносит pid/log живого сервера,
+`clean-venv` принимает только прямой venv-потомок корня.
+`make backup-state`/`make restore-state` (`scripts/state_backup.py`) дают
+round-trip project-local durable state: `.run` без эфемериды, не-секретный
+локальный config без embedded keys и security-posture файлов, memory-базы owner/principals без derived vectors, `sandbox`/
+`sandbox-principals`, `skills/_candidates`; manifest с SHA-256, SQLite
+snapshot через backup API, архив `0600` только вне checkout и без
+перезаписи. Restore — только в пустой state: allowlist путей, проверка
+hash до записи, staging и rollback, существующий файл не перезаписывается,
+сервер/эффекты не запускаются. Честный остаток: секреты (`.env`, provider
+keys), security-posture config, derived vectors, browser/ChatGPT
+credentials вне checkout, managed/index/yolo roots и logs в backup не
+входят и восстанавливаются/перестраиваются оператором отдельно; архив
+доверенный (restore откатывает approvals/STOP), hash — не подпись;
+согласованность набора — остановленный сервер под flock-lease
+task_runs.db, standalone-писатели вне lease; effects-disabled boot
+режима нет. Claim
+`deployment.health_readiness` остаётся partial: судьба shim (TD) и этот
+внешний остаток полного восстановления открыты.
 
 ### Поддержание E02
 

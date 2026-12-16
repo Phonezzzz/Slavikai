@@ -1,0 +1,432 @@
+"""E08 clean/backup-restore data-safety mechanism tests.
+
+All state is isolated under tmp_path; the operator's real .run is
+never touched. The mechanism under test is scripts/state_backup.py:
+clean preserves durable state, destructive runtime-state deletion is
+explicitly confirmed, and backup/restore round-trips project-local
+state without overwriting an existing instance.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_state_backup() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "state_backup", ROOT / "scripts" / "state_backup.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+state_backup = _load_state_backup()
+
+
+def _write(path: Path, content: str | bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _make_db(path: Path, value: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE item (value TEXT NOT NULL)")
+        conn.execute("INSERT INTO item VALUES (?)", (value,))
+
+
+def _read_db(path: Path) -> str:
+    with sqlite3.connect(path) as conn:
+        row = conn.execute("SELECT value FROM item").fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+def _live_server_pid(root: Path) -> subprocess.Popen[bytes]:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "-m", "server"]
+    )
+    _write(root / ".run" / "slavikai-prod.pid", str(process.pid))
+    return process
+
+
+def _seed_state(root: Path) -> None:
+    _make_db(root / ".run" / "ui_sessions.db", "session")
+    _make_db(root / ".run" / "task_runs.db", "run")
+    _write(
+        root / ".run" / "ui_settings.json",
+        '{"theme":"oled","providers":{"deepseek":{"api_key":"topsecret-value"}}}',
+    )
+    _write(root / ".run" / "desktop_approvals.json", '{"approved":[]}')
+    _write(
+        root / "config" / "model_config.json",
+        '{"main":{"provider":"local","api_key":"topsecret-value",'
+        '"extra_headers":{"Authorization":"topsecret-value"}}}',
+    )
+    _write(root / "config" / "http_server.json", '{"host":"0.0.0.0","port":8000}')
+    _write(root / "config" / "api_keys.json", '{"deepseek":"topsecret-value"}')
+    _write(root / ".env", "SLAVIK_API_TOKEN=topsecret-value\n")
+    _make_db(root / "memory" / "memory.db", "owner-memory")
+    _make_db(root / "memory" / "vectors.db", "derived")
+    principal = "a" * 64
+    _make_db(root / "memory" / "principals" / principal / "memory.db", "member-memory")
+    _write(root / "sandbox" / "project" / "note.txt", "user file")
+    _write(root / "sandbox-principals" / principal / "project" / "note.txt", "member file")
+    _write(root / "skills" / "_candidates" / "candidate.md", "candidate")
+
+
+def test_clean_preserves_durable_state_and_removes_only_ephemera(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait(timeout=5)
+    _write(root / ".run" / "slavikai-prod.pid", str(dead.pid))
+    _write(root / ".run" / "slavikai-prod.log", "log")
+    _write(root / ".run" / "ci-artifacts" / "pytest.txt", "ci")
+    _write(root / ".pytest_cache" / "state", "cache")
+    _write(root / "ui" / "dist" / "index.html", "built")
+    _write(root / "server" / "__pycache__" / "app.pyc", b"pyc")
+    _write(root / "sandbox" / "project" / "keep.pyc", b"user artifact")
+
+    state_backup.clean(str(root), ".run")
+
+    assert _read_db(root / ".run" / "ui_sessions.db") == "session"
+    assert (root / ".run" / "ui_settings.json").exists()
+    assert (root / "config" / "model_config.json").exists()
+    assert _read_db(root / "memory" / "memory.db") == "owner-memory"
+    assert (root / "sandbox" / "project" / "note.txt").exists()
+    assert (root / "sandbox" / "project" / "keep.pyc").exists()
+    assert not (root / ".run" / "slavikai-prod.pid").exists()
+    assert not (root / ".run" / "slavikai-prod.log").exists()
+    assert not (root / ".run" / "ci-artifacts").exists()
+    assert not (root / ".pytest_cache").exists()
+    assert not (root / "ui" / "dist").exists()
+    assert not (root / "server" / "__pycache__").exists()
+
+
+@pytest.mark.parametrize("run_dir", ["../outside", "config", ".", "/tmp"])
+def test_clean_refuses_unsafe_run_dir(tmp_path: Path, run_dir: str) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    with pytest.raises(state_backup.StateBackupError):
+        state_backup.clean(str(root), run_dir)
+    assert (root / ".run" / "ui_settings.json").exists()
+
+
+def test_clean_refuses_live_server_pid(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    process = _live_server_pid(root)
+    try:
+        _write(root / ".pytest_cache" / "state", "cache")
+        with pytest.raises(state_backup.StateBackupError, match="still running"):
+            state_backup.clean(str(root), ".run")
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+    # Refusal happens before any deletion.
+    assert (root / ".pytest_cache" / "state").exists()
+    assert (root / ".run" / "slavikai-prod.pid").exists()
+
+
+def test_clean_ui_refuses_live_server_and_preserves_tracking(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    process = _live_server_pid(root)
+    _write(root / ".run" / "ui-server.pid", str(process.pid))
+    try:
+        _write(root / ".run" / "ui-server.log", "log")
+        _write(root / "ui" / "dist" / "index.html", "built")
+        with pytest.raises(state_backup.StateBackupError, match="still running"):
+            state_backup.clean_ui(str(root), ".run")
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+    assert (root / ".run" / "ui-server.pid").exists()
+    assert (root / "ui" / "dist" / "index.html").exists()
+
+
+def test_clean_runtime_state_requires_exact_confirmation(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    for confirm in ("", "yes", "DELETE", "delete-runtime-state"):
+        with pytest.raises(state_backup.StateBackupError, match="confirmation"):
+            state_backup.clean_runtime_state(str(root), confirm)
+        assert (root / ".run" / "ui_settings.json").exists()
+
+    state_backup.clean_runtime_state(str(root), state_backup.CONFIRM_RUNTIME_STATE)
+
+    assert not (root / ".run").exists()
+    assert (root / "config" / "model_config.json").exists()
+    assert _read_db(root / "memory" / "memory.db") == "owner-memory"
+    assert (root / "sandbox" / "project" / "note.txt").exists()
+
+
+def test_clean_venv_only_removes_direct_venv_child(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _write(root / "venv" / "bin" / "python", "fake")
+    _write(root / "config" / "keep.json", "{}")
+    for unsafe in ("config", "../venv", str(tmp_path / "elsewhere" / "venv")):
+        with pytest.raises(state_backup.StateBackupError):
+            state_backup.clean_venv(str(root), unsafe)
+    assert (root / "config" / "keep.json").exists()
+    state_backup.clean_venv(str(root), "venv")
+    assert not (root / "venv").exists()
+
+
+def test_backup_restore_round_trip_project_local_state(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    _seed_state(source)
+    _write(source / ".run" / "slavikai-prod.log", "ephemeral")
+    _write(source / "logs" / "trace.log", "diagnostic")
+    target.mkdir()
+    # Fresh checkout fixtures that restore must not overwrite.
+    _write(target / "sandbox" / "shell_config.json", "{}")
+    _write(target / "sandbox" / "audio" / "test.wav", b"fixture")
+    archive = tmp_path / "backup.tar.gz"
+
+    state_backup.backup(str(source), str(archive))
+
+    assert archive.stat().st_mode & 0o777 == 0o600
+    with tarfile.open(archive, "r:gz") as tar:
+        names = set(tar.getnames())
+    assert ".env" not in names
+    assert "config/api_keys.json" not in names
+    assert "config/http_server.json" not in names
+    assert "memory/vectors.db" not in names
+    with tarfile.open(archive, "r:gz") as tar:
+        archive_bytes = b"".join(
+            tar.extractfile(name).read()  # type: ignore[union-attr]
+            for name in names
+            if tar.getmember(name).isfile()
+        )
+    assert b"topsecret-value" not in archive_bytes
+    assert "logs/trace.log" not in names
+    assert ".run/slavikai-prod.log" not in names
+    assert "sandbox/shell_config.json" not in names
+
+    state_backup.restore(str(target), str(archive))
+
+    assert _read_db(target / ".run" / "ui_sessions.db") == "session"
+    assert _read_db(target / ".run" / "task_runs.db") == "run"
+    ui_settings = json.loads((target / ".run" / "ui_settings.json").read_text(encoding="utf-8"))
+    assert ui_settings == {"theme": "oled"}
+    model_config = json.loads((target / "config" / "model_config.json").read_text(encoding="utf-8"))
+    assert model_config == {"main": {"provider": "local"}}
+    assert not (target / "config" / "http_server.json").exists()
+    assert not (target / "memory" / "vectors.db").exists()
+    assert (target / "config" / "model_config.json").exists()
+    assert not (target / "config" / "api_keys.json").exists()
+    assert not (target / ".env").exists()
+    assert _read_db(target / "memory" / "memory.db") == "owner-memory"
+    principal = "a" * 64
+    assert _read_db(target / "memory" / "principals" / principal / "memory.db") == "member-memory"
+    assert (target / "sandbox" / "project" / "note.txt").read_text(encoding="utf-8") == "user file"
+    assert (target / "sandbox-principals" / principal / "project" / "note.txt").exists()
+    assert (target / "skills" / "_candidates" / "candidate.md").exists()
+    assert (target / "sandbox" / "audio" / "test.wav").read_bytes() == b"fixture"
+
+
+def test_backup_refuses_existing_or_inside_root_output_and_live_pid(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    existing = _write(tmp_path / "existing.tar.gz", "old")
+    with pytest.raises(state_backup.StateBackupError, match="overwrite"):
+        state_backup.backup(str(root), str(existing))
+    with pytest.raises(state_backup.StateBackupError, match="inside the project root"):
+        state_backup.backup(str(root), str(root / "backup.tar.gz"))
+    process = _live_server_pid(root)
+    try:
+        with pytest.raises(state_backup.StateBackupError, match="still running"):
+            state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def test_backup_refuses_symlink_in_sandbox(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    outside = _write(tmp_path / "outside.txt", "outside")
+    link = root / "sandbox" / "project" / "link.txt"
+    link.symlink_to(outside)
+    with pytest.raises(state_backup.StateBackupError, match="symlink"):
+        state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    assert not (tmp_path / "backup.tar.gz").exists()
+
+
+def test_restore_refuses_to_overwrite_existing_state(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    _seed_state(source)
+    _write(target / ".run" / "ui_settings.json", "existing")
+    archive = tmp_path / "backup.tar.gz"
+    state_backup.backup(str(source), str(archive))
+    with pytest.raises(state_backup.StateBackupError, match="overwrite"):
+        state_backup.restore(str(target), str(archive))
+    assert (target / ".run" / "ui_settings.json").read_text(encoding="utf-8") == "existing"
+    assert not (target / ".run" / "ui_sessions.db").exists()
+
+
+def _craft_archive(path: Path, entries: list[dict[str, object]], files: dict[str, bytes]) -> None:
+    manifest = {
+        "format_version": 1,
+        "created_at": "2026-12-16T00:00:00+00:00",
+        "entries": entries,
+    }
+    manifest_bytes = json.dumps(manifest).encode("utf-8")
+    with tarfile.open(path, "w:gz") as tar:
+        info = tarfile.TarInfo(state_backup.MANIFEST_NAME)
+        info.size = len(manifest_bytes)
+        info.mode = 0o600
+        tar.addfile(info, io.BytesIO(manifest_bytes))
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mode = 0o600
+            tar.addfile(info, io.BytesIO(content))
+
+
+@pytest.mark.parametrize(
+    "evil_path",
+    ["../escape.txt", "/tmp/escape.txt", ".env", "server/http/app.py", "config/api_keys.json"],
+)
+def test_restore_refuses_paths_outside_allowlist(tmp_path: Path, evil_path: str) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    archive = tmp_path / "evil.tar.gz"
+    content = b"evil"
+    import hashlib
+
+    _craft_archive(
+        archive,
+        [
+            {
+                "path": evil_path,
+                "kind": "file",
+                "mode": 0o600,
+                "size": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+        ],
+        {evil_path: content},
+    )
+    with pytest.raises(state_backup.StateBackupError):
+        state_backup.restore(str(target), str(archive))
+    assert not (tmp_path / "escape.txt").exists()
+    assert list(target.iterdir()) == []
+
+
+def test_restore_refuses_hash_mismatch_without_partial_write(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    archive = tmp_path / "bad-hash.tar.gz"
+    content = b"state"
+    _craft_archive(
+        archive,
+        [
+            {
+                "path": ".run/ui_settings.json",
+                "kind": "file",
+                "mode": 0o600,
+                "size": len(content),
+                "sha256": "0" * 64,
+            }
+        ],
+        {".run/ui_settings.json": content},
+    )
+    with pytest.raises(state_backup.StateBackupError, match="hash mismatch"):
+        state_backup.restore(str(target), str(archive))
+    assert list(target.iterdir()) == []
+
+
+def test_makefile_clean_targets_are_guarded_and_state_preserving() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "make clean           Remove caches/build/ephemeral pid+log; keep state" in makefile
+    assert "clean-runtime-state" in makefile
+    assert "CONFIRM=DELETE-RUNTIME-STATE" in makefile
+    assert "backup-state" in makefile
+    assert "restore-state" in makefile
+    clean_block = makefile.split(".PHONY: clean\n", 1)[1].split("\n\n", 1)[0]
+    assert "rm -rf" not in clean_block
+    assert "state_backup.py clean" in clean_block
+
+
+def test_backup_refuses_when_task_run_lease_is_held(tmp_path: Path) -> None:
+    import fcntl
+
+    root = tmp_path / "project"
+    _seed_state(root)
+    fd = os.open(root / ".run" / "task_runs.db", os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(state_backup.StateBackupError, match="lease is held"):
+            state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    finally:
+        os.close(fd)
+    assert not (tmp_path / "backup.tar.gz").exists()
+
+
+def test_backup_refuses_hardlink_in_sandbox(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    outside = _write(tmp_path / "outside.txt", "outside")
+    os.link(outside, root / "sandbox" / "project" / "hardlink.txt")
+    with pytest.raises(state_backup.StateBackupError, match="hardlink"):
+        state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    assert not (tmp_path / "backup.tar.gz").exists()
+
+
+def test_restore_refuses_nonempty_sidecar_only_target(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    _seed_state(source)
+    _write(target / ".run" / "ui_sessions.db-wal", "wal")
+    archive = tmp_path / "backup.tar.gz"
+    state_backup.backup(str(source), str(archive))
+    with pytest.raises(state_backup.StateBackupError, match="not empty"):
+        state_backup.restore(str(target), str(archive))
+    assert (target / ".run" / "ui_sessions.db-wal").exists()
+    assert not (target / ".run" / "ui_sessions.db").exists()
+
+
+def test_restore_rollback_removes_marker_staging_and_published_files(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    _write(root / ".run" / "ui_settings.json", "{}")
+    _write(
+        root / ".run" / state_backup.RESTORE_MARKER_NAME,
+        json.dumps({"entries": [".run/ui_settings.json"]}),
+    )
+    _write(root / ".restore-staging-crash" / "partial", "partial")
+    with pytest.raises(state_backup.StateBackupError, match="confirmation"):
+        state_backup.restore_rollback(str(root), "")
+    state_backup.restore_rollback(str(root), "ROLLBACK-RESTORE")
+    assert not (root / ".run" / "ui_settings.json").exists()
+    assert not (root / ".run" / state_backup.RESTORE_MARKER_NAME).exists()
+    assert not (root / ".restore-staging-crash").exists()

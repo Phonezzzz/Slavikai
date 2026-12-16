@@ -16,6 +16,7 @@ sandbox-principals/
 
 # Local run artifacts
 .run/
+.restore-staging-*/
 
 # Coverage / test output
 .coverage

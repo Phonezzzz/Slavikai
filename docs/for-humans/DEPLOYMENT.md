@@ -210,3 +210,80 @@ sudo systemctl status slavikai
 - Cloudflare Access email OTP открывает UI, а Bearer smoke-check проходит только для `/v1/*`.
 - Plan/Auto используют provider с native tools: `deepseek` или `local`.
 - Для local embeddings установлен beta bundle и модель имеет статус `ready` в UI.
+
+## 8) Clean, backup и restore состояния
+
+`make clean` — только кэши, build output и ephemeral pid/log/CI-артефакты.
+Durable state он не удаляет: `.run` (UI-сессии, preferences/settings,
+desktop approvals, журналы task runs и bridge effects), локальный config,
+memory-базы и файлы `sandbox`/`sandbox-principals` сохраняются. При живом
+сервере по pid-файлу clean отказывает до любого удаления, чтобы не потерять
+tracking процесса; `RUN_DIR` принимается только как прямой `.run`-потомок
+корня проекта.
+
+Удаление именно runtime state — отдельная destructive операция:
+
+```bash
+make down-prod   # или make down / sudo systemctl stop slavikai
+make clean-runtime-state CONFIRM=DELETE-RUNTIME-STATE
+```
+
+Она удаляет только `.run`; config, memory и sandbox остаются. Без точного
+`CONFIRM=DELETE-RUNTIME-STATE` и при живом сервере команда отказывает.
+
+Backup project-local state делается только на остановленном сервере и
+только вне checkout (архив внутри корня и перезапись существующего архива
+запрещены):
+
+```bash
+make down-prod   # или make down / sudo systemctl stop slavikai
+make backup-state BACKUP_FILE=/path/outside-checkout/slavikai-state.tar.gz
+```
+
+Архив создаётся с правами `0600`, содержит manifest с SHA-256 каждого файла
+и SQLite-снимки через SQLite backup API. В него входят `.run` без
+pid/log/CI-эфемериды, не-секретный локальный config
+(`model_config.json`, `memory.json`, `tools.json`; embedded
+`api_key`/`extra_headers` и legacy `providers` в ui settings
+вырезаются с записью в manifest),
+memory-базы owner и principals, файлы `sandbox`/`sandbox-principals` и
+`skills/_candidates`. Архив содержит приватное состояние (сессии, memory,
+approvals) — храни его как credential, в зашифрованном/офлайн месте.
+
+В backup сознательно не входят секреты и credentials: `.env`,
+`config/api_keys.json`, `config/web_search_api_key.txt`, browser
+profile/lease и ChatGPT-plan state вне checkout. Также не входят
+security-posture config (`config/http_server.json`,
+`config/shell_config.json`), derived `vectors.db` (перестраивается после
+restore; до reindex поиск деградирован), `logs/`, managed/index/yolo
+workspace roots вне `sandbox` и tracked fixtures. Архив доверенный:
+restore откатывает approvals, сессии и STOP-состояние к точке backup;
+hash в manifest защищает от порчи, не от подмены архива.
+После restore секреты вводятся заново, browser/ChatGPT вход выполняется
+заново; внешние workspace roots оператор восстанавливает отдельно.
+Согласованность набора гарантируется только для остановленного сервера:
+скрипт держит flock-lease на inode `.run/task_runs.db` (тот же, что живой
+сервер) всю операцию и отказывает, если lease занят, включая
+systemd-сервер без pid-файла. Standalone-писатели вне сервера (например
+CLI-агент, пишущий memory) flock не покрывает — их оператор останавливает
+сам.
+
+Restore — только в пустой state нового экземпляра, без перезаписи:
+
+```bash
+# свежий checkout, сервер НЕ запущен, state ещё пуст
+make restore-state BACKUP_FILE=/path/outside-checkout/slavikai-state.tar.gz
+```
+
+Restore проверяет manifest, allowlist путей, размеры и SHA-256 до записи,
+не принимает traversal/symlink/hardlink/произвольные пути, проверяет
+SQLite integrity/foreign keys и JSON в staging, staging-ит файлы внутри
+корня и откатывает созданные файлы при ошибке. Цель должна быть пустым
+экземпляром: существующий state-файл, WAL-sidecar или чужой файл в state
+деревьях — отказ без перезаписи. Crash посреди публикации оставляет
+marker `.run/.restore-in-progress`; следующий backup/restore/clean-state
+откажет и укажет на `make restore-state-rollback
+CONFIRM=ROLLBACK-RESTORE`. Сервер и эффекты restore не запускает;
+отдельного effects-disabled режима boot нет, поэтому первый старт после
+restore — отдельное решение оператора после повторного ввода секретов и
+проверки config.
