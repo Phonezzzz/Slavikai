@@ -7,6 +7,7 @@ from core.tracer import TraceRecord
 from server.artifact_records import normalize_artifacts
 from server.ui_session_storage import PersistedSession
 from shared.models import JSONValue
+from shared.sanitize import strip_principal_stamp
 
 _MESSAGE_LANES = {"chat", "workspace"}
 
@@ -18,12 +19,10 @@ def _serialize_trace_events(
     for event in events:
         meta = event.get("meta")
         # The principal stamp is server-side attribution, not reader
-        # payload: never expose it (own or foreign) in trace output.
-        public_meta: dict[str, JSONValue] = (
-            {k: v for k, v in meta.items() if k not in {"principal_id", "agent_instance_id"}}
-            if isinstance(meta, dict)
-            else {}
-        )
+        # payload: never expose it (own or foreign) in trace output,
+        # including inside a legacy meta.preview that embeds it.
+        stripped = strip_principal_stamp(meta) if isinstance(meta, dict) else {}
+        public_meta: dict[str, JSONValue] = stripped if isinstance(stripped, dict) else {}
         serialized.append(
             {
                 "timestamp": str(event.get("timestamp") or ""),

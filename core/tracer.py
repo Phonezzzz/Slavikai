@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Final, TypedDict
 
 from shared.models import JSONValue
-from shared.sanitize import safe_json_loads, sanitize_record
+from shared.sanitize import safe_json_loads, sanitize_record, strip_principal_stamp
 
 TRACE_LOG = Path("logs/trace.log")
 MAX_TRACE_LOG_BYTES: Final[int] = 2_000_000
@@ -80,27 +80,23 @@ class Tracer:
         self._logger = logging.getLogger("SlavikAI.Tracer")
 
     def log(self, event_type: str, message: str, meta: dict[str, JSONValue] | None = None) -> None:
-        stamped_meta: dict[str, JSONValue] = dict(meta or {})
-        if self.principal_id is not None:
-            stamped_meta["principal_id"] = self.principal_id
-        if self.instance_id is not None:
-            stamped_meta["agent_instance_id"] = self.instance_id
-        record: TraceRecord = {
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "event": event_type,
-            "message": message,
-            "meta": stamped_meta,
-        }
+        # Sanitize caller meta WITHOUT the stamp (and without any
+        # caller-supplied stamp keys): a heavy meta is truncated into
+        # meta.preview, and a stamp present at sanitize time would be
+        # embedded in that preview text, where readers stripping only
+        # the top-level stamp would still return it.
+        caller_meta = strip_principal_stamp(dict(meta or {}))
         sanitized_record = sanitize_record(
             {
-                "timestamp": record["timestamp"],
-                "event": record["event"],
-                "message": record["message"],
-                "meta": record["meta"],
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "event": event_type,
+                "message": message,
+                "meta": caller_meta,
             },
         )
         # The stamp is authoritative attribution, not caller payload:
-        # sanitizer truncation of a heavy meta must not drop it.
+        # add it only after sanitization, so truncation of a heavy
+        # meta neither drops it nor copies it into meta.preview.
         sanitized_meta = sanitized_record.get("meta")
         if isinstance(sanitized_meta, dict) and (
             self.principal_id is not None or self.instance_id is not None
@@ -154,11 +150,16 @@ class Tracer:
                 and (meta or {}).get("agent_instance_id") != self.instance_id
             ):
                 continue
+            # Filtering above used the stamp; the returned record
+            # never carries it, including inside a legacy
+            # meta.preview written before the stamp moved after
+            # sanitization.
+            public_meta = strip_principal_stamp(meta or {})
             record: TraceRecord = {
                 "timestamp": str(data.get("timestamp")),
                 "event": str(data.get("event")),
                 "message": str(data.get("message")),
-                "meta": meta or {},
+                "meta": public_meta if isinstance(public_meta, dict) else {},
             }
             records.append(record)
         if bad_lines:

@@ -449,3 +449,173 @@ def test_instance_stamp_separates_parallel_same_principal_chats(tmp_path) -> Non
     )
     record = json.loads(forged_log.read_text().splitlines()[0])
     assert record["meta"]["agent_instance_id"] == "inst-a"
+
+
+def _heavy_meta() -> dict[str, str]:
+    # Caller stamp keys first: with the stamp present at sanitize
+    # time, truncation preview would start with the stamp pair.
+    # Each field stays under the per-field preview limit, so the
+    # record only exceeds the 4096-byte record limit as a whole and
+    # meta/args collapse into a preview summary.
+    heavy = {"principal_id": "bob", "agent_instance_id": "inst-b"}
+    heavy.update({f"field_{index}": "x" * 200 for index in range(30)})
+    return heavy
+
+
+def test_heavy_tracer_record_stamp_not_in_preview(tmp_path) -> None:
+    trace_log = tmp_path / "trace.log"
+    Tracer(path=trace_log, principal_id="alice", instance_id="inst-a").log(
+        "user_input", "hi", _heavy_meta()
+    )
+    record = json.loads(trace_log.read_text().splitlines()[0])
+    # Stamp survives as top-level meta attribution...
+    assert record["meta"]["principal_id"] == "alice"
+    assert record["meta"]["agent_instance_id"] == "inst-a"
+    # ...but the truncation preview was built from stamp-free meta.
+    preview = record["meta"]["preview"]
+    assert "principal_id" not in preview
+    assert "agent_instance_id" not in preview
+    assert "alice" not in preview
+    assert "inst-a" not in preview
+    assert "bob" not in preview
+    # And read_recent returns no stamp anywhere.
+    recent = Tracer(path=trace_log, principal_id="alice", instance_id="inst-a").read_recent()
+    assert len(recent) == 1
+    serialized = json.dumps(recent)
+    assert "principal_id" not in serialized
+    assert "agent_instance_id" not in serialized
+    assert "alice" not in serialized
+    assert "inst-a" not in serialized
+
+
+def test_heavy_tool_call_record_stamp_not_in_preview(tmp_path) -> None:
+    tool_log = tmp_path / "tool_calls.log"
+    ToolCallLogger(path=tool_log, principal_id="alice", instance_id="inst-a").log(
+        "fs", ok=True, meta=_heavy_meta(), args=_heavy_meta()
+    )
+    record = json.loads(tool_log.read_text().splitlines()[0])
+    assert record["meta"]["principal_id"] == "alice"
+    assert record["meta"]["agent_instance_id"] == "inst-a"
+    for preview in (record["meta"]["preview"], record["args"]["preview"]):
+        assert "principal_id" not in preview
+        assert "agent_instance_id" not in preview
+        assert "alice" not in preview
+        assert "inst-a" not in preview
+        assert "bob" not in preview
+    calls = ToolCallLogger(path=tool_log, principal_id="alice", instance_id="inst-a").read_recent()
+    assert len(calls) == 1
+    serialized = json.dumps({"meta": calls[0].meta, "args": calls[0].args})
+    assert "principal_id" not in serialized
+    assert "agent_instance_id" not in serialized
+    assert "alice" not in serialized
+    assert "inst-a" not in serialized
+
+
+def test_unbound_caller_stamp_keys_are_not_recorded(tmp_path) -> None:
+    # Stamp keys are reserved: an unbound writer must not record a
+    # caller-supplied attribution that readers would trust.
+    trace_log = tmp_path / "trace.log"
+    Tracer(path=trace_log).log("user_input", "hi", {"principal_id": "bob"})
+    record = json.loads(trace_log.read_text().splitlines()[0])
+    assert "principal_id" not in record["meta"]
+
+    tool_log = tmp_path / "tool_calls.log"
+    ToolCallLogger(path=tool_log).log("fs", ok=True, meta={"principal_id": "bob"})
+    tool_record = json.loads(tool_log.read_text().splitlines()[0])
+    assert "principal_id" not in (tool_record["meta"] or {})
+
+
+def test_legacy_preview_with_stamp_is_never_returned(tmp_path) -> None:
+    # Records written before the stamp moved after sanitization:
+    # meta.preview embeds the stamp pair as text (complete pair and
+    # a pair cut mid-value at the preview boundary), args.preview
+    # likewise. No issuance path may return it: trace serialization,
+    # tool-calls (also the ui_chat file-merge path), read_recent.
+    from server.http.common.session_transfer import _serialize_trace_events
+    from server.http.common.trace_views import _tool_calls_for_trace_id
+
+    legacy_meta = {
+        "preview": (
+            '{"principal_id": "alice", "agent_instance_id": "inst-a", "blob": "xxxx…[truncated]'
+        ),
+        "bytes_count": 5000,
+        "sha256": "0" * 64,
+        "principal_id": "alice",
+        "agent_instance_id": "inst-a",
+    }
+    cut_meta = {
+        "preview": '{"blob": "xxxx", "principal_id": "alice…[truncated]',
+        "bytes_count": 5000,
+        "sha256": "0" * 64,
+        "principal_id": "alice",
+        "agent_instance_id": "inst-a",
+    }
+    trace_log = tmp_path / "trace.log"
+    trace_records = [
+        {
+            "timestamp": "2026-01-01 00:00:00",
+            "event": "user_input",
+            "message": "legacy input",
+            "meta": legacy_meta,
+        },
+        {
+            "timestamp": "2026-01-01 00:00:05",
+            "event": "note",
+            "message": "legacy note",
+            "meta": cut_meta,
+        },
+        {
+            "timestamp": "2026-01-01 00:00:10",
+            "event": "interaction_logged",
+            "message": "legacy done",
+            "meta": {**legacy_meta, "interaction_id": "legacy-heavy"},
+        },
+    ]
+    trace_log.write_text("\n".join(json.dumps(r) for r in trace_records) + "\n")
+    tool_log = tmp_path / "tool_calls.log"
+    tool_records = [
+        {
+            "timestamp": "2026-01-01 00:00:05",
+            "tool": "workspace_write",
+            "ok": True,
+            "error": None,
+            "meta": legacy_meta,
+            "args": {
+                "preview": '{"principal_id": "alice", "path": "a.py"…[truncated]',
+                "bytes_count": 5000,
+                "sha256": "0" * 64,
+            },
+        }
+    ]
+    tool_log.write_text("\n".join(json.dumps(r) for r in tool_records) + "\n")
+
+    def assert_stamp_free(payload: object) -> None:
+        serialized = json.dumps(payload)
+        assert "principal_id" not in serialized
+        assert "agent_instance_id" not in serialized
+        assert "alice" not in serialized
+        assert "inst-a" not in serialized
+
+    assert_stamp_free(_serialize_trace_events(trace_records))  # type: ignore[arg-type]
+    tool_calls = _tool_calls_for_trace_id(
+        "legacy-heavy",
+        trace_log=trace_log,
+        tool_calls_log=tool_log,
+        principal_id="alice",
+        instance_id="inst-a",
+    )
+    assert tool_calls is not None and len(tool_calls) == 1
+    assert_stamp_free(tool_calls)
+    # Admin lane (no principal filter) strips the stamp too.
+    admin_calls = _tool_calls_for_trace_id(
+        "legacy-heavy", trace_log=trace_log, tool_calls_log=tool_log
+    )
+    assert admin_calls is not None and len(admin_calls) == 1
+    assert_stamp_free(admin_calls)
+
+    recent = Tracer(path=trace_log, principal_id="alice").read_recent()
+    assert len(recent) == 3
+    assert_stamp_free(recent)
+    calls = ToolCallLogger(path=tool_log, principal_id="alice").read_recent()
+    assert len(calls) == 1
+    assert_stamp_free({"meta": calls[0].meta, "args": calls[0].args})

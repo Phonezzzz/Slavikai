@@ -325,7 +325,7 @@ prune'ится per-principal под общим бюджетом экземпля
 сессия отклоняется явно, чужие не вытесняются, вместимость import проверяется до
 replace; trace/tool-call логи штампуются principal'ом при записи
 (`Tracer`/`ToolCallLogger` привязаны к `user_id` агента, штамп перезаписывает
-caller meta и не отдаётся читателю), поэтому automation trace diagnostics
+caller meta, добавляется после sanitize и не отдаётся читателю, включая preview усечённых тяжёлых и legacy записей), поэтому automation trace diagnostics
 (`/slavik/trace`, `/slavik/tool-calls`, `/slavik/feedback`) допускают владельца
 трейса по attribution штампа `interaction_logged`, владельца сессии либо admin
 Bearer — свой `/v1` трейс читается своим токеном без hub-сообщений; non-admin

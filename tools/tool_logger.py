@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Final
 
 from shared.models import JSONValue, ToolCallRecord
-from shared.sanitize import safe_json_loads, sanitize_record
+from shared.sanitize import safe_json_loads, sanitize_record, strip_principal_stamp
 
 DEFAULT_LOG_PATH = Path("logs/tool_calls.log")
 MAX_TOOL_LOG_BYTES: Final[int] = 2_000_000
@@ -76,30 +76,40 @@ class ToolCallLogger:
         meta: dict[str, JSONValue] | None = None,
         args: dict[str, JSONValue] | None = None,
     ) -> None:
-        stamped_meta: dict[str, JSONValue] | None = dict(meta) if meta else None
-        if self.principal_id is not None:
-            stamped_meta = {**(stamped_meta or {}), "principal_id": self.principal_id}
-        if self.instance_id is not None:
-            stamped_meta = {**(stamped_meta or {}), "agent_instance_id": self.instance_id}
+        # Sanitize meta/args WITHOUT the stamp (and without any
+        # caller-supplied stamp keys): heavy meta/args are truncated
+        # into preview text, and a stamp present at sanitize time
+        # would be embedded in that preview, where readers stripping
+        # only the top-level stamp would still return it. The stamp
+        # is added to meta only after sanitization.
+        caller_meta = strip_principal_stamp(dict(meta)) if meta else None
+        caller_args = strip_principal_stamp(dict(args)) if args else args
         record = ToolCallRecord(
             timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
             tool=tool,
             ok=ok,
             error=error,
-            meta=stamped_meta,
-            args=args,
+            meta=caller_meta if isinstance(caller_meta, dict) else None,
+            args=caller_args if isinstance(caller_args, dict) else args,
         )
         payload = sanitize_record(record.__dict__)
-        payload_meta = payload.get("meta")
-        if isinstance(payload_meta, dict) and (
-            self.principal_id is not None or self.instance_id is not None
-        ):
-            restamped = dict(payload_meta)
-            if self.principal_id is not None:
-                restamped["principal_id"] = self.principal_id
-            if self.instance_id is not None:
-                restamped["agent_instance_id"] = self.instance_id
-            payload["meta"] = restamped
+        if self.principal_id is not None or self.instance_id is not None:
+            payload_meta = payload.get("meta")
+            # payload_meta is None only when caller meta was None on a
+            # normal record; a whole-record truncation summary has no
+            # timestamp/meta and stays ownerless (readers skip it).
+            if isinstance(payload_meta, dict):
+                restamped: dict[str, JSONValue] | None = dict(payload_meta)
+            elif "timestamp" in payload:
+                restamped = {}
+            else:
+                restamped = None
+            if restamped is not None:
+                if self.principal_id is not None:
+                    restamped["principal_id"] = self.principal_id
+                if self.instance_id is not None:
+                    restamped["agent_instance_id"] = self.instance_id
+                payload["meta"] = restamped
         with _WRITE_LOCK:
             self._rotate_log_if_needed()
             with self.path.open("a", encoding="utf-8") as handle:
@@ -130,14 +140,21 @@ class ToolCallLogger:
                 or meta_raw.get("agent_instance_id") != self.instance_id
             ):
                 continue
+            # Filtering above used the stamp; returned records never
+            # carry it, including inside a legacy meta/args preview
+            # written before the stamp moved after sanitization.
+            raw_meta = data.get("meta")
+            raw_args = data.get("args")
+            stripped_meta = strip_principal_stamp(raw_meta) if isinstance(raw_meta, dict) else None
+            stripped_args = strip_principal_stamp(raw_args) if isinstance(raw_args, dict) else None
             records.append(
                 ToolCallRecord(
                     timestamp=str(data.get("timestamp")),
                     tool=str(data.get("tool")),
                     ok=bool(data.get("ok")),
                     error=data.get("error"),
-                    meta=data.get("meta"),
-                    args=data.get("args"),
+                    meta=dict(stripped_meta) if isinstance(stripped_meta, dict) else raw_meta,
+                    args=dict(stripped_args) if isinstance(stripped_args, dict) else raw_args,
                 ),
             )
         if bad_lines:

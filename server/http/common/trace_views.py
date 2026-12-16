@@ -8,7 +8,7 @@ from core.tracer import TRACE_LOG as _TRACE_LOG
 from core.tracer import TraceRecord
 from server.http.common.workflow_state import normalize_json_value
 from shared.models import JSONValue
-from shared.sanitize import safe_json_loads
+from shared.sanitize import safe_json_loads, strip_principal_stamp
 from tools.tool_logger import DEFAULT_LOG_PATH as _TOOL_CALLS_LOG
 
 TRACE_LOG: Path = _TRACE_LOG
@@ -226,18 +226,17 @@ def _filter_tool_calls(
                 continue
             if instance_id is not None and meta.get("agent_instance_id") != instance_id:
                 continue
+            # The stamp is never returned, including inside a legacy
+            # meta/args truncation preview that embeds it as text.
+            raw_args = data.get("args")
             results.append(
                 {
                     "timestamp": ts_raw,
                     "tool": str(data.get("tool") or ""),
                     "ok": bool(data.get("ok")),
                     "error": data.get("error"),
-                    "args": (data.get("args") if isinstance(data.get("args"), dict) else {}),
-                    "meta": {
-                        k: v
-                        for k, v in meta.items()
-                        if k not in {"principal_id", "agent_instance_id"}
-                    },
+                    "args": strip_principal_stamp(raw_args) if isinstance(raw_args, dict) else {},
+                    "meta": strip_principal_stamp(meta),
                 }
             )
     return results

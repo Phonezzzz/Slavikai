@@ -23,6 +23,28 @@ PAYLOAD_KEYS = {"content", "patch", "base64", "audio", "bytes"}
 SENSITIVE_PAYLOAD_KEYS = {"text", "value", "body"}
 MAX_FIELD_PREVIEW = 256
 MAX_RECORD_BYTES = 4096
+# Principal/instance attribution stamps (core.tracer / tools.tool_logger).
+# The stamp lives in record meta as server-side attribution and must
+# never be returned to readers -- including inside a sanitizer
+# truncation preview of an already-written (legacy) record, where the
+# stamp was part of meta before sanitize_record ran.
+PRINCIPAL_STAMP_KEYS = frozenset({"principal_id", "agent_instance_id"})
+_STAMP_PAIR = (
+    r'"(?:principal_id|agent_instance_id)"\s*:\s*'
+    r'(?:"(?:[^"\\]|\\.)*"|[^,}\]\s]+)'
+)
+_STAMP_PAIR_TRAILING_SEP_RE = re.compile(_STAMP_PAIR + r",\s*")
+_STAMP_PAIR_LEADING_SEP_RE = re.compile(r",\s*" + _STAMP_PAIR)
+_STAMP_PAIR_RE = re.compile(_STAMP_PAIR)
+# A stamp pair cut by the preview boundary: unterminated value (or no
+# value yet) at the very end, optionally followed by the truncation
+# marker _truncate_payload appends.
+_STAMP_TRUNCATED_TAIL_RE = re.compile(
+    r',?\s*"(?:principal_id|agent_instance_id)"'
+    r'(?:\s*:\s*"(?:[^"\\]|\\.)*)?'
+    r"(…\[truncated\])?$",
+    re.DOTALL,
+)
 SENSITIVE_COMMAND_FLAGS = {
     "--api-key",
     "--api_key",
@@ -270,6 +292,70 @@ def sanitize_record(
         return sanitized
 
     return _truncate_payload(sanitized)
+
+
+def _scrub_stamp_from_preview(preview: str, stamp_values: set[str]) -> str:
+    """Remove stamp pairs from a truncation preview of a JSON payload.
+
+    Legacy records can carry ``"principal_id": "..."`` inside
+    ``meta.preview`` (the stamp entered meta before sanitization).
+    The preview is truncated JSON text, so pairs are removed textually:
+    complete pairs with their separator, a pair cut mid-value at the
+    preview boundary, and any remaining bare stamp value.
+    """
+
+    def _tail_replacement(match: re.Match[str]) -> str:
+        return match.group(1) or ""
+
+    scrubbed = _STAMP_TRUNCATED_TAIL_RE.sub(_tail_replacement, preview)
+    scrubbed = _STAMP_PAIR_TRAILING_SEP_RE.sub("", scrubbed)
+    scrubbed = _STAMP_PAIR_LEADING_SEP_RE.sub("", scrubbed)
+    scrubbed = _STAMP_PAIR_RE.sub("", scrubbed)
+    for value in stamp_values:
+        if value:
+            scrubbed = scrubbed.replace(value, "[redacted]")
+    return scrubbed
+
+
+def strip_principal_stamp(value: JSONValue) -> JSONValue:
+    """Reader-facing copy of a trace/tool-call payload without the stamp.
+
+    Drops ``principal_id``/``agent_instance_id`` keys at any depth and
+    scrubs stamp pairs out of sanitizer truncation previews, so a
+    legacy record whose ``meta.preview`` embeds the stamp never returns
+    it. Also used on the write path to keep caller-supplied stamp keys
+    out of the sanitizer input entirely. The input is not mutated.
+    """
+    stamp_values: set[str] = set()
+
+    def collect(item: JSONValue) -> None:
+        if isinstance(item, dict):
+            for key, nested in item.items():
+                if key in PRINCIPAL_STAMP_KEYS and isinstance(nested, str):
+                    stamp_values.add(nested)
+                collect(nested)
+        elif isinstance(item, list):
+            for nested in item:
+                collect(nested)
+
+    collect(value)
+
+    def clean(item: JSONValue) -> JSONValue:
+        if isinstance(item, dict):
+            cleaned: dict[str, JSONValue] = {}
+            for key, nested in item.items():
+                if key in PRINCIPAL_STAMP_KEYS:
+                    continue
+                if key == "preview" and isinstance(nested, str):
+                    cleaned[key] = _scrub_stamp_from_preview(nested, stamp_values)
+                else:
+                    cleaned[key] = clean(nested)
+            return cleaned
+        if isinstance(item, list):
+            return [clean(nested) for nested in item]
+        return item
+
+    return clean(value)
 
 
 def safe_json_loads(raw: str) -> object | None:
