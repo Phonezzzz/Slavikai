@@ -3,7 +3,8 @@
 First slice of ``docs/refinement/e03-t11-daemon-fs-boundary-design.md``
 §9.1: the worker (today's daemon minus spawn surfaces) can apply a
 narrow Landlock ruleset to itself plus a seccomp ban on new
-``connect`` calls. Confinement is opt-in only
+outbound socket calls (connect/sendto/sendmsg) and path-based
+metadata syscalls Landlock does not restrict. Confinement is opt-in only
 (``SLAVIK_HOST_BRIDGE_CONFINEMENT=enforced``); the default path is
 unchanged, and enabling it while process profiles or a desktop
 section are configured refuses startup typed until the broker slice
@@ -24,7 +25,7 @@ common boundary would need (§3):
 
 Nothing else: no execute right anywhere, no session sockets (Landlock
 ABI 8 cannot restrict pathname AF_UNIX connect — that surface is
-closed by the seccomp ``connect`` ban, not by grants), no ``/proc``
+closed by the seccomp connect/sendto/sendmsg ban, not by grants), no ``/proc``
 write, no cgroup access, no config file, no code tree. Config
 ``write_excluded`` prefixes are not subtracted from the matrix:
 Landlock rules only union, they cannot carve a hole inside a granted
@@ -47,6 +48,7 @@ error, never a silent off.
 from __future__ import annotations
 
 import ctypes
+import ctypes.util
 import errno
 import os
 import stat as stat_mod
@@ -120,10 +122,17 @@ _FILE_ACCESS: Final[frozenset[str]] = frozenset(
 )
 
 _READ_ONLY: Final[frozenset[str]] = frozenset({"read_file", "read_dir"})
-# Worker read/write: no execute, no node creation (char/sock/fifo/
-# block/symlink). The fs API creates regular files and directories,
-# renames/links (refer) and truncates; it never creates symlinks or
-# device nodes, so those rights are not granted even inside roots.
+# Worker read/write: no execute. The fs API creates regular files
+# and directories, renames/links (refer) and truncates; it never
+# creates symlinks or device nodes. The make_* node rights are
+# granted anyway because Landlock also requires the matching
+# MAKE_* right on the destination directory to *rename* an existing
+# symlink/fifo/socket/device inside a grant (Codex review, PR #413)
+# — without them host.fs.move/delete of an existing symlink in an
+# rw root fails EACCES under confinement. Creation stays bounded:
+# a symlink created inside a grant still cannot be followed outside
+# it (access is checked on the target), and char/block creation
+# additionally requires CAP_MKNOD, which the worker does not hold.
 _READ_WRITE: Final[frozenset[str]] = frozenset(
     {
         "read_file",
@@ -133,6 +142,11 @@ _READ_WRITE: Final[frozenset[str]] = frozenset(
         "remove_file",
         "make_dir",
         "make_reg",
+        "make_char",
+        "make_sock",
+        "make_fifo",
+        "make_block",
+        "make_sym",
         "refer",
         "truncate",
     }
@@ -155,10 +169,13 @@ def _proc_grant_paths() -> tuple[Path, ...]:
 _SCMP_ACT_ALLOW: Final[int] = 0x7FFF0000
 _SCMP_ACT_ERRNO: Final[int] = 0x00050000
 
-_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+# CDLL(None) resolves symbols from the already-loaded process image
+# (the interpreter is linked against the system libc), so no
+# glibc-specific soname is hardcoded (musl portability).
+_libc = ctypes.CDLL(None, use_errno=True)
 
-# Typed prototypes for the variadic libc entry points. A bare
-# an untyped syscall call has no argtypes, so ctypes passes Python ints
+# Typed prototypes for the variadic libc entry points. An untyped
+# syscall call has no argtypes, so ctypes passes Python ints
 # as 32-bit C ints and pointer/size arguments can truncate on 64-bit
 # (undefined behaviour; Gemini review on PR #413). Each signature gets
 # its own CFUNCTYPE cast of the same symbol so argtypes/restype are
@@ -499,17 +516,69 @@ def _apply_landlock(grants: tuple[Grant, ...], abi: int) -> None:
         os.close(ruleset)
 
 
-def _load_connect_seccomp() -> bool:
-    """Ban new ``connect`` calls via libseccomp; False when unavailable.
+# Syscalls the confined worker must never make (seccomp, EPERM):
+#
+# - ``connect``/``sendto``/``sendmsg``/``sendmmsg``: Landlock ABI 8
+#   cannot restrict pathname AF_UNIX access, so without this ban a
+#   confined worker could still reach the owner's session sockets
+#   (bus/Wayland/at-spi) — by connect, or by an addressed datagram
+#   sendto/sendmsg that never connects (Codex review, PR #413).
+#   Serving the already-accepted bridge connection uses send/recv
+#   and accept on the pre-bound listener, none of which is banned.
+# - Path-based metadata families (chmod/chown/setxattr/utimensat and
+#   their *at/l* variants): Landlock does not restrict them at all,
+#   so path variants would let a compromised worker chmod the
+#   config or ACL files outside the grant matrix. The fd-based
+#   forms (fchmod/fchown/fsetxattr/fremovexattr) stay allowed: an
+#   fd can only name a file Landlock already let the worker open,
+#   and the fs service needs fchmod for mode-preserving copies and
+#   trash tightening inside grants.
+# - ``io_uring_*`` would bypass the seccomp bans above entirely;
+#   ``ptrace``/``process_vm_*`` reach other processes directly.
+#   The worker legitimately uses none of them.
+_DENIED_SYSCALLS: Final[tuple[str, ...]] = (
+    "connect",
+    "sendto",
+    "sendmsg",
+    "sendmmsg",
+    "chmod",
+    "fchmodat",
+    "fchmodat2",
+    "chown",
+    "lchown",
+    "fchownat",
+    "setxattr",
+    "lsetxattr",
+    "setxattrat",
+    "removexattr",
+    "lremovexattr",
+    "removexattrat",
+    "utime",
+    "utimes",
+    "futimesat",
+    "utimensat",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+    "ptrace",
+    "process_vm_readv",
+    "process_vm_writev",
+)
+# Names libseccomp must resolve; an unresolved required name means
+# the filter cannot prove the ban, so loading fails closed. Newer
+# names (fchmodat2, setxattrat, ...) may be unknown to an older
+# libseccomp and are skipped, mirroring spawn_helper.
+_REQUIRED_DENIED: Final[frozenset[str]] = frozenset({"connect", "sendto", "sendmsg"})
 
-    Landlock ABI 8 cannot restrict pathname AF_UNIX connect, so
-    without this filter a confined worker could still reach the
-    owner's session sockets (bus/Wayland/at-spi). ``accept`` on the
-    already-bound listen socket is unaffected. The filter is
-    inherited by threads created afterwards and cannot be removed.
+
+def _load_worker_seccomp() -> bool:
+    """Load the worker seccomp ban; False when unavailable.
+
+    The filter is inherited by threads created afterwards and
+    cannot be removed.
     """
     try:
-        lib = ctypes.CDLL("libseccomp.so.2", use_errno=True)
+        lib = ctypes.CDLL(ctypes.util.find_library("seccomp") or "libseccomp.so.2", use_errno=True)
     except OSError:
         return False
     lib.seccomp_init.restype = ctypes.c_void_p
@@ -531,11 +600,14 @@ def _load_connect_seccomp() -> bool:
     if not ctx:
         return False
     try:
-        number = lib.seccomp_syscall_resolve_name(b"connect")
-        if number < 0:
-            return False
-        if lib.seccomp_rule_add(ctx, _SCMP_ACT_ERRNO | errno.EPERM, number, 0) != 0:
-            return False
+        for name in _DENIED_SYSCALLS:
+            number = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
+            if number < 0:
+                if name in _REQUIRED_DENIED:
+                    return False
+                continue
+            if lib.seccomp_rule_add(ctx, _SCMP_ACT_ERRNO | errno.EPERM, number, 0) != 0:
+                return False
         return bool(lib.seccomp_load(ctx) == 0)
     finally:
         lib.seccomp_release(ctx)
@@ -633,11 +705,12 @@ def apply_worker_confinement(
         )
     grants = build_grant_matrix(registry, socket_dir=socket_dir)
     _prepare_grant_dirs(registry, grants)
-    if not _load_connect_seccomp():
+    if not _load_worker_seccomp():
         raise ConfinementError(
-            "worker confinement requested but the seccomp connect ban "
-            "could not be loaded (libseccomp unavailable); refusing to "
-            "start with session sockets reachable"
+            "worker confinement requested but the seccomp ban "
+            "(connect/sendto/sendmsg/metadata) could not be loaded "
+            "(libseccomp unavailable); refusing to start with session "
+            "sockets reachable"
         )
     _apply_landlock(grants, abi)
     _self_probe(registry, grants)

@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import uuid
 from collections.abc import Collection, Iterable, Mapping
@@ -360,6 +361,11 @@ class BrokerHandleRegistry:
 
     _handles: dict[str, BrokerHandle] = field(default_factory=dict)
     _generations: dict[tuple[str, str | None, str | None], int] = field(default_factory=dict)
+    # The broker serves requests from multiple threads; the
+    # conflict check + generation increment in register and the
+    # stopped-flag transition in stop are check-then-act sequences
+    # that must be atomic (Gemini review, PR #413).
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def register(
         self,
@@ -369,6 +375,24 @@ class BrokerHandleRegistry:
         run_id: str | None = None,
         unit_name: str | None = None,
         now: float | None = None,
+    ) -> BrokerHandle:
+        with self._lock:
+            return self._register_locked(
+                kind,
+                principal_id=principal_id,
+                run_id=run_id,
+                unit_name=unit_name,
+                now=now,
+            )
+
+    def _register_locked(
+        self,
+        kind: HandleKind,
+        *,
+        principal_id: str | None,
+        run_id: str | None,
+        unit_name: str | None,
+        now: float | None,
     ) -> BrokerHandle:
         if principal_id is not None or run_id is not None:
             for handle in self._handles.values():
@@ -399,6 +423,10 @@ class BrokerHandleRegistry:
         return handle
 
     def stop(self, handle_id: str, generation: int) -> StopOutcome:
+        with self._lock:
+            return self._stop_locked(handle_id, generation)
+
+    def _stop_locked(self, handle_id: str, generation: int) -> StopOutcome:
         handle = self._handles.get(handle_id)
         if handle is None:
             raise BrokerError("unknown_handle", f"unknown broker handle: {handle_id!r:.64}")
@@ -418,7 +446,10 @@ class BrokerHandleRegistry:
 
     def live_handles(self) -> tuple[dict[str, object], ...]:
         """Wire description of every not-yet-stopped handle."""
-        return tuple(handle.describe() for handle in self._handles.values() if not handle.stopped)
+        with self._lock:
+            return tuple(
+                handle.describe() for handle in self._handles.values() if not handle.stopped
+            )
 
 
 def reconcile_live_handles(

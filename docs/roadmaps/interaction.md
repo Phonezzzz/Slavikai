@@ -117,7 +117,8 @@ non-regular lock и чужой UID отказываются typed `BridgeConfigE
 2026-12-16 принял вариант 2 design-а границы FS-изоляции (§8 дефолты по
 рекомендациям design-а); первый шаг §9.1 реализован — worker confinement
 (Landlock-матрица roots/socket-dir/home-trash/proc-read без exec и session
-surface, seccomp-запрет новых `connect`, self-probe, аудит одного потока,
+surface, seccomp-запрет новых `connect`/`sendto`/`sendmsg` и path-based
+metadata syscalls, self-probe, аудит одного потока,
 fail-closed) как явный opt-in `SLAVIK_HOST_BRIDGE_CONFINEMENT=enforced`,
 fd-walk предков root через `O_PATH`, закрытый broker-протокол §5.2 как
 проверяемый контракт (enum capabilities, generation binding, live_handles

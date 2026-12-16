@@ -10,7 +10,8 @@ fail-closed при недоступном Landlock и явный opt-out; trash-
 зона CUL не блокер варианта 2, live-измерение только со свежим согласием;
 `cgroup.kill` у broker-а с namespace-префиксом). Первый шаг §9.1 реализован:
 worker confinement (Landlock-матрица roots/socket-dir/home-trash/proc-read,
-seccomp-запрет новых `connect`, self-probe, аудит одного потока) как явный
+seccomp-запрет новых `connect`/`sendto`/`sendmsg` и path-based metadata
+syscalls, self-probe, аудит одного потока) как явный
 opt-in и закрытый broker-протокол как проверяемый контракт без broker-процесса.
 Confinement по умолчанию не включён, spawn при включённом confinement
 отказывается typed до broker-среза §9.2, claim остаётся `partial`, T11

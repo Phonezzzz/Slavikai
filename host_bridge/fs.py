@@ -298,7 +298,18 @@ def _ensure_private_trash_dir(path: Path) -> None:
     if not stat_mod.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise FsError("trash_unavailable", "trash directory is not owned by the user")
     if stat_mod.S_IMODE(st.st_mode) & 0o077:
-        os.chmod(path, 0o700)
+        # fd-based tightening: no path chmod (the confined worker's
+        # seccomp bans path-based metadata syscalls; an fd can only
+        # name what Landlock already let it open), and no symlink
+        # race between the lstat above and the chmod.
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fst = os.fstat(fd)
+            if not stat_mod.S_ISDIR(fst.st_mode) or fst.st_uid != os.getuid():
+                raise FsError("trash_unavailable", "trash directory is not owned by the user")
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
 
 
 def _write_all(fd: int, data: bytes) -> None:

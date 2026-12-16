@@ -55,6 +55,7 @@ signal (``systemd-run`` propagates exit codes but not signals).
 from __future__ import annotations
 
 import ctypes
+import ctypes.util
 import errno
 import hashlib
 import json
@@ -269,10 +270,13 @@ _READ_CHUNK = 64 * 1024
 _HANDSHAKE_TIMEOUT_S = 10.0
 _SPAWN_FAILED_EXIT = 127
 
-_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+# CDLL(None) resolves symbols from the already-loaded process image
+# (the interpreter is linked against the system libc), so no
+# glibc-specific soname is hardcoded (musl portability).
+_libc = ctypes.CDLL(None, use_errno=True)
 
-# Typed prototypes for the variadic libc entry points. A bare
-# an untyped syscall call has no argtypes, so ctypes passes Python ints
+# Typed prototypes for the variadic libc entry points. An untyped
+# syscall call has no argtypes, so ctypes passes Python ints
 # as 32-bit C ints and pointer/size arguments can truncate on 64-bit
 # (undefined behaviour; Gemini review on PR #413). Each signature gets
 # its own CFUNCTYPE cast of the same symbol so argtypes/restype are
@@ -389,7 +393,7 @@ def _read_cgroup() -> str:
 def _load_seccomp() -> object:
     """Build the socket-ban filter with libseccomp; None if unavailable."""
     try:
-        lib = ctypes.CDLL("libseccomp.so.2", use_errno=True)
+        lib = ctypes.CDLL(ctypes.util.find_library("seccomp") or "libseccomp.so.2", use_errno=True)
     except OSError:
         return None
     lib.seccomp_init.restype = ctypes.c_void_p

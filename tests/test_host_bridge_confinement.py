@@ -92,6 +92,14 @@ def test_grant_matrix_is_exactly_the_worker_surface(tmp_path: Path) -> None:
             "remove_file",
             "make_dir",
             "make_reg",
+            # make_* node rights: Landlock requires the matching
+            # MAKE_* right to rename an existing symlink/fifo/socket
+            # inside the grant (move/delete must keep working).
+            "make_char",
+            "make_sock",
+            "make_fifo",
+            "make_block",
+            "make_sym",
             "refer",
             "truncate",
         }
@@ -103,20 +111,16 @@ def test_grant_matrix_is_exactly_the_worker_surface(tmp_path: Path) -> None:
     for grant in by_kind["proc"]:
         assert grant.access == frozenset({"read_file"})
 
-    # Nothing beyond §5.1 anywhere in the matrix: no exec, no node
-    # creation, no session-socket or cgroup surface, no config/home.
-    forbidden = {
-        "execute",
-        "make_char",
-        "make_sock",
-        "make_fifo",
-        "make_block",
-        "make_sym",
-        "ioctl_dev",
-        "resolve_unix",
-    }
+    # Nothing beyond §5.1 anywhere in the matrix: no exec, no
+    # session-socket or cgroup surface, no config/home. (make_*
+    # node rights on rw grants are rename-of-existing rights, see
+    # _READ_WRITE; ro/proc grants must not carry them.)
+    forbidden = {"execute", "ioctl_dev", "resolve_unix"}
+    node_rights = {"make_char", "make_sock", "make_fifo", "make_block", "make_sym"}
     for grant in grants:
         assert not (grant.access & forbidden), grant
+        if grant.kind == "proc" or grant.access == frozenset({"read_file", "read_dir"}):
+            assert not (grant.access & node_rights), grant
         assert grant.path != registry.home
         assert grant.path != registry.config_path
         assert ".ssh" not in grant.path.parts
@@ -185,8 +189,8 @@ def test_unavailable_seccomp_is_fail_closed(
 
     monkeypatch.setattr(confinement, "audit_single_thread", lambda: None)
     monkeypatch.setattr(confinement, "landlock_abi", lambda: 8)
-    monkeypatch.setattr(confinement, "_load_connect_seccomp", lambda: False)
-    with pytest.raises(ConfinementError, match="seccomp connect ban"):
+    monkeypatch.setattr(confinement, "_load_worker_seccomp", lambda: False)
+    with pytest.raises(ConfinementError, match="seccomp ban"):
         apply_worker_confinement(_registry(tmp_path))
 
 
@@ -468,6 +472,33 @@ def test_broker_handle_generation_binding_and_idempotent_stop() -> None:
     assert excinfo.value.code == "unknown_handle"
 
 
+def test_broker_registry_concurrent_register_conflict_is_atomic() -> None:
+    # Parallel register for one binding: exactly one wins, the rest
+    # get the typed conflict (check-then-act under the registry lock).
+    import threading
+
+    registry = BrokerHandleRegistry()
+    outcomes: list[str] = []
+    barrier = threading.Barrier(8)
+
+    def _register() -> None:
+        barrier.wait(timeout=5.0)
+        try:
+            registry.register(HandleKind.CUL, principal_id="owner", run_id="run-1")
+            outcomes.append("ok")
+        except BrokerError as exc:
+            outcomes.append(exc.code)
+
+    threads = [threading.Thread(target=_register) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert outcomes.count("ok") == 1
+    assert outcomes.count("handle_conflict") == 7
+    assert len(registry.live_handles()) == 1
+
+
 def test_broker_live_handles_reconciliation_plan() -> None:
     registry = BrokerHandleRegistry()
     known = registry.register(HandleKind.CUL, principal_id="owner", run_id="run-1")
@@ -499,6 +530,11 @@ sock_dir = tmp / "run" / "slavikai"
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(str(tmp / "session.sock"))
 srv.listen(1)
+dgram = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+dgram.bind(str(tmp / "session-dgram.sock"))
+# Existing node types inside the rw root: rename must keep working.
+os.symlink("hello.txt", root / "link.txt")
+os.mkfifo(root / "pipe")
 
 from host_bridge.confinement import apply_worker_confinement
 from host_bridge.fs import CancelToken, HostFsService, Root, RootsRegistry
@@ -540,6 +576,33 @@ def _connect():
         conn.close()
 
 attempt("connect", _connect)
+
+def _sendto():
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        conn.sendto(b"hi", str(tmp / "session-dgram.sock"))
+        return "sent"
+    finally:
+        conn.close()
+
+attempt("sendto", _sendto)
+# Path-based metadata outside the matrix is seccomp-denied even
+# though Landlock does not restrict chmod; fd-based fchmod on a
+# granted file (fs copy/trash tightening) stays allowed.
+attempt("chmod_config", lambda: os.chmod(config, 0) or "ok")
+attempt("setxattr_config", lambda: os.setxattr(config, "user.x", b"1") or "ok")
+
+def _fchmod_root():
+    fd = os.open(root / "hello.txt", os.O_RDONLY)
+    try:
+        os.fchmod(fd, 0o640)
+        return "ok"
+    finally:
+        os.close(fd)
+
+attempt("fchmod_root", _fchmod_root)
+attempt("symlink_rename", lambda: os.rename(root / "link.txt", root / "link2.txt") or "ok")
+attempt("fifo_rename", lambda: os.rename(root / "pipe", root / "pipe2") or "ok")
 attempt("exec", lambda: os.execv("/bin/true", ["/bin/true"]))
 
 # A thread created after restrict inherits the domain.
@@ -606,6 +669,12 @@ def test_real_landlock_worker_confinement_subprocess(tmp_path: Path) -> None:
     assert results["mountinfo"] is True
     assert results["socket_dir_write"] == "ok"
     assert results["connect"] == "denied"
+    assert results["sendto"] == "denied"
+    assert results["chmod_config"] == "denied"
+    assert results["setxattr_config"] == "denied"
+    assert results["fchmod_root"] == "ok"
+    assert results["symlink_rename"] == "ok"
+    assert results["fifo_rename"] == "ok"
     assert results["exec"] == "denied"
     assert results["thread_config"] == "denied"
     assert results["fs_read"] == "hello"
