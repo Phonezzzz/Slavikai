@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
@@ -164,6 +165,75 @@ def test_clean_ui_refuses_live_server_and_preserves_tracking(tmp_path: Path) -> 
         process.terminate()
         process.wait(timeout=5)
     assert (root / ".run" / "ui-server.pid").exists()
+    assert (root / "ui" / "dist" / "index.html").exists()
+
+
+def _hold_server_operation_lock(root: Path) -> int:
+    """Hold the lease the way a live server does: shared, no pid file.
+
+    A systemd-managed server writes no pid file, so pid checks alone
+    cannot see it; it holds ``.state-operation.lock`` shared for its
+    whole lifetime (``_state_operation_shared_lock``).
+    """
+    import fcntl
+
+    fd = os.open(root / state_backup.STATE_LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    return fd
+
+
+@pytest.mark.parametrize(
+    ("operation", "target"),
+    [
+        (lambda root: state_backup.clean(str(root), ".run"), "ui/dist/index.html"),
+        (lambda root: state_backup.clean_ui(str(root), ".run"), "ui/dist/index.html"),
+        (
+            lambda root: state_backup.clean_ui_dist(str(root), ".run"),
+            "ui/dist/index.html",
+        ),
+        (lambda root: state_backup.clean_venv(str(root), "venv"), "venv/bin/python"),
+    ],
+    ids=["clean", "clean-ui", "clean-ui-dist", "clean-venv"],
+)
+def test_ordinary_clean_refuses_held_server_lock_without_pid_file(
+    tmp_path: Path, operation: Callable[[Path], None], target: str
+) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    _write(root / "ui" / "dist" / "index.html", "built")
+    _write(root / ".pytest_cache" / "state", "cache")
+    _write(root / "venv" / "bin" / "python", "fake")
+    assert not list((root / ".run").glob("*.pid"))
+    fd = _hold_server_operation_lock(root)
+    try:
+        with pytest.raises(state_backup.StateBackupError, match="lease is held"):
+            operation(root)
+    finally:
+        os.close(fd)
+    # Refusal happens before any deletion: served artifacts stay.
+    assert (root / target).exists()
+    assert (root / "ui" / "dist" / "index.html").exists()
+    assert (root / ".pytest_cache" / "state").exists()
+    assert (root / "venv" / "bin" / "python").exists()
+    # Once the server stops, the same clean proceeds.
+    operation(root)
+    assert not (root / target).exists()
+
+
+def test_clean_refuses_held_task_run_lease_without_pid_file(tmp_path: Path) -> None:
+    import fcntl
+
+    root = tmp_path / "project"
+    _seed_state(root)
+    _write(root / "ui" / "dist" / "index.html", "built")
+    assert not list((root / ".run").glob("*.pid"))
+    fd = os.open(root / ".run" / "task_runs.db", os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(state_backup.StateBackupError, match="lease is held"):
+            state_backup.clean(str(root), ".run")
+    finally:
+        os.close(fd)
     assert (root / "ui" / "dist" / "index.html").exists()
 
 
@@ -374,6 +444,16 @@ def test_makefile_clean_targets_are_guarded_and_state_preserving() -> None:
     clean_block = makefile.split(".PHONY: clean\n", 1)[1].split("\n\n", 1)[0]
     assert "rm -rf" not in clean_block
     assert "state_backup.py clean" in clean_block
+    # Every ordinary clean target that deletes served artifacts goes
+    # through the state lease in state_backup.py, never a bare rm.
+    for target, command in (
+        ("ui-clean", "state_backup.py clean-ui"),
+        ("ui-dist-clean", "state_backup.py clean-ui-dist"),
+        ("clean-venv", "state_backup.py clean-venv"),
+    ):
+        block = makefile.split(f".PHONY: {target}\n", 1)[1].split("\n\n", 1)[0]
+        assert "rm -rf" not in block, target
+        assert command in block, target
 
 
 def test_backup_refuses_when_task_run_lease_is_held(tmp_path: Path) -> None:

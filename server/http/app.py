@@ -810,7 +810,7 @@ def _state_operation_shared_lock() -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError(
-                "a state operation (backup/restore/clean-runtime-state) "
+                "a state operation (backup/restore/clean/clean-runtime-state) "
                 "is running; refusing to start the server"
             ) from exc
         yield

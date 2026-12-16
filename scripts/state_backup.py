@@ -23,14 +23,19 @@ approvals, sessions and STOP state to the backup point, and manifest
 hashes detect corruption, not authenticity.
 
 Consistency contract: stop the server first (``make down-prod`` /
-``make down`` / ``systemctl stop slavikai``). Backup, restore and
-runtime-state deletion hold the same flock lease on
-``.run/task_runs.db`` as the live server, so a running server --
-including a systemd-managed one without a pid file -- refuses the
-operation. Standalone writers outside the server are not covered by
-that lease and must also be stopped. SQLite files are snapshotted
-with the SQLite backup API; the set as a whole is consistent only for
-a stopped server.
+``make down`` / ``systemctl stop slavikai``). Backup, restore,
+runtime-state deletion and the ordinary clean targets (``clean``,
+``clean-ui``, ``clean-ui-dist``, ``clean-venv``) hold the same flock
+lease as the live server for the whole deletion: the server holds
+``.state-operation.lock`` shared and ``.run/task_runs.db``
+exclusively, a state operation takes both exclusively. A running
+server -- including a systemd-managed one without a pid file, whose
+served ``ui/dist`` an ordinary clean would otherwise delete --
+therefore refuses the operation before anything is removed, and a
+server cannot start in the middle of one. Standalone writers outside
+the server are not covered by that lease and must also be stopped.
+SQLite files are snapshotted with the SQLite backup API; the set as
+a whole is consistent only for a stopped server.
 
 Restore is empty-instance only: it never overwrites an existing file,
 validates the manifest, hashes and an allowlist of state paths before
@@ -284,8 +289,12 @@ def _state_lease(root: Path, run_dir: Path, *, allow_incomplete: bool = False) -
     for its whole lifetime (``open_task_run_server``). Taking the same
     flock proves no server is writing state; pid files alone cannot
     prove that for a systemd-managed server. A dedicated operation
-    lock additionally serializes backup/restore/clean-state against
-    each other, including when task_runs.db does not exist yet.
+    lock additionally serializes state operations (backup, restore,
+    runtime-state deletion and the ordinary clean targets) against
+    each other and against server startup, including when
+    task_runs.db does not exist yet: the server holds it shared for
+    its whole lifetime, so taking it exclusively also refuses while
+    a pid-less server is serving.
     Standalone writers outside the server (for example a CLI agent
     writing memory) are not covered and must also be stopped.
     """
@@ -310,7 +319,12 @@ def _state_lease(root: Path, run_dir: Path, *, allow_incomplete: bool = False) -
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise StateBackupError("another state operation is already running") from exc
+            raise StateBackupError(
+                "server is still running or another state operation is "
+                "already running (state-operation lease is held); stop "
+                "it first (make down-prod / make down / "
+                "systemctl stop slavikai)"
+            ) from exc
         # Checked under the lock: a restore that crashed while this
         # operation waited must not be backed up as valid state.
         if not allow_incomplete:
@@ -405,28 +419,42 @@ def _clean_source_caches(root: Path) -> None:
 
 
 def clean(root_arg: str, run_dir_arg: str) -> None:
-    """Remove caches/build output and pid/log ephemera; keep all state."""
+    """Remove caches/build output and pid/log ephemera; keep all state.
+
+    Deletion runs under the state lease: ``ui/dist`` is served by the
+    live server, so a pid-less (systemd) server must refuse the clean
+    before anything is removed, exactly like backup/restore.
+    """
     root = _resolve_root(root_arg)
     run_dir = _validate_run_dir(root, run_dir_arg)
-    _assert_stopped(root, run_dir)
-    for relative in CACHE_PATHS:
-        _remove_known(root, relative)
-    for name in sorted(EPHEMERAL_RUN_FILES):
-        _remove_path(run_dir / name)
-    for name in sorted(EPHEMERAL_RUN_DIRS):
-        _remove_path(run_dir / name)
-    _clean_source_caches(root)
+    with _state_lease(root, run_dir):
+        for relative in CACHE_PATHS:
+            _remove_known(root, relative)
+        for name in sorted(EPHEMERAL_RUN_FILES):
+            _remove_path(run_dir / name)
+        for name in sorted(EPHEMERAL_RUN_DIRS):
+            _remove_path(run_dir / name)
+        _clean_source_caches(root)
     print("clean: caches/build/ephemeral pid+log removed; durable state preserved")
 
 
 def clean_ui(root_arg: str, run_dir_arg: str) -> None:
     root = _resolve_root(root_arg)
     run_dir = _validate_run_dir(root, run_dir_arg)
-    _assert_stopped(root, run_dir)
-    _remove_known(root, "ui/dist")
-    for name in ("ui-server.pid", "ui-server.log"):
-        _remove_path(run_dir / name)
+    with _state_lease(root, run_dir):
+        _remove_known(root, "ui/dist")
+        for name in ("ui-server.pid", "ui-server.log"):
+            _remove_path(run_dir / name)
     print("ui-clean: UI dist and ui pid/log removed; durable state preserved")
+
+
+def clean_ui_dist(root_arg: str, run_dir_arg: str) -> None:
+    """Remove only the served ``ui/dist``, under the same state lease."""
+    root = _resolve_root(root_arg)
+    run_dir = _validate_run_dir(root, run_dir_arg)
+    with _state_lease(root, run_dir):
+        _remove_known(root, "ui/dist")
+    print("ui-dist-clean: UI dist removed; durable state preserved")
 
 
 def clean_runtime_state(root_arg: str, confirm: str, run_dir_arg: str = ".run") -> None:
@@ -462,9 +490,9 @@ def clean_runtime_state(root_arg: str, confirm: str, run_dir_arg: str = ".run") 
     )
 
 
-def clean_venv(root_arg: str, venv_dir_arg: str) -> None:
+def clean_venv(root_arg: str, venv_dir_arg: str, run_dir_arg: str = ".run") -> None:
     root = _resolve_root(root_arg)
-    _assert_stopped(root)
+    run_dir = _validate_run_dir(root, run_dir_arg)
     raw = Path(venv_dir_arg)
     candidate = raw if raw.is_absolute() else root / raw
     if candidate.is_symlink():
@@ -474,7 +502,10 @@ def clean_venv(root_arg: str, venv_dir_arg: str) -> None:
         raise StateBackupError(
             f"refusing VENV_DIR {venv_dir_arg!r}: must be a direct venv child of the project root"
         )
-    _remove_path(resolved)
+    # The live server runs from this venv; a pid-less server must
+    # refuse the deletion under the same state lease as clean.
+    with _state_lease(root, run_dir):
+        _remove_path(resolved)
     print(f"clean-venv: removed {resolved.name}")
 
 
@@ -1437,6 +1468,10 @@ def main(argv: list[str] | None = None) -> int:
     clean_ui_parser.add_argument("--root", default=".")
     clean_ui_parser.add_argument("--run-dir", default=".run")
 
+    clean_ui_dist_parser = subparsers.add_parser("clean-ui-dist")
+    clean_ui_dist_parser.add_argument("--root", default=".")
+    clean_ui_dist_parser.add_argument("--run-dir", default=".run")
+
     clean_state_parser = subparsers.add_parser("clean-runtime-state")
     clean_state_parser.add_argument("--root", default=".")
     clean_state_parser.add_argument("--confirm", default="")
@@ -1445,6 +1480,7 @@ def main(argv: list[str] | None = None) -> int:
     clean_venv_parser = subparsers.add_parser("clean-venv")
     clean_venv_parser.add_argument("--root", default=".")
     clean_venv_parser.add_argument("--venv-dir", default="venv")
+    clean_venv_parser.add_argument("--run-dir", default=".run")
 
     backup_parser = subparsers.add_parser("backup")
     backup_parser.add_argument("--root", default=".")
@@ -1479,10 +1515,12 @@ def main(argv: list[str] | None = None) -> int:
             clean(args.root, args.run_dir)
         elif args.command == "clean-ui":
             clean_ui(args.root, args.run_dir)
+        elif args.command == "clean-ui-dist":
+            clean_ui_dist(args.root, args.run_dir)
         elif args.command == "clean-runtime-state":
             clean_runtime_state(args.root, args.confirm, args.run_dir)
         elif args.command == "clean-venv":
-            clean_venv(args.root, args.venv_dir)
+            clean_venv(args.root, args.venv_dir, args.run_dir)
         elif args.command == "backup":
             backup(args.root, args.output, args.run_dir)
         elif args.command == "restore":

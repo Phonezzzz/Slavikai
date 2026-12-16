@@ -393,7 +393,7 @@ ui-dev:
 
 .PHONY: ui-dist-clean
 ui-dist-clean:
-	rm -rf ui/dist
+	"$(PYTHON)" scripts/state_backup.py clean-ui-dist --root . --run-dir "$(RUN_DIR)"
 
 .PHONY: ui-server
 ui-server: venv
@@ -667,4 +667,4 @@ restore-state-rollback:
 
 .PHONY: clean-venv
 clean-venv:
-	"$(PYTHON)" scripts/state_backup.py clean-venv --root . --venv-dir "$(VENV_DIR)"
+	"$(PYTHON)" scripts/state_backup.py clean-venv --root . --venv-dir "$(VENV_DIR)" --run-dir "$(RUN_DIR)"

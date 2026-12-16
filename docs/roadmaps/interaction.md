@@ -601,6 +601,22 @@ task_runs.db, standalone-писатели вне lease; effects-disabled boot
 `deployment.health_readiness` остаётся partial: судьба shim (TD) и этот
 внешний остаток полного восстановления открыты.
 
+**Residual седьмого среза (DOT P2 2026-12-16).** Обычная очистка брала
+только pid-проверку: systemd-сервер без pid-файла не виден, и
+`make clean`/`ui-clean` могли удалить обслуживаемый `ui/dist` под живым
+сервером, а `ui-dist-clean` был голым `rm -rf ui/dist` без guard вовсе.
+Теперь все пути обычной очистки, удаляющие обслуживаемые артефакты
+(`clean`, `ui-clean`, `ui-dist-clean`, `clean-venv`), держат тот же
+`_state_lease`, что backup/restore/clean-runtime-state, на всё удаление:
+exclusive `.state-operation.lock` (сервер держит его shared всю жизнь) +
+flock `.run/task_runs.db`; занятый lock без pid-файла — отказ до любого
+удаления, старт сервера посреди очистки невозможен. Изолированный тест:
+shared lock без pid → отказ и файлы на месте для всех четырёх путей,
+отдельно task-flock для `clean`; после освобождения lock та же очистка
+проходит. `ui-build`/install-цели — не очистка, а замена артефактов на
+месте (путь обновления), в этот контракт не входят. Claim остаётся
+partial: судьба shim (TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

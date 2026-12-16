@@ -216,10 +216,14 @@ sudo systemctl status slavikai
 `make clean` — только кэши, build output и ephemeral pid/log/CI-артефакты.
 Durable state он не удаляет: `.run` (UI-сессии, preferences/settings,
 desktop approvals, журналы task runs и bridge effects), локальный config,
-memory-базы и файлы `sandbox`/`sandbox-principals` сохраняются. При живом
-сервере по pid-файлу clean отказывает до любого удаления, чтобы не потерять
-tracking процесса; `RUN_DIR` принимается только как прямой `.run`-потомок
-корня проекта.
+memory-базы и файлы `sandbox`/`sandbox-principals` сохраняются. Обычные
+цели очистки, удаляющие обслуживаемые артефакты (`make clean`,
+`make ui-clean`, `make ui-dist-clean`, `make clean-venv`), держат тот же
+flock-lease, что backup/restore: при живом сервере — включая systemd-сервер
+без pid-файла — они отказывают до любого удаления, чтобы не снести
+обслуживаемый `ui/dist` или venv, из которого работает сервер; `RUN_DIR`
+принимается только как прямой `.run`-потомок корня проекта. Перед очисткой
+сервер останавливают так же, как перед backup.
 
 Удаление именно runtime state — отдельная destructive операция:
 
@@ -281,7 +285,7 @@ SQLite integrity/foreign keys и JSON в staging, staging-ит файлы вну
 корня и откатывает созданные файлы при ошибке. Цель должна быть пустым
 экземпляром: существующий state-файл, WAL-sidecar или чужой файл в state
 деревьях — отказ без перезаписи. Crash посреди публикации оставляет
-marker `.run/.restore-in-progress`; следующий backup/restore/clean-state
+marker `.run/.restore-in-progress`; следующий backup/restore/clean/clean-state
 откажет и укажет на `make restore-state-rollback
 CONFIRM=ROLLBACK-RESTORE`; сервер при старте тоже отказывает на
 marker/staging, чтобы не обслуживать частично восстановленное
