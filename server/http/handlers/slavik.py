@@ -16,14 +16,17 @@ from server.http.common.auth import (
 from server.http.common.responses import error_response, json_response
 from server.http_api import (
     _CATEGORY_MAP,
+    TraceGroup,
     _agent_lock_for_request,
     _build_trace_groups,
+    _filter_trace_events,
     _model_not_selected_response,
     _parse_trace_log,
     _require_admin_bearer,
     _resolve_agent_for_base_http,
     _serialize_trace_events,
     _tool_calls_for_trace_id,
+    _trace_group_owner,
     _trace_log_path,
 )
 from server.ui_hub import UIHub
@@ -41,20 +44,12 @@ async def handle_trace(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    if await _trace_access_session(request, trace_id) is None and not _trace_admin_access(request):
+    _session_id, group, filter_principal, allowed = await _trace_access(request, trace_id)
+    if group is None or not allowed:
         return _trace_not_found_response()
-    records = _parse_trace_log(_trace_log_path())
-    groups = _build_trace_groups(records)
-    for group in groups:
-        if group.interaction_id == trace_id:
-            return json_response(
-                {"trace_id": trace_id, "events": _serialize_trace_events(group.events)},
-            )
-    return error_response(
-        status=404,
-        message="Trace not found.",
-        error_type="invalid_request_error",
-        code="trace_not_found",
+    events = _filter_trace_events(group.events, filter_principal)
+    return json_response(
+        {"trace_id": trace_id, "events": _serialize_trace_events(events)},
     )
 
 
@@ -75,9 +70,10 @@ async def handle_tool_calls(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
-    if await _trace_access_session(request, trace_id) is None and not _trace_admin_access(request):
+    _session_id, group, filter_principal, allowed = await _trace_access(request, trace_id)
+    if group is None or not allowed:
         return _trace_not_found_response()
-    tool_calls = _tool_calls_for_trace_id(trace_id)
+    tool_calls = _tool_calls_for_trace_id(trace_id, principal_id=filter_principal)
     if tool_calls is None:
         return error_response(
             status=404,
@@ -197,8 +193,10 @@ async def _handle_feedback(
         if session_id is None:
             return _trace_not_found_response()
     else:
-        session_id = await _trace_access_session(request, normalized_interaction_id)
-        if session_id is None and not _trace_admin_access(request):
+        session_id, _group, _filter, allowed = await _trace_access(
+            request, normalized_interaction_id
+        )
+        if not allowed:
             return _trace_not_found_response()
     agent = await _resolve_agent_for_base_http(request, session_id)
     if agent is None:
@@ -230,17 +228,58 @@ async def _owned_ui_trace_session(request: web.Request, trace_id: str) -> str | 
     return await hub.find_owned_trace_session(trace_id, principal_id)
 
 
-async def _trace_access_session(request: web.Request, trace_id: str) -> str | None:
-    """Session proving the caller owns this trace, if any.
+async def _trace_access(
+    request: web.Request,
+    trace_id: str,
+) -> tuple[str | None, TraceGroup | None, str | None, bool]:
+    """Resolve trace access: (session_id, group, filter_principal, allowed).
 
-    Ownership is provable only through a session message carrying the
-    trace_id. The /v1 lane never appends messages to hub sessions and
-    the global trace log records no principal, so automation-generated
-    traces have no provable owner; those fall back to the admin Bearer
-    (see _trace_admin_access) instead of being readable by every
-    automation token.
+    Access is granted by any of: a session message carrying the
+    trace_id owned by the caller, principal attribution (the trace
+    group's ``interaction_logged`` stamp equals the caller's
+    principal -- this is what makes /v1 automation traces readable
+    by their own token, since /v1 never writes hub messages), or
+    admin/local access. Foreign and legacy unstamped traces are
+    indistinguishable from missing ones for non-admin callers.
+
+    ``filter_principal`` is the stamp whose events/tool calls the
+    reader may see: None for admin/local (everything), otherwise
+    the caller's own principal -- intermixed foreign and legacy
+    unstamped content is excluded even from a session-owned group.
+    One narrow exception: the static/direct owner Agent stamps
+    ``local`` (its fixed user_id) while the owner UI principal is
+    the email/token-derived id, so an owner-role reader of a
+    ``local``-attributed group filters by ``local``; the scoped
+    factory stamps the exact request principal, and members and
+    automation tokens never receive ``local`` content this way.
     """
-    return await _owned_ui_trace_session(request, trace_id)
+    session_id = await _owned_ui_trace_session(request, trace_id)
+    records = _parse_trace_log(_trace_log_path())
+    group: TraceGroup | None = None
+    for candidate in _build_trace_groups(records):
+        if candidate.interaction_id == trace_id:
+            group = candidate
+            break
+    admin = _trace_admin_access(request)
+    caller = _request_principal_id(request)
+    owner = _trace_group_owner(group) if group is not None else None
+    allowed = (
+        admin
+        or session_id is not None
+        or (owner is not None and caller is not None and owner == caller)
+    )
+    if admin:
+        filter_principal: str | None = None
+    elif owner == "local" and _is_owner_role(request):
+        filter_principal = "local"
+    else:
+        filter_principal = caller or ""
+    return session_id, group, filter_principal, allowed
+
+
+def _is_owner_role(request: web.Request) -> bool:
+    identity = _request_identity(request)
+    return identity is not None and identity.role == "owner"
 
 
 def _trace_admin_access(request: web.Request) -> bool:

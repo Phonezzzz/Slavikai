@@ -116,6 +116,56 @@ def _extract_interaction_id(events: list[TraceRecord]) -> str | None:
     return None
 
 
+def _meta_principal_id(meta: object) -> str | None:
+    if not isinstance(meta, dict):
+        return None
+    raw = meta.get("principal_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _trace_group_owner(group: TraceGroup) -> str | None:
+    """Principal attribution of a trace group, or None when unprovable.
+
+    The owner is the ``meta.principal_id`` stamp on the group's
+    ``interaction_logged`` events. Every such event must carry the
+    same stamp: a missing stamp (legacy record) or a conflict
+    (intermixed principals in one group) means no provable owner,
+    never a guess from the first stamped event.
+    """
+    owners: set[str] = set()
+    seen = False
+    for record in group.events:
+        if record.get("event") != "interaction_logged":
+            continue
+        seen = True
+        principal_id = _meta_principal_id(record.get("meta"))
+        if principal_id is None:
+            return None
+        owners.add(principal_id)
+    if not seen or len(owners) != 1:
+        return None
+    return owners.pop()
+
+
+def _filter_trace_events(
+    events: list[TraceRecord],
+    principal_id: str | None,
+) -> list[TraceRecord]:
+    """Events visible to a reader.
+
+    ``principal_id=None`` is the admin/local lane (everything).
+    Otherwise only events stamped with exactly that principal are
+    visible: intermixed foreign events and legacy unstamped events
+    are excluded even inside a session-owned group. An empty string
+    matches nothing (no stamp is empty).
+    """
+    if principal_id is None:
+        return list(events)
+    return [record for record in events if _meta_principal_id(record.get("meta")) == principal_id]
+
+
 def _last_event_timestamp(events: list[TraceRecord]) -> str | None:
     for record in reversed(events):
         ts = record.get("timestamp")
@@ -138,7 +188,13 @@ def _filter_tool_calls(
     path: Path,
     start_ts: str | None,
     end_ts: str | None,
+    principal_id: str | None = None,
 ) -> list[dict[str, JSONValue]]:
+    # principal_id=None: admin/local lane, every call in the window.
+    # Otherwise only calls stamped with that principal: the time
+    # window alone would leak intermixed foreign calls, and legacy
+    # unstamped calls are excluded for non-admin readers. The stamp
+    # itself is never returned to readers.
     if not path.exists():
         return []
     start_dt = _parse_timestamp(start_ts) if start_ts else None
@@ -161,6 +217,10 @@ def _filter_tool_calls(
                 continue
             if end_dt and ts_dt > end_dt:
                 continue
+            meta_raw = data.get("meta")
+            meta: dict[str, JSONValue] = meta_raw if isinstance(meta_raw, dict) else {}
+            if principal_id is not None and _meta_principal_id(meta) != principal_id:
+                continue
             results.append(
                 {
                     "timestamp": ts_raw,
@@ -168,7 +228,7 @@ def _filter_tool_calls(
                     "ok": bool(data.get("ok")),
                     "error": data.get("error"),
                     "args": (data.get("args") if isinstance(data.get("args"), dict) else {}),
-                    "meta": (data.get("meta") if isinstance(data.get("meta"), dict) else {}),
+                    "meta": {k: v for k, v in meta.items() if k != "principal_id"},
                 }
             )
     return results
@@ -179,6 +239,7 @@ def _tool_calls_for_trace_id(
     *,
     trace_log: Path = TRACE_LOG,
     tool_calls_log: Path = TOOL_CALLS_LOG,
+    principal_id: str | None = None,
 ) -> list[dict[str, JSONValue]] | None:
     records = _parse_trace_log(trace_log)
     groups = _build_trace_groups(records)
@@ -193,6 +254,7 @@ def _tool_calls_for_trace_id(
         path=tool_calls_log,
         start_ts=target.start_ts,
         end_ts=target.end_ts,
+        principal_id=principal_id,
     )
 
 

@@ -107,7 +107,7 @@ def test_ui_trace_diagnostics_and_feedback_stay_in_browser_principal_lane(
     )
     monkeypatch.setattr(
         "server.http.handlers.slavik._tool_calls_for_trace_id",
-        lambda trace_id: [{"tool": "workspace_read", "ok": True}]
+        lambda trace_id, principal_id=None: [{"tool": "workspace_read", "ok": True}]
         if trace_id == "owned-trace"
         else None,
     )

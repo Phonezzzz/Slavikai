@@ -1830,7 +1830,18 @@ async def _handle_ui_send_impl(
             await hub.set_session_output(session_id, response_text)
         files_from_tools: list[str] = []
         if lane == "chat" and trace_id:
-            tool_calls = _tool_calls_for_trace_id(trace_id) or []
+            agent_principal = getattr(agent, "user_id", None)
+            tool_calls = (
+                _tool_calls_for_trace_id(
+                    trace_id,
+                    principal_id=(
+                        agent_principal
+                        if isinstance(agent_principal, str) and agent_principal
+                        else _request_principal_id(request) or ""
+                    ),
+                )
+                or []
+            )
             files_from_tools = _extract_files_from_tool_calls(tool_calls)
             if files_from_tools:
                 await hub.merge_session_files(session_id, files_from_tools)

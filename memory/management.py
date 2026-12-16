@@ -21,7 +21,11 @@ class MemoryManagement:
         self._vectors_path = vectors_path
         self.subject = hashlib.sha256(("memory-management:" + principal_id).encode()).hexdigest()
         self.registry = ToolRegistry(
-            call_logger=ToolCallLogger(canonical_path.with_name("memory_tool_calls.jsonl"))
+            call_logger=ToolCallLogger(
+                canonical_path.with_name("memory_tool_calls.jsonl"),
+                principal_id=principal_id,
+            ),
+            principal_id=principal_id,
         )
         self.registry.register(
             "memory_delete_confirmed",

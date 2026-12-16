@@ -150,10 +150,21 @@ class ToolRegistry:
         logger: logging.Logger | None = None,
         call_logger: ToolCallLogger | None = None,
         safe_block: set[str] | None = None,
+        principal_id: str | None = None,
     ) -> None:
         self._tools: dict[str, ToolDescriptor] = {}
         self._logger = logger or logging.getLogger("SlavikAI.ToolRegistry")
-        self._call_logger = call_logger or ToolCallLogger()
+        self.principal_id = principal_id
+        if call_logger is None:
+            self._call_logger = ToolCallLogger(principal_id=principal_id)
+        else:
+            if principal_id is not None:
+                if call_logger.principal_id is None:
+                    call_logger.principal_id = principal_id
+                elif call_logger.principal_id != principal_id:
+                    # Never silently re-attribute another principal's log.
+                    raise ValueError("tool call logger principal mismatch")
+            self._call_logger = call_logger
         self._safe_mode = False
         self._safe_block = safe_block or set()
         self._mode: ExecutionMode = "act"

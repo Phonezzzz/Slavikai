@@ -17,12 +17,17 @@ def _serialize_trace_events(
     serialized: list[dict[str, JSONValue]] = []
     for event in events:
         meta = event.get("meta")
+        # The principal stamp is server-side attribution, not reader
+        # payload: never expose it (own or foreign) in trace output.
+        public_meta: dict[str, JSONValue] = (
+            {k: v for k, v in meta.items() if k != "principal_id"} if isinstance(meta, dict) else {}
+        )
         serialized.append(
             {
                 "timestamp": str(event.get("timestamp") or ""),
                 "event": str(event.get("event") or ""),
                 "message": str(event.get("message") or ""),
-                "meta": meta if isinstance(meta, dict) else {},
+                "meta": public_meta,
             },
         )
     return serialized

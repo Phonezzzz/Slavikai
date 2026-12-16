@@ -1,0 +1,384 @@
+"""Principal attribution for the shared trace/tool-call logs.
+
+Two browser principals (owner/member via stubbed Cloudflare Access)
+plus the automation and admin Bearer lanes. A principal reads its
+own automation trace by stamp attribution, foreign/legacy traces
+are indistinguishable from missing ones, intermixed content never
+leaks, and the stamp itself is never returned.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from config.http_server_config import HttpAuthConfig
+from core.tracer import Tracer
+from llm.types import ModelConfig
+from server.http.app import create_app
+from server.http.common.auth import _principal_id_from_token
+from server.http.common.request_identity import VerifiedAccessClaims
+from server.ui_session_storage import InMemoryUISessionStorage
+from shared.identity import principal_id_for_email
+from tests.test_cloudflare_access import StubAccessVerifier
+from tests.ui_api.fakes import DummyAgent
+from tools.tool_logger import ToolCallLogger
+from tools.tool_registry import ToolRegistry
+
+OWNER = {"Cf-Access-Jwt-Assertion": "owner"}
+MEMBER = {"Cf-Access-Jwt-Assertion": "member"}
+API_BEARER = {"Authorization": "Bearer api-test-token"}
+ADMIN_BEARER = {"Authorization": "Bearer admin-test-token"}
+
+OWNER_PID = principal_id_for_email("owner@example.com")
+MEMBER_PID = principal_id_for_email("member@example.com")
+AUTO_PID = _principal_id_from_token("api-test-token")
+
+
+class _FeedbackAgent(DummyAgent):
+    def __init__(self) -> None:
+        super().__init__()
+        self.feedback_events: list[dict[str, object]] = []
+
+    def record_feedback_event(self, *, interaction_id, rating, labels=None, free_text=None):
+        self.feedback_events.append({"interaction_id": interaction_id, "rating": rating})
+
+
+def test_tracer_stamp_overwrites_caller_meta(tmp_path) -> None:
+    trace_log = tmp_path / "trace.log"
+    Tracer(path=trace_log, principal_id="alice").log("user_input", "hi", {"principal_id": "bob"})
+    Tracer(path=trace_log).log("user_input", "legacy")
+    records = [json.loads(line) for line in trace_log.read_text().splitlines()]
+    assert records[0]["meta"]["principal_id"] == "alice"
+    assert "principal_id" not in records[1]["meta"]
+
+
+def test_tool_call_stamp_overwrites_caller_meta(tmp_path) -> None:
+    tool_log = tmp_path / "tool_calls.log"
+    ToolCallLogger(path=tool_log, principal_id="alice").log(
+        "fs", ok=True, meta={"principal_id": "bob"}
+    )
+    ToolCallLogger(path=tool_log).log("fs", ok=True)
+    records = [json.loads(line) for line in tool_log.read_text().splitlines()]
+    assert records[0]["meta"]["principal_id"] == "alice"
+    assert records[1]["meta"] is None
+
+
+def test_bound_read_recent_hides_foreign_and_legacy(tmp_path) -> None:
+    trace_log = tmp_path / "trace.log"
+    Tracer(path=trace_log, principal_id="alice").log("user_input", "alice input")
+    Tracer(path=trace_log, principal_id="bob").log("user_input", "bob input")
+    Tracer(path=trace_log).log("user_input", "legacy input")
+    recent = Tracer(path=trace_log, principal_id="alice").read_recent()
+    assert [r["message"] for r in recent] == ["alice input"]
+
+    tool_log = tmp_path / "tool_calls.log"
+    ToolCallLogger(path=tool_log, principal_id="alice").log("fs", ok=True)
+    ToolCallLogger(path=tool_log, principal_id="bob").log("shell", ok=True)
+    ToolCallLogger(path=tool_log).log("legacy", ok=True)
+    calls = ToolCallLogger(path=tool_log, principal_id="alice").read_recent()
+    assert [c.tool for c in calls] == ["fs"]
+
+
+def test_tool_registry_binds_principal_and_refuses_mismatch(tmp_path) -> None:
+    registry = ToolRegistry(principal_id="alice")
+    assert registry.principal_id == "alice"
+    assert registry._call_logger.principal_id == "alice"
+
+    unbound = ToolCallLogger(path=tmp_path / "a.log")
+    ToolRegistry(call_logger=unbound, principal_id="alice")
+    assert unbound.principal_id == "alice"
+
+    foreign = ToolCallLogger(path=tmp_path / "b.log", principal_id="bob")
+    with pytest.raises(ValueError, match="principal mismatch"):
+        ToolRegistry(call_logger=foreign, principal_id="alice")
+
+
+def test_memory_management_registry_is_principal_bound(tmp_path) -> None:
+    from memory.management import MemoryManagement
+
+    management = MemoryManagement(
+        canonical_path=tmp_path / "canonical.db",
+        vectors_path=tmp_path / "vectors.db",
+        principal_id="alice",
+    )
+    try:
+        assert management.registry.principal_id == "alice"
+        assert management.registry._call_logger.principal_id == "alice"
+    finally:
+        management.close()
+
+
+def test_agent_binds_tracer_and_registry_to_user_id() -> None:
+    from core.agent import Agent
+    from llm.brain_base import Brain
+    from llm.types import LLMResult
+    from shared.models import LLMMessage
+
+    class _Brain(Brain):
+        def generate(self, messages: list[LLMMessage], config=None) -> LLMResult:
+            del messages, config
+            return LLMResult(text="ok")
+
+    agent = Agent(brain=_Brain(), user_id="principal-alice")
+    assert agent.tracer.principal_id == "principal-alice"
+    assert agent.tool_registry.principal_id == "principal-alice"
+    assert agent.tool_registry._call_logger.principal_id == "principal-alice"
+
+
+def _event(ts: str, event: str, message: str, principal_id: str | None, **meta):
+    full_meta = dict(meta)
+    if principal_id is not None:
+        full_meta["principal_id"] = principal_id
+    return {"timestamp": ts, "event": event, "message": message, "meta": full_meta}
+
+
+def _seed_logs(trace_log: Path, tool_log: Path) -> None:
+    groups = [
+        # (minute, trace_id, owner stamp, extra intermixed events)
+        (0, "automation-trace", AUTO_PID, [("member secret", MEMBER_PID), ("legacy note", None)]),
+        (1, "member-trace", MEMBER_PID, []),
+        (2, "legacy-trace", None, []),
+        (3, "owner-ui-trace", OWNER_PID, [("member secret", MEMBER_PID)]),
+        (4, "local-trace", "local", [("member secret", MEMBER_PID)]),
+        (5, "member-ui-trace", MEMBER_PID, [("owner secret", OWNER_PID), ("legacy note", None)]),
+    ]
+    trace_records = []
+    tool_records = []
+    for minute, trace_id, stamp, extras in groups:
+        base = f"2026-01-01 00:{minute:02d}"
+        trace_records.append(_event(f"{base}:00", "user_input", f"{trace_id} input", stamp))
+        for index, (message, extra_stamp) in enumerate(extras):
+            trace_records.append(_event(f"{base}:0{index + 1}", "note", message, extra_stamp))
+        trace_records.append(
+            _event(
+                f"{base}:10",
+                "interaction_logged",
+                f"{trace_id} done",
+                stamp,
+                interaction_id=trace_id,
+            )
+        )
+        for tool, tool_stamp in (
+            (f"{trace_id}-own-tool", stamp),
+            (f"{trace_id}-foreign-tool", OWNER_PID if stamp != OWNER_PID else MEMBER_PID),
+            (f"{trace_id}-legacy-tool", None),
+        ):
+            meta = {"principal_id": tool_stamp} if tool_stamp else None
+            tool_records.append(
+                {
+                    "timestamp": f"{base}:05",
+                    "tool": tool,
+                    "ok": True,
+                    "error": None,
+                    "meta": meta,
+                    "args": {},
+                }
+            )
+    # Conflicting attribution: two interaction_logged stamps disagree.
+    trace_records.append(_event("2026-01-01 00:06:00", "user_input", "conflict input", AUTO_PID))
+    trace_records.append(
+        _event(
+            "2026-01-01 00:06:05",
+            "interaction_logged",
+            "conflict done",
+            AUTO_PID,
+            interaction_id="conflict-trace",
+        )
+    )
+    trace_records.append(
+        _event(
+            "2026-01-01 00:06:06",
+            "interaction_logged",
+            "conflict other",
+            MEMBER_PID,
+            interaction_id="conflict-trace",
+        )
+    )
+    trace_log.write_text("\n".join(json.dumps(r) for r in trace_records) + "\n")
+    tool_log.write_text("\n".join(json.dumps(r) for r in tool_records) + "\n")
+
+
+async def _start(monkeypatch, tmp_path: Path, agent) -> TestClient:
+    from server.agent_provider import ScopedAgentProvider
+
+    monkeypatch.setattr("server.http_api.PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("server.http.app.load_model_configs", lambda: None)
+    monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", "admin-test-token")
+    app = create_app(
+        agent=agent,
+        ui_storage=InMemoryUISessionStorage(),
+        auth_config=HttpAuthConfig(
+            api_token="api-test-token",
+            browser_auth_mode="cloudflare",
+            cloudflare_access_issuer="https://example.cloudflareaccess.com",
+            cloudflare_access_aud="test",
+            owner_email="owner@example.com",
+        ),
+        cloudflare_access_verifier=StubAccessVerifier(
+            {who: VerifiedAccessClaims(email=who + "@example.com") for who in ["owner", "member"]}
+        ),
+    )
+    app["agent_provider"] = ScopedAgentProvider(factory=lambda _scope, _config: agent)
+    await app["runtime_model_state"].set_global_main(ModelConfig(provider="ollama", model="test"))
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    return client
+
+
+def test_trace_attribution_two_principals(monkeypatch, tmp_path) -> None:
+    trace_log = tmp_path / "trace.log"
+    tool_log = tmp_path / "tool_calls.log"
+    _seed_logs(trace_log, tool_log)
+    monkeypatch.setattr("server.http_api.TRACE_LOG", trace_log)
+    monkeypatch.setattr("server.http_api.TOOL_CALLS_LOG", tool_log)
+    agent = _FeedbackAgent()
+
+    async def run() -> None:
+        client = await _start(monkeypatch, tmp_path, agent)
+        try:
+            hub = client.app["ui_hub"]
+            for principal_id, trace_id in (
+                (OWNER_PID, "owner-ui-trace"),
+                (OWNER_PID, "local-trace"),
+                (MEMBER_PID, "member-ui-trace"),
+                (MEMBER_PID, "legacy-trace"),
+            ):
+                session_id = await hub.create_session(principal_id)
+                await hub.append_message(
+                    session_id,
+                    hub.create_message(role="assistant", content="hi", trace_id=trace_id),
+                )
+
+            # Automation reads its own trace by attribution, content
+            # filtered to its stamp, stamp never exposed.
+            own = await client.get("/slavik/trace/automation-trace", headers=API_BEARER)
+            assert own.status == 200
+            payload = await own.json()
+            assert [e["message"] for e in payload["events"]] == [
+                "automation-trace input",
+                "automation-trace done",
+            ]
+            assert "principal_id" not in json.dumps(payload)
+
+            own_tools = await client.get("/slavik/tool-calls/automation-trace", headers=API_BEARER)
+            assert own_tools.status == 200
+            tools_payload = await own_tools.json()
+            assert [c["tool"] for c in tools_payload["tool_calls"]] == ["automation-trace-own-tool"]
+            assert "principal_id" not in json.dumps(tools_payload)
+
+            # Foreign, legacy and conflicting traces: 404, no oracle.
+            for trace_id in ("member-trace", "legacy-trace", "conflict-trace", "missing"):
+                for path in (f"/slavik/trace/{trace_id}", f"/slavik/tool-calls/{trace_id}"):
+                    response = await client.get(path, headers=API_BEARER)
+                    assert response.status == 404, path
+                    assert (await response.json())["error"]["code"] == "trace_not_found"
+
+            # Feedback follows the same access.
+            for trace_id in ("member-trace", "legacy-trace"):
+                response = await client.post(
+                    "/slavik/feedback",
+                    headers=API_BEARER,
+                    json={"interaction_id": trace_id, "rating": "good"},
+                )
+                assert response.status == 404
+            assert agent.feedback_events == []
+            response = await client.post(
+                "/slavik/feedback",
+                headers=API_BEARER,
+                json={"interaction_id": "automation-trace", "rating": "good"},
+            )
+            assert response.status == 200
+            assert [e["interaction_id"] for e in agent.feedback_events] == ["automation-trace"]
+
+            # Admin reads legacy/conflicting traces in full, stamp stripped.
+            admin = await client.get("/slavik/trace/legacy-trace", headers=ADMIN_BEARER)
+            assert admin.status == 200
+            admin_payload = await admin.json()
+            assert [e["message"] for e in admin_payload["events"]] == [
+                "legacy-trace input",
+                "legacy-trace done",
+            ]
+            admin_tools = await client.get("/slavik/tool-calls/legacy-trace", headers=ADMIN_BEARER)
+            assert [c["tool"] for c in (await admin_tools.json())["tool_calls"]] == [
+                "legacy-trace-own-tool",
+                "legacy-trace-foreign-tool",
+                "legacy-trace-legacy-tool",
+            ]
+            assert "principal_id" not in json.dumps(admin_payload)
+            conflict = await client.get("/slavik/trace/conflict-trace", headers=ADMIN_BEARER)
+            assert conflict.status == 200
+
+            # UI lane: session ownership unchanged, content filtered.
+            member_ui = await client.get("/ui/api/trace/member-ui-trace", headers=MEMBER)
+            assert member_ui.status == 200
+            assert [e["message"] for e in (await member_ui.json())["events"]] == [
+                "member-ui-trace input",
+                "member-ui-trace done",
+            ]
+            member_tools = await client.get("/ui/api/tool-calls/member-ui-trace", headers=MEMBER)
+            assert [c["tool"] for c in (await member_tools.json())["tool_calls"]] == [
+                "member-ui-trace-own-tool"
+            ]
+            # Session-owned legacy trace: access, but unstamped
+            # content is not shown to a non-admin reader.
+            member_legacy = await client.get("/ui/api/trace/legacy-trace", headers=MEMBER)
+            assert member_legacy.status == 200
+            assert (await member_legacy.json())["events"] == []
+            member_legacy_tools = await client.get(
+                "/ui/api/tool-calls/legacy-trace", headers=MEMBER
+            )
+            assert (await member_legacy_tools.json())["tool_calls"] == []
+
+            owner_ui = await client.get("/ui/api/trace/owner-ui-trace", headers=OWNER)
+            assert owner_ui.status == 200
+            assert [e["message"] for e in (await owner_ui.json())["events"]] == [
+                "owner-ui-trace input",
+                "owner-ui-trace done",
+            ]
+            # Static/direct owner Agent stamps "local"; the owner UI
+            # principal differs, yet the owner still sees exactly the
+            # local-stamped content (member content stays hidden).
+            local_ui = await client.get("/ui/api/trace/local-trace", headers=OWNER)
+            assert local_ui.status == 200
+            assert [e["message"] for e in (await local_ui.json())["events"]] == [
+                "local-trace input",
+                "local-trace done",
+            ]
+            local_tools = await client.get("/ui/api/tool-calls/local-trace", headers=OWNER)
+            assert [c["tool"] for c in (await local_tools.json())["tool_calls"]] == [
+                "local-trace-own-tool"
+            ]
+
+            # UI lane does not widen: foreign session traces stay 404,
+            # including the local-stamped one for a member.
+            for headers, trace_id in (
+                (OWNER, "member-ui-trace"),
+                (MEMBER, "owner-ui-trace"),
+                (MEMBER, "local-trace"),
+                (MEMBER, "automation-trace"),
+            ):
+                response = await client.get(f"/ui/api/trace/{trace_id}", headers=headers)
+                assert response.status == 404, trace_id
+
+            # UI feedback: own session trace only.
+            response = await client.post(
+                "/ui/api/feedback",
+                headers=MEMBER,
+                json={"interaction_id": "member-ui-trace", "rating": "good"},
+            )
+            assert response.status == 200
+            response = await client.post(
+                "/ui/api/feedback",
+                headers=MEMBER,
+                json={"interaction_id": "owner-ui-trace", "rating": "good"},
+            )
+            assert response.status == 404
+        finally:
+            await client.close()
+
+    asyncio.run(run())

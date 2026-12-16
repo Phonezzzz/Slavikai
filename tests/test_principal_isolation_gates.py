@@ -239,16 +239,20 @@ def test_prune_cap_applies_per_principal() -> None:
     asyncio.run(run())
 
 
-def _seed_trace(trace_log: Path, trace_id: str) -> None:
-    tracer = Tracer(path=trace_log)
+def _seed_trace(trace_log: Path, trace_id: str, principal_id: str) -> None:
+    tracer = Tracer(path=trace_log, principal_id=principal_id)
     tracer.log("user_input", "secret owner input")
     tracer.log("interaction_logged", "done", {"interaction_id": trace_id})
 
 
 def test_automation_trace_requires_ownership_or_admin(monkeypatch, tmp_path) -> None:
     trace_log = tmp_path / "trace.log"
-    _seed_trace(trace_log, "owner-trace-id")
-    _seed_trace(trace_log, "automation-trace-id")
+    _seed_trace(trace_log, "owner-trace-id", principal_id_for_email("owner@example.com"))
+    _seed_trace(
+        trace_log,
+        "automation-trace-id",
+        _principal_id_from_token("api-test-token"),
+    )
     monkeypatch.setattr("server.http_api.TRACE_LOG", trace_log)
     monkeypatch.setattr("server.http_api.TOOL_CALLS_LOG", tmp_path / "tool_calls.log")
     agent = _FeedbackAgent()
@@ -279,7 +283,13 @@ def test_automation_trace_requires_ownership_or_admin(monkeypatch, tmp_path) -> 
 
             own = await client.get("/slavik/trace/automation-trace-id", headers=API_BEARER)
             assert own.status == 200
-            assert (await own.json())["trace_id"] == "automation-trace-id"
+            own_payload = await own.json()
+            assert own_payload["trace_id"] == "automation-trace-id"
+            assert [event["message"] for event in own_payload["events"]] == [
+                "secret owner input",
+                "done",
+            ]
+            assert "principal_id" not in json.dumps(own_payload)
 
             admin = await client.get("/slavik/trace/owner-trace-id", headers=ADMIN_BEARER)
             assert admin.status == 200

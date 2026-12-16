@@ -40,7 +40,7 @@ from core.tracer import Tracer
 from llm.stream_model import Done, TextDelta
 from llm.types import LLMResult, ToolCall
 from memory.categorized_memory_store import CategorizedMemoryStore
-from server.http.common.auth import UI_AUTH_COOKIE, _ui_auth_cookie_value
+from server.http.common.auth import UI_AUTH_COOKIE, _principal_id_from_token, _ui_auth_cookie_value
 from server.http_api import _resolve_workspace_root_candidate, create_app
 from server.ui_hub import UIHub
 from server.ui_session_storage import (
@@ -756,8 +756,12 @@ class UIReportOnlyAgent(DummyAgent):
 class ToolCallCaptureAgent(DummyAgent):
     def __init__(self, trace_log: Path, tool_log: Path) -> None:
         super().__init__()
-        self._tracer = Tracer(path=trace_log)
-        self._tool_logger = ToolCallLogger(path=tool_log)
+        # Mirror the scoped factory: the Agent user_id is the request
+        # principal (here the token-derived UI principal) and its
+        # trace/tool-call loggers stamp that same principal.
+        self.user_id = _principal_id_from_token(TEST_API_TOKEN)
+        self._tracer = Tracer(path=trace_log, principal_id=self.user_id)
+        self._tool_logger = ToolCallLogger(path=tool_log, principal_id=self.user_id)
         self._counter = 0
         self.last_chat_interaction_id: str | None = None
 

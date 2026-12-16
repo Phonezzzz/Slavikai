@@ -128,6 +128,8 @@ _extract_interaction_id = _trace_views._extract_interaction_id
 _last_event_timestamp = _trace_views._last_event_timestamp
 _parse_timestamp = _trace_views._parse_timestamp
 _filter_tool_calls = _trace_views._filter_tool_calls
+_trace_group_owner = _trace_views._trace_group_owner
+_filter_trace_events = _trace_views._filter_trace_events
 _normalize_logged_path = _trace_views._normalize_logged_path
 _extract_paths_from_tool_call = _trace_views._extract_paths_from_tool_call
 _extract_files_from_tool_calls = _trace_views._extract_files_from_tool_calls
@@ -228,11 +230,15 @@ def _trace_log_path() -> Path:
     return TRACE_LOG
 
 
-def _tool_calls_for_trace_id(trace_id: str) -> list[dict[str, JSONValue]] | None:
+def _tool_calls_for_trace_id(
+    trace_id: str,
+    principal_id: str | None = None,
+) -> list[dict[str, JSONValue]] | None:
     return _trace_views._tool_calls_for_trace_id(
         trace_id,
         trace_log=TRACE_LOG,
         tool_calls_log=TOOL_CALLS_LOG,
+        principal_id=principal_id,
     )
 
 

@@ -59,17 +59,26 @@ def _rotate_log_if_needed(
 class Tracer:
     """Менеджер трассировки reasoning-цепочек агента."""
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, principal_id: str | None = None) -> None:
         self.path = path or TRACE_LOG
+        # Bound principal: every record is stamped with it, overwriting
+        # any caller-supplied meta value, so attribution in the shared
+        # trace log cannot be forged through meta. None keeps legacy
+        # unstamped records (direct/local construction without a known
+        # principal); readers treat those as ownerless.
+        self.principal_id = principal_id
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._logger = logging.getLogger("SlavikAI.Tracer")
 
     def log(self, event_type: str, message: str, meta: dict[str, JSONValue] | None = None) -> None:
+        stamped_meta: dict[str, JSONValue] = dict(meta or {})
+        if self.principal_id is not None:
+            stamped_meta["principal_id"] = self.principal_id
         record: TraceRecord = {
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "event": event_type,
             "message": message,
-            "meta": meta or {},
+            "meta": stamped_meta,
         }
         sanitized_record = sanitize_record(
             {
@@ -79,6 +88,11 @@ class Tracer:
                 "meta": record["meta"],
             },
         )
+        # The stamp is authoritative attribution, not caller payload:
+        # sanitizer truncation of a heavy meta must not drop it.
+        sanitized_meta = sanitized_record.get("meta")
+        if self.principal_id is not None and isinstance(sanitized_meta, dict):
+            sanitized_record["meta"] = {**sanitized_meta, "principal_id": self.principal_id}
         with _WRITE_LOCK:
             _rotate_log_if_needed(
                 self.path,
@@ -111,6 +125,11 @@ class Tracer:
             meta = data.get("meta")
             if meta is not None and not isinstance(meta, dict):
                 bad_lines += 1
+                continue
+            if (
+                self.principal_id is not None
+                and (meta or {}).get("principal_id") != self.principal_id
+            ):
                 continue
             record: TraceRecord = {
                 "timestamp": str(data.get("timestamp")),

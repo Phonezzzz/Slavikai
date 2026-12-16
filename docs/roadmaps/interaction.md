@@ -323,11 +323,16 @@ approved/running план возвращается в draft без approvals, `a
 сброшены; ответ import честно перечисляет санитизацию в `sanitized`); лимит сессий
 prune'ится per-principal под общим бюджетом экземпляра: при исчерпании бюджета новая
 сессия отклоняется явно, чужие не вытесняются, вместимость import проверяется до
-replace; automation trace diagnostics
-(`/slavik/trace`, `/slavik/tool-calls`, `/slavik/feedback`) требуют владения трейсом
-через сообщение своей сессии либо admin Bearer — `/v1` не пишет сообщения в hub-сессии,
-а глобальный trace log principal не записывает, поэтому владение automation-трейсом
-недоказуемо по данным и plain api token получает 404 `trace_not_found`; повышение
+replace; trace/tool-call логи штампуются principal'ом при записи
+(`Tracer`/`ToolCallLogger` привязаны к `user_id` агента, штамп перезаписывает
+caller meta и не отдаётся читателю), поэтому automation trace diagnostics
+(`/slavik/trace`, `/slavik/tool-calls`, `/slavik/feedback`) допускают владельца
+трейса по attribution штампа `interaction_logged`, владельца сессии либо admin
+Bearer — свой `/v1` трейс читается своим токеном без hub-сообщений; non-admin
+читатель получает только события/tool calls со своим штампом (перемешанные чужие
+и legacy без штампа вырезаются даже из session-owned группы, UI lane сохраняет
+session ownership и получает ту же фильтрацию содержимого), чужой/legacy/конфликт
+attribution неотличим от отсутствующего (404 `trace_not_found`); повышение
 сессии до yolo, переход в desktop mode, старт локальной Ollama и STT — owner-only
 (403 `owner_required`), member сохраняет sandbox/index и ask/plan/act/auto. Отказ по
 чужой сессии унифицирован с отсутствующей (`404 session_not_found`) на
@@ -388,9 +393,10 @@ pathname-проверки `is_symlink()` нет; HTTP STT остаётся owner
 без диска (multipart bytes). Отдельных audio list/delete/download endpoints нет: листинг/
 чтение/запись audio — через fs tool в sandbox-области вызывающего,
 session download/export привязаны к principal сессии. Claim
-`identity.principal_isolation` v14 (partial — остаток ниже
+`identity.principal_isolation` v15 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
-audio — `tests/test_principal_audio_isolation.py`.
+audio — `tests/test_principal_audio_isolation.py`,
+trace attribution — `tests/test_trace_principal_attribution.py`.
 
 **Остаток.** Claim остаётся partial. Существующие сессии member с уже
 установленным yolo/desktop не мигрируются молча — решение Owner, если такие
@@ -404,6 +410,11 @@ member+index как продуктовое решение в каноне не �
 каталогу вне home, доступному процессу, кроме private runtime paths. Создание
 сессии по клиентскому id отличимо от отказа (см. выше). `/healthz` публичен,
 но version/build_sha больше не отдаёт (только owner diagnostics, см. E08).
+Legacy trace/tool-call записи без штампа владельца не имеют: non-admin они
+недоступны (session-owned legacy трейс отдаёт non-admin читателю пустое
+содержимое), admin/local читает всё; static/direct owner Agent штампует
+`local`, и это содержимое получает только owner-role UI читатель, scoped
+factory штампует точный request principal.
 Audio-файлы, которые member/automation синтез успел записать в ранее
 общий `sandbox/audio` до разделения, остаются в области owner и не
 мигрируются. Direct/local конструкция audio tools без привязанного root

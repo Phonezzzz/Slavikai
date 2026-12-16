@@ -20,8 +20,11 @@ _WRITE_LOCK = threading.Lock()
 class ToolCallLogger:
     """Журнал вызовов инструментов с хранением на диске."""
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, principal_id: str | None = None) -> None:
         self.path = path or DEFAULT_LOG_PATH
+        # Bound principal stamp, same contract as core.tracer.Tracer:
+        # overwrites caller meta, None keeps legacy unstamped records.
+        self.principal_id = principal_id
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._logger = logging.getLogger("SlavikAI.ToolCallLogger")
 
@@ -66,15 +69,21 @@ class ToolCallLogger:
         meta: dict[str, JSONValue] | None = None,
         args: dict[str, JSONValue] | None = None,
     ) -> None:
+        stamped_meta: dict[str, JSONValue] | None = dict(meta) if meta else None
+        if self.principal_id is not None:
+            stamped_meta = {**(stamped_meta or {}), "principal_id": self.principal_id}
         record = ToolCallRecord(
             timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
             tool=tool,
             ok=ok,
             error=error,
-            meta=meta,
+            meta=stamped_meta,
             args=args,
         )
         payload = sanitize_record(record.__dict__)
+        payload_meta = payload.get("meta")
+        if self.principal_id is not None and isinstance(payload_meta, dict):
+            payload["meta"] = {**payload_meta, "principal_id": self.principal_id}
         with _WRITE_LOCK:
             self._rotate_log_if_needed()
             with self.path.open("a", encoding="utf-8") as handle:
@@ -94,6 +103,11 @@ class ToolCallLogger:
             data = safe_json_loads(line)
             if not isinstance(data, dict):
                 bad_lines += 1
+                continue
+            meta_raw = data.get("meta")
+            if self.principal_id is not None and (
+                not isinstance(meta_raw, dict) or meta_raw.get("principal_id") != self.principal_id
+            ):
                 continue
             records.append(
                 ToolCallRecord(
