@@ -230,7 +230,7 @@ state, workflow event) под freshness capture и этим seq-watermark,
 сначала active generation, cancelling монотонен на поколение; absent
 ничего не утверждает, снимает только свежий explicit null. Экспорт сессии по-прежнему несёт
 только `run_stop`: `active_generation` — живое состояние реестра и
-не персистится. Claim `ui.mode_presentation` v6, по-прежнему partial.
+не персистится. Claim `ui.mode_presentation` v10, по-прежнему partial.
 
 Состояние bridge и браузера в среде «Этот компьютер» показано по
 фактам: verified-owner-only `GET /ui/api/target-state` (граница

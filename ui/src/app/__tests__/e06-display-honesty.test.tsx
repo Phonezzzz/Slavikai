@@ -150,3 +150,68 @@ describe('final tool summary honesty', () => {
     expect(tool?.kind === 'tool' ? tool.summary : null).toBe('Детали трассировки');
   });
 });
+
+describe('review fix pass', () => {
+  it('keeps terminal auto fact visible after leaving Auto mode', () => {
+    const autoState = parseAutoState({
+      run_id: 'r', status: 'failed_internal', goal: 'Починить авторизацию',
+      started_at: '2026-01-01T03:00:00', updated_at: '2026-01-01T03:04:05',
+      planner: {}, plan: null, coders: [], merge: {}, verifier: null,
+      approval: null, error: 'Сбой исполнителя',
+    });
+    render(<RunStatusStrip mode="ask" activePlan={null} activeTask={null}
+      autoState={autoState} decision={null} />);
+    expect(screen.getByText('Починить авторизацию')).toBeTruthy();
+    expect(screen.getByText('Ошибка')).toBeTruthy();
+    expect(screen.getByText(/Сбой исполнителя/)).toBeTruthy();
+    expect(screen.queryByText('Цель работы сервером не указана.')).toBeNull();
+    expect(screen.queryByText('Нет активной работы')).toBeNull();
+  });
+
+  it('does not claim composer blocking for an executing decision', () => {
+    const decision = parseUiDecision(decisionPayload({
+      status: 'executing',
+      options: [{ broken: true }],
+    }))!;
+    render(<DecisionPanel decision={decision} busy={false} error={null} onRespond={vi.fn()} />);
+    expect(screen.getByText(/Ответ уже дан/)).toBeTruthy();
+    expect(screen.queryByText(/Блокирует отправку/)).toBeNull();
+    expect(screen.queryByText(/Варианты ответа нечитаемы/)).toBeNull();
+  });
+
+  it('fail-closes approve/execute for a partially unreadable plan', () => {
+    const plan = parsePlanEnvelope({
+      plan_id: 'P', plan_hash: 'H', plan_revision: 2, status: 'approved',
+      goal: 'Цель', scope_in: ['Файлы', 42], scope_out: [], assumptions: [],
+      inputs_needed: [], audit_log: [],
+      steps: [
+        { step_id: 'S1', title: 'Шаг', description: '', allowed_tool_kinds: ['read'],
+          acceptance_checks: [], status: 'todo', details: null },
+        { title: 'Без id', status: 'todo' },
+      ],
+      exit_criteria: [], created_at: '', updated_at: '',
+    })!;
+    expect(plan.content_unreadable).toBe(true);
+    render(<PlanPanel mode="act" plan={plan} task={null} modeTransitions={null}
+      busy={false} cancelling={false} blocked={false} error={null}
+      onDraft={vi.fn()} onApprove={vi.fn()} onExecute={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.getByText(/Содержимое плана показано неполно/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Выполнить план' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('keeps a fully readable plan approvable', () => {
+    const plan = parsePlanEnvelope({
+      plan_id: 'P', plan_hash: 'H', plan_revision: 1, status: 'draft',
+      goal: 'Цель', scope_in: [], scope_out: [], assumptions: [],
+      inputs_needed: [], audit_log: [],
+      steps: [{ step_id: 'S1', title: 'Шаг', description: '', allowed_tool_kinds: [],
+        acceptance_checks: [], status: 'todo', details: null }],
+      exit_criteria: [], created_at: '', updated_at: '',
+    })!;
+    expect(plan.content_unreadable).toBeUndefined();
+    render(<PlanPanel mode="plan" plan={plan} task={null} modeTransitions={null}
+      busy={false} cancelling={false} blocked={false} error={null}
+      onDraft={vi.fn()} onApprove={vi.fn()} onExecute={vi.fn()} onCancel={vi.fn()} />);
+    expect((screen.getByRole('button', { name: 'Согласовать план' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+});

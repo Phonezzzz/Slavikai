@@ -32,8 +32,20 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
   // Answer options the client could not fully read (or none at all on a
   // pending decision) must not silently narrow the choice: responding
   // is fail-closed and the gap is shown instead of a dead end.
-  const optionsUnreadable = decision.optionsUnreadable === true
-    || (decision.status === 'pending' && decision.options.length === 0);
+  const optionsUnreadable = decision.status === 'pending'
+    && (decision.optionsUnreadable === true || decision.options.length === 0);
+  // The blocking label states only what the composer actually does in
+  // this state: pending+blocking and unreadable lock it; an answered
+  // (executing) or expired decision no longer blocks anything.
+  const blockingLabel = isUnreadable
+    ? 'Отправка заблокирована, пока решение не прояснится'
+    : isExecuting
+      ? 'Ответ уже дан'
+      : isExpired
+        ? 'Решение истекло'
+        : decision.blocking
+          ? 'Блокирует отправку до ответа'
+          : 'Не блокирует отправку';
   const freshness = formatUpdatedAtLabel(decision.updated_at);
   const userAuthExpiresAt = isUserAuth && typeof decision.proposed_action?.attempt_expires_at === 'string'
     ? decision.proposed_action.attempt_expires_at
@@ -133,7 +145,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
             </p>
             <p className="mt-1 text-xs text-zinc-400">Причина: {decision.reason}</p>
             <p className="mt-1 text-xs text-zinc-400">
-              {decision.blocking ? 'Блокирует отправку до ответа' : 'Не блокирует отправку'}
+              {blockingLabel}
               {freshness ? ` · ${freshness}` : ''}
             </p>
             {optionsUnreadable && !isExpired && !isUnreadable ? (

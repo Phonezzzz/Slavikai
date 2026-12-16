@@ -27,7 +27,13 @@ export function RunStatusStrip({
   autoState,
   decision,
 }: RunStatusStripProps) {
-  const status = deriveComputerStatus({ mode, activePlan, activeTask, autoState, decision });
+  // The strip exists to show the auto run fact, including its terminal
+  // state after the user leaves Auto mode: derive it as an auto fact,
+  // not through the current mode (which would fall through to idle and
+  // lose goal/terminal/error).
+  const status = deriveComputerStatus({
+    mode: autoState ? 'auto' : mode, activePlan, activeTask, autoState, decision,
+  });
   const goalMissing = autoState != null && !status.goal;
   return (
     <section

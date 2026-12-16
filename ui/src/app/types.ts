@@ -231,6 +231,11 @@ export type PlanEnvelope = {
   // carries no fact, the version is shown as unknown and approve/execute
   // binding is fail-closed.
   plan_revision_known?: boolean;
+  // True when part of the plan content was present but not parseable
+  // (dropped steps/list items, non-array sections, empty goal): the
+  // displayed plan may be narrower than the server plan, so
+  // approve/execute are fail-closed.
+  content_unreadable?: boolean;
   status: PlanStatus;
   goal: string;
   scope_in: string[];

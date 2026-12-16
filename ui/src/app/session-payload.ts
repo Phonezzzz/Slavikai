@@ -1140,13 +1140,23 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
   const planRevision = planRevisionKnown
     ? Math.floor(candidate.plan_revision as number)
     : 1;
-  const normalizeStringList = (input: unknown): string[] =>
-    Array.isArray(input)
-      ? input.filter((item): item is string => typeof item === 'string')
-      : [];
+  let contentUnreadable = typeof candidate.goal !== 'string' || !candidate.goal.trim();
+  const normalizeStringList = (input: unknown): string[] => {
+    if (!Array.isArray(input)) {
+      if (input !== undefined) contentUnreadable = true;
+      return [];
+    }
+    const strings = input.filter((item): item is string => typeof item === 'string');
+    if (strings.length !== input.length) contentUnreadable = true;
+    return strings;
+  };
+  if (!Array.isArray(candidate.steps)) contentUnreadable = true;
   const stepsRaw = Array.isArray(candidate.steps) ? candidate.steps : [];
-  const steps = stepsRaw
-    .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
+  const objectSteps = stepsRaw.filter(
+    (item): item is Record<string, unknown> => !!item && typeof item === 'object',
+  );
+  if (objectSteps.length !== stepsRaw.length) contentUnreadable = true;
+  const steps = objectSteps
     .map((step) => {
       const rawStatus = step.status;
       const stepStatus: PlanStepStatus =
@@ -1169,6 +1179,15 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
       };
     })
     .filter((step) => step.step_id.trim().length > 0);
+  if (steps.length !== objectSteps.length) contentUnreadable = true;
+  if (!Array.isArray(candidate.audit_log) && candidate.audit_log !== undefined) {
+    contentUnreadable = true;
+  }
+  const scopeIn = normalizeStringList(candidate.scope_in);
+  const scopeOut = normalizeStringList(candidate.scope_out);
+  const assumptions = normalizeStringList(candidate.assumptions);
+  const inputsNeeded = normalizeStringList(candidate.inputs_needed);
+  const exitCriteria = normalizeStringList(candidate.exit_criteria);
   return {
     plan_id: typeof candidate.plan_id === 'string' ? candidate.plan_id : '',
     plan_hash: typeof candidate.plan_hash === 'string' ? candidate.plan_hash : '',
@@ -1176,13 +1195,14 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
     plan_revision_known: planRevisionKnown,
     status,
     goal: typeof candidate.goal === 'string' ? candidate.goal : '',
-    scope_in: normalizeStringList(candidate.scope_in),
-    scope_out: normalizeStringList(candidate.scope_out),
-    assumptions: normalizeStringList(candidate.assumptions),
-    inputs_needed: normalizeStringList(candidate.inputs_needed),
+    scope_in: scopeIn,
+    scope_out: scopeOut,
+    assumptions,
+    inputs_needed: inputsNeeded,
     audit_log: Array.isArray(candidate.audit_log) ? candidate.audit_log : [],
     steps,
-    exit_criteria: normalizeStringList(candidate.exit_criteria),
+    exit_criteria: exitCriteria,
+    ...(contentUnreadable ? { content_unreadable: true } : {}),
     created_at: typeof candidate.created_at === 'string' ? candidate.created_at : '',
     updated_at: typeof candidate.updated_at === 'string' ? candidate.updated_at : '',
     approved_at: typeof candidate.approved_at === 'string' ? candidate.approved_at : null,
