@@ -363,6 +363,15 @@ class BrowserService:
         # Guards the session map and the stranded list only; backend
         # operations never run under it.
         self._lock = threading.Lock()
+        # Per-profile creation locks: concurrent creators of one
+        # profile serialize instead of racing the lease flock (the
+        # loser would see a spurious profile_busy while the winner is
+        # still constructing its backend). RLock, not Lock: a lease
+        # provider or backend factory that re-enters handle() for the
+        # same profile on the same thread must not deadlock. Entries
+        # are bounded by the distinct profiles this service ever
+        # serves and are never removed (removal would race waiters).
+        self._creation_locks: dict[tuple[str, str], threading.RLock] = {}
         _register_live_service(self)
 
     def handle(self, profile: BrowserProfile, request: ToolRequest) -> ToolResult:
@@ -370,7 +379,11 @@ class BrowserService:
         with self._lock:
             session = self._sessions.get(key)
         if session is None:
-            session = self._create_session(key, profile)
+            with self._creation_lock(key):
+                with self._lock:
+                    session = self._sessions.get(key)
+                if session is None:
+                    session = self._create_session(key, profile)
         if _operation(request) != "close":
             return session.backend.handle(request)
         # Сессия снимается до закрытия: упавший close не оставляет в map
@@ -387,6 +400,10 @@ class BrowserService:
         else:
             self._strand(key, session.lease)
         return result
+
+    def _creation_lock(self, key: tuple[str, str]) -> threading.RLock:
+        with self._lock:
+            return self._creation_locks.setdefault(key, threading.RLock())
 
     def _create_session(self, key: tuple[str, str], profile: BrowserProfile) -> _BrowserSession:
         """Create the profile session, safe against a concurrent creator.

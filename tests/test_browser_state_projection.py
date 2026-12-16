@@ -252,10 +252,13 @@ def test_retired_service_leaves_registry_without_breaking_snapshot() -> None:
     assert snapshot.lease == LEASE_NOT_HELD
 
 
-def test_concurrent_handle_creates_one_session_and_closes_redundant() -> None:
+def test_concurrent_handle_creates_exactly_one_session() -> None:
+    # Per-key creation locks serialize creators: concurrent handle()
+    # for one profile constructs one backend and takes one lease;
+    # the waiter reuses the installed session. No redundant session
+    # is created, overwritten or leaked.
     owner = _owner()
     profile = BrowserProfile.default(owner_id=owner)
-    barrier = threading.Barrier(2)
     backends: list[_FakeBackend] = []
     leases: list[_FakeLease] = []
     guard = threading.Lock()
@@ -264,9 +267,6 @@ def test_concurrent_handle_creates_one_session_and_closes_redundant() -> None:
         backend = _FakeBackend()
         with guard:
             backends.append(backend)
-        # Both creators are inside the factory at once: the race the
-        # double-check exists for.
-        barrier.wait(timeout=10)
         return backend
 
     def lease_provider(_profile: BrowserProfile) -> _FakeLease:
@@ -279,21 +279,20 @@ def test_concurrent_handle_creates_one_session_and_closes_redundant() -> None:
     results: list[ToolResult] = []
     threads = [
         threading.Thread(target=lambda: results.append(service.handle(profile, _request())))
-        for _ in range(2)
+        for _ in range(4)
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=15)
 
-    assert len(results) == 2
+    assert len(results) == 4
     assert all(result.ok for result in results)
-    assert len(backends) == 2
-    # Exactly one session survives; the redundant backend was closed
-    # and its lease released instead of leaking.
+    assert len(backends) == 1
+    assert len(leases) == 1
+    assert not backends[0].closed
+    assert not leases[0].released
     assert service.is_active(profile)
-    assert sum(backend.closed for backend in backends) == 1
-    assert sum(lease.released for lease in leases) == 1
     snapshot = browser_state_snapshot(owner)
     assert snapshot.session == SESSION_PRESENT
     assert snapshot.lease == LEASE_HELD_BY_SESSION
@@ -321,4 +320,48 @@ def test_profile_busy_from_racing_creator_uses_installed_session() -> None:
     )
     result = service.handle(profile, _request())
     assert result.ok
+    assert service.is_active(profile)
+
+
+def test_concurrent_handle_waits_for_creator_instead_of_profile_busy() -> None:
+    # Real lease provider semantics: the flock is exclusive, so a
+    # second acquisition while the winner is still constructing its
+    # backend raises profile_busy. Per-key creation locks make the
+    # second caller wait and reuse the installed session instead.
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    factory_entered = threading.Event()
+    release_factory = threading.Event()
+    backends: list[_FakeBackend] = []
+    provider_calls: list[BrowserProfile] = []
+
+    def factory(_profile: BrowserProfile) -> _FakeBackend:
+        backend = _FakeBackend()
+        backends.append(backend)
+        factory_entered.set()
+        assert release_factory.wait(timeout=10)
+        return backend
+
+    def lease_provider(profile_arg: BrowserProfile) -> _FakeLease:
+        provider_calls.append(profile_arg)
+        if len(provider_calls) > 1:
+            raise BrowserProfileBusyError("flock held by creator")
+        return _FakeLease()
+
+    service = BrowserService(factory, lease_provider=lease_provider)  # type: ignore[arg-type]
+    results: list[ToolResult] = []
+    first = threading.Thread(target=lambda: results.append(service.handle(profile, _request())))
+    first.start()
+    assert factory_entered.wait(timeout=10)
+    second = threading.Thread(target=lambda: results.append(service.handle(profile, _request())))
+    second.start()
+    release_factory.set()
+    first.join(timeout=15)
+    second.join(timeout=15)
+
+    assert len(results) == 2
+    assert all(result.ok for result in results)
+    # One creator only: the waiter never reached the lease provider.
+    assert len(backends) == 1
+    assert len(provider_calls) == 1
     assert service.is_active(profile)
