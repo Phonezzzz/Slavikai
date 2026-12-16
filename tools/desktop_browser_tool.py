@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import mimetypes
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TypeVar
 from urllib.parse import urlparse
 
 from playwright.sync_api import (
     Browser,
     BrowserContext,
+    CDPSession,
     ElementHandle,
     Frame,
     Locator,
@@ -147,12 +151,40 @@ _DOCUMENT_TOKEN_PROPERTY = "__slavikai_document_token__"
 # currently connected hosts.
 # Strict masking withholds the observation when the count is
 # non-zero (or the accessor is missing: absence unconfirmed).
-# Honest limits: declarative shadow DOM
-# (``<template shadowrootmode="closed">``) and a root attached
-# through another realm's ``attachShadow`` bypass the registry;
-# current Playwright aria_snapshot/inner_text do not pierce closed
-# roots (checked on Chromium), so those stay a documented
-# remainder, not a claimed guarantee.
+# The registry alone is not complete (checked on real Chromium):
+# declarative shadow DOM (``<template shadowrootmode="closed">``,
+# parser / ``setHTMLUnsafe`` / ``setHTML``), a root attached
+# through another realm's ``attachShadow`` after that realm's
+# frame is removed, and a clone of a clonable closed root all
+# bypass it, and a MutationObserver in the init script never sees
+# the declarative template (the parser consumes it before the
+# host insertion is reported). Strict masking therefore also
+# counts closed roots through CDP ``DOM.getDocument`` with
+# ``pierce=True`` (``shadowRootType == "closed"``, open and
+# user-agent roots ignored, iframe ``contentDocument`` followed,
+# inert ``templateContent`` not followed), which sees every
+# connected closed root however it was created; removing the
+# host removes it from that tree. The CDP calls (session creation
+# and ``DOM.getDocument``) have no driver timeout in Playwright
+# 1.62 and hang on a frame whose main thread is blocked (checked
+# on Chromium, including ``CDPSession.detach``, which is therefore
+# never called), so they run only after the JS mask/verify phase
+# succeeded in every frame, and each is bounded by the remaining
+# masking budget: a watchdog thread cancels the driver task when
+# the budget expires (``_bounded_cdp_call``), which releases the
+# single desktop executor with a static refusal instead of hanging
+# it — a main thread that blocks between the JS verify and the
+# CDP request included; if the task is not recognized by
+# qualname, the watchdog escalates to every task created during
+# the call. If the driver loop cannot be identified for that
+# cancellation, the CDP call is refused before it starts
+# (fail-closed), never run unbounded. Honest remainder: this is
+# cancellation of the identified/escalated driver task (verified
+# on real Chromium), not a hard deadline for a driver loop that
+# cannot process cancellation at all, and
+# non-strict masking does not withhold on closed roots
+# (aria_snapshot/inner_text do not pierce them, checked on
+# Chromium).
 _CLOSED_SHADOW_COUNT_PROPERTY = "__slavikai_closed_shadow_count__"
 _DOCUMENT_ORIGIN_INIT_SCRIPT = (
     "try { Object.defineProperty(window, "
@@ -548,6 +580,13 @@ class DesktopBrowserTool:
         self._service.close(self._profile)
 
 
+_CDP_CALL = TypeVar("_CDP_CALL")
+# Driver tasks a strict-masking CDP wait can block in. The sync API
+# exposes no timeout for either call (Playwright 1.62), so the
+# watchdog below identifies the task by coroutine qualname.
+_CDP_TASK_QUALNAMES = ("BrowserContext.new_cdp_session", "CDPSession.send")
+
+
 class PlaywrightBrowserBackend:
     """Playwright backend with a dedicated persistent profile per session.
 
@@ -590,6 +629,12 @@ class PlaywrightBrowserBackend:
         # закрытии страницы (close_tab/close) — секреты, введённые вручную,
         # могут оставаться в полях страницы после «Готово».
         self._strict_masking_pages: set[str] = set()
+        # E02 declarative closed shadow: CDP-сессии строгой проверки
+        # по page_id. Сессия кешируется и никогда не detach-ится:
+        # detach на зависшем main thread висит без таймаута
+        # (проверено на Chromium); закрытие страницы/контекста
+        # убивает сессию само, здесь только сбрасывается ссылка.
+        self._cdp_sessions: dict[str, CDPSession] = {}
         # E02-T04 rework: ошибка неподтверждённого закрытия Chromium. Пока она
         # сохранена, close() не превращается в подтверждённое закрытие, а
         # новый контекст на этом профиле не стартует.
@@ -900,6 +945,7 @@ class PlaywrightBrowserBackend:
             self._pages.pop(page_id, None)
             # Страница закрыта — строгий режим маскировки для неё окончен.
             self._strict_masking_pages.discard(page_id)
+            self._cdp_sessions.pop(page_id, None)
             self._active_page_id = next(iter(self._pages), None)
             return ToolResult.success(
                 {
@@ -955,6 +1001,183 @@ class PlaywrightBrowserBackend:
             raise _SafeBrowserError(failure)
         return count
 
+    @staticmethod
+    def _bounded_cdp_call(
+        call: Callable[[], _CDP_CALL],
+        *,
+        loop_owner: object,
+        failure: str,
+        budget_seconds: list[float],
+    ) -> _CDP_CALL:
+        """One CDP wait bounded by the remaining masking budget.
+
+        ``new_cdp_session`` and ``CDPSession.send`` have no driver
+        timeout in the sync API: on a page whose main thread blocks
+        after the bounded JS verify they would hang the single
+        desktop executor (and with it every later desktop operation
+        and resource close) instead of refusing. A watchdog thread
+        therefore cancels the driver task when the budget expires;
+        cancelling it releases the sync caller with
+        ``CancelledError`` (checked on real Chromium; the late CDP
+        response is discarded by the driver and the session stays
+        usable, though the caller drops it anyway). At the deadline
+        only tasks created after this call started and matching a
+        CDP coroutine qualname are cancelled; if the caller is
+        still blocked after a grace period (task not recognized
+        under a driver refactor), the watchdog escalates to every
+        task created after this call started — background driver
+        tasks predating the call are never touched. This is not a
+        hard deadline for a driver loop that cannot process the
+        cancellation at all; that case stays a documented
+        remainder, not a claimed guarantee. If the driver loop
+        cannot be identified up front, the call is refused before
+        it starts. Elapsed time is deducted from the shared
+        masking budget, and a call that only returns after the
+        watchdog fired is still a refusal.
+        """
+        if budget_seconds[0] <= 0:
+            raise _SafeBrowserError(failure)
+        loop = getattr(loop_owner, "_loop", None)
+        if not isinstance(loop, asyncio.AbstractEventLoop) or loop.is_closed():
+            raise _SafeBrowserError(failure)
+        try:
+            known_tasks = {id(task) for task in asyncio.all_tasks(loop)}
+        except Exception as exc:  # noqa: BLE001 - mapped to static refusal
+            raise _SafeBrowserError(failure) from exc
+        done = threading.Event()
+        watchdog_fired = threading.Event()
+
+        def watchdog() -> None:
+            if done.wait(budget_seconds[0]):
+                return
+            deadline = time.monotonic()
+            while not done.is_set():
+                try:
+                    tasks = asyncio.all_tasks(loop)
+                except Exception:  # noqa: BLE001 - retry until caller returns
+                    tasks = set()
+                # Escalation: a CDP task not recognized by qualname
+                # (driver refactor) must not leave the caller
+                # blocked forever — after a grace period every task
+                # created during this call is cancelled.
+                escalate = time.monotonic() - deadline > 1
+                targets = [
+                    task
+                    for task in tasks
+                    if id(task) not in known_tasks
+                    and not task.done()
+                    and (
+                        escalate
+                        or getattr(task.get_coro(), "__qualname__", "").rsplit("<locals>.", 1)[-1]
+                        in _CDP_TASK_QUALNAMES
+                    )
+                ]
+                for task in targets:
+                    watchdog_fired.set()
+                    loop.call_soon_threadsafe(task.cancel)
+                # Cancellation lands asynchronously; keep retrying
+                # while the caller is still blocked (the task may
+                # also appear only after the deadline).
+                done.wait(0.5 if targets else 0.05)
+
+        thread = threading.Thread(target=watchdog, name="slavikai-cdp-watchdog", daemon=True)
+        started = time.monotonic()
+        thread.start()
+        try:
+            result = call()
+        except BaseException as exc:
+            done.set()
+            if watchdog_fired.is_set():
+                # The watchdog cancelled the driver task: the sync
+                # caller surfaces CancelledError (a BaseException,
+                # not mapped by callers exception handlers). It is
+                # this bounded refusal, not external cancellation.
+                raise _SafeBrowserError(failure) from exc
+            raise
+        finally:
+            budget_seconds[0] -= time.monotonic() - started
+        done.set()
+        thread.join(timeout=1)
+        if watchdog_fired.is_set():
+            raise _SafeBrowserError(failure)
+        return result
+
+    def _closed_shadow_count_cdp(
+        self, page_id: str, page: Page, *, failure: str, budget_seconds: list[float]
+    ) -> int:
+        """Connected closed shadow roots in the page, counted via CDP.
+
+        ``DOM.getDocument(depth=-1, pierce=True)`` is the only read
+        that sees declarative / cross-realm / cloned closed roots
+        (see the registry comment above). Only the count leaves
+        this method: the returned tree carries attribute values
+        and text, so it is never logged or returned, and any
+        driver error or malformed tree is the same static
+        fail-closed refusal as an unconfirmed JS verify. The
+        walk is iterative (page depth is page-controlled) and
+        follows ``children``, ``shadowRoots`` and iframe
+        ``contentDocument``; inert ``templateContent`` is not
+        followed, so a declarative template inside an inert
+        ``<template>`` (no shadow root in the document) does not
+        withhold the observation. Callers must gate this on a
+        successful bounded JS verify, and both CDP waits (session
+        creation and the request) are bounded by the remaining
+        masking budget via ``_bounded_cdp_call``.
+        """
+        session = self._cdp_sessions.get(page_id)
+        try:
+            if session is None:
+                session = self._bounded_cdp_call(
+                    lambda: page.context.new_cdp_session(page),
+                    loop_owner=page.context,
+                    failure=failure,
+                    budget_seconds=budget_seconds,
+                )
+                self._cdp_sessions[page_id] = session
+            document = self._bounded_cdp_call(
+                lambda: session.send("DOM.getDocument", {"depth": -1, "pierce": True}),
+                loop_owner=session,
+                failure=failure,
+                budget_seconds=budget_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001 - mapped to static refusal
+            # A failed session is not reused: the next strict
+            # observation creates a fresh one instead of trusting
+            # a half-dead channel.
+            self._cdp_sessions.pop(page_id, None)
+            raise _SafeBrowserError(failure) from exc
+        if not isinstance(document, dict) or not isinstance(document.get("root"), dict):
+            raise _SafeBrowserError(failure)
+        count = 0
+        stack: list[object] = [document["root"]]
+        while stack:
+            node = stack.pop()
+            if not isinstance(node, dict):
+                raise _SafeBrowserError(failure)
+            shadow_roots = node.get("shadowRoots")
+            if shadow_roots is not None:
+                if not isinstance(shadow_roots, list):
+                    raise _SafeBrowserError(failure)
+                for root in shadow_roots:
+                    if not isinstance(root, dict) or not isinstance(
+                        root.get("shadowRootType"), str
+                    ):
+                        raise _SafeBrowserError(failure)
+                    if root["shadowRootType"] == "closed":
+                        count += 1
+                    stack.append(root)
+            children = node.get("children")
+            if children is not None:
+                if not isinstance(children, list):
+                    raise _SafeBrowserError(failure)
+                stack.extend(children)
+            content_document = node.get("contentDocument")
+            if content_document is not None:
+                if not isinstance(content_document, dict):
+                    raise _SafeBrowserError(failure)
+                stack.append(content_document)
+        return count
+
     @contextlib.contextmanager
     def _masked_fields(
         self,
@@ -971,8 +1194,10 @@ class PlaywrightBrowserBackend:
         login page until it is closed): an MFA code can sit in a plain
         field without ``autocomplete``, and absence of secrets cannot
         be confirmed otherwise. Strict masking also withholds the
-        read when the document holds a registered closed shadow root
-        (see ``_CLOSED_SHADOW_COUNT_PROPERTY``): its fields are
+        read when the document holds a closed shadow root: the
+        init-script registry (see ``_CLOSED_SHADOW_COUNT_PROPERTY``)
+        plus the CDP pierce count for declarative / cross-realm /
+        cloned roots the registry cannot see. Its fields are
         unreachable, so absence cannot be confirmed. Otherwise only
         structurally sensitive fields (password / password-or-OTP
         autocomplete on input, textarea and contenteditable roots,
@@ -1022,6 +1247,10 @@ class PlaywrightBrowserBackend:
                     frame, verify_js, failure=unconfirmed, budget_seconds=budget
                 ):
                     raise _SafeBrowserError(unconfirmed)
+            if strict and self._closed_shadow_count_cdp(
+                page_id, page, failure=unconfirmed, budget_seconds=budget
+            ):
+                raise _SafeBrowserError(unconfirmed)
             yield masked, strict
             # Re-verify on the current frame set before the caller may
             # use what it read: values restored by page JS during the
@@ -1033,6 +1262,10 @@ class PlaywrightBrowserBackend:
                     frame, verify_js, failure=unconfirmed, budget_seconds=budget
                 ):
                     raise _SafeBrowserError(unconfirmed)
+            if strict and self._closed_shadow_count_cdp(
+                page_id, page, failure=unconfirmed, budget_seconds=budget
+            ):
+                raise _SafeBrowserError(unconfirmed)
         except BaseException as exc:
             # Первичная причина отказа сохраняется: на зависшей
             # странице restore тоже упадёт по таймауту, но observation
@@ -1200,6 +1433,7 @@ class PlaywrightBrowserBackend:
         self._active_page_id = None
         self._handoff = None
         self._strict_masking_pages.clear()
+        self._cdp_sessions.clear()
         self._context = None
         self._browser = None
         self._playwright = None

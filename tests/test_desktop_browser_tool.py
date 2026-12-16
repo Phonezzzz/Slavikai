@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -170,9 +171,29 @@ class _EmptyMaskingFrame:
         return False
 
 
+class _NoClosedShadowCDPSession:
+    """Strict masking CDP pierce check: no closed roots on fake pages.
+
+    Declarative closed behaviour is covered in test_login_handoff.py;
+    here the fake only proves strict read/find still work when the
+    CDP count confirms zero. ``detach`` is deliberately absent.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        # Production refuses an unbounded CDP wait when the driver
+        # loop cannot be identified; the fake models it.
+        self._loop = loop
+
+    def send(self, method: str, params: dict[str, object]) -> dict[str, object]:
+        assert method == "DOM.getDocument"
+        assert params == {"depth": -1, "pierce": True}
+        return {"root": {"nodeName": "#document", "children": []}}
+
+
 class InteractivePage:
     def __init__(self, *, url: str = "https://example.test/start") -> None:
         self.url = url
+        self.context = InteractiveContext()
         self.closed = False
         self.front = False
         self.locators: dict[str, InteractiveLocator] = {}
@@ -231,11 +252,17 @@ class InteractiveContext:
     def __init__(self) -> None:
         self.closed = False
         self.created_pages: list[InteractivePage] = []
+        self._loop = asyncio.new_event_loop()
 
     def new_page(self) -> InteractivePage:
         page = InteractivePage(url="about:blank")
+        page.context = self
         self.created_pages.append(page)
         return page
+
+    def new_cdp_session(self, page: InteractivePage) -> _NoClosedShadowCDPSession:
+        del page
+        return _NoClosedShadowCDPSession(self._loop)
 
     def close(self) -> None:
         self.closed = True

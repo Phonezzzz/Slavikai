@@ -610,18 +610,36 @@ masking evaluate; verify —
 упавший или короткий restore (restored < masked по фрейму: поле/узлы
 contenteditable заменены страницей во время чтения и оригинал в актуальном документе
 не подтверждён) запрещает результат, а не оставляет маску в форме с потерянным
-оригиналом. Strict-masking запрещает observation при зарегистрированном closed
-shadow root (init-скрипт контекста оборачивает `attachShadow` до скриптов страницы,
-WeakRef-реестр с запечатанным count-accessor — удалённые компоненты не удерживаются):
-поля внутри недостижимы, отсутствие секретов не подтвердить.
-Честный остаток (не закрыт, partial): generation target seam; declarative closed
-shadow (`<template shadowrootmode>`) и `attachShadow` другого realm обходят реестр
-(текущие Playwright aria_snapshot/inner_text closed roots не пробивают — проверено
-на Chromium, это документированный остаток, не заявленная гарантия), non-strict
-masking при closed roots observation не запрещает; секрет в самом path-сегменте URL
-безопасным представлением не убирается; предки выше dedicated roots проверяются,
-но не затягиваются.
-Claim `runtime.browser.session_service` v12.
+оригиналом. Strict-masking запрещает observation при closed shadow root в документе:
+init-скрипт контекста оборачивает `attachShadow` до скриптов страницы
+(WeakRef-реестр с запечатанным count-accessor — удалённые компоненты не
+удерживаются), а declarative closed (`<template shadowrootmode>`, parser /
+`setHTMLUnsafe` / `setHTML`), `attachShadow` другого realm после удаления
+фрейма-источника и clone clonable closed root, невидимые реестру и
+MutationObserver init-скрипта (parser съедает template до отчёта о вставке
+host — проверено на реальном Chromium), считает CDP `DOM.getDocument`
+(`pierce=True`, `shadowRootType == "closed"`; open и user-agent roots не
+блокируют, iframe `contentDocument` проходится, инертный `templateContent` —
+нет; удаление host убирает его из дерева). CDP идёт только после успешного
+ограниченного JS verify по всем фреймам: уже зависшая страница запрещается
+раньше и до CDP не доходит. У CDP-вызовов (создание сессии и
+`DOM.getDocument`) в Playwright 1.62 нет driver timeout, поэтому каждый
+ограничен остатком общего бюджета маскировки: watchdog-поток отменяет
+задачу драйвера по истечении бюджета и освобождает единственный desktop
+executor статическим отказом, включая main thread, заблокировавшийся между
+JS verify и CDP; если driver loop для отмены не идентифицируется, CDP-вызов
+запрещается до старта, а не запускается неограниченно. Поля внутри closed
+root недостижимы, отсутствие секретов не подтвердить — observation
+запрещена, а не молча пропущена.
+Честный остаток (не закрыт, partial): generation target seam; отмена CDP —
+проверенная на реальном Chromium отмена идентифицированной задачи драйвера
+(с эскалацией на все задачи, созданные во время вызова, если qualname не
+распознан), а не жёсткий дедлайн для driver loop, который вообще не может
+обработать отмену; non-strict masking при closed roots observation
+не запрещает (aria_snapshot/inner_text closed roots не пробивают — проверено
+на Chromium); секрет в самом path-сегменте URL безопасным представлением не
+убирается; предки выше dedicated roots проверяются, но не затягиваются.
+Claim `runtime.browser.session_service` v13.
 
 ## Зависимости и порядок
 

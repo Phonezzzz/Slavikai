@@ -16,6 +16,7 @@ opt-in, только headless: ``SLAVIK_RUN_BROWSER_PERSISTENCE_E2E=1``.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -194,6 +195,61 @@ class _Frame:
         return self.detached
 
 
+class _CDPSession:
+    """Fake CDP: DOM.getDocument pierce tree from page counters.
+
+    Declarative / cross-realm / cloned closed roots are invisible
+    to the JS registry (``closed_shadow_hosts``) but present here,
+    exactly like real Chromium; open and user-agent roots are
+    present too and must not withhold a strict observation.
+    ``detach`` is deliberately absent: production must never call
+    it (it hangs on a busy main thread in real Chromium).
+    """
+
+    def __init__(self, page: _LoginPage, loop: asyncio.AbstractEventLoop) -> None:
+        self.page = page
+        # Production refuses an unbounded CDP wait when the driver
+        # loop cannot be identified; the fake models it.
+        self._loop = loop
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def send(self, method: str, params: dict[str, object]) -> dict[str, object]:
+        self.calls.append((method, params))
+        assert method == "DOM.getDocument"
+        assert params == {"depth": -1, "pierce": True}
+        if self.page.cdp_fail:
+            raise RuntimeError(f"cdp failed near {PASSWORD}")
+        if self.page.cdp_result is not None:
+            return self.page.cdp_result
+        page = self.page
+
+        def host(mode: str) -> dict[str, object]:
+            return {
+                "nodeName": "DIV",
+                "children": [],
+                "shadowRoots": [
+                    {"nodeName": "#document-fragment", "shadowRootType": mode, "children": []}
+                ],
+            }
+
+        children: list[dict[str, object]] = [host("closed")] * page.declarative_closed_hosts
+        children += [host("open")] * page.open_shadow_hosts
+        # Every input carries a user-agent root in real Chromium.
+        children.append(host("user-agent"))
+        if page.frame_declarative_closed_hosts:
+            children.append(
+                {
+                    "nodeName": "IFRAME",
+                    "children": [],
+                    "contentDocument": {
+                        "nodeName": "#document",
+                        "children": [host("closed")] * page.frame_declarative_closed_hosts,
+                    },
+                }
+            )
+        return {"root": {"nodeName": "#document", "children": children}}
+
+
 class _BodyLocator:
     def __init__(self, page: _LoginPage) -> None:
         self.page = page
@@ -207,6 +263,10 @@ class _BodyLocator:
         lines.extend(
             f'- textbox "{field.name}": {field.value}' for field in self.page.shadow_fields
         )
+        if self.page.declarative_on_snapshot:
+            # Closed root появился во время чтения: verify-after обязан
+            # поймать его, а не только verify-before.
+            self.page.declarative_closed_hosts = 1
         return "\n".join(lines)
 
 
@@ -227,6 +287,16 @@ class _LoginPage:
         ]
         self.frames = [_Frame(self)]
         self.closed_shadow_hosts = 0
+        # Closed roots, невидимые JS-реестру, но видимые CDP pierce:
+        # declarative parser/setHTMLUnsafe, cross-realm после удаления
+        # фрейма, clonable clone. Open/user-agent — не блокируют.
+        self.declarative_closed_hosts = 0
+        self.frame_declarative_closed_hosts = 0
+        self.open_shadow_hosts = 0
+        self.declarative_on_snapshot = False
+        self.cdp_fail = False
+        self.cdp_result: dict[str, object] | None = None
+        self.context: _Context | None = None
 
     def locator(self, selector: str) -> _BodyLocator:
         assert selector == "body"
@@ -270,6 +340,8 @@ class _Context:
         self.pages: list[_LoginPage] = []
         self.browser = object()
         self.init_scripts: list[str] = []
+        self.cdp_sessions: list[_CDPSession] = []
+        self._loop = asyncio.new_event_loop()
 
     def set_default_timeout(self, timeout: int) -> None:
         assert timeout > 0
@@ -279,8 +351,15 @@ class _Context:
 
     def new_page(self) -> _LoginPage:
         page = _LoginPage()
+        page.context = self
         self.pages.append(page)
         return page
+
+    def new_cdp_session(self, page: _LoginPage) -> _CDPSession:
+        assert page in self.pages
+        session = _CDPSession(page, self._loop)
+        self.cdp_sessions.append(session)
+        return session
 
     def close(self) -> None:
         if self.chromium.fail_close:
@@ -954,6 +1033,352 @@ def test_strict_observation_withheld_with_closed_shadow_root(
     assert PASSWORD not in repr(result.data)
     assert page.fields[1].value == PASSWORD  # восстановлено
     tool.close()
+
+
+def test_strict_observation_withheld_with_declarative_closed_shadow(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    # Declarative closed shadow JS-реестру невидим (closed_shadow_hosts=0),
+    # но CDP pierce его видит: строгая observation запрещена. Удаление
+    # host снимает счёт — следующая строгая observation проходит.
+    tool = _tool(tmp_path)
+    with pytest.raises(UserAuthRequired) as paused:
+        tool.handle(_handoff())
+    page = playwright.chromium.contexts[0].pages[0]
+    page.declarative_closed_hosts = 1
+    page.fields[1].value = PASSWORD
+    attempt = paused.value.request.attempt_id
+
+    result = tool.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "login_handoff", "url": LOGIN_URL},
+            user_auth_resume=attempt,
+        )
+    )
+
+    assert not result.ok
+    assert "masking could not be confirmed" in str(result.error)
+    assert "snapshot" not in result.data
+    assert PASSWORD not in repr(result.data)
+    assert page.fields[1].value == PASSWORD  # восстановлено
+    context = playwright.chromium.contexts[0]
+    assert len(context.cdp_sessions) == 1
+    assert context.cdp_sessions[0].calls  # CDP реально спрашивали
+
+    page.declarative_closed_hosts = 0  # host удалён из документа
+    snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+    assert snapshot.ok, snapshot.error
+    assert snapshot.data["strict_masking"] is True
+    assert PASSWORD not in repr(snapshot.data)
+    # Сессия кешируется, а не создаётся на каждую observation.
+    assert len(context.cdp_sessions) == 1
+    tool.close()
+
+
+def test_strict_observation_withheld_with_frame_declarative_closed_shadow(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    # Declarative closed внутри iframe: CDP pierce следует за
+    # contentDocument, строгая observation запрещена.
+    tool = _tool(tmp_path)
+    with pytest.raises(UserAuthRequired) as paused:
+        tool.handle(_handoff())
+    page = playwright.chromium.contexts[0].pages[0]
+    page.frame_declarative_closed_hosts = 1
+    attempt = paused.value.request.attempt_id
+
+    result = tool.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "login_handoff", "url": LOGIN_URL},
+            user_auth_resume=attempt,
+        )
+    )
+
+    assert not result.ok
+    assert "masking could not be confirmed" in str(result.error)
+    tool.close()
+
+
+def test_strict_observation_open_declarative_shadow_does_not_block(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    # Open declarative root маскировке доступен (JS обходит open
+    # shadow), user-agent roots есть у каждого input: ни тот, ни
+    # другой строгую observation не запрещают.
+    tool = _tool(tmp_path)
+    with pytest.raises(UserAuthRequired) as paused:
+        tool.handle(_handoff())
+    page = playwright.chromium.contexts[0].pages[0]
+    page.open_shadow_hosts = 2
+    page.type_credentials()
+    attempt = paused.value.request.attempt_id
+
+    result = tool.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "login_handoff", "url": LOGIN_URL},
+            user_auth_resume=attempt,
+        )
+    )
+
+    assert result.ok, result.error
+    assert PASSWORD not in repr(result.data)
+    tool.close()
+
+
+def test_strict_observation_declarative_added_during_read_withheld(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    # Closed root появился во время чтения (verify-before чист):
+    # verify-after CDP обязан запретить результат.
+    tool = _tool(tmp_path)
+    with pytest.raises(UserAuthRequired) as paused:
+        tool.handle(_handoff())
+    page = playwright.chromium.contexts[0].pages[0]
+    page.declarative_on_snapshot = True
+    attempt = paused.value.request.attempt_id
+
+    result = tool.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "login_handoff", "url": LOGIN_URL},
+            user_auth_resume=attempt,
+        )
+    )
+
+    assert not result.ok
+    assert "masking could not be confirmed" in str(result.error)
+    assert "snapshot" not in result.data
+    context = playwright.chromium.contexts[0]
+    assert len(context.cdp_sessions[0].calls) == 2  # до и после чтения
+    tool.close()
+
+
+def test_strict_observation_cdp_failure_fail_closed_and_session_dropped(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    # Ошибка CDP — неподтверждённость, а не пропуск проверки: строгая
+    # observation запрещена, текст ошибки драйвера (с секретом) не
+    # утекает, поля восстановлены, упавшая сессия не переиспользуется.
+    tool = _tool(tmp_path)
+    with pytest.raises(UserAuthRequired) as paused:
+        tool.handle(_handoff())
+    page = playwright.chromium.contexts[0].pages[0]
+    page.cdp_fail = True
+    page.fields[1].value = PASSWORD
+    attempt = paused.value.request.attempt_id
+
+    result = tool.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "login_handoff", "url": LOGIN_URL},
+            user_auth_resume=attempt,
+        )
+    )
+
+    assert not result.ok
+    assert "masking could not be confirmed" in str(result.error)
+    assert PASSWORD not in repr(result.data)
+    assert PASSWORD not in str(result.error)
+    assert page.fields[1].value == PASSWORD
+
+    page.cdp_fail = False
+    snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+    assert snapshot.ok, snapshot.error
+    assert len(playwright.chromium.contexts[0].cdp_sessions) == 2
+    tool.close()
+
+
+@pytest.mark.parametrize(
+    "cdp_result",
+    [
+        {},
+        {"root": []},
+        {"root": {"children": "nope"}},
+        {"root": {"children": [{"shadowRoots": "nope"}]}},
+        {"root": {"children": [{"shadowRoots": [{"children": []}]}]}},
+        {"root": {"children": [{"contentDocument": []}]}},
+    ],
+)
+def test_strict_observation_cdp_malformed_tree_fail_closed(
+    tmp_path: Path, playwright: _Playwright, cdp_result: dict[str, object]
+) -> None:
+    # Битое дерево CDP — отсутствие closed roots не подтверждено.
+    tool = _tool(tmp_path)
+    with pytest.raises(UserAuthRequired) as paused:
+        tool.handle(_handoff())
+    page = playwright.chromium.contexts[0].pages[0]
+    page.cdp_result = cdp_result
+    attempt = paused.value.request.attempt_id
+
+    result = tool.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "login_handoff", "url": LOGIN_URL},
+            user_auth_resume=attempt,
+        )
+    )
+
+    assert not result.ok
+    assert "masking could not be confirmed" in str(result.error)
+    tool.close()
+
+
+def test_non_strict_snapshot_does_not_call_cdp(tmp_path: Path, playwright: _Playwright) -> None:
+    # Обычный просмотр CDP не дёргает и при declarative closed не
+    # запрещается (aria_snapshot closed roots не пробивает).
+    tool = _tool(tmp_path)
+    opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": LOGIN_URL}))
+    assert opened.ok
+    page = playwright.chromium.contexts[0].pages[0]
+    page.declarative_closed_hosts = 1
+    page.type_credentials()
+
+    snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+
+    assert snapshot.ok, snapshot.error
+    assert PASSWORD not in repr(snapshot.data)
+    assert playwright.chromium.contexts[0].cdp_sessions == []
+    tool.close()
+
+
+def test_strict_busy_verify_timeout_never_reaches_cdp(
+    tmp_path: Path, playwright: _Playwright
+) -> None:
+    # CDP-запрос без driver timeout: на уже зависшей странице до него
+    # не доходим — ограниченный JS verify запрещает observation раньше.
+    tool = _tool(tmp_path)
+    with pytest.raises(UserAuthRequired) as paused:
+        tool.handle(_handoff())
+    page = playwright.chromium.contexts[0].pages[0]
+    page.frames[0].fail_on = "verify"
+    attempt = paused.value.request.attempt_id
+
+    result = tool.handle(
+        ToolRequest(
+            "desktop_browser",
+            {"operation": "login_handoff", "url": LOGIN_URL},
+            user_auth_resume=attempt,
+        )
+    )
+
+    assert not result.ok
+    assert "masking could not be confirmed" in str(result.error)
+    assert playwright.chromium.contexts[0].cdp_sessions == []
+    tool.close()
+
+
+def test_bounded_cdp_call_watchdog_cancels_driver_task() -> None:
+    # Codex P1 #416: CDP send без driver timeout. Если main thread
+    # завис после JS verify, watchdog отменяет задачу драйвера по
+    # истечении бюджета маскировки и освобождает executor отказом,
+    # а не висит неограниченно. Здесь задача-муляж с тем же
+    # qualname, что у Playwright CDPSession.send; реальный драйвер
+    # проверяет opt-in Chromium-тест ниже.
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    released = threading.Event()
+
+    class CDPSession:
+        async def send(self) -> None:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                released.set()
+                raise
+
+    def blocking_call() -> str:
+        loop.call_soon_threadsafe(lambda: asyncio.ensure_future(CDPSession().send()))
+        assert released.wait(timeout=10)
+        return "late"
+
+    budget = [0.2]
+    started = time.monotonic()
+    try:
+        with pytest.raises(ValueError, match="masking could not be confirmed"):
+            PlaywrightBrowserBackend._bounded_cdp_call(
+                blocking_call,
+                loop_owner=type("Owner", (), {"_loop": loop})(),
+                failure="sensitive field masking could not be confirmed; observation withheld",
+                budget_seconds=budget,
+            )
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=5)
+        loop.close()
+    assert time.monotonic() - started < 5
+    assert budget[0] <= 0
+
+
+def test_bounded_cdp_call_watchdog_escalates_to_unrecognized_task() -> None:
+    # DOT P2 #416: задача драйвера не распознана по qualname
+    # (рефактор драйвера) — watchdog после grace-периода отменяет
+    # все задачи, созданные во время вызова, а не ждёт вечно.
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    released = threading.Event()
+
+    async def renamed_driver_wait() -> None:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            released.set()
+            raise
+
+    def blocking_call() -> str:
+        loop.call_soon_threadsafe(lambda: asyncio.ensure_future(renamed_driver_wait()))
+        assert released.wait(timeout=10)
+        return "late"
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(ValueError, match="masking could not be confirmed"):
+            PlaywrightBrowserBackend._bounded_cdp_call(
+                blocking_call,
+                loop_owner=type("Owner", (), {"_loop": loop})(),
+                failure="sensitive field masking could not be confirmed; observation withheld",
+                budget_seconds=[0.2],
+            )
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=5)
+        loop.close()
+    # Бюджет 0.2 + grace 1 c + запас; не неограниченно.
+    assert time.monotonic() - started < 5
+
+
+def test_bounded_cdp_call_refuses_without_driver_loop_or_budget() -> None:
+    # Неограниченное CDP-ожидание не запускается вообще: без
+    # идентифицируемого driver loop (watchdog не сможет отменить)
+    # или без остатка бюджета вызов запрещён до старта.
+    called = False
+
+    def call() -> str:
+        nonlocal called
+        called = True
+        return "ok"
+
+    failure = "sensitive field masking could not be confirmed; observation withheld"
+    with pytest.raises(ValueError, match="masking could not be confirmed"):
+        PlaywrightBrowserBackend._bounded_cdp_call(
+            call, loop_owner=object(), failure=failure, budget_seconds=[1.0]
+        )
+    loop = asyncio.new_event_loop()
+    try:
+        with pytest.raises(ValueError, match="masking could not be confirmed"):
+            PlaywrightBrowserBackend._bounded_cdp_call(
+                call,
+                loop_owner=type("Owner", (), {"_loop": loop})(),
+                failure=failure,
+                budget_seconds=[0.0],
+            )
+    finally:
+        loop.close()
+    assert not called
 
 
 @pytest.mark.parametrize("phase", ["mask", "verify", "restore"])
@@ -1792,6 +2217,275 @@ def test_real_chromium_detached_closed_host_stays_registered(tmp_path: Path) -> 
             }"""
         )
         assert count == [0, 1]
+    finally:
+        tool.close()
+        server.shutdown()
+
+
+DECLARATIVE_CLOSED_HTML = """<!doctype html><html><body><h1>Sign in</h1>
+<div id="decl-closed"><template shadowrootmode="closed">
+<input type="password" value="DECL_PW_VALUE"></template></div>
+<div id="decl-open"><template shadowrootmode="open">
+<input type="password" value="OPEN_PW_VALUE"></template></div>
+<iframe id="decl-frame" srcdoc="<div id=frame-closed>
+<template shadowrootmode=closed><input value=frame-secret>
+</template></div>"></iframe>
+</body></html>
+""".replace("DECL_PW_VALUE", CLOSED_PW).replace("OPEN_PW_VALUE", PASSWORD)
+
+
+class _DeclarativeClosedHandler(_FormHandler):
+    html = DECLARATIVE_CLOSED_HTML
+
+
+@pytest.mark.skipif(
+    os.environ.get("SLAVIK_RUN_BROWSER_PERSISTENCE_E2E") != "1",
+    reason="real headless Chromium redaction check is opt-in",
+)
+def test_real_chromium_declarative_closed_shadow_strict_withheld(tmp_path: Path) -> None:
+    # Реальный Chromium: declarative closed (parser) JS-реестру невидим
+    # и MutationObserver template не видит, но строгая observation при
+    # нём запрещена (CDP pierce). Open declarative не блокирует, после
+    # удаления closed host и iframe с declarative closed строгая
+    # observation проходит и маскирует пароль в open root.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _DeclarativeClosedHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/login"
+    tool = _tool(tmp_path)
+    try:
+        opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
+        assert opened.ok, opened.error
+        backend, page_id, page = _backend_and_page(tool)
+        page.wait_for_timeout(300)  # srcdoc iframe догрузился
+        # JS-реестр declarative не видит — это и есть закрываемый обход.
+        assert page.evaluate("() => window.__slavikai_closed_shadow_count__()") == 0
+        assert page.evaluate("() => document.getElementById('decl-closed').shadowRoot") is None
+        assert page.evaluate("() => !!document.getElementById('decl-open').shadowRoot")
+
+        snapshot = tool.handle(ToolRequest("desktop_browser", {"operation": "snapshot"}))
+        assert snapshot.ok, snapshot.error
+        text = str(snapshot.data["snapshot"])
+        assert CLOSED_PW not in text
+        assert PASSWORD not in text  # пароль в open root замаскирован
+
+        with pytest.raises(ValueError, match="masking could not be confirmed"):
+            backend._observation(
+                page_id,
+                page,
+                ToolRequest("desktop_browser", {"operation": "snapshot"}),
+                mask_all_text_fields=True,
+            )
+
+        # Удаление main-frame host недостаточно: в iframe остаётся
+        # declarative closed, CDP следует за contentDocument.
+        page.evaluate("() => document.getElementById('decl-closed').remove()")
+        with pytest.raises(ValueError, match="masking could not be confirmed"):
+            backend._observation(
+                page_id,
+                page,
+                ToolRequest("desktop_browser", {"operation": "snapshot"}),
+                mask_all_text_fields=True,
+            )
+
+        page.evaluate("() => document.getElementById('decl-frame').remove()")
+        observation = backend._observation(
+            page_id,
+            page,
+            ToolRequest("desktop_browser", {"operation": "snapshot"}),
+            mask_all_text_fields=True,
+        )
+        text = str(observation["snapshot"])
+        assert CLOSED_PW not in text and PASSWORD not in text
+        # Open root пароль восстановлен после маскировки.
+        restored = page.evaluate(
+            "() => document.getElementById('decl-open').shadowRoot.querySelector('input').value"
+        )
+        assert restored == PASSWORD
+    finally:
+        tool.close()
+        server.shutdown()
+
+
+@pytest.mark.skipif(
+    os.environ.get("SLAVIK_RUN_BROWSER_PERSISTENCE_E2E") != "1",
+    reason="real headless Chromium redaction check is opt-in",
+)
+def test_real_chromium_dynamic_closed_shadow_paths_strict_withheld(tmp_path: Path) -> None:
+    # Реальный Chromium, остальные пути создания closed root мимо
+    # JS-реестра: setHTMLUnsafe declarative, cross-realm attachShadow
+    # после удаления фрейма-источника, clone clonable declarative.
+    # innerHTML и DOM-append template shadow НЕ создают (template
+    # остаётся инертным в DOM) и строгую observation не блокируют.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FormHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/login"
+    tool = _tool(tmp_path)
+    try:
+        opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
+        assert opened.ok, opened.error
+        backend, page_id, page = _backend_and_page(tool)
+
+        def strict_withheld() -> None:
+            with pytest.raises(ValueError, match="masking could not be confirmed"):
+                backend._observation(
+                    page_id,
+                    page,
+                    ToolRequest("desktop_browser", {"operation": "snapshot"}),
+                    mask_all_text_fields=True,
+                )
+
+        def strict_ok() -> None:
+            observation = backend._observation(
+                page_id,
+                page,
+                ToolRequest("desktop_browser", {"operation": "snapshot"}),
+                mask_all_text_fields=True,
+            )
+            assert PASSWORD not in str(observation["snapshot"])
+
+        strict_ok()
+
+        # innerHTML / appendChild(template): shadow не создаётся.
+        page.evaluate(
+            """() => {
+              const c = document.createElement('div');
+              c.id = 'inert';
+              c.innerHTML = '<div><template shadowrootmode="closed"><input></template></div>';
+              const h = document.createElement('div');
+              const t = document.createElement('template');
+              t.setAttribute('shadowrootmode', 'closed');
+              t.innerHTML = '<input>';
+              h.appendChild(t);
+              document.body.append(c, h);
+            }"""
+        )
+        strict_ok()
+        page.evaluate("() => document.getElementById('inert').remove()")
+
+        # setHTMLUnsafe: declarative closed создаётся динамически.
+        page.evaluate(
+            """() => {
+              const c = document.createElement('div');
+              c.id = 'unsafe';
+              document.body.appendChild(c);
+              c.setHTMLUnsafe(
+                '<div id="unsafe-host"><template shadowrootmode="closed">' +
+                '<input type="password" value="x"></template></div>'
+              );
+            }"""
+        )
+        assert page.evaluate("() => window.__slavikai_closed_shadow_count__()") == 0
+        strict_withheld()
+        page.evaluate("() => document.getElementById('unsafe-host').remove()")
+        strict_ok()
+
+        # Cross-realm attachShadow: пока iframe жив, его реестр считает
+        # host; после удаления iframe реестр теряется, CDP — нет.
+        page.evaluate(
+            """() => {
+              const f = document.createElement('iframe');
+              f.id = 'xr-frame';
+              f.srcdoc = '<p>frame</p>';
+              document.body.appendChild(f);
+            }"""
+        )
+        page.wait_for_timeout(300)
+        page.evaluate(
+            """() => {
+              const f = document.getElementById('xr-frame');
+              const h = document.createElement('div');
+              h.id = 'xr-host';
+              document.body.appendChild(h);
+              f.contentWindow.Element.prototype.attachShadow
+                .call(h, {mode: 'closed'}).innerHTML = '<input type="password" value="x">';
+              f.remove();
+            }"""
+        )
+        assert page.evaluate("() => window.__slavikai_closed_shadow_count__()") == 0
+        strict_withheld()
+        page.evaluate("() => document.getElementById('xr-host').remove()")
+        strict_ok()
+
+        # Clone clonable declarative host: clone несёт closed root мимо
+        # реестра; удаление оригинала счёт не снимает, удаление clone — да.
+        page.evaluate(
+            """() => {
+              const c = document.createElement('div');
+              c.id = 'clonable-wrap';
+              document.body.appendChild(c);
+              c.setHTMLUnsafe(
+                '<div id="clonable"><template shadowrootmode="closed" shadowrootclonable>' +
+                '<input type="password" value="x"></template></div>'
+              );
+              const clone = document.getElementById('clonable').cloneNode(true);
+              clone.id = 'clonable-clone';
+              document.body.appendChild(clone);
+              document.getElementById('clonable').remove();
+            }"""
+        )
+        strict_withheld()
+        page.evaluate(
+            """() => {
+              document.getElementById('clonable-clone').remove();
+              document.getElementById('clonable-wrap').remove();
+            }"""
+        )
+        strict_ok()
+    finally:
+        tool.close()
+        server.shutdown()
+
+
+@pytest.mark.skipif(
+    os.environ.get("SLAVIK_RUN_BROWSER_PERSISTENCE_E2E") != "1",
+    reason="real headless Chromium redaction check is opt-in",
+)
+def test_real_chromium_cdp_count_bounded_on_busy_page(tmp_path: Path) -> None:
+    # Codex P1 #416, реальный Chromium: main thread завис уже после
+    # JS verify — CDP DOM.getDocument без driver timeout не должен
+    # вешать executor. Watchdog отменяет задачу драйвера по бюджету,
+    # observation запрещена статическим отказом, упавшая сессия
+    # сброшена; после разблокировки страницы счёт снова работает и
+    # закрытие штатно.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FormHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/login"
+    tool = _tool(tmp_path)
+    try:
+        opened = tool.handle(ToolRequest("desktop_browser", {"operation": "open", "url": url}))
+        assert opened.ok, opened.error
+        backend, page_id, page = _backend_and_page(tool)
+        page.evaluate(
+            "() => { setTimeout(() => {"
+            " const end = Date.now() + 6000; while (Date.now() < end) {}"
+            " }, 50); }"
+        )
+        time.sleep(0.5)  # main thread заблокирован
+        started = time.monotonic()
+        with pytest.raises(ValueError, match="masking could not be confirmed"):
+            backend._closed_shadow_count_cdp(
+                page_id,
+                page,
+                failure="sensitive field masking could not be confirmed; observation withheld",
+                budget_seconds=[0.5],
+            )
+        assert time.monotonic() - started < 4
+        assert backend._cdp_sessions == {}
+        # Executor освобождён: после конца блокировки счёт проходит
+        # на свежей сессии.
+        time.sleep(6)
+        assert (
+            backend._closed_shadow_count_cdp(
+                page_id,
+                page,
+                failure="sensitive field masking could not be confirmed; observation withheld",
+                budget_seconds=[3.0],
+            )
+            == 0
+        )
     finally:
         tool.close()
         server.shutdown()
