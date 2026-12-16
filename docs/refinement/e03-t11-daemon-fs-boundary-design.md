@@ -12,10 +12,27 @@ fail-closed при недоступном Landlock и явный opt-out; trash-
 worker confinement (Landlock-матрица roots/socket-dir/home-trash/proc-read,
 seccomp-запрет новых `connect`/`sendto`/`sendmsg` и path-based metadata
 syscalls, self-probe, аудит одного потока) как явный
-opt-in и закрытый broker-протокол как проверяемый контракт без broker-процесса.
-Confinement по умолчанию не включён, spawn при включённом confinement
-отказывается typed до broker-среза §9.2, claim остаётся `partial`, T11
-acceptance не заявляется.
+opt-in и закрытый broker-протокол как проверяемый контракт. Второй шаг
+§9.2 реализован: broker отдельным user service
+(`host_bridge/broker_server.py`, deploy-пример
+`deploy/slavikai-host-bridge-broker.service.example`) по закрытому
+протоколу §5.2 — CUL spawn verified-fd trampoline + stdio relay, gdbus
+только enum, process spawn (broker сам ревалидирует slot values по
+профилю и собирает argv/env/grants), systemctl enum, `cgroup.kill` с
+namespace-префиксом, generation-bound STOP идемпотентно с подтверждённым
+settlement, handle bindings хранит broker, `live_handles` сверка при
+рестарте worker до допуска новой desktop/process работы (неизвестные
+привязки завершаются подтверждённо, второй CUL рядом со старым не
+создаётся). Worker подключается к broker до restrict
+(`SLAVIK_HOST_BRIDGE_BROKER=enforced` — явный opt-in рядом с
+confinement); confined + profiles/desktop с broker больше не
+отказываются на старте, без broker — прежний typed отказ, дефолт без
+opt-in не изменён. Смерть broker — typed недоступность desktop/process
+при живом fs/diag, reconnect нет (цена seccomp-запрета connect).
+Broker без OS FS-границы — честное исключение §5.4. Confinement по
+умолчанию не включён: default-on только после owner-live §9.3 со
+свежим согласием Owner, claim остаётся `partial`, T11 acceptance не
+заявляется.
 
 ## 1. Цель и фактическое состояние
 
@@ -523,8 +540,14 @@ namespace-префикса unit-а. Исходные вопросы сохран
    отказывает в главном потоке и в reaper-потоке, connect к session-сокету
    из worker-а отказывает по seccomp, restrict при живых соседних потоках =
    отказ старта, недоступный Landlock = отказ старта.
-2. **Broker**: процесс, протокол §5.2, CUL spawn+stdio relay, gdbus enum,
-   process spawn/systemctl/cgroup примитивы, generation binding STOP.
+2. **Broker** — **реализован вторым срезом** (§9.2): процесс отдельным
+   user service, протокол §5.2, CUL spawn+stdio relay, gdbus enum,
+   process spawn/systemctl/cgroup примитивы, generation binding STOP,
+   live_handles сверка при рестарте worker. Тесты офлайн/изолированно
+   (`tests/test_host_bridge_broker.py`): протокол негативные, STOP
+   идемпотентность и stale generation, рестарт worker при живом CUL
+   broker-а, смерть broker typed при живом fs, e2e confined worker +
+   broker на изолированных HOME/XDG с fake CUL. Исходный план тестов:
    Тесты: fake-CUL desktop observe/control offline, process profile
    run/poll/kill, orphan sweep, рестарт worker-а при живых целях broker-а
    (сверка live_handles: привязка восстановлена и STOP адресуем, либо цель

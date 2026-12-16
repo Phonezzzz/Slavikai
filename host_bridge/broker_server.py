@@ -1,0 +1,1070 @@
+"""Broker process for the split boundary (E03-T11 §9.2, design §5).
+
+The broker is the ONLY spawn surface of the confined worker: CUL
+spawn + stdio relay, the three allowlisted ``gdbus`` calls, process
+profile spawns, ``systemctl`` operations and ``cgroup.kill`` — all
+behind the closed protocol of ``host_bridge.broker`` (§5.2), where
+arbitrary argv/env/paths are inexpressible. It runs as a separate
+systemd user service of the same UID (Owner decision §8.2), loads
+the same owner config as the worker (desktop pin, process profiles)
+and derives every argv/env/grant from that config itself; the
+worker sends only enum commands, a pinned-hash expectation, a
+profile id with raw slot values, and ownership bindings.
+
+Honest exception (design §5.4): the broker itself has NO OS FS
+boundary. Compromise of the broker is compromise of the owner's
+UID, as daemon compromise is today; the split narrows the exposed
+surface to this small process and its closed protocol, it does not
+eliminate the risk. The claim names this directly.
+
+Lifecycle (§5.2): the broker starts before the worker; at startup
+it sweeps leftover bridge scopes of its namespace (process scopes
+survive a broker restart; CUL dies by PDEATHSIG). Handle bindings
+``(principal_id, run_id, generation)`` live here, so a restarted
+worker reconciles ``broker.live_handles`` before admitting new
+desktop/process work. STOP is generation-bound and idempotent;
+settlement (``confirmed``) is reported separately from the request.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import queue
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import IO, Any, Final, cast
+
+from host_bridge.broker import (
+    BROKER_PROTOCOL_VERSION,
+    BrokerCapability,
+    BrokerError,
+    BrokerHandleRegistry,
+    BrokerRequest,
+    GdbusCommand,
+    HandleKind,
+    SystemctlOperation,
+    unit_namespace_prefix,
+    validate_broker_request,
+)
+from host_bridge.broker_client import MAX_BROKER_FRAME_BYTES, broker_socket_path
+from host_bridge.cul_mcp import (
+    _ATSPI_ACCESSIBLE_INTERFACE,
+    _ATSPI_BUS_OBJECT_PATH,
+    _ATSPI_BUS_SERVICE,
+    _DBUS_OBJECT_PATH,
+    _DBUS_SERVICE,
+    _MAX_QUEUE_BYTES,
+    _MAX_REPLY_LINE_CHARS,
+    _STDERR_LINE_CHARS,
+    _STDERR_TAIL_CHARS,
+    _TRAMPOLINE_SRC,
+    _parse_gdbus_string,
+)
+from host_bridge.daemon import (
+    _qualify_socket_dir,
+    read_peer_cred,
+    resolve_socket_path,
+)
+from host_bridge.desktop import (
+    CUL_STOP_WAIT_S,
+    DesktopConfig,
+    DesktopError,
+    _check_binary,
+    desktop_subprocess_env,
+    desktop_subprocess_env_for_read,
+)
+from host_bridge.fs import CancelToken, HostFsService, RootsRegistry, load_registry
+from host_bridge.process import (
+    HostProcessService,
+    ProcessError,
+    SpawnHandle,
+    SystemdRunSpawner,
+    load_profiles,
+    prepare_process_spawn,
+    run_enforcement_probe,
+    scope_namespace_for,
+    scope_unit_name,
+)
+from host_bridge.protocol import BridgeConfigError
+
+_ACCEPT_TIMEOUT_S: Final[float] = 0.2
+_GDBUS_TIMEOUT_S: Final[float] = 10.0
+# Broker-side wait for one CUL reply frame; the worker's own request
+# deadline (<= 300 s tool budget) fires first in practice.
+_CUL_REPLY_WAIT_S: Final[float] = 330.0
+_KILL_GROUP_SETTLE_S: Final[float] = 1.0
+
+
+class _CulChild:
+    """One CUL subprocess owned by the broker + its stdio queues."""
+
+    def __init__(self, handle_id: str, proc: subprocess.Popen[str]) -> None:
+        self.handle_id = handle_id
+        self.proc = proc
+        self.lines: queue.Queue[str | None] = queue.Queue()
+        self.lines_bytes = 0
+        self.stderr_tail: list[str] = []
+        self.stderr_chars = 0
+        self.lock = threading.Lock()  # one stdio frame in flight
+        self.state_lock = threading.Lock()
+
+    def stderr_text(self) -> str:
+        with self.state_lock:
+            return "".join(self.stderr_tail)[-_STDERR_TAIL_CHARS:]
+
+
+class BrokerServer:
+    """Closed-protocol broker: dispatch + handle ownership."""
+
+    def __init__(
+        self,
+        registry: RootsRegistry,
+        *,
+        socket_dir: Path,
+        desktop_config: DesktopConfig | None = None,
+    ) -> None:
+        self._registry = registry
+        self._socket_dir = socket_dir
+        self._namespace = scope_namespace_for(socket_dir)
+        self._desktop_config = desktop_config
+        self._handles = BrokerHandleRegistry()
+        self._cul_children: dict[str, _CulChild] = {}
+        self._process_handles: dict[str, SpawnHandle] = {}
+        self._children_lock = threading.Lock()
+        self._a11y_bus_address: str | None = None
+        self._a11y_lock = threading.Lock()
+        # Process preparation/validation runs broker-side from the
+        # same config: the service is used for profile validation
+        # and the enforcement probe, never for worker registries.
+        fs_service = HostFsService(registry)
+        self._profiles = {p.id: p for p in load_profiles(registry)}
+        self._process_service = HostProcessService(
+            fs_service,
+            registry,
+            runtime_dir=socket_dir,
+            profiles=tuple(self._profiles.values()),
+            autostart_reaper=False,
+        )
+        self._spawner = SystemdRunSpawner()
+        self._listener: socket.socket | None = None
+        self._socket_identity: tuple[int, int] | None = None
+        self._lock_file: IO[Any] | None = None
+        self._stop = threading.Event()
+
+    @property
+    def namespace(self) -> str:
+        return self._namespace
+
+    # -- lifecycle -----------------------------------------------------
+
+    def start(self) -> None:
+        """Qualify socket dir, take the flock, bind, sweep, listen.
+
+        Startup orphan sweep (§5.2): process scopes survive a broker
+        restart, so leftover scopes of this namespace are destroyed
+        checked before serving; failure is fatal (fail-closed), the
+        same discipline as the worker's sweep. CUL children of a dead
+        broker died by PDEATHSIG and need no sweep.
+        """
+        parent = self._socket_dir
+        dir_fd = _qualify_socket_dir(parent)
+        lock_path = parent / "host-bridge-broker.lock"
+        try:
+            lock_fd = os.open(
+                lock_path.name,
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                0o600,
+                dir_fd=dir_fd,
+            )
+        except OSError as exc:
+            os.close(dir_fd)
+            raise BridgeConfigError(f"cannot open broker lock file {lock_path}: {exc}") from exc
+        os.close(dir_fd)
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            os.close(lock_fd)
+            raise BridgeConfigError(
+                f"broker lock file {lock_path} is not a regular file owned by the broker UID"
+            )
+        os.fchmod(lock_fd, 0o600)
+        lock_file = os.fdopen(lock_fd, "w")
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            lock_file.close()
+            raise BridgeConfigError(f"host bridge broker already running ({exc})") from exc
+        self._lock_file = lock_file
+        listener: socket.socket | None = None
+        try:
+            socket_path = broker_socket_path(parent)
+            if socket_path.exists() or socket_path.is_symlink():
+                existing = socket_path.lstat()
+                if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.getuid():
+                    raise BridgeConfigError(
+                        f"refusing to replace non-socket or foreign file: {socket_path}"
+                    )
+                if self._socket_has_live_listener(socket_path):
+                    raise BridgeConfigError(f"host bridge broker already running: {socket_path}")
+                socket_path.unlink(missing_ok=True)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o177)
+            try:
+                listener.bind(str(socket_path))
+            finally:
+                os.umask(old_umask)
+            bound = socket_path.lstat()
+            if (
+                not stat.S_ISSOCK(bound.st_mode)
+                or bound.st_uid != os.getuid()
+                or stat.S_IMODE(bound.st_mode) != 0o600
+            ):
+                raise BridgeConfigError(f"bound broker socket {socket_path} is unqualified")
+            self._socket_identity = (bound.st_dev, bound.st_ino)
+            listener.listen(4)
+            listener.settimeout(_ACCEPT_TIMEOUT_S)
+            self._listener = listener
+            current = socket_path.lstat()
+            if (current.st_dev, current.st_ino) != self._socket_identity:
+                raise BridgeConfigError(f"broker socket {socket_path} was replaced at startup")
+            self._sweep_orphan_scopes()
+        except BaseException:
+            if listener is not None:
+                listener.close()
+            self._listener = None
+            self._socket_identity = None
+            lock_file.close()
+            self._lock_file = None
+            raise
+
+    @staticmethod
+    def _socket_has_live_listener(path: Path) -> bool:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.5)
+        try:
+            probe.connect(str(path))
+        except OSError:
+            return False
+        finally:
+            probe.close()
+        return True
+
+    def _sweep_orphan_scopes(self) -> None:
+        prefix = unit_namespace_prefix(self._namespace)
+        for unit_name in SystemdRunSpawner.list_bridge_scopes():
+            if not unit_name.startswith(prefix):
+                continue
+            if not self._spawner.destroy_scope_checked(unit_name):
+                raise BridgeConfigError(
+                    f"broker orphan sweep failed: scope {unit_name} still present"
+                )
+
+    def serve_forever(self) -> None:
+        if self._listener is None:
+            raise BridgeConfigError("broker is not started")
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            thread = threading.Thread(target=self._handle_connection, args=(conn,), daemon=True)
+            thread.start()
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        # Kill every live child: a broker shutdown must not orphan a
+        # CUL that keeps sending desktop input or a process tree.
+        for entry in self._handles.live_handles():
+            try:
+                self._stop_handle(str(entry["handle_id"]), cast(int, entry["generation"]))
+            except BrokerError:
+                pass
+        if self._listener is not None:
+            self._listener.close()
+            self._listener = None
+        identity = self._socket_identity
+        self._socket_identity = None
+        if identity is not None:
+            socket_path = broker_socket_path(self._socket_dir)
+            try:
+                current = socket_path.lstat()
+            except FileNotFoundError:
+                current = None
+            if current is not None and (current.st_dev, current.st_ino) == identity:
+                socket_path.unlink(missing_ok=True)
+        lock_file = self._lock_file
+        self._lock_file = None
+        if lock_file is not None:
+            lock_file.close()
+
+    # -- connection handling -------------------------------------------
+
+    def _handle_connection(self, conn: socket.socket) -> None:
+        try:
+            cred = read_peer_cred(conn)
+            if cred.uid != os.getuid():
+                return
+            reader = conn.makefile("rb")
+            write_lock = threading.Lock()
+
+            def respond(payload: dict[str, object]) -> None:
+                data = (json.dumps(payload) + "\n").encode("utf-8")
+                with write_lock:
+                    conn.sendall(data)
+
+            while not self._stop.is_set():
+                line = reader.readline(MAX_BROKER_FRAME_BYTES + 1)
+                if not line or len(line) > MAX_BROKER_FRAME_BYTES:
+                    return
+                # Each request runs on its own thread: a long CUL
+                # stdio relay must not block a STOP for the same run
+                # (K-12: STOP is never queued behind a control call).
+                thread = threading.Thread(
+                    target=self._serve_frame, args=(line, respond), daemon=True
+                )
+                thread.start()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _serve_frame(self, line: bytes, respond: Any) -> None:
+        request_id: object = None
+        try:
+            payload = json.loads(line)
+            if isinstance(payload, dict):
+                request_id = payload.get("request_id")
+            request = validate_broker_request(
+                payload,
+                unit_namespace=self._namespace,
+                pinned_cul_sha256=(self._desktop_config.sha256 if self._desktop_config else None),
+                known_profile_ids=self._profiles.keys(),
+            )
+            result = self.dispatch(request)
+            respond(
+                {
+                    "version": BROKER_PROTOCOL_VERSION,
+                    "request_id": request.request_id,
+                    "ok": True,
+                    "result": result,
+                }
+            )
+        except BrokerError as exc:
+            respond(
+                {
+                    "version": BROKER_PROTOCOL_VERSION,
+                    "request_id": request_id if isinstance(request_id, str) else "",
+                    "ok": False,
+                    "error": {"code": exc.code, "message": str(exc)},
+                }
+            )
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            respond(
+                {
+                    "version": BROKER_PROTOCOL_VERSION,
+                    "request_id": "",
+                    "ok": False,
+                    "error": {"code": "malformed_request", "message": str(exc)},
+                }
+            )
+        except Exception as exc:  # typed, never a dropped connection
+            respond(
+                {
+                    "version": BROKER_PROTOCOL_VERSION,
+                    "request_id": request_id if isinstance(request_id, str) else "",
+                    "ok": False,
+                    "error": {"code": "broker_internal", "message": f"{type(exc).__name__}: {exc}"},
+                }
+            )
+
+    # -- dispatch --------------------------------------------------------
+
+    def dispatch(self, request: BrokerRequest) -> dict[str, object]:
+        capability = request.capability
+        params = request.params
+        if capability is BrokerCapability.HELLO:
+            return {
+                "protocol_version": BROKER_PROTOCOL_VERSION,
+                "pid": os.getpid(),
+                "namespace": self._namespace,
+                "capabilities": [c.value for c in BrokerCapability],
+            }
+        if capability is BrokerCapability.LIVE_HANDLES:
+            self._reap_process_leaders()
+            return {"handles": list(self._handles.live_handles())}
+        if capability is BrokerCapability.CUL_SPAWN:
+            return self._cul_spawn(params)
+        if capability is BrokerCapability.CUL_STDIO:
+            return self._cul_stdio(params)
+        if capability is BrokerCapability.GDBUS:
+            return self._gdbus(params)
+        if capability is BrokerCapability.PROCESS_SPAWN:
+            return self._process_spawn(params)
+        if capability is BrokerCapability.PROCESS_PROBE:
+            probe = run_enforcement_probe(self._spawner, runtime_dir=self._socket_dir)
+            return {
+                "available": probe.available,
+                "checks": probe.checks,
+                "reason": probe.reason,
+            }
+        if capability is BrokerCapability.SYSTEMCTL:
+            return self._systemctl(params)
+        if capability is BrokerCapability.CGROUP_KILL:
+            return self._cgroup_kill(str(params["unit_name"]))
+        if capability is BrokerCapability.HANDLE_STOP:
+            return self._stop_handle(
+                str(params["handle_id"]),
+                cast(int, params["generation"]),
+            )
+        raise BrokerError("unknown_capability", f"unknown broker capability: {capability}")
+
+    # -- CUL -------------------------------------------------------------
+
+    def _desktop(self) -> DesktopConfig:
+        if self._desktop_config is None:
+            raise BrokerError(
+                "desktop_unavailable", "no desktop section is configured for the broker"
+            )
+        return self._desktop_config
+
+    def _cul_spawn(self, params: Mapping[str, object]) -> dict[str, object]:
+        config = self._desktop()
+        for_read = params.get("for_read") is True
+        try:
+            env = (
+                desktop_subprocess_env_for_read(config)
+                if for_read
+                else desktop_subprocess_env(config)
+            )
+        except DesktopError as exc:
+            raise BrokerError(exc.code, str(exc)) from exc
+        # Register first: the binding conflict check (a live CUL for
+        # the same run) must refuse BEFORE a second process exists.
+        handle = self._handles.register(
+            HandleKind.CUL,
+            principal_id=params.get("principal_id"),  # type: ignore[arg-type]
+            run_id=params.get("run_id"),  # type: ignore[arg-type]
+        )
+        verified_fd: int | None = None
+        try:
+            verified_fd = self._open_verified_binary(config)
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    _TRAMPOLINE_SRC,
+                    str(config.binary),
+                    "mcp",
+                    str(verified_fd),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                start_new_session=True,
+                pass_fds=(verified_fd,),
+            )
+        except (BrokerError, OSError) as exc:
+            self._handles.note_exited(handle.handle_id)
+            if isinstance(exc, BrokerError):
+                raise
+            raise BrokerError(
+                "desktop_unavailable", f"could not spawn the CUL backend: {exc}"
+            ) from exc
+        finally:
+            if verified_fd is not None:
+                os.close(verified_fd)
+        child = _CulChild(handle.handle_id, proc)
+        with self._children_lock:
+            self._cul_children[handle.handle_id] = child
+        threading.Thread(
+            target=self._read_cul_lines, args=(child,), daemon=True, name="broker-cul-reader"
+        ).start()
+        threading.Thread(
+            target=self._drain_cul_stderr,
+            args=(child,),
+            daemon=True,
+            name="broker-cul-stderr",
+        ).start()
+        return {
+            "handle_id": handle.handle_id,
+            "generation": handle.generation,
+            "sha256": config.sha256,
+        }
+
+    @staticmethod
+    def _open_verified_binary(config: DesktopConfig) -> int:
+        """Open + hash the pinned binary over one fd (fexecve target)."""
+        try:
+            fd = os.open(str(config.binary), os.O_RDONLY)
+        except OSError as exc:
+            raise BrokerError(
+                "desktop_unavailable",
+                f"desktop backend binary is unreadable: {config.binary} ({exc})",
+            ) from exc
+        try:
+            digest = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        except OSError as exc:
+            os.close(fd)
+            raise BrokerError(
+                "desktop_unavailable",
+                f"desktop backend binary is unreadable: {config.binary} ({exc})",
+            ) from exc
+        if digest.hexdigest() != config.sha256:
+            os.close(fd)
+            raise BrokerError(
+                "desktop_unavailable",
+                "desktop backend binary SHA-256 mismatch against the pin",
+            )
+        return fd
+
+    def _read_cul_lines(self, child: _CulChild) -> None:
+        stream = child.proc.stdout
+        try:
+            if stream is not None:
+                while True:
+                    line = stream.readline(_MAX_REPLY_LINE_CHARS + 1)
+                    if not line:
+                        break
+                    if len(line) == _MAX_REPLY_LINE_CHARS + 1 and not line.endswith("\n"):
+                        self._kill_cul_child(child)
+                        return
+                    with child.state_lock:
+                        child.lines_bytes += len(line)
+                        over = child.lines_bytes > _MAX_QUEUE_BYTES
+                    if over:
+                        self._kill_cul_child(child)
+                        return
+                    child.lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            child.lines.put(None)
+            self._handles.note_exited(child.handle_id)
+
+    def _drain_cul_stderr(self, child: _CulChild) -> None:
+        stream = child.proc.stderr
+        try:
+            if stream is not None:
+                while True:
+                    line = stream.readline(_STDERR_LINE_CHARS + 1)
+                    if not line:
+                        break
+                    if len(line) == _STDERR_LINE_CHARS + 1 and not line.endswith("\n"):
+                        line = line[:_STDERR_LINE_CHARS] + "\n"
+                        while True:
+                            rest = stream.readline(_STDERR_LINE_CHARS + 1)
+                            if not rest or rest.endswith("\n"):
+                                break
+                    with child.state_lock:
+                        child.stderr_tail.append(line)
+                        child.stderr_chars += len(line)
+                        while (
+                            child.stderr_chars > _STDERR_TAIL_CHARS and len(child.stderr_tail) > 1
+                        ):
+                            child.stderr_chars -= len(child.stderr_tail.pop(0))
+        except (OSError, ValueError):
+            pass
+
+    def _cul_child_for(self, params: Mapping[str, object]) -> _CulChild:
+        handle_id = str(params["handle_id"])
+        generation = cast(int, params["generation"])
+        handle = self._handles.lookup(handle_id)
+        if handle is None or handle.kind is not HandleKind.CUL:
+            raise BrokerError("unknown_handle", f"unknown broker handle: {handle_id!r:.64}")
+        if generation != handle.generation:
+            raise BrokerError(
+                "stale_generation",
+                "stdio names a stale generation; the current incarnation "
+                "is not addressed by an old binding",
+            )
+        with self._children_lock:
+            child = self._cul_children.get(handle_id)
+        if child is None:
+            raise BrokerError("cul_exited", "CUL subprocess is not running")
+        return child
+
+    def _cul_stdio(self, params: Mapping[str, object]) -> dict[str, object]:
+        child = self._cul_child_for(params)
+        payload = params["payload"]
+        assert isinstance(payload, dict)
+        with child.lock:
+            proc = child.proc
+            if proc.poll() is not None or proc.stdin is None:
+                raise BrokerError(
+                    "cul_exited",
+                    f"CUL subprocess exited (rc={proc.returncode}); "
+                    f"stderr: {child.stderr_text()[-500:]!r}",
+                )
+            try:
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise BrokerError(
+                    "cul_exited", f"could not write to the CUL subprocess: {exc}"
+                ) from exc
+            if "id" not in payload:
+                return {"frame": None, "ack": True}
+            deadline = time.monotonic() + _CUL_REPLY_WAIT_S
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BrokerError("cul_timeout", "CUL subprocess did not reply in time")
+                try:
+                    line = child.lines.get(timeout=min(remaining, 0.5))
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        raise BrokerError(
+                            "cul_exited",
+                            f"CUL subprocess exited (rc={proc.returncode}); "
+                            f"stderr: {child.stderr_text()[-500:]!r}",
+                        ) from None
+                    continue
+                if line is not None:
+                    with child.state_lock:
+                        child.lines_bytes = max(0, child.lines_bytes - len(line))
+                if line is None:
+                    raise BrokerError(
+                        "cul_exited",
+                        f"CUL subprocess closed its stdout; stderr: {child.stderr_text()[-500:]!r}",
+                    )
+                try:
+                    frame = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise BrokerError(
+                        "cul_protocol", f"CUL subprocess sent a non-JSON line: {exc}"
+                    ) from exc
+                if not isinstance(frame, dict):
+                    raise BrokerError("cul_protocol", "CUL subprocess sent a non-object response")
+                if frame.get("id") != payload.get("id"):
+                    continue  # server notification or stray message; skip
+                return {"frame": frame}
+
+    def _kill_cul_child(self, child: _CulChild) -> bool:
+        """SIGTERM the group, SIGKILL survivors; True iff confirmed dead.
+
+        Same criterion as the worker-local kill: leader reaped AND
+        no group member alive. Never raises.
+        """
+        proc = child.proc
+        pgid = proc.pid
+        try:
+            if proc.poll() is None:
+                self._signal_group(pgid, signal.SIGTERM)
+                deadline = time.monotonic() + CUL_STOP_WAIT_S
+                while proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            if self._group_alive(pgid):
+                self._signal_group(pgid, signal.SIGKILL)
+            try:
+                proc.wait(timeout=CUL_STOP_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        deadline = time.monotonic() + _KILL_GROUP_SETTLE_S
+        while self._group_alive(pgid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return proc.poll() is not None and not self._group_alive(pgid)
+
+    @staticmethod
+    def _signal_group(pgid: int, sig: int) -> None:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    @staticmethod
+    def _group_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True  # fail-closed: a check error is not absence
+        return True
+
+    # -- gdbus (enum only) -----------------------------------------------
+
+    def _gdbus(self, params: Mapping[str, object]) -> dict[str, object]:
+        config = self._desktop()
+        command = GdbusCommand(str(params["command"]))
+        if command is GdbusCommand.ATSPI_BUS_ADDRESS:
+            return {"address": self._atspi_bus_address(config)}
+        if command is GdbusCommand.ATSPI_ROLE:
+            return {"role": self._atspi_role(config, str(params["object_ref"]))}
+        return {"state": self._indicator_state(config)}
+
+    def _run_gdbus(
+        self, argv: list[str], *, env: dict[str, str]
+    ) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_GDBUS_TIMEOUT_S,
+                env=env,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return None
+
+    def _atspi_bus_address(self, config: DesktopConfig) -> str | None:
+        with self._a11y_lock:
+            if self._a11y_bus_address is not None:
+                return self._a11y_bus_address
+        try:
+            env = desktop_subprocess_env_for_read(config)
+        except DesktopError:
+            return None
+        completed = self._run_gdbus(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                _ATSPI_BUS_SERVICE,
+                "--object-path",
+                _ATSPI_BUS_OBJECT_PATH,
+                "--method",
+                f"{_ATSPI_BUS_SERVICE}.GetAddress",
+            ],
+            env=env,
+        )
+        address: str | None = None
+        if completed is not None and completed.returncode == 0:
+            try:
+                parsed = _parse_gdbus_string(completed.stdout)
+            except DesktopError:
+                parsed = None
+            if parsed is not None and parsed.startswith("unix:"):
+                address = parsed
+        with self._a11y_lock:
+            if address is not None:
+                self._a11y_bus_address = address
+            return self._a11y_bus_address
+
+    def _atspi_role(self, config: DesktopConfig, object_ref: str) -> int | None:
+        bus, _, rest = object_ref.partition("/")
+        if not bus or not rest:
+            return None
+        address = self._atspi_bus_address(config)
+        if address is None:
+            return None
+        try:
+            env = desktop_subprocess_env_for_read(config)
+        except DesktopError:
+            return None
+        completed = self._run_gdbus(
+            [
+                "gdbus",
+                "call",
+                "--address",
+                address,
+                "--dest",
+                bus,
+                "--object-path",
+                "/" + rest,
+                "--method",
+                f"{_ATSPI_ACCESSIBLE_INTERFACE}.GetRole",
+            ],
+            env=env,
+        )
+        if completed is None or completed.returncode != 0:
+            return None
+        match = re.search(r"\(uint32 (\d+),\)", completed.stdout)
+        return int(match.group(1)) if match else None
+
+    def _indicator_state(self, config: DesktopConfig) -> dict[str, object]:
+        try:
+            env = desktop_subprocess_env(config)
+        except DesktopError as exc:
+            raise BrokerError(
+                "indicator_unavailable",
+                f"GNOME Shell extension indicator is not reachable: {exc}",
+            ) from exc
+        completed = self._run_gdbus(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                _DBUS_SERVICE,
+                "--object-path",
+                _DBUS_OBJECT_PATH,
+                "--method",
+                f"{_DBUS_SERVICE}.GetIndicatorState",
+            ],
+            env=env,
+        )
+        if completed is None:
+            raise BrokerError("indicator_unavailable", "gdbus is not available")
+        if completed.returncode != 0:
+            raise BrokerError(
+                "indicator_unavailable",
+                "GetIndicatorState failed: "
+                f"{completed.stderr.strip()[:300] or completed.stdout.strip()[:300]}",
+            )
+        try:
+            parsed = json.loads(_parse_gdbus_string(completed.stdout))
+        except (DesktopError, json.JSONDecodeError) as exc:
+            raise BrokerError(
+                "indicator_unavailable", f"GetIndicatorState returned unparsable output: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise BrokerError(
+                "indicator_unavailable", "GetIndicatorState returned a non-object result"
+            )
+        return parsed
+
+    # -- process -----------------------------------------------------------
+
+    def _process_spawn(self, params: Mapping[str, object]) -> dict[str, object]:
+        profile_id = str(params["profile_id"])
+        profile = self._profiles.get(profile_id)
+        if profile is None:
+            raise BrokerError("unknown_profile", f"unknown process profile: {profile_id!r}")
+        slot_values = params.get("slot_values", [])
+        assert isinstance(slot_values, list)
+        process_id = str(params["process_id"])
+        timeout_s = cast(int, params["timeout_s"])
+        if timeout_s > profile.timeout_s:
+            raise BrokerError(
+                "invalid_args", f"timeout_s exceeds the profile timeout {profile.timeout_s}"
+            )
+        unit_name = scope_unit_name(self._namespace, process_id)
+        # Register first for the binding conflict check, like CUL: a
+        # duplicate live binding refuses before any spec is written.
+        handle = self._handles.register(
+            HandleKind.PROCESS,
+            principal_id=params.get("principal_id"),  # type: ignore[arg-type]
+            run_id=params.get("run_id"),  # type: ignore[arg-type]
+            unit_name=unit_name,
+        )
+        token = CancelToken(deadline=time.monotonic() + 30.0)
+        run_base = self._socket_dir / "host-bridge-proc"
+        try:
+            args = self._process_service._validate_args(profile, slot_values, token)
+            spec_path = prepare_process_spawn(
+                self._process_service.fs_service,
+                self._registry,
+                profile,
+                args,
+                process_id=process_id,
+                run_base=run_base,
+                timeout_s=timeout_s,
+                token=token,
+            )
+            spawn_handle = self._spawner.spawn(
+                spec_path, unit_name=unit_name, run_dir=run_base / process_id
+            )
+        except ProcessError as exc:
+            self._handles.note_exited(handle.handle_id)
+            raise BrokerError(exc.code, str(exc)) from exc
+        except Exception as exc:
+            self._handles.note_exited(handle.handle_id)
+            raise BrokerError("spawn_failed", str(exc)) from exc
+        with self._children_lock:
+            self._process_handles[handle.handle_id] = spawn_handle
+        return {
+            "handle_id": handle.handle_id,
+            "generation": handle.generation,
+            "unit_name": unit_name,
+        }
+
+    # -- systemctl / cgroup primitives --------------------------------------
+
+    def _systemctl(self, params: Mapping[str, object]) -> dict[str, object]:
+        operation = SystemctlOperation(str(params["operation"]))
+        if operation is SystemctlOperation.LIST_BRIDGE_SCOPES:
+            try:
+                units = SystemdRunSpawner.list_bridge_scopes()
+            except BridgeConfigError as exc:
+                raise BrokerError("systemctl_failed", str(exc)) from exc
+            prefix = unit_namespace_prefix(self._namespace)
+            return {"units": [u for u in units if u.startswith(prefix)]}
+        unit_name = str(params["unit_name"])
+        if operation is SystemctlOperation.SHOW_CONTROL_GROUP:
+            cgroup = self._spawner._cgroup_of(unit_name)
+            return {"control_group": str(cgroup) if cgroup is not None else None}
+        if operation is SystemctlOperation.SHOW_LOAD_ACTIVE:
+            load_state, active_state = self._unit_states(unit_name)
+            return {"load_state": load_state, "active_state": active_state}
+        # KILL_SCOPE
+        sig = signal.SIGTERM if params.get("signal") == "SIGTERM" else signal.SIGKILL
+        # SystemdRunSpawner.signal_tree no-ops without a popen (the
+        # broker may not hold the systemd-run leader for a scope it
+        # only knows by unit name), so call systemctl directly.
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "kill", f"--signal={sig.name}", unit_name],
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BrokerError("systemctl_failed", f"systemctl kill failed: {exc}") from exc
+        return {"killed": True}
+
+    @staticmethod
+    def _unit_states(unit_name: str) -> tuple[str | None, str | None]:
+        try:
+            out = subprocess.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    unit_name,
+                    "-p",
+                    "LoadState,ActiveState",
+                ],
+                capture_output=True,
+                timeout=5,
+                text=True,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None, None
+        fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+        return fields.get("LoadState"), fields.get("ActiveState")
+
+    def _cgroup_kill(self, unit_name: str) -> dict[str, object]:
+        cgroup = self._spawner._cgroup_of(unit_name)
+        if cgroup is not None:
+            try:
+                (cgroup / "cgroup.kill").write_text("1", encoding="utf-8")
+                return {"killed": True, "via": "cgroup.kill"}
+            except OSError:
+                pass
+        result = self._systemctl(
+            {"operation": "kill_scope", "unit_name": unit_name, "signal": "SIGKILL"}
+        )
+        result["via"] = "systemctl"
+        return result
+
+    def _reap_process_leaders(self) -> None:
+        """Reap exited systemd-run leaders; mark finished handles.
+
+        The broker owns the launcher Popen; without reaping, every
+        finished process leaves a zombie for the broker's lifetime.
+        A handle whose scope unit is gone is stopped (live_handles
+        excludes it; STOP stays idempotent).
+        """
+        with self._children_lock:
+            items = list(self._process_handles.items())
+        for handle_id, spawn_handle in items:
+            popen = spawn_handle.popen
+            if popen is not None:
+                popen.poll()
+            load_state, active_state = self._unit_states(spawn_handle.unit_name)
+            if load_state == "not-found" or active_state == "inactive":
+                if popen is not None and popen.poll() is None:
+                    try:
+                        popen.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                self._handles.note_exited(handle_id)
+                with self._children_lock:
+                    self._process_handles.pop(handle_id, None)
+
+    # -- STOP ----------------------------------------------------------------
+
+    def _stop_handle(self, handle_id: str, generation: int) -> dict[str, object]:
+        """Generation-bound idempotent STOP with confirmed settlement."""
+        outcome = self._handles.stop(handle_id, generation)
+        handle = self._handles.lookup(handle_id)
+        assert handle is not None
+        if handle.kind is HandleKind.CUL:
+            with self._children_lock:
+                child = self._cul_children.get(handle_id)
+            if child is None:
+                confirmed = True
+            else:
+                confirmed = self._kill_cul_child(child)
+                if confirmed:
+                    with self._children_lock:
+                        self._cul_children.pop(handle_id, None)
+        else:
+            unit_name = handle.unit_name
+            if unit_name is None:
+                confirmed = True
+            else:
+                confirmed = self._spawner.destroy_scope_checked(unit_name)
+                if confirmed:
+                    with self._children_lock:
+                        spawn_handle = self._process_handles.pop(handle_id, None)
+                    if spawn_handle is not None and spawn_handle.popen is not None:
+                        try:
+                            spawn_handle.popen.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+        return {
+            "handle_id": outcome.handle_id,
+            "generation": outcome.generation,
+            "already_stopped": outcome.already_stopped,
+            "confirmed": confirmed,
+        }
+
+
+def build_broker_server(registry: RootsRegistry, *, socket_dir: Path) -> BrokerServer:
+    """Build the broker from the same owner config as the worker."""
+    desktop_config = DesktopConfig.from_raw(
+        registry.desktop_raw, home=registry.home, registry=registry
+    )
+    if desktop_config is not None:
+        _check_binary(desktop_config)
+    return BrokerServer(registry, socket_dir=socket_dir, desktop_config=desktop_config)
+
+
+def main() -> int:
+    """Entry point: ``python -m host_bridge.broker_server`` (user service)."""
+    try:
+        socket_path = resolve_socket_path()
+        os.close(_qualify_socket_dir(socket_path.parent))
+        registry = load_registry(env=os.environ, socket_dir=socket_path.parent)
+        server = build_broker_server(registry, socket_dir=socket_path.parent)
+        server.start()
+    except BridgeConfigError as exc:
+        print(f"host-bridge-broker: {exc}", file=sys.stderr)
+        return 2
+    stop = threading.Event()
+
+    def _request_stop(signum: int, frame: Any) -> None:
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    stop.wait()
+    server.shutdown()
+    thread.join(timeout=2.0)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -154,10 +154,18 @@ fd-walk предков root через `O_PATH`, закрытый broker-про�
 reconciliation) без broker-процесса. При включённом confinement
 сконфигурированные process profiles/desktop отказываются typed на старте
 (broker pending), default path не изменён, `bridge.capabilities` честно
-отдаёт `confinement: enforced|disabled`. Claim
-`runtime.host_bridge.daemon` v35, по-прежнему partial: broker-процесс и CUL
-relay (§9.2), включение confinement по умолчанию после owner-live (§9.3) и
-T11 acceptance остаются открытыми.
+отдаёт `confinement: enforced|disabled`. Второй шаг §9.2 реализован: broker отдельным user service по
+закрытому протоколу §5.2 (CUL spawn+stdio relay, gdbus enum, process
+spawn/systemctl/cgroup примитивы, generation-bound STOP идемпотентно,
+handle bindings у broker-а, live_handles сверка при рестарте worker до
+новой desktop/process работы); opt-in
+`SLAVIK_HOST_BRIDGE_BROKER=enforced` рядом с confinement — confined +
+profiles/desktop с broker служат, без broker прежний typed отказ,
+дефолт не изменён, смерть broker typed при живом fs/diag. Broker без
+OS FS-границы — исключение по §5.4. Claim
+`runtime.host_bridge.daemon` v36, по-прежнему partial: включение
+confinement по умолчанию после owner-live (§9.3, свежее согласие
+Owner) и T11 acceptance остаются открытыми.
 
 **Пакет.** `docs/refinement/E03-T11.md`. Design границы FS-изоляции демона (grant matrix, self-Landlock vs split, решение TD/Owner): `docs/refinement/e03-t11-daemon-fs-boundary-design.md`.
 

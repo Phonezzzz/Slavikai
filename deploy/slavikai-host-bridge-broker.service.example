@@ -1,0 +1,60 @@
+# SlavikAI Owner Host Bridge BROKER — systemd USER service example
+# (E03-T11 split boundary §9.2, design §5).
+#
+# Install (owner action, not done by the repo):
+#   cp deploy/slavikai-host-bridge-broker.service.example \
+#      ~/.config/systemd/user/slavikai-host-bridge-broker.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now slavikai-host-bridge-broker.service
+#
+# The broker is the only spawn surface of the confined Host Bridge
+# worker: CUL spawn + stdio relay, the allowlisted gdbus calls,
+# process-profile spawns, systemctl operations and cgroup.kill,
+# behind a closed protocol (arbitrary argv/env/paths are
+# inexpressible) on $XDG_RUNTIME_DIR/slavikai/host-bridge-broker.sock
+# (directory 0700, socket 0600, SO_PEERCRED same UID). It runs as the
+# owner's UID (never root) and loads the same host-bridge.json config
+# as the worker (desktop pin, process profiles).
+#
+# Start order: broker BEFORE the worker. The worker connects before
+# its Landlock/seccomp restrict (SLAVIK_HOST_BRIDGE_CONFINEMENT=
+# enforced + SLAVIK_HOST_BRIDGE_BROKER=enforced in the worker unit);
+# broker death makes desktop/process capabilities typed-unavailable
+# in the worker while fs/diag keep serving, and there is no
+# reconnect — restart the worker after restarting the broker.
+#
+# Honest exception (design §5.4): the broker itself has NO OS FS
+# boundary. The split narrows the spawn surface to this small
+# process and its closed protocol; it does not isolate the broker
+# from the owner's files. Do not add mount-based hardening
+# (ProtectSystem, PrivateTmp, ...) without re-running the
+# enforcement probe: on this host they put the service into a fresh
+# user namespace where the spawn helper's unshare fails EPERM (see
+# slavikai-host-bridge.service.example).
+#
+# Enabling confinement+broker by default waits for the owner-live
+# check (§9.3); until then both flags are explicit opt-ins.
+
+[Unit]
+Description=SlavikAI Owner Host Bridge broker (split-boundary spawn surface)
+After=default.target
+Before=slavikai-host-bridge.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/slavikai
+ExecStart=/opt/slavikai/venv-prod/bin/python -m host_bridge.broker_server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

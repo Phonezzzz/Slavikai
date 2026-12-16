@@ -56,6 +56,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from host_bridge.broker import BrokerCapability
+from host_bridge.broker_client import (
+    BrokerClient,
+    BrokerRemoteError,
+    BrokerUnavailable,
+)
 from host_bridge.effect import (
     AT_PLACEHOLDER,
     EFFECT_BUILD_FAILED,
@@ -1161,6 +1167,13 @@ class SpawnHandle:
     unit_name: str
     cgroup_path: Path | None
     run_dir: Path
+    # Split boundary (§9.2): when the broker spawned the scope, the
+    # worker holds no Popen (the broker reaps the systemd-run
+    # leader); the broker handle id + generation bind STOP to this
+    # incarnation. leader_done() is then True by construction and
+    # finalization rests on the broker-confirmed empty scope.
+    broker_handle_id: str | None = None
+    broker_generation: int | None = None
 
     def leader_done(self) -> bool:
         if self.popen is None:
@@ -1400,6 +1413,99 @@ class SystemdRunSpawner:
             # finished; systemctl agrees when the unit is gone too.
             return True
         return not procs.strip()
+
+
+class BrokerProcessSpawner:
+    """Spawner surface routed through the broker (E03-T11 §9.2).
+
+    The confined worker never execs ``systemctl``/``systemd-run``
+    itself: scope listing, signals and ``cgroup.kill`` are broker
+    primitives over the closed protocol (systemctl enum, unit names
+    bound to this daemon's namespace by broker-side validation).
+    ``spawn`` itself is NOT a spawner call in split mode — the
+    service delegates the whole preparation to
+    ``broker.process_spawn`` (profile id + raw slot values), so a
+    spec path can never cross the seam.
+    """
+
+    def __init__(self, client: BrokerClient) -> None:
+        self._client = client
+
+    def spawn(self, spec_path: Path, *, unit_name: str, run_dir: Path) -> SpawnHandle:
+        raise SpawnError("split boundary: process spawn goes through broker.process_spawn")
+
+    def _systemctl(
+        self,
+        operation: str,
+        *,
+        unit_name: str | None = None,
+        sig: str | None = None,
+        timeout_s: float = 10.0,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {"operation": operation}
+        if unit_name is not None:
+            params["unit_name"] = unit_name
+        if sig is not None:
+            params["signal"] = sig
+        return self._client.request(BrokerCapability.SYSTEMCTL, params, timeout_s=timeout_s)
+
+    def list_bridge_scopes(self) -> list[str]:
+        try:
+            result = self._systemctl("list_bridge_scopes")
+        except (BrokerUnavailable, BrokerRemoteError) as exc:
+            # Orphan sweep is fail-closed: an unreachable broker can
+            # hide a live scope, so startup refuses (same discipline
+            # as a broken-but-present systemd manager).
+            raise BridgeConfigError(f"orphan sweep cannot list scopes via broker: {exc}") from exc
+        units = result.get("units")
+        if not isinstance(units, list) or not all(isinstance(u, str) for u in units):
+            raise BridgeConfigError("orphan sweep cannot parse broker scope list")
+        return list(units)
+
+    def _unit_gone(self, unit_name: str) -> bool:
+        try:
+            result = self._systemctl("show_load_active", unit_name=unit_name)
+        except (BrokerUnavailable, BrokerRemoteError):
+            return False
+        return result.get("load_state") == "not-found" or result.get("active_state") == "inactive"
+
+    def destroy_scope_checked(self, unit_name: str, timeout_s: float = 5.0) -> bool:
+        try:
+            self._systemctl("kill_scope", unit_name=unit_name, sig="SIGKILL", timeout_s=timeout_s)
+        except (BrokerUnavailable, BrokerRemoteError):
+            pass
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self._unit_gone(unit_name):
+                return True
+            time.sleep(0.05)
+        return self._unit_gone(unit_name)
+
+    def signal_tree(self, handle: SpawnHandle, sig: int, *, timeout_s: float = 5.0) -> None:
+        name = signal.Signals(sig).name
+        if name not in ("SIGTERM", "SIGKILL"):
+            raise SpawnError(f"broker systemctl kill signal is an enum; {name} is not in it")
+        self._systemctl(
+            "kill_scope", unit_name=handle.unit_name, sig=name, timeout_s=max(timeout_s, 1.0)
+        )
+
+    def kill_all(self, handle: SpawnHandle, *, timeout_s: float = 5.0) -> None:
+        """SIGKILL the whole cgroup subtree via the broker primitive."""
+        try:
+            self._client.request(
+                BrokerCapability.CGROUP_KILL,
+                {"unit_name": handle.unit_name},
+                timeout_s=max(timeout_s, 1.0),
+            )
+            return
+        except (BrokerUnavailable, BrokerRemoteError):
+            pass
+        self.signal_tree(handle, signal.SIGKILL, timeout_s=timeout_s)
+
+    def cgroup_empty(self, handle: SpawnHandle) -> bool:
+        # A scope deactivates only once its cgroup is empty; broker
+        # death is NOT evidence of emptiness (fail-closed).
+        return self._unit_gone(handle.unit_name)
 
 
 # --- probe ----------------------------------------------------------------
@@ -1926,6 +2032,65 @@ def _capture_poll_snapshot(
     )
 
 
+def prepare_process_spawn(
+    fs_service: HostFsService,
+    registry: RootsRegistry,
+    profile: ProcessProfile,
+    args: list[str],
+    *,
+    process_id: str,
+    run_base: Path,
+    timeout_s: int,
+    token: CancelToken,
+) -> Path:
+    """Create run_dir/tmp, compute grants, write the helper spec.
+
+    Shared by the worker-local spawn and the broker (§9.2): in split
+    mode the BROKER runs this from the profile definition + raw slot
+    values it re-validated, so argv/env/grants never cross the seam.
+    Returns the spec path inside the run dir.
+    """
+    root = registry.by_id(profile.cwd_root_id)
+    if root is None:
+        raise ProcessError("spawn_failed", "profile cwd root is unknown")
+    cwd = root.path.joinpath(*profile.cwd_parts)
+    run_dir = run_base / process_id
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_dir = run_dir / "tmp"
+    tmp_dir.mkdir(mode=0o700, exist_ok=True)
+    grants = _system_grants()
+    grants.extend(_compute_cwd_grants(fs_service, registry, profile, token=token))
+    tmp_st = tmp_dir.lstat()
+    grants.append(Grant(tmp_dir, "rw", dev=tmp_st.st_dev, ino=tmp_st.st_ino))
+    grants.extend(_exec_grants(profile.binary))
+    env = dict(_BASE_ENV)
+    env["HOME"] = str(tmp_dir)
+    env["TMPDIR"] = str(tmp_dir)
+    env.update(profile.env)
+    argv = [str(profile.binary)] + list(profile.argv_prefix) + args
+    spec = {
+        "version": 1,
+        "process_id": process_id,
+        "binary": str(profile.binary),
+        "binary_dev": profile.binary_dev,
+        "binary_ino": profile.binary_ino,
+        "binary_size": profile.binary_size,
+        "binary_mtime_ns": profile.binary_mtime_ns,
+        "argv": argv,
+        "env": env,
+        "cwd": str(cwd),
+        "timeout_s": timeout_s,
+        "run_dir": str(run_dir),
+        "grants": _grants_wire(grants),
+        "outer_uid": os.getuid(),
+        "outer_gid": os.getgid(),
+    }
+    spec_path = run_dir / "spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    spec_path.chmod(0o600)
+    return spec_path
+
+
 class HostProcessService:
     """Implements host.process.run/poll/kill."""
 
@@ -1936,9 +2101,10 @@ class HostProcessService:
         *,
         runtime_dir: Path,
         profiles: tuple[ProcessProfile, ...] = (),
-        spawner: SystemdRunSpawner | None = None,
+        spawner: SystemdRunSpawner | BrokerProcessSpawner | None = None,
         effect_emitter: EffectEmitter | None = None,
         autostart_reaper: bool = True,
+        broker_client: BrokerClient | None = None,
     ) -> None:
         self.fs_service = fs_service
         self.registry = registry
@@ -1977,7 +2143,16 @@ class HostProcessService:
         # trees to this daemon's startup sweep.
         self._scope_namespace = scope_namespace_for(runtime_dir)
         self._profiles = {p.id: p for p in profiles}
-        self._spawner = spawner or SystemdRunSpawner()
+        # Split boundary (§9.2): with a broker client every spawn
+        # surface routes through the broker; without one the local
+        # systemd-run spawner is unchanged (default path).
+        self._broker_client = broker_client
+        if spawner is not None:
+            self._spawner = spawner
+        elif broker_client is not None:
+            self._spawner = BrokerProcessSpawner(broker_client)
+        else:
+            self._spawner = SystemdRunSpawner()
         self._records: dict[str, _Record] = {}
         self._by_request_id: dict[str, str] = {}
         # Binding recorded with each request_id (E03-T06): a retry
@@ -2040,8 +2215,27 @@ class HostProcessService:
         with self._probe_lock:
             if self._probe is not None:
                 return self._probe
-            self._probe = run_enforcement_probe(self._spawner, runtime_dir=self.runtime_dir)
+            if self._broker_client is not None:
+                self._probe = self._probe_via_broker()
+            else:
+                assert isinstance(self._spawner, SystemdRunSpawner)
+                self._probe = run_enforcement_probe(self._spawner, runtime_dir=self.runtime_dir)
             return self._probe
+
+    def _probe_via_broker(self) -> ProbeResult:
+        assert self._broker_client is not None
+        try:
+            result = self._broker_client.request(
+                BrokerCapability.PROCESS_PROBE, {}, timeout_s=PROBE_TIMEOUT_S + 10.0
+            )
+        except (BrokerUnavailable, BrokerRemoteError) as exc:
+            return ProbeResult(available=False, checks={}, reason=f"broker probe failed: {exc}")
+        checks = result.get("checks")
+        return ProbeResult(
+            available=result.get("available") is True,
+            checks=dict(checks) if isinstance(checks, dict) else {},
+            reason=str(result.get("reason") or ""),
+        )
 
     def is_available(self) -> bool:
         if not self._profiles:
@@ -2231,7 +2425,8 @@ class HostProcessService:
                 "process_unavailable",
                 "the enforcement probe failed; process execution is unavailable",
             )
-        args = self._validate_args(profile, params.get("args"), token)
+        raw_args = params.get("args")
+        args = self._validate_args(profile, raw_args, token)
         timeout_s = _int_param(
             params, "timeout_s", default=profile.timeout_s, minimum=1, maximum=MAX_PROCESS_TIMEOUT_S
         )
@@ -2331,7 +2526,13 @@ class HostProcessService:
             raise ProcessError(EFFECT_BUILD_FAILED, "effect does not fit the response frame budget")
         record.effect_projection = projection
         try:
-            self._spawn(record, profile, args, token)
+            self._spawn(
+                record,
+                profile,
+                args,
+                token,
+                raw_args=list(raw_args) if isinstance(raw_args, list) else [],
+            )
         except ProcessError:
             # A failure before the spawner returned means no process
             # was ever created: settle the record now instead of
@@ -2440,59 +2641,95 @@ class HostProcessService:
             result["effect"] = effect
         return result
 
+    def _spawn_via_broker(
+        self,
+        record: _Record,
+        profile: ProcessProfile,
+        raw_args: list[str],
+        token: CancelToken,
+    ) -> SpawnHandle:
+        """Delegate preparation + scope spawn to the broker (§9.2).
+
+        Only the profile id, raw slot values, process_id, timeout and
+        the ownership binding cross the seam; the broker re-validates
+        the slot values against its own profile definition and
+        assembles argv/env/grants itself. A broker-side typed refusal
+        keeps its process error code; broker death is
+        ``process_unavailable``, never a fallback to in-worker spawn.
+        """
+        assert self._broker_client is not None
+        params: dict[str, object] = {
+            "profile_id": profile.id,
+            "slot_values": list(raw_args),
+            "process_id": record.process_id,
+            "timeout_s": record.timeout_s,
+            "principal_id": record.principal_id,
+            "run_id": record.run_id,
+        }
+        remaining = token.remaining_s
+        timeout_s = 30.0 if remaining == float("inf") else max(1.0, min(30.0, remaining))
+        try:
+            result = self._broker_client.request(
+                BrokerCapability.PROCESS_SPAWN, params, timeout_s=timeout_s
+            )
+        except BrokerRemoteError as exc:
+            raise ProcessError(exc.code, str(exc)) from exc
+        except BrokerUnavailable as exc:
+            raise ProcessError("process_unavailable", f"broker unavailable: {exc}") from exc
+        handle_id = result.get("handle_id")
+        generation = result.get("generation")
+        unit_name = result.get("unit_name")
+        expected_unit = scope_unit_name(self._scope_namespace, record.process_id)
+        if (
+            not isinstance(handle_id, str)
+            or not isinstance(generation, int)
+            or unit_name != expected_unit
+        ):
+            raise ProcessError("spawn_failed", "broker returned a malformed process handle")
+        return SpawnHandle(
+            popen=None,
+            unit_name=expected_unit,
+            cgroup_path=None,
+            run_dir=self._run_base / record.process_id,
+            broker_handle_id=handle_id,
+            broker_generation=generation,
+        )
+
     def _spawn(
-        self, record: _Record, profile: ProcessProfile, args: list[str], token: CancelToken
+        self,
+        record: _Record,
+        profile: ProcessProfile,
+        args: list[str],
+        token: CancelToken,
+        *,
+        raw_args: list[str] | None = None,
     ) -> None:
         token.check()
-        root = self.registry.by_id(profile.cwd_root_id)
-        if root is None:
-            raise ProcessError("spawn_failed", "profile cwd root is unknown")
-        cwd = root.path.joinpath(*profile.cwd_parts)
         run_dir = self._run_base / record.process_id
-        run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Remember the directory on the record: a spawn that fails
         # before a handle exists must still be swept.
         record.run_dir = run_dir
-        tmp_dir = run_dir / "tmp"
-        tmp_dir.mkdir(mode=0o700, exist_ok=True)
-        grants = _system_grants()
-        grants.extend(_compute_cwd_grants(self.fs_service, self.registry, profile, token=token))
-        tmp_st = tmp_dir.lstat()
-        grants.append(Grant(tmp_dir, "rw", dev=tmp_st.st_dev, ino=tmp_st.st_ino))
-        grants.extend(_exec_grants(profile.binary))
-        env = dict(_BASE_ENV)
-        env["HOME"] = str(tmp_dir)
-        env["TMPDIR"] = str(tmp_dir)
-        env.update(profile.env)
-        argv = [str(profile.binary)] + list(profile.argv_prefix) + args
-        spec = {
-            "version": 1,
-            "process_id": record.process_id,
-            "binary": str(profile.binary),
-            "binary_dev": profile.binary_dev,
-            "binary_ino": profile.binary_ino,
-            "binary_size": profile.binary_size,
-            "binary_mtime_ns": profile.binary_mtime_ns,
-            "argv": argv,
-            "env": env,
-            "cwd": str(cwd),
-            "timeout_s": record.timeout_s,
-            "run_dir": str(run_dir),
-            "grants": _grants_wire(grants),
-            "outer_uid": os.getuid(),
-            "outer_gid": os.getgid(),
-        }
-        spec_path = run_dir / "spec.json"
-        spec_path.write_text(json.dumps(spec), encoding="utf-8")
-        spec_path.chmod(0o600)
-        try:
-            handle = self._spawner.spawn(
-                spec_path,
-                unit_name=scope_unit_name(self._scope_namespace, record.process_id),
-                run_dir=run_dir,
+        if self._broker_client is not None:
+            handle = self._spawn_via_broker(record, profile, raw_args or [], token)
+        else:
+            spec_path = prepare_process_spawn(
+                self.fs_service,
+                self.registry,
+                profile,
+                args,
+                process_id=record.process_id,
+                run_base=self._run_base,
+                timeout_s=record.timeout_s,
+                token=token,
             )
-        except SpawnError as exc:
-            raise ProcessError("spawn_failed", str(exc)) from exc
+            try:
+                handle = self._spawner.spawn(
+                    spec_path,
+                    unit_name=scope_unit_name(self._scope_namespace, record.process_id),
+                    run_dir=run_dir,
+                )
+            except SpawnError as exc:
+                raise ProcessError("spawn_failed", str(exc)) from exc
         # The spawner returned: a tree may now exist, so every later
         # failure keeps the reaper/cleanup path instead of an
         # immediate finalize.
@@ -2598,7 +2835,7 @@ class HostProcessService:
                         record.state = "running"
                     record.settled.set()
                     return
-            if handle.leader_done():
+            if handle.popen is not None and handle.leader_done():
                 # The leader died before publishing a status. If the
                 # cgroup is already empty, no tree survives: finalize
                 # spawn_failed at once (a retry waiting on this
@@ -3538,9 +3775,10 @@ def build_process_service(
     fs_service: HostFsService,
     *,
     runtime_dir: Path,
-    spawner: SystemdRunSpawner | None = None,
+    spawner: SystemdRunSpawner | BrokerProcessSpawner | None = None,
     effect_emitter: EffectEmitter | None = None,
     autostart_reaper: bool = True,
+    broker_client: BrokerClient | None = None,
 ) -> HostProcessService:
     """Build the process service from the same registry as the FS roots."""
     profiles = load_profiles(registry)
@@ -3552,11 +3790,13 @@ def build_process_service(
         spawner=spawner,
         effect_emitter=effect_emitter,
         autostart_reaper=autostart_reaper,
+        broker_client=broker_client,
     )
 
 
 __all__ = [
     "ArgSlot",
+    "BrokerProcessSpawner",
     "Grant",
     "HostProcessService",
     "ProcessError",
@@ -3567,6 +3807,7 @@ __all__ = [
     "SystemdRunSpawner",
     "build_process_service",
     "load_profiles",
+    "prepare_process_spawn",
     "run_enforcement_probe",
     "scope_namespace_for",
     "scope_unit_name",

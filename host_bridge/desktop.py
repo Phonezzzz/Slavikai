@@ -77,6 +77,7 @@ from pathlib import Path
 from typing import Final, Protocol
 
 from core.desktop_security import DesktopPathSecurity
+from host_bridge.broker_client import BrokerClient
 from host_bridge.effect import EffectEmitter
 from host_bridge.fs import (
     CancelToken,
@@ -1687,8 +1688,12 @@ class HostDesktopService:
         *,
         backend_factory: typing.Callable[[], DesktopBackend] | None = None,
         effect_emitter: EffectEmitter | None = None,
+        broker_client: BrokerClient | None = None,
     ) -> None:
         self.config = config
+        # Split boundary (§9.2): backends spawn CUL through the
+        # broker when a client is wired; default None = local spawn.
+        self._broker_client = broker_client
         self._effect_emitter = effect_emitter
         self._lock = threading.RLock()
         # run_key -> entry serializing the whole control transaction
@@ -1810,7 +1815,7 @@ class HostDesktopService:
         # this module, so a top-level import would cycle.
         from host_bridge.cul_mcp import CulMcpBackend
 
-        return CulMcpBackend(self.config)
+        return CulMcpBackend(self.config, broker_client=self._broker_client)
 
     def bind_effect_emitter(self, emitter: EffectEmitter | None) -> None:
         self._effect_emitter = emitter
@@ -2204,6 +2209,11 @@ class HostDesktopService:
             # Phase 2 — spawn OUTSIDE the lock (up to 30 s); stop_run
             # and _mark_run_stopped stay unblocked while this runs.
             spawned = self._backend_factory()
+            # Split boundary (§9.2): the broker records the ownership
+            # binding at CUL spawn for live_handles reconciliation.
+            bind_run = getattr(spawned, "bind_run", None)
+            if callable(bind_run):
+                bind_run(principal_id, run_id)
             # DOT 2026-12-03 17:22: register the pre-spawn backend
             # where shutdown() can reach it; check + register atomic.
             with self._lock:
@@ -6610,6 +6620,7 @@ def build_desktop_service(
     *,
     effect_emitter: EffectEmitter | None = None,
     backend_factory: typing.Callable[[], DesktopBackend] | None = None,
+    broker_client: BrokerClient | None = None,
 ) -> HostDesktopService | None:
     """Build the desktop service from the registry's raw ``desktop``
     section; None when the section is absent (no desktop capabilities).
@@ -6634,8 +6645,17 @@ def build_desktop_service(
     # by umask (022 would leave 0755).
     config.screenshots_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(config.screenshots_dir, 0o700)
+    if broker_client is not None:
+        # Split boundary (§9.2): import the CUL backend NOW, before
+        # worker confinement restrict. The grant matrix has no code
+        # tree, so the lazy factory import after restrict would be
+        # denied by Landlock and desktop would silently never spawn.
+        from host_bridge import cul_mcp as _cul_mcp  # noqa: F401
     return HostDesktopService(
-        config, backend_factory=backend_factory, effect_emitter=effect_emitter
+        config,
+        backend_factory=backend_factory,
+        effect_emitter=effect_emitter,
+        broker_client=broker_client,
     )
 
 

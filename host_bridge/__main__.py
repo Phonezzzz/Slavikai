@@ -8,6 +8,11 @@ import sys
 import threading
 import types
 
+from host_bridge.broker_client import (
+    BrokerClient,
+    broker_socket_path,
+    parse_broker_env,
+)
 from host_bridge.confinement import parse_confinement_env
 from host_bridge.daemon import (
     BridgeConfigError,
@@ -35,20 +40,28 @@ def main() -> int:
         # enabling by default waits for the broker slice and the
         # owner-live check (§9.2/§9.3).
         worker_confinement = parse_confinement_env(os.environ)
+        # Broker opt-in (E03-T11 split §9.2): explicit env flag,
+        # invalid value is a config error. The broker is a separate
+        # user service; the worker connects before restrict.
+        broker_enabled = parse_broker_env(os.environ)
     except BridgeConfigError as exc:
         print(f"host-bridge: {exc}", file=sys.stderr)
         return 2
-    if worker_confinement and (registry.has_process_profiles or registry.desktop_raw):
-        # Spawn surfaces move to the broker in the next slice; until
-        # then confined + configured spawn refuses typed instead of
-        # degrading desktop/process silently.
+    if (
+        worker_confinement
+        and not broker_enabled
+        and (registry.has_process_profiles or registry.desktop_raw)
+    ):
+        # Confined + configured spawn without the broker refuses
+        # typed instead of degrading desktop/process silently.
         print(
             "host-bridge: worker confinement is enabled but process "
             "profiles or a desktop section are configured; spawn "
-            "surfaces require the broker (E03-T11 split, broker pending)",
+            "surfaces require the broker (E03-T11 split, broker not enabled)",
             file=sys.stderr,
         )
         return 2
+    broker_client = BrokerClient(broker_socket_path(socket_path.parent)) if broker_enabled else None
     try:
         fs_service = HostFsService(registry)
         process_service = build_process_service(
@@ -58,6 +71,7 @@ def main() -> int:
             # The reaper thread must not exist at restrict time; the
             # daemon starts it after confinement is applied.
             autostart_reaper=not worker_confinement,
+            broker_client=broker_client,
         )
     except BridgeConfigError as exc:
         # A bad process_profiles section is a config error like a bad
@@ -65,7 +79,7 @@ def main() -> int:
         print(f"host-bridge: {exc}", file=sys.stderr)
         return 2
     try:
-        desktop_service = build_desktop_service(registry)
+        desktop_service = build_desktop_service(registry, broker_client=broker_client)
     except BridgeConfigError as exc:
         # A bad desktop section is a config error like a bad
         # roots or profiles section: the daemon refuses to
@@ -79,6 +93,7 @@ def main() -> int:
             process_service=process_service,
             desktop_service=desktop_service,
             worker_confinement=worker_confinement,
+            broker_client=broker_client,
         )
     except BridgeConfigError as exc:
         print(f"host-bridge: {exc}", file=sys.stderr)

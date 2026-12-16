@@ -302,7 +302,7 @@ def test_daemon_refuses_confinement_with_desktop_service(tmp_path: Path) -> None
             pass
 
     try:
-        with pytest.raises(BridgeConfigError, match="broker pending"):
+        with pytest.raises(BridgeConfigError, match="broker not enabled"):
             HostBridgeDaemon(
                 tmp_path / "run" / "slavikai" / "host-bridge.sock",
                 fs_service=fs_service,
@@ -409,7 +409,12 @@ def test_broker_accepts_closed_capabilities() -> None:
     _validate(
         _request(
             "broker.process_spawn",
-            {"profile_id": "p", "slot_values": ["x"]},
+            {
+                "profile_id": "p",
+                "slot_values": ["x"],
+                "process_id": "a" * 32,
+                "timeout_s": 5,
+            },
         ),
         known_profile_ids={"p"},
     )
@@ -423,6 +428,8 @@ def test_broker_accepts_closed_capabilities() -> None:
     _validate(_request("broker.cgroup_kill", {"unit_name": _UNIT}))
     _validate(_request("broker.handle_stop", {"handle_id": "h", "generation": 2}))
     _validate(_request("broker.live_handles", {}))
+    _validate(_request("broker.hello", {}))
+    _validate(_request("broker.process_probe", {}))
 
 
 @pytest.mark.parametrize(

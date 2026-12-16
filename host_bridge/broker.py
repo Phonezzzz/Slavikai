@@ -7,13 +7,14 @@ spawns, ``systemctl`` operations and ``cgroup.kill`` — reached over a
 versioned NDJSON protocol whose capability list is closed and in
 which arbitrary argv/env/paths are inexpressible.
 
-This slice ships the contract as checkable code only: request
-validation from plain dicts, the handle registry with generation
-binding, ``live_handles`` and the restart reconciliation plan. There
-is no broker process yet (§9.2); nothing here spawns, connects or
-touches the filesystem. The broker itself will run without an OS FS
-boundary — that exception is named in the design (§5.4) and the
-claim, and this module does not pretend otherwise.
+Slice 1 shipped this contract as checkable code only; §9.2 adds the
+broker process (``host_bridge.broker_server``) and the worker client
+(``host_bridge.broker_client``) on top of it. This module itself
+still spawns, connects and touches nothing: it is the shared
+validation + registry both sides (and the tests) check against. The
+broker runs without an OS FS boundary — that exception is named in
+the design (§5.4) and the claim, and this module does not pretend
+otherwise.
 
 Validation rules that carry the boundary:
 
@@ -28,8 +29,10 @@ Validation rules that carry the boundary:
   config and the worker verifies the answer. No binary path crosses
   the seam;
 - ``broker.process_spawn`` carries a profile id (checked against the
-  configured set) plus bounded slot values; argv is assembled by the
-  broker from the profile definition, never sent by the worker;
+  configured set), the raw bounded slot values, the worker's
+  process_id and timeout; the broker re-validates the slot values
+  against the profile, assembles argv/env/grants itself and writes
+  the helper spec — argv/env/paths are never sent by the worker;
 - STOP is generation-bound: a kill is accepted only for the current
   generation of a handle, a repeated STOP is idempotent, and a stale
   generation is a typed rejection, not a kill of the new incarnation.
@@ -52,7 +55,11 @@ BROKER_PROTOCOL_VERSION: Final[int] = 1
 _MAX_ID_CHARS: Final[int] = 128
 _MAX_SLOT_VALUES: Final[int] = 32
 _MAX_SLOT_VALUE_CHARS: Final[int] = 4096
-_MAX_STDIO_PAYLOAD_BYTES: Final[int] = 256 * 1024
+# One MCP frame worker->CUL. The bridge request frame is 64 KiB, but
+# json.dumps ensure_ascii expands non-ASCII text up to x6 in the MCP
+# frame (type_text), so the cap leaves headroom above that expansion
+# while still bounding a misbehaving worker.
+_MAX_STDIO_PAYLOAD_BYTES: Final[int] = 1024 * 1024
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _OBJECT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^:[0-9]+\.[0-9]+(?:/[A-Za-z0-9_]+)+$")
 _UNIT_SUFFIX: Final[str] = ".scope"
@@ -77,6 +84,11 @@ class BrokerCapability(StrEnum):
     # STOP primitive (§5.2): generation-bound kill of a broker handle.
     HANDLE_STOP = "broker.handle_stop"
     LIVE_HANDLES = "broker.live_handles"
+    # Worker startup liveness/version check (§5.2 lifecycle).
+    HELLO = "broker.hello"
+    # Enforcement probe runs in the broker (it owns the real spawner);
+    # the worker only receives the typed result.
+    PROCESS_PROBE = "broker.process_probe"
 
 
 class GdbusCommand(StrEnum):
@@ -205,7 +217,14 @@ def validate_broker_request(
     params: dict[str, object] = dict(raw_params)
 
     if capability is BrokerCapability.CUL_SPAWN:
-        _check_fields(params, frozenset({"expected_sha256", "principal_id", "run_id"}))
+        _check_fields(
+            params,
+            frozenset({"expected_sha256", "principal_id", "run_id", "for_read"}),
+        )
+        for_read = params.get("for_read", False)
+        if not isinstance(for_read, bool):
+            raise _invalid("params.for_read must be a boolean")
+        params["for_read"] = for_read
         expected = params.get("expected_sha256")
         if not isinstance(expected, str) or not _SHA256_RE.match(expected):
             raise _invalid("params.expected_sha256 must be a lowercase SHA-256 hex digest")
@@ -250,8 +269,31 @@ def validate_broker_request(
     elif capability is BrokerCapability.PROCESS_SPAWN:
         _check_fields(
             params,
-            frozenset({"profile_id", "slot_values", "principal_id", "run_id"}),
+            frozenset(
+                {
+                    "profile_id",
+                    "slot_values",
+                    "principal_id",
+                    "run_id",
+                    "process_id",
+                    "timeout_s",
+                }
+            ),
         )
+        process_id = params.get("process_id")
+        if (
+            not isinstance(process_id, str)
+            or len(process_id) != 32
+            or any(c not in "0123456789abcdef" for c in process_id)
+        ):
+            raise _invalid("params.process_id must be a 32-char lowercase hex id")
+        timeout_s = params.get("timeout_s")
+        if (
+            not isinstance(timeout_s, int)
+            or isinstance(timeout_s, bool)
+            or not 1 <= timeout_s <= 120
+        ):
+            raise _invalid("params.timeout_s must be an integer in 1..120")
         profile_id = _bounded_id(params.get("profile_id"), "profile_id")
         if profile_id not in known_profile_ids:
             raise BrokerError("unknown_profile", f"unknown process profile: {profile_id!r}")
@@ -292,7 +334,11 @@ def validate_broker_request(
         _check_fields(params, frozenset({"handle_id", "generation"}))
         _bounded_id(params.get("handle_id"), "handle_id")
         _generation(params)
-    elif capability is BrokerCapability.LIVE_HANDLES:
+    elif capability in (
+        BrokerCapability.LIVE_HANDLES,
+        BrokerCapability.HELLO,
+        BrokerCapability.PROCESS_PROBE,
+    ):
         _check_fields(params, frozenset())
     return BrokerRequest(request_id=request_id, capability=capability, params=params)
 
@@ -453,6 +499,22 @@ class BrokerHandleRegistry:
             generation=handle.generation,
             already_stopped=already,
         )
+
+    def lookup(self, handle_id: str) -> BrokerHandle | None:
+        with self._lock:
+            return self._handles.get(handle_id)
+
+    def note_exited(self, handle_id: str) -> None:
+        """Mark a handle whose child exited on its own as stopped.
+
+        ``live_handles`` then excludes it and a later STOP is the
+        idempotent already-stopped outcome, never a kill of a
+        recycled pid/group.
+        """
+        with self._lock:
+            handle = self._handles.get(handle_id)
+            if handle is not None:
+                handle.stopped = True
 
     def live_handles(self) -> tuple[dict[str, object], ...]:
         """Wire description of every not-yet-stopped handle."""

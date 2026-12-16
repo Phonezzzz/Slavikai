@@ -1,0 +1,641 @@
+"""Broker process + confined worker integration (E03-T11 §9.2).
+
+Design: docs/refinement/e03-t11-daemon-fs-boundary-design.md §5.2/§9.2.
+Everything runs offline on isolated HOME/XDG_RUNTIME_DIR/config with a
+fake CUL binary (pinned by SHA-256 in the test config) — never the
+owner's live session, never a real desktop (§9.3 is owner-live only).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from host_bridge import client
+from host_bridge.broker import BrokerCapability
+from host_bridge.broker_client import (
+    BROKER_ENV_VAR,
+    BrokerClient,
+    BrokerRemoteError,
+    broker_socket_path,
+    parse_broker_env,
+)
+from host_bridge.confinement import CONFINEMENT_ENV_VAR, landlock_abi
+from host_bridge.daemon import BridgeConfigError
+from host_bridge.desktop import CUL_PINNED_VERSION
+from host_bridge.fs import CONFIG_ENV_VAR
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_FAKE_CUL = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+marker = os.path.join(os.environ["HOME"], "cul-spawns.log")
+with open(marker, "a", encoding="utf-8") as fh:
+    fh.write(str(os.getpid()) + "\\n")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"serverInfo": {"name": "fake-cul", "version": "__VERSION__"}}
+    elif method == "tools/call":
+        name = (msg.get("params") or {}).get("name")
+        if name == "doctor":
+            structured = {
+                "readiness": {
+                    "blockers": [],
+                    "can_register_mcp_tools": True,
+                    "can_build_accessibility_tree": True,
+                    "can_query_windows": True,
+                    "can_focus_apps": True,
+                    "can_focus_windows": True,
+                    "can_send_development_input": True,
+                },
+                "capabilities": {},
+            }
+        elif name == "list_windows":
+            structured = {"windows": []}
+        else:
+            structured = {}
+        result = {
+            "content": [{"type": "text", "text": json.dumps(structured)}],
+            "structuredContent": structured,
+            "isError": False,
+        }
+    else:
+        result = {}
+    sys.stdout.write(
+        json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\\n"
+    )
+    sys.stdout.flush()
+"""
+
+
+class _Env:
+    def __init__(self, tmp_path: Path) -> None:
+        self.home = tmp_path / "home"
+        self.ws = self.home / "Project" / "ws"
+        self.docs = self.home / "Documents" / "docs"
+        for path in (self.ws, self.docs):
+            path.mkdir(parents=True)
+        (self.ws / "hello.txt").write_text("hello\n", encoding="utf-8")
+        fake = self.home / "fake-cul"
+        fake.write_text(_FAKE_CUL.replace("__VERSION__", CUL_PINNED_VERSION), encoding="utf-8")
+        fake.chmod(0o755)
+        self.fake_cul = fake
+        self.fake_sha = hashlib.sha256(fake.read_bytes()).hexdigest()
+        config = self.home / ".config" / "slavikai" / "host-bridge.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            json.dumps(
+                {
+                    "roots": [
+                        {"id": "ws", "path": str(self.ws), "mode": "rw"},
+                        {"id": "docs", "path": str(self.docs), "mode": "ro"},
+                    ],
+                    "process_profiles": [
+                        {
+                            "id": "true",
+                            "binary": "/bin/true",
+                            "cwd": {"root_id": "ws", "path": "."},
+                        },
+                        {
+                            "id": "sleep",
+                            "binary": "/bin/sleep",
+                            "args": [
+                                {
+                                    "name": "seconds",
+                                    "kind": "int",
+                                    "required": True,
+                                    "min": 1,
+                                    "max": 30,
+                                }
+                            ],
+                            "cwd": {"root_id": "ws", "path": "."},
+                            "timeout_s": 30,
+                        },
+                    ],
+                    "desktop": {
+                        "binary": str(fake),
+                        "sha256": self.fake_sha,
+                        "allowlist": ["org.example.App"],
+                        "screenshots_dir": str(self.ws / "shots"),
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.runtime_dir = tmp_path / "run"
+        self.runtime_dir.mkdir()
+        # systemctl --user derives the bus from XDG_RUNTIME_DIR; link
+        # the real bus/systemd entries like the slice-1 e2e does (the
+        # sweep only touches this socket-dir namespace).
+        real_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        if real_runtime:
+            for name in ("bus", "systemd"):
+                source = Path(real_runtime) / name
+                if source.exists() or source.is_symlink():
+                    (self.runtime_dir / name).symlink_to(source)
+        self.socket_dir = self.runtime_dir / "slavikai"
+        self.worker_socket = self.socket_dir / "host-bridge.sock"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SLAVIK_HOST_BRIDGE_")}
+        env.update(
+            {
+                "HOME": str(self.home),
+                "XDG_RUNTIME_DIR": str(self.runtime_dir),
+                "PYTHONPATH": str(_REPO_ROOT),
+                CONFIG_ENV_VAR: str(config),
+                # Read spawns (list_windows/doctor) need no Wayland;
+                # keep the session type unset so control stays gated.
+                "XDG_SESSION_TYPE": "",
+            }
+        )
+        env.pop("WAYLAND_DISPLAY", None)
+        self.env = env
+
+    def cul_pids(self) -> list[int]:
+        marker = self.home / "cul-spawns.log"
+        if not marker.exists():
+            return []
+        return [int(line) for line in marker.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _start(env: _Env, module: str, extra_env: dict[str, str]) -> subprocess.Popen[str]:
+    proc_env = dict(env.env)
+    proc_env.update(extra_env)
+    return subprocess.Popen(
+        [sys.executable, "-m", module],
+        env=proc_env,
+        cwd=_REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _stop(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=15.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10.0)
+
+
+def _wait_socket(proc: subprocess.Popen[str], path: Path, timeout_s: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            stderr = proc.stderr.read() if proc.stderr else ""
+            raise AssertionError(f"process exited {proc.returncode}; stderr={stderr}")
+        if path.exists():
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"socket {path} did not appear")
+
+
+@pytest.fixture()
+def broker_env(tmp_path: Path) -> Iterator[tuple[_Env, subprocess.Popen[str]]]:
+    env = _Env(tmp_path)
+    broker = _start(env, "host_bridge.broker_server", {})
+    try:
+        _wait_socket(broker, broker_socket_path(env.socket_dir))
+        yield env, broker
+    finally:
+        _stop(broker)
+
+
+def _broker_client(env: _Env) -> BrokerClient:
+    broker = BrokerClient(broker_socket_path(env.socket_dir))
+    broker.connect()
+    broker.start_reader()
+    return broker
+
+
+def _raw_broker_frame(env: _Env, payload: dict[str, object]) -> dict[str, object]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(10.0)
+        sock.connect(str(broker_socket_path(env.socket_dir)))
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        line = sock.makefile("rb").readline()
+    return json.loads(line)
+
+
+def test_parse_broker_env() -> None:
+    assert parse_broker_env({}) is False
+    assert parse_broker_env({BROKER_ENV_VAR: "enforced"}) is True
+    assert parse_broker_env({BROKER_ENV_VAR: "disabled"}) is False
+    with pytest.raises(BridgeConfigError):
+        parse_broker_env({BROKER_ENV_VAR: "yes"})
+
+
+def test_broker_rejects_outside_closed_protocol(
+    broker_env: tuple[_Env, subprocess.Popen[str]],
+) -> None:
+    env, _broker = broker_env
+    cases: list[tuple[dict[str, object], str]] = [
+        (
+            {"version": 1, "request_id": "r1", "capability": "broker.exec", "params": {}},
+            "unknown_capability",
+        ),
+        (
+            {
+                "version": 1,
+                "request_id": "r2",
+                "capability": "broker.cul_spawn",
+                "params": {
+                    "expected_sha256": env.fake_sha,
+                    "argv": ["/bin/sh"],
+                },
+            },
+            "unknown_field",
+        ),
+        (
+            {
+                "version": 1,
+                "request_id": "r3",
+                "capability": "broker.gdbus",
+                "params": {"command": "call_anything"},
+            },
+            "invalid_params",
+        ),
+        (
+            {
+                "version": 1,
+                "request_id": "r4",
+                "capability": "broker.systemctl",
+                "params": {
+                    "operation": "kill_scope",
+                    "unit_name": "someone-else.scope",
+                    "signal": "SIGKILL",
+                },
+            },
+            "unit_outside_namespace",
+        ),
+        (
+            {
+                "version": 1,
+                "request_id": "r5",
+                "capability": "broker.cgroup_kill",
+                "params": {"unit_name": "slavikai-bridge-000000000000-x.scope"},
+            },
+            "unit_outside_namespace",
+        ),
+        (
+            {
+                "version": 1,
+                "request_id": "r6",
+                "capability": "broker.process_spawn",
+                "params": {
+                    "profile_id": "nope",
+                    "slot_values": [],
+                    "process_id": uuid.uuid4().hex,
+                    "timeout_s": 5,
+                },
+            },
+            "unknown_profile",
+        ),
+        (
+            {
+                "version": 1,
+                "request_id": "r7",
+                "capability": "broker.cul_spawn",
+                "params": {"expected_sha256": "0" * 64},
+            },
+            "pinned_hash_mismatch",
+        ),
+        (
+            {
+                "version": 1,
+                "request_id": "r8",
+                "capability": "broker.process_spawn",
+                "params": {
+                    "profile_id": "sleep",
+                    "slot_values": ["999"],
+                    "process_id": uuid.uuid4().hex,
+                    "timeout_s": 5,
+                },
+            },
+            "invalid_args",
+        ),
+    ]
+    for payload, code in cases:
+        answer = _raw_broker_frame(env, payload)
+        assert answer["ok"] is False, payload
+        error = answer["error"]
+        assert isinstance(error, dict) and error["code"] == code, (payload, answer)
+
+
+def test_broker_cul_spawn_stdio_stop_idempotent_and_generation_bound(
+    broker_env: tuple[_Env, subprocess.Popen[str]],
+) -> None:
+    env, _broker = broker_env
+    broker = _broker_client(env)
+    try:
+        hello = broker.request(BrokerCapability.HELLO, {})
+        assert hello["protocol_version"] == 1
+        spawned = broker.request(
+            BrokerCapability.CUL_SPAWN,
+            {
+                "expected_sha256": env.fake_sha,
+                "principal_id": "p1",
+                "run_id": "run-1",
+                "for_read": True,
+            },
+        )
+        handle_id = str(spawned["handle_id"])
+        generation = int(spawned["generation"])  # type: ignore[arg-type]
+        assert spawned["sha256"] == env.fake_sha
+
+        # A second live CUL for the same binding is refused: the
+        # restarted-worker duplicate-backend case cannot be created.
+        with pytest.raises(BrokerRemoteError) as conflict:
+            broker.request(
+                BrokerCapability.CUL_SPAWN,
+                {
+                    "expected_sha256": env.fake_sha,
+                    "principal_id": "p1",
+                    "run_id": "run-1",
+                    "for_read": True,
+                },
+            )
+        assert conflict.value.code == "handle_conflict"
+
+        live = broker.request(BrokerCapability.LIVE_HANDLES, {})["handles"]
+        assert isinstance(live, list) and len(live) == 1
+        assert live[0]["principal_id"] == "p1" and live[0]["run_id"] == "run-1"
+
+        relayed = broker.request(
+            BrokerCapability.CUL_STDIO,
+            {
+                "handle_id": handle_id,
+                "generation": generation,
+                "payload": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            },
+        )
+        frame = relayed["frame"]
+        assert isinstance(frame, dict)
+        assert frame["result"]["serverInfo"]["version"] == CUL_PINNED_VERSION
+
+        # Stale generation and foreign handles are typed refusals,
+        # never a kill/address of the current incarnation.
+        with pytest.raises(BrokerRemoteError) as stale:
+            broker.request(
+                BrokerCapability.HANDLE_STOP,
+                {"handle_id": handle_id, "generation": generation + 1},
+            )
+        assert stale.value.code == "stale_generation"
+        with pytest.raises(BrokerRemoteError) as foreign:
+            broker.request(
+                BrokerCapability.HANDLE_STOP,
+                {"handle_id": uuid.uuid4().hex, "generation": 1},
+            )
+        assert foreign.value.code == "unknown_handle"
+
+        stopped = broker.request(
+            BrokerCapability.HANDLE_STOP,
+            {"handle_id": handle_id, "generation": generation},
+        )
+        assert stopped["confirmed"] is True
+        assert stopped["already_stopped"] is False
+        again = broker.request(
+            BrokerCapability.HANDLE_STOP,
+            {"handle_id": handle_id, "generation": generation},
+        )
+        assert again["confirmed"] is True
+        assert again["already_stopped"] is True
+        assert broker.request(BrokerCapability.LIVE_HANDLES, {})["handles"] == []
+        pids = env.cul_pids()
+        assert len(pids) == 1
+        with pytest.raises(ProcessLookupError):
+            os.kill(pids[0], 0)
+    finally:
+        broker.close()
+
+
+def test_broker_gdbus_enum_without_session_is_typed(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    broker = _start(
+        env,
+        "host_bridge.broker_server",
+        {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent-broker-test/bus"},
+    )
+    try:
+        _wait_socket(broker, broker_socket_path(env.socket_dir))
+        _gdbus_typed_body(env)
+    finally:
+        _stop(broker)
+
+
+def _gdbus_typed_body(env: _Env) -> None:
+    broker = _broker_client(env)
+    try:
+        # No session bus in the isolated env: atspi reads answer
+        # None (best-effort semantics), indicator is typed refusal.
+        address = broker.request(BrokerCapability.GDBUS, {"command": "atspi_bus_address"})
+        assert address["address"] is None
+        role = broker.request(
+            BrokerCapability.GDBUS,
+            {"command": "atspi_role", "object_ref": ":1.42/org/a11y/atspi/accessible/1"},
+        )
+        assert role["role"] is None
+        with pytest.raises(BrokerRemoteError) as indicator:
+            broker.request(BrokerCapability.GDBUS, {"command": "indicator_state"})
+        assert indicator.value.code == "indicator_unavailable"
+    finally:
+        broker.close()
+
+
+def _wait_capabilities(env: _Env, proc: subprocess.Popen[str]) -> dict[str, object]:
+    _wait_socket(proc, env.worker_socket)
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        try:
+            return client.call(env.worker_socket, "bridge.capabilities", timeout=5.0)
+        except (client.BridgeClientError, OSError):
+            if proc.poll() is not None:
+                raise AssertionError(
+                    f"worker exited {proc.returncode}; "
+                    f"stderr={proc.stderr.read() if proc.stderr else ''}"
+                ) from None
+            time.sleep(0.1)
+    raise AssertionError("worker did not serve capabilities")
+
+
+@pytest.mark.skipif(landlock_abi() is None, reason="Landlock unavailable on this host")
+def test_confined_worker_with_broker_e2e_and_restart_reconcile(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    broker = _start(env, "host_bridge.broker_server", {})
+    worker: subprocess.Popen[str] | None = None
+    try:
+        _wait_socket(broker, broker_socket_path(env.socket_dir))
+        worker_env = {CONFINEMENT_ENV_VAR: "enforced", BROKER_ENV_VAR: "enforced"}
+        worker = _start(env, "host_bridge", worker_env)
+        capabilities = _wait_capabilities(env, worker)
+        # Profiles + desktop configured AND confinement enforced: the
+        # worker serves instead of refusing (broker present).
+        assert capabilities["confinement"] == "enforced"
+        assert capabilities["broker"] == "connected"
+
+        read = client.call(
+            env.worker_socket,
+            "host.fs.read",
+            params={"root_id": "ws", "path": "hello.txt"},
+        )
+        assert read["content"] == "hello\n"
+
+        # Desktop read spawns the fake CUL through the broker.
+        windows = client.call(
+            env.worker_socket,
+            "host.desktop.list_windows",
+            principal_id="p1",
+            run_id="run-1",
+            timeout=30.0,
+        )
+        assert windows["windows"] == []
+        # Startup doctor probe spawned (and stopped) a transient CUL;
+        # the run backend is the last spawn and stays alive.
+        first_pids = env.cul_pids()
+        assert len(first_pids) >= 1
+        run_pid = first_pids[-1]
+        os.kill(run_pid, 0)  # alive in the broker
+
+        # Process profile through the broker (skip the assertion
+        # path when the enforcement probe cannot pass here, like the
+        # process integration tests do).
+        caps = capabilities["capabilities"]
+        assert isinstance(caps, list)
+        if "host.process.run" in caps:
+            run = client.call(
+                env.worker_socket,
+                "host.process.run",
+                principal_id="p1",
+                run_id="run-1",
+                params={"profile_id": "true", "args": []},
+                timeout=30.0,
+            )
+            process_id = str(run["process_id"])
+            deadline = time.monotonic() + 30.0
+            state = ""
+            while time.monotonic() < deadline:
+                poll = client.call(
+                    env.worker_socket,
+                    "host.process.poll",
+                    principal_id="p1",
+                    run_id="run-1",
+                    params={"process_id": process_id},
+                    timeout=10.0,
+                )
+                state = str(poll["state"])
+                if state in ("exited", "killed", "timeout", "spawn_failed"):
+                    break
+                time.sleep(0.1)
+            assert state == "exited", poll
+
+        # Worker crash: the CUL stays alive in the broker. The new
+        # worker must reconcile live_handles (terminate confirmedly)
+        # before admitting new desktop work — no second CUL beside
+        # the old one.
+        worker.kill()
+        worker.wait(timeout=10.0)
+        os.kill(run_pid, 0)  # still alive after worker death
+        worker = _start(env, "host_bridge", worker_env)
+        capabilities = _wait_capabilities(env, worker)
+        assert capabilities["broker"] == "connected"
+        with pytest.raises(ProcessLookupError):
+            os.kill(run_pid, 0)
+        windows = client.call(
+            env.worker_socket,
+            "host.desktop.list_windows",
+            principal_id="p1",
+            run_id="run-1",
+            timeout=30.0,
+        )
+        assert windows["windows"] == []
+        second_pids = env.cul_pids()
+        assert len(second_pids) > len(first_pids)
+        os.kill(second_pids[-1], 0)
+
+        # Broker death: fs keeps serving, spawn families hide and
+        # answer typed unavailable (no silent in-worker fallback).
+        broker.kill()
+        broker.wait(timeout=10.0)
+        deadline = time.monotonic() + 15.0
+        broker_state = ""
+        while time.monotonic() < deadline:
+            capabilities = client.call(env.worker_socket, "bridge.capabilities", timeout=5.0)
+            broker_state = str(capabilities["broker"])
+            if broker_state == "unavailable":
+                break
+            time.sleep(0.1)
+        assert broker_state == "unavailable"
+        caps = capabilities["capabilities"]
+        assert isinstance(caps, list)
+        assert "host.process.run" not in caps
+        assert "host.desktop.list_windows" not in caps
+        read = client.call(
+            env.worker_socket,
+            "host.fs.read",
+            params={"root_id": "ws", "path": "hello.txt"},
+        )
+        assert read["content"] == "hello\n"
+    finally:
+        if worker is not None:
+            _stop(worker)
+        _stop(broker)
+
+
+def test_confined_worker_without_broker_still_refuses_spawn_surfaces(
+    tmp_path: Path,
+) -> None:
+    env = _Env(tmp_path)
+    proc_env = dict(env.env)
+    proc_env[CONFINEMENT_ENV_VAR] = "enforced"
+    completed = subprocess.run(
+        [sys.executable, "-m", "host_bridge"],
+        env=proc_env,
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 2
+    assert "broker not enabled" in completed.stderr
+    assert not env.worker_socket.exists()
+
+
+def test_broker_enabled_but_absent_refuses_worker_start(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    proc_env = dict(env.env)
+    proc_env[CONFINEMENT_ENV_VAR] = "enforced"
+    proc_env[BROKER_ENV_VAR] = "enforced"
+    completed = subprocess.run(
+        [sys.executable, "-m", "host_bridge"],
+        env=proc_env,
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 2
+    assert "broker" in completed.stderr

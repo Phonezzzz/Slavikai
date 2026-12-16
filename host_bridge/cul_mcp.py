@@ -138,6 +138,13 @@ import time
 from collections.abc import Mapping
 from typing import IO, Final, cast
 
+from host_bridge.broker import BrokerCapability
+from host_bridge.broker_client import (
+    BrokerClient,
+    BrokerRemoteError,
+    BrokerRequestTimeout,
+    BrokerUnavailable,
+)
 from host_bridge.desktop import (
     CUL_PINNED_VERSION,
     CUL_STOP_WAIT_S,
@@ -448,8 +455,18 @@ def _parse_gdbus_string(output: str) -> str:
 class CulMcpBackend(DesktopBackend):
     """One fresh CUL subprocess for one run (see the module docstring)."""
 
-    def __init__(self, config: DesktopConfig) -> None:
+    def __init__(self, config: DesktopConfig, *, broker_client: BrokerClient | None = None) -> None:
         self.config = config
+        # Split boundary (§9.2): with a broker client the CUL process
+        # lives in the broker; this backend holds only the broker
+        # handle (id + generation) and relays MCP frames over the
+        # closed protocol. Without one, the local subprocess path is
+        # unchanged (default).
+        self._broker_client = broker_client
+        self._broker_handle_id: str | None = None
+        self._broker_generation: int | None = None
+        self._kill_broker_handle: tuple[str, int] | None = None
+        self._binding: tuple[str | None, str | None] = (None, None)
         self._state_lock = threading.RLock()
         # RLock (not Lock): spawn() holds it across the handshake _call.
         # It still serializes different threads to one in-flight request.
@@ -586,6 +603,102 @@ class CulMcpBackend(DesktopBackend):
             )
         return fd
 
+    def bind_run(self, principal_id: str | None, run_id: str | None) -> None:
+        """Record the ownership binding the broker stores at spawn.
+
+        The desktop service calls this before spawn (split mode);
+        transient doctor/recovery backends stay unattributed and a
+        worker restart terminates their handles at reconciliation.
+        """
+        self._binding = (principal_id, run_id)
+
+    def _spawn_via_broker(self, *, for_read: bool, token: CancelToken | None) -> None:
+        """Broker spawn + the same MCP handshake as the local path."""
+        assert self._broker_client is not None
+        with self._call_lock:
+            with self._state_lock:
+                if self._broker_handle_id is not None:
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "CUL subprocess is already running; stop it first",
+                    )
+                if self._stopped:
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "CUL backend is stopped; a stopped backend never "
+                        "spawns again (create a fresh backend)",
+                    )
+                self._lines = queue.Queue()
+                self._lines_bytes = 0
+                self._stderr_tail = []
+                self._stderr_chars = 0
+                self._next_id = 0
+            if token is not None:
+                token.check()
+            timeout_s = self._timeout_for(token, _SPAWN_TIMEOUT_S)
+            principal_id, run_id = self._binding
+            try:
+                result = self._broker_client.request(
+                    BrokerCapability.CUL_SPAWN,
+                    {
+                        "expected_sha256": self.config.sha256,
+                        "principal_id": principal_id,
+                        "run_id": run_id,
+                        "for_read": for_read,
+                    },
+                    timeout_s=max(timeout_s, 1.0),
+                )
+            except BrokerRemoteError as exc:
+                raise DesktopError(
+                    "desktop_unavailable", f"broker refused CUL spawn: {exc}"
+                ) from exc
+            except BrokerUnavailable as exc:
+                raise DesktopError(
+                    "desktop_unavailable", f"broker unavailable for CUL spawn: {exc}"
+                ) from exc
+            handle_id = result.get("handle_id")
+            generation = result.get("generation")
+            if (
+                not isinstance(handle_id, str)
+                or not isinstance(generation, int)
+                or result.get("sha256") != self.config.sha256
+            ):
+                raise DesktopError(
+                    "desktop_unavailable",
+                    "broker returned a malformed or unverified CUL handle",
+                )
+            with self._state_lock:
+                self._broker_handle_id = handle_id
+                self._broker_generation = generation
+                self._stopped = False
+            try:
+                handshake = self._call(
+                    "initialize",
+                    {
+                        "protocolVersion": _MCP_PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "clientInfo": {
+                            "name": self.config.client_name,
+                            "version": CUL_PINNED_VERSION,
+                        },
+                    },
+                    token=token,
+                    default_timeout_s=_SPAWN_TIMEOUT_S,
+                )
+                server = handshake.get("serverInfo")
+                version = server.get("version") if isinstance(server, dict) else None
+                if version != CUL_PINNED_VERSION:
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "CUL backend version mismatch: expected "
+                        f"{CUL_PINNED_VERSION!r}, got {version!r} "
+                        "(the message pins are version-specific)",
+                    )
+                self._notify("notifications/initialized", token=token)
+            except Exception:
+                self._kill_tree()
+                raise
+
     def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None:
         """Start a fresh CUL subprocess and run the MCP handshake.
 
@@ -613,6 +726,9 @@ class CulMcpBackend(DesktopBackend):
         passes the request token so spawn+doctor stay inside the
         request deadline (Codex #213 wave 8, P2 4783631590).
         """
+        if self._broker_client is not None:
+            self._spawn_via_broker(for_read=for_read, token=token)
+            return
         with self._call_lock:
             with self._state_lock:
                 if self._proc is not None:
@@ -801,6 +917,8 @@ class CulMcpBackend(DesktopBackend):
         even if ``self._proc`` changed between its own check and this
         call. Without ``expected`` the current proc (if any) is killed.
         """
+        if self._broker_client is not None:
+            return self._kill_tree_via_broker()
         # Claim the kill, or wait for the one already running.
         while True:
             with self._state_lock:
@@ -895,6 +1013,47 @@ class CulMcpBackend(DesktopBackend):
             return confirmed
         finally:
             self._kill_done.set()
+
+    def _kill_tree_via_broker(self) -> bool:
+        """Generation-bound broker STOP; idempotent, confirmed only
+        when the broker confirms the tree dead (same criterion as
+        the local kill: leader reaped AND group gone, evaluated
+        broker-side where the process lives). A repeat stop re-probes
+        through the same handle_stop (already-stopped outcome)."""
+        assert self._broker_client is not None
+        while True:
+            with self._state_lock:
+                handle_id, generation = self._broker_handle_id, self._broker_generation
+                self._broker_handle_id = None
+                self._broker_generation = None
+                self._stopped = True
+                if handle_id is not None and generation is not None:
+                    self._kill_broker_handle = (handle_id, generation)
+                    self._kill_done.clear()
+                    break
+                if self._kill_done.is_set():
+                    if self._kill_confirmed or self._kill_broker_handle is None:
+                        return self._kill_confirmed
+                    handle_id, generation = self._kill_broker_handle
+                    self._kill_done.clear()
+                    break
+            self._kill_done.wait()
+        confirmed = False
+        try:
+            result = self._broker_client.request(
+                BrokerCapability.HANDLE_STOP,
+                {"handle_id": handle_id, "generation": generation},
+                timeout_s=CUL_STOP_WAIT_S * 2 + 5.0,
+            )
+            confirmed = result.get("confirmed") is True
+        except (BrokerUnavailable, BrokerRemoteError):
+            # Broker death: CUL dies by PDEATHSIG, but the worker
+            # cannot confirm the tree dead — unconfirmed, honestly.
+            confirmed = False
+        with self._state_lock:
+            self._kill_confirmed = confirmed
+        self._kill_done.set()
+        return confirmed
 
     def _tree_confirmed_dead(self, proc: subprocess.Popen[str], pgid: int) -> bool:
         """One confirmation criterion for both STOP paths.
@@ -1079,6 +1238,9 @@ class CulMcpBackend(DesktopBackend):
         with self._state_lock:
             proc = self._proc
             stopped = self._stopped
+            broker_live = self._broker_handle_id is not None
+        if broker_live:
+            return
         if proc is None:
             if stopped:
                 raise DesktopError(
@@ -1223,6 +1385,10 @@ class CulMcpBackend(DesktopBackend):
                 except RequestTimeoutError:
                     self._kill_tree()
                     raise
+            if self._broker_client is not None:
+                return self._call_via_broker(
+                    method, params, token=token, default_timeout_s=default_timeout_s
+                )
             with self._state_lock:
                 proc = self._proc
                 self._next_id += 1
@@ -1326,6 +1492,88 @@ class CulMcpBackend(DesktopBackend):
                     )
                 return result
 
+    def _call_via_broker(
+        self,
+        method: str,
+        params: Mapping[str, object] | None,
+        *,
+        token: CancelToken | None,
+        default_timeout_s: float,
+    ) -> dict[str, object]:
+        """One MCP frame through the broker stdio relay.
+
+        The broker writes the frame and returns the matching-id
+        response frame (notifications are skipped broker-side, as
+        the local reader loop skips them). Timeout kills the tree
+        first, exactly like the local path: a timed-out control
+        call must never deliver input late.
+        """
+        assert self._broker_client is not None
+        with self._state_lock:
+            handle_id, generation = self._broker_handle_id, self._broker_generation
+            self._next_id += 1
+            request_id = self._next_id
+        if handle_id is None or generation is None:
+            raise DesktopError("desktop_unavailable", "CUL subprocess is not running")
+        message: dict[str, object] = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+        }
+        if params is not None:
+            message["params"] = dict(params)
+        timeout_s = self._timeout_for(token, default_timeout_s)
+        try:
+            result = self._broker_client.request(
+                BrokerCapability.CUL_STDIO,
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "payload": message,
+                },
+                timeout_s=max(timeout_s, 0.1),
+            )
+        except BrokerRequestTimeout:
+            self._kill_tree()
+            raise RequestTimeoutError(
+                request_id=token.request_id if token is not None else None
+            ) from None
+        except BrokerRemoteError as exc:
+            self._kill_tree()
+            raise DesktopError(
+                "desktop_unavailable",
+                f"CUL subprocess exited while waiting for {method}: {exc}",
+            ) from exc
+        except BrokerUnavailable as exc:
+            self._kill_tree()
+            raise DesktopError(
+                "desktop_unavailable", f"broker unavailable during {method}: {exc}"
+            ) from exc
+        response = result.get("frame")
+        if not isinstance(response, dict):
+            raise DesktopError(
+                "desktop_protocol",
+                f"CUL subprocess sent a non-object response for {method}",
+            )
+        error = response.get("error")
+        if error is not None:
+            if isinstance(error, dict):
+                detail = error.get("message", "")
+                code = error.get("code", "")
+            else:
+                detail, code = str(error), ""
+            raise DesktopError(
+                "backend_error",
+                f"{method} failed: {detail} (code {code})",
+            )
+        result_obj = response.get("result")
+        if not isinstance(result_obj, dict):
+            raise DesktopError(
+                "desktop_protocol",
+                f"CUL subprocess returned a non-object result for {method}",
+            )
+        return result_obj
+
     def _notify(
         self,
         method: str,
@@ -1341,6 +1589,29 @@ class CulMcpBackend(DesktopBackend):
         budget when there is no token — kills the tree and raises
         RequestTimeoutError instead of blocking the spawn forever.
         """
+        if self._broker_client is not None:
+            with self._state_lock:
+                handle_id, generation = self._broker_handle_id, self._broker_generation
+            if handle_id is None or generation is None:
+                raise DesktopError("desktop_unavailable", "CUL subprocess is not running")
+            note: dict[str, object] = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                note["params"] = dict(params)
+            try:
+                self._broker_client.request(
+                    BrokerCapability.CUL_STDIO,
+                    {
+                        "handle_id": handle_id,
+                        "generation": generation,
+                        "payload": note,
+                    },
+                    timeout_s=_SPAWN_TIMEOUT_S,
+                )
+            except (BrokerUnavailable, BrokerRemoteError) as exc:
+                raise DesktopError(
+                    "desktop_unavailable", f"could not write to the CUL subprocess: {exc}"
+                ) from exc
+            return
         with self._state_lock:
             proc = self._proc
         if proc is None or proc.stdin is None:
@@ -2022,6 +2293,24 @@ class CulMcpBackend(DesktopBackend):
         with self._state_lock:
             if self._a11y_bus_address_tried:
                 return self._a11y_bus_address
+        if self._broker_client is not None:
+            address: str | None = None
+            try:
+                result = self._broker_client.request(
+                    BrokerCapability.GDBUS,
+                    {"command": "atspi_bus_address"},
+                    timeout_s=max(self._dbus_timeout_for(token), 0.1),
+                )
+                raw = result.get("address")
+                if isinstance(raw, str) and raw.startswith("unix:"):
+                    address = raw
+            except (BrokerUnavailable, BrokerRemoteError):
+                address = None
+            with self._state_lock:
+                if address is not None or self._a11y_bus_address is None:
+                    self._a11y_bus_address = address
+                self._a11y_bus_address_tried = True
+                return self._a11y_bus_address
         # The tried flag is set only AFTER the probe finishes (audit
         # E03-T10 finding #4): setting it before the probe let a
         # second parallel caller read None and report a false
@@ -2031,7 +2320,7 @@ class CulMcpBackend(DesktopBackend):
         # lookup is still never retried: the flag is set on every exit.
         # The lock is held only for the flag check/set, never across
         # the gdbus call, so stop()/spawn() stay unblocked.
-        address: str | None = None
+        address = None
         try:
             # Read helper (Codex #213 wave 6, P2 4781425017): the AT-SPI
             # bus address is needed for password-role enrichment on
@@ -2100,6 +2389,17 @@ class CulMcpBackend(DesktopBackend):
         # object_ref is ":bus/path"; partition() consumes the "/",
         # so rebuild the object path with its leading slash (gdbus
         # rejects "org/..." as "not a valid object path").
+        if self._broker_client is not None:
+            try:
+                result = self._broker_client.request(
+                    BrokerCapability.GDBUS,
+                    {"command": "atspi_role", "object_ref": object_ref},
+                    timeout_s=max(min(self._dbus_timeout_for(token), _ATSPI_ROLE_TIMEOUT_S), 0.1),
+                )
+            except (BrokerUnavailable, BrokerRemoteError):
+                return None
+            role = result.get("role")
+            return role if isinstance(role, int) and not isinstance(role, bool) else None
         bus, _, rest = object_ref.partition("/")
         if not bus or not rest:
             return None
@@ -2225,6 +2525,25 @@ class CulMcpBackend(DesktopBackend):
                 token.check()
             except RequestTimeoutError:
                 raise
+        if self._broker_client is not None:
+            try:
+                result = self._broker_client.request(
+                    BrokerCapability.GDBUS,
+                    {"command": "indicator_state"},
+                    timeout_s=max(self._dbus_timeout_for(token), 0.1),
+                )
+            except (BrokerUnavailable, BrokerRemoteError) as exc:
+                raise DesktopError(
+                    "indicator_unavailable",
+                    f"GNOME Shell extension indicator is not reachable: {exc}",
+                ) from exc
+            state = result.get("state")
+            if not isinstance(state, dict):
+                raise DesktopError(
+                    "indicator_unavailable",
+                    "GetIndicatorState returned a non-object result",
+                )
+            return state
         try:
             # Control-path mechanism (pre-call check + sampler): the
             # gated env stays — the indicator gates control, and a

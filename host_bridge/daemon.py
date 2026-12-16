@@ -53,6 +53,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Final
 
+from host_bridge.broker import (
+    BrokerCapability,
+    BrokerError,
+    reconcile_live_handles,
+)
+from host_bridge.broker_client import (
+    BrokerClient,
+    BrokerRemoteError,
+    BrokerUnavailable,
+)
 from host_bridge.confinement import ConfinementState, apply_worker_confinement
 from host_bridge.desktop import DesktopError, HostDesktopService, build_desktop_service
 from host_bridge.diag import HostDiagService
@@ -251,6 +261,7 @@ class HostBridgeDaemon:
         capability_deadlines: Mapping[str, float] | None = None,
         worker_confinement: bool = False,
         confinement_apply_fn: Callable[..., ConfinementState] | None = None,
+        broker_client: BrokerClient | None = None,
     ) -> None:
         self._socket_path = socket_path
         # Qualify the socket directory before building any service
@@ -328,17 +339,23 @@ class HostBridgeDaemon:
         )
         if self._desktop_service is not None:
             self._desktop_service.bind_effect_emitter(self._effect_emitter)
-        if worker_confinement and (
-            self._process_service.has_profiles() or self._desktop_service is not None
+        self._broker_client = broker_client
+        if (
+            worker_confinement
+            and broker_client is None
+            and (self._process_service.has_profiles() or self._desktop_service is not None)
         ):
-            # Split boundary slice 1 (E03-T11 §9.1): spawn surfaces
-            # belong to the broker (§9.2), which does not exist yet.
-            # Confined + configured spawn is a typed startup refusal,
-            # never a silently degraded desktop/process capability.
+            # Split boundary (E03-T11 §9.1/§9.2): spawn surfaces
+            # belong to the broker. Confined + configured spawn
+            # without a broker is a typed startup refusal, never a
+            # silently degraded desktop/process capability; with a
+            # broker client wired, start() connects and reconciles
+            # live_handles before restrict and spawn routes through
+            # the broker.
             raise BridgeConfigError(
                 "worker confinement is enabled but process profiles or a "
                 "desktop section are configured; spawn surfaces require "
-                "the broker (E03-T11 split, broker pending)"
+                "the broker (E03-T11 split, broker not enabled)"
             )
         self._listener: socket.socket | None = None
         self._socket_identity: tuple[int, int] | None = None
@@ -448,9 +465,22 @@ class HostBridgeDaemon:
             current = self._socket_path.lstat()
             if (current.st_dev, current.st_ino) != self._socket_identity:
                 raise BridgeConfigError(f"socket {self._socket_path} was replaced during startup")
+            # Split boundary (§9.2): connect to the broker and
+            # reconcile its live handles BEFORE restrict (seccomp
+            # bans new connect afterwards) and before any new
+            # desktop/process work is admitted. A fresh worker knows
+            # no bindings (registries are in-memory), so every live
+            # handle from a previous worker incarnation is
+            # terminated confirmedly here — a second CUL beside the
+            # old one can never be created, and STOP addressability
+            # is restored by termination, not by adoption of unknown
+            # state. Any failure refuses startup (fail-closed).
+            if self._broker_client is not None:
+                self._connect_broker_and_reconcile()
             # Orphan sweep (E03-T06): kill scopes and run dirs left
             # by a dead daemon. Any failure is fatal — serving with
-            # an unknown tree alive would violate ownership.
+            # an unknown tree alive would violate ownership. In
+            # split mode the sweep itself routes through the broker.
             self._process_service.reap_orphans()
             # Worker confinement (E03-T11 split §9.1): restrict after
             # lock/bind/orphan sweep (all of which need unconfined
@@ -463,6 +493,11 @@ class HostBridgeDaemon:
                     self._fs_service.registry,
                     socket_dir=parent,
                 )
+            # The broker reader thread starts only now: the
+            # confinement thread audit requires one live thread at
+            # restrict time, and the reader inherits the domain.
+            if self._broker_client is not None:
+                self._broker_client.start_reader()
             self._process_service.start_reaper()
         except BaseException:
             if listener is not None:
@@ -494,6 +529,43 @@ class HostBridgeDaemon:
             except BaseException:
                 pass
 
+    def _connect_broker_and_reconcile(self) -> None:
+        """Connect + live_handles reconciliation (design §5.2).
+
+        Runs synchronously on the main thread before restrict. The
+        restore/terminate plan is ``reconcile_live_handles`` with the
+        bindings this worker knows — none at fresh start, so live
+        handles of a previous incarnation are terminated and each
+        termination must be confirmed by the broker before serving.
+        """
+        assert self._broker_client is not None
+        try:
+            self._broker_client.connect()
+            result = self._broker_client.request(BrokerCapability.LIVE_HANDLES, {}, timeout_s=10.0)
+            handles = result.get("handles")
+            if not isinstance(handles, list):
+                raise BridgeConfigError("broker live_handles answer is malformed")
+            actions = reconcile_live_handles(handles, known_bindings=())
+            for action in actions:
+                if action.action != "terminate":
+                    continue
+                stopped = self._broker_client.request(
+                    BrokerCapability.HANDLE_STOP,
+                    {"handle_id": action.handle_id, "generation": action.generation},
+                    timeout_s=30.0,
+                )
+                if stopped.get("confirmed") is not True:
+                    raise BridgeConfigError(
+                        "broker live handle could not be confirmed terminated "
+                        f"at worker startup ({action.reason})"
+                    )
+        except BridgeConfigError:
+            raise
+        except (BrokerUnavailable, BrokerRemoteError, BrokerError) as exc:
+            raise BridgeConfigError(
+                f"broker is required for spawn surfaces but unavailable: {exc}"
+            ) from exc
+
     def serve_forever(self) -> None:
         if self._listener is None:
             raise BridgeConfigError("daemon is not started")
@@ -514,6 +586,8 @@ class HostBridgeDaemon:
         # cannot orphan a process that keeps sending desktop input.
         if self._desktop_service is not None:
             self._desktop_service.shutdown()
+        if self._broker_client is not None:
+            self._broker_client.close()
         if self._listener is not None:
             self._listener.close()
             self._listener = None
@@ -1157,7 +1231,26 @@ class HostBridgeDaemon:
                 # only after a successful restrict + self-probe in
                 # start(); an opt-in that failed never reaches serve.
                 "confinement": ("enforced" if self._confinement_state is not None else "disabled"),
+                # Honest broker state (§9.2): "connected" only while
+                # the pre-restrict connection lives; broker death
+                # hides spawn families below and direct calls answer
+                # typed unavailable. fs/diag keep serving.
+                "broker": (
+                    "disabled"
+                    if self._broker_client is None
+                    else "connected"
+                    if self._broker_client.alive
+                    else "unavailable"
+                ),
             }
+            if self._broker_client is not None and not self._broker_client.alive:
+                capabilities = [
+                    c
+                    for c in capabilities
+                    if c not in PROCESS_CAPABILITIES and c not in DESKTOP_CAPABILITIES
+                ]
+                result["capabilities"] = capabilities
+                result["profiles"] = []
             if desktop_readiness is not None:
                 # Additive: existing clients read ``capabilities`` only
                 # (host_bridge.client.capabilities), and no field is
