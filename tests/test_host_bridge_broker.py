@@ -1202,3 +1202,60 @@ def test_live_handles_waits_for_previous_connection_to_settle(
     finally:
         first.close()
         second.close()
+
+
+def test_broker_spawner_never_inflates_stop_budget(tmp_path: Path) -> None:
+    """Codex P2: signal/kill timeouts are the caller's remaining
+    STOP budget — never floored to a second, and the kill_all
+    fallback shares the same deadline."""
+    from host_bridge.broker_client import BrokerUnavailable
+    from host_bridge.process import BrokerProcessSpawner, SpawnHandle
+
+    calls: list[tuple[object, float]] = []
+
+    class _SlowClient:
+        def request(
+            self,
+            capability: object,
+            params: dict[str, object],
+            *,
+            timeout_s: float = 10.0,
+        ) -> dict[str, object]:
+            calls.append((capability, timeout_s))
+            if capability is BrokerCapability.CGROUP_KILL:
+                time.sleep(0.05)
+                raise BrokerUnavailable("slow broker")
+            return {}
+
+    spawner = BrokerProcessSpawner(_SlowClient())  # type: ignore[arg-type]
+    handle = SpawnHandle(
+        popen=None,
+        unit_name="slavikai-bridge-abc123def456-x.scope",
+        cgroup_path=None,
+        run_dir=tmp_path,
+        broker_handle_id="handle-1",
+        broker_generation=1,
+    )
+    spawner.signal_tree(handle, signal.SIGTERM, timeout_s=0.05)
+    assert calls[-1][1] == 0.05
+    spawner.kill_all(handle, timeout_s=0.2)
+    assert calls[-2] == (BrokerCapability.CGROUP_KILL, 0.2)
+    # Fallback signal gets only the remaining budget.
+    assert 0 < calls[-1][1] <= 0.16
+
+
+def test_broker_private_dir_name_keeps_probe_socket_short(tmp_path: Path) -> None:
+    """Codex P2: probe.sock under the broker-private dir must fit
+    AF_UNIX for runtime dirs whose worker/broker sockets fit."""
+    from host_bridge.broker_server import BrokerServer
+
+    server = object.__new__(BrokerServer)
+    server._socket_dir = tmp_path / "slavikai"
+    private = server._broker_private_dir()
+    assert private.name == ".broker"
+    assert private.parent == tmp_path
+    # 64-byte XDG_RUNTIME_DIR: broker socket 97 bytes, probe socket
+    # under the private dir must stay within the 107-byte limit.
+    xdg_len = 64
+    probe_sock_len = xdg_len + 1 + len(private.name) + 1 + len("p-12345678") + 1 + len("probe.sock")
+    assert probe_sock_len <= 107

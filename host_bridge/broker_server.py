@@ -333,8 +333,12 @@ class BrokerServer:
         Landlock RW grant on socket_dir, so a compromised worker
         cannot rewrite a spec between broker preparation and
         helper read. Qualified fail-closed (no symlink, own UID).
+        The name is deliberately short: the enforcement probe binds
+        probe.sock under this dir, and a long private-dir name pushed
+        that path past the AF_UNIX limit for runtime dirs whose
+        worker/broker sockets still fit (Codex P2, PR #421).
         """
-        private = self._socket_dir.parent / "host-bridge-broker-specs"
+        private = self._socket_dir.parent / ".broker"
         try:
             private.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)

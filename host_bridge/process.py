@@ -1498,7 +1498,7 @@ class BrokerProcessSpawner:
                 "show_load_active",
                 unit_name=unit_name,
                 handle=handle,
-                timeout_s=max(timeout_s, 0.05),
+                timeout_s=timeout_s,
             )
         except (BrokerUnavailable, BrokerRemoteError):
             return False
@@ -1539,7 +1539,8 @@ class BrokerProcessSpawner:
                 unit_name=handle.unit_name,
                 sig=name,
                 handle=handle,
-                timeout_s=max(timeout_s, 1.0),
+                # Never inflate the caller's remaining STOP budget.
+                timeout_s=timeout_s,
             )
         except (BrokerUnavailable, BrokerRemoteError):
             # Best-effort signal: confirmation is cgroup_empty, which
@@ -1554,16 +1555,21 @@ class BrokerProcessSpawner:
             # Same fail-closed rule as signal_tree: no generation,
             # no name-only kill.
             return
+        # One deadline across the primitive and its fallback: the
+        # caller's remaining STOP budget is never re-granted.
+        deadline = time.monotonic() + timeout_s
         try:
             self._client.request(
                 BrokerCapability.CGROUP_KILL,
                 {"unit_name": handle.unit_name, **binding},
-                timeout_s=max(timeout_s, 1.0),
+                timeout_s=timeout_s,
             )
             return
         except (BrokerUnavailable, BrokerRemoteError):
             pass
-        self.signal_tree(handle, signal.SIGKILL, timeout_s=timeout_s)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            self.signal_tree(handle, signal.SIGKILL, timeout_s=remaining)
 
     def cgroup_empty(self, handle: SpawnHandle, *, timeout_s: float = 1.0) -> bool:
         # A scope deactivates only once its cgroup is empty; broker
@@ -1739,7 +1745,9 @@ def run_enforcement_probe(
     probe_dir: Path | None = None
     try:
         runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        probe_dir = Path(tempfile.mkdtemp(prefix="probe-", dir=runtime_dir))
+        # Short prefix: probe.sock under this dir must stay within
+        # the AF_UNIX path limit for long runtime dirs.
+        probe_dir = Path(tempfile.mkdtemp(prefix="p-", dir=runtime_dir))
         probe_dir.chmod(0o700)
         (probe_dir / "ok.txt").write_text("probe-ok", encoding="utf-8")
         (probe_dir / ".env").write_text("probe-secret", encoding="utf-8")
