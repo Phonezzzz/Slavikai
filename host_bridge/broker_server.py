@@ -302,6 +302,29 @@ class BrokerServer:
                     f"broker orphan sweep failed: scope {unit_name} still present"
                 )
 
+    def _broker_private_dir(self) -> Path:
+        """Broker-private dir for trusted helper specs.
+
+        Sibling of the socket dir: outside the confined worker's
+        Landlock RW grant on socket_dir, so a compromised worker
+        cannot rewrite a spec between broker preparation and
+        helper read. Qualified fail-closed (no symlink, own UID).
+        """
+        private = self._socket_dir.parent / "host-bridge-broker-specs"
+        try:
+            private.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                    raise BrokerError("spawn_failed", "broker private dir is unqualified")
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise BrokerError("spawn_failed", f"broker private dir unusable: {exc}") from exc
+        return private
+
     def _spawn_loop(self) -> None:
         while True:
             factory, done, box = self._spawn_queue.get()
@@ -472,7 +495,7 @@ class BrokerServer:
         if capability is BrokerCapability.PROCESS_SPAWN:
             return self._process_spawn(params)
         if capability is BrokerCapability.PROCESS_PROBE:
-            probe = run_enforcement_probe(self._spawner, runtime_dir=self._socket_dir)
+            probe = run_enforcement_probe(self._spawner, runtime_dir=self._broker_private_dir())
             return {
                 "available": probe.available,
                 "checks": probe.checks,
@@ -972,21 +995,7 @@ class BrokerServer:
             self._spawning.add(handle.handle_id)
         token = CancelToken(deadline=time.monotonic() + 30.0)
         run_base = self._socket_dir / "host-bridge-proc"
-        # Broker-private spec dir: sibling of the socket dir, outside
-        # the confined worker's Landlock RW grant on socket_dir.
-        spec_dir = self._socket_dir.parent / "host-bridge-broker-specs"
-        try:
-            spec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            spec_fd = os.open(spec_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            try:
-                info = os.fstat(spec_fd)
-                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-                    raise BrokerError("spawn_failed", "broker spec dir is unqualified")
-                os.fchmod(spec_fd, 0o700)
-            finally:
-                os.close(spec_fd)
-        except OSError as exc:
-            raise BrokerError("spawn_failed", f"broker spec dir unusable: {exc}") from exc
+        spec_dir = self._broker_private_dir()
         try:
             args = self._process_service._validate_args(profile, slot_values, token)
             spec_path = prepare_process_spawn(
