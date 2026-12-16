@@ -433,6 +433,13 @@ class BrowserService:
         self._release_lease(session.lease)
 
     def _strand(self, key: tuple[str, str], lease: BrowserProfileLease | None) -> None:
+        # Retained until process end by design (E02-T04): the stranded
+        # fd still holds the profile flock, so no later leased session
+        # for this profile can start (profile_busy) and a disposable
+        # session closing cleanly proves nothing about the possibly
+        # live Chromium. The state projection therefore keeps
+        # reporting unconfirmed; clearing the record on any later
+        # close would invent a confirmation that never happened.
         if lease is not None:
             with self._lock:
                 self._unconfirmed_leases.append((key, lease))
@@ -538,12 +545,29 @@ def browser_state_snapshot(
     failed read must not masquerade as a clean state, and a foreign
     profile is indistinguishable from an absent one.
     """
-    if not owner_id.strip() or not profile_id.strip():
+    if (
+        not isinstance(owner_id, str)
+        or not isinstance(profile_id, str)
+        or not owner_id.strip()
+        or not profile_id.strip()
+    ):
         return BrowserStateSnapshot(session=SESSION_UNKNOWN, lease=LEASE_UNKNOWN)
     key = (owner_id, profile_id)
     try:
-        with _live_services_lock:
-            services = list(_live_services)
+        # A service being garbage-collected in another thread mutates
+        # the WeakSet through its weakref callback; retry the copy a
+        # bounded number of times instead of reporting unknown for a
+        # transient registry churn.
+        services: list[BrowserService] = []
+        for _attempt in range(3):
+            try:
+                with _live_services_lock:
+                    services = list(_live_services)
+                break
+            except RuntimeError:
+                continue
+        else:
+            return BrowserStateSnapshot(session=SESSION_UNKNOWN, lease=LEASE_UNKNOWN)
         present = held = unconfirmed = False
         for service in services:
             instance_present, instance_held, instance_unconfirmed = service._profile_state(key)
@@ -552,6 +576,12 @@ def browser_state_snapshot(
             unconfirmed = unconfirmed or instance_unconfirmed
     except Exception:  # noqa: BLE001 - unreadable projection is unknown, not absent
         return BrowserStateSnapshot(session=SESSION_UNKNOWN, lease=LEASE_UNKNOWN)
+    # Unconfirmed outranks held deliberately: it is the warning state
+    # (a possibly live previous browser). Co-occurrence with a leased
+    # live session cannot arise through the flock — the stranded fd
+    # blocks any later lease acquisition for the profile — so this
+    # ordering only governs disposable sessions beside a stranded
+    # lease, where hiding the warning would be dishonest.
     if unconfirmed:
         lease = LEASE_UNCONFIRMED
     elif held:

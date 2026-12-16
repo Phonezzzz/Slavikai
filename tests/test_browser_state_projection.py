@@ -72,6 +72,12 @@ def test_blank_owner_is_unknown_never_absent() -> None:
         assert snapshot.lease == LEASE_UNKNOWN
 
 
+def test_non_string_owner_is_unknown_never_absent() -> None:
+    snapshot = browser_state_snapshot(None)  # type: ignore[arg-type]
+    assert snapshot.session == SESSION_UNKNOWN
+    assert snapshot.lease == LEASE_UNKNOWN
+
+
 def test_live_session_with_lease_is_present_held_by_session() -> None:
     owner = _owner()
     lease = _FakeLease()
@@ -196,3 +202,28 @@ def test_snapshot_read_creates_no_session_lease_or_backend() -> None:
     assert service.is_active(profile) is False
     assert service.active_profiles() == ()
     assert service.unconfirmed_close_count() == 0
+
+
+def test_disposable_clean_close_does_not_clear_unconfirmed_lease() -> None:
+    # E02-T04: the stranded fd holds the profile flock until process
+    # end, so no later leased session can start; a disposable session
+    # closing cleanly proves nothing about the possibly live
+    # Chromium and must not clear the unconfirmed fact.
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    stranded = BrowserService(
+        lambda _profile: _FakeBackend(fail_close=True),
+        lease_provider=lambda _profile: _FakeLease(),  # type: ignore[arg-type,return-value]
+    )
+    assert stranded.handle(profile, _request()).ok
+    try:
+        stranded.close(profile)
+    except RuntimeError:
+        pass
+    disposable = BrowserService(lambda _profile: _FakeBackend())
+    assert disposable.handle(profile, _request()).ok
+    disposable.close(profile)
+
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_ABSENT
+    assert snapshot.lease == LEASE_UNCONFIRMED
