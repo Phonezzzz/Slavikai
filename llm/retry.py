@@ -3,9 +3,14 @@
 Автоматический повтор допустим только когда запрос доказуемо не был
 обработан провайдером:
 
-- ``not_sent`` — DNS/connect/TLS до отправки HTTP-запроса;
+- ``not_sent`` — DNS/connect до отправки HTTP-запроса (TLS/сертификат
+  тоже ``not_sent``, но без повтора: тот же сертификат даст тот же отказ);
 - ``responded`` с admission-отказом 425/429 — провайдер явно не принял
   запрос к обработке.
+
+Redirect не следует ни один вызывающий: 3xx — явный отказ ``responded``
+без повтора, иначе connect-ошибка на redirect-hop выглядела бы как
+``not_sent`` при уже дошедшем до origin POST.
 
 Read timeout, обрыв после отправки, неклассифицируемая транспортная
 ошибка (``unknown_sent``), а также 408/5xx означают, что генерация могла
@@ -271,32 +276,36 @@ def _classify_request_error(exc: requests.RequestException) -> _RequestFailure:
         return _RequestFailure(
             kind="timeout", status_code=None, retryable=False, dispatch_state="unknown_sent"
         )
-    if isinstance(exc, requests.exceptions.SSLError):
-        # TLS handshake до HTTP: запрос не отправлен, но повтор с тем же
-        # сертификатом бессмысленен — видимая ошибка конфигурации.
-        return _RequestFailure(
-            kind="network", status_code=None, retryable=False, dispatch_state="not_sent"
-        )
-    if isinstance(exc, requests.exceptions.InvalidURL) or isinstance(
-        exc, requests.exceptions.MissingSchema
-    ):
-        return _RequestFailure(
-            kind="network", status_code=None, retryable=False, dispatch_state="not_sent"
-        )
     if isinstance(exc, requests.ConnectionError):
         causes = _cause_names(exc)
-        if causes & {"SSLError", "CertificateError"}:
-            # Как прямой SSLError выше: не отправлено, но повтор бессмысленен.
+        if causes & _UNKNOWN_CAUSES:
+            # Обрыв после отправки важнее TLS-причины в той же цепочке:
+            # SSLError+ProtocolError мог случиться после обработки.
+            return _RequestFailure(
+                kind="network", status_code=None, retryable=False, dispatch_state="unknown_sent"
+            )
+        if isinstance(exc, requests.exceptions.SSLError) or causes & {
+            "SSLError",
+            "CertificateError",
+        }:
+            # TLS handshake до HTTP: запрос не отправлен, но повтор с тем же
+            # сертификатом бессмысленен — видимая ошибка конфигурации.
             return _RequestFailure(
                 kind="network", status_code=None, retryable=False, dispatch_state="not_sent"
             )
-        if causes & _NOT_SENT_CAUSES and not causes & _UNKNOWN_CAUSES:
+        if causes & _NOT_SENT_CAUSES:
             return _RequestFailure(
                 kind="network", status_code=None, retryable=True, dispatch_state="not_sent"
             )
         # Обрыв/reset/неклассифицируемое: запрос мог дойти.
         return _RequestFailure(
             kind="network", status_code=None, retryable=False, dispatch_state="unknown_sent"
+        )
+    if isinstance(exc, requests.exceptions.InvalidURL) or isinstance(
+        exc, requests.exceptions.MissingSchema
+    ):
+        return _RequestFailure(
+            kind="network", status_code=None, retryable=False, dispatch_state="not_sent"
         )
     if isinstance(exc, requests.exceptions.TooManyRedirects):
         return _RequestFailure(
@@ -376,6 +385,18 @@ def visible_provider_error(exc: Exception) -> tuple[str, str, ProviderErrorKind]
     return "provider_model_error", f"Ошибка модели: {exc}", "model"
 
 
+def reject_redirect(response: requests.Response) -> None:
+    """3xx — отказ, а не повод следовать redirect с тем же POST.
+
+    Следование redirect прячет факт, что origin уже получил запрос:
+    connect-ошибка на следующем hop классифицировалась бы как
+    ``not_sent`` и авто-повтор продублировал бы генерацию.
+    """
+    if 300 <= response.status_code < 400:
+        response.close()
+        raise requests.HTTPError("Provider redirect rejected", response=response)
+
+
 def request_with_retry(
     operation: Callable[[], requests.Response],
     *,
@@ -386,6 +407,7 @@ def request_with_retry(
     def checked_request() -> requests.Response:
         response = operation()
         response.raise_for_status()
+        reject_redirect(response)
         return response
 
     return (policy or RetryPolicy()).run(

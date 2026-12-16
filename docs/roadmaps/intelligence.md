@@ -2,7 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-Сверено с `0cca45d1`. Датированные срезы показывают границы доказательства.
+Сверено с `6f8ae11b`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -211,15 +211,27 @@ runtime wiring и transform — Execution; до этого observe-only.
 Slice 20 закрыл запрет повтора unknown из дополнительной приёмки:
 `llm/retry.py` классифицирует фазу отправки (`not_sent`/`responded`/
 `unknown_sent`), авто-повтор только при доказуемо необработанном
-запросе (DNS/connect/TLS до HTTP и admission-отказы 425/429); read
+запросе (DNS/connect до HTTP и admission-отказы 425/429; TLS/сертификат —
+`not_sent` без повтора); read
 timeout, обрыв после отправки, неклассифицируемая транспортная ошибка
 и 408/5xx не повторяются и дают типизированный `outcome_unknown` без
 синтеза usage. `llm/provider_http.py` сохраняет фазу aiohttp-ошибок
 (connect timeout/connector — not_sent, read timeout/disconnect —
 unknown), отмена до первой попытки даёт ноль dispatch, в backoff —
-нет следующей попытки и не маскирует случившийся unknown. Граница:
-streaming по-прежнему без replay; отмена уже отправленного запроса и
-live acceptance маршрутов — отдельно, видимые коды ошибок сохранены.
+нет следующей попытки и не маскирует случившийся unknown. Slice 22
+закрыл дыры интеграционной проверки Slice 20: отмена не маскирует
+unknown и на уровне обёрток (`provider_http.post_plain_completion`,
+xAI Responses, `iter_cancellable`, ChatGPT plan), ни один requests-brain не следует redirect
+(`allow_redirects=False`, 3xx — отказ `responded` без повтора, иначе
+connect-ошибка на redirect-hop давала ложный `not_sent`), цепочка
+SSLError+unknown-cause классифицируется как unknown; завершённый
+результат и terminal-события не discards как cancelled. Граница:
+явная отмена пользователем in-flight/started запроса без error-evidence
+остаётся `cancelled` (исход неизвестен, автоматический повтор не
+выполняется; маскирование запрещено, когда unknown уже случился —
+408/5xx, transport unknown, started без completed при ошибке/EOF);
+streaming по-прежнему без replay, live acceptance маршрутов — отдельно,
+видимые коды ошибок сохранены.
 
 
 

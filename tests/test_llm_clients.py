@@ -52,7 +52,7 @@ def _mock_stream_response(lines: list[str]):
 def test_openrouter_generate(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         calls["url"] = url
         calls["json"] = json
         calls["headers"] = headers
@@ -338,7 +338,7 @@ def test_openrouter_without_key_raises(monkeypatch) -> None:
 def test_xai_generate(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         calls["url"] = url
         calls["json"] = json
         calls["headers"] = headers
@@ -364,7 +364,7 @@ def test_xai_generate(monkeypatch) -> None:
 def test_xai_generate_web_search_uses_responses_api(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         calls["url"] = url
         calls["json"] = json
         calls["headers"] = headers
@@ -409,7 +409,7 @@ def test_xai_generate_web_search_uses_responses_api(monkeypatch) -> None:
 
 
 def test_xai_web_search_accepts_output_tool_call_evidence(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         del url, json, headers, timeout
         return _mock_response(
             {
@@ -433,7 +433,7 @@ def test_xai_web_search_accepts_output_tool_call_evidence(monkeypatch) -> None:
 
 
 def test_xai_web_search_accepts_action_sources_evidence(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         del url, json, headers, timeout
         return _mock_response(
             {
@@ -464,7 +464,7 @@ def test_xai_web_search_accepts_action_sources_evidence(monkeypatch) -> None:
 
 
 def test_xai_web_search_accepts_output_annotations_evidence(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         del url, json, headers, timeout
         return _mock_response(
             {
@@ -500,7 +500,7 @@ def test_xai_web_search_accepts_output_annotations_evidence(monkeypatch) -> None
 
 
 def test_xai_web_search_accepts_server_side_usage_evidence(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         del url, json, headers, timeout
         return _mock_response(
             {
@@ -521,7 +521,7 @@ def test_xai_web_search_accepts_server_side_usage_evidence(monkeypatch) -> None:
 
 
 def test_xai_web_search_without_evidence_marks_not_executed(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         del url, json, headers, timeout
         return _mock_response({"output_text": "plain answer"})
 
@@ -540,7 +540,7 @@ def test_xai_web_search_without_evidence_marks_not_executed(monkeypatch) -> None
 def test_xai_stream_web_search_uses_responses_api(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         calls["url"] = url
         calls["json"] = json
         del headers, timeout
@@ -572,7 +572,7 @@ def test_xai_without_key_raises(monkeypatch) -> None:
 def test_inception_generate_uses_reasoning_defaults(monkeypatch) -> None:
     calls: dict[str, Any] = {}
 
-    def fake_post(url, json, headers, timeout):
+    def fake_post(url, json, headers, timeout, allow_redirects):
         calls["url"] = url
         calls["json"] = json
         calls["headers"] = headers
@@ -598,7 +598,7 @@ def test_inception_generate_uses_reasoning_defaults(monkeypatch) -> None:
 
 
 def test_inception_stream_events_support_replace_mode(monkeypatch) -> None:
-    def fake_post(url, json, headers, timeout, stream):  # noqa: ANN001
+    def fake_post(url, json, headers, timeout, stream, allow_redirects):  # noqa: ANN001
         del url, headers, timeout
         assert stream is True
         assert json["diffusing"] is True

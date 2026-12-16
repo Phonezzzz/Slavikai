@@ -97,7 +97,7 @@ def test_loaded_web_flag_reaches_existing_adapter_without_changing_override_prec
     )
     calls = []
 
-    def transport(url, json, headers, timeout):
+    def transport(url, json, headers, timeout, allow_redirects):
         calls.append((url, json))
         return _mock_response(
             {

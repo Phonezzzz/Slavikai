@@ -85,14 +85,9 @@ class Brain(ABC):
             result = self.generate(messages, config=config)
         else:
             result = self.generate(messages, config=config, tools=tools)
-        if cancellation_requested(cancellation_token):
-            yield Done(finish_reason="cancelled")
-            return
-        for event in stream_events_from_result(result):
-            if cancellation_requested(cancellation_token):
-                yield Done(finish_reason="cancelled")
-                return
-            yield event
+        # Результат завершён и известен (с usage): replay не labelled
+        # cancelled, даже если отмена запрошена во время generate.
+        yield from stream_events_from_result(result)
 
     def generate_stream(
         self,

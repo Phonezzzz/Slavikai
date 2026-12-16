@@ -14,7 +14,7 @@ import requests
 from requests.utils import DEFAULT_CA_BUNDLE_PATH, select_proxy
 
 from llm.cancellation import GenerationCancelled, bind_cancellation_resource, cancellation_requested
-from llm.retry import RetryPolicy
+from llm.retry import ProviderRequestError, RetryPolicy
 from shared.models import JSONValue
 
 
@@ -121,7 +121,7 @@ async def _open_post(
                     response = _response_metadata(upstream, url)
                     # SIWC reports typed admission errors from a bounded body, without retry.
                     if include_error_body and response.status_code >= 400:
-                        response._content = await _bounded_error_body(upstream)
+                        response._content = await _error_body_despite_cancel(upstream)
                     response.raise_for_status()
                     if 300 <= response.status_code < 400:
                         raise requests.HTTPError("Provider redirect rejected", response=response)
@@ -149,6 +149,19 @@ async def _open_post(
         raise error from exc
     finally:
         await resolver.close()
+
+
+async def _error_body_despite_cancel(response: aiohttp.ClientResponse) -> bytes:
+    """Error-body при уже известном статусе: отмена не прячет 408/5xx.
+
+    Статус получен до чтения тела; CancelledError во время bounded read
+    не должен заменять известный HTTPError на GenerationCancelled.
+    """
+    task = asyncio.ensure_future(_bounded_error_body(response))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        return await task
 
 
 async def _bounded_error_body(response: aiohttp.ClientResponse) -> bytes:
@@ -281,6 +294,10 @@ def post_plain_completion(
                     stop_requested=cancellation_token.is_set,
                 )
             except Exception as exc:
+                if isinstance(exc, ProviderRequestError) and exc.outcome_unknown:
+                    # Случившийся unknown не маскируется отменой: вызывающий
+                    # обязан видеть, что генерация могла выполниться.
+                    raise
                 if cancellation_requested(cancellation_token):
                     raise GenerationCancelled("Provider request cancelled") from exc
                 raise

@@ -15,6 +15,7 @@ class _BlockingStreamResponse:
     def __init__(self) -> None:
         self.started = threading.Event()
         self.closed = threading.Event()
+        self.status_code = 200
 
     def raise_for_status(self) -> None:
         return

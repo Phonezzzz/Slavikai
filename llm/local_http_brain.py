@@ -19,7 +19,7 @@ from llm.cancellation import (
 )
 from llm.capabilities import CapabilityEvidence, NativeToolCapability, NativeToolQualification
 from llm.provider_http import post_plain_completion, post_stream_lines, proxies_for_provider_url
-from llm.retry import request_with_retry
+from llm.retry import reject_redirect, request_with_retry
 from llm.stream_model import (
     Done,
     StreamEvent,
@@ -240,9 +240,7 @@ class LocalHttpBrain(Brain):
                 allow_redirects=False,
                 proxies=proxies,
             )
-            if 300 <= response.status_code < 400:
-                response.close()
-                raise requests.HTTPError("Provider redirect rejected", response=response)
+            reject_redirect(response)
             return response
 
         response = request_with_retry(send_request, provider=cfg.provider)
@@ -368,14 +366,9 @@ class LocalHttpBrain(Brain):
         except GenerationCancelled:
             yield Done(finish_reason="cancelled")
             return
-        if cancellation_requested(cancellation_token):
-            yield Done(finish_reason="cancelled")
-            return
-        for event in stream_events_from_result(result):
-            if cancellation_requested(cancellation_token):
-                yield Done(finish_reason="cancelled")
-                return
-            yield event
+        # Результат завершён и известен (с usage): replay не labelled
+        # cancelled, даже если отмена запрошена во время запроса.
+        yield from stream_events_from_result(result)
 
     def generate_cancellable(
         self,

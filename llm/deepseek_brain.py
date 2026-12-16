@@ -14,7 +14,7 @@ from llm.cancellation import (
     cancellation_requested,
     iter_cancellable,
 )
-from llm.retry import request_with_retry
+from llm.retry import reject_redirect, request_with_retry
 from llm.stream_model import StreamEvent, iter_openai_sse_events
 from llm.types import LLMResult, ModelConfig, ToolCall, ToolSpec
 from llm.usage import parse_reported_usage
@@ -215,6 +215,7 @@ class DeepSeekBrain(Brain):
                 json=payload,
                 headers=self._build_headers(),
                 timeout=DEFAULT_TIMEOUT,
+                allow_redirects=False,
             ),
             provider="deepseek",
         )
@@ -270,9 +271,11 @@ class DeepSeekBrain(Brain):
             headers=headers,
             timeout=DEFAULT_TIMEOUT,
             stream=True,
+            allow_redirects=False,
         )
         with bind_cancellation_resource(cancellation_token, response):
             response.raise_for_status()
+            reject_redirect(response)
             response.encoding = "utf-8"
             yield from iter_cancellable(
                 iter_openai_sse_events(response.iter_lines(decode_unicode=True)),

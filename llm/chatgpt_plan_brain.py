@@ -296,6 +296,24 @@ def _completed(response: JSONValue, tools: list[ToolSpec] | None) -> LLMResult:
     )
 
 
+def _transport_outcome_unknown(exc: requests.RequestException) -> bool:
+    """Фаза отправки transport-ошибки: unknown нельзя маскировать отменой."""
+    marked = getattr(exc, "dispatch_state", None)
+    if marked == "unknown_sent":
+        return True
+    if marked == "not_sent":
+        return False
+    return not isinstance(
+        exc,
+        (
+            requests.ConnectTimeout,
+            requests.exceptions.SSLError,
+            requests.exceptions.InvalidURL,
+            requests.exceptions.MissingSchema,
+        ),
+    )
+
+
 def _check_cancellation(token: asyncio.Event | None) -> None:
     if cancellation_requested(token):
         raise GenerationCancelled("Запрос ChatGPT plan отменён.")
@@ -388,8 +406,13 @@ class ChatGPTPlanBrain(Brain):
             ) as lines:
                 for event in _response_events(lines):
                     started = True
-                    _check_cancellation(cancellation_token)
                     kind = event.get("type")
+                    if kind in {"response.output_text.delta", "response.refusal.delta"}:
+                        if cancellation_requested(cancellation_token):
+                            # Поток started без completed: исход неизвестен,
+                            # отмена его не маскирует. Terminal-события
+                            # обрабатываются ниже до проверки отмены.
+                            raise _interrupted()
                     if kind in {"response.output_text.delta", "response.refusal.delta"}:
                         delta = event.get("delta")
                         if not isinstance(delta, str):
@@ -411,18 +434,23 @@ class ChatGPTPlanBrain(Brain):
                     elif kind == "error":
                         raise _provider_error(event)
         except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status == 408 or (status is not None and 500 <= status <= 599):
+                # Случившийся unknown не маскируется отменой (K-13).
+                raise _http_error(exc.response) from None
             _check_cancellation(cancellation_token)
             raise _http_error(exc.response) from None
-        except requests.RequestException:
-            _check_cancellation(cancellation_token)
-            if started:
+        except requests.RequestException as exc:
+            if started or _transport_outcome_unknown(exc):
                 raise _interrupted() from None
+            _check_cancellation(cancellation_token)
             raise ChatGPTPlanError(
                 "chatgpt_plan_transport", "Соединение с OpenAI для ChatGPT plan недоступно."
             ) from None
         except (ValueError, TypeError):
             raise _protocol_error() from None
-        _check_cancellation(cancellation_token)
+        # EOF после dispatch без completed — исход неизвестен независимо
+        # от started и отмены: запрос мог обработаться без событий.
         raise _interrupted()
 
     def generate_stream_events(

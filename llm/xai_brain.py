@@ -15,8 +15,9 @@ from llm.cancellation import (
     bind_cancellation_resource,
     cancellation_requested,
     iter_cancellable,
+    outcome_unknown,
 )
-from llm.retry import request_with_retry
+from llm.retry import ProviderRequestError, reject_redirect, request_with_retry
 from llm.stream_model import (
     StreamEvent,
     iter_openai_sse_events,
@@ -318,6 +319,7 @@ class XAiBrain(Brain):
                 json=payload,
                 headers=self._build_headers(cfg),
                 timeout=DEFAULT_TIMEOUT,
+                allow_redirects=False,
             ),
             provider="xai",
         )
@@ -380,6 +382,7 @@ class XAiBrain(Brain):
                         json=payload,
                         headers=self._build_headers(cfg),
                         timeout=DEFAULT_TIMEOUT,
+                        allow_redirects=False,
                     ),
                     provider="xai",
                 )
@@ -391,6 +394,7 @@ class XAiBrain(Brain):
                         headers=self._build_headers(cfg),
                         timeout=DEFAULT_TIMEOUT,
                         stream=True,
+                        allow_redirects=False,
                     ),
                     provider="xai",
                     stop_requested=cancellation_token.is_set,
@@ -398,6 +402,12 @@ class XAiBrain(Brain):
             with bind_cancellation_resource(cancellation_token, response):
                 data_json = response.json()
         except Exception as exc:
+            if isinstance(exc, ProviderRequestError) and exc.outcome_unknown:
+                raise
+            if outcome_unknown(exc):
+                # Чтение тела вне request_with_retry: обрыв после отправки
+                # не маскируется отменой.
+                raise
             if cancellation_requested(cancellation_token):
                 raise GenerationCancelled("xAI Responses request cancelled") from exc
             raise
@@ -483,10 +493,8 @@ class XAiBrain(Brain):
         cfg = self._resolve_config(config)
         if cfg.web_search_enabled:
             result = self.generate(messages, config=cfg)
-            yield from iter_cancellable(
-                stream_events_from_result(result),
-                cancellation_token=cancellation_token,
-            )
+            # Результат завершён и известен: replay не labelled cancelled.
+            yield from stream_events_from_result(result)
             return
 
         headers = self._build_headers(cfg)
@@ -509,9 +517,11 @@ class XAiBrain(Brain):
             headers=headers,
             timeout=DEFAULT_TIMEOUT,
             stream=True,
+            allow_redirects=False,
         )
         with bind_cancellation_resource(cancellation_token, response):
             response.raise_for_status()
+            reject_redirect(response)
             response.encoding = "utf-8"
             yield from iter_cancellable(
                 iter_openai_sse_events(response.iter_lines(decode_unicode=True)),
