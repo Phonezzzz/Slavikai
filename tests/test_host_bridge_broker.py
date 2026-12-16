@@ -1086,3 +1086,53 @@ def test_broker_run_dir_grant_uses_qualified_fd_identity(tmp_path: Path) -> None
         _qualify_run_dirs(run_base, planted_id)
     assert refused.value.code == "spawn_failed"
     assert not (outside / "tmp").exists()
+
+
+def test_broker_send_after_teardown_is_typed_unavailable() -> None:
+    """Codex P1: a request that captured the socket before a
+    partial-send teardown must fail typed after acquiring the write
+    lock, never select() on a closed fd (ValueError)."""
+    import socket as socket_module
+
+    from host_bridge.broker_client import BrokerClient, BrokerUnavailable
+
+    left, right = socket_module.socketpair()
+    try:
+        broker = BrokerClient(Path("/nonexistent/broker.sock"))
+        broker._sock = left
+        broker._dead.clear()
+        broker._teardown()  # as the partial-send timeout path does
+        broker._sock = left  # waiter captured it before teardown
+        broker._dead.clear()
+        with pytest.raises(BrokerUnavailable):
+            broker._send(b"frame\n", timeout_s=0.2)
+    finally:
+        left.close()
+        right.close()
+
+
+def test_helper_atomic_writes_never_follow_planted_symlink(tmp_path: Path) -> None:
+    """Codex P1: status/tail tmp files are created exclusively
+    without following symlinks under an unpredictable name; a
+    planted symlink in the worker-writable run dir cannot redirect
+    the unconfined helper's write."""
+    from host_bridge.spawn_helper import _write_atomic, _write_atomic_at
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("original", encoding="utf-8")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    # Planted entries at the old predictable tmp names.
+    (run_dir / f".status.json.tmp-{os.getpid()}").symlink_to(outside)
+    (run_dir / f".stdout.tmp-{os.getpid()}").symlink_to(outside)
+
+    dir_fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _write_atomic_at(dir_fd, "status.json", b'{"state":"running"}')
+    finally:
+        os.close(dir_fd)
+    _write_atomic(run_dir / "stdout", b"tail-bytes")
+
+    assert outside.read_text(encoding="utf-8") == "original"
+    assert (run_dir / "status.json").read_bytes() == b'{"state":"running"}'
+    assert (run_dir / "stdout").read_bytes() == b"tail-bytes"

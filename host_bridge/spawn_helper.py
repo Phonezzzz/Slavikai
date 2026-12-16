@@ -429,14 +429,38 @@ class _Tail:
         return bytes(self.buf)
 
 
+def _tmp_name(name: str) -> str:
+    # Unpredictable suffix: a planted entry at a guessed tmp name
+    # must not be able to redirect or block the write.
+    return f".{name}.tmp-{os.getpid()}-{os.urandom(8).hex()}"
+
+
 def _write_atomic(path: Path, data: bytes) -> None:
-    """Write ``data`` to ``path`` via tmp+rename (no torn reads)."""
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    with open(tmp, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    """Write ``data`` to ``path`` via tmp+rename (no torn reads).
+
+    The tmp file is created exclusively without following symlinks:
+    the run dir is worker-writable in split mode, so a planted
+    symlink at the tmp name must never redirect this unconfined
+    helper's write outside the FS matrix.
+    """
+    tmp = path.with_name(_tmp_name(path.name))
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _open_run_dir_fd(run_dir: Path) -> int | None:
@@ -458,9 +482,16 @@ def _open_run_dir_fd(run_dir: Path) -> int | None:
 
 
 def _write_atomic_at(dir_fd: int, name: str, data: bytes) -> None:
-    tmp_name = f".{name}.tmp-{os.getpid()}"
+    # dir_fd qualifies the directory, not the final component: the
+    # tmp file itself is created exclusively without following
+    # symlinks, under an unpredictable name, so a planted entry in
+    # the worker-writable run dir cannot redirect the write.
+    tmp_name = _tmp_name(name)
     fd = os.open(
-        tmp_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600, dir_fd=dir_fd
+        tmp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=dir_fd,
     )
     try:
         with os.fdopen(fd, "wb") as handle:

@@ -249,6 +249,13 @@ class BrokerClient:
         if not self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             raise BrokerRequestTimeout("broker write lock exceeded the request deadline")
         try:
+            # A partial-send timeout in the previous holder tears the
+            # transport down while this request waits on the lock:
+            # the captured socket may already be closed (fd == -1).
+            # Recheck under the lock and fail typed, never select()
+            # on a closed fd (ValueError escaping STOP handling).
+            if self._dead.is_set() or self._sock is not sock or sock.fileno() < 0:
+                raise BrokerUnavailable("broker connection is not available")
             fd = sock.fileno()
             view = memoryview(payload)
             while view:
