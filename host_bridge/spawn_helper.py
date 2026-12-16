@@ -265,6 +265,15 @@ _DENIED_SYSCALLS: tuple[str, ...] = (
     "futimesat",
     "utimensat",
 )
+# Newer names an older libseccomp may not resolve: raw syscall
+# numbers (x86_64 and asm-generic agree). Absence from libseccomp
+# does not mean absence from the kernel; every denied name must end
+# up banned or loading fails closed.
+_FALLBACK_SYSCALL_NUMBERS: dict[str, int] = {
+    "fchmodat2": 452,
+    "setxattrat": 463,
+    "removexattrat": 466,
+}
 
 TAIL_BYTES = 256 * 1024
 _READ_CHUNK = 64 * 1024
@@ -506,7 +515,10 @@ def _load_seccomp() -> object:
         for name in _DENIED_SYSCALLS:
             number = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
             if number < 0:
-                continue
+                number = _FALLBACK_SYSCALL_NUMBERS.get(name, -1)
+            if number < 0:
+                lib.seccomp_release(ctx)
+                return None
             if lib.seccomp_rule_add(ctx, _SCMP_ACT_ERRNO | errno.EPERM, number, 0) != 0:
                 lib.seccomp_release(ctx)
                 return None

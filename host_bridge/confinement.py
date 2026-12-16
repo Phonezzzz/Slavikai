@@ -435,7 +435,7 @@ def _prepare_grant_dirs(registry: RootsRegistry, grants: tuple[Grant, ...]) -> N
                     info = path.lstat()
                 except OSError as exc:
                     raise ConfinementError(f"cannot prepare trash directory {path}: {exc}") from exc
-                if not stat_mod.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                if not stat_mod.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
                     raise ConfinementError(
                         f"trash directory {path} is not a directory owned by the daemon UID"
                     )
@@ -457,7 +457,7 @@ def _prepare_grant_dirs(registry: RootsRegistry, grants: tuple[Grant, ...]) -> N
                         # directory could have been swapped between
                         # lstat and open (same check as fs.py).
                         fst = os.fstat(fd)
-                        if not stat_mod.S_ISDIR(fst.st_mode) or fst.st_uid != os.getuid():
+                        if not stat_mod.S_ISDIR(fst.st_mode) or fst.st_uid != os.geteuid():
                             raise ConfinementError(
                                 f"trash directory {path} is not a directory owned by the daemon UID"
                             )
@@ -529,15 +529,10 @@ def _open_grant_fd(grant: Grant) -> int:
             info = os.fstat(fd)
             if not last and not stat_mod.S_ISDIR(info.st_mode):
                 raise ConfinementError(f"grant path {path} ancestor {part!r} is not a directory")
-            if (
-                not last
-                and info.st_uid not in (0, os.geteuid())
-                and stat_mod.S_IMODE(info.st_mode) & 0o200
-            ):
-                # A foreign-owned writable ancestor can rename or
-                # replace everything below it; only root- or
-                # daemon-owned (or non-writable, e.g. /proc)
-                # ancestors may pin a grant path.
+            if not last and info.st_uid not in (0, os.geteuid()):
+                # A foreign-owned ancestor can chmod or unlink the
+                # chain below it regardless of mode bits; only root-
+                # or daemon-owned ancestors may pin a grant path.
                 raise ConfinementError(
                     f"grant path {path} ancestor {part!r} is foreign-owned (uid {info.st_uid})"
                 )
@@ -676,11 +671,17 @@ _DENIED_SYSCALLS: Final[tuple[str, ...]] = (
     "process_vm_readv",
     "process_vm_writev",
 )
-# Names libseccomp must resolve; an unresolved required name means
-# the filter cannot prove the ban, so loading fails closed. Newer
-# names (fchmodat2, setxattrat, ...) may be unknown to an older
-# libseccomp and are skipped, mirroring spawn_helper.
-_REQUIRED_DENIED: Final[frozenset[str]] = frozenset({"connect", "sendmsg"})
+# Every denied name must end up banned: an unresolved name means the
+# filter cannot prove the ban, so loading fails closed. Newer names
+# an older libseccomp does not know fall back to their raw syscall
+# numbers (x86_64 and asm-generic agree for these three); absence
+# from libseccomp does not mean absence from the kernel (Codex P1,
+# PR #413).
+_FALLBACK_SYSCALL_NUMBERS: Final[dict[str, int]] = {
+    "fchmodat2": 452,
+    "setxattrat": 463,
+    "removexattrat": 466,
+}
 # SCMP_CMP_NE (libseccomp scmp_compare enum).
 _SCMP_CMP_NE: Final[int] = 1
 
@@ -769,9 +770,9 @@ def _load_worker_seccomp() -> bool:
         for name in _DENIED_SYSCALLS:
             number = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
             if number < 0:
-                if name in _REQUIRED_DENIED:
-                    return False
-                continue
+                number = _FALLBACK_SYSCALL_NUMBERS.get(name, -1)
+            if number < 0:
+                return False
             if lib.seccomp_rule_add(ctx, _SCMP_ACT_ERRNO | errno.EPERM, number, 0) != 0:
                 return False
         # Addressed sendto only: dest_addr (arg 4) != NULL. A NULL

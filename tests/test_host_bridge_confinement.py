@@ -196,6 +196,33 @@ def test_unavailable_seccomp_is_fail_closed(
         apply_worker_confinement(_registry(tmp_path))
 
 
+def test_every_denied_syscall_resolves_or_has_fallback_number() -> None:
+    """No denied name may be silently skipped (Codex P1, PR #413).
+
+    Names an older libseccomp cannot resolve (setxattrat and friends)
+    must carry a raw-number fallback, in both the worker and the
+    spawn-helper filters; anything else would leave the syscall
+    allowed under the default-ALLOW filter on a newer kernel.
+    """
+    import ctypes
+
+    import host_bridge.confinement as confinement
+    import host_bridge.spawn_helper as spawn_helper
+
+    lib = confinement._load_libseccomp()
+    if lib is None:
+        pytest.skip("libseccomp unavailable on this host")
+    lib.seccomp_syscall_resolve_name.restype = ctypes.c_int
+    lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    for denied, fallback in (
+        (confinement._DENIED_SYSCALLS, confinement._FALLBACK_SYSCALL_NUMBERS),
+        (spawn_helper._DENIED_SYSCALLS, spawn_helper._FALLBACK_SYSCALL_NUMBERS),
+    ):
+        for name in denied:
+            number = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
+            assert number >= 0 or name in fallback, name
+
+
 # --- registry / main wiring --------------------------------------------
 
 

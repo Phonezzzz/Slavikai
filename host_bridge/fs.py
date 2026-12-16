@@ -299,7 +299,7 @@ def _ensure_private_trash_dir(path: Path) -> None:
     except FileNotFoundError:
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         st = path.lstat()
-    if not stat_mod.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+    if not stat_mod.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
         raise FsError("trash_unavailable", "trash directory is not owned by the user")
     if stat_mod.S_IMODE(st.st_mode) & 0o077:
         # fd-based tightening: no path chmod (the confined worker's
@@ -317,7 +317,7 @@ def _ensure_private_trash_dir(path: Path) -> None:
                 fst = os.fstat(fd)
             except OSError as exc:
                 raise FsError("trash_unavailable", "trash directory cannot be verified") from exc
-            if not stat_mod.S_ISDIR(fst.st_mode) or fst.st_uid != os.getuid():
+            if not stat_mod.S_ISDIR(fst.st_mode) or fst.st_uid != os.geteuid():
                 raise FsError("trash_unavailable", "trash directory is not owned by the user")
             try:
                 os.fchmod(fd, 0o700)
@@ -1042,13 +1042,11 @@ class HostFsService:
                         "path_outside_root",
                         "root ancestor is not a directory",
                     )
-                if info.st_uid not in (0, os.geteuid()) and (
-                    stat_mod.S_IMODE(info.st_mode) & 0o200
-                ):
-                    # A foreign-owned writable ancestor can rename
-                    # or replace the root below it; only root- or
-                    # daemon-owned (or non-writable) ancestors may
-                    # pin a root path.
+                if info.st_uid not in (0, os.geteuid()):
+                    # A foreign-owned ancestor can chmod or unlink
+                    # the chain below it regardless of mode bits;
+                    # only root- or daemon-owned ancestors may pin
+                    # a root path.
                     os.close(nfd)
                     raise FsError(
                         "path_outside_root",
