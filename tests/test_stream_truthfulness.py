@@ -66,8 +66,6 @@ def test_aiohttp_ssl_error_class_exists_and_maps_to_no_retry() -> None:
     # provider_http ловит ClientSSLError до ClientConnectorError и
     # переводит в requests SSLError: retry — not_sent без повтора.
     assert issubclass(aiohttp.ClientSSLError, aiohttp.ClientConnectorError)
-    failure = _classify_request_error(
-        requests.exceptions.SSLError("Provider TLS handshake failed")
-    )
+    failure = _classify_request_error(requests.exceptions.SSLError("Provider TLS handshake failed"))
     assert failure.dispatch_state == "not_sent"
     assert failure.retryable is False
