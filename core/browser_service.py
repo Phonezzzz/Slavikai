@@ -323,8 +323,13 @@ class BrowserStateSnapshot:
     stranded lease from an unconfirmed close is retained for the
     profile in this process, ``not_held`` when neither is true in
     this process, and ``unknown`` when the fact is unreadable or a
-    live session carries no lease whose state could be proven. No
-    counter is exposed: a count could reveal other principals.
+    live session carries no lease whose state could be proven. While
+    a create/close transition for the profile is in flight in this
+    process both fields are ``unknown``: the lease may already (or
+    still) be held while no dispatchable session is published, so
+    ``absent``/``not_held`` would be a false claim and
+    ``present``/``held_by_session`` is not (or no longer) usable.
+    No counter is exposed: a count could reveal other principals.
     """
 
     session: str
@@ -372,6 +377,14 @@ class BrowserService:
         # are bounded by the distinct profiles this service ever
         # serves and are never removed (removal would race waiters).
         self._creation_locks: dict[tuple[str, str], threading.RLock] = {}
+        # In-flight create/close transitions per profile, counted
+        # (re-entrant provider/factory paths nest). The state
+        # projection answers unknown while a count is non-zero:
+        # mid-transition the lease may be held with no published
+        # session, so absent/not_held would be false. Entries are
+        # deleted at zero, so the map is bounded by transitions
+        # actually in flight. Guarded by the map lock.
+        self._transitions: dict[tuple[str, str], int] = {}
         _register_live_service(self)
 
     def handle(self, profile: BrowserProfile, request: ToolRequest) -> ToolResult:
@@ -401,32 +414,56 @@ class BrowserService:
         with self._creation_lock(key):
             with self._lock:
                 session = self._sessions.pop(key, None)
-            if session is None:
-                # Temporary session for the close operation: never
-                # published, so a concurrent handle() cannot discover
-                # and use a backend that is already closing
-                # (use-after-close). A session installed by a racing
-                # or re-entrant creator is popped before closing.
-                session = self._create_session(key, profile, publish=False)
-                with self._lock:
-                    if self._sessions.get(key) is session:
-                        self._sessions.pop(key, None)
+                # Marked atomically with the pop: from here until the
+                # close completes the lease may still be held with no
+                # published session, so the projection is unknown,
+                # never absent/not_held. The temporary-session path
+                # below is a transition from the same point (its
+                # lease is taken before the backend exists).
+                self._begin_transition_locked(key)
             try:
-                result = session.backend.handle(request)
-            except BaseException:
-                self._strand(key, session.lease)
-                raise
-            if result.ok:
-                self._release_lease(session.lease)
-            else:
-                self._strand(key, session.lease)
-            return result
+                if session is None:
+                    # Temporary session for the close operation: never
+                    # published, so a concurrent handle() cannot
+                    # discover and use a backend that is already
+                    # closing (use-after-close). A session installed
+                    # by a racing or re-entrant creator is popped
+                    # before closing.
+                    session = self._create_session(key, profile, publish=False)
+                    with self._lock:
+                        if self._sessions.get(key) is session:
+                            self._sessions.pop(key, None)
+                try:
+                    result = session.backend.handle(request)
+                except BaseException:
+                    self._strand(key, session.lease)
+                    raise
+                if result.ok:
+                    self._release_lease(session.lease)
+                else:
+                    self._strand(key, session.lease)
+                return result
+            finally:
+                self._end_transition(key)
 
     def _creation_lock(self, key: tuple[str, str]) -> threading.RLock:
         with self._lock:
             return self._creation_locks.setdefault(key, threading.RLock())
 
     def _create_session(
+        self, key: tuple[str, str], profile: BrowserProfile, *, publish: bool = True
+    ) -> _BrowserSession:
+        # The lease is taken before the backend is constructed and
+        # published, so the whole creation is a transition for the
+        # projection: unknown until it completes, never a false
+        # absent/not_held while the lease is already held.
+        self._begin_transition(key)
+        try:
+            return self._create_session_inner(key, profile, publish=publish)
+        finally:
+            self._end_transition(key)
+
+    def _create_session_inner(
         self, key: tuple[str, str], profile: BrowserProfile, *, publish: bool = True
     ) -> _BrowserSession:
         """Create the profile session, safe against a concurrent creator.
@@ -484,8 +521,16 @@ class BrowserService:
         with self._creation_lock(key):
             with self._lock:
                 session = self._sessions.pop(key, None)
+                if session is not None:
+                    # Atomic with the pop: backend close and lease
+                    # release are still ahead, so the projection is
+                    # unknown, never absent/not_held, until done.
+                    self._begin_transition_locked(key)
             if session is not None:
-                self._close_session(key, session)
+                try:
+                    self._close_session(key, session)
+                finally:
+                    self._end_transition(key)
 
     def close_all(self) -> None:
         with self._lock:
@@ -496,8 +541,16 @@ class BrowserService:
                 with self._creation_lock(key):
                     with self._lock:
                         session = self._sessions.pop(key, None)
+                        if session is not None:
+                            # Only the profile whose close is in
+                            # flight is unknown; profiles not yet
+                            # reached stay honestly present/held.
+                            self._begin_transition_locked(key)
                     if session is not None:
-                        self._close_session(key, session)
+                        try:
+                            self._close_session(key, session)
+                        finally:
+                            self._end_transition(key)
             except Exception as exc:  # noqa: BLE001 - shutdown is best-effort
                 if first_error is None:
                     first_error = exc
@@ -537,8 +590,27 @@ class BrowserService:
         with self._lock:
             return len(self._unconfirmed_leases)
 
-    def _profile_state(self, key: tuple[str, str]) -> tuple[bool, bool, bool]:
-        """(session present, lease held by it, stranded lease) for one key.
+    def _begin_transition(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            self._begin_transition_locked(key)
+
+    def _begin_transition_locked(self, key: tuple[str, str]) -> None:
+        # Caller holds the map lock, so marking is atomic with the
+        # session-map change that starts the transition (the pop in
+        # the close paths): no snapshot can slip between the pop and
+        # the mark and read a false absent/not_held.
+        self._transitions[key] = self._transitions.get(key, 0) + 1
+
+    def _end_transition(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            remaining = self._transitions.get(key, 0) - 1
+            if remaining > 0:
+                self._transitions[key] = remaining
+            else:
+                self._transitions.pop(key, None)
+
+    def _profile_state(self, key: tuple[str, str]) -> tuple[bool, bool, bool, bool]:
+        """(present, lease held, stranded lease, transitioning) for one key.
 
         Pure read under the map lock: creates no session, takes and
         releases no lease, launches nothing.
@@ -546,10 +618,12 @@ class BrowserService:
         with self._lock:
             session = self._sessions.get(key)
             unconfirmed = any(stranded_key == key for stranded_key, _ in self._unconfirmed_leases)
+            transitioning = key in self._transitions
         return (
             session is not None,
             session is not None and session.lease is not None,
             unconfirmed,
+            transitioning,
         )
 
     def _acquire_lease(self, profile: BrowserProfile) -> BrowserProfileLease | None:
@@ -661,7 +735,13 @@ def browser_state_snapshot(
     so ``absent``/``not_held`` claim only this process state. A blank
     owner or an unreadable instance is ``unknown``, never absent: a
     failed read must not masquerade as a clean state, and a foreign
-    profile is indistinguishable from an absent one.
+    profile is indistinguishable from an absent one. An in-flight
+    create/close transition for the profile in any instance is
+    ``unknown``/``unknown`` until it completes: mid-transition the
+    lease may be held with no dispatchable session published, so
+    neither absent/not_held nor present/held is proven. The unknown
+    is scoped to the transitioning profile itself; a foreign profile
+    still reads absent/not_held, so no existence oracle is created.
     """
     if (
         not isinstance(owner_id, str)
@@ -673,13 +753,21 @@ def browser_state_snapshot(
     key = (owner_id, profile_id)
     try:
         services = _live_services_snapshot()
-        present = held = unconfirmed = False
+        present = held = unconfirmed = transitioning = False
         for service in services:
-            instance_present, instance_held, instance_unconfirmed = service._profile_state(key)
+            (
+                instance_present,
+                instance_held,
+                instance_unconfirmed,
+                instance_transitioning,
+            ) = service._profile_state(key)
             present = present or instance_present
             held = held or instance_held
             unconfirmed = unconfirmed or instance_unconfirmed
+            transitioning = transitioning or instance_transitioning
     except Exception:  # noqa: BLE001 - unreadable projection is unknown, not absent
+        return BrowserStateSnapshot(session=SESSION_UNKNOWN, lease=LEASE_UNKNOWN)
+    if transitioning:
         return BrowserStateSnapshot(session=SESSION_UNKNOWN, lease=LEASE_UNKNOWN)
     # Unconfirmed outranks held deliberately: it is the warning state
     # (a possibly live previous browser). Co-occurrence with a leased

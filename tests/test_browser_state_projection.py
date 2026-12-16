@@ -455,9 +455,14 @@ def test_close_operation_temporary_session_is_never_published() -> None:
     closer.start()
     assert factory_entered.wait(timeout=10)
     # While the temporary session is being constructed for closing,
-    # it is not a live session for anyone.
+    # it is not a live session for anyone: the backend stays
+    # unavailable for ordinary work (is_active false), but the lease
+    # is already held, so the projection must not claim
+    # absent/not_held mid-transition — it is unknown until the
+    # transition completes.
     assert service.is_active(profile) is False
-    assert browser_state_snapshot(owner).session == SESSION_ABSENT
+    assert browser_state_snapshot(owner).session == SESSION_UNKNOWN
+    assert browser_state_snapshot(owner).lease == LEASE_UNKNOWN
 
     results: list[ToolResult] = []
     creator = threading.Thread(target=lambda: results.append(service.handle(profile, _request())))
@@ -473,3 +478,156 @@ def test_close_operation_temporary_session_is_never_published() -> None:
     assert len(backends) == 2
     assert backends[0].closed
     assert service.is_active(profile)
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_PRESENT
+    assert snapshot.lease == LEASE_HELD_BY_SESSION
+
+
+def test_snapshot_unknown_during_create_transition_then_present_held() -> None:
+    # The lease is taken before the backend factory runs, so while
+    # creation is in flight the projection must not claim
+    # absent/not_held: the profile is mid-transition (unknown) until
+    # the session is published, then honestly present/held. A
+    # foreign profile stays absent/not_held — unknown is scoped to
+    # the caller's own transitioning profile, no oracle.
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    factory_entered = threading.Event()
+    release_factory = threading.Event()
+    lease = _FakeLease()
+
+    def factory(_profile: BrowserProfile) -> _FakeBackend:
+        factory_entered.set()
+        assert release_factory.wait(timeout=10)
+        return _FakeBackend()
+
+    service = BrowserService(
+        factory,
+        lease_provider=lambda _profile: lease,  # type: ignore[arg-type,return-value]
+    )
+    results: list[ToolResult] = []
+    creator = threading.Thread(target=lambda: results.append(service.handle(profile, _request())))
+    creator.start()
+    assert factory_entered.wait(timeout=10)
+    assert service.is_active(profile) is False
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_UNKNOWN
+    assert snapshot.lease == LEASE_UNKNOWN
+    foreign = browser_state_snapshot(_owner())
+    assert foreign.session == SESSION_ABSENT
+    assert foreign.lease == LEASE_NOT_HELD
+    release_factory.set()
+    creator.join(timeout=15)
+
+    assert len(results) == 1
+    assert results[0].ok
+    assert not lease.released
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_PRESENT
+    assert snapshot.lease == LEASE_HELD_BY_SESSION
+
+
+def test_snapshot_unknown_during_close_transition_then_absent_not_held() -> None:
+    # close() pops the session before the backend close and lease
+    # release complete; mid-transition the lease is still held, so
+    # absent/not_held would be a false claim. Unknown until the
+    # transition completes, then honestly absent/not_held.
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    close_entered = threading.Event()
+    release_close = threading.Event()
+    lease = _FakeLease()
+
+    class _BlockingCloseBackend(_FakeBackend):
+        def close(self) -> None:
+            close_entered.set()
+            assert release_close.wait(timeout=10)
+            super().close()
+
+    service = BrowserService(
+        lambda _profile: _BlockingCloseBackend(),
+        lease_provider=lambda _profile: lease,  # type: ignore[arg-type,return-value]
+    )
+    assert service.handle(profile, _request()).ok
+    closer = threading.Thread(target=lambda: service.close(profile))
+    closer.start()
+    assert close_entered.wait(timeout=10)
+    assert service.is_active(profile) is False
+    assert not lease.released
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_UNKNOWN
+    assert snapshot.lease == LEASE_UNKNOWN
+    release_close.set()
+    closer.join(timeout=15)
+
+    assert lease.released
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_ABSENT
+    assert snapshot.lease == LEASE_NOT_HELD
+
+
+def test_failed_close_transition_ends_unknown_as_unconfirmed() -> None:
+    # A close that raises strands the lease; the transition marker
+    # must not stick — after the failed transition the projection
+    # is the honest absent/unconfirmed, not unknown forever.
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    lease = _FakeLease()
+    service = BrowserService(
+        lambda _profile: _FakeBackend(fail_close=True),
+        lease_provider=lambda _profile: lease,  # type: ignore[arg-type,return-value]
+    )
+    assert service.handle(profile, _request()).ok
+    try:
+        service.close(profile)
+    except RuntimeError:
+        pass
+    else:  # pragma: no cover - the injected failure must surface
+        raise AssertionError("close failure was swallowed")
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_ABSENT
+    assert snapshot.lease == LEASE_UNCONFIRMED
+
+
+def test_snapshot_unknown_during_close_all_per_profile() -> None:
+    # close_all closes profiles one by one: the profile whose close
+    # is in flight is unknown, a not-yet-reached profile stays
+    # honestly present/held, and after completion both are
+    # absent/not_held.
+    owner = _owner()
+    first = BrowserProfile(profile_id="first", owner_id=owner)
+    second = BrowserProfile(profile_id="second", owner_id=owner)
+    close_entered = threading.Event()
+    release_close = threading.Event()
+
+    class _BlockingCloseBackend(_FakeBackend):
+        def close(self) -> None:
+            close_entered.set()
+            assert release_close.wait(timeout=10)
+            super().close()
+
+    def factory(profile: BrowserProfile) -> _FakeBackend:
+        return _BlockingCloseBackend() if profile.profile_id == "first" else _FakeBackend()
+
+    service = BrowserService(
+        factory,
+        lease_provider=lambda _profile: _FakeLease(),  # type: ignore[arg-type,return-value]
+    )
+    assert service.handle(first, _request()).ok
+    assert service.handle(second, _request()).ok
+    closer = threading.Thread(target=service.close_all)
+    closer.start()
+    assert close_entered.wait(timeout=10)
+    snapshot = browser_state_snapshot(owner, "first")
+    assert snapshot.session == SESSION_UNKNOWN
+    assert snapshot.lease == LEASE_UNKNOWN
+    snapshot = browser_state_snapshot(owner, "second")
+    assert snapshot.session == SESSION_PRESENT
+    assert snapshot.lease == LEASE_HELD_BY_SESSION
+    release_close.set()
+    closer.join(timeout=15)
+
+    for profile_id in ("first", "second"):
+        snapshot = browser_state_snapshot(owner, profile_id)
+        assert snapshot.session == SESSION_ABSENT
+        assert snapshot.lease == LEASE_NOT_HELD
