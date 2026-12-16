@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -118,3 +119,24 @@ def test_direct_verify_names_caller_snapshot_without_freshness_claim(
     assert report.verified
     assert report.snapshot_stale is False
     assert len(report.snapshot_digest) == 64
+
+
+def test_snapshot_digest_properties(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    index, store = _index(tmp_path, monkeypatch)
+    a = store.upsert(_atom("fact:a"))
+    b = store.upsert(_atom("fact:b"))
+    index.sync_atom(a)
+    index.sync_atom(b)
+    base = index.verify([a, b]).snapshot_digest
+    # Порядок входного списка не важен.
+    assert index.verify([b, a]).snapshot_digest == base
+    # Добавление меняет digest.
+    assert index.verify([a]).snapshot_digest != base
+    # Правка (новая revision) меняет digest.
+    edited = store.upsert(replace(a, summary_text="edited summary"))
+    assert edited.revision != a.revision
+    assert index.verify([edited, b]).snapshot_digest != base
+    # Deprecate меняет digest.
+    deprecated = store.resolve_conflict(stable_key="fact:b", resolution=AtomStatus.DEPRECATED)
+    assert deprecated is not None
+    assert index.verify([edited, deprecated]).snapshot_digest != base

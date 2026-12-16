@@ -341,13 +341,17 @@ class VectorIndex:
             # где list_namespace строг и называет повреждение проблемой.
             if not path or content is None or not emb_blob:
                 continue
+            if not isinstance(emb_blob, (bytes, bytearray, memoryview)) or len(emb_blob) % 4:
+                continue
             try:
                 meta = json.loads(meta_json) if meta_json else {}
-            except (json.JSONDecodeError, TypeError):
+            except (ValueError, TypeError):
+                # JSONDecodeError и UnicodeDecodeError (meta-BLOB с
+                # невалидным UTF-8) — оба ValueError.
                 continue
             if not isinstance(meta, dict):
                 continue
-            embedding = np.frombuffer(emb_blob, dtype=np.float32)
+            embedding = np.frombuffer(bytes(emb_blob), dtype=np.float32)
             if query_embedding.shape != embedding.shape:
                 continue
             denominator = np.linalg.norm(query_embedding) * np.linalg.norm(embedding)

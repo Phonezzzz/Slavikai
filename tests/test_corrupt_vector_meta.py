@@ -78,6 +78,9 @@ def test_search_skips_null_path_and_content(
 class _CorruptMetaIndex:
     """Чужой/повреждённый индекс: meta не объект вопреки контракту типа."""
 
+    def __init__(self, meta: object) -> None:
+        self._meta = meta
+
     def search(self, *args: object, **kwargs: object) -> list[VectorSearchResult]:
         del args, kwargs
         return [
@@ -85,12 +88,13 @@ class _CorruptMetaIndex:
                 path="fact:server",
                 snippet="сервер",
                 score=0.99,
-                meta=["not", "object"],  # type: ignore[arg-type]
+                meta=self._meta,  # type: ignore[arg-type]
             )
         ]
 
 
-def test_capsule_survives_non_object_meta_from_index(tmp_path: Path) -> None:
+@pytest.mark.parametrize("meta", [["not", "object"], [], "", 0, False])
+def test_capsule_survives_non_object_meta_from_index(tmp_path: Path, meta: object) -> None:
     store = CanonicalAtomStore(str(tmp_path / "canonical.db"))
     store.upsert(
         CanonicalAtom(
@@ -110,7 +114,7 @@ def test_capsule_survives_non_object_meta_from_index(tmp_path: Path) -> None:
     capsule = build_memory_capsule(
         query="сервер",
         store=store,
-        vector_index=_CorruptMetaIndex(),  # type: ignore[arg-type]
+        vector_index=_CorruptMetaIndex(meta),  # type: ignore[arg-type]
         for_mwv=False,
         config=RetrievalConfig(),
     )
@@ -123,3 +127,32 @@ def test_capsule_survives_non_object_meta_from_index(tmp_path: Path) -> None:
     ranking = explanation["rank"]
     assert isinstance(ranking, dict)
     assert ranking["stale_skipped"] == ["fact:server"]
+    ranked = ranking["ranked"]
+    assert isinstance(ranked, list)
+    assert ranked[0]["basis"] == "fallback"
+
+
+def test_search_skips_null_embedding_and_bad_blob_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = _index(tmp_path, monkeypatch)
+    index.index_text("good", "good content", namespace="atoms")
+    with sqlite3.connect(tmp_path / "vec.db") as conn:
+        conn.execute(
+            "INSERT INTO vectors (namespace, path, content, embedding, meta) "
+            "VALUES ('atoms', 'nullemb', 'x', NULL, '{}')"
+        )
+        conn.execute(
+            "INSERT INTO vectors (namespace, path, content, embedding, meta) "
+            "VALUES ('atoms', 'oddemb', 'x', ?, '{}')",
+            (b"\x00\x00\x00",),
+        )
+        conn.execute(
+            "INSERT INTO vectors (namespace, path, content, embedding, meta) "
+            "VALUES ('atoms', 'badmeta', 'x', ?, ?)",
+            (np.array([1.0, 0.0, 0.0], dtype=np.float32).tobytes(), b"\xff\xfe"),
+        )
+
+    results = index.search("query", namespace="atoms", top_k=5)
+
+    assert [result.path for result in results] == ["good"]

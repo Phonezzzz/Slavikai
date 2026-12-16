@@ -249,7 +249,9 @@ def rank_atoms_explained(
         if atom.stable_key in seen:
             duplicate_results += 1
             continue
-        if not _vector_matches_atom(result.meta or {}, atom):
+        # Только None — легитимное отсутствие meta (legacy); falsy
+        # не-объект ([], "", 0) обязан дойти до проверки формы как есть.
+        if not _vector_matches_atom(result.meta if result.meta is not None else {}, atom):
             # Stale derived row (built from an older atom revision, or a
             # different atom): its similarity says nothing about the
             # current atom, so it must not promote it in ranking. The
