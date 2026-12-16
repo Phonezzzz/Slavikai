@@ -66,12 +66,16 @@ export type UiDecisionStatus =
   | 'resolved'
   | 'expired';
 
+export type DecisionOptionRisk = 'low' | 'medium' | 'high' | 'unknown';
+
 export type UiDecisionOption = {
   id: string;
   title: string;
   action: string;
   payload: Record<string, unknown>;
-  risk: string;
+  // 'unknown' when the server sent no recognisable risk: an absent risk
+  // must never be presented as the invented default 'low'.
+  risk: DecisionOptionRisk;
 };
 
 export type DecisionRespondChoice =
@@ -117,6 +121,10 @@ export type UiDecision = {
   // exists and may be blocking, so the UI must fail closed instead of
   // pretending there is no decision.
   unreadable?: boolean;
+  // Some answer options were present but not parseable (or options was
+  // not a list): the usable options may be incomplete, so responding is
+  // fail-closed instead of silently offering a partial choice.
+  optionsUnreadable?: boolean;
 };
 
 export const SESSION_MODE_VALUES = ['ask', 'plan', 'act', 'auto', 'desktop'] as const;
@@ -187,7 +195,6 @@ export type AutoState = {
   run_id: string;
   status: AutoRunStatus;
   goal: string;
-  pool_size: number;
   started_at: string;
   updated_at: string;
   planner: Record<string, unknown>;
@@ -220,6 +227,10 @@ export type PlanEnvelope = {
   plan_id: string;
   plan_hash: string;
   plan_revision: number;
+  // False when the server sent no readable revision: plan_revision then
+  // carries no fact, the version is shown as unknown and approve/execute
+  // binding is fail-closed.
+  plan_revision_known?: boolean;
   status: PlanStatus;
   goal: string;
   scope_in: string[];

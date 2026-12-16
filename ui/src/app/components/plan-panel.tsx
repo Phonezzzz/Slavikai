@@ -43,6 +43,9 @@ export function PlanPanel({ mode, plan, task, modeTransitions, planCancel, busy,
     && (planCancel.planId === null || planCancel.planId === plan?.plan_id)
     && (planCancel.taskId === null || planCancel.taskId === task?.task_id);
   const disabled = busy || blocked || running || unknownState;
+  // An unreadable plan revision carries no binding fact: approving or
+  // executing that exact plan version is fail-closed (cancel stays).
+  const revisionUnknown = plan != null && plan.plan_revision_known === false;
   const freshness = formatUpdatedAtLabel(task?.updated_at) ?? formatUpdatedAtLabel(plan?.updated_at);
   // Ignore a stale transitions snapshot whose currentMode no longer
   // matches the session mode (mode changed in another tab).
@@ -55,13 +58,15 @@ export function PlanPanel({ mode, plan, task, modeTransitions, planCancel, busy,
   return <section aria-label="Карточка плана" className="my-4 rounded-xl border border-zinc-700 bg-zinc-900 p-4 text-sm text-zinc-200">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold">План задачи</h2>
-      {plan ? <span role="status" className="text-xs text-zinc-400">{statusLabels[plan.status]} · Версия {plan.plan_revision}{freshness ? ` · ${freshness}` : ''}</span> : null}
+      {plan ? <span role="status" className="text-xs text-zinc-400">{statusLabels[plan.status]} · {revisionUnknown ? 'Версия неизвестна' : `Версия ${plan.plan_revision}`}{freshness ? ` · ${freshness}` : ''}</span> : null}
     </div>
     {unknownState ? <p role="alert" className="mt-2 text-xs text-amber-200">Статус неизвестен: сервер прислал непонятное состояние плана или задачи, действия с планом недоступны.</p> : null}
     {planCancelUnconfirmed ? <p role="alert" className="mt-2 text-xs text-amber-200">{UNCONFIRMED_PLAN_CANCEL_MESSAGE}</p> : null}
     <p className="mt-2 text-xs text-zinc-400">Подготовка плана не запускает выполнение. Согласуйте показанный план, затем отдельно подтвердите запуск.</p>
     {plan ? <div className="mt-3 space-y-3 break-words">
-      <p className="whitespace-pre-wrap">{plan.goal}</p>
+      {plan.goal.trim()
+        ? <p className="whitespace-pre-wrap">{plan.goal}</p>
+        : <p role="alert" className="text-xs text-amber-200">Цель плана сервером не указана.</p>}
       {lists.map(([title, items]) => items.length ? <div key={title}>
         <h3 className="text-xs font-medium text-zinc-400">{title}</h3>
         <ul className="ml-5 list-disc text-xs">{items.map((item, index) => <li key={index}>{item}</li>)}</ul>
@@ -81,9 +86,9 @@ export function PlanPanel({ mode, plan, task, modeTransitions, planCancel, busy,
       <button type="submit" className={buttonClass} disabled={disabled || !goal.trim()}>Подготовить план</button>
     </form> : null}
     <div className="mt-3 flex flex-wrap gap-2">
-      {plan?.status === 'draft' && mode === 'plan' ? <button type="button" className={buttonClass} disabled={disabled} onClick={() => { void onApprove(plan); }}>Согласовать план</button> : null}
+      {plan?.status === 'draft' && mode === 'plan' ? <button type="button" className={buttonClass} disabled={disabled || revisionUnknown} onClick={() => { void onApprove(plan); }}>Согласовать план</button> : null}
       {plan?.status === 'approved' ? <button type="button" className={buttonClass} title={freshTransitions?.targets.act.message ?? undefined}
-        disabled={disabled || !canExecute} onClick={() => { void onExecute(plan); }}>Выполнить план</button> : null}
+        disabled={disabled || revisionUnknown || !canExecute} onClick={() => { void onExecute(plan); }}>Выполнить план</button> : null}
       {running ? <button type="button" className={buttonClass} disabled={cancelling} onClick={() => { void onCancel(); }}>{cancelling ? 'Останавливаем…' : 'Остановить план'}</button> : null}
     </div>
     {error ? <p role="alert" className="mt-3 text-xs text-rose-300">{error}</p> : null}

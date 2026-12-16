@@ -3,6 +3,7 @@ import type { UiDecision } from './types';
 export type DecisionDisplayState = {
   decision: UiDecision | null;
   isPending: boolean;
+  isExecuting: boolean;
   isUnreadable: boolean;
   isBlocking: boolean;
   shouldRender: boolean;
@@ -17,6 +18,9 @@ export const getDecisionDisplayState = (
 ): DecisionDisplayState => {
   const nextDecision = decision ?? null;
   const isPending = nextDecision?.status === 'pending';
+  // An approved decision that is executing is still a live fact: it stays
+  // visible (without answer buttons) instead of vanishing on approval.
+  const isExecuting = nextDecision?.status === 'executing';
   // A decision the client could not parse still exists on the server and
   // may be waiting for an answer: render it and keep the composer blocked
   // (fail-closed) instead of letting it vanish.
@@ -28,9 +32,10 @@ export const getDecisionDisplayState = (
   return {
     decision: nextDecision,
     isPending,
+    isExecuting,
     isUnreadable,
     isBlocking: isUnreadable || (isPending && nextDecision.blocking === true),
-    shouldRender: isPending || isUnreadable || isExpiredUserAuth,
+    shouldRender: isPending || isExecuting || isUnreadable || isExpiredUserAuth,
     busy,
     error,
   };

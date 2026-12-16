@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronDown, Pencil, X } from 'lucide-react';
 
-import type { DecisionRespondChoice, UiDecision } from '../types';
+import { formatUpdatedAtLabel } from '../session-payload';
+import type { DecisionOptionRisk, DecisionRespondChoice, UiDecision } from '../types';
+
+const riskLabels: Record<DecisionOptionRisk, string> = {
+  low: 'риск низкий',
+  medium: 'риск средний',
+  high: 'риск высокий',
+  unknown: 'риск неизвестен',
+};
 
 type DecisionPanelProps = {
   decision: UiDecision;
@@ -20,6 +28,13 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
   // Отмена run после окна retry: decision expired, кнопок больше нет.
   const isExpired = decision.status === 'expired';
   const isUnreadable = decision.status === 'unknown' || decision.unreadable === true;
+  const isExecuting = decision.status === 'executing';
+  // Answer options the client could not fully read (or none at all on a
+  // pending decision) must not silently narrow the choice: responding
+  // is fail-closed and the gap is shown instead of a dead end.
+  const optionsUnreadable = decision.optionsUnreadable === true
+    || (decision.status === 'pending' && decision.options.length === 0);
+  const freshness = formatUpdatedAtLabel(decision.updated_at);
   const userAuthExpiresAt = isUserAuth && typeof decision.proposed_action?.attempt_expires_at === 'string'
     ? decision.proposed_action.attempt_expires_at
     : null;
@@ -105,9 +120,11 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
                 ? 'Решение есть, но нечитаемо'
                 : isExpired
                   ? 'Вход не выполнен'
-                  : isUserAuth
-                    ? 'Нужен ручной вход'
-                    : 'Требуется подтверждение'}
+                  : isExecuting
+                    ? 'Подтверждено, выполняется'
+                    : isUserAuth
+                      ? 'Нужен ручной вход'
+                      : 'Требуется подтверждение'}
             </h3>
             <p className="mt-1 text-xs text-zinc-400">
               {isExpired
@@ -115,6 +132,15 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
                 : decision.summary}
             </p>
             <p className="mt-1 text-xs text-zinc-400">Причина: {decision.reason}</p>
+            <p className="mt-1 text-xs text-zinc-400">
+              {decision.blocking ? 'Блокирует отправку до ответа' : 'Не блокирует отправку'}
+              {freshness ? ` · ${freshness}` : ''}
+            </p>
+            {optionsUnreadable && !isExpired && !isUnreadable ? (
+              <p role="alert" className="mt-1 text-xs text-amber-200">
+                Варианты ответа нечитаемы: сервер прислал неполный список, ответить из интерфейса нельзя.
+              </p>
+            ) : null}
             {!isExpired && userAuthExpiresAt ? (
               <p className="mt-1 text-xs text-zinc-400">
                 Окно открыто до: {new Date(userAuthExpiresAt).toLocaleTimeString()}
@@ -172,7 +198,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
 
         {error ? <p className="mt-3 text-xs text-rose-300">{error}</p> : null}
 
-        {!isExpired && !isUnreadable ? (
+        {!isExpired && !isUnreadable && !isExecuting && !optionsUnreadable ? (
         <div className="mt-3 flex items-center gap-2">
           {decision.options.map((option) => {
             const action = option.action;
@@ -217,6 +243,7 @@ export function DecisionPanel({ decision, busy, error, onRespond }: DecisionPane
                 <span>
                   {isEditAction && editMode && editAction === action ? 'Apply edit' : option.title}
                 </span>
+                <span className="opacity-75">({riskLabels[option.risk]})</span>
               </button>
             );
           })}

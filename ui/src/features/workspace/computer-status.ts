@@ -36,20 +36,20 @@ const STATUS_META: Record<
   ComputerRunStatus,
   { label: string; tone: StatusTone; active: boolean }
 > = {
-  idle: { label: 'Idle', tone: 'neutral', active: false },
+  idle: { label: 'Нет активной работы', tone: 'neutral', active: false },
   // An unrecognised server status is shown as unknown, never as idle or
   // running: the run may still be active.
   unknown: { label: 'Статус неизвестен', tone: 'waiting', active: false },
   // A draft/approved plan is not active work yet.
   plan_draft: { label: 'Черновик плана', tone: 'neutral', active: false },
   plan_approved: { label: 'План согласован', tone: 'neutral', active: false },
-  planning: { label: 'Planning', tone: 'active', active: true },
-  running: { label: 'Running', tone: 'active', active: true },
-  waiting_approval: { label: 'Waiting for approval', tone: 'waiting', active: true },
-  verifying: { label: 'Verifying', tone: 'active', active: true },
-  completed: { label: 'Completed', tone: 'success', active: false },
-  failed: { label: 'Failed', tone: 'error', active: false },
-  cancelled: { label: 'Cancelled', tone: 'cancelled', active: false },
+  planning: { label: 'Планирование', tone: 'active', active: true },
+  running: { label: 'Выполняется', tone: 'active', active: true },
+  waiting_approval: { label: 'Ждёт подтверждения', tone: 'waiting', active: true },
+  verifying: { label: 'Проверка результата', tone: 'active', active: true },
+  completed: { label: 'Завершено', tone: 'success', active: false },
+  failed: { label: 'Ошибка', tone: 'error', active: false },
+  cancelled: { label: 'Отменено', tone: 'cancelled', active: false },
 };
 
 const AUTO_STATUS_MAP: Record<string, ComputerRunStatus> = {
@@ -115,23 +115,23 @@ function firstNonEmpty(...values: Array<string | null | undefined>): string | nu
 function autoStepLabel(autoState: AutoState): string | null {
   switch (autoState.status) {
     case 'running':
-      return 'Working on task';
+      return 'Работа над задачей';
     case 'planning':
-      return 'Planning approach';
+      return 'Планирование подхода';
     case 'coding': {
       const active = countActiveWorkers(autoState.coders);
-      return active > 0 ? `${active} worker${active === 1 ? '' : 's'} active` : 'Working on task';
+      return active > 0 ? `Активных исполнителей: ${active}` : 'Работа над задачей';
     }
     case 'merging':
-      return 'Merging changes';
+      return 'Объединение изменений';
     case 'verifying':
-      return 'Verifying result';
+      return 'Проверка результата';
     case 'waiting_approval':
-      return 'Approval requested';
+      return 'Запрошено подтверждение';
     case 'completed':
-      return 'Run complete';
+      return 'Работа завершена';
     case 'cancelled':
-      return 'Cancelled';
+      return 'Отменено';
     default:
       return null;
   }
@@ -142,9 +142,9 @@ function planStepLabel(activePlan: PlanEnvelope): string | null {
     (step) => step.status === 'doing' || step.status === 'waiting_approval',
   );
   if (activeStep) {
-    return `Step: ${activeStep.title || activeStep.step_id}`;
+    return `Шаг: ${activeStep.title || activeStep.step_id}`;
   }
-  return activePlan.steps.length > 0 ? `${activePlan.steps.length} step(s) planned` : null;
+  return activePlan.steps.length > 0 ? `Шагов в плане: ${activePlan.steps.length}` : null;
 }
 
 function buildStatus(
@@ -194,7 +194,7 @@ export function deriveComputerStatus(input: {
         activePlan ? planStepLabel(activePlan) : null,
         autoState ? autoStepLabel(autoState) : null,
       ),
-      decision.summary?.trim() || 'A decision requires your input.',
+      decision.summary?.trim() || 'Решение требует вашего ответа.',
       decision.updated_at,
     );
   }
@@ -244,7 +244,7 @@ export function deriveComputerStatus(input: {
 
   if (activeTask && TASK_STATUS_MAP[activeTask.status]) {
     const step = activeTask.current_step_id
-      ? `Step: ${activeTask.current_step_id}`
+      ? `Шаг: ${activeTask.current_step_id}`
       : activePlan
         ? planStepLabel(activePlan)
         : null;

@@ -1,5 +1,6 @@
 import { useBrowserSubject } from './browser-subject';
 import { PlanPanel } from './components/plan-panel';
+import { RunStatusStrip } from './components/run-status-strip';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { Artifact } from './components/artifacts-sidebar';
@@ -661,6 +662,11 @@ export default function App() {
               error={runtime.modeError}
               onDraft={runtime.handlePlanDraft} onApprove={runtime.handlePlanApprove}
               onExecute={runtime.handlePlanExecute} onCancel={runtime.handlePlanCancel}
+            /> : runtime.autoState && runtime.autoState.status !== 'idle' ? <RunStatusStrip
+              key={runtime.selectedConversation}
+              mode={runtime.sessionMode} activePlan={runtime.activePlan}
+              activeTask={runtime.activeTask} autoState={runtime.autoState}
+              decision={runtime.pendingDecision}
             /> : null}
             composerControls={<>
               <ComposerModes

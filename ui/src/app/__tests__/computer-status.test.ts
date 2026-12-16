@@ -29,7 +29,6 @@ const autoState = (status: AutoState['status']): AutoState => ({
   run_id: 'run-1',
   status,
   goal: 'Refactor auth',
-  pool_size: 3,
   started_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-01T00:00:01Z',
   planner: {},
@@ -71,7 +70,7 @@ describe('deriveComputerStatus', () => {
       decision: null,
     });
     expect(result.status).toBe('idle');
-    expect(result.label).toBe('Idle');
+    expect(result.label).toBe('Нет активной работы');
     expect(result.isActive).toBe(false);
   });
 
@@ -133,7 +132,7 @@ describe('deriveComputerStatus', () => {
       decision: null,
     });
     expect(result.status).toBe('running');
-    expect(result.stepLabel).toBe('Step: Write tests');
+    expect(result.stepLabel).toBe('Шаг: Write tests');
   });
 
   it('maps a running task with the current step', () => {
@@ -154,6 +153,6 @@ describe('deriveComputerStatus', () => {
       decision: null,
     });
     expect(result.status).toBe('running');
-    expect(result.stepLabel).toBe('Step: s1');
+    expect(result.stepLabel).toBe('Шаг: s1');
   });
 });

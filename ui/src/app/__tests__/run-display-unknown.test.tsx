@@ -30,7 +30,7 @@ import { countActiveWorkers, deriveComputerStatus } from '../../features/workspa
 afterEach(cleanup);
 
 const autoPayload = (status: string) => ({
-  run_id: 'run-1', status, goal: 'Цель', pool_size: 2,
+  run_id: 'run-1', status, goal: 'Цель',
   started_at: '2026-01-01T03:00:00', updated_at: '2026-01-01T03:04:05',
   planner: {}, plan: null, coders: [], merge: {}, verifier: null, approval: null, error: null,
 });
@@ -266,7 +266,7 @@ describe('deriveComputerStatus honest states', () => {
       coders: [{ status: 'failed' }, { status: 'mystery' }, { status: 'running' }],
     });
     const result = deriveComputerStatus({ ...base, mode: 'auto', autoState: coding });
-    expect(result.stepLabel).toBe('1 worker active');
+    expect(result.stepLabel).toBe('Активных исполнителей: 1');
   });
 
   it('surfaces an unreadable decision as unknown, not waiting/idle', () => {

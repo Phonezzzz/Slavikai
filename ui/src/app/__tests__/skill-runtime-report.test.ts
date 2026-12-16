@@ -50,7 +50,6 @@ describe('engineering skill runtime observability', () => {
       run_id: 'auto-1',
       status: 'completed',
       goal: 'chat',
-      pool_size: 1,
       started_at: '2026-08-23T00:00:00Z',
       updated_at: '2026-08-23T00:00:01Z',
       skill: {

@@ -5,6 +5,7 @@ import type {
   AutoState,
   ChatAttachment,
   ChatMessage,
+  DecisionOptionRisk,
   FolderSummary,
   MessageLane,
   MessageRuntimeMeta,
@@ -860,25 +861,30 @@ export const parseUiDecision = (value: unknown): UiDecision | null => {
     return unreadableUiDecision(value);
   }
   const optionsRaw = candidate.options;
-  const options = Array.isArray(optionsRaw)
-    ? optionsRaw
-        .filter((item): item is { id: string; title: string; action: string; payload?: unknown; risk?: unknown } => {
-          return (
-            !!item
-            && typeof item === 'object'
-            && typeof (item as { id?: unknown }).id === 'string'
-            && typeof (item as { title?: unknown }).title === 'string'
-            && typeof (item as { action?: unknown }).action === 'string'
-          );
-        })
-        .map((item) => ({
-          id: item.id,
-          title: item.title,
-          action: item.action,
-          payload: item.payload && typeof item.payload === 'object' ? (item.payload as Record<string, unknown>) : {},
-          risk: typeof item.risk === 'string' ? item.risk : 'low',
-        }))
+  const usableOptions = Array.isArray(optionsRaw)
+    ? optionsRaw.filter((item): item is { id: string; title: string; action: string; payload?: unknown; risk?: unknown } => {
+        return (
+          !!item
+          && typeof item === 'object'
+          && typeof (item as { id?: unknown }).id === 'string'
+          && typeof (item as { title?: unknown }).title === 'string'
+          && typeof (item as { action?: unknown }).action === 'string'
+        );
+      })
     : [];
+  // Dropped options are not silently forgotten: the remaining choice may
+  // be incomplete, so the panel fail-closes responding.
+  const optionsUnreadable = !Array.isArray(optionsRaw)
+    || usableOptions.length !== optionsRaw.length;
+  const options = usableOptions.map((item) => ({
+    id: item.id,
+    title: item.title,
+    action: item.action,
+    payload: item.payload && typeof item.payload === 'object' ? (item.payload as Record<string, unknown>) : {},
+    risk: (item.risk === 'low' || item.risk === 'medium' || item.risk === 'high'
+      ? item.risk
+      : 'unknown') as DecisionOptionRisk,
+  }));
   const proposedAction =
     candidate.proposed_action && typeof candidate.proposed_action === 'object'
       ? (candidate.proposed_action as Record<string, unknown>)
@@ -911,6 +917,7 @@ export const parseUiDecision = (value: unknown): UiDecision | null => {
     created_at: candidate.created_at,
     updated_at: candidate.updated_at,
     resolved_at: typeof candidate.resolved_at === 'string' ? candidate.resolved_at : null,
+    ...(optionsUnreadable ? { optionsUnreadable: true } : {}),
   };
 };
 
@@ -1006,7 +1013,6 @@ export const parseAutoState = (value: unknown): AutoState | null => {
     run_id?: unknown;
     status?: unknown;
     goal?: unknown;
-    pool_size?: unknown;
     started_at?: unknown;
     updated_at?: unknown;
     planner?: unknown;
@@ -1035,14 +1041,10 @@ export const parseAutoState = (value: unknown): AutoState | null => {
     || status === 'cancelled'
       ? status
       : 'unknown';
-  const poolSize = typeof candidate.pool_size === 'number' && Number.isFinite(candidate.pool_size)
-    ? Math.max(1, Math.floor(candidate.pool_size))
-    : 1;
   return {
     run_id: typeof candidate.run_id === 'string' ? candidate.run_id : '',
     status: knownStatus,
     goal: typeof candidate.goal === 'string' ? candidate.goal : '',
-    pool_size: poolSize,
     started_at: typeof candidate.started_at === 'string' ? candidate.started_at : '',
     updated_at: typeof candidate.updated_at === 'string' ? candidate.updated_at : '',
     planner: candidate.planner && typeof candidate.planner === 'object'
@@ -1131,12 +1133,13 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
     || candidate.status === 'cancelled'
       ? candidate.status
       : 'unknown';
-  const planRevision =
+  const planRevisionKnown =
     typeof candidate.plan_revision === 'number'
     && Number.isFinite(candidate.plan_revision)
-    && candidate.plan_revision > 0
-      ? Math.floor(candidate.plan_revision)
-      : 1;
+    && candidate.plan_revision > 0;
+  const planRevision = planRevisionKnown
+    ? Math.floor(candidate.plan_revision as number)
+    : 1;
   const normalizeStringList = (input: unknown): string[] =>
     Array.isArray(input)
       ? input.filter((item): item is string => typeof item === 'string')
@@ -1170,6 +1173,7 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
     plan_id: typeof candidate.plan_id === 'string' ? candidate.plan_id : '',
     plan_hash: typeof candidate.plan_hash === 'string' ? candidate.plan_hash : '',
     plan_revision: planRevision,
+    plan_revision_known: planRevisionKnown,
     status,
     goal: typeof candidate.goal === 'string' ? candidate.goal : '',
     scope_in: normalizeStringList(candidate.scope_in),

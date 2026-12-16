@@ -255,10 +255,27 @@ host-процессы вне его и этой формулировкой не 
 desktop control/browser и capabilities не заявляются. Привязка
 browser-сессии к Run — seam Execution.
 
+Цель, действия, approval, процессы и финал показаны по существующим
+фактам: Auto run strip в chat lane (цель, статус, шаг/активные
+исполнители только по известным статусам, terminal и error, свежесть
+`updated_at`; пустая цель stated явно), decision panel показывает risk
+вариантов (нечитаемый — `unknown`, не выдуманный low), blocking и
+свежесть, executing-решение остаётся видимым без кнопок, битые или
+отсутствующие options — fail-closed с явным разрывом вместо молча
+суженного выбора; выдуманные факты убраны (клиентский `pool_size`,
+версия плана при нечитаемой ревизии — «Версия неизвестна» и
+approve/execute fail-closed, завершённый tool-блок утверждает только
+трассировку без доказательства активности). Лейблы статуса — русские.
+Недостающие факты не изобретаются на клиенте: worker/process проекция
+Auto (серверные `coders` всегда пусты), локальные Desktop-процессы вне
+bridge scope и effects/verification/outcome — seam
+`docs/refinement/interaction-e06-display-seam.md` (K-7 — Execution).
+
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
-ортогональный target — Execution seam. Также открыто полное отображение цели, действия,
-approval, effects, verification, процессов, STOP и финала;
+ортогональный target — Execution seam. Полное отображение цели, действия,
+approval, effects, verification, процессов, STOP и финала открыто
+в объёме недостающих фактов seam-дока выше;
 состояние bridge и браузера показано в объёме абзаца выше, не как
 готовность control/browser.
 По честному отображению Run остаются effects/verification/outcome (K-7) и

@@ -100,9 +100,10 @@ const getToolSummary = (meta: MessageRuntimeMeta | null): string => {
   }
   const stopCode = meta?.mwvReport?.stop_reason_code;
   if (typeof stopCode === 'string' && stopCode.trim()) {
-    return `Trace captured (${stopCode.trim()})`;
+    return `Трассировка зафиксирована (${stopCode.trim()})`;
   }
-  return 'Tool activity available for this response';
+  // A trace id alone does not prove any tool ran: claim only the trace.
+  return 'Детали трассировки';
 };
 
 const getVerifierSummary = (verifier: Record<string, unknown> | null): string => {

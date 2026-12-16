@@ -1,0 +1,152 @@
+import { cleanup, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { DecisionPanel } from '../components/decision-panel';
+import { PlanPanel } from '../components/plan-panel';
+import { RunStatusStrip } from '../components/run-status-strip';
+import { getDecisionDisplayState } from '../decision-display';
+import { parseAutoState, parsePlanEnvelope, parseUiDecision } from '../session-payload';
+import { buildMessageBlocks } from '../../features/messages/block-factory';
+
+afterEach(cleanup);
+
+const decisionPayload = (overrides: Record<string, unknown> = {}) => ({
+  id: 'd1', kind: 'approval', decision_type: 'tool_approval', status: 'pending',
+  blocking: true, reason: 'risk', summary: 'Записать файл', proposed_action: {},
+  options: [
+    { id: 'once', title: 'Разрешить один раз', action: 'approve_once', payload: {}, risk: 'high' },
+    { id: 'no', title: 'Отклонить', action: 'reject', payload: {} },
+  ],
+  default_option_id: null, context: {},
+  created_at: '2026-01-01T03:00:00', updated_at: '2026-01-01T03:04:05', resolved_at: null,
+  ...overrides,
+});
+
+describe('approval display honesty', () => {
+  it('parses absent or unrecognised option risk as unknown, never invented low', () => {
+    const decision = parseUiDecision(decisionPayload())!;
+    expect(decision.options[0].risk).toBe('high');
+    expect(decision.options[1].risk).toBe('unknown');
+    const weird = parseUiDecision(decisionPayload({
+      options: [{ id: 'x', title: 'X', action: 'confirm', payload: {}, risk: 'critical' }],
+    }))!;
+    expect(weird.options[0].risk).toBe('unknown');
+  });
+
+  it('shows option risk, blocking state and freshness', () => {
+    const decision = parseUiDecision(decisionPayload())!;
+    render(<DecisionPanel decision={decision} busy={false} error={null} onRespond={vi.fn()} />);
+    expect(screen.getByText('(риск высокий)')).toBeTruthy();
+    expect(screen.getByText('(риск неизвестен)')).toBeTruthy();
+    expect(screen.getByText(/Блокирует отправку до ответа/)).toBeTruthy();
+    expect(screen.getByText(/обновлено 03:04:05/)).toBeTruthy();
+  });
+
+  it('fail-closes responding when some options are unreadable', () => {
+    const decision = parseUiDecision(decisionPayload({
+      options: [
+        { id: 'once', title: 'Разрешить', action: 'approve_once', payload: {}, risk: 'low' },
+        { broken: true },
+      ],
+    }))!;
+    expect(decision.optionsUnreadable).toBe(true);
+    render(<DecisionPanel decision={decision} busy={false} error={null} onRespond={vi.fn()} />);
+    expect(screen.getByRole('alert').textContent).toContain('Варианты ответа нечитаемы');
+    expect(screen.queryByRole('button', { name: /Разрешить/ })).toBeNull();
+  });
+
+  it('shows an explicit gap for a pending decision without options', () => {
+    const decision = parseUiDecision(decisionPayload({ options: [] }))!;
+    render(<DecisionPanel decision={decision} busy={false} error={null} onRespond={vi.fn()} />);
+    expect(screen.getByRole('alert').textContent).toContain('Варианты ответа нечитаемы');
+  });
+
+  it('keeps an executing decision visible without answer buttons', () => {
+    const decision = parseUiDecision(decisionPayload({ status: 'executing' }))!;
+    expect(getDecisionDisplayState(decision).shouldRender).toBe(true);
+    expect(getDecisionDisplayState(decision).isExecuting).toBe(true);
+    render(<DecisionPanel decision={decision} busy={false} error={null} onRespond={vi.fn()} />);
+    expect(screen.getByText('Подтверждено, выполняется')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Разрешить один раз/ })).toBeNull();
+  });
+});
+
+describe('goal and version honesty', () => {
+  const planProps = (plan: ReturnType<typeof parsePlanEnvelope>) => ({
+    mode: 'plan' as const, plan, task: null, modeTransitions: null, busy: false,
+    cancelling: false, blocked: false, error: null,
+    onDraft: vi.fn(), onApprove: vi.fn(), onExecute: vi.fn(), onCancel: vi.fn(),
+  });
+
+  it('states a missing plan goal and unknown revision, blocking approve', () => {
+    const plan = parsePlanEnvelope({
+      plan_id: 'P', plan_hash: 'H', status: 'draft', goal: '',
+      scope_in: [], scope_out: [], assumptions: [], inputs_needed: [], audit_log: [],
+      steps: [], exit_criteria: [], created_at: '', updated_at: '',
+    })!;
+    expect(plan.plan_revision_known).toBe(false);
+    render(<PlanPanel {...planProps(plan)} />);
+    expect(screen.getByText('Цель плана сервером не указана.')).toBeTruthy();
+    expect(screen.getByText(/Версия неизвестна/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Согласовать план' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('does not invent a worker pool size for an auto run', () => {
+    const auto = parseAutoState({
+      run_id: 'r', status: 'coding', goal: 'Цель', started_at: '', updated_at: '',
+      planner: {}, plan: null, coders: [], merge: {}, verifier: null, approval: null, error: null,
+    })!;
+    expect(auto).not.toHaveProperty('pool_size');
+  });
+});
+
+describe('chat run status strip', () => {
+  const auto = (overrides: Record<string, unknown> = {}) => parseAutoState({
+    run_id: 'r', status: 'coding', goal: 'Починить авторизацию',
+    started_at: '2026-01-01T03:00:00', updated_at: '2026-01-01T03:04:05',
+    planner: {}, plan: null,
+    coders: [{ status: 'running' }, { status: 'failed' }],
+    merge: {}, verifier: null, approval: null, error: null, ...overrides,
+  });
+
+  it('shows goal, status, active workers and freshness in chat', () => {
+    render(<RunStatusStrip mode="auto" activePlan={null} activeTask={null}
+      autoState={auto()} decision={null} />);
+    expect(screen.getByText('Починить авторизацию')).toBeTruthy();
+    expect(screen.getByText('Выполняется')).toBeTruthy();
+    expect(screen.getByText(/Активных исполнителей: 1/)).toBeTruthy();
+    expect(screen.getByText(/обновлено 03:04:05/)).toBeTruthy();
+  });
+
+  it('states a missing goal and shows terminal failure with its error', () => {
+    render(<RunStatusStrip mode="auto" activePlan={null} activeTask={null}
+      autoState={auto({ status: 'failed_internal', goal: '', error: 'Сбой исполнителя' })}
+      decision={null} />);
+    expect(screen.getByText('Цель работы сервером не указана.')).toBeTruthy();
+    expect(screen.getByText('Ошибка')).toBeTruthy();
+    expect(screen.getByText(/Сбой исполнителя/)).toBeTruthy();
+  });
+
+  it('renders unknown run status explicitly', () => {
+    render(<RunStatusStrip mode="auto" activePlan={null} activeTask={null}
+      autoState={auto({ status: 'teleporting' })} decision={null} />);
+    expect(screen.getByText('Статус неизвестен')).toBeTruthy();
+  });
+});
+
+describe('final tool summary honesty', () => {
+  it('does not claim tool activity from a trace id alone', () => {
+    const blocks = buildMessageBlocks('chat', {
+      kind: 'message',
+      message: {
+        id: 'm1', messageId: 'm1', role: 'assistant', content: 'Готово',
+        runtimeMeta: {
+          messageId: 'm1', lane: 'chat', traceId: 'trace-1', isFinal: true, mwvReport: null,
+        },
+      },
+      meta: null,
+    });
+    const tool = blocks.find((block) => block.kind === 'tool');
+    expect(tool?.kind === 'tool' ? tool.summary : null).toBe('Детали трассировки');
+  });
+});
