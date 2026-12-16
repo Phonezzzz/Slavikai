@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -37,7 +39,7 @@ from host_bridge.confinement import (
     parse_confinement_env,
 )
 from host_bridge.daemon import BridgeConfigError, HostBridgeDaemon
-from host_bridge.fs import HostFsService, Root, RootsRegistry, load_registry
+from host_bridge.fs import CONFIG_ENV_VAR, HostFsService, Root, RootsRegistry, load_registry
 from host_bridge.process import HostProcessService
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -742,3 +744,177 @@ def test_real_landlock_worker_confinement_subprocess(tmp_path: Path) -> None:
     assert results["fs_patch_mode"] == "0o755"
     assert results["fs_delete_trash"] == "new.txt"
     assert results["trash_has_file"] is True
+
+
+# --- end-to-end: real daemon process under confinement ------------------
+#
+# DOT obligation (2026-12-16): the unit tests above substitute
+# ConfinementState for the kernel restrict and the subprocess script
+# restricts without the daemon. These tests close the gap through the
+# stock entry point (``python -m host_bridge``) on isolated
+# HOME/XDG_RUNTIME_DIR/config/roots: the serving process itself is
+# Landlock/seccomp confined, allowed fs operations work through the
+# socket, and a confined start with spawn surfaces configured refuses
+# before serving. Offline only; never the owner's live session.
+
+
+def _daemon_e2e_env(
+    tmp_path: Path, config_extra: dict[str, object] | None = None
+) -> tuple[dict[str, str], Path, Path, Path]:
+    home = tmp_path / "home"
+    rw_root = home / "Project" / "ws"
+    ro_root = home / "Documents" / "docs"
+    for path in (rw_root, ro_root):
+        path.mkdir(parents=True, exist_ok=True)
+    (rw_root / "hello.txt").write_text("hello\n", encoding="utf-8")
+    (ro_root / "note.txt").write_text("note\n", encoding="utf-8")
+    config = home / ".config" / "slavikai" / "host-bridge.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {
+        "roots": [
+            {"id": "ws", "path": str(rw_root), "mode": "rw"},
+            {"id": "docs", "path": str(ro_root), "mode": "ro"},
+        ]
+    }
+    if config_extra:
+        payload.update(config_extra)
+    config.write_text(json.dumps(payload), encoding="utf-8")
+    runtime_dir = tmp_path / "run"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    # The startup orphan sweep shells out to ``systemctl --user``,
+    # which derives the user bus from XDG_RUNTIME_DIR. Mirror the
+    # established test isolation: link the real bus/systemd entries
+    # into the isolated runtime dir when they exist (the sweep only
+    # ever touches scopes of this daemon's own socket-dir namespace).
+    real_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if real_runtime:
+        for name in ("bus", "systemd"):
+            source = Path(real_runtime) / name
+            if source.exists() or source.is_symlink():
+                (runtime_dir / name).symlink_to(source)
+    socket_path = runtime_dir / "slavikai" / "host-bridge.sock"
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("SLAVIK_HOST_BRIDGE_")
+    }
+    env.update(
+        {
+            "HOME": str(home),
+            "XDG_RUNTIME_DIR": str(runtime_dir),
+            "PYTHONPATH": str(_REPO_ROOT),
+            CONFIG_ENV_VAR: str(config),
+            CONFINEMENT_ENV_VAR: "enforced",
+        }
+    )
+    return env, socket_path, home, rw_root
+
+
+@pytest.mark.skipif(landlock_abi() is None, reason="Landlock unavailable on this host")
+def test_daemon_e2e_confined_stock_start_serves_fs(tmp_path: Path) -> None:
+    env, socket_path, home, rw_root = _daemon_e2e_env(tmp_path)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "host_bridge"],
+        env=env,
+        cwd=_REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 30.0
+        capabilities: dict[str, object] | None = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            if socket_path.exists():
+                try:
+                    capabilities = client.call(socket_path, "bridge.capabilities", timeout=2.0)
+                    break
+                except client.BridgeClientError:
+                    pass
+            time.sleep(0.1)
+        assert capabilities is not None, (
+            f"daemon did not serve; exit={proc.poll()} "
+            f"stderr={proc.stderr.read() if proc.poll() is not None else ''}"
+        )
+        # The stock process restricted itself before serving.
+        assert capabilities["confinement"] == "enforced"
+
+        read = client.call(
+            socket_path,
+            "host.fs.read",
+            params={"root_id": "ws", "path": "hello.txt"},
+        )
+        assert read["content"] == "hello\n"
+
+        written = client.call(
+            socket_path,
+            "host.fs.write",
+            params={
+                "root_id": "ws",
+                "path": "created.txt",
+                "content": "created under confinement",
+                "commit": True,
+            },
+        )
+        assert written["committed"] is True
+        assert (rw_root / "created.txt").read_text(encoding="utf-8") == (
+            "created under confinement"
+        )
+
+        # Read-only root stays read-only through the confined daemon.
+        with pytest.raises(client.BridgeClientError) as ro_error:
+            client.call(
+                socket_path,
+                "host.fs.write",
+                params={
+                    "root_id": "docs",
+                    "path": "nope.txt",
+                    "content": "x",
+                    "commit": True,
+                },
+            )
+        assert ro_error.value.code == "root_read_only"
+
+        deleted = client.call(
+            socket_path,
+            "host.fs.delete",
+            params={"root_id": "ws", "path": "created.txt"},
+        )
+        assert deleted["trash_name"] == "created.txt"
+        assert not (rw_root / "created.txt").exists()
+        assert (home / ".local/share/Trash/files/created.txt").is_file()
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10.0)
+    assert proc.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "config_extra",
+    [
+        {"process_profiles": [{"id": "p"}]},
+        {"desktop": {"binary": "/bin/true"}},
+    ],
+    ids=["process_profiles", "desktop"],
+)
+def test_daemon_e2e_confined_start_refuses_spawn_surfaces(
+    tmp_path: Path, config_extra: dict[str, object]
+) -> None:
+    env, socket_path, _home, _rw_root = _daemon_e2e_env(tmp_path, config_extra)
+    completed = subprocess.run(
+        [sys.executable, "-m", "host_bridge"],
+        env=env,
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    # Refusal happens before serving: typed exit, no socket listener.
+    assert completed.returncode == 2
+    assert "worker confinement" in completed.stderr
+    assert not socket_path.exists()
