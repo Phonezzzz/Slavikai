@@ -614,7 +614,7 @@ class BrokerServer:
     def _open_verified_binary(config: DesktopConfig) -> int:
         """Open + hash the pinned binary over one fd (fexecve target)."""
         try:
-            fd = os.open(str(config.binary), os.O_RDONLY)
+            fd = os.open(str(config.binary), os.O_RDONLY | os.O_CLOEXEC)
         except OSError as exc:
             raise BrokerError(
                 "desktop_unavailable",
@@ -1127,8 +1127,10 @@ class BrokerServer:
             items = list(self._process_handles.items())
         for handle_id, spawn_handle in items:
             popen = spawn_handle.popen
-            if popen is not None:
-                popen.poll()
+            if popen is not None and popen.poll() is None:
+                # Leader alive => scope active; skip the systemctl
+                # subprocess/IPC for every live process on each reap.
+                continue
             load_state, active_state = self._unit_states(spawn_handle.unit_name)
             if load_state == "not-found" or active_state == "inactive":
                 if popen is not None and popen.poll() is None:
