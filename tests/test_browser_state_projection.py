@@ -9,8 +9,10 @@ creates no session, takes no lease and launches no backend.
 from __future__ import annotations
 
 import gc
+import threading
 import uuid
 
+from core.browser_lease import BrowserProfileBusyError
 from core.browser_service import (
     LEASE_HELD_BY_SESSION,
     LEASE_NOT_HELD,
@@ -248,3 +250,75 @@ def test_retired_service_leaves_registry_without_breaking_snapshot() -> None:
     snapshot = browser_state_snapshot(owner)
     assert snapshot.session == SESSION_ABSENT
     assert snapshot.lease == LEASE_NOT_HELD
+
+
+def test_concurrent_handle_creates_one_session_and_closes_redundant() -> None:
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    barrier = threading.Barrier(2)
+    backends: list[_FakeBackend] = []
+    leases: list[_FakeLease] = []
+    guard = threading.Lock()
+
+    def factory(_profile: BrowserProfile) -> _FakeBackend:
+        backend = _FakeBackend()
+        with guard:
+            backends.append(backend)
+        # Both creators are inside the factory at once: the race the
+        # double-check exists for.
+        barrier.wait(timeout=10)
+        return backend
+
+    def lease_provider(_profile: BrowserProfile) -> _FakeLease:
+        lease = _FakeLease()
+        with guard:
+            leases.append(lease)
+        return lease
+
+    service = BrowserService(factory, lease_provider=lease_provider)  # type: ignore[arg-type]
+    results: list[ToolResult] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(service.handle(profile, _request())))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+
+    assert len(results) == 2
+    assert all(result.ok for result in results)
+    assert len(backends) == 2
+    # Exactly one session survives; the redundant backend was closed
+    # and its lease released instead of leaking.
+    assert service.is_active(profile)
+    assert sum(backend.closed for backend in backends) == 1
+    assert sum(lease.released for lease in leases) == 1
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_PRESENT
+    assert snapshot.lease == LEASE_HELD_BY_SESSION
+
+
+def test_profile_busy_from_racing_creator_uses_installed_session() -> None:
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    state = {"busy": True}
+    service: BrowserService
+
+    def lease_provider(_profile: BrowserProfile) -> _FakeLease:
+        if state["busy"]:
+            state["busy"] = False
+            # A racing creator installs the session in this service,
+            # then our own lease acquisition reports the profile busy
+            # (the winner holds the flock).
+            assert service.handle(profile, _request()).ok
+            raise BrowserProfileBusyError("profile held by racing creator")
+        return _FakeLease()
+
+    service = BrowserService(
+        lambda _profile: _FakeBackend(),
+        lease_provider=lease_provider,  # type: ignore[arg-type]
+    )
+    result = service.handle(profile, _request())
+    assert result.ok
+    assert service.is_active(profile)

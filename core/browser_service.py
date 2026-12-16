@@ -47,6 +47,7 @@ from typing import Protocol
 from urllib.parse import quote, urlsplit
 
 from core.browser_lease import (
+    BrowserProfileBusyError,
     BrowserProfileLease,
     BrowserProfileLeaseError,
     acquire_profile_lease,
@@ -369,15 +370,7 @@ class BrowserService:
         with self._lock:
             session = self._sessions.get(key)
         if session is None:
-            lease = self._acquire_lease(profile)
-            try:
-                backend = self._backend_factory(profile)
-            except BaseException:
-                self._release_lease(lease)
-                raise
-            session = _BrowserSession(backend=backend, lease=lease)
-            with self._lock:
-                self._sessions[key] = session
+            session = self._create_session(key, profile)
         if _operation(request) != "close":
             return session.backend.handle(request)
         # Сессия снимается до закрытия: упавший close не оставляет в map
@@ -394,6 +387,48 @@ class BrowserService:
         else:
             self._strand(key, session.lease)
         return result
+
+    def _create_session(self, key: tuple[str, str], profile: BrowserProfile) -> _BrowserSession:
+        """Create the profile session, safe against a concurrent creator.
+
+        Lease acquisition and backend construction run outside the map
+        lock (backend operations never run under it), so two threads
+        can race here. The loser of the race closes its redundant
+        backend and releases its lease instead of overwriting the
+        winner in the map and leaking a Chromium; a redundant close
+        that fails strands the lease like any unconfirmed close
+        (E02-T04). A ``profile_busy`` from the lease provider while a
+        racing thread just installed the session in this service is
+        not a real busy profile: the installed session is used.
+        """
+        try:
+            lease = self._acquire_lease(profile)
+        except BrowserProfileBusyError:
+            with self._lock:
+                session = self._sessions.get(key)
+            if session is None:
+                raise
+            return session
+        try:
+            backend = self._backend_factory(profile)
+        except BaseException:
+            self._release_lease(lease)
+            raise
+        candidate = _BrowserSession(backend=backend, lease=lease)
+        with self._lock:
+            session = self._sessions.get(key)
+            if session is None:
+                self._sessions[key] = candidate
+                return candidate
+        # Lost the creation race: dispose of the redundant session
+        # outside the lock, never overwrite the winner.
+        try:
+            candidate.backend.close()
+        except BaseException:  # noqa: BLE001 - redundant close is best-effort
+            self._strand(key, candidate.lease)
+        else:
+            self._release_lease(candidate.lease)
+        return session
 
     def close(self, profile: BrowserProfile) -> None:
         key = self._key(profile)
