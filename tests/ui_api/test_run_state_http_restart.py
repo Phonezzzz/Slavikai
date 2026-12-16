@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -1002,6 +1003,78 @@ def test_a_session_grant_renews_the_pause_categories(tmp_path, monkeypatch) -> N
             assert executed == ["pending_network", "pending_install"]
         finally:
             await client.close()
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_a_corrupt_durable_grant_is_a_typed_refusal_not_an_http_500(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """A damaged grant must leave the decision answerable, not fail the request."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+    agent = _RealStreamingAgent(
+        brain=_ApprovalBrain(),
+        memory_companion_db_path=str(tmp_path / "companion.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+
+    def _pending_network(request: object) -> ToolResult:
+        executed.append("pending_network")
+        return ToolResult.success({"output": "ok"})
+
+    agent.tool_registry.register(
+        "pending_network",
+        _pending_network,
+        enabled=True,
+        capability="read",
+        risk_classes=["network"],
+        description="Diagnostic read",
+        parameters_schema={"type": "object"},
+    )
+
+    async def run() -> None:
+        client = await _create_client(agent)  # type: ignore[arg-type]
+        provider: ScopedAgentProvider[object] = ScopedAgentProvider(
+            factory=lambda _scope, _config: agent
+        )
+        client.app["agent_provider"] = provider
+        store = TaskRunStore(tmp_path / "runs.db")
+        client.app["task_run_store"] = store
+        session = (await (await client.get("/ui/api/status")).json())["session_id"]
+        await _select_local_model(client, session)
+        hub = client.app["ui_hub"]
+        await hub.set_session_workflow(session, mode="auto")
+        headers = {"X-Slavik-Session": session, "Idempotency-Key": "corrupt-grant"}
+        sent = await client.post("/ui/api/chat/send", headers=headers, json={"content": "hi"})
+        assert sent.status == 200
+        decision = await hub.get_session_decision(session)
+        run_id = decision["context"]["resume_payload"]["durable_run_id"]
+        scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(
+                "UPDATE run_approval_grants SET expires_at = 'invalid' "
+                "WHERE principal_id = ? AND session_id = ? AND task_run_id = ?",
+                (scope.principal_id, scope.session_id, run_id),
+            )
+        store._mark_unfinished_for_recovery()
+
+        agent.last_approval_request = None
+        agent.last_approval_resume_payload = None
+        agent._pending_chat_approval = None
+        provider._agents.clear()
+        response = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "approve_once"},
+        )
+        payload = await response.json()
+        assert response.status == 409, payload
+        assert payload["error"]["code"] == "approval_continuation_unavailable", payload
+        assert executed == []
+        still_pending = await hub.get_session_decision(session)
+        assert still_pending is not None and still_pending["id"] == decision["id"]
 
     import asyncio
 

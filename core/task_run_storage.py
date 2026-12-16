@@ -213,6 +213,28 @@ class ApprovalGrantRefusedError(RunConflictError):
         self.code = code
 
 
+def _grant_timestamp(value: object, field: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RunStateCorruptError(f"approval_grant.{field}: некорректная временная метка") from exc
+    if parsed.tzinfo is None:
+        raise RunStateCorruptError(f"approval_grant.{field}: нет часового пояса")
+    return parsed
+
+
+def _grant_categories(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (str, bytes, bytearray)):
+        raise RunStateCorruptError("approval_grant.required_categories: ожидался JSON-текст")
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError) as exc:
+        raise RunStateCorruptError("approval_grant.required_categories: некорректный JSON") from exc
+    if not isinstance(decoded, list) or not all(isinstance(item, str) for item in decoded):
+        raise RunStateCorruptError("approval_grant.required_categories: ожидался список строк")
+    return tuple(decoded)
+
+
 class TaskRunStore:
     """Transactional admission/transition authority; runtime adoption is a separate slice."""
 
@@ -1723,6 +1745,12 @@ class TaskRunStore:
                 ).fetchone()
         if row is None:
             return None
+        try:
+            continuation_version = int(row["continuation_version"])
+        except (TypeError, ValueError) as exc:
+            raise RunStateCorruptError(
+                "approval_grant.continuation_version: некорректное значение"
+            ) from exc
         return ApprovalGrant(
             grant_id=row["grant_id"],
             task_run_id=row["task_run_id"],
@@ -1730,9 +1758,9 @@ class TaskRunStore:
             tool=row["tool"],
             subject_digest=row["subject_digest"],
             request_sha256=row["request_sha256"],
-            continuation_version=int(row["continuation_version"]),
+            continuation_version=continuation_version,
             policy_sha256=row["policy_sha256"],
-            required_categories=tuple(json.loads(row["required_categories"])),
+            required_categories=_grant_categories(row["required_categories"]),
             issued_at=row["issued_at"],
             expires_at=row["expires_at"],
             consumed_at=row["consumed_at"],
@@ -1789,12 +1817,18 @@ class TaskRunStore:
             raise ApprovalGrantRefusedError("approval_grant_consumed")
         if row["revoked_at"] is not None:
             raise ApprovalGrantRefusedError("approval_grant_revoked")
-        expires_at = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+        try:
+            expires_at = _grant_timestamp(row["expires_at"], "expires_at")
+            stored_categories = _grant_categories(row["required_categories"])
+            stored_version = int(row["continuation_version"])
+        except RunStateCorruptError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise RunStateCorruptError("approval_grant: повреждённая запись") from exc
         if now >= expires_at:
             raise ApprovalGrantRefusedError("approval_grant_expired")
-        stored_categories = tuple(json.loads(row["required_categories"]))
         if (
-            int(row["continuation_version"]) != expectation.continuation_version
+            stored_version != expectation.continuation_version
             or row["call_id"] != expectation.call_id
             or row["tool"] != expectation.tool
             or row["subject_digest"] != expectation.subject_digest

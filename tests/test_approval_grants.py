@@ -348,3 +348,29 @@ def test_a_new_pause_revokes_the_old_grant_without_a_second_effect(
         approval=_grant_expectation(new),
     )
     assert executed == []
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("expires_at", "invalid"), ("required_categories", "not-json")],
+)
+def test_a_corrupt_grant_is_a_typed_refusal_without_an_effect(
+    tmp_path: Path, column: str, value: str
+) -> None:
+    agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            f"UPDATE run_approval_grants SET {column} = ? "
+            "WHERE principal_id = ? AND session_id = ? AND task_run_id = ?",
+            (value, scope.principal_id, scope.session_id, run_id),
+        )
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    before = (_version(store, scope, run_id), _records(store))
+    store._mark_unfinished_for_recovery()
+
+    with pytest.raises(ChatApprovalUnavailable, match="approval_continuation_unavailable"):
+        agent.resume_restarted_auto_run(run_id, store=store)
+    assert (_version(store, scope, run_id), _records(store)) == before
+    assert executed == []

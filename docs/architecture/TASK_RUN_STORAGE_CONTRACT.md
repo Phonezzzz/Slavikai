@@ -146,7 +146,7 @@ Accepted goal может содержать sensitive data, поэтому DB п
 E05-T06: pause writer пишет continuation, pending approval и строку `run_approval_grants`
 одной транзакцией. Если запись grant не проходит, не остаётся ни возобновляемой паузы,
 ни pending approval. Без grant (нет policy или точного субъекта) continuation пишется
-без replayable `paused_call`, то есть пауза честно невозобновляема. Resume читает grant только из этой таблицы (не из процесса-broker)
+без replayable `paused_call`, то есть пауза честно невозобновляема. Повреждённые поля grant (время, категории, версия) дают типизированный `RunStateCorruptError`, а не HTTP 500. Resume читает grant только из этой таблицы (не из процесса-broker)
 и атомарно погашает его в транзакции claim/`RECOVERY_REQUIRED → RUNNING`: при истечении,
 revocation, повторном использовании или расхождении версии/субъекта/policy/категорий
 запись не меняется и typed `ApprovalGrantRefusedError` возвращается до эффекта. Новая
