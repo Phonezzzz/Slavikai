@@ -20,6 +20,7 @@ export function useTraceDetails(open: boolean, traceId: string | null) {
       },
       () => {
         if (!controller.signal.aborted) {
+          controller.abort();
           setResult({ id, diagnostics: null, error: 'Details unavailable. Reopen to retry.' });
         }
       },

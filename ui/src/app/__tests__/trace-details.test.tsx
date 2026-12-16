@@ -57,3 +57,18 @@ it('shows actual activity without offering a broken details button', () => {
   expect(screen.queryByRole('button')).toBeNull();
   expect(request).not.toHaveBeenCalled();
 });
+
+it.each([0, 1])('cancels the sibling when request %i fails', async failed => {
+  const signals: AbortSignal[] = [];
+  vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => {
+    signals.push(init.signal!);
+    return signals.length - 1 === failed
+      ? Promise.reject(new Error('private'))
+      : new Promise<Response>(() => {});
+  }));
+  render(<ToolBlock {...props} report={null} />);
+  await screen.findByText(/Details unavailable/);
+  expect(signals).toHaveLength(2);
+  expect(signals[1 - failed].aborted).toBe(true);
+  expect(screen.queryByText(/private/)).toBeNull();
+});
