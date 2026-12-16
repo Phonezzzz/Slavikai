@@ -128,6 +128,16 @@ class _CulChild:
             return "".join(self.stderr_tail)[-_STDERR_TAIL_CHARS:]
 
 
+class _ConnectionState:
+    """Accepted-request accounting for the reconciliation barrier."""
+
+    __slots__ = ("inflight", "closed")
+
+    def __init__(self) -> None:
+        self.inflight = 0
+        self.closed = False
+
+
 class BrokerServer:
     """Closed-protocol broker: dispatch + handle ownership."""
 
@@ -168,7 +178,7 @@ class BrokerServer:
         # threads have settled, so the snapshot cannot miss a target
         # that registers a moment later.
         self._conn_cond = threading.Condition()
-        self._connections: dict[int, dict[str, object]] = {}
+        self._connections: dict[int, _ConnectionState] = {}
         self._next_conn_id = 0
         self._a11y_bus_address: str | None = None
         self._a11y_bus_address_at: float = 0.0
@@ -416,7 +426,7 @@ class BrokerServer:
         with self._conn_cond:
             self._next_conn_id += 1
             conn_id = self._next_conn_id
-            self._connections[conn_id] = {"inflight": 0, "closed": False}
+            self._connections[conn_id] = _ConnectionState()
         reader = None
         try:
             cred = read_peer_cred(conn)
@@ -441,7 +451,7 @@ class BrokerServer:
                 # barrier must see accepted-but-unregistered spawns.
                 with self._conn_cond:
                     state = self._connections[conn_id]
-                    state["inflight"] = int(state["inflight"]) + 1  # type: ignore[arg-type]
+                    state.inflight += 1
                 thread = threading.Thread(
                     target=self._serve_frame, args=(conn_id, line, respond), daemon=True
                 )
@@ -450,7 +460,7 @@ class BrokerServer:
             pass
         finally:
             with self._conn_cond:
-                self._connections[conn_id]["closed"] = True
+                self._connections[conn_id].closed = True
                 self._conn_cond.notify_all()
             if reader is not None:
                 try:
@@ -468,7 +478,7 @@ class BrokerServer:
         finally:
             with self._conn_cond:
                 state = self._connections[conn_id]
-                state["inflight"] = int(state["inflight"]) - 1  # type: ignore[arg-type]
+                state.inflight -= 1
                 self._conn_cond.notify_all()
 
     def _serve_frame_inner(self, conn_id: int, line: bytes, respond: Any) -> None:
@@ -539,7 +549,7 @@ class BrokerServer:
                 pending = [
                     state
                     for other_id, state in self._connections.items()
-                    if other_id != conn_id and (not state["closed"] or int(state["inflight"]) > 0)  # type: ignore[arg-type]
+                    if other_id != conn_id and (not state.closed or state.inflight > 0)
                 ]
                 if not pending:
                     return
