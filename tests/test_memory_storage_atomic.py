@@ -216,7 +216,7 @@ def test_wal_fails_before_mutation_without_changing_journal_mode(tmp_path):
     assert vectors.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
-def test_concurrent_claim_batches_do_not_lose_support(tmp_path):
+def test_concurrent_identical_claim_batches_count_once(tmp_path):
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -247,8 +247,10 @@ def test_concurrent_claim_batches_do_not_lose_support(tmp_path):
     with ThreadPoolExecutor() as pool:
         futures = [pool.submit(save, s) for s in (store, second)]
         revisions = {f.result(timeout=5).revision for f in futures}
-    assert len(revisions) == 2
-    assert store.get_by_stable_key(atom.stable_key).support_count == 3
+    # Идентичный claim конкурентно (Slice 34): считается один раз,
+    # второй writer видит ту же ревизию, support не задваивается.
+    assert len(revisions) == 1
+    assert store.get_by_stable_key(atom.stable_key).support_count == 2
 
 
 def test_canonical_failure_preserves_previous_vector_and_revision(tmp_path):

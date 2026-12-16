@@ -99,8 +99,10 @@ def test_sources_aggregate_by_relation_with_monotonic_times(tmp_path: Path) -> N
     sources = store.list_atom_sources("preference:response_length")
     by_relation = {source.relation: source for source in sources}
     assert set(by_relation) == {"support", "contradict", "type_conflict"}
-    assert by_relation["support"].claim_count == 2
-    assert by_relation["support"].first_claim_at == "2026-12-01T00:00:00+00:00"
+    # Повтор того же claim тем же источником идемпотентен (Slice 34):
+    # claim_count и времена не двигаются без новых сведений.
+    assert by_relation["support"].claim_count == 1
+    assert by_relation["support"].first_claim_at == "2026-12-02T00:00:00+00:00"
     assert by_relation["support"].last_claim_at == "2026-12-02T00:00:00+00:00"
 
     capsule = _capsule(store, include_conflicts=True)
@@ -301,3 +303,27 @@ def test_legacy_source_table_without_claim_type_in_pk_is_migrated(
         )
     ]
     assert pk == ["stable_key", "source_kind", "source_id", "claim_type", "relation"]
+
+
+def test_legacy_source_table_gains_value_fingerprint(tmp_path: Path) -> None:
+    db_path = tmp_path / "atoms.db"
+    store = CanonicalAtomStore(str(db_path))
+    aggregator = CanonicalAggregator(store)
+    aggregator.upsert_claim(_claim())
+    store.close()
+    # Откатить схему к legacy: без value_fingerprint.
+    conn = sqlite3.connect(db_path)
+    conn.execute("ALTER TABLE atom_claim_source DROP COLUMN value_fingerprint")
+    conn.commit()
+    conn.close()
+
+    reopened = CanonicalAtomStore(str(db_path))
+    sources = reopened.list_atom_sources("preference:response_length")
+    assert len(sources) == 1
+    # Legacy-строка без fingerprint: повтор посчитается один раз,
+    # следующий уже идемпотентен.
+    agg = CanonicalAggregator(reopened)
+    agg.upsert_claim(_claim())
+    atom = agg.upsert_claim(_claim())
+    assert atom.support_count == 2
+    assert reopened.list_atom_sources("preference:response_length")[0].claim_count == 2

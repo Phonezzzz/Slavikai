@@ -4,7 +4,11 @@ import json
 import uuid
 from datetime import datetime
 
-from memory.canonical_atom_store import CanonicalAtomStore, ClaimSourceRelation
+from memory.canonical_atom_store import (
+    CanonicalAtomStore,
+    ClaimSourceRelation,
+    claim_value_fingerprint,
+)
 from shared.canonical_atom_models import AtomStatus, CanonicalAtom, Claim, utc_now_iso
 from shared.models import JSONValue
 
@@ -22,13 +26,46 @@ class CanonicalAggregator:
             unchanged: dict[str, CanonicalAtom] = {}
             order: list[str] = []
             sources: list[tuple[Claim, ClaimSourceRelation]] = []
+            seen_identities: set[tuple[str, str, str, str, str]] = set()
             for claim in claims:
-                if claim.stable_key in unchanged:
+                # Идентичность claim: ключ+тип+значение+источник. Повтор
+                # (дубль в батче, retry confirm, двойной клик) — без
+                # новых сведений: support/confidence/revision и
+                # claim_count не растут. Новый источник с тем же
+                # значением — настоящий support и считается.
+                identity = (
+                    claim.stable_key,
+                    claim.claim_type.value,
+                    claim_value_fingerprint(claim.value_json),
+                    claim.source_kind,
+                    claim.source_id,
+                )
+                if identity in seen_identities:
+                    if claim.stable_key not in order:
+                        order.append(claim.stable_key)
                     continue
+                seen_identities.add(identity)
+                # Проверка по состоянию БД независимо от pending: повтор
+                # ранее записанного claim не считается и после нового
+                # claim того же ключа в том же батче.
+                if self._store.has_claim_source(
+                    claim.stable_key,
+                    source_kind=claim.source_kind,
+                    source_id=claim.source_id,
+                    claim_type=claim.claim_type,
+                    value_fingerprint=identity[2],
+                ):
+                    existing_atom = self._store.get_by_stable_key(claim.stable_key)
+                    if existing_atom is not None:
+                        unchanged[claim.stable_key] = existing_atom
+                        if claim.stable_key not in order:
+                            order.append(claim.stable_key)
+                        continue
                 existing = pending.get(claim.stable_key)
                 if existing is None:
                     existing = self._store.get_by_stable_key(claim.stable_key)
-                    order.append(claim.stable_key)
+                    if claim.stable_key not in order:
+                        order.append(claim.stable_key)
                     if existing is not None and existing.status is AtomStatus.DEPRECATED:
                         # No write at all: even a revision bump would
                         # invalidate the atom's vector meta for no change.
@@ -46,7 +83,7 @@ class CanonicalAggregator:
             # может появиться без атома или потеряться при откате.
             for claim, relation in sources:
                 self._store.record_claim_source(claim, relation)
-            return [unchanged.get(key) or written[key] for key in order]
+            return [written.get(key) or unchanged[key] for key in order]
 
     @staticmethod
     def _relation(existing: CanonicalAtom | None, claim: Claim) -> ClaimSourceRelation:

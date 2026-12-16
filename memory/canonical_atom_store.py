@@ -27,6 +27,17 @@ from shared.sqlite import ThreadLocalSQLiteConnection
 ClaimSourceRelation = Literal["support", "contradict", "type_conflict"]
 
 
+def claim_value_fingerprint(value_json: JSONValue) -> str:
+    """Идентичность значения claim для идемпотентности confirm.
+
+    Повтор того же claim тем же источником (retry после unknown,
+    двойной confirm того же preview) не несёт новых сведений и не
+    должен расти support/confidence/revision/claim_count.
+    """
+    canonical = json.dumps(value_json, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class AtomClaimSource:
     """Агрегированный источник claims одного атома (provenance, E07).
@@ -141,6 +152,7 @@ class CanonicalAtomStore:
             "claim_count INTEGER NOT NULL, "
             "first_claim_at TEXT NOT NULL, "
             "last_claim_at TEXT NOT NULL, "
+            "value_fingerprint TEXT NOT NULL DEFAULT '', "
             "PRIMARY KEY (stable_key, source_kind, source_id, claim_type, relation))"
         )
         pk_rows = [
@@ -153,12 +165,35 @@ class CanonicalAtomStore:
         if pk_columns and pk_columns != expected:
             self.conn.execute("ALTER TABLE atom_claim_source RENAME TO atom_claim_source_legacy_pk")
             self.conn.execute(ddl.format(name="atom_claim_source"))
+            legacy_columns = {
+                str(row["name"])
+                for row in self.conn.execute("PRAGMA table_info(atom_claim_source_legacy_pk)")
+            }
+            fingerprint_expr = (
+                "value_fingerprint" if "value_fingerprint" in legacy_columns else "''"
+            )
             self.conn.execute(
-                "INSERT INTO atom_claim_source SELECT * FROM atom_claim_source_legacy_pk"
+                "INSERT INTO atom_claim_source (stable_key, source_kind, source_id, "
+                "claim_type, relation, is_explicit, claim_count, first_claim_at, "
+                f"last_claim_at, value_fingerprint) SELECT stable_key, source_kind, "
+                f"source_id, claim_type, relation, is_explicit, claim_count, "
+                f"first_claim_at, last_claim_at, {fingerprint_expr} "
+                "FROM atom_claim_source_legacy_pk"
             )
             self.conn.execute("DROP TABLE atom_claim_source_legacy_pk")
         else:
             self.conn.execute(ddl.format(name="IF NOT EXISTS atom_claim_source"))
+            columns = {
+                str(row["name"])
+                for row in self.conn.execute("PRAGMA table_info(atom_claim_source)")
+            }
+            if "value_fingerprint" not in columns:
+                # Legacy-строки без fingerprint: первый повтор после
+                # апгрейда посчитается один раз, дальше идемпотентно.
+                self.conn.execute(
+                    "ALTER TABLE atom_claim_source "
+                    "ADD COLUMN value_fingerprint TEXT NOT NULL DEFAULT ''"
+                )
 
     def _ensure_pinned_column(self) -> None:
         columns = {
@@ -454,7 +489,7 @@ class CanonicalAtomStore:
             ).fetchone()
             if row is None:
                 self.conn.execute(
-                    "INSERT INTO atom_claim_source VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                    "INSERT INTO atom_claim_source VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
                     (
                         claim.stable_key,
                         claim.source_kind,
@@ -464,6 +499,7 @@ class CanonicalAtomStore:
                         1 if claim.is_explicit else 0,
                         claim.created_at,
                         claim.created_at,
+                        claim_value_fingerprint(claim.value_json),
                     ),
                 )
                 return
@@ -478,13 +514,14 @@ class CanonicalAtomStore:
             self.conn.execute(
                 "UPDATE atom_claim_source SET "
                 "is_explicit = MAX(is_explicit, ?), claim_count = claim_count + 1, "
-                "first_claim_at = ?, last_claim_at = ? "
+                "first_claim_at = ?, last_claim_at = ?, value_fingerprint = ? "
                 "WHERE stable_key = ? AND source_kind = ? AND source_id = ? "
                 "AND claim_type = ? AND relation = ?",
                 (
                     1 if claim.is_explicit else 0,
                     first,
                     last,
+                    claim_value_fingerprint(claim.value_json),
                     claim.stable_key,
                     claim.source_kind,
                     claim.source_id,
@@ -511,18 +548,24 @@ class CanonicalAtomStore:
         source_kind: str,
         source_id: str,
         claim_type: ClaimType,
+        value_fingerprint: str | None = None,
     ) -> bool:
         """Точная проверка provenance без капа списка источников.
 
-        Нужна идемпотентности promotion: повторный confirm того же
-        источника не должен зависеть от того, попал ли он в обрезанный
-        ``list_atom_sources`` при большом числе источников.
+        Нужна идемпотентности promotion и повторного confirm: повтор
+        того же источника не должен зависеть от того, попал ли он в
+        обрезанный ``list_atom_sources`` при большом числе источников.
+        С ``value_fingerprint`` — тот же источник и то же значение.
         """
-        row = self.conn.execute(
+        query = (
             "SELECT 1 FROM atom_claim_source WHERE stable_key = ? "
-            "AND source_kind = ? AND source_id = ? AND claim_type = ? LIMIT 1",
-            (stable_key.strip(), source_kind, source_id, claim_type.value),
-        ).fetchone()
+            "AND source_kind = ? AND source_id = ? AND claim_type = ?"
+        )
+        params: list[object] = [stable_key.strip(), source_kind, source_id, claim_type.value]
+        if value_fingerprint is not None:
+            query += " AND value_fingerprint = ?"
+            params.append(value_fingerprint)
+        row = self.conn.execute(query + " LIMIT 1", tuple(params)).fetchone()
         return row is not None
 
     def sources_for_atoms(
