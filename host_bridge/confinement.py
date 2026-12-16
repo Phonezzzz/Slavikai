@@ -53,7 +53,7 @@ import errno
 import os
 import stat as stat_mod
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -169,10 +169,6 @@ def _proc_grant_paths() -> tuple[Path, ...]:
 _SCMP_ACT_ALLOW: Final[int] = 0x7FFF0000
 _SCMP_ACT_ERRNO: Final[int] = 0x00050000
 
-# CDLL(None) resolves symbols from the already-loaded process image
-# (the interpreter is linked against the system libc), so no
-# glibc-specific soname is hardcoded (musl portability).
-_libc = ctypes.CDLL(None, use_errno=True)
 
 # Typed prototypes for the variadic libc entry points. An untyped
 # syscall call has no argtypes, so ctypes passes Python ints
@@ -180,35 +176,87 @@ _libc = ctypes.CDLL(None, use_errno=True)
 # (undefined behaviour; Gemini review on PR #413). Each signature gets
 # its own CFUNCTYPE cast of the same symbol so argtypes/restype are
 # exact per call site; use_errno keeps ctypes.get_errno() valid.
-_sys_landlock_create_ruleset = ctypes.CFUNCTYPE(
-    ctypes.c_long,
-    ctypes.c_long,
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    ctypes.c_uint32,
-    use_errno=True,
-)(("syscall", _libc))
-_sys_landlock_add_rule = ctypes.CFUNCTYPE(
-    ctypes.c_long,
-    ctypes.c_long,
-    ctypes.c_int,
-    ctypes.c_uint32,
-    ctypes.c_void_p,
-    ctypes.c_uint32,
-    use_errno=True,
-)(("syscall", _libc))
-_sys_landlock_restrict_self = ctypes.CFUNCTYPE(
-    ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_uint32, use_errno=True
-)(("syscall", _libc))
-_prctl = ctypes.CFUNCTYPE(
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_ulong,
-    ctypes.c_ulong,
-    ctypes.c_ulong,
-    ctypes.c_ulong,
-    use_errno=True,
-)(("prctl", _libc))
+def _libc_candidates() -> list[ctypes.CDLL]:
+    """Libc handles to resolve prototypes from, best first.
+
+    ``CDLL(None)`` resolves symbols from the already-loaded process
+    image (no glibc soname hardcoded, musl-friendly); some Python
+    builds do not export them dynamically, so ``find_library("c")``
+    is the fallback. On non-Linux platforms the Linux-specific
+    symbols (prctl/unshare) are absent entirely: prototype
+    resolution then yields ``None`` and callers fail closed
+    (``landlock_abi() is None``) instead of the module failing to
+    import (Gemini review, PR #413).
+    """
+    candidates: list[ctypes.CDLL] = []
+    try:
+        candidates.append(ctypes.CDLL(None, use_errno=True))
+    except OSError:
+        pass
+    try:
+        name = ctypes.util.find_library("c")
+    except OSError:
+        name = None
+    if name:
+        try:
+            candidates.append(ctypes.CDLL(name, use_errno=True))
+        except OSError:
+            pass
+    return candidates
+
+
+def _typed(
+    libc: ctypes.CDLL, symbol: str, restype: object, *argtypes: object
+) -> Callable[..., int]:
+    prototype = ctypes.CFUNCTYPE(restype, *argtypes, use_errno=True)  # type: ignore[arg-type]
+    return prototype((symbol, libc))
+
+
+def _resolve_prototypes() -> tuple[Callable[..., int] | None, ...]:
+    for libc in _libc_candidates():
+        try:
+            return (
+                _typed(
+                    libc,
+                    "syscall",
+                    ctypes.c_long,
+                    ctypes.c_long,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_uint32,
+                ),
+                _typed(
+                    libc,
+                    "syscall",
+                    ctypes.c_long,
+                    ctypes.c_long,
+                    ctypes.c_int,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                ),
+                _typed(
+                    libc, "syscall", ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_uint32
+                ),
+                _typed(
+                    libc,
+                    "prctl",
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                ),
+            )
+        except AttributeError:
+            continue
+    return (None,) * 4
+
+
+(_sys_landlock_create_ruleset, _sys_landlock_add_rule, _sys_landlock_restrict_self, _prctl) = (
+    _resolve_prototypes()
+)
 
 
 class ConfinementError(BridgeConfigError):
@@ -305,6 +353,8 @@ def build_grant_matrix(
 
 def landlock_abi() -> int | None:
     """Query the Landlock ABI version; ``None`` when unsupported."""
+    if _sys_landlock_create_ruleset is None:
+        return None
     result = _sys_landlock_create_ruleset(
         _SYS_landlock_create_ruleset, None, 0, _LANDLOCK_CREATE_RULESET_VERSION
     )
@@ -460,6 +510,13 @@ def _open_grant_fd(grant: Grant) -> int:
 
 
 def _apply_landlock(grants: tuple[Grant, ...], abi: int) -> None:
+    if (
+        _sys_landlock_create_ruleset is None
+        or _sys_landlock_add_rule is None
+        or _sys_landlock_restrict_self is None
+        or _prctl is None
+    ):
+        raise ConfinementError("Landlock libc prototypes unavailable on this platform")
     attr = _RulesetAttr()
     attr.handled_access_fs = _handled_access_fs(abi)
     attr.handled_access_net = 0

@@ -306,9 +306,17 @@ def _ensure_private_trash_dir(path: Path) -> None:
         # seccomp bans path-based metadata syscalls; an fd can only
         # name what Landlock already let it open), and no symlink
         # race between the lstat above and the chmod.
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            fst = os.fstat(fd)
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            # TOCTOU replacement (symlink swap -> ELOOP) or a vanished
+            # directory: typed refusal, never a raw OSError.
+            raise FsError("trash_unavailable", "trash directory cannot be opened safely") from exc
+        try:
+            try:
+                fst = os.fstat(fd)
+            except OSError as exc:
+                raise FsError("trash_unavailable", "trash directory cannot be verified") from exc
             if not stat_mod.S_ISDIR(fst.st_mode) or fst.st_uid != os.getuid():
                 raise FsError("trash_unavailable", "trash directory is not owned by the user")
             try:

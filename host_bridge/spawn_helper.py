@@ -65,6 +65,7 @@ import signal
 import struct
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 # The helper is launched as ``python -m host_bridge.spawn_helper`` from
@@ -270,10 +271,6 @@ _READ_CHUNK = 64 * 1024
 _HANDSHAKE_TIMEOUT_S = 10.0
 _SPAWN_FAILED_EXIT = 127
 
-# CDLL(None) resolves symbols from the already-loaded process image
-# (the interpreter is linked against the system libc), so no
-# glibc-specific soname is hardcoded (musl portability).
-_libc = ctypes.CDLL(None, use_errno=True)
 
 # Typed prototypes for the variadic libc entry points. An untyped
 # syscall call has no argtypes, so ctypes passes Python ints
@@ -281,38 +278,92 @@ _libc = ctypes.CDLL(None, use_errno=True)
 # (undefined behaviour; Gemini review on PR #413). Each signature gets
 # its own CFUNCTYPE cast of the same symbol so argtypes/restype are
 # exact per call site; use_errno keeps ctypes.get_errno() valid.
-_sys_landlock_create_ruleset = ctypes.CFUNCTYPE(
-    ctypes.c_long,
-    ctypes.c_long,
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    ctypes.c_uint32,
-    use_errno=True,
-)(("syscall", _libc))
-_sys_landlock_add_rule = ctypes.CFUNCTYPE(
-    ctypes.c_long,
-    ctypes.c_long,
-    ctypes.c_int,
-    ctypes.c_uint32,
-    ctypes.c_void_p,
-    ctypes.c_uint32,
-    use_errno=True,
-)(("syscall", _libc))
-_sys_landlock_restrict_self = ctypes.CFUNCTYPE(
-    ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_uint32, use_errno=True
-)(("syscall", _libc))
-_prctl = ctypes.CFUNCTYPE(
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_ulong,
-    ctypes.c_ulong,
-    ctypes.c_ulong,
-    ctypes.c_ulong,
-    use_errno=True,
-)(("prctl", _libc))
-# unshare flags are unsigned (CLONE_NEWUSER|NEWNET|NEWIPC = 0x58000000
-# does not fit a signed c_int).
-_unshare = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint, use_errno=True)(("unshare", _libc))
+def _libc_candidates() -> list[ctypes.CDLL]:
+    """Libc handles to resolve prototypes from, best first.
+
+    ``CDLL(None)`` resolves symbols from the already-loaded process
+    image (no glibc soname hardcoded, musl-friendly); some Python
+    builds do not export them dynamically, so ``find_library("c")``
+    is the fallback. On non-Linux platforms the Linux-specific
+    symbols (prctl/unshare) are absent entirely: prototype
+    resolution then yields ``None`` and callers fail closed
+    (``landlock_abi() is None``) instead of the module failing to
+    import (Gemini review, PR #413).
+    """
+    candidates: list[ctypes.CDLL] = []
+    try:
+        candidates.append(ctypes.CDLL(None, use_errno=True))
+    except OSError:
+        pass
+    try:
+        name = ctypes.util.find_library("c")
+    except OSError:
+        name = None
+    if name:
+        try:
+            candidates.append(ctypes.CDLL(name, use_errno=True))
+        except OSError:
+            pass
+    return candidates
+
+
+def _typed(
+    libc: ctypes.CDLL, symbol: str, restype: object, *argtypes: object
+) -> Callable[..., int]:
+    prototype = ctypes.CFUNCTYPE(restype, *argtypes, use_errno=True)  # type: ignore[arg-type]
+    return prototype((symbol, libc))
+
+
+def _resolve_prototypes() -> tuple[Callable[..., int] | None, ...]:
+    for libc in _libc_candidates():
+        try:
+            return (
+                _typed(
+                    libc,
+                    "syscall",
+                    ctypes.c_long,
+                    ctypes.c_long,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_uint32,
+                ),
+                _typed(
+                    libc,
+                    "syscall",
+                    ctypes.c_long,
+                    ctypes.c_long,
+                    ctypes.c_int,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                ),
+                _typed(
+                    libc, "syscall", ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_uint32
+                ),
+                _typed(
+                    libc,
+                    "prctl",
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                ),
+                _typed(libc, "unshare", ctypes.c_int, ctypes.c_uint),
+            )
+        except AttributeError:
+            continue
+    return (None,) * 5
+
+
+(
+    _sys_landlock_create_ruleset,
+    _sys_landlock_add_rule,
+    _sys_landlock_restrict_self,
+    _prctl,
+    _unshare,
+) = _resolve_prototypes()
 
 
 class _RulesetAttr(ctypes.Structure):
@@ -332,6 +383,8 @@ class _PathBeneathAttr(ctypes.Structure):
 
 def landlock_abi() -> int | None:
     """Query the Landlock ABI version; ``None`` when unsupported."""
+    if _sys_landlock_create_ruleset is None:
+        return None
     result = _sys_landlock_create_ruleset(
         _SYS_landlock_create_ruleset, None, 0, _LANDLOCK_CREATE_RULESET_VERSION
     )
@@ -501,6 +554,12 @@ def _open_grant_fd(path: Path) -> int:
 
 
 def _apply_landlock(grants: list[dict[str, object]]) -> tuple[int, str]:
+    if (
+        _sys_landlock_create_ruleset is None
+        or _sys_landlock_add_rule is None
+        or _sys_landlock_restrict_self is None
+    ):
+        return errno.ENOSYS, "landlock_unavailable"
     """Install the Landlock FS ruleset.
 
     Every grant is bound to a safely opened descriptor: the path is
@@ -655,7 +714,7 @@ def _child_main(spec: dict[str, object], pipes: dict[str, int]) -> None:
         # still create its own segments, which die with the
         # namespace. Verified unprivileged on this host: one
         # unshare(NEWUSER|NEWNET|NEWIPC) call creates all three.
-        if _unshare(_CLONE_NEWUSER | _CLONE_NEWNET | _CLONE_NEWIPC) != 0:
+        if _unshare is None or _unshare(_CLONE_NEWUSER | _CLONE_NEWNET | _CLONE_NEWIPC) != 0:
             _write_errno(exec_w, ctypes.get_errno(), "unshare")
             os._exit(_SPAWN_FAILED_EXIT)
         os.write(ready_w, b"R")
@@ -681,7 +740,7 @@ def _child_main(spec: dict[str, object], pipes: dict[str, int]) -> None:
         except OSError as exc:
             _write_errno(exec_w, exc.errno or errno.EIO, "chdir")
             os._exit(_SPAWN_FAILED_EXIT)
-        if _prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        if _prctl is None or _prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             _write_errno(exec_w, ctypes.get_errno(), "no_new_privs")
             os._exit(_SPAWN_FAILED_EXIT)
         grants = spec.get("grants")
@@ -695,8 +754,9 @@ def _child_main(spec: dict[str, object], pipes: dict[str, int]) -> None:
         if _load_seccomp() is None:
             _write_errno(exec_w, errno.ENOSYS, "seccomp")
             os._exit(_SPAWN_FAILED_EXIT)
-        _prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0)
-        _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if _prctl is not None:
+            _prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0)
+            _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
         try:
             os.setpgid(0, 0)
         except OSError:
