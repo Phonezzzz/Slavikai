@@ -62,7 +62,6 @@ import json
 import os
 import select
 import signal
-import stat
 import struct
 import sys
 import time
@@ -540,18 +539,14 @@ def _open_grant_fd(path: Path) -> int:
             if not last:
                 flags |= os.O_DIRECTORY
             child = os.open(part, flags, dir_fd=fd)
-            child_info = os.fstat(child)
-            if (
-                not last
-                and child_info.st_uid not in (0, os.geteuid())
-                and stat.S_IMODE(child_info.st_mode) & 0o200
-            ):
-                # A foreign-owned writable ancestor can rename or
-                # replace everything below it; only root- or
-                # daemon-owned (or non-writable, e.g. /proc)
-                # ancestors may pin a grant path.
-                os.close(child)
-                raise OSError(errno.EACCES, "grant path ancestor is foreign-owned")
+            # No ancestor-ownership check here: this walk runs inside
+            # the child's user namespace, where outer root-owned
+            # ancestors (/usr, /etc) appear as overflow nobody and
+            # cannot be told apart from genuinely foreign owners.
+            # The daemon-side walks (confinement grant, fs root) run
+            # in the outer namespace and refuse foreign-owned
+            # writable ancestors; here the dev/ino identity check in
+            # _apply_landlock binds the final object.
             try:
                 os.close(fd)
             except OSError:
