@@ -2,7 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-Сверено с `74f1cd06`. Датированные срезы показывают границы доказательства.
+Сверено с `60167051`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -151,7 +151,13 @@ stale/unknown явными фактами, обязательное содерж
 
 **Объём и контракты** (K-9):
 - preserved set — что обязано пережить сжатие (цель, политика, approvals, открытые
-  postconditions, факты пользователя);
+  postconditions, факты пользователя); Slice 27 дал семантический manifest
+  (`llm/preserved_manifest.py`: frozen записи kind/id/content+sha256 digest,
+  дубли запрещены), pipeline принимает manifest и отчитывается
+  `preserved_verification` дословного присутствия каждой записи в итоговых
+  сообщениях (перефразирование/stub не засчитываются, missing — данные).
+  Граница: manifest не approval и не повышает доверие, runtime wiring —
+  transform-seam Execution;
 - версионированный формат сжатой истории;
 - стабильность префикса для cache;
 - учёт `fresh = max(0, input − cacheRead)`;

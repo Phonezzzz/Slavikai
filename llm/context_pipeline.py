@@ -87,6 +87,11 @@ from llm.prefix_stability import (
     PrefixStabilityReport,
     compare_prefixes,
 )
+from llm.preserved_manifest import (
+    PreservedManifest,
+    PreservedVerification,
+    verify_preserved_manifest,
+)
 from llm.prompt_budget import (
     PromptBudgetReport,
     measure_prompt_budget,
@@ -121,6 +126,7 @@ class ContextPipelineResult:
     prefix_snapshot: PrefixSnapshot
     prefix_report: PrefixStabilityReport | None
     over_budget: bool
+    preserved_verification: PreservedVerification | None = None
 
     @property
     def messages(self) -> tuple[LLMMessage, ...]:
@@ -257,6 +263,7 @@ def run_context_pipeline(
     previous_prefix_snapshot: PrefixSnapshot | None = None,
     working_set_budget_chars: int | None = None,
     min_stub_chars: int = DEFAULT_MIN_STUB_CHARS,
+    preserved_manifest: PreservedManifest | None = None,
 ) -> ContextPipelineResult:
     """Прогнать историю через compaction → working set → checkpoint.
 
@@ -345,6 +352,11 @@ def run_context_pipeline(
         if previous_prefix_snapshot is not None
         else None
     )
+    preserved_verification = (
+        verify_preserved_manifest(preserved_manifest, working.messages)
+        if preserved_manifest is not None
+        else None
+    )
     return ContextPipelineResult(
         version=CONTEXT_PIPELINE_VERSION,
         checkpoint=checkpoint,
@@ -356,4 +368,5 @@ def run_context_pipeline(
         prefix_snapshot=snapshot,
         prefix_report=prefix_report,
         over_budget=budget_report.over_budget,
+        preserved_verification=preserved_verification,
     )
