@@ -2447,10 +2447,14 @@ class HostFsService:
                     # if bits were stripped and cannot be restored,
                     # refuse typed instead of silently changing mode.
                     desired_mode = stat_mod.S_IMODE(st.st_mode)
-                    try:
-                        os.fchmod(tfd, desired_mode)
-                    except PermissionError as exc:
-                        if stat_mod.S_IMODE(os.fstat(tfd).st_mode) != desired_mode:
+                    # Only fchmod when the umask actually stripped
+                    # bits: under confinement the call is seccomp-
+                    # denied and would emit a security-audit event
+                    # even when the mode already matches.
+                    if stat_mod.S_IMODE(os.fstat(tfd).st_mode) != desired_mode:
+                        try:
+                            os.fchmod(tfd, desired_mode)
+                        except PermissionError as exc:
                             raise FsError(
                                 "mode_preservation_unavailable",
                                 "original file mode cannot be preserved under worker confinement",

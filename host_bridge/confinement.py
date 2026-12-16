@@ -435,7 +435,26 @@ def _prepare_grant_dirs(registry: RootsRegistry, grants: tuple[Grant, ...]) -> N
                         f"trash directory {path} is not a directory owned by the daemon UID"
                     )
                 if stat_mod.S_IMODE(info.st_mode) & 0o077:
-                    os.chmod(path, 0o700)
+                    # Tighten via a no-follow descriptor, never the
+                    # path: a symlink swapped in after lstat must not
+                    # redirect the chmod (same pattern as fs.py).
+                    try:
+                        fd = os.open(
+                            path,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        )
+                    except OSError as exc:
+                        raise ConfinementError(
+                            f"cannot open trash directory {path} safely: {exc}"
+                        ) from exc
+                    try:
+                        os.fchmod(fd, 0o700)
+                    except OSError as exc:
+                        raise ConfinementError(
+                            f"cannot tighten trash directory {path} permissions: {exc}"
+                        ) from exc
+                    finally:
+                        os.close(fd)
         elif grant.kind == "root":
             root = next((r for r in registry.roots if r.path == grant.path), None)
             if root is not None and root.builtin_workspace:

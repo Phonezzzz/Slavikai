@@ -554,12 +554,6 @@ def _open_grant_fd(path: Path) -> int:
 
 
 def _apply_landlock(grants: list[dict[str, object]]) -> tuple[int, str]:
-    if (
-        _sys_landlock_create_ruleset is None
-        or _sys_landlock_add_rule is None
-        or _sys_landlock_restrict_self is None
-    ):
-        return errno.ENOSYS, "landlock_unavailable"
     """Install the Landlock FS ruleset.
 
     Every grant is bound to a safely opened descriptor: the path is
@@ -572,6 +566,12 @@ def _apply_landlock(grants: list[dict[str, object]]) -> tuple[int, str]:
 
     Returns (0, "") on success, else (errno, failing grant path).
     """
+    if (
+        _sys_landlock_create_ruleset is None
+        or _sys_landlock_add_rule is None
+        or _sys_landlock_restrict_self is None
+    ):
+        return errno.ENOSYS, "landlock_unavailable"
     attr = _RulesetAttr()
     attr.handled_access_fs = (
         _LL_EXECUTE
