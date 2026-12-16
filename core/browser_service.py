@@ -402,12 +402,15 @@ class BrowserService:
             with self._lock:
                 session = self._sessions.pop(key, None)
             if session is None:
-                session = self._create_session(key, profile)
-                # Сессия снимается до закрытия: упавший close не оставляет
-                # в map backend, который следующей операцией поднял бы
-                # второй Chromium.
+                # Temporary session for the close operation: never
+                # published, so a concurrent handle() cannot discover
+                # and use a backend that is already closing
+                # (use-after-close). A session installed by a racing
+                # or re-entrant creator is popped before closing.
+                session = self._create_session(key, profile, publish=False)
                 with self._lock:
-                    self._sessions.pop(key, None)
+                    if self._sessions.get(key) is session:
+                        self._sessions.pop(key, None)
             try:
                 result = session.backend.handle(request)
             except BaseException:
@@ -423,7 +426,9 @@ class BrowserService:
         with self._lock:
             return self._creation_locks.setdefault(key, threading.RLock())
 
-    def _create_session(self, key: tuple[str, str], profile: BrowserProfile) -> _BrowserSession:
+    def _create_session(
+        self, key: tuple[str, str], profile: BrowserProfile, *, publish: bool = True
+    ) -> _BrowserSession:
         """Create the profile session, safe against a concurrent creator.
 
         Lease acquisition and backend construction run outside the map
@@ -435,6 +440,10 @@ class BrowserService:
         (E02-T04). A ``profile_busy`` from the lease provider while a
         racing thread just installed the session in this service is
         not a real busy profile: the installed session is used.
+        ``publish=False`` keeps a temporary session (created only to
+        run a close operation) out of the session map, so concurrent
+        requests can never discover a backend that is already
+        closing.
         """
         try:
             lease = self._acquire_lease(profile)
@@ -453,7 +462,8 @@ class BrowserService:
         with self._lock:
             session = self._sessions.get(key)
             if session is None:
-                self._sessions[key] = candidate
+                if publish:
+                    self._sessions[key] = candidate
                 return candidate
         # Lost the creation race: dispose of the redundant session
         # outside the lock, never overwrite the winner.

@@ -422,3 +422,54 @@ def test_concurrent_close_and_create_serialize_without_profile_busy() -> None:
     assert len(backends) == 2
     assert backends[0].closed
     assert service.is_active(profile)
+
+
+def test_close_operation_temporary_session_is_never_published() -> None:
+    # Close with no live session creates a temporary session only to
+    # run the close operation. It must never appear in the session
+    # map: a concurrent handle() would otherwise discover and use a
+    # backend that is already closing (use-after-close), and the
+    # projection would report a session that is not usable.
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    factory_entered = threading.Event()
+    release_factory = threading.Event()
+    backends: list[_FakeBackend] = []
+
+    def factory(_profile: BrowserProfile) -> _FakeBackend:
+        backend = _FakeBackend()
+        backends.append(backend)
+        if len(backends) == 1:
+            factory_entered.set()
+            assert release_factory.wait(timeout=10)
+        return backend
+
+    service = BrowserService(
+        factory,
+        lease_provider=lambda _profile: _FakeLease(),  # type: ignore[arg-type,return-value]
+    )
+    close_results: list[ToolResult] = []
+    closer = threading.Thread(
+        target=lambda: close_results.append(service.handle(profile, _request("close")))
+    )
+    closer.start()
+    assert factory_entered.wait(timeout=10)
+    # While the temporary session is being constructed for closing,
+    # it is not a live session for anyone.
+    assert service.is_active(profile) is False
+    assert browser_state_snapshot(owner).session == SESSION_ABSENT
+
+    results: list[ToolResult] = []
+    creator = threading.Thread(target=lambda: results.append(service.handle(profile, _request())))
+    creator.start()
+    release_factory.set()
+    closer.join(timeout=15)
+    creator.join(timeout=15)
+
+    assert len(close_results) == 1
+    assert close_results[0].ok
+    assert len(results) == 1
+    assert results[0].ok
+    assert len(backends) == 2
+    assert backends[0].closed
+    assert service.is_active(profile)
