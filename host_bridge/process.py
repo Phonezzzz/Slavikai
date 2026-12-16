@@ -1652,6 +1652,7 @@ def run_enforcement_probe(
     *,
     runtime_dir: Path,
     timeout_s: float = PROBE_TIMEOUT_S,
+    namespace: str | None = None,
 ) -> ProbeResult:
     """Run the enforcement probe through the real spawner + helper.
 
@@ -1773,7 +1774,10 @@ def run_enforcement_probe(
             # The probe scope carries this daemon's namespace like
             # any other scope: two daemons probing at once must not
             # share one unit name.
-            probe_namespace = scope_namespace_for(runtime_dir)
+            # Split mode stores the probe spec in the broker-private
+            # dir but the scope must carry the BROKER namespace, or
+            # the startup orphan sweep would skip a crashed probe.
+            probe_namespace = namespace or scope_namespace_for(runtime_dir)
             try:
                 handle = spawner.spawn(
                     spec_path,

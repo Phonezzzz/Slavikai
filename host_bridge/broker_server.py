@@ -495,7 +495,11 @@ class BrokerServer:
         if capability is BrokerCapability.PROCESS_SPAWN:
             return self._process_spawn(params)
         if capability is BrokerCapability.PROCESS_PROBE:
-            probe = run_enforcement_probe(self._spawner, runtime_dir=self._broker_private_dir())
+            probe = run_enforcement_probe(
+                self._spawner,
+                runtime_dir=self._broker_private_dir(),
+                namespace=self._namespace,
+            )
             return {
                 "available": probe.available,
                 "checks": probe.checks,
@@ -995,8 +999,8 @@ class BrokerServer:
             self._spawning.add(handle.handle_id)
         token = CancelToken(deadline=time.monotonic() + 30.0)
         run_base = self._socket_dir / "host-bridge-proc"
-        spec_dir = self._broker_private_dir()
         try:
+            spec_dir = self._broker_private_dir()
             args = self._process_service._validate_args(profile, slot_values, token)
             spec_path = prepare_process_spawn(
                 self._process_service.fs_service,
@@ -1012,6 +1016,11 @@ class BrokerServer:
             spawn_handle = self._spawner.spawn(
                 spec_path, unit_name=unit_name, run_dir=run_base / process_id
             )
+        except BrokerError:
+            with self._children_lock:
+                self._spawning.discard(handle.handle_id)
+            self._handles.note_exited(handle.handle_id)
+            raise
         except ProcessError as exc:
             with self._children_lock:
                 self._spawning.discard(handle.handle_id)
