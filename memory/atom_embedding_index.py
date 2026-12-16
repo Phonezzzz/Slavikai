@@ -252,6 +252,8 @@ class AtomEmbeddingIndex:
                     problems.append(f"meta stable_key mismatch for {path}")
                 if record.meta.get("revision") != atom.revision:
                     problems.append(f"meta revision mismatch for {path}")
+                if record.meta.get("atom_id") not in (None, atom.atom_id):
+                    problems.append(f"meta atom_id mismatch for {path}")
         if len(dimensions) > 1:
             problems.append(f"inconsistent embedding sizes: {sorted(dimensions)}")
         return VectorRebuildReport(

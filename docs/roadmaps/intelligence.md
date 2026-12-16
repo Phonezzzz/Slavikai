@@ -172,6 +172,11 @@ principal-scoping у хранилищ разные, а смысловая гра
    long посчитает заново — полная идентичность потребовала бы
    отдельного ledger. Legacy provenance без fingerprint: первый
    повтор после апгрейда считается один раз.
+   Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
+   не-конечный query embedding не продвигают атом с score=NaN —
+   search пропускает повреждённую строку как прочее повреждение;
+   meta.atom_id сверяется в retrieval (stale → fallback) и в
+   verify (meta atom_id mismatch), legacy без atom_id принимается.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.

@@ -339,6 +339,10 @@ class VectorIndex:
             if not allow_runtime_init:
                 return []
             raise
+        if not np.all(np.isfinite(query_embedding)):
+            # Повреждённый query embedding: сходство не определено ни
+            # для одной строки, честный пустой результат вместо NaN.
+            return []
         cur = self.conn.cursor()
         cur.execute(
             "SELECT path, content, embedding, meta FROM vectors WHERE namespace = ?",
@@ -365,10 +369,17 @@ class VectorIndex:
             embedding = np.frombuffer(bytes(emb_blob), dtype=np.float32)
             if query_embedding.shape != embedding.shape:
                 continue
+            if not np.all(np.isfinite(embedding)):
+                # NaN/Inf в derived-строке: similarity не определена,
+                # строка пропускается как прочее повреждение (Slice 29),
+                # а не продвигает атом с score=NaN.
+                continue
             denominator = np.linalg.norm(query_embedding) * np.linalg.norm(embedding)
-            if denominator == 0:
+            if denominator == 0 or not np.isfinite(denominator):
                 continue
             similarity = float(np.dot(query_embedding, embedding) / denominator)
+            if not np.isfinite(similarity):
+                continue
             results.append(
                 VectorSearchResult(path=path, snippet=content[:200], score=similarity, meta=meta)
             )

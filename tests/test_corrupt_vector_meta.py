@@ -156,3 +156,79 @@ def test_search_skips_null_embedding_and_bad_blob_types(
     results = index.search("query", namespace="atoms", top_k=5)
 
     assert [result.path for result in results] == ["good"]
+
+
+def _insert_embedding(db_path: Path, path: str, values: list[float], meta: str) -> None:
+    embedding = np.array(values, dtype=np.float32).tobytes()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO vectors (namespace, path, content, embedding, meta) "
+            "VALUES ('atoms', ?, 'content', ?, ?)",
+            (path, embedding, meta),
+        )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[float("nan"), 0.0, 0.0], [float("inf"), 0.0, 0.0], [1.0, float("nan"), 0.0]],
+)
+def test_search_skips_non_finite_embedding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: list[float]
+) -> None:
+    index = _index(tmp_path, monkeypatch)
+    index.index_text("good", "good content", namespace="atoms", meta={"stable_key": "good"})
+    _insert_embedding(tmp_path / "vec.db", "bad", values, '{"stable_key": "bad"}')
+
+    results = index.search("query", namespace="atoms", top_k=5)
+
+    assert [result.path for result in results] == ["good"]
+    assert all(result.score == result.score for result in results)  # no NaN scores
+
+
+def test_capsule_atom_id_mismatch_falls_back(tmp_path: Path) -> None:
+    store = CanonicalAtomStore(str(tmp_path / "canonical.db"))
+    store.upsert(
+        CanonicalAtom(
+            atom_id="atom-1",
+            stable_key="fact:server",
+            claim_type=ClaimType.FACT,
+            value_json={"value": "vilnius"},
+            confidence=0.9,
+            support_count=1,
+            contradict_count=0,
+            last_seen_at="2026-12-16T00:00:00+00:00",
+            status=AtomStatus.ACTIVE,
+            summary_text="сервер в Вильнюсе",
+        )
+    )
+
+    class _WrongAtomIndex:
+        def search(self, *args: object, **kwargs: object) -> list[VectorSearchResult]:
+            del args, kwargs
+            return [
+                VectorSearchResult(
+                    path="fact:server",
+                    snippet="сервер",
+                    score=0.99,
+                    meta={
+                        "stable_key": "fact:server",
+                        "atom_id": "atom-other",
+                    },
+                )
+            ]
+
+    capsule = build_memory_capsule(
+        query="сервер",
+        store=store,
+        vector_index=_WrongAtomIndex(),  # type: ignore[arg-type]
+        for_mwv=False,
+        config=RetrievalConfig(),
+    )
+    explanation = capsule["explanation"]
+    assert isinstance(explanation, dict)
+    ranking = explanation["rank"]
+    assert isinstance(ranking, dict)
+    assert ranking["stale_skipped"] == ["fact:server"]
+    ranked = ranking["ranked"]
+    assert isinstance(ranked, list)
+    assert ranked[0]["basis"] == "fallback"

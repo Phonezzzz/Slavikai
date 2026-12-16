@@ -322,6 +322,9 @@ def _vector_matches_atom(meta: object, atom: CanonicalAtom) -> bool:
     meta_key = meta.get("stable_key")
     if meta_key is not None and meta_key != atom.stable_key:
         return False
+    meta_atom_id = meta.get("atom_id")
+    if meta_atom_id is not None and meta_atom_id != atom.atom_id:
+        return False
     meta_revision = meta.get("revision")
     # Rows published before revision entered vector meta have none; they
     # are accepted until rebuilt. A present-but-different revision is
