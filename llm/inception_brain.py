@@ -115,6 +115,18 @@ class InceptionBrain(Brain):
             payload["diffusing"] = bool(config.diffusing)
         return payload
 
+    def prepare_provider_payload(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None = None,
+        tools: list[ToolSpec] | None = None,
+        *,
+        stream: bool = False,
+    ) -> dict[str, JSONValue] | None:
+        if tools:
+            return None
+        return self._build_payload(messages, self._resolve_config(config), stream=stream)
+
     def generate(
         self,
         messages: list[LLMMessage],

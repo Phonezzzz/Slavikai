@@ -2,7 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-Сверено с `fbad3434`. Датированные срезы показывают границы доказательства.
+Сверено с `b21e81fa`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -163,7 +163,14 @@ stale/unknown явными фактами, обязательное содерж
   итерации измеряется тело запроса, которое builder провайдера (`prepare_provider_payload`)
   передаёт в отправку, включая tool schemas и провайдерские поля (`tool_choice`, `max_tokens`,
   `thinking`, `stream`); резерв ответа виден как значение `max_tokens` в токенах и в символы не
-  пересчитывается. Вердикт `over_budget` выносится только при явно известном char-бюджете:
+  пересчитывается. Slice 24 расширил покрытие `prepare_provider_payload` на все brain'ы
+  (OpenRouter/Inception/xAI включая Responses web-search/ChatGPT plan в дополнение к
+  DeepSeek/local): тот же builder, что отправка, без вызова credential handle/grant и сети;
+  неподдерживаемые native tools и невалидный маршрут ChatGPT plan дают явный `None`
+  (payload не раскрыт), а не приблизительную пересборку. `measure_provider_payload`
+  распознаёт резерв ответа под именами `max_tokens`/`max_output_tokens`/
+  `max_completion_tokens`, отсутствие резерва — явный unknown, вердикт бюджета —
+  tri-state `unknown`/`within`/`over`. Вердикт `over_budget` выносится только при явно известном char-бюджете:
   Slice 19 дал источник K-13 внутри Intelligence (`llm/route_limits.py` +
   `ModelConfig.context_limit_tokens`/`input_budget_chars`/`context_limit_source`,
   roundtrip в `config/model_store.py`), но значения по конкретным маршрутам ещё не

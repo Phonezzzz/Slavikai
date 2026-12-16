@@ -403,9 +403,11 @@ class ProviderPayloadBudgetReport:
     Полная длина тела — авторитетное значение.
 
     ``output_reserve_tokens`` — значение провайдерского поля резерва ответа
-    (``max_tokens``), в ТОКЕНАХ, как его отправляет провайдер. Оно не
-    пересчитывается в символы (проверенного пересчёта нет) и не входит
-    отдельным слагаемым в ``payload_chars``: оно уже внутри тела запроса.
+    (``max_tokens`` / ``max_output_tokens`` / ``max_completion_tokens``),
+    в ТОКЕНАХ, как его отправляет провайдер. Оно не пересчитывается в
+    символы (проверенного пересчёта нет) и не входит отдельным слагаемым
+    в ``payload_chars``: оно уже внутри тела запроса. Отсутствие поля —
+    явный unknown (``None``), а не ноль.
     """
 
     payload_chars: int
@@ -419,14 +421,27 @@ class ProviderPayloadBudgetReport:
     over_by_chars: int | None
     unit: BudgetUnit = "chars"
 
-    def breakdown(self) -> dict[str, int | None]:
+    @property
+    def budget_verdict(self) -> Literal["unknown", "within", "over"]:
+        """Tri-state вердикт: unknown budget не читается как within."""
+        if self.over_budget is None:
+            return "unknown"
+        return "over" if self.over_budget else "within"
+
+    @property
+    def output_reserve_state(self) -> Literal["unknown", "known"]:
+        return "known" if self.output_reserve_tokens is not None else "unknown"
+
+    def breakdown(self) -> dict[str, int | None | str]:
         return {
             "payload_chars": self.payload_chars,
             "messages_chars": self.messages_chars,
             "tool_schemas_chars": self.tool_schemas_chars,
             "provider_fields_chars": self.provider_fields_chars,
             "output_reserve_tokens": self.output_reserve_tokens,
+            "output_reserve_state": self.output_reserve_state,
             "budget_chars": self.budget_chars,
+            "budget_verdict": self.budget_verdict,
             "over_budget": self.over_budget,
             "over_by_chars": self.over_by_chars,
         }
@@ -486,10 +501,16 @@ def measure_provider_payload(
         else 0
     )
 
-    max_tokens = payload.get("max_tokens")
-    output_reserve_tokens = (
-        max_tokens if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) else None
-    )
+    output_reserve_tokens = None
+    for reserve_key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+        reserve_value = payload.get(reserve_key)
+        if (
+            isinstance(reserve_value, int)
+            and not isinstance(reserve_value, bool)
+            and reserve_value > 0
+        ):
+            output_reserve_tokens = reserve_value
+            break
     payload_chars = _serialized_chars(payload)
     over_budget = None if budget_chars is None else payload_chars > budget_chars
     over_by_chars = None if budget_chars is None else max(0, payload_chars - budget_chars)

@@ -62,6 +62,41 @@ class OpenRouterBrain(Brain):
         headers.update(config.extra_headers)
         return headers
 
+    def _build_payload(
+        self, messages: list[LLMMessage], cfg: ModelConfig, *, stream: bool
+    ) -> dict[str, JSONValue]:
+        """Единственное место сборки тела запроса OpenRouter.
+
+        Используется отправкой и ``prepare_provider_payload``; credential
+        handle здесь не вызывается, сети нет.
+        """
+        payload: dict[str, JSONValue] = {
+            "model": cfg.model,
+            "messages": [
+                message.to_provider_dict() for message in self._inject_system(messages, cfg)
+            ],
+            "temperature": cfg.temperature,
+        }
+        if stream:
+            payload["stream"] = True
+        if cfg.max_tokens is not None:
+            payload["max_tokens"] = cfg.max_tokens
+        if cfg.top_p is not None:
+            payload["top_p"] = cfg.top_p
+        return payload
+
+    def prepare_provider_payload(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None = None,
+        tools: list[ToolSpec] | None = None,
+        *,
+        stream: bool = False,
+    ) -> dict[str, JSONValue] | None:
+        if tools:
+            return None
+        return self._build_payload(messages, self._resolve_config(config), stream=stream)
+
     def generate(
         self,
         messages: list[LLMMessage],
@@ -73,17 +108,7 @@ class OpenRouterBrain(Brain):
                 "OpenRouter provider is debug-only and does not support native tools."
             )
         cfg = self._resolve_config(config)
-        payload = {
-            "model": cfg.model,
-            "messages": [
-                message.to_provider_dict() for message in self._inject_system(messages, cfg)
-            ],
-            "temperature": cfg.temperature,
-        }
-        if cfg.max_tokens is not None:
-            payload["max_tokens"] = cfg.max_tokens
-        if cfg.top_p is not None:
-            payload["top_p"] = cfg.top_p
+        payload = self._build_payload(messages, cfg, stream=False)
 
         response = request_with_retry(
             lambda: requests.post(
@@ -136,18 +161,7 @@ class OpenRouterBrain(Brain):
             )
         cfg = self._resolve_config(config)
         headers = self._build_headers(cfg)
-        payload: dict[str, JSONValue] = {
-            "model": cfg.model,
-            "messages": [
-                message.to_provider_dict() for message in self._inject_system(messages, cfg)
-            ],
-            "temperature": cfg.temperature,
-            "stream": True,
-        }
-        if cfg.max_tokens is not None:
-            payload["max_tokens"] = cfg.max_tokens
-        if cfg.top_p is not None:
-            payload["top_p"] = cfg.top_p
+        payload = self._build_payload(messages, cfg, stream=True)
 
         response = requests.post(
             OPENROUTER_ENDPOINT,

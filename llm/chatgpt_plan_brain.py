@@ -347,6 +347,23 @@ class ChatGPTPlanBrain(Brain):
 
         return validate
 
+    def prepare_provider_payload(
+        self,
+        messages: list[LLMMessage],
+        config: ModelConfig | None = None,
+        tools: list[ToolSpec] | None = None,
+        *,
+        stream: bool = False,
+    ) -> dict[str, JSONValue] | None:
+        # Тот же builder, что отправка; grant/token здесь не запрашиваются.
+        # Невалидный маршрут/история — payload не раскрыт (None), а не
+        # приблизительная пересборка для замера.
+        try:
+            active = self._active_config(config)
+            return _request_payload(messages, active, tools)
+        except ChatGPTPlanError:
+            return None
+
     def generate(
         self,
         messages: list[LLMMessage],
