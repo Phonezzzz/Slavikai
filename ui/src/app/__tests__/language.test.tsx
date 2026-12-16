@@ -44,3 +44,17 @@ it('handles another tab, invalid stored values and denied persistence', () => {
     expect(screen.getByText('Новый чат')).toBeTruthy();
   } finally { disconnect(); }
 });
+
+it('translates a settings error by code without another request', async () => {
+  const request = vi.fn(async () => new Response(JSON.stringify({
+    error: { code: 'settings_load_failed', message: 'Не удалось загрузить settings.' },
+  }), { status: 503 }));
+  vi.stubGlobal('fetch', request);
+  render(<Settings isOpen onClose={() => undefined} />);
+  await screen.findByText('Failed to load settings.');
+  const calls = request.mock.calls.length;
+  act(() => { setLanguage('ru'); });
+  expect(screen.getByText('Не удалось загрузить настройки.')).toBeTruthy();
+  expect(screen.queryByText(/загрузить settings/)).toBeNull();
+  expect(request).toHaveBeenCalledTimes(calls);
+});

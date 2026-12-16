@@ -124,7 +124,7 @@ export function EmbeddingNotice() {
         </div>
       ) : (
         <p role="status">
-          {error ? (language === 'ru' ? 'Не удалось настроить поиск' : 'Unable to check or restore semantic search') + ': ' + error
+          {error ? (language === 'ru' ? 'Не удалось настроить поиск' : 'Unable to check or restore semantic search') + ': ' + t(error)
             : snapshot?.state === 'missing' ? (language === 'ru' ? 'Нет файлов модели поиска ' : 'Missing search model files for ') + snapshot.model + '.'
             : snapshot?.state === 'downloading' ? t('Semantic search model files are downloading.')
             : snapshot?.state === 'ready' ? t('Model files are available, but local semantic search has not been activated in this server process.')

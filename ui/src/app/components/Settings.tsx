@@ -1,4 +1,4 @@
-import { useLanguage, setLanguage } from '../language';
+import { useLanguage, setLanguage, translate } from '../language';
 import {
   Bot,
   Palette,
@@ -37,6 +37,7 @@ interface SettingsProps {
   onOpenSessionControls?: () => void;
 }
 
+type SettingsMessage = string | { en: string; ru: string };
 type SettingsTab = 'api' | 'personal' | 'appearance' | 'input' | 'memory' | 'data' | 'access' | 'developer';
 type ApiKeyProvider = 'xai' | 'openrouter' | 'local' | 'inception' | 'openai' | 'deepseek';
 type ModelProvider = string;
@@ -349,11 +350,34 @@ const isModelProvider = (value: unknown): value is ModelProvider =>
 const isEmbeddingsProvider = (value: unknown): value is EmbeddingsProvider =>
   value === 'local' || value === 'openai';
 
+const SETTINGS_ERRORS = new Map([
+  ['invalid_api_key', 'The provider rejected the API key.'],
+  ['invalid_base_url', 'Check the provider base URL.'],
+  ['provider_save_failed', 'Could not save provider.'],
+  ['settings_load_failed', 'Failed to load settings.'],
+  ['settings_update_failed', 'Failed to save settings.'],
+  ['preferences_conflict', 'Preferences changed. Refresh before saving.'],
+  ['preferences_precondition_required', 'Refresh Settings before saving preferences.'],
+  ['invalid_preferences', 'Check your personal preferences.'],
+  ['model_not_found', 'The selected model was not found.'],
+  ['provider_models_unavailable', 'Failed to load provider models.'],
+  ['api_key_store_error', 'Could not save the API key.'],
+  ['unauthorized', 'Sign in to continue.'],
+  ['owner_required', 'Owner access required for installation settings.'],
+  ['approval_required', 'Approval is required for this change.'],
+  ['memory_confirmation_required', 'Confirm changes to Memory in the chat.'],
+  ['invalid_json', 'Invalid JSON.'],
+  ['payload_too_large', 'The file is too large.'],
+]);
+
 const extractErrorMessage = (payload: unknown, fallback: string): string => {
   if (!payload || typeof payload !== 'object') {
     return fallback;
   }
-  const body = payload as { error?: { message?: unknown } };
+  const body = payload as { error?: { code?: unknown; message?: unknown } };
+  const code = body.error?.code;
+  const known = typeof code === 'string' && SETTINGS_ERRORS.get(code);
+  if (known) return known;
   if (body.error && typeof body.error.message === 'string' && body.error.message.trim()) {
     return body.error.message;
   }
@@ -681,14 +705,14 @@ const sourceLabel = (source: ApiKeySource): string => {
   return 'Missing';
 };
 
-const providerKeyPlaceholder = (provider: ProviderSettings): string => {
+const providerKeyPlaceholder = (provider: ProviderSettings, language: 'en' | 'ru'): string => {
   if (provider.api_key_stored) {
     return '•••••••••••• (saved)';
   }
   if (provider.api_key_source === 'env') {
-    return `${provider.api_key_env} is active; enter a backup file key`;
+    return (language === 'ru' ? `Действует ${provider.api_key_env}. Введите резервный ключ` : `${provider.api_key_env} is active; enter a backup file key`);
   }
-  return `Enter ${PROVIDER_LABELS[provider.provider]} API key`;
+  return (language === 'ru' ? `Введите ключ API ${PROVIDER_LABELS[provider.provider]}` : `Enter ${PROVIDER_LABELS[provider.provider]} API key`);
 };
 
 const formatThresholdPreset = (value: number): string => `${Math.round(value / 1000)}k`;
@@ -793,6 +817,7 @@ function ProviderConnectionStatus({ provider, runtime, loading, error }: {
   loading: boolean;
   error: string | null;
 }) {
+  const { t, language } = useLanguage();
   const runtimeLabel = loading
     ? 'checking'
     : runtime?.catalogSource === 'not_checked'
@@ -800,7 +825,7 @@ function ProviderConnectionStatus({ provider, runtime, loading, error }: {
       : runtime?.error
         ? 'models error'
       : runtime && runtime.modelsCount > 0
-        ? `${runtime.modelsCount} models`
+        ? (language === 'ru' ? `Моделей: ${runtime.modelsCount}` : `${runtime.modelsCount} models`)
         : runtime
           ? '0 models'
           : error
@@ -819,19 +844,19 @@ function ProviderConnectionStatus({ provider, runtime, loading, error }: {
     <div className="mt-2 space-y-2 text-xs text-zinc-500">
       <div className="flex flex-wrap gap-2">
         <StatusBadge tone={provider.api_key_valid === true ? 'success' : provider.api_key_valid === false ? 'error' : 'neutral'}>
-          {provider.api_key_valid === true ? 'key valid' : provider.api_key_valid === false ? 'key invalid' : 'unchecked'}
+          {t(provider.api_key_valid === true ? 'key valid' : provider.api_key_valid === false ? 'key invalid' : 'unchecked')}
         </StatusBadge>
-        {isModelProvider(provider.provider) ? <StatusBadge tone={runtimeTone}>{runtimeLabel}</StatusBadge> : null}
+        {isModelProvider(provider.provider) ? <StatusBadge tone={runtimeTone}>{t(runtimeLabel)}</StatusBadge> : null}
       </div>
-      {runtime ? <div>Catalog source: {CATALOG_SOURCE_LABELS[runtime.catalogSource]}</div>
-        : isModelProvider(provider.provider) ? <div>Catalog source: {error ? 'Unverified' : 'Not checked'}</div> : null}
-      {isModelProvider(provider.provider) && runtimeDetail ? <div className="text-rose-300">Runtime: {runtimeDetail}</div> : null}
+      {runtime ? <div>{t("Catalog source:")} {t(CATALOG_SOURCE_LABELS[runtime.catalogSource])}</div>
+        : isModelProvider(provider.provider) ? <div>{t("Catalog source:")} {t(error ? 'Unverified' : 'Not checked')}</div> : null}
+      {isModelProvider(provider.provider) && runtimeDetail ? <div className="text-rose-300">{t("Runtime:")} {t(runtimeDetail)}</div> : null}
       <details>
-        <summary className="cursor-pointer text-zinc-400">Connection details</summary>
+        <summary className="cursor-pointer text-zinc-400">{t("Connection details")}</summary>
         <div className="mt-2 space-y-1">
-          <div className="break-all">Endpoint: {provider.endpoint}</div>
-          <div>Credential variable: {provider.api_key_env}</div>
-          {provider.last_checked_at ? <div>Last key check: {provider.last_checked_at}</div> : null}
+          <div className="break-all">{t("Endpoint:")} {provider.endpoint}</div>
+          <div>{t("Credential variable:")} {provider.api_key_env}</div>
+          {provider.last_checked_at ? <div>{t("Last key check:")} {provider.last_checked_at}</div> : null}
         </div>
       </details>
     </div>
@@ -847,6 +872,8 @@ export function Settings({
 }: SettingsProps) {
   const { language, t } = useLanguage();
   const [temporaryLanguage, setTemporaryLanguage] = useState(false);
+  const displayMessage = (message: SettingsMessage) =>
+    typeof message === 'string' ? t(message) : message[language];
   const [activeTab, setActiveTab] = useState<SettingsTab>('personal');
   const [developerView, setDeveloperView] = useState(false);
   const [showModelAdvanced, setShowModelAdvanced] = useState(false);
@@ -870,7 +897,7 @@ export function Settings({
   const [newProviderName, setNewProviderName] = useState('');
   const [newProviderBaseUrl, setNewProviderBaseUrl] = useState('');
   const [newProviderKey, setNewProviderKey] = useState('');
-  const [newProviderProbeStatus, setNewProviderProbeStatus] = useState<string | null>(null);
+  const [newProviderProbeStatus, setNewProviderProbeStatus] = useState<SettingsMessage | null>(null);
   const [providerOnboardingBusy, setProviderOnboardingBusy] = useState(false);
   const [apiKeys, setApiKeys] = useState<Record<ApiKeyProvider, string>>(EMPTY_API_KEYS);
   const [providerDirty, setProviderDirty] = useState<Record<ApiKeyProvider, boolean>>(
@@ -911,7 +938,7 @@ export function Settings({
   const [embeddingRuntimeError, setEmbeddingRuntimeError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
+  const [status, setStatus] = useState<SettingsMessage | null>(null);
   const [exportingChats, setExportingChats] = useState(false);
   const [importingChats, setImportingChats] = useState(false);
   const [importMode, setImportMode] = useState<ImportMode>('merge');
@@ -1293,7 +1320,7 @@ export function Settings({
         const saveKeyPayload: unknown = await saveKeyResponse.json();
         if (epoch !== onboardingEpoch.current) return;
         if (!saveKeyResponse.ok) {
-          throw new Error(extractErrorMessage(saveKeyPayload, `Failed to save ${defaultModelProvider} key.`));
+          throw new Error(extractErrorMessage(saveKeyPayload, (language === 'ru' ? `Не удалось сохранить ключ ${defaultModelProvider}.` : `Failed to save ${defaultModelProvider} key.`)));
         }
         const parsed = parseSettingsPayload(saveKeyPayload);
         applyCredentialSnapshot(parsed);
@@ -1310,7 +1337,7 @@ export function Settings({
       const payload: unknown = await response.json();
       if (epoch !== onboardingEpoch.current) return;
       if (!response.ok) {
-        throw new Error(extractErrorMessage(payload, `Failed to load ${defaultModelProvider} models.`));
+        throw new Error(extractErrorMessage(payload, (language === 'ru' ? `Не удалось загрузить модели ${defaultModelProvider}.` : `Failed to load ${defaultModelProvider} models.`)));
       }
       const providersRaw = (payload as { providers?: unknown }).providers;
       const item = Array.isArray(providersRaw) ? providersRaw[0] : null;
@@ -1328,7 +1355,7 @@ export function Settings({
       }
       setStatus(typeof errorRaw === 'string' && errorRaw.trim()
         ? errorRaw
-        : models.length > 0 ? `Loaded ${models.length} ${defaultModelProvider} models.` : 'No models returned.');
+        : models.length > 0 ? { en: `Loaded ${models.length} ${defaultModelProvider} models.`, ru: `Загружено моделей ${defaultModelProvider}: ${models.length}.` } : 'No models returned.');
     } catch (error) {
       if (epoch !== onboardingEpoch.current) return;
       setDefaultModelOptions(defaultModelId ? [defaultModelId] : []);
@@ -1360,9 +1387,12 @@ export function Settings({
         ? result.models.filter((item): item is string => typeof item === 'string' && item.length > 0)
         : [];
       if (typeof result.base_url === 'string') setNewProviderBaseUrl(result.base_url);
-      setNewProviderProbeStatus(typeof result.message === 'string' && result.message
-        ? result.message
-        : `Connected. Found ${models.length} models.`);
+      const probeError = result.status === 'models_unavailable' ? 'Catalog unavailable.'
+        : result.status === 'provider_unavailable' ? 'Provider unavailable. Check the base URL.'
+        : result.status === 'invalid_api_key' ? SETTINGS_ERRORS.get('invalid_api_key')
+        : undefined;
+      setNewProviderProbeStatus(probeError || (typeof result.message === 'string' && result.message) ||
+        { en: `Connected. Found ${models.length} models.`, ru: `Подключение установлено. Найдено моделей: ${models.length}.` });
     } catch (error) {
       if (epoch !== onboardingEpoch.current) return;
       setNewProviderProbeStatus(error instanceof Error ? error.message : 'Provider probe failed.');
@@ -1588,9 +1618,9 @@ export function Settings({
       if (epoch !== onboardingEpoch.current) return;
       const message = error instanceof Error ? error.message : 'Failed to save settings.';
       setStatus(installationCommitted && personalPending
-        ? `Installation settings saved. Preferences were not saved: ${message}`
+        ? { en: `Installation settings saved. Preferences were not saved: ${message}`, ru: `Настройки установки сохранены. Личные настройки не сохранены. ${translate(message, 'ru')}` }
         : installationAttempted
-          ? `Some installation changes may already be saved. Reopen Settings to check saved values before retrying. ${message}`
+          ? { en: `Some installation changes may already be saved. Reopen Settings to check saved values before retrying. ${message}`, ru: `Часть настроек установки могла сохраниться. Перед повторной попыткой откройте настройки заново и проверьте значения. ${translate(message, 'ru')}` }
           : message);
     } finally {
       finishWrite?.();
@@ -1653,12 +1683,13 @@ export function Settings({
         sessionsCount: parsed.sessionsCount,
         messagesCount: parsed.messagesCount,
       });
-      setStatus(`Loaded import file: ${file.name}`);
+      setStatus({ en: `Loaded import file: ${file.name}`, ru: `Загружен файл: ${file.name}` });
     } catch (error) {
       if (!current()) return;
       setImportPayloadText(null);
       setImportPreview(null);
-      const message = error instanceof Error ? error.message : 'Failed to read import file.';
+      const message = error instanceof SyntaxError ? 'Invalid JSON.'
+        : error instanceof Error ? error.message : 'Failed to read import file.';
       setStatus(message);
     } finally {
       if (current()) event.target.value = '';
@@ -1702,7 +1733,7 @@ export function Settings({
       setImportPreview(null);
       setStatus(
         importedCount !== null
-          ? `Imported ${importedCount} session${importedCount === 1 ? '' : 's'}.`
+          ? { en: `Imported ${importedCount} session${importedCount === 1 ? '' : 's'}.`, ru: `Импортировано чатов: ${importedCount}.` }
           : 'Chats imported.',
       );
     } catch (error) {
@@ -1798,6 +1829,7 @@ export function Settings({
                       <button
                         key={tab.id}
                         type="button"
+                        onFocus={event => event.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })}
                         aria-current={activeTab === tab.id ? "page" : undefined}
                         onClick={() => {
                           if (tab.id !== 'data') setReplaceImportConfirmed(false);
@@ -1832,7 +1864,7 @@ export function Settings({
                   </h3>
                   {status ? (
                     <div className="mb-4 rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-300">
-                      {status === 'No changes to save.' || status === 'Settings saved.' ? t(status) : status}
+                      {displayMessage(status)}
                     </div>
                   ) : null}
                   {loading ? (
@@ -1853,30 +1885,30 @@ export function Settings({
                     {canManageInstallation ? <SectionCard title={t("Saved Desktop rules")} description={t("Inspect your saved Desktop policy without changing access.")} scope={t("Your saved rules")}>
                       <button type="button" aria-expanded={showDesktopRules} onClick={() => setShowDesktopRules(value => !value)}
                         className="rounded-lg border border-zinc-700 px-3 py-2 text-sm text-zinc-300"
-                      >{showDesktopRules ? 'Hide saved Desktop rules' : 'Show saved Desktop rules'}</button>
+                      >{t(showDesktopRules ? 'Hide saved Desktop rules' : 'Show saved Desktop rules')}</button>
                       {showDesktopRules ? <DesktopApprovalsPanel key={preferencesSubject.current} subject={preferencesSubject.current ?? ''} /> : null}
                     </SectionCard> : null}
                     </>
                   ) : null}
                   {settingsReady && !loading && developerView && activeTab === 'developer' ? (
                     <div>
-                      <SectionCard title="Developer presentation" description="This view does not change tools, policy, models or grants." scope="Presentation only">
-                        <p className="text-xs text-zinc-400">Connection evidence remains in Models and connections; task details remain in Computer. Runtime budgets and their enforcement are owned by the runtime, not this display toggle.</p>
+                      <SectionCard title={t("Developer presentation")} description={t("This view does not change tools, policy, models or grants.")} scope={t("Presentation only")}>
+                        <p className="text-xs text-zinc-400">{t("Connection evidence remains in Models and connections; task details remain in Computer. Runtime budgets and their enforcement are owned by the runtime, not this display toggle.")}</p>
                       </SectionCard>
                       {canManageInstallation ? <AttachmentLimitsView snapshot={attachmentLimitsSnapshot} /> : null}
                       {canManageInstallation ? <SearchBackendDefaultsView snapshot={searchBackendDefaultsSnapshot} /> : null}
                       {canManageInstallation ? <ShellNumericDefaultsView snapshot={shellNumericDefaultsSnapshot} /> : null}
                       {canManageInstallation ? <SpeechToolDefaultsView snapshot={speechToolDefaultsSnapshot} /> : null}
                       {canManageInstallation ? (
-                        <SectionCard title="Operational memory settings" description="Owner-only installation configuration. Save changes to apply an edited value." scope={t("Installation")}>
+                        <SectionCard title={t("Operational memory settings")} description={t("Owner-only installation configuration. Save changes to apply an edited value.")} scope={t("Installation")}>
                           <Row
-                            label="Write rate limit"
-                            description="Maximum memory writes allowed per minute."
+                            label={t("Write rate limit")}
+                            description={t("Maximum memory writes allowed per minute.")}
                           >
                             <input
                               type="number"
                               min={1}
-                              aria-label="Write rate limit"
+                              aria-label={t("Write rate limit")}
                               data-settings-field="memoryInboxWritesPerMinute"
                               value={memoryInboxWritesPerMinute}
                               onChange={(event) => {
@@ -1889,7 +1921,7 @@ export function Settings({
                             />
                           </Row>
                         </SectionCard>
-                      ) : <p className="text-xs text-zinc-400">Only the owner can edit installation operational settings.</p>}
+                      ) : <p className="text-xs text-zinc-400">{t("Only the owner can edit installation operational settings.")}</p>}
                     </div>
                   ) : null}
 
@@ -1897,8 +1929,8 @@ export function Settings({
                     <div>
                       {chatGptPlanAvailable !== null ? (
                         <SectionCard
-                          title="Подписка ChatGPT"
-                          description="Модели из вашего аккаунта ChatGPT для чата SlavikAI."
+                          title={t('ChatGPT subscription')}
+                          description={t('Use models from your ChatGPT account in SlavikAI chats.')}
                         >
                           <ChatGptPlanAccounts
                             key={preferencesSubject.current}
@@ -1910,12 +1942,12 @@ export function Settings({
                       ) : null}
                       <SectionCard
                         title={t("Connection checks")}
-                        description="Connection status for providers and audio backends."
+                        description={t("Connection status for providers and audio backends.")}
                         scope={t("Read only")}
                       >
                         <div className="flex items-center justify-between gap-3">
                           <div className="text-xs text-zinc-500">
-                            Runtime checks use environment keys first, then saved provider keys.
+                            {t("Runtime checks use environment keys first, then saved provider keys.")}
                           </div>
                           <button
                             type="button"
@@ -1927,25 +1959,24 @@ export function Settings({
                             className="inline-flex shrink-0 items-center gap-2 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 transition-colors hover:bg-zinc-800"
                           >
                             <RefreshCcw className="h-4 w-4" />
-                            Recheck connections
+                            {t("Recheck connections")}
                           </button>
                         </div>
                       </SectionCard>
                       <SectionCard
                         title={t("Provider connections")}
-                        description="Manage credentials and inspect catalog evidence for each connection. Key and catalog checks do not verify inference or tool support."
+                        description={t("Manage credentials and inspect catalog evidence for each connection. Key and catalog checks do not verify inference or tool support.")}
                         scope={t("Global")}
                       >
                         <p className="mb-3 text-xs text-zinc-500">
-                          Saved keys stay masked and are never returned by the API. Environment
-                          variables always take priority.
+                          {t("Saved keys stay masked and are never returned by the API. Environment variables always take priority.")}
                         </p>
                         <div>
                           {providers.map((provider) => (
                             <div
                               key={provider.provider}
                               role="group"
-                              aria-label={`${PROVIDER_LABELS[provider.provider]} connection`}
+                              aria-label={(language === 'ru' ? `Подключение ${PROVIDER_LABELS[provider.provider]}` : `${PROVIDER_LABELS[provider.provider]} connection`)}
                               className="border-b border-zinc-800/60 py-3 first:pt-0 last:border-b-0 last:pb-0"
                             >
                               <div className="flex items-center justify-between gap-3">
@@ -1959,13 +1990,13 @@ export function Settings({
                                 </div>
                                 <div className="flex shrink-0 items-center gap-2">
                                   <StatusBadge tone={provider.api_key_set ? 'success' : 'waiting'}>
-                                    {provider.api_key_set ? 'key set' : 'key missing'}
+                                    {t(provider.api_key_set ? 'key set' : 'key missing')}
                                   </StatusBadge>
                                   <span className="text-[11px] text-zinc-500">
-                                    {sourceLabel(provider.api_key_source)}
+                                    {t(sourceLabel(provider.api_key_source))}
                                   </span>
                                   {providerDirty[provider.provider] ? (
-                                    <StatusBadge tone="active">unsaved</StatusBadge>
+                                    <StatusBadge tone="active">{t("unsaved")}</StatusBadge>
                                   ) : null}
                                 </div>
                               </div>
@@ -1973,7 +2004,7 @@ export function Settings({
                                 <input
                                   type="password"
                                   autoComplete="new-password"
-                                  aria-label={`${PROVIDER_LABELS[provider.provider]} API key`}
+                                  aria-label={(language === 'ru' ? `Ключ API ${PROVIDER_LABELS[provider.provider]}` : `${PROVIDER_LABELS[provider.provider]} API key`)}
                                   data-settings-field="apiKeys"
                                   value={apiKeys[provider.provider]}
                                   onChange={(event) => {
@@ -1987,7 +2018,7 @@ export function Settings({
                                       [provider.provider]: true,
                                     }));
                                   }}
-                                  placeholder={providerKeyPlaceholder(provider)}
+                                  placeholder={t(providerKeyPlaceholder(provider, language))}
                                   className="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none"
                                 />
                                 {provider.api_key_stored ? (
@@ -2006,13 +2037,13 @@ export function Settings({
                                     }}
                                     className="rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800"
                                   >
-                                    Remove
+                                    {t("Remove")}
                                   </button>
                                 ) : null}
                               </div>
                               {provider.api_key_source === 'env' ? (
                                 <div className="mt-1.5 text-xs text-zinc-500">
-                                  {provider.api_key_env} overrides any saved file key.
+                                  {provider.api_key_env} {t("overrides any saved file key.")}
                                 </div>
                               ) : null}
                               <ProviderConnectionStatus
@@ -2027,7 +2058,7 @@ export function Settings({
                                 </div>
                               ) : provider.api_key_valid === true ? (
                                 <div className="mt-1.5 text-xs text-emerald-300">
-                                  The saved key passed provider validation.
+                                  {t("The saved key passed provider validation.")}
                                 </div>
                               ) : null}
                             </div>
@@ -2037,20 +2068,20 @@ export function Settings({
 
                       <SectionCard
                         title={t("Add provider")}
-                        description="Connect an OpenAI-compatible endpoint. Saving it does not switch the active model."
+                        description={t("Connect an OpenAI-compatible endpoint. Saving it does not switch the active model.")}
                         scope={t("Global")}
                       >
                         <div className="grid gap-3">
                           <input
-                            aria-label="Provider display name"
-                            placeholder="Display name"
+                            aria-label={t("Provider display name")}
+                            placeholder={t("Display name")}
                             value={newProviderName}
                             onChange={(event) => setNewProviderName(event.target.value)}
                             className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
                           />
                           <input
-                            aria-label="Provider Base URL"
-                            placeholder="Base URL (https://host or https://host/v1)"
+                            aria-label={t("Provider Base URL")}
+                            placeholder={t("Base URL (https://host or https://host/v1)")}
                             value={newProviderBaseUrl}
                             onChange={(event) => {
                               setNewProviderBaseUrl(event.target.value);
@@ -2061,8 +2092,8 @@ export function Settings({
                           <input
                             type="password"
                             autoComplete="new-password"
-                            aria-label="New provider API key"
-                            placeholder="API key"
+                            aria-label={t("New provider API key")}
+                            placeholder={t("API key")}
                             value={newProviderKey}
                             onChange={(event) => {
                               setNewProviderKey(event.target.value);
@@ -2076,9 +2107,9 @@ export function Settings({
                             disabled={providerOnboardingBusy || !newProviderBaseUrl.trim() || !newProviderKey.trim()}
                             className="w-fit rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm text-zinc-100 disabled:opacity-40"
                           >
-                            {providerOnboardingBusy ? 'Checking...' : 'Test connection'}
+                            {t(providerOnboardingBusy ? 'Checking...' : 'Test connection')}
                           </button>
-                          {newProviderProbeStatus ? <p className="text-xs text-zinc-400">{newProviderProbeStatus}</p> : null}
+                          {newProviderProbeStatus ? <p className="text-xs text-zinc-400">{displayMessage(newProviderProbeStatus)}</p> : null}
                           <button
                             type="button"
                             onClick={() => { void handleSaveNewProvider(); }}
@@ -2086,7 +2117,7 @@ export function Settings({
                               || !newProviderBaseUrl.trim() || !newProviderKey.trim()}
                             className="w-fit rounded-lg border border-zinc-600 bg-zinc-800 px-4 py-2 text-sm text-zinc-100 disabled:opacity-40"
                           >
-                            Save provider
+                            {t("Save provider")}
                           </button>
                         </div>
                         {providerInstances.length > 0 ? (
@@ -2094,7 +2125,7 @@ export function Settings({
                             {providerInstances.map((item) => (
                               <div key={item.provider}>
                                 <span className="text-zinc-200">{item.display_name}</span>
-                                {' · '}{item.base_url}{' · key saved'}
+                                {' · '}{item.base_url}{t(' · key saved')}
                               </div>
                             ))}
                           </div>
@@ -2103,12 +2134,12 @@ export function Settings({
 
                       <SectionCard
                         title={t("Default chat model")}
-                        description="Choose the provider and model used by every new chat. DeepSeek is the recommended beta starting point."
+                        description={t("Choose the provider and model used by every new chat. DeepSeek is the recommended beta starting point.")}
                         scope={t("Global")}
                       >
                         <div className="grid gap-3 md:grid-cols-[minmax(0,0.7fr)_minmax(0,1.3fr)_auto]">
                           <label>
-                            <span className="mb-2 block text-sm font-medium text-zinc-300">Provider</span>
+                            <span className="mb-2 block text-sm font-medium text-zinc-300">{t("Provider")}</span>
                             <select
                               data-settings-field="defaultModelProvider"
                               value={defaultModelProvider}
@@ -2128,7 +2159,7 @@ export function Settings({
                             </select>
                           </label>
                           <label>
-                            <span className="mb-2 block text-sm font-medium text-zinc-300">Model</span>
+                            <span className="mb-2 block text-sm font-medium text-zinc-300">{t("Model")}</span>
                             <select
                               data-settings-field="defaultModelId"
                               value={defaultModelId}
@@ -2136,7 +2167,7 @@ export function Settings({
                               disabled={defaultModelsLoading || defaultModelOptions.length === 0}
                               className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-zinc-500 focus:outline-none disabled:opacity-50"
                             >
-                              {defaultModelOptions.length === 0 ? <option value="">Load models first</option> : null}
+                              {defaultModelOptions.length === 0 ? <option value="">{t("Load models first")}</option> : null}
                               {defaultModelOptions.map((model) => <option key={model} value={model}>{model}</option>)}
                             </select>
                           </label>
@@ -2148,16 +2179,16 @@ export function Settings({
                             disabled={defaultModelsLoading}
                             className="self-end rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm text-zinc-100 transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
                           >
-                            {defaultModelsLoading ? 'Loading...' : 'Load models'}
+                            {t(defaultModelsLoading ? 'Loading...' : 'Load models')}
                           </button>
                         </div>
                         <p className="mt-3 text-xs text-zinc-500">
-                          A newly entered provider key is validated and saved automatically when you load models.
+                          {t("A newly entered provider key is validated and saved automatically when you load models.")}
                         </p>
                         <button type="button" aria-expanded={showModelAdvanced}
                           onClick={() => setShowModelAdvanced(current => !current)}
                           className="mt-3 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-900"
-                        >Advanced saved model options</button>
+                        >{t("Advanced saved model options")}</button>
                         {showModelAdvanced ? <ModelConfigView snapshot={modelConfigSnapshot} /> : null}
                       </SectionCard>
                     </div>
@@ -2435,12 +2466,12 @@ export function Settings({
                           <Row
                             label={t("Model files")}
                             description={
-                              embeddingRuntimeError ||
+                              (embeddingRuntimeError && t(embeddingRuntimeError)) ||
                                 (embeddingRuntime.state === 'package_missing'
                                   ? t("Local embeddings library is missing. On the SlavikAI server, run make install-beta, restart the server, then recheck. Automatic installation is unavailable.")
-                                  : embeddingRuntime.error) ||
+                                  : embeddingRuntime.error && t(embeddingRuntime.error)) ||
                                 (embeddingRuntime.state === 'ready'
-                                  ? `${embeddingRuntime.model} is available locally.`
+                                  ? (language === 'ru' ? `Модель ${embeddingRuntime.model} доступна на сервере.` : `${embeddingRuntime.model} is available locally.`)
                                   : t("Save the model name first, then download it once."))
                             }
                           >
@@ -2458,11 +2489,11 @@ export function Settings({
                                         : 'waiting'
                               }
                             >
-                              {embeddingRuntimeLoading
+                              {t(embeddingRuntimeLoading
                                 ? 'checking'
                                 : embeddingRuntimeError
                                   ? 'error'
-                                  : embeddingRuntime.state.replace('_', ' ')}
+                                  : embeddingRuntime.state.replace('_', ' '))}
                             </StatusBadge>
                             {embeddingRuntime.state !== 'package_missing' ? <button
                               type="button"
@@ -2619,13 +2650,13 @@ export function Settings({
                             {t("I understand that Replace removes my existing chats before importing this file. Export a backup first if needed.")}
                           </label>
                         ) : null}
-                        <p className="mt-3 text-xs text-zinc-500">Importing history does not guarantee that interrupted execution can resume. Confirmed Memory and semantic indexes are not imported.</p>
+                        <p className="mt-3 text-xs text-zinc-500">{t("Importing history does not guarantee that interrupted execution can resume. Confirmed Memory and semantic indexes are not imported.")}</p>
                         {importPreview ? (
                           <div className="mt-3 text-xs text-zinc-400">
                             <div className="font-medium text-zinc-200">{importPreview.fileName}</div>
                             <div className="mt-1 text-zinc-500">
-                              {importPreview.sessionsCount} session{importPreview.sessionsCount === 1 ? '' : 's'} •{' '}
-                              {importPreview.messagesCount} message{importPreview.messagesCount === 1 ? '' : 's'}
+                              {language === 'ru' ? <>Чатов: {importPreview.sessionsCount} • Сообщений: {importPreview.messagesCount}</> : <>{importPreview.sessionsCount} session{importPreview.sessionsCount === 1 ? '' : 's'} •{' '}
+                              {importPreview.messagesCount} message{importPreview.messagesCount === 1 ? '' : 's'}</>}
                             </div>
                           </div>
                         ) : null}
@@ -2637,36 +2668,36 @@ export function Settings({
                     <div>
                       <SectionCard
                         title={t("Speech backend")}
-                        description="Status for the text-to-speech backend configured from environment variables."
+                        description={t("Status for the text-to-speech backend configured from environment variables.")}
                         scope={t("Read only")}
                       >
                         <div>
                           <div className="flex items-center justify-between">
                             <span className="text-[13px] font-medium text-zinc-100">
-                              OpenAI TTS backend
+                              {t("OpenAI TTS backend")}
                             </span>
                             <div className="flex items-center gap-2">
                               <StatusBadge
                                 tone={credentialDiagnosticsLoading ? 'neutral' : credentialDiagnosticsError ? 'error' : ttsBackend.api_key_set ? 'neutral' : 'waiting'}
                               >
-                                {credentialDiagnosticsLoading ? 'checking' : credentialDiagnosticsError ? 'check failed' : ttsBackend.api_key_set ? 'Configured' : 'Not configured'}
+                                {t(credentialDiagnosticsLoading ? 'checking' : credentialDiagnosticsError ? 'check failed' : ttsBackend.api_key_set ? 'Configured' : 'Not configured')}
                               </StatusBadge>
                               <StatusBadge tone={ttsBackend.api_key_set ? 'success' : 'waiting'}>
-                                {ttsBackend.api_key_set ? 'key set' : 'key missing'}
+                                {t(ttsBackend.api_key_set ? 'key set' : 'key missing')}
                               </StatusBadge>
                             </div>
                           </div>
                           <div className="mt-2 space-y-1 text-xs text-zinc-500">
-                            <div>Key source: {sourceLabel(ttsBackend.api_key_source)}</div>
-                            <div>Speech inference has not been tested.</div>
-                            {credentialDiagnosticsError ? <div>Credential check: {credentialDiagnosticsError}</div> : null}
-                            <div className="break-all">Endpoint: {ttsBackend.endpoint}</div>
+                            <div>{t("Key source:")} {t(sourceLabel(ttsBackend.api_key_source))}</div>
+                            <div>{t("Speech inference has not been tested.")}</div>
+                            {credentialDiagnosticsError ? <div>{t("Credential check:")} {t(credentialDiagnosticsError)}</div> : null}
+                            <div className="break-all">{t("Endpoint:")} {ttsBackend.endpoint}</div>
                             <div>
-                              Model: <span className="font-mono text-zinc-300">{ttsBackend.model}</span>
+                              {t("Model:")} <span className="font-mono text-zinc-300">{ttsBackend.model}</span>
                               {' · '}
-                              Voice: <span className="font-mono text-zinc-300">{ttsBackend.voice}</span>
+                              {t("Voice:")} <span className="font-mono text-zinc-300">{ttsBackend.voice}</span>
                               {' · '}
-                              Format: <span className="font-mono text-zinc-300">{ttsBackend.format}</span>
+                              {t("Format:")} <span className="font-mono text-zinc-300">{ttsBackend.format}</span>
                             </div>
                           </div>
                         </div>

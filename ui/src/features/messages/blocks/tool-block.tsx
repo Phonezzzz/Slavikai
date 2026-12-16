@@ -1,3 +1,4 @@
+import { useLanguage } from '../../../app/language';
 import { useMemo } from 'react';
 import { AlertTriangle, Info, CheckCircle2, ChevronDown, Loader2, Wrench, XCircle } from 'lucide-react';
 
@@ -47,19 +48,20 @@ const readPayload = (call: Record<string, unknown>): unknown => {
 };
 
 export function ToolBlock({ traceId, summary, open, onToggle, report, activity, neutral }: ToolBlockProps) {
+  const { t } = useLanguage();
   const { loading, error, diagnostics } = useTraceDetails(open, traceId);
 
   const detailBody = useMemo(() => {
     const toolCalls = diagnostics?.toolCalls ?? [];
     const events = diagnostics?.events ?? [];
     if (loading) {
-      return <div className="message-details-empty">Loading trace details...</div>;
+      return <div className="message-details-empty">{t('Loading trace details...')}</div>;
     }
     if (error) {
-      return <div className="message-details-error">{error}</div>;
+      return <div className="message-details-error">{t(error)}</div>;
     }
     if (toolCalls.length === 0 && events.length === 0 && !report) {
-      return <div className="message-details-empty">No details.</div>;
+      return <div className="message-details-empty">{t('No details.')}</div>;
     }
 
     return (
@@ -100,20 +102,20 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
 
         {report ? (
           <div className="message-diagnostic-entry">
-            <div className="message-diagnostic-entry-title">MWV report</div>
+            <div className="message-diagnostic-entry-title">{t('MWV report')}</div>
             <pre className="message-diagnostic-pre">{JSON.stringify(report, null, 2)}</pre>
           </div>
         ) : null}
 
         {events.length > 0 ? (
           <div className="message-diagnostic-entry">
-            <div className="message-diagnostic-entry-title">Trace events</div>
+            <div className="message-diagnostic-entry-title">{t('Trace events')}</div>
             <pre className="message-diagnostic-pre">{JSON.stringify(events, null, 2)}</pre>
           </div>
         ) : null}
       </div>
     );
-  }, [diagnostics?.events, diagnostics?.toolCalls, error, loading, report, traceId]);
+  }, [t, diagnostics?.events, diagnostics?.toolCalls, error, loading, report, traceId]);
 
   const statusIcon = useMemo(() => {
     if (!activity) return null;
@@ -145,7 +147,7 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
       case 'approval_required':
         return 'approval required';
       case 'unknown':
-        return 'статус неизвестен';
+        return 'status unknown';
       default:
         return null;
     }
@@ -154,8 +156,8 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
   if (neutral) {
     return (
       <div>
-        <button type="button" className="message-diagnostic-toggle" title={summary}
-          aria-label={summary} aria-expanded={open} onClick={onToggle}>
+        <button type="button" className="message-diagnostic-toggle" title={t(summary)}
+          aria-label={t(summary)} aria-expanded={open} onClick={onToggle}>
           <Info className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
         <DetailsPanel open={open}>{detailBody}</DetailsPanel>
@@ -172,7 +174,7 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
             <span className="message-diagnostic-tool-name">{activity.toolName}</span>
             <span className="message-diagnostic-divider" />
             <span className={`message-diagnostic-status message-diagnostic-status--${activity.status}`}>
-              {statusLabel}
+              {statusLabel && t(statusLabel)}
             </span>
             {activity.summary ? (
               <>
@@ -187,9 +189,9 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
               onClick={onToggle}
               className="message-diagnostic-toggle"
               aria-expanded={open}
-              aria-label={open ? 'Hide tool details' : 'Show tool details'}
+              aria-label={t(open ? 'Hide tool details' : 'Show tool details')}
             >
-              <span>Details</span>
+              <span>{t('Details')}</span>
               <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
             </button>
           ) : null}
@@ -204,7 +206,7 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
       <div className="message-diagnostic-summary">
         <div className="message-diagnostic-left">
           <Wrench className="h-3.5 w-3.5" />
-          <span>Execution</span>
+          <span>{t('Execution')}</span>
           <span className="message-diagnostic-divider" />
           <span className="message-diagnostic-text">{summary}</span>
         </div>
@@ -213,9 +215,9 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity, 
           onClick={onToggle}
           className="message-diagnostic-toggle"
           aria-expanded={open}
-          aria-label={open ? 'Hide tool details' : 'Show tool details'}
+          aria-label={t(open ? 'Hide tool details' : 'Show tool details')}
         >
-          <span>Details</span>
+          <span>{t('Details')}</span>
           <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
         </button>
       </div>

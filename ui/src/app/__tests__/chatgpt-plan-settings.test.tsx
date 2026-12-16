@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { setLanguage } from '../language';
 import { Settings } from '../components/Settings';
 
 const accountId = '0123456789abcdef0123456789abcdef';
@@ -8,6 +9,7 @@ const authorizationUrl = 'https://auth.openai.com/api/accounts/authorize?state=f
 
 afterEach(() => {
   cleanup();
+  setLanguage('en');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -61,22 +63,22 @@ it('connects and manages an account explicitly through Settings', async () => {
   vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
 
   fireEvent.click(await screen.findByRole('button', { name: 'Models and connections' }));
-  fireEvent.click(await screen.findByRole('button', { name: 'Войти через ChatGPT' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign in with ChatGPT' }));
   await vi.waitFor(() => expect(popup.location.replace).toHaveBeenCalledWith(authorizationUrl));
   expect(popup.opener).toBeNull();
   expect(screen.queryByText('Рабочий аккаунт')).toBeNull();
   completeAuthorization();
-  fireEvent.click(screen.getByRole('button', { name: 'Обновить аккаунты и модели' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh accounts and models' }));
 
   const account = await screen.findByRole('group', { name: 'Рабочий аккаунт' });
-  expect(screen.getByText('Последний вход через ChatGPT подтверждён.')).toBeTruthy();
+  expect(screen.getByText('Your last ChatGPT sign-in was confirmed.')).toBeTruthy();
   await vi.waitFor(() => expect(onRefreshModels).toHaveBeenCalledOnce());
-  fireEvent.click(within(account).getByRole('button', { name: 'Войти повторно' }));
+  fireEvent.click(within(account).getByRole('button', { name: 'Sign in again' }));
   await vi.waitFor(() => expect(popup.location.replace).toHaveBeenCalledTimes(2));
-  fireEvent.click(within(account).getByRole('button', { name: 'Отключить' }));
-  await screen.findByText('Доступ в SlavikAI отключён. OpenAI не подтвердил отзыв разрешения.');
-  await within(account).findByText('Отключён');
-  expect(within(account).queryByRole('button', { name: 'Отключить' })).toBeNull();
+  fireEvent.click(within(account).getByRole('button', { name: 'Disconnect' }));
+  await screen.findByText('Disconnected in SlavikAI. OpenAI did not confirm that access was revoked.');
+  await within(account).findByText('Disconnected');
+  expect(within(account).queryByRole('button', { name: 'Disconnect' })).toBeNull();
   expect(onRefreshModels).toHaveBeenCalledTimes(2);
   const authBodies = fetchMock.mock.calls
     .filter(([url]) => url === '/ui/api/chatgpt-plan/authorize')
@@ -92,10 +94,10 @@ it('lets the owner disconnect an account without a subscription grant', async ()
 
   fireEvent.click(await screen.findByRole('button', { name: 'Models and connections' }));
   const account = await screen.findByRole('group', { name: 'Рабочий аккаунт' });
-  expect(within(account).getByText('Доступ по подписке не разрешён')).toBeTruthy();
-  fireEvent.click(within(account).getByRole('button', { name: 'Отключить' }));
+  expect(within(account).getByText('Subscription access not granted')).toBeTruthy();
+  fireEvent.click(within(account).getByRole('button', { name: 'Disconnect' }));
 
-  await within(account).findByText('Отключён');
+  await within(account).findByText('Disconnected');
   const disconnect = fetchMock.mock.calls.find(([url]) => url === '/ui/api/chatgpt-plan/disconnect');
   expect(JSON.parse(String(disconnect?.[1]?.body))).toEqual({ account_id: accountId });
 });
@@ -103,16 +105,16 @@ it('lets the owner disconnect an account without a subscription grant', async ()
 it('shows unavailable to the owner without starting account authorization', async () => {
   const { fetchMock } = fakeSettings({ available: false });
   fireEvent.click(await screen.findByRole('button', { name: 'Models and connections' }));
-  await screen.findByText('Подписка ChatGPT недоступна на этой установке.');
-  expect(screen.queryByRole('button', { name: 'Войти через ChatGPT' })).toBeNull();
+  await screen.findByText('ChatGPT subscriptions are unavailable on this installation.');
+  expect(screen.queryByRole('button', { name: 'Sign in with ChatGPT' })).toBeNull();
   expect(fetchMock.mock.calls.some(([url]) => url.startsWith('/ui/api/chatgpt-plan'))).toBe(false);
 });
 
 it('explains where to sign in when SlavikAI is running without login', async () => {
   fakeSettings({ available: false, unavailableReason: 'local_mode' });
   fireEvent.click(await screen.findByRole('button', { name: 'Models and connections' }));
-  await screen.findByText(/Сейчас SlavikAI открыт в режиме без входа/);
-  expect(screen.getByText(/войдите владельцем через Cloudflare Access/)).toBeTruthy();
+  await screen.findByText(/SlavikAI is running without sign-in/);
+  expect(screen.getByText(/sign in as the owner through Cloudflare Access/)).toBeTruthy();
 });
 
 it('does not display subscription controls for members', async () => {
@@ -126,8 +128,8 @@ it('offers a safe link when the browser blocks the sign-in tab', async () => {
   fakeSettings();
   vi.spyOn(window, 'open').mockReturnValue(null);
   fireEvent.click(await screen.findByRole('button', { name: 'Models and connections' }));
-  fireEvent.click(await screen.findByRole('button', { name: 'Войти через ChatGPT' }));
-  const link = await screen.findByRole('link', { name: 'Открыть страницу входа OpenAI' });
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign in with ChatGPT' }));
+  const link = await screen.findByRole('link', { name: 'Open the OpenAI sign-in page' });
   expect(link.getAttribute('href')).toBe(authorizationUrl);
   expect(link.getAttribute('target')).toBe('_blank');
   expect(link.getAttribute('rel')).toBe('noopener noreferrer');
@@ -138,8 +140,26 @@ it('rejects an authorization URL with a different origin', async () => {
   const popup = { opener: window, closed: false, close: vi.fn(), location: { replace: vi.fn() } };
   vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
   fireEvent.click(await screen.findByRole('button', { name: 'Models and connections' }));
-  fireEvent.click(await screen.findByRole('button', { name: 'Войти через ChatGPT' }));
-  await screen.findByText('Сервер не вернул допустимую ссылку входа OpenAI.');
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign in with ChatGPT' }));
+  await screen.findByText('The server did not return a valid OpenAI sign-in link.');
+  act(() => { setLanguage('ru'); });
+  expect(screen.getByText('Сервер не вернул допустимую ссылку входа OpenAI.')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Войти через ChatGPT' })).toBeTruthy();
+  expect(screen.queryByText('The server did not return a valid OpenAI sign-in link.')).toBeNull();
   expect(popup.location.replace).not.toHaveBeenCalled();
   expect(popup.close).toHaveBeenCalledOnce();
+});
+
+it('renders the server error code in the current language without repeating the request', async () => {
+  const { fetchMock } = fakeSettings();
+  const api = await screen.findByRole('button', { name: 'Models and connections' });
+  fetchMock.mockResolvedValueOnce(Response.json({
+    error: { code: 'chatgpt_plan_rate_limit', message: 'raw error' },
+  }, { status: 429 }));
+  fireEvent.click(api);
+  await screen.findByText('Too many ChatGPT requests. Try again later.');
+  act(() => { setLanguage('ru'); });
+  expect(screen.getByText('Слишком много запросов к ChatGPT. Повторите попытку позже.')).toBeTruthy();
+  expect(screen.queryByText('raw error')).toBeNull();
+  expect(fetchMock.mock.calls.filter(([url]) => url === '/ui/api/chatgpt-plan')).toHaveLength(1);
 });

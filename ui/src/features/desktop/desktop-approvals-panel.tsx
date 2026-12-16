@@ -1,3 +1,4 @@
+import { useLanguage } from '../../app/language';
 import { useEffect, useRef, useState } from 'react';
 
 type SavedRule = {
@@ -22,6 +23,7 @@ const parse = (payload: unknown, subject: string): SavedRule[] | null => {
 };
 
 export function DesktopApprovalsPanel({ subject }: { subject: string }) {
+  const { t } = useLanguage();
   const [rules, setRules] = useState<SavedRule[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
@@ -49,16 +51,16 @@ export function DesktopApprovalsPanel({ subject }: { subject: string }) {
     })();
     return () => { ++epoch.current; abort.abort(); };
   }, [subject, refresh]);
-  return <section aria-label="Saved Desktop rules" className="mt-3 space-y-3 text-xs text-zinc-400">
-    <div className="flex items-center justify-between gap-3"><span>Read only</span><button type="button" disabled={loading} onClick={() => setRefresh(value => value + 1)} className="rounded border border-zinc-700 px-3 py-2 disabled:opacity-40">Refresh saved Desktop rules</button></div>
-    <p>Source: saved Desktop policy at refresh. This list does not include active once/session approvals or prove that an action will be allowed. DENY rules take precedence.</p>
-    <p>Command, risk and non-file target restrictions may be hidden. This view cannot change or revoke access.</p>
-    {loading ? <p>Loading saved Desktop rules...</p> : error ? <p role="status">Saved Desktop rules are unavailable.</p> : rules?.length === 0 ? <p>No saved Desktop rules.</p> : rules?.map((rule, index) => <article key={`${rule.reference}:${index}`} className="space-y-2 rounded-lg border border-zinc-800 p-3">
-      <p>{rule.tool ?? 'Unavailable tool'}:{rule.action ?? 'Unavailable action'}</p>
-      <p>Saved effect: {rule.effect} · Recorded source: {rule.source}</p>
-      {rule.target_kind === 'path' ? <p className="break-all">{rule.target_path}</p> : <p>{rule.target_kind === 'none' ? 'Applies to actions without a target.' : 'Target restriction present; contents hidden.'}</p>}
-      {rule.command_restriction_present ? <p>Command restriction present; contents hidden.</p> : null}
-      {rule.risk_restriction_present ? <p>Risk restriction present; contents hidden.</p> : null}
+  return <section aria-label={t("Saved Desktop rules")} className="mt-3 space-y-3 text-xs text-zinc-400">
+    <div className="flex items-center justify-between gap-3"><span>{t("Read only")}</span><button type="button" disabled={loading} onClick={() => setRefresh(value => value + 1)} className="rounded border border-zinc-700 px-3 py-2 disabled:opacity-40">{t("Refresh saved Desktop rules")}</button></div>
+    <p>{t("Source: saved Desktop policy at refresh. This list does not include active once/session approvals or prove that an action will be allowed. DENY rules take precedence.")}</p>
+    <p>{t("Command, risk and non-file target restrictions may be hidden. This view cannot change or revoke access.")}</p>
+    {loading ? <p>{t("Loading saved Desktop rules...")}</p> : error ? <p role="status">{t("Saved Desktop rules are unavailable.")}</p> : rules?.length === 0 ? <p>{t("No saved Desktop rules.")}</p> : rules?.map((rule, index) => <article key={`${rule.reference}:${index}`} className="space-y-2 rounded-lg border border-zinc-800 p-3">
+      <p>{rule.tool ?? t('Unavailable tool')}:{rule.action ?? t('Unavailable action')}</p>
+      <p>{t("Saved effect:")} {rule.effect} {t("· Recorded source:")} {rule.source}</p>
+      {rule.target_kind === 'path' ? <p className="break-all">{rule.target_path}</p> : <p>{rule.target_kind === 'none' ? t('Applies to actions without a target.') : t('Target restriction present; contents hidden.')}</p>}
+      {rule.command_restriction_present ? <p>{t("Command restriction present; contents hidden.")}</p> : null}
+      {rule.risk_restriction_present ? <p>{t("Risk restriction present; contents hidden.")}</p> : null}
     </article>)}
   </section>;
 }

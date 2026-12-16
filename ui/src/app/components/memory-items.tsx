@@ -119,7 +119,7 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
       if (data.status !== 'deleted') throw new Error('Deletion result is unavailable. Reload to check Memory.');
       setNotice('Memory item deleted.'); setPreview(null); deleted = true;
     } catch (reason) {
-      if (valid()) { setPreview(null); setError(`${reason instanceof Error ? reason.message : 'Deletion result is unavailable.'} A failed connection does not prove that deletion was cancelled.`); }
+      if (valid()) { setPreview(null); setError(`${t(reason instanceof Error ? reason.message : 'Deletion result is unavailable.')} ${t('A failed connection does not prove that deletion was cancelled.')}`); }
     } finally {
       writes.delete(operation);
       if (!writes.size) pendingWrites.delete(subject);
@@ -137,13 +137,13 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
       <p className="mt-2 text-xs text-zinc-500">{t("Delete removes only the selected saved item and its Memory search vector. Chat history, inbox, preferences, traces and backups remain. Existing chat context may still contain a copy. This is not secure disk erasure.")}</p>
       {loading ? <p role="status" className="mt-3 text-xs text-zinc-400">{t("Loading Memory…")}</p> : null}
       {busy && !preview ? <p role="status" className="mt-3 text-xs text-zinc-400">{t("Preparing deletion preview…")}</p> : null}
-      {error ? <p role="alert" className="mt-3 text-xs text-red-300">{error}</p> : null}
-      {notice ? <p role="status" className="mt-3 text-xs text-emerald-300">{notice}</p> : null}
+      {error ? <p role="alert" className="mt-3 text-xs text-red-300">{t(error)}</p> : null}
+      {notice ? <p role="status" className="mt-3 text-xs text-emerald-300">{t(notice)}</p> : null}
       {!loading && !error && !items.length ? <p className="mt-3 text-xs text-zinc-400">{t("No saved Memory items.")}</p> : null}
       <div className="mt-3 space-y-3">
         {items.map(item => <article key={item.atom_id} className="rounded-lg border border-zinc-800 p-3">
           <p className="whitespace-pre-wrap break-words text-sm text-zinc-200">{item.summary_text || item.stable_key}</p>
-          <p className="mt-1 text-xs text-zinc-500">{item.claim_type} · {item.status}{item.pinned ? ' · Pinned' : ''}</p>
+          <p className="mt-1 text-xs text-zinc-500">{item.claim_type} · {item.status}{item.pinned ? t(' · Pinned') : ''}</p>
           <pre className="my-2 whitespace-pre-wrap break-all text-xs text-zinc-400">{JSON.stringify(item.value_json, null, 2)}</pre>
           <button type="button" className={button} disabled={loading || busy || !!preview} onClick={() => void review(item)}>{t("Review deletion")}</button>
           {preview?.item.atom_id === item.atom_id ? <div role="group" aria-label={t("Deletion preview")} className="mt-4 rounded-lg border border-red-900/60 p-3">
