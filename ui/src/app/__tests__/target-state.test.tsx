@@ -58,7 +58,7 @@ describe('bridgeTargetStateLine', () => {
     );
     expect(line?.tone).toBe('muted');
     expect(line?.text).toContain('Компьютер отвечает');
-    expect(line?.text).toContain('Незавершённых остановок процессов нет');
+    expect(line?.text).toContain('Неподтверждённых остановок процессов рабочего стола нет');
     expect(line?.text).toContain('обновлено');
     expect(line?.text).not.toContain('устареть');
   });
@@ -68,7 +68,7 @@ describe('bridgeTargetStateLine', () => {
       { kind: 'known', unconfirmedStopCount: 3, readAt: fresh }, now,
     );
     expect(line?.tone).toBe('warn');
-    expect(line?.text).toContain('Неподтверждённых остановок процессов: 3');
+    expect(line?.text).toContain('Неподтверждённых остановок процессов рабочего стола: 3');
   });
 
   it('unknown and not_configured are explicit, absent is silent', () => {
@@ -105,7 +105,7 @@ describe('TargetStateNotice', () => {
     render(<TargetStateNotice />);
     await act(async () => { await Promise.resolve(); });
     expect(fetcher).toHaveBeenCalledWith('/ui/api/target-state', expect.anything());
-    expect(screen.getByText(/Неподтверждённых остановок процессов: 1/)).toBeTruthy();
+    expect(screen.getByText(/Неподтверждённых остановок процессов рабочего стола: 1/)).toBeTruthy();
     expect(screen.getByText('Браузер: состояние неизвестно.')).toBeTruthy();
   });
 
@@ -114,6 +114,35 @@ describe('TargetStateNotice', () => {
     const { container } = render(<TargetStateNotice />);
     await act(async () => { await Promise.resolve(); });
     expect(container.textContent).toBe('');
+  });
+
+
+  it('a delayed earlier answer never overwrites a fresher one', async () => {
+    const pending: Array<(value: Response) => void> = [];
+    vi.stubGlobal('fetch', vi.fn(
+      () => new Promise<Response>((resolve) => { pending.push(resolve); }),
+    ));
+    render(<TargetStateNotice />);
+    // Focus refetch starts before the mount request resolves.
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(pending).toHaveLength(2);
+    const payload = (count: number) => response({
+      ok: true,
+      bridge: {
+        state: 'known', unconfirmed_stop_count: count, reason: 'ok', error: null,
+        read_at: new Date().toISOString(),
+      },
+      browser: null,
+    });
+    // The fresher answer (count 1) lands first, the delayed earlier
+    // answer (count 0) after it: the warning must survive.
+    await act(async () => { pending[1](payload(1)); });
+    expect(screen.getByText(/Неподтверждённых остановок процессов рабочего стола: 1/))
+      .toBeTruthy();
+    await act(async () => { pending[0](payload(0)); });
+    expect(screen.getByText(/Неподтверждённых остановок процессов рабочего стола: 1/))
+      .toBeTruthy();
+    expect(screen.queryByText(/остановок процессов рабочего стола нет/)).toBeNull();
   });
 
   it('a failed fetch is unknown, never a clean state', async () => {

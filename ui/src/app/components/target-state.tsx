@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import {
   bridgeTargetStateLine,
@@ -15,25 +15,33 @@ type LoadState =
 
 // Honest computer/browser target state for the computer
 // environment. The fact is fetched from the owner-only
-// the target-state endpoint on mount and on window focus; between
+// target-state endpoint on mount and on window focus; between
 // fetches the line carries its server read time and is marked
-// stale past the bound instead of posing as current. A denial
-// (member/automation) renders nothing: the UI asserts no target
-// state for a principal the server does not serve it to. A failed
-// fetch is unknown, never a clean state.
+// stale past the bound instead of posing as current. Overlapping
+// fetches are sequenced: only the latest request may write state,
+// so a delayed earlier answer never overwrites a fresher one. A
+// denial (member/automation) renders nothing: the UI asserts no
+// target state for a principal the server does not serve it to. A
+// failed fetch is unknown, never a clean state.
 export function TargetStateNotice() {
   const [load, setLoad] = useState<LoadState>({ kind: 'loading' });
   const [, setTick] = useState(0);
+  const requestSeqRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    const controller = new AbortController();
     const loadFact = async () => {
+      const seq = ++requestSeqRef.current;
+      controllerRef.current?.abort();
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      const isCurrent = () => !cancelled && seq === requestSeqRef.current;
       try {
         const response = await fetch('/ui/api/target-state', {
           signal: controller.signal,
         });
-        if (cancelled) {
+        if (!isCurrent()) {
           return;
         }
         if (response.status === 401 || response.status === 403) {
@@ -45,11 +53,11 @@ export function TargetStateNotice() {
           return;
         }
         const payload: unknown = await response.json();
-        if (!cancelled) {
+        if (isCurrent()) {
           setLoad({ kind: 'loaded', fact: classifyTargetState(payload) });
         }
       } catch {
-        if (!cancelled) {
+        if (isCurrent()) {
           setLoad({ kind: 'failed' });
         }
       }
@@ -62,7 +70,8 @@ export function TargetStateNotice() {
     const interval = window.setInterval(() => setTick((value) => value + 1), 15_000);
     return () => {
       cancelled = true;
-      controller.abort();
+      requestSeqRef.current += 1;
+      controllerRef.current?.abort();
       window.removeEventListener('focus', onFocus);
       window.clearInterval(interval);
     };

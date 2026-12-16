@@ -7,8 +7,10 @@ import { formatUpdatedAtLabel } from './session-payload';
 // The bridge fact is the server's read-only stop-registry read. A
 // "known" answer proves the daemon answered that read at `read_at`;
 // it does not prove desktop control readiness or capabilities, so
-// the wording claims only the answer and the unconfirmed-stop
-// count. Absent means the payload carries no fact at all (older
+// the wording claims only the answer and the desktop-registry
+// unconfirmed-stop count. Host-process stops live in a separate
+// registry this read does not cover, so the wording must not
+// claim their absence. Absent means the payload carries no fact at all (older
 // server): assert nothing. Present but unreadable is unknown,
 // never a clean state. The browser fact does not exist server-side
 // yet (explicit null, see
@@ -97,12 +99,12 @@ export const bridgeTargetStateLine = (
     case 'known':
       if (bridge.unconfirmedStopCount > 0) {
         return {
-          text: `Компьютер отвечает. Неподтверждённых остановок процессов: ${bridge.unconfirmedStopCount} — они могут ещё работать.${freshnessSuffix(bridge.readAt, now)}`,
+          text: `Компьютер отвечает. Неподтверждённых остановок процессов рабочего стола: ${bridge.unconfirmedStopCount} — они могут ещё работать.${freshnessSuffix(bridge.readAt, now)}`,
           tone: 'warn',
         };
       }
       return {
-        text: `Компьютер отвечает. Незавершённых остановок процессов нет.${freshnessSuffix(bridge.readAt, now)}`,
+        text: `Компьютер отвечает. Неподтверждённых остановок процессов рабочего стола нет.${freshnessSuffix(bridge.readAt, now)}`,
         tone: 'muted',
       };
     case 'not_configured':
