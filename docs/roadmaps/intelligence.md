@@ -2,7 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-Сверено с `60167051`. Датированные срезы показывают границы доказательства.
+Сверено с `8dde5911`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -19,9 +19,15 @@
 
 **Дополнительная приёмка (target).** Восстановить canonical memory и provenance по principal и пересобрать vectors без автоматического внешнего egress.
 
-**Факт.** Три параллельных SQLite-хранилища памяти не сведены. По K-8 требуется явное подтверждение каждой записи.
-Осталось уточнить связь extracted atom с исходной ревизией, основание retrieval и
-инвалидирование.
+**Факт.** Три SQLite-хранилища сведены по смыслу, а не физически в один файл
+(решение Intelligence в рамках мандата, Slice 28): canonical — единственная
+curated memory и единственный источник retrieval; categorized — staging
+(inbox/triage), откатегоризированные записи сами по себе не curated knowledge
+и попадают в canonical только promotion-путём через явный confirm;
+companion — история Run и feedback, не curated memory (K-8), promotion из
+него нет. Физическое слияние файлов не требуется: границы владения и
+principal-scoping у хранилищ разные, а смысловая граница теперь одна.
+По K-8 требуется явное подтверждение каждой записи.
 
 **Объём.**
 1. Инвентаризация текущих путей чтения и записи памяти (E07-T01-подобная работа): кто пишет,
@@ -92,7 +98,19 @@
    тип ошибки vector search при полном fallback, packed и
    pack-dropped ключи. Граница: объяснение — метаданные потребителя,
    в prompt не попадает и доверие к retrieved-контенту не повышает;
-   сведение хранилищ по смыслу — следующий срез.
+   Slice 28 дал promotion categorized → canonical
+   (`memory/categorized_promotion.py`): preview ничего не пишет и показывает
+   claim, совместимый с memory_save preview; запись только при явном
+   `confirmed=True`, dangerous категории (rules/preferences) требуют
+   отдельного `allow_dangerous=True`, inbox не промоутится до triage,
+   deprecated-атом promotion не воскрешает. Идемпотентность по fingerprint:
+   stable_key детерминирован от (category, fingerprint), проверка
+   provenance и upsert — одна immediate-транзакция, повторный confirm —
+   `already_promoted` без роста support/confidence/revision/claim_count;
+   provenance — `source_kind="categorized_item"`, `source_id=item.id`,
+   staging-запись и история Run не мутируют. Граница: wiring promotion в
+   HTTP/UI и vector sync после promotion — композиция Interaction/Execution
+   поверх этого механизма; авто-промоушена нет.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.
@@ -369,7 +387,7 @@ Slice 18 закрыл lifecycle кандидатов `_candidates`: cap точн
 
 | Вопрос | Владелец |
 |---|---|
-| Сводить ли три хранилища памяти в одно | Intelligence после инвентаризации в рамках мандата |
+| Wiring categorized promotion в HTTP/UI (confirm-поверхность) | Interaction, механизм — Intelligence (Slice 28) |
 | Конкретные значения лимитов по маршрутам и резерва ответа в токенах | Intelligence и Execution в пределах выделенных ресурсов |
 | Допуск локальной модели (Ollama) и members | Owner, после проверки роли и middleware |
 

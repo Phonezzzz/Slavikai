@@ -504,6 +504,27 @@ class CanonicalAtomStore:
         ).fetchall()
         return [self._row_to_source(row) for row in rows]
 
+    def has_claim_source(
+        self,
+        stable_key: str,
+        *,
+        source_kind: str,
+        source_id: str,
+        claim_type: ClaimType,
+    ) -> bool:
+        """Точная проверка provenance без капа списка источников.
+
+        Нужна идемпотентности promotion: повторный confirm того же
+        источника не должен зависеть от того, попал ли он в обрезанный
+        ``list_atom_sources`` при большом числе источников.
+        """
+        row = self.conn.execute(
+            "SELECT 1 FROM atom_claim_source WHERE stable_key = ? "
+            "AND source_kind = ? AND source_id = ? AND claim_type = ? LIMIT 1",
+            (stable_key.strip(), source_kind, source_id, claim_type.value),
+        ).fetchone()
+        return row is not None
+
     def sources_for_atoms(
         self, stable_keys: list[str], *, per_atom_limit: int = 20
     ) -> dict[str, list[AtomClaimSource]]:
