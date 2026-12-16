@@ -728,11 +728,19 @@ class CulMcpBackend(DesktopBackend):
                 handle_id = entry.get("handle_id")
                 generation = entry.get("generation")
                 if isinstance(handle_id, str) and isinstance(generation, int):
-                    self._broker_client.request(
+                    stopped = self._broker_client.request(
                         BrokerCapability.HANDLE_STOP,
                         {"handle_id": handle_id, "generation": generation},
                         timeout_s=CUL_STOP_WAIT_S * 2 + 5.0,
                     )
+                    if stopped.get("confirmed") is not True:
+                        # Settlement unconfirmed: keep the addressable
+                        # target so cleanup/stop() re-checks it
+                        # instead of reporting success over a live CUL.
+                        with self._state_lock:
+                            self._broker_handle_id = handle_id
+                            self._broker_generation = generation
+                            self._kill_confirmed = False
         except (BrokerUnavailable, BrokerRemoteError):
             pass
 

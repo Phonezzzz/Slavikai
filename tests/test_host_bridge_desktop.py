@@ -6229,6 +6229,11 @@ def test_store_screenshot_chmod_eacces_is_typed(
             raise OSError(errno.EACCES, "Permission denied")
         real_chmod(path, *args, **kwargs)  # type: ignore[arg-type]
 
+    # Pre-existing wrong-mode dir: chmod is required (a fresh dir is
+    # created 0o700 and chmod is skipped for confined seccomp).
+    shots_parent = config.screenshots_dir / "desktop-screenshots"
+    shots_parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(shots_parent, 0o755)
     monkeypatch.setattr(os, "chmod", failing_chmod)
     with pytest.raises(DesktopError) as excinfo:
         _call(service, "host.desktop.screenshot", {"window_id": 1})
@@ -6309,6 +6314,11 @@ def test_store_screenshot_chmod_eacces_message_is_stable(
             raise OSError(errno.EACCES, "Permission denied", str(path))
         real_chmod(path, *args, **kwargs)  # type: ignore[arg-type]
 
+    # Pre-existing wrong-mode dir: chmod is required (a fresh dir is
+    # created 0o700 and chmod is skipped for confined seccomp).
+    shots_parent = config.screenshots_dir / "desktop-screenshots"
+    shots_parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(shots_parent, 0o755)
     monkeypatch.setattr(os, "chmod", failing_chmod)
     with pytest.raises(DesktopError) as excinfo:
         _call(service, "host.desktop.screenshot", {"window_id": 1})

@@ -66,6 +66,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import threading
 import time
 import typing
@@ -3971,8 +3972,13 @@ class HostDesktopService:
         # does not catch, so the daemon connection died with no response
         # frame. Converted here, at the file seam, like the open below.
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            os.chmod(path.parent, 0o700)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # Confined worker seccomp denies chmod; a directory this
+            # process created already carries 0o700 (mkdir mode is
+            # only masked by umask group/other bits, which 0o700
+            # lacks). Chmod only a pre-existing wrong-mode dir.
+            if stat.S_IMODE(os.stat(path.parent).st_mode) != 0o700:
+                os.chmod(path.parent, 0o700)
         except OSError as exc:
             # DOT [FINDING] 2026-12-04 21:48 (P2): str(exc) carries the
             # absolute host path for a real filesystem error — it stays
@@ -4012,7 +4018,8 @@ class HostDesktopService:
         except OSError:
             created_stat = None
         try:
-            os.fchmod(fd, 0o600)
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
                 # DOT [FINDING] 2026-12-03 16:51 (P1): record the

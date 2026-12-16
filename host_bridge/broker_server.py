@@ -41,7 +41,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import IO, Any, Final, cast
 
@@ -147,8 +147,20 @@ class BrokerServer:
         # yet: a STOP landing here is unconfirmed, never proof of
         # absence, and the spawn thread must not launch past it.
         self._spawning: set[str] = set()
+        # PR_SET_PDEATHSIG binds to the creating THREAD on Linux.
+        # CUL Popen therefore runs on this long-lived thread, never
+        # on a per-request thread whose exit would SIGTERM the CUL
+        # while the broker is alive.
+        self._spawn_queue: queue.Queue[
+            tuple[Callable[[], subprocess.Popen[str]], threading.Event, dict[str, object]]
+        ] = queue.Queue()
+        self._spawn_thread = threading.Thread(
+            target=self._spawn_loop, name="broker-spawn", daemon=True
+        )
+        self._spawn_thread.start()
         self._children_lock = threading.Lock()
         self._a11y_bus_address: str | None = None
+        self._a11y_bus_address_at: float = 0.0
         self._a11y_lock = threading.Lock()
         # Process preparation/validation runs broker-side from the
         # same config: the service is used for profile validation
@@ -288,6 +300,28 @@ class BrokerServer:
                 raise BridgeConfigError(
                     f"broker orphan sweep failed: scope {unit_name} still present"
                 )
+
+    def _spawn_loop(self) -> None:
+        while True:
+            factory, done, box = self._spawn_queue.get()
+            try:
+                box["proc"] = factory()
+            except BaseException as exc:  # noqa: BLE001 - relayed to caller
+                box["error"] = exc
+            finally:
+                done.set()
+
+    def _popen_on_spawn_thread(
+        self, factory: Callable[[], subprocess.Popen[str]]
+    ) -> subprocess.Popen[str]:
+        done = threading.Event()
+        box: dict[str, object] = {}
+        self._spawn_queue.put((factory, done, box))
+        done.wait()
+        error = box.get("error")
+        if error is not None:
+            raise error  # type: ignore[misc]
+        return box["proc"]  # type: ignore[return-value]
 
     def serve_forever(self) -> None:
         if self._listener is None:
@@ -486,25 +520,27 @@ class BrokerServer:
         verified_fd: int | None = None
         try:
             verified_fd = self._open_verified_binary(config)
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-c",
-                    _TRAMPOLINE_SRC,
-                    str(config.binary),
-                    "mcp",
-                    str(verified_fd),
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=env,
-                start_new_session=True,
-                pass_fds=(verified_fd,),
+            proc = self._popen_on_spawn_thread(
+                lambda: subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        _TRAMPOLINE_SRC,
+                        str(config.binary),
+                        "mcp",
+                        str(verified_fd),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=env,
+                    start_new_session=True,
+                    pass_fds=(verified_fd,),
+                )
             )
         except (BrokerError, OSError) as exc:
             with self._children_lock:
@@ -781,7 +817,10 @@ class BrokerServer:
 
     def _atspi_bus_address(self, config: DesktopConfig) -> str | None:
         with self._a11y_lock:
-            if self._a11y_bus_address is not None:
+            if (
+                self._a11y_bus_address is not None
+                and time.monotonic() - self._a11y_bus_address_at < 60.0
+            ):
                 return self._a11y_bus_address
         try:
             env = desktop_subprocess_env_for_read(config)
@@ -812,6 +851,7 @@ class BrokerServer:
         with self._a11y_lock:
             if address is not None:
                 self._a11y_bus_address = address
+                self._a11y_bus_address_at = time.monotonic()
             return self._a11y_bus_address
 
     def _atspi_role(self, config: DesktopConfig, object_ref: str) -> int | None:
@@ -841,6 +881,12 @@ class BrokerServer:
             env=env,
         )
         if completed is None or completed.returncode != 0:
+            # The bus may have restarted under a new address: drop
+            # the cache so the next lookup re-resolves instead of
+            # pinning every future run to a dead bus.
+            with self._a11y_lock:
+                self._a11y_bus_address = None
+                self._a11y_bus_address_at = 0.0
             return None
         match = re.search(r"\(uint32 (\d+),\)", completed.stdout)
         return int(match.group(1)) if match else None
