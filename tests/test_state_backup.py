@@ -338,7 +338,7 @@ def test_restore_refuses_paths_outside_allowlist(tmp_path: Path, evil_path: str)
     with pytest.raises(state_backup.StateBackupError):
         state_backup.restore(str(target), str(archive))
     assert not (tmp_path / "escape.txt").exists()
-    assert list(target.iterdir()) == []
+    assert [child.name for child in target.iterdir()] == [state_backup.STATE_LOCK_NAME]
 
 
 def test_restore_refuses_hash_mismatch_without_partial_write(tmp_path: Path) -> None:
@@ -361,7 +361,7 @@ def test_restore_refuses_hash_mismatch_without_partial_write(tmp_path: Path) -> 
     )
     with pytest.raises(state_backup.StateBackupError, match="hash mismatch"):
         state_backup.restore(str(target), str(archive))
-    assert list(target.iterdir()) == []
+    assert [child.name for child in target.iterdir()] == [state_backup.STATE_LOCK_NAME]
 
 
 def test_makefile_clean_targets_are_guarded_and_state_preserving() -> None:
@@ -430,3 +430,71 @@ def test_restore_rollback_removes_marker_staging_and_published_files(
     assert not (root / ".run" / "ui_settings.json").exists()
     assert not (root / ".run" / state_backup.RESTORE_MARKER_NAME).exists()
     assert not (root / ".restore-staging-crash").exists()
+
+
+def test_backup_includes_sandbox_root_files_and_journal_suffix(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    _seed_state(source)
+    _write(source / "sandbox" / "notes.txt", "owner root file")
+    _write(source / "sandbox" / "project" / "notes-journal", "not a sidecar")
+    _write(
+        source / "sandbox-principals" / ("a" * 64) / "notes.txt",
+        "member root file",
+    )
+    target.mkdir()
+    archive = tmp_path / "backup.tar.gz"
+    state_backup.backup(str(source), str(archive))
+    state_backup.restore(str(target), str(archive))
+    assert (target / "sandbox" / "notes.txt").read_text(encoding="utf-8") == ("owner root file")
+    assert (target / "sandbox" / "project" / "notes-journal").read_text(
+        encoding="utf-8"
+    ) == "not a sidecar"
+    assert (target / "sandbox-principals" / ("a" * 64) / "notes.txt").read_text(
+        encoding="utf-8"
+    ) == "member root file"
+
+
+def test_state_lease_lock_inode_survives_failed_acquire(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    with state_backup._state_lease(root, root / ".run"):
+        lock = root / state_backup.STATE_LOCK_NAME
+        inode = lock.stat().st_ino
+        with pytest.raises(state_backup.StateBackupError, match="already running"):
+            with state_backup._state_lease(root, root / ".run"):
+                pass
+        assert lock.exists()
+        assert lock.stat().st_ino == inode
+        with pytest.raises(state_backup.StateBackupError, match="already running"):
+            with state_backup._state_lease(root, root / ".run"):
+                pass
+
+
+def test_restore_rollback_with_hardlinked_task_runs_db(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    _make_db(root / ".run" / "task_runs.db", "run")
+    staging = root / ".restore-staging-crash"
+    staging.mkdir(parents=True)
+    os.link(root / ".run" / "task_runs.db", staging / "task_runs.db")
+    _write(
+        root / ".run" / state_backup.RESTORE_MARKER_NAME,
+        json.dumps({"entries": [".run/task_runs.db"]}),
+    )
+    state_backup.restore_rollback(str(root), "ROLLBACK-RESTORE")
+    assert not (root / ".run" / "task_runs.db").exists()
+    assert not staging.exists()
+    assert not (root / ".run" / state_backup.RESTORE_MARKER_NAME).exists()
+
+
+def test_backup_refuses_manifest_over_restore_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    monkeypatch.setattr(state_backup, "MAX_MANIFEST_BYTES", 10)
+    with pytest.raises(state_backup.StateBackupError, match="manifest exceeds"):
+        state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    assert not (tmp_path / "backup.tar.gz").exists()

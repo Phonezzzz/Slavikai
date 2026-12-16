@@ -77,7 +77,7 @@ EPHEMERAL_RUN_FILES = frozenset(
     }
 )
 EPHEMERAL_RUN_DIRS = frozenset({"ci-artifacts"})
-SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+SQLITE_SIDECAR_SUFFIXES = (".db-wal", ".db-shm", ".db-journal")
 
 # Local config that is state, not code and not a credential store.
 # api_keys.json / web_search_api_key.txt are excluded as secrets;
@@ -98,10 +98,10 @@ MEMORY_DB_NAMES = frozenset(
 MAX_BACKUP_ENTRIES = 100_000
 MAX_BACKUP_TOTAL_BYTES = 10 * 1024 * 1024 * 1024
 MAX_BACKUP_FILE_BYTES = 4 * 1024 * 1024 * 1024
+MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 STATE_LOCK_NAME = ".state-operation.lock"
 RESTORE_MARKER_NAME = ".restore-in-progress"
 TRACKED_SANDBOX_FILES = frozenset({"sandbox/shell_config.json", "sandbox/audio/test.wav"})
-BACKUP_TREES = ("sandbox/project", "sandbox/audio", "sandbox/principals")
 EXCLUDED_FROM_BACKUP = (
     ".env (secret; re-enter after restore)",
     "config/api_keys.json (secret; re-enter after restore)",
@@ -297,7 +297,11 @@ def _state_lease(root: Path, run_dir: Path, *, allow_incomplete: bool = False) -
     if state_dir.is_symlink():
         raise StateBackupError("refusing symlinked .run state directory")
     state_dir.mkdir(mode=0o700, exist_ok=True)
-    lock_path = state_dir / STATE_LOCK_NAME
+    # Permanent lock file at the project root: unlinking it on release
+    # would let a third operation create a new inode and acquire the
+    # lease while the first still runs, and clean-runtime-state deletes
+    # .run itself. The file is gitignored and never backed up.
+    lock_path = root / STATE_LOCK_NAME
     lock_fd = os.open(
         lock_path,
         os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
@@ -317,7 +321,13 @@ def _state_lease(root: Path, run_dir: Path, *, allow_incomplete: bool = False) -
                 0o600,
             )
             info = os.fstat(task_fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            # A crashed restore can leave task_runs.db hardlinked to
+            # its staging copy; rollback must still be able to enter.
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or (info.st_nlink != 1 and not allow_incomplete)
+            ):
                 raise StateBackupError(
                     "task_runs.db is not an owned regular file; refusing state operation"
                 )
@@ -336,10 +346,7 @@ def _state_lease(root: Path, run_dir: Path, *, allow_incomplete: bool = False) -
     finally:
         if task_fd is not None:
             os.close(task_fd)
-        try:
-            lock_path.unlink(missing_ok=True)
-        finally:
-            os.close(lock_fd)
+        os.close(lock_fd)
         if created_state_dir:
             try:
                 state_dir.rmdir()
@@ -507,7 +514,7 @@ def _collect_tree(
                 continue
             if top and child.name in exclude_top_files:
                 continue
-            if _is_sqlite_sidecar(child.name):
+            if sqlite_dbs and _is_sqlite_sidecar(child.name):
                 continue
             if child.is_symlink():
                 raise StateBackupError(f"refusing to back up symlink in state tree: {child_rel}")
@@ -604,25 +611,11 @@ def _collect_memory(root: Path, entries: dict[str, Entry]) -> None:
 
 
 def _collect_sandbox(root: Path, entries: dict[str, Entry]) -> None:
-    sandbox = _check_ancestors_not_symlinks(root, "sandbox")
-    if os.path.lexists(sandbox):
-        if sandbox.is_symlink() or not sandbox.is_dir():
-            raise StateBackupError("sandbox is not a directory")
-        with os.scandir(sandbox) as scan:
-            children = sorted(scan, key=lambda item: item.name)
-        for child in children:
-            if child.name in {"project", "audio", "principals"}:
-                if child.is_symlink() or not child.is_dir(follow_symlinks=False):
-                    raise StateBackupError(f"sandbox/{child.name} is not a directory")
-            elif child.name == "shell_config.json":
-                continue  # tracked fixture/config, restored by checkout
-            else:
-                raise StateBackupError(
-                    f"refusing to silently skip unknown sandbox entry: {child.name}"
-                )
-        entries["sandbox"] = Entry(path="sandbox", kind="dir", mode=0o700)
-        for tree in BACKUP_TREES:
-            _collect_tree(root, tree, entries, private=False)
+    # The filesystem tool's owner root is sandbox/ itself and a member
+    # root is sandbox-principals/<hash>/ itself, so arbitrary regular
+    # files there are user state, not unknown entries. Tracked
+    # fixtures are excluded inside _collect_tree.
+    _collect_tree(root, "sandbox", entries, private=False)
     principals = _check_ancestors_not_symlinks(root, "sandbox-principals")
     if not os.path.lexists(principals):
         return
@@ -639,23 +632,12 @@ def _collect_sandbox(root: Path, entries: dict[str, Entry]) -> None:
             or any(char not in "0123456789abcdef" for char in principal.name)
         ):
             raise StateBackupError(f"unexpected entry in sandbox-principals: {principal.name}")
-        entries[f"sandbox-principals/{principal.name}"] = Entry(
-            path=f"sandbox-principals/{principal.name}", kind="dir", mode=0o700
+        _collect_tree(
+            root,
+            f"sandbox-principals/{principal.name}",
+            entries,
+            private=False,
         )
-        with os.scandir(principal.path) as scan:
-            children = sorted(scan, key=lambda item: item.name)
-        for child in children:
-            if child.name not in {"project", "audio"}:
-                raise StateBackupError(
-                    "refusing to silently skip unknown sandbox principal entry: "
-                    f"{principal.name}/{child.name}"
-                )
-            _collect_tree(
-                root,
-                f"sandbox-principals/{principal.name}/{child.name}",
-                entries,
-                private=False,
-            )
 
 
 def _collect_entries(root: Path) -> list[Entry]:
@@ -956,6 +938,11 @@ def _backup_locked(root: Path, output_arg: str, run_dir: Path) -> None:
         manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True).encode(
             "utf-8"
         )
+        if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+            raise StateBackupError(
+                "backup manifest exceeds the restore safety cap; "
+                "refusing to publish an unrestorable archive"
+            )
         manifest_path = staging / MANIFEST_NAME
         manifest_path.write_bytes(manifest_bytes)
         os.chmod(manifest_path, 0o600)
@@ -1046,11 +1033,7 @@ def _validate_manifest_path(path: str) -> None:
         return
     if path in TRACKED_SANDBOX_FILES:
         raise StateBackupError(f"tracked fixture in backup manifest: {path}")
-    if (
-        path == "sandbox"
-        or path.startswith(("sandbox/project/", "sandbox/audio/", "sandbox/principals/"))
-        or path in {"sandbox/project", "sandbox/audio", "sandbox/principals"}
-    ):
+    if path == "sandbox" or path.startswith("sandbox/"):
         return
     parts = pure.parts
     if path == "sandbox-principals":
@@ -1060,7 +1043,6 @@ def _validate_manifest_path(path: str) -> None:
         and parts[0] == "sandbox-principals"
         and len(parts[1]) == 64
         and all(char in "0123456789abcdef" for char in parts[1])
-        and (len(parts) == 2 or parts[2] in {"project", "audio"})
     ):
         return
     if path == "skills/_candidates" or path.startswith("skills/_candidates/"):
@@ -1187,13 +1169,7 @@ def _assert_restore_empty(root: Path) -> None:
             for dirpath, _dirnames, filenames in os.walk(principals, followlinks=False):
                 if filenames:
                     refuse(str(Path(dirpath).relative_to(root)))
-    for tree in (
-        "sandbox/project",
-        "sandbox/audio",
-        "sandbox/principals",
-        "sandbox-principals",
-        "skills/_candidates",
-    ):
+    for tree in ("sandbox", "sandbox-principals", "skills/_candidates"):
         base = root.joinpath(*PurePosixPath(tree).parts)
         if not os.path.lexists(base):
             continue
@@ -1234,7 +1210,7 @@ def _restore_locked(root: Path, archive_arg: str, run_dir: Path) -> None:
             manifest_member = by_name.get(MANIFEST_NAME)
             if manifest_member is None or not manifest_member.isfile():
                 raise StateBackupError("backup archive has no manifest")
-            if manifest_member.size > 16 * 1024 * 1024:
+            if manifest_member.size > MAX_MANIFEST_BYTES:
                 raise StateBackupError("backup manifest is too large")
             manifest_file = tar.extractfile(manifest_member)
             if manifest_file is None:
