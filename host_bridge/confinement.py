@@ -62,6 +62,11 @@ from host_bridge.fs import RootsRegistry
 from host_bridge.protocol import BridgeConfigError
 
 CONFINEMENT_ENV_VAR: Final[str] = "SLAVIK_HOST_BRIDGE_CONFINEMENT"
+
+# O_PATH is Linux-only; the getattr guard keeps this module importable
+# on other platforms (same pattern as fs.py), where confinement itself
+# fails closed via landlock_abi() is None.
+_O_PATH: Final[int] = getattr(os, "O_PATH", 0)
 _CONFINEMENT_ENFORCED: Final[str] = "enforced"
 _CONFINEMENT_DISABLED: Final[str] = "disabled"
 
@@ -191,16 +196,16 @@ def _libc_candidates() -> list[ctypes.CDLL]:
     candidates: list[ctypes.CDLL] = []
     try:
         candidates.append(ctypes.CDLL(None, use_errno=True))
-    except OSError:
+    except (OSError, TypeError):
         pass
     try:
         name = ctypes.util.find_library("c")
-    except OSError:
+    except (OSError, TypeError):
         name = None
     if name:
         try:
             candidates.append(ctypes.CDLL(name, use_errno=True))
-        except OSError:
+        except (OSError, TypeError):
             pass
     return candidates
 
@@ -498,11 +503,11 @@ def _open_grant_fd(grant: Grant) -> int:
     parts = path.parts[1:]
     if not parts:
         raise ConfinementError("grant path must not be the filesystem root")
-    fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open("/", _O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         for index, part in enumerate(parts):
             last = index == len(parts) - 1
-            flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+            flags = _O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
             if not last:
                 flags |= os.O_DIRECTORY
             try:

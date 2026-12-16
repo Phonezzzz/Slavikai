@@ -293,16 +293,16 @@ def _libc_candidates() -> list[ctypes.CDLL]:
     candidates: list[ctypes.CDLL] = []
     try:
         candidates.append(ctypes.CDLL(None, use_errno=True))
-    except OSError:
+    except (OSError, TypeError):
         pass
     try:
         name = ctypes.util.find_library("c")
-    except OSError:
+    except (OSError, TypeError):
         name = None
     if name:
         try:
             candidates.append(ctypes.CDLL(name, use_errno=True))
-        except OSError:
+        except (OSError, TypeError):
             pass
     return candidates
 
