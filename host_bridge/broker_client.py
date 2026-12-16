@@ -253,10 +253,16 @@ class BrokerClient:
             view = memoryview(payload)
             while view:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise BrokerRequestTimeout("broker send exceeded the request deadline")
-                _readable, writable, _error = select.select([], [fd], [], remaining)
-                if not writable:
+                if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                    if len(view) < len(payload):
+                        # Part of the frame is already on the wire:
+                        # the stream is desynced and the next frame
+                        # would be appended to this unfinished JSON,
+                        # corrupting both. The transport is unusable
+                        # (typed unavailable from here on, pending
+                        # waiters get outcome-unknown); the operation
+                        # itself may still have been accepted.
+                        self._teardown()
                     raise BrokerRequestTimeout("broker send exceeded the request deadline")
                 # SO_SNDTIMEO bounds this write without disturbing
                 # the reader thread's blocking read (select alone

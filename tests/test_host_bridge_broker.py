@@ -713,6 +713,25 @@ def test_broker_client_send_is_deadline_bounded() -> None:
         with pytest.raises(BrokerRequestTimeout):
             broker._send(b"y" * 65536, timeout_s=0.2)
         assert time.monotonic() - started < 2.0
+        # Nothing was written (buffer stayed full): the stream is
+        # still in sync and the connection survives.
+        assert broker.alive
+    finally:
+        left.close()
+        right.close()
+
+    # Partial send: a frame larger than the socket buffer is only
+    # partly written before the deadline. The stream is then
+    # desynced and the transport must be torn down, never reused
+    # for the next frame (Codex P2, PR #421).
+    left, right = socket_module.socketpair()
+    try:
+        broker = BrokerClient(Path("/nonexistent/broker.sock"))
+        broker._sock = left
+        broker._dead.clear()
+        with pytest.raises(BrokerRequestTimeout):
+            broker._send(b"z" * 1048576, timeout_s=0.2)
+        assert not broker.alive
     finally:
         left.close()
         right.close()
