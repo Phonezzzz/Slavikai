@@ -417,6 +417,11 @@ class BrokerServer:
         except (OSError, ValueError):
             pass
         finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except OSError:
+                    pass
             try:
                 conn.close()
             except OSError:

@@ -2144,6 +2144,7 @@ def _qualify_run_dirs(run_base: Path, process_id: str) -> os.stat_result:
         raise ProcessError("spawn_failed", f"run dir is unqualified: {exc}") from exc
     finally:
         os.close(base_fd)
+    raise ProcessError("spawn_failed", "run dir qualification did not complete")
 
 
 def prepare_process_spawn(
