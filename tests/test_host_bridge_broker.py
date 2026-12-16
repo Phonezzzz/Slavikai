@@ -1164,3 +1164,41 @@ def test_broker_request_deadline_covers_lock_wait_and_response() -> None:
     finally:
         left.close()
         right.close()
+
+
+def test_live_handles_waits_for_previous_connection_to_settle(
+    broker_env: tuple[_Env, subprocess.Popen[str]],
+) -> None:
+    """Codex P1: reconciliation must not snapshot live_handles while
+    a previous connection (or its accepted spawn) can still register
+    a target a moment later (§5.2)."""
+    import threading
+
+    env, _broker = broker_env
+    first = _broker_client(env)
+    second = _broker_client(env)
+    try:
+        first.request(BrokerCapability.HELLO, {})
+        outcome: dict[str, object] = {}
+
+        def reconcile() -> None:
+            try:
+                outcome["result"] = second.request(
+                    BrokerCapability.LIVE_HANDLES, {}, timeout_s=15.0
+                )
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=reconcile)
+        thread.start()
+        thread.join(timeout=0.5)
+        # Previous connection still open: no snapshot yet.
+        assert thread.is_alive()
+        assert outcome == {}
+        first.close()
+        thread.join(timeout=15.0)
+        assert not thread.is_alive()
+        assert outcome.get("result") == {"handles": []}
+    finally:
+        first.close()
+        second.close()

@@ -562,7 +562,10 @@ class HostBridgeDaemon:
                     "restart the broker so both sides load the same "
                     "profile/desktop/root definitions"
                 )
-            result = self._broker_client.request(BrokerCapability.LIVE_HANDLES, {}, timeout_s=10.0)
+            # The broker waits out the previous connection's
+            # accepted spawns before snapshotting (§5.2 barrier);
+            # allow that bounded wait to complete.
+            result = self._broker_client.request(BrokerCapability.LIVE_HANDLES, {}, timeout_s=60.0)
             handles = result.get("handles")
             if not isinstance(handles, list):
                 raise BridgeConfigError("broker live_handles answer is malformed")

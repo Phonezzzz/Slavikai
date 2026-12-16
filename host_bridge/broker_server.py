@@ -161,6 +161,15 @@ class BrokerServer:
         )
         self._spawn_thread.start()
         self._children_lock = threading.Lock()
+        # Reconciliation barrier (§5.2): a spawn frame accepted from
+        # a previous worker connection may register its handle after
+        # that worker dies. live_handles therefore waits until every
+        # other connection is closed and its accepted request
+        # threads have settled, so the snapshot cannot miss a target
+        # that registers a moment later.
+        self._conn_cond = threading.Condition()
+        self._connections: dict[int, dict[str, object]] = {}
+        self._next_conn_id = 0
         self._a11y_bus_address: str | None = None
         self._a11y_bus_address_at: float = 0.0
         self._a11y_lock = threading.Lock()
@@ -404,6 +413,10 @@ class BrokerServer:
     # -- connection handling -------------------------------------------
 
     def _handle_connection(self, conn: socket.socket) -> None:
+        with self._conn_cond:
+            self._next_conn_id += 1
+            conn_id = self._next_conn_id
+            self._connections[conn_id] = {"inflight": 0, "closed": False}
         reader = None
         try:
             cred = read_peer_cred(conn)
@@ -424,13 +437,21 @@ class BrokerServer:
                 # Each request runs on its own thread: a long CUL
                 # stdio relay must not block a STOP for the same run
                 # (K-12: STOP is never queued behind a control call).
+                # Count it before starting: the reconciliation
+                # barrier must see accepted-but-unregistered spawns.
+                with self._conn_cond:
+                    state = self._connections[conn_id]
+                    state["inflight"] = int(state["inflight"]) + 1  # type: ignore[arg-type]
                 thread = threading.Thread(
-                    target=self._serve_frame, args=(line, respond), daemon=True
+                    target=self._serve_frame, args=(conn_id, line, respond), daemon=True
                 )
                 thread.start()
         except (OSError, ValueError):
             pass
         finally:
+            with self._conn_cond:
+                self._connections[conn_id]["closed"] = True
+                self._conn_cond.notify_all()
             if reader is not None:
                 try:
                     reader.close()
@@ -441,7 +462,16 @@ class BrokerServer:
             except OSError:
                 pass
 
-    def _serve_frame(self, line: bytes, respond: Any) -> None:
+    def _serve_frame(self, conn_id: int, line: bytes, respond: Any) -> None:
+        try:
+            self._serve_frame_inner(conn_id, line, respond)
+        finally:
+            with self._conn_cond:
+                state = self._connections[conn_id]
+                state["inflight"] = int(state["inflight"]) - 1  # type: ignore[arg-type]
+                self._conn_cond.notify_all()
+
+    def _serve_frame_inner(self, conn_id: int, line: bytes, respond: Any) -> None:
         request_id: object = None
         try:
             payload = json.loads(line)
@@ -453,7 +483,7 @@ class BrokerServer:
                 pinned_cul_sha256=(self._desktop_config.sha256 if self._desktop_config else None),
                 known_profile_ids=self._profiles.keys(),
             )
-            result = self.dispatch(request)
+            result = self.dispatch(request, conn_id=conn_id)
             respond(
                 {
                     "version": BROKER_PROTOCOL_VERSION,
@@ -492,7 +522,37 @@ class BrokerServer:
 
     # -- dispatch --------------------------------------------------------
 
-    def dispatch(self, request: BrokerRequest) -> dict[str, object]:
+    def _wait_reconcile_barrier(self, conn_id: int | None) -> None:
+        """Wait out previous connections before a live_handles snapshot.
+
+        Every other connection must be closed and its accepted
+        request threads settled: a spawn accepted from the previous
+        worker registers its handle before the snapshot, so
+        reconciliation terminates it instead of admitting new work
+        beside an unaccounted target. Bounded and fail-closed: a
+        previous connection that never settles is a typed refusal,
+        not an empty snapshot.
+        """
+        deadline = time.monotonic() + 55.0
+        with self._conn_cond:
+            while True:
+                pending = [
+                    state
+                    for other_id, state in self._connections.items()
+                    if other_id != conn_id and (not state["closed"] or int(state["inflight"]) > 0)  # type: ignore[arg-type]
+                ]
+                if not pending:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BrokerError(
+                        "live_handles_busy",
+                        "previous broker connection has not settled; "
+                        "reconciliation cannot snapshot live handles yet",
+                    )
+                self._conn_cond.wait(timeout=remaining)
+
+    def dispatch(self, request: BrokerRequest, *, conn_id: int | None = None) -> dict[str, object]:
         capability = request.capability
         params = request.params
         if capability is BrokerCapability.HELLO:
@@ -504,6 +564,7 @@ class BrokerServer:
                 "config_digest": self.config_digest(),
             }
         if capability is BrokerCapability.LIVE_HANDLES:
+            self._wait_reconcile_barrier(conn_id)
             self._reap_process_leaders()
             self._reap_cul_children()
             return {"handles": list(self._handles.live_handles())}
