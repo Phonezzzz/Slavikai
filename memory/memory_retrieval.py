@@ -311,7 +311,12 @@ def rank_atoms(
     return ranked
 
 
-def _vector_matches_atom(meta: dict[str, JSONValue], atom: CanonicalAtom) -> bool:
+def _vector_matches_atom(meta: object, atom: CanonicalAtom) -> bool:
+    # Defense in depth на границе индекс -> retrieval: meta не объект
+    # (повреждённая строка или чужой индекс) — не совпадение, а не
+    # падение капсулы на .get; атом дойдёт через fallback.
+    if not isinstance(meta, dict):
+        return False
     meta_key = meta.get("stable_key")
     if meta_key is not None and meta_key != atom.stable_key:
         return False

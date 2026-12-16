@@ -66,6 +66,22 @@ principal-scoping у хранилищ разные, а смысловая гра
    (code/docs); `verify_from_store` — та же полнота без мутаций.
    Граница: wiring recovery entrypoint в runtime — отдельный запрос владельцам
    Execution/Interaction; live remote provider не проверялся.
+   Slice 29 также закрыл DOT-обязательство по свежести снимка #409: отчёт
+   rebuild/verify несёт `snapshot_digest` набора канона
+   (stable_key+revision+status), против которого посчитан, а
+   `*_from_store` пути после прохода перечитывают канон и при изменении
+   ставят `snapshot_stale=True` с явной проблемой — `verified` тогда
+   False, отчёт относится к названному снимку, а не выдаётся за
+   полноту текущего индекса. Транзакция на время embedding не
+   держится.
+   Slice 29 закрыл DOT-обязательство по #411: повреждённая строка
+   derived-индекса (meta не JSON-объект, битый JSON, NULL
+   path/content/embedding) пропускается в `VectorIndex.search`, а не
+   роняет поиск и сборку капсулы; retrieval дополнительно проверяет
+   форму meta на границе индекс → retrieval (не-объект — stale, атом
+   доходит через fallback и назван в explanation). Строгий
+   `list_namespace` по-прежнему называет повреждение проблемой
+   rebuild/verify, а не прячет его.
 4. Провенанс: retrieval объясним ссылкой на источник и ревизию; правка curated memory не меняет
    историю Run. Slice 5 дал provenance рядом с капсулой
    (`memory/memory_retrieval.py`: `atom_provenance`, поле `provenance` в items и

@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from memory.canonical_atom_store import CanonicalAtomStore
 from memory.vector_index import VectorIndex, VectorRecord
@@ -21,6 +21,15 @@ class VectorRebuildReport:
     embedding model; that equality is the rebuild proof. ``problems``
     names every way the persisted index disagrees with the canonical
     atoms instead of collapsing disagreement into a boolean.
+
+    ``snapshot_digest`` names the canonical atom set (stable_key,
+    revision, status) the report was computed against.
+    ``snapshot_stale`` is set by the ``*_from_store`` paths when the
+    canonical store changed between reading that snapshot and
+    finishing the pass: the report then describes the named snapshot,
+    not the current index, and ``verified`` is False even if the
+    snapshot itself was consistent. Direct ``rebuild``/``verify``
+    report on the caller-supplied set and do not claim store freshness.
     """
 
     requested: int
@@ -30,10 +39,12 @@ class VectorRebuildReport:
     indexed: tuple[str, ...]
     problems: tuple[str, ...]
     digest: str
+    snapshot_digest: str = ""
+    snapshot_stale: bool = False
 
     @property
     def verified(self) -> bool:
-        return not self.problems and not self.skipped_stale
+        return not self.problems and not self.skipped_stale and not self.snapshot_stale
 
 
 class VectorRebuildEgressError(RuntimeError):
@@ -133,6 +144,7 @@ class AtomEmbeddingIndex:
             indexed=report.indexed,
             problems=tuple(failures) + report.problems,
             digest=report.digest,
+            snapshot_digest=_canonical_snapshot_digest(unique),
         )
 
     def rebuild_from_store(self, *, allow_remote_egress: bool = False) -> VectorRebuildReport:
@@ -147,11 +159,45 @@ class AtomEmbeddingIndex:
         (code/docs) are untouched; the store/vector paths are already
         principal-scoped by construction.
         """
-        return self.rebuild(self._all_atoms(), allow_remote_egress=allow_remote_egress is True)
+        atoms = self._all_atoms()
+        report = self.rebuild(atoms, allow_remote_egress=allow_remote_egress is True)
+        return self._mark_snapshot_stale(report, atoms, operation="rebuild")
 
     def verify_from_store(self) -> VectorRebuildReport:
         """Verify-only recovery check over the complete principal store."""
-        return self.verify(self._all_atoms())
+        atoms = self._all_atoms()
+        report = self.verify(atoms)
+        return self._mark_snapshot_stale(report, atoms, operation="verify")
+
+    def _mark_snapshot_stale(
+        self,
+        report: VectorRebuildReport,
+        snapshot_atoms: list[CanonicalAtom],
+        *,
+        operation: str,
+    ) -> VectorRebuildReport:
+        """Назвать устаревание снимка, а не выдавать его за текущий индекс.
+
+        Транзакция снимка не держится на время embedding; вместо этого
+        канон перечитывается после прохода. Если набор атомов изменился,
+        отчёт честно относится к названному snapshot_digest, а не к
+        текущему состоянию, и verified становится False.
+        """
+        snapshot_digest = _canonical_snapshot_digest(snapshot_atoms)
+        current_digest = _canonical_snapshot_digest(self._all_atoms())
+        if current_digest == snapshot_digest:
+            return replace(report, snapshot_digest=snapshot_digest)
+        return replace(
+            report,
+            snapshot_digest=snapshot_digest,
+            snapshot_stale=True,
+            problems=report.problems
+            + (
+                f"canonical snapshot changed during {operation}: "
+                f"report covers snapshot {snapshot_digest}, "
+                f"current canonical set is {current_digest}",
+            ),
+        )
 
     def _all_atoms(self) -> list[CanonicalAtom]:
         # One immediate transaction = one snapshot: a concurrent
@@ -216,6 +262,7 @@ class AtomEmbeddingIndex:
             indexed=tuple(sorted(by_path)),
             problems=tuple(problems),
             digest=_records_digest(records),
+            snapshot_digest=_canonical_snapshot_digest(atoms),
         )
 
     def _embedding_text(self, atom: CanonicalAtom) -> str:
@@ -239,6 +286,24 @@ def _unique_atoms(atoms: list[CanonicalAtom]) -> list[CanonicalAtom]:
             raise ValueError(f"conflicting atoms for stable_key {atom.stable_key} in rebuild input")
         by_key[atom.stable_key] = atom
     return [by_key[key] for key in sorted(by_key)]
+
+
+def _canonical_snapshot_digest(atoms: list[CanonicalAtom]) -> str:
+    """Digest набора канона, против которого посчитан отчёт.
+
+    Только идентичность и ревизия (stable_key, revision, status):
+    добавление, удаление, deprecate или любая правка атома меняют
+    digest, порядок входного списка — нет.
+    """
+    digest = hashlib.sha256()
+    for atom in sorted(atoms, key=lambda item: item.stable_key):
+        digest.update(atom.stable_key.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(atom.revision.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(atom.status.value.encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def _records_digest(records: list[VectorRecord]) -> str:

@@ -335,6 +335,18 @@ class VectorIndex:
         )
         results: list[VectorSearchResult] = []
         for path, content, emb_blob, meta_json in cur.fetchall():
+            # Повреждённая строка derived-индекса (NULL path/content/
+            # embedding, битый JSON, meta не объект) пропускается, а не
+            # роняет поиск и сборку капсулы: чинит её rebuild/verify,
+            # где list_namespace строг и называет повреждение проблемой.
+            if not path or content is None or not emb_blob:
+                continue
+            try:
+                meta = json.loads(meta_json) if meta_json else {}
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(meta, dict):
+                continue
             embedding = np.frombuffer(emb_blob, dtype=np.float32)
             if query_embedding.shape != embedding.shape:
                 continue
@@ -342,7 +354,6 @@ class VectorIndex:
             if denominator == 0:
                 continue
             similarity = float(np.dot(query_embedding, embedding) / denominator)
-            meta = json.loads(meta_json) if meta_json else {}
             results.append(
                 VectorSearchResult(path=path, snippet=content[:200], score=similarity, meta=meta)
             )
