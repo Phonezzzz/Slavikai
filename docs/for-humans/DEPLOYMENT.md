@@ -178,10 +178,17 @@ make logs-prod
 
 ## 6) systemd
 
-Используй `deploy/slavikai.service.example`: он запускает `venv-prod`, читает
-секреты из `/opt/slavikai/.env`, слушает только localhost и пинит в unit
-`SLAVIK_ALLOW_UNAUTH_LOCAL=false` + `SLAVIK_BROWSER_AUTH=cloudflare`
-(случайный bypass в `.env` production-службу не откроет), `UMask=0077`.
+Используй `deploy/slavikai.service.example`: он запускает `venv-prod`,
+слушает только localhost и пинит в unit `SLAVIK_HTTP_HOST`/`SLAVIK_HTTP_PORT`,
+`SLAVIK_ALLOW_UNAUTH_LOCAL=false` + `SLAVIK_BROWSER_AUTH=cloudflare`,
+`UMask=0077`. В unit сознательно нет `EnvironmentFile=`: systemd применяет
+`EnvironmentFile` поверх `Environment=` независимо от порядка директив, и
+случайный bypass (или host/port) в `.env` перекрыл бы пины. Вместо этого
+приложение само грузит `<корень проекта>/.env` с `override=False` до
+разрешения конфига: пины из unit уже в окружении процесса и выигрывают,
+`.env` только дополняет незаданные значения (секреты). Не добавляй
+`EnvironmentFile=` обратно; `WorkingDirectory` должен оставаться корнем
+проекта (`/opt/slavikai`), откуда резолвится `.env`.
 
 После добавления:
 

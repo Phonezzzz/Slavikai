@@ -8,12 +8,19 @@ Type=simple
 User=slavikai
 Group=slavikai
 WorkingDirectory=/opt/slavikai
-EnvironmentFile=/opt/slavikai/.env
+# Do NOT add EnvironmentFile=/opt/slavikai/.env here. systemd applies
+# EnvironmentFile over Environment= regardless of directive order, so
+# a stray SLAVIK_ALLOW_UNAUTH_LOCAL=true (or host/port) in .env would
+# silently override the pins below and turn this production service
+# into an unauthenticated owner endpoint behind the tunnel.
+# Instead the application loads <project-root>/.env itself
+# (server/http/app.py _load_project_dotenv, override=False) before
+# resolving config: the Environment= pins are already in the process
+# environment and win, .env only fills in unset values (secrets).
+# WorkingDirectory must stay the project root (/opt/slavikai) so the
+# code, .env and runtime paths resolve to the same tree.
 Environment=SLAVIK_HTTP_HOST=127.0.0.1
 Environment=SLAVIK_HTTP_PORT=8000
-# Pin the auth mode in the unit, not only in .env: a stray
-# SLAVIK_ALLOW_UNAUTH_LOCAL=true in .env must not turn the
-# production service into an unauthenticated owner endpoint.
 Environment=SLAVIK_ALLOW_UNAUTH_LOCAL=false
 Environment=SLAVIK_BROWSER_AUTH=cloudflare
 UMask=0077

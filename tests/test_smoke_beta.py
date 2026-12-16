@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -143,11 +146,15 @@ def test_smoke_does_not_follow_redirects_with_bearer(serve) -> None:  # noqa: AN
 
 def test_smoke_ignores_env_proxy_and_never_sends_token_to_it(
     serve,
-    monkeypatch: pytest.MonkeyPatch,  # noqa: ANN001
+    tmp_path: Path,  # noqa: ANN001
 ) -> None:
-    # F1: build_opener honours http_proxy by default and urllib does
-    # not bypass proxies even for 127.0.0.1; smoke must talk to the
-    # origin directly so the Bearer token never reaches a proxy.
+    # F1/M5: build_opener honours http_proxy by default and urllib
+    # does not bypass proxies even for 127.0.0.1; smoke must talk to
+    # the origin directly so the Bearer token never reaches a proxy.
+    # The opener is built at import time, so the proxy env must be in
+    # place before the smoke process starts -- setting it in-process
+    # after import proves nothing. Run the real script as a
+    # subprocess with a recording fake proxy in its environment.
     proxy_hits: list[str] = []
 
     class ProxyHandler(BaseHTTPRequestHandler):
@@ -165,11 +172,30 @@ def test_smoke_ignores_env_proxy_and_never_sends_token_to_it(
     try:
         serve("cloudflare")
         proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
-        for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-            monkeypatch.setenv(name, proxy_url)
+        env = dict(os.environ)
+        env["SLAVIK_API_TOKEN"] = "smoke-token"
+        env["SLAVIK_BASE_URL"] = os.environ["SLAVIK_BASE_URL"]
+        for name in (
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "all_proxy",
+        ):
+            env[name] = proxy_url
         for name in ("no_proxy", "NO_PROXY"):
-            monkeypatch.delenv(name, raising=False)
-        assert smoke.main() == 0
+            env.pop(name, None)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "smoke_beta.py")],
+            env=env,
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
         assert proxy_hits == []
     finally:
         proxy.shutdown()

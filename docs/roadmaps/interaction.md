@@ -552,8 +552,13 @@ TLS-прокси/туннелем). Placeholder-значения из собст
 domain, AUD, owner email) boot отвергает вместо «здорового» сервера с
 мёртвым browser login. Дефолты быстрого пути — loopback везде: `PROD_HOST`,
 `deploy-example`, DEPLOYMENT/README/.env.example; systemd-пример пинит
-`SLAVIK_ALLOW_UNAUTH_LOCAL=false` + `SLAVIK_BROWSER_AUTH=cloudflare` и
-`UMask=0077`. `port` 1..65535, `max_request_bytes` > 0, bool не int, пустой
+host/port + `SLAVIK_ALLOW_UNAUTH_LOCAL=false` +
+`SLAVIK_BROWSER_AUTH=cloudflare` и `UMask=0077`, причём без
+`EnvironmentFile=` (systemd применяет его поверх `Environment=`
+независимо от порядка — stray bypass/host/port в `.env` перекрыл бы
+пины): приложение само грузит `<project-root>/.env` с `override=False`
+до разрешения конфига, пины unit выигрывают, `.env` дополняет только
+незаданные секреты; guard-тест закрепляет механизм, не только строки. `port` 1..65535, `max_request_bytes` > 0, bool не int, пустой
 host запрещён на всех путях конструкции конфига. Smoke (`smoke_beta.py`)
 проверяет негативы: Bearer → `/ui/api/settings` = 401, unauth →
 diagnostics/metrics = 401, в `/healthz` нет version/build_sha; bypass-сервер
