@@ -344,7 +344,7 @@ class FakeSpawner:
             self._kill_leader(unit["handle"])
         return True
 
-    def cgroup_empty(self, handle: SpawnHandle) -> bool:
+    def cgroup_empty(self, handle: SpawnHandle, *, timeout_s: float = 1.0) -> bool:
         unit = self.units.get(handle.unit_name)
         if unit is None:
             return True
@@ -2157,7 +2157,7 @@ class _ExitingLeaderSpawner:
         if handle.popen is not None and handle.popen.poll() is None:
             handle.popen.kill()
 
-    def cgroup_empty(self, handle: SpawnHandle) -> bool:
+    def cgroup_empty(self, handle: SpawnHandle, *, timeout_s: float = 1.0) -> bool:
         return True
 
 
@@ -3207,7 +3207,7 @@ class _RaisingSpawner:
     def kill_all(self, handle: SpawnHandle, *, timeout_s: float = 5.0) -> None:
         raise AssertionError("kill_all must not be called without a handle")
 
-    def cgroup_empty(self, handle: SpawnHandle) -> bool:
+    def cgroup_empty(self, handle: SpawnHandle, *, timeout_s: float = 1.0) -> bool:
         return True
 
 

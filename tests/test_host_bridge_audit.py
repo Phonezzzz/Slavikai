@@ -218,7 +218,7 @@ class FakeSpawner:
                 handle.popen.kill()
         return True
 
-    def cgroup_empty(self, handle: SpawnHandle) -> bool:
+    def cgroup_empty(self, handle: SpawnHandle, *, timeout_s: float = 1.0) -> bool:
         unit = self.units.get(handle.unit_name)
         if unit is None:
             return True
@@ -1813,7 +1813,7 @@ class _BlockingSpawner:
     def destroy_scope_checked(self, unit_name: str, timeout_s: float = 5.0) -> bool:
         return True
 
-    def cgroup_empty(self, handle: SpawnHandle) -> bool:
+    def cgroup_empty(self, handle: SpawnHandle, *, timeout_s: float = 1.0) -> bool:
         return True
 
 
