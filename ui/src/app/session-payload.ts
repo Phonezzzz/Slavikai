@@ -1099,6 +1099,16 @@ const parseSkillRunReport = (value: unknown): SkillRunReportUi | null => {
   };
 };
 
+// Send-path guard: an unknown revision carries only a placeholder, so
+// approve/execute must refuse before any request is built with it.
+// The panel disables the buttons too; this keeps the invariant even
+// for a programmatic caller.
+export const assertKnownPlanRevision = (plan: PlanEnvelope): void => {
+  if (plan.plan_revision_known !== true) {
+    throw new Error('Plan revision is unknown; approve/execute are unavailable.');
+  }
+};
+
 export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
   // Absent is "no plan". A present payload with an unrecognised status is
   // an explicit unknown state, never an invented draft that could be

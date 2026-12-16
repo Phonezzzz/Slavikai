@@ -5,7 +5,7 @@ import { DecisionPanel } from '../components/decision-panel';
 import { PlanPanel } from '../components/plan-panel';
 import { RunStatusStrip } from '../components/run-status-strip';
 import { getDecisionDisplayState } from '../decision-display';
-import { parseAutoState, parsePlanEnvelope, parseUiDecision } from '../session-payload';
+import { assertKnownPlanRevision, parseAutoState, parsePlanEnvelope, parseUiDecision } from '../session-payload';
 import { buildMessageBlocks } from '../../features/messages/block-factory';
 
 afterEach(cleanup);
@@ -113,6 +113,11 @@ describe('goal and version honesty', () => {
     const running = parsePlanEnvelope({ ...base, status: 'running', plan_revision: 1.5 })!;
     render(<PlanPanel {...planProps(running)} mode="act" />);
     expect((screen.getByRole('button', { name: 'Остановить план' }) as HTMLButtonElement).disabled).toBe(false);
+    // Send-path guard: the placeholder revision is never sent, even
+    // by a programmatic approve/execute caller.
+    expect(() => assertKnownPlanRevision(draft)).toThrow(/revision is unknown/);
+    const known = parsePlanEnvelope({ ...base, plan_revision: 3 })!;
+    expect(() => assertKnownPlanRevision(known)).not.toThrow();
   });
 
   it('does not invent a worker pool size for an auto run', () => {

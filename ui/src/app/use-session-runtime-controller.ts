@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { RootReconcileGuard, shouldAbandonInitialLoadOnError } from './root-reconcile';
 import type { ComposerUiSettings, PlanCancelFact } from './session-payload';
 import {
+  assertKnownPlanRevision,
   extractErrorMessage,
   extractSessionIdFromPayload,
   parseAutoState,
@@ -253,6 +254,7 @@ const approvePlanRemote = async (
   sessionHeader: string,
   plan: PlanEnvelope,
 ): Promise<WorkflowSnapshot> => {
+  assertKnownPlanRevision(plan);
   const response = await fetch('/ui/api/plan/approve', {
     method: 'POST',
     headers: {
@@ -283,6 +285,7 @@ const executePlanRemote = async (
   sessionHeader: string,
   plan: PlanEnvelope,
 ): Promise<WorkflowSnapshot & { decision: UiDecision | null }> => {
+  assertKnownPlanRevision(plan);
   const response = await fetch('/ui/api/plan/execute', {
     method: 'POST',
     headers: {
