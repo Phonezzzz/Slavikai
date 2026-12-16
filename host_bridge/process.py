@@ -1403,7 +1403,7 @@ class SystemdRunSpawner:
                 pass
         self.signal_tree(handle, signal.SIGKILL, timeout_s=timeout_s)
 
-    def cgroup_empty(self, handle: SpawnHandle) -> bool:
+    def cgroup_empty(self, handle: SpawnHandle, *, timeout_s: float = 1.0) -> bool:
         """True when no process remains in the scope's cgroup."""
         if handle.cgroup_path is None:
             return handle.leader_done()
@@ -1463,9 +1463,11 @@ class BrokerProcessSpawner:
             raise BridgeConfigError("orphan sweep cannot parse broker scope list")
         return list(units)
 
-    def _unit_gone(self, unit_name: str) -> bool:
+    def _unit_gone(self, unit_name: str, *, timeout_s: float = 1.0) -> bool:
         try:
-            result = self._systemctl("show_load_active", unit_name=unit_name)
+            result = self._systemctl(
+                "show_load_active", unit_name=unit_name, timeout_s=max(timeout_s, 0.05)
+            )
         except (BrokerUnavailable, BrokerRemoteError):
             return False
         return result.get("load_state") == "not-found" or result.get("active_state") == "inactive"
@@ -1509,10 +1511,13 @@ class BrokerProcessSpawner:
             pass
         self.signal_tree(handle, signal.SIGKILL, timeout_s=timeout_s)
 
-    def cgroup_empty(self, handle: SpawnHandle) -> bool:
+    def cgroup_empty(self, handle: SpawnHandle, *, timeout_s: float = 1.0) -> bool:
         # A scope deactivates only once its cgroup is empty; broker
-        # death is NOT evidence of emptiness (fail-closed).
-        return self._unit_gone(handle.unit_name)
+        # death is NOT evidence of emptiness (fail-closed). The probe
+        # is bounded by the caller's remaining STOP budget.
+        if timeout_s <= 0:
+            return False
+        return self._unit_gone(handle.unit_name, timeout_s=timeout_s)
 
 
 # --- probe ----------------------------------------------------------------
@@ -3497,9 +3502,10 @@ class HostProcessService:
         # keeps its published exit code instead of being rewritten
         # to "killed" because the reaper had not finalized it yet.
         # Runs outside the lock: _try_finalize finalizes through it.
+        stop_deadline = time.monotonic() + min(token.remaining_s, STOP_WAIT_MAX_S)
         for record in targets:
             if not record.final:
-                self._try_finalize(record)
+                self._try_finalize(record, timeout_s=max(stop_deadline - time.monotonic(), 0.0))
         # Mark every target before signalling any of them, and signal
         # each independently: a SIGTERM failure (systemctl timeout or
         # OSError) for one process must not leave the rest of the run
@@ -3529,7 +3535,7 @@ class HostProcessService:
         # the signalling alone exhaust the daemon's request
         # deadline and turn STOP into a request_timeout instead
         # of the specified all_final:false answer.
-        deadline = time.monotonic() + min(token.remaining_s, STOP_WAIT_MAX_S)
+        deadline = stop_deadline
         for handle in to_signal:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -3548,7 +3554,7 @@ class HostProcessService:
             for record in targets:
                 if record.final:
                     continue
-                self._try_finalize(record)
+                self._try_finalize(record, timeout_s=max(deadline - time.monotonic(), 0.0))
                 if (
                     not record.final
                     and record.kill_requested
@@ -3604,11 +3610,11 @@ class HostProcessService:
 
     # -- reaper / finalization ------------------------------------------------
 
-    def _try_finalize(self, record: _Record) -> bool:
+    def _try_finalize(self, record: _Record, *, timeout_s: float = 1.0) -> bool:
         """Finalize once the cgroup is empty AND the leader is reaped."""
         if record.handle is None:
             return False
-        if not self._spawner.cgroup_empty(record.handle):
+        if not self._spawner.cgroup_empty(record.handle, timeout_s=timeout_s):
             return False
         if not record.handle.leader_done():
             return False
