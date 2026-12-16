@@ -406,8 +406,9 @@ class ProviderPayloadBudgetReport:
     (``max_tokens`` / ``max_output_tokens`` / ``max_completion_tokens``),
     в ТОКЕНАХ, как его отправляет провайдер. Оно не пересчитывается в
     символы (проверенного пересчёта нет) и не входит отдельным слагаемым
-    в ``payload_chars``: оно уже внутри тела запроса. Отсутствие поля —
-    явный unknown (``None``), а не ноль.
+    в ``payload_chars``: оно уже внутри тела запроса. Отсутствие поля
+    или конфликтующие значения под разными ключами — явный unknown
+    (``None``), а не ноль и не выбор по приоритету.
     """
 
     payload_chars: int
@@ -501,16 +502,17 @@ def measure_provider_payload(
         else 0
     )
 
-    output_reserve_tokens = None
-    for reserve_key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
-        reserve_value = payload.get(reserve_key)
-        if (
-            isinstance(reserve_value, int)
-            and not isinstance(reserve_value, bool)
-            and reserve_value > 0
-        ):
-            output_reserve_tokens = reserve_value
-            break
+    # Конфликтующие валидные значения резерва под разными ключами —
+    # явный unknown, а не молчаливый выбор по приоритету ключа: какой
+    # резерв провайдер применит, замер не знает.
+    reserve_values = {
+        reserve_value
+        for reserve_key in ("max_tokens", "max_output_tokens", "max_completion_tokens")
+        if isinstance((reserve_value := payload.get(reserve_key)), int)
+        and not isinstance(reserve_value, bool)
+        and reserve_value > 0
+    }
+    output_reserve_tokens = reserve_values.pop() if len(reserve_values) == 1 else None
     payload_chars = _serialized_chars(payload)
     over_budget = None if budget_chars is None else payload_chars > budget_chars
     over_by_chars = None if budget_chars is None else max(0, payload_chars - budget_chars)

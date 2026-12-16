@@ -240,12 +240,23 @@ class VectorIndex:
             )
 
     def _prune_total(self) -> None:
+        # Total-cap не вытесняет namespace atoms: это derived-индекс
+        # curated memory со своим cap в publish_vector и recovery;
+        # индексация code/docs не должна молча сносить векторы атомов
+        # (асимметрия Slice 23 закрыта и с этой стороны). Жертвы —
+        # только не-atoms строки, самые старые первыми; если лимит
+        # превышен одними atoms, здесь ничего не удаляется.
         cur = self.conn.cursor()
-        cur.execute("SELECT id FROM vectors ORDER BY id DESC")
-        ids = [row[0] for row in cur.fetchall()]
-        if len(ids) <= self.max_total_records:
+        cur.execute("SELECT COUNT(*) FROM vectors")
+        total = int(cur.fetchone()[0])
+        excess = total - self.max_total_records
+        if excess <= 0:
             return
-        to_delete = ids[self.max_total_records :]
+        cur.execute(
+            "SELECT id FROM vectors WHERE namespace != 'atoms' ORDER BY id ASC LIMIT ?",
+            (excess,),
+        )
+        to_delete = [row[0] for row in cur.fetchall()]
         if to_delete:
             cur.execute(
                 f"DELETE FROM vectors WHERE id IN ({','.join('?' for _ in to_delete)})",

@@ -66,6 +66,12 @@ principal-scoping у хранилищ разные, а смысловая гра
    (code/docs); `verify_from_store` — та же полнота без мутаций.
    Граница: wiring recovery entrypoint в runtime — отдельный запрос владельцам
    Execution/Interaction; live remote provider не проверялся.
+   Slice 31 закрыл P3-остатки Slice 23/24/27: total-cap prune
+   VectorIndex не вытесняет namespace atoms при индексации code/docs
+   (жертвы — только не-atoms, самые старые); конфликтующие значения
+   output reserve под разными ключами — явный unknown, а не выбор по
+   приоритету; preserved manifest отклоняет whitespace-only content и
+   entries не tuple[PreservedEntry].
    Slice 29 также закрыл DOT-обязательство по свежести снимка #409: отчёт
    rebuild/verify несёт `snapshot_digest` набора канона
    (stable_key+revision+status), против которого посчитан, а

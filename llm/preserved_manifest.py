@@ -48,10 +48,12 @@ class PreservedEntry:
     def __post_init__(self) -> None:
         if self.kind not in _KINDS:
             raise ValueError(f"preserved kind недопустим: {self.kind!r}")
-        if not self.entry_id.strip():
-            raise ValueError("preserved entry_id должен быть непустым")
-        if not self.content:
-            raise ValueError("preserved content должен быть непустым")
+        if not isinstance(self.entry_id, str) or not self.entry_id.strip():
+            raise ValueError("preserved entry_id должен быть непустой строкой")
+        if not isinstance(self.content, str) or not self.content.strip():
+            # Whitespace-only content дословно «присутствует» почти в
+            # любом сообщении и ничего не доказывает.
+            raise ValueError("preserved content должен быть непустой строкой")
         if self.digest != _digest(self.content):
             raise ValueError("preserved digest не совпадает с content")
 
@@ -78,6 +80,10 @@ class PreservedManifest:
     def __post_init__(self) -> None:
         if self.version != PRESERVED_MANIFEST_VERSION:
             raise ValueError(f"неподдерживаемая версия preserved manifest: {self.version}")
+        if not isinstance(self.entries, tuple) or not all(
+            isinstance(entry, PreservedEntry) for entry in self.entries
+        ):
+            raise ValueError("preserved entries должен быть tuple[PreservedEntry]")
         seen: set[tuple[str, str]] = set()
         for entry in self.entries:
             key = (entry.kind, entry.entry_id)
