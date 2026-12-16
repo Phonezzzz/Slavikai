@@ -161,4 +161,16 @@ describe('artifact delivery identity/version/retention', () => {
     expect(removed[0].id).toBe('art-6');
     expect(removeSessionArtifactsById(removed, new Set())).toBe(removed);
   });
+
+  it('drops tombstone-shaped records instead of rendering them', () => {
+    // Server tombstones (id+version+digest, no kind/content) travel in
+    // export/import, never in the client snapshot; if one ever lands in
+    // the artifacts list it must not render as a live artifact, and a
+    // legacy payload without tombstones parses exactly as before.
+    const parsed = parseSessionArtifacts([
+      { id: 'art-evicted', version: 3, content_digest: 'a'.repeat(64) },
+      rawArtifact('art-live', 'live', 1),
+    ]);
+    expect(parsed.map((item) => item.id)).toEqual(['art-live']);
+  });
 });

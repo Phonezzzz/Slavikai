@@ -18,7 +18,7 @@ from server.ui_session_storage import SQLiteUISessionStorage
 # The current schema version the migration chain must stamp. Written as a
 # literal on purpose: the test asserts the number, it does not parrot the
 # production constant (which would make the check tautological).
-EXPECTED_VERSION = 2
+EXPECTED_VERSION = 3
 
 _V1_SESSION_DDL = """
     CREATE TABLE ui_sessions (
@@ -651,3 +651,32 @@ def test_plan_cancel_roundtrip_and_old_db_without_column(tmp_path: Path) -> None
     assert len(healed) == 1
     assert healed[0].plan_cancel is None
     assert "plan_cancel_json" in _table_columns(path, "ui_sessions")
+
+
+# --- v3: artifact tombstones column ---------------------------------------
+
+
+def test_v2_database_upgrades_to_v3_keeping_sessions(tmp_path: Path) -> None:
+    path = _make_v1_db(tmp_path / "sessions.db", with_messages=True)
+    store = SQLiteUISessionStorage(path)
+    assert _user_version(path) == EXPECTED_VERSION
+    assert "artifact_tombstones_json" in _table_columns(path, "ui_sessions")
+    assert store.load_sessions()[0].artifact_tombstones == []
+    # Rewind to a v2-shaped database: no tombstone column, stamp 2.
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE ui_sessions DROP COLUMN artifact_tombstones_json")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    upgraded = SQLiteUISessionStorage(path)
+    assert _user_version(path) == EXPECTED_VERSION
+    assert "artifact_tombstones_json" in _table_columns(path, "ui_sessions")
+    sessions = upgraded.load_sessions()
+    assert [session.session_id for session in sessions] == ["s1"]
+    # Rows written before v3 load with no tombstones invented.
+    assert sessions[0].artifact_tombstones == []
+    # And tombstones round-trip through the new column.
+    from dataclasses import replace
+
+    tombstone = {"id": "art-0", "version": 2, "content_digest": "a" * 64}
+    upgraded.save_session(replace(sessions[0], artifact_tombstones=[tombstone]))
+    assert SQLiteUISessionStorage(path).load_sessions()[0].artifact_tombstones == [tombstone]

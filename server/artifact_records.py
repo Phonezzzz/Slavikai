@@ -13,6 +13,15 @@ from shared.models import JSONValue
 # subscribers as artifacts.removed by the hub, never silent.
 MAX_ARTIFACTS_PER_SESSION = 100
 
+# Bounded memory of evicted artifacts, per session. Retention alone
+# forgets an id the moment it is trimmed, so a replay/retry of the
+# evicted delivery would be stored as new and evict a live record.
+# A tombstone keeps only id + version + content digest (no content),
+# so the dedup decision survives eviction; the bound is larger than
+# retention because a tombstone is three short fields, and once it
+# falls out of this window the id is honestly forgotten again.
+MAX_ARTIFACT_TOMBSTONES_PER_SESSION = 500
+
 _DIGEST_FIELDS = (
     "artifact_kind",
     "title",
@@ -117,16 +126,135 @@ def merge_artifact(
     return merged, True
 
 
-def normalize_artifacts(
+def artifact_tombstone(record: Mapping[str, JSONValue]) -> dict[str, JSONValue]:
+    """The bounded residue of an evicted artifact: identity only."""
+    return {
+        "id": record["id"],
+        "version": record["version"],
+        "content_digest": record["content_digest"],
+    }
+
+
+def normalize_artifact_tombstone(raw: object) -> dict[str, JSONValue] | None:
+    """One canonical tombstone, or None when it has no identity.
+
+    Whitelisted fields only, like normalize_artifact: restore/import
+    input is untrusted. The digest cannot be recomputed (the content
+    is gone), so it is kept only when it has the shape this server
+    issues (64 lowercase hex); a malformed digest degrades to None
+    and the version alone still suppresses stale replays. A malformed
+    version falls back to 1 rather than inventing authority.
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    artifact_id = raw.get("id")
+    if not isinstance(artifact_id, str) or not artifact_id.strip():
+        return None
+    version_raw = raw.get("version")
+    version = (
+        version_raw
+        if isinstance(version_raw, int) and not isinstance(version_raw, bool) and version_raw >= 1
+        else 1
+    )
+    digest_raw = raw.get("content_digest")
+    digest = (
+        digest_raw
+        if isinstance(digest_raw, str)
+        and len(digest_raw) == 64
+        and all(char in "0123456789abcdef" for char in digest_raw)
+        else None
+    )
+    return {"id": artifact_id.strip(), "version": version, "content_digest": digest}
+
+
+def normalize_artifact_tombstones(
     raw_items: Iterable[object],
 ) -> list[dict[str, JSONValue]]:
-    """Canonical artifact list: unique ids, monotonic versions, bounded.
+    """Canonical tombstone list: unique ids, bounded, eviction order.
 
-    List order is chronological delivery order. Duplicates merge by id
-    (see merge_artifact); a changed redelivery moves to the newest
-    position so retention keeps what was delivered last. Retention
-    keeps the newest MAX_ARTIFACTS_PER_SESSION records.
+    A repeated id keeps the highest version seen (a lower-version
+    duplicate must not weaken suppression) at its latest position, so
+    the bound drops the longest-forgotten ids first.
     """
+    by_id: dict[str, dict[str, JSONValue]] = {}
+    order: list[str] = []
+    for raw in raw_items:
+        tombstone = normalize_artifact_tombstone(raw)
+        if tombstone is None:
+            continue
+        artifact_id = str(tombstone["id"])
+        existing = by_id.get(artifact_id)
+        if existing is not None:
+            order.remove(artifact_id)
+            existing_version = existing["version"]
+            tombstone_version = tombstone["version"]
+            assert isinstance(existing_version, int) and isinstance(tombstone_version, int)
+            if tombstone_version < existing_version:
+                tombstone = existing
+        by_id[artifact_id] = tombstone
+        order.append(artifact_id)
+    kept = order[-MAX_ARTIFACT_TOMBSTONES_PER_SESSION:]
+    return [by_id[artifact_id] for artifact_id in kept]
+
+
+def merge_artifact_tombstones(
+    existing: Iterable[object],
+    evicted: Iterable[Mapping[str, JSONValue]],
+) -> list[dict[str, JSONValue]]:
+    """Tombstones after evicting more records, bounded as a whole."""
+    return normalize_artifact_tombstones(
+        [*existing, *(artifact_tombstone(record) for record in evicted)]
+    )
+
+
+def merge_against_tombstone(
+    tombstone: dict[str, JSONValue],
+    incoming: dict[str, JSONValue],
+) -> tuple[dict[str, JSONValue] | None, bool]:
+    """Decide a delivery whose id was already evicted.
+
+    Mirrors merge_artifact against the live record, so eviction does
+    not change the semantics of the same delivery: same digest is the
+    same (already removed) delivery and a lower version is a stale
+    replay -- both suppressed, (None, False). New content at an equal
+    version is a new delivery under the same identity and is adopted
+    at the next version; a higher version is adopted as-is. An
+    accepted delivery retires the tombstone (the caller removes it);
+    if retention evicts it again a fresh tombstone is recorded.
+    """
+    if tombstone["content_digest"] is not None and (
+        incoming["content_digest"] == tombstone["content_digest"]
+    ):
+        return None, False
+    tombstone_version = tombstone["version"]
+    incoming_version = incoming["version"]
+    assert isinstance(tombstone_version, int) and isinstance(incoming_version, int)
+    if incoming_version < tombstone_version:
+        return None, False
+    merged = dict(incoming)
+    if incoming_version == tombstone_version:
+        merged["version"] = tombstone_version + 1
+    return merged, True
+
+
+def normalize_artifact_state(
+    raw_items: Iterable[object],
+    raw_tombstones: Iterable[object] = (),
+) -> tuple[list[dict[str, JSONValue]], list[dict[str, JSONValue]]]:
+    """Canonical (artifacts, tombstones) for one session.
+
+    List order is chronological delivery order. Duplicates merge by
+    id (see merge_artifact); a changed redelivery moves to the newest
+    position so retention keeps what was delivered last. A record
+    whose id is tombstoned is decided by merge_against_tombstone: a
+    replay of the evicted delivery is dropped instead of resurrecting
+    it, a genuinely newer delivery retires the tombstone. Retention
+    keeps the newest MAX_ARTIFACTS_PER_SESSION records; records it
+    trims here become tombstones rather than being forgotten, and
+    the tombstone list itself is bounded.
+    """
+    tombstones = normalize_artifact_tombstones(raw_tombstones)
+    tombstone_by_id = {str(item["id"]): item for item in tombstones}
     records: list[dict[str, JSONValue]] = []
     positions: dict[str, int] = {}
     for raw in raw_items:
@@ -145,4 +273,25 @@ def normalize_artifacts(
         records.pop(position)
         records.append(merged)
         positions = {str(item["id"]): index for index, item in enumerate(records)}
-    return records[-MAX_ARTIFACTS_PER_SESSION:]
+    live: list[dict[str, JSONValue]] = []
+    for record in records:
+        tombstone = tombstone_by_id.get(str(record["id"]))
+        if tombstone is None:
+            live.append(record)
+            continue
+        accepted_record, accepted = merge_against_tombstone(tombstone, record)
+        if not accepted or accepted_record is None:
+            continue
+        del tombstone_by_id[str(record["id"])]
+        live.append(accepted_record)
+    trimmed = live[:-MAX_ARTIFACTS_PER_SESSION] if len(live) > MAX_ARTIFACTS_PER_SESSION else []
+    kept = live[-MAX_ARTIFACTS_PER_SESSION:]
+    remaining = [item for item in tombstones if str(item["id"]) in tombstone_by_id]
+    return kept, merge_artifact_tombstones(remaining, trimmed)
+
+
+def normalize_artifacts(
+    raw_items: Iterable[object],
+) -> list[dict[str, JSONValue]]:
+    """Canonical artifact list only (see normalize_artifact_state)."""
+    return normalize_artifact_state(raw_items)[0]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -274,5 +275,234 @@ def test_chat_send_idempotent_replay_refreshes_artifacts_from_current_projection
             assert replay_payload["display"]["target"] == "chat"
         finally:
             await client.close()
+
+    asyncio.run(run())
+
+
+async def _fill_past_retention(hub: UIHub, count: int = 105) -> None:
+    for index in range(count):
+        await hub.append_session_artifact(
+            "s1", _artifact(f"art-{index}", content=f"content-{index}")
+        )
+
+
+def test_evicted_artifact_replay_is_suppressed_by_tombstone() -> None:
+    async def run() -> None:
+        hub = UIHub()
+        await hub.get_or_create_session("s1", principal_id="legacy")
+        queue = await hub.subscribe("s1")
+        await _fill_past_retention(hub)
+        _queued(queue)
+        live_before = await hub.get_session_artifacts("s1")
+        # Exact replay of the evicted delivery (same id/version/digest):
+        # no resurrection, no eviction of a live record, no event.
+        replay = await hub.append_session_artifact("s1", _artifact("art-0", content="content-0"))
+        assert replay["id"] == "art-0"
+        assert replay["version"] == 1
+        assert replay["removed"] is True
+        assert await hub.get_session_artifacts("s1") == live_before
+        assert _queued(queue) == []
+        # Equal version with different content mirrors the live merge:
+        # a new delivery under the same identity, adopted at the next
+        # version and retiring the tombstone.
+        adopted = await hub.append_session_artifact(
+            "s1", _artifact("art-1", content="rewritten", version=1)
+        )
+        assert adopted["version"] == 2
+        assert adopted["content"] == "rewritten"
+        live = await hub.get_session_artifacts("s1")
+        assert live is not None
+        assert live[-1]["id"] == "art-1"
+        # Its adoption evicted the then-oldest live record (art-5),
+        # which is now tombstoned in turn.
+        replay5 = await hub.append_session_artifact("s1", _artifact("art-5", content="content-5"))
+        assert replay5["removed"] is True
+
+    asyncio.run(run())
+
+
+def test_evicted_artifact_newer_version_is_adopted_and_retires_tombstone() -> None:
+    async def run() -> None:
+        hub = UIHub()
+        await hub.get_or_create_session("s1", principal_id="legacy")
+        queue = await hub.subscribe("s1")
+        # art-0 reaches version 3 before eviction.
+        await hub.append_session_artifact("s1", _artifact("art-0", content="one"))
+        await hub.append_session_artifact("s1", _artifact("art-0", content="two", version=2))
+        v3 = await hub.append_session_artifact("s1", _artifact("art-0", content="three", version=3))
+        assert v3["version"] == 3
+        for index in range(1, 101):
+            await hub.append_session_artifact(
+                "s1", _artifact(f"art-{index}", content=f"content-{index}")
+            )
+        _queued(queue)
+        # Same and older versions stay suppressed against the v3 tombstone.
+        for version, content in ((3, "three"), (2, "two"), (1, "one")):
+            replay = await hub.append_session_artifact(
+                "s1", _artifact("art-0", content=content, version=version)
+            )
+            assert replay["removed"] is True
+            assert replay["version"] == 3
+        assert _queued(queue) == []
+        # A genuinely newer version is a new delivery: adopted as-is,
+        # published, and the tombstone is retired.
+        v4 = await hub.append_session_artifact("s1", _artifact("art-0", content="four", version=4))
+        assert v4["version"] == 4
+        assert v4["content"] == "four"
+        events = [e for e in _queued(queue) if e["type"] == "artifact.append"]
+        assert len(events) == 1
+        # Now live again: the v3 replay is suppressed by the live merge.
+        replay = await hub.append_session_artifact("s1", dict(v3))
+        assert replay == v4
+
+    asyncio.run(run())
+
+
+def test_artifact_tombstones_are_bounded_and_oldest_forgotten() -> None:
+    from server.artifact_records import (
+        MAX_ARTIFACT_TOMBSTONES_PER_SESSION,
+        normalize_artifact_tombstones,
+    )
+
+    raw = [
+        {"id": f"art-{index}", "version": 1, "content_digest": "a" * 64}
+        for index in range(MAX_ARTIFACT_TOMBSTONES_PER_SESSION + 100)
+    ]
+    kept = normalize_artifact_tombstones(raw)
+    assert len(kept) == MAX_ARTIFACT_TOMBSTONES_PER_SESSION
+    assert kept[0]["id"] == "art-100"
+    assert kept[-1]["id"] == f"art-{MAX_ARTIFACT_TOMBSTONES_PER_SESSION + 99}"
+    # A lower-version duplicate never weakens suppression; malformed
+    # entries drop, a malformed digest degrades to version-only.
+    merged = normalize_artifact_tombstones(
+        [
+            {"id": "x", "version": 5, "content_digest": "b" * 64},
+            {"id": "x", "version": 2, "content_digest": "c" * 64},
+            {"id": "", "version": 1},
+            {"version": 1},
+            "junk",
+            {"id": "y", "version": "nope", "content_digest": "not-hex"},
+        ]
+    )
+    assert merged == [
+        {"id": "x", "version": 5, "content_digest": "b" * 64},
+        {"id": "y", "version": 1, "content_digest": None},
+    ]
+
+
+def test_tombstone_survives_sqlite_restore(tmp_path: Path) -> None:
+    from server.ui_session_storage import SQLiteUISessionStorage
+
+    db_path = tmp_path / "sessions.db"
+
+    async def fill() -> None:
+        hub = UIHub(storage=SQLiteUISessionStorage(db_path))
+        await hub.get_or_create_session("s1", principal_id="legacy")
+        await _fill_past_retention(hub)
+
+    async def replay_after_restart() -> None:
+        hub = UIHub(storage=SQLiteUISessionStorage(db_path))
+        live_before = await hub.get_session_artifacts("s1")
+        assert live_before is not None and len(live_before) == 100
+        replay = await hub.append_session_artifact("s1", _artifact("art-0", content="content-0"))
+        assert replay["removed"] is True
+        assert await hub.get_session_artifacts("s1") == live_before
+
+    asyncio.run(fill())
+    asyncio.run(replay_after_restart())
+
+
+def test_tombstone_export_import_roundtrip_and_legacy_payload() -> None:
+    from server.http_api import _parse_imported_session, _serialize_persisted_session
+
+    async def run() -> None:
+        hub = UIHub()
+        await hub.get_or_create_session("s1", principal_id="legacy")
+        await _fill_past_retention(hub)
+        exported_sessions = await hub.export_sessions("legacy")
+        assert len(exported_sessions) == 1
+        payload = _serialize_persisted_session(exported_sessions[0])
+        tombstones = payload["artifact_tombstones"]
+        assert isinstance(tombstones, list)
+        assert [item["id"] for item in tombstones] == [f"art-{i}" for i in range(5)]  # type: ignore[union-attr]
+        imported = _parse_imported_session(payload, principal_id="legacy")
+        assert imported is not None
+        assert [item["id"] for item in imported.artifact_tombstones] == [
+            f"art-{i}" for i in range(5)
+        ]
+        # Importing into a fresh hub keeps suppression.
+        hub2 = UIHub()
+        await hub2.import_sessions([imported], principal_id="legacy")
+        replay = await hub2.append_session_artifact("s1", _artifact("art-0", content="content-0"))
+        assert replay["removed"] is True
+        # Legacy payload without the field still parses, with no
+        # tombstones invented.
+        legacy = {key: value for key, value in payload.items() if key != "artifact_tombstones"}
+        imported_legacy = _parse_imported_session(legacy, principal_id="legacy")
+        assert imported_legacy is not None
+        assert imported_legacy.artifact_tombstones == []
+        assert len(imported_legacy.artifacts) == 100
+        # A present-but-malformed field is refused, not silently dropped.
+        malformed = {**payload, "artifact_tombstones": {"id": "art-0"}}
+        assert _parse_imported_session(malformed, principal_id="legacy") is None
+
+    asyncio.run(run())
+
+
+def test_imported_replay_of_tombstoned_artifact_does_not_resurrect() -> None:
+    from server.artifact_records import normalize_artifact_state
+
+    artifacts, tombstones = normalize_artifact_state(
+        [_artifact("art-0", content="content-0"), _artifact("art-9", content="nine")],
+        [{"id": "art-0", "version": 1, "content_digest": "a" * 64}],
+    )
+    # Equal version + different digest mirrors the live merge (new
+    # delivery at v2); the same delivery would need the real digest.
+    assert [(item["id"], item["version"]) for item in artifacts] == [
+        ("art-0", 2),
+        ("art-9", 1),
+    ]
+    assert tombstones == []
+
+    # Retention trim inside one normalize becomes tombstones.
+    many = [_artifact(f"art-{i}", content=f"content-{i}") for i in range(103)]
+    artifacts, tombstones = normalize_artifact_state(many)
+    assert [item["id"] for item in artifacts] == [f"art-{i}" for i in range(3, 103)]
+    assert [item["id"] for item in tombstones] == ["art-0", "art-1", "art-2"]
+    assert all(
+        isinstance(item["content_digest"], str) and len(item["content_digest"]) == 64
+        for item in tombstones
+    )
+
+
+def test_artifact_append_rolls_back_tombstones_when_persist_fails() -> None:
+    async def run() -> None:
+        class FlakyStorage(InMemoryUISessionStorage):
+            fail_next_save = False
+
+            def save_session(self, session, **kwargs) -> None:  # type: ignore[no-untyped-def]
+                if self.fail_next_save:
+                    self.fail_next_save = False
+                    raise OSError("disk full")
+                super().save_session(session, **kwargs)
+
+        storage = FlakyStorage()
+        hub = UIHub(storage=storage)
+        await hub.get_or_create_session("s1", principal_id="legacy")
+        for index in range(100):
+            await hub.append_session_artifact(
+                "s1", _artifact(f"art-{index}", content=f"content-{index}")
+            )
+        # The append that would evict art-0 fails to persist: art-0
+        # stays live and no tombstone suppresses the retry.
+        storage.fail_next_save = True
+        with pytest.raises(OSError):
+            await hub.append_session_artifact("s1", _artifact("art-100", content="c-100"))
+        live = await hub.get_session_artifacts("s1")
+        assert live is not None
+        assert [item["id"] for item in live] == [f"art-{i}" for i in range(100)]
+        await hub.append_session_artifact("s1", _artifact("art-100", content="c-100"))
+        replay = await hub.append_session_artifact("s1", _artifact("art-0", content="content-0"))
+        assert replay["removed"] is True
 
     asyncio.run(run())

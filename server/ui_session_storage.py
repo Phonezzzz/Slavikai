@@ -21,8 +21,9 @@ MessageLane = Literal["chat", "workspace"]
 # The layout follows TaskRunStore's pattern: PRAGMA user_version stamps the
 # schema, ordered atomic steps migrate it, unknown schemas fail closed.
 # v1 is the pre-existing ad-hoc schema, normalized additively; v2 adds the
-# global monotonic message sequence (DB-04/DB-05) and the meta table.
-SCHEMA_VERSION_CURRENT = 2
+# global monotonic message sequence (DB-04/DB-05) and the meta table; v3
+# adds artifact_tombstones_json (bounded evicted-artifact identity).
+SCHEMA_VERSION_CURRENT = 3
 _MESSAGE_SEQ_KEY = "message_seq"
 
 _V1_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
@@ -85,6 +86,11 @@ _V2_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "ui_storage_meta": ("key", "value"),
 }
 
+_V3_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    **_V2_TABLE_COLUMNS,
+    "ui_sessions": (*_V2_TABLE_COLUMNS["ui_sessions"], "artifact_tombstones_json"),
+}
+
 # Canonical v1 DDL for the message tables (no seq; seq arrives with v2).
 _MESSAGE_TABLE_DDL_V1 = """
     CREATE TABLE {table_name} (
@@ -142,6 +148,7 @@ class PersistedSession:
     output_updated_at: str | None = None
     files: list[str] = field(default_factory=list)
     artifacts: list[dict[str, JSONValue]] = field(default_factory=list)
+    artifact_tombstones: list[dict[str, JSONValue]] = field(default_factory=list)
     workspace_root: str | None = None
     policy_profile: str | None = None
     yolo_armed: bool = False
@@ -173,6 +180,7 @@ class PersistedChatThreadRecord:
     output_updated_at: str | None = None
     files: list[str] = field(default_factory=list)
     artifacts: list[dict[str, JSONValue]] = field(default_factory=list)
+    artifact_tombstones: list[dict[str, JSONValue]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -238,6 +246,7 @@ def split_persisted_session_domains(session: PersistedSession) -> PersistedSessi
             output_updated_at=session.output_updated_at,
             files=list(session.files),
             artifacts=[dict(item) for item in session.artifacts],
+            artifact_tombstones=[dict(item) for item in session.artifact_tombstones],
         ),
         workspace=PersistedWorkspaceSessionRecord(
             session_id=session.session_id,
@@ -291,6 +300,7 @@ def legacy_session_from_domain_records(records: PersistedSessionDomainRecords) -
         output_updated_at=chat.output_updated_at,
         files=list(chat.files),
         artifacts=[dict(item) for item in chat.artifacts],
+        artifact_tombstones=[dict(item) for item in chat.artifact_tombstones],
         workspace_root=workspace.workspace_root,
         policy_profile=workspace.policy_profile,
         yolo_armed=workspace.yolo_armed,
@@ -465,6 +475,7 @@ class InMemoryUISessionStorage:
             output_updated_at=session.output_updated_at,
             files=list(session.files),
             artifacts=[dict(item) for item in session.artifacts],
+            artifact_tombstones=[dict(item) for item in session.artifact_tombstones],
             workspace_root=session.workspace_root,
             policy_profile=session.policy_profile,
             yolo_armed=session.yolo_armed,
@@ -545,7 +556,7 @@ class SQLiteUISessionStorage:
                     , workspace_root, policy_profile, yolo_armed, yolo_armed_at
                     , tools_state_json, security_revision
                     , mode, active_plan_json, active_task_json, auto_state_json
-                    , run_stop_json, plan_cancel_json
+                    , run_stop_json, plan_cancel_json, artifact_tombstones_json
                 FROM ui_sessions
                 """,
             ).fetchall()
@@ -573,6 +584,7 @@ class SQLiteUISessionStorage:
                         output_updated_at=_optional_str(row["output_updated_at"]),
                         files=self._decode_files(row["files_json"]),
                         artifacts=self._decode_artifacts(row["artifacts_json"]),
+                        artifact_tombstones=self._decode_artifacts(row["artifact_tombstones_json"]),
                         workspace_root=_optional_str(row["workspace_root"]),
                         policy_profile=_optional_str(row["policy_profile"]),
                         yolo_armed=bool(int(row["yolo_armed"] or 0)),
@@ -644,11 +656,12 @@ class SQLiteUISessionStorage:
                     active_task_json,
                     auto_state_json,
                     run_stop_json,
-                    plan_cancel_json
+                    plan_cancel_json,
+                    artifact_tombstones_json
                 )
                 VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id)
                 DO UPDATE SET
@@ -676,7 +689,8 @@ class SQLiteUISessionStorage:
                     active_task_json=excluded.active_task_json,
                     auto_state_json=excluded.auto_state_json,
                     run_stop_json=excluded.run_stop_json,
-                    plan_cancel_json=excluded.plan_cancel_json
+                    plan_cancel_json=excluded.plan_cancel_json,
+                    artifact_tombstones_json=excluded.artifact_tombstones_json
                 """,
                 (
                     session.session_id,
@@ -705,6 +719,7 @@ class SQLiteUISessionStorage:
                     self._encode_json_object(session.auto_state),
                     self._encode_json_object(session.run_stop),
                     self._encode_json_object(session.plan_cancel),
+                    self._encode_artifacts(session.artifact_tombstones),
                 ),
             )
             # MEM-01: delta writes. Only removed messages are deleted, only
@@ -1023,6 +1038,11 @@ class SQLiteUISessionStorage:
         if version == 2:
             self._ensure_v2_schema(conn)
             self._validate_v2_schema(conn)
+            self._upgrade_to_v3(conn)
+            version = 3
+        if version == 3:
+            self._ensure_v3_schema(conn)
+            self._validate_v3_schema(conn)
             return
         raise _UnsupportedSchemaError(f"Unsupported UI session storage schema version: {version}")
 
@@ -1181,6 +1201,30 @@ class SQLiteUISessionStorage:
             )
         conn.execute("PRAGMA user_version = 2")
 
+    def _ensure_tombstone_column(self, conn: sqlite3.Connection) -> None:
+        columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(ui_sessions)").fetchall()
+            if isinstance(row, sqlite3.Row)
+        }
+        if "artifact_tombstones_json" not in columns:
+            conn.execute("ALTER TABLE ui_sessions ADD COLUMN artifact_tombstones_json TEXT")
+
+    def _ensure_v3_schema(self, conn: sqlite3.Connection) -> None:
+        """Additive healing of a v3 database (dropped tombstone column)."""
+        self._ensure_v2_schema(conn)
+        self._ensure_tombstone_column(conn)
+
+    def _upgrade_to_v3(self, conn: sqlite3.Connection) -> None:
+        """v2 -> v3: bounded tombstones for retention-evicted artifacts.
+
+        Additive and idempotent like the v2 upgrade; existing rows load
+        with no tombstones (their evicted ids were already forgotten),
+        and the version stamp lands in the same transaction.
+        """
+        self._ensure_tombstone_column(conn)
+        conn.execute("PRAGMA user_version = 3")
+
     def _backfill_message_seq(self, conn: sqlite3.Connection) -> None:
         """Assign one global seq order from (created_at, rowid, lane).
 
@@ -1228,6 +1272,9 @@ class SQLiteUISessionStorage:
 
     def _validate_v2_schema(self, conn: sqlite3.Connection) -> None:
         self._validate_schema_sets(conn, _V2_TABLE_COLUMNS, "v2")
+
+    def _validate_v3_schema(self, conn: sqlite3.Connection) -> None:
+        self._validate_schema_sets(conn, _V3_TABLE_COLUMNS, "v3")
         for table_name in ("chat_messages", "workspace_messages"):
             indexes = {
                 str(row["name"])

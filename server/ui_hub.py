@@ -15,9 +15,11 @@ from core.computer_activity_log import build_computer_activity_summary
 from core.decision.session_end import is_session_end_decision
 from server.artifact_records import (
     MAX_ARTIFACTS_PER_SESSION,
+    merge_against_tombstone,
     merge_artifact,
+    merge_artifact_tombstones,
     normalize_artifact,
-    normalize_artifacts,
+    normalize_artifact_state,
 )
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.ui_session_storage import (
@@ -302,6 +304,11 @@ class _SessionState:
     output_updated_at: str | None = None
     files: list[str] = field(default_factory=list)
     artifacts: list[dict[str, JSONValue]] = field(default_factory=list)
+    # Bounded id+version+digest residue of retention-evicted artifacts:
+    # a replay of an evicted delivery is suppressed instead of
+    # resurrecting it and evicting a live record. Persisted/exported
+    # with the session, never sent in the client snapshot.
+    artifact_tombstones: list[dict[str, JSONValue]] = field(default_factory=list)
     subscribers: dict[
         asyncio.Queue[dict[str, JSONValue]],
         _SubscriberState,
@@ -1117,7 +1124,12 @@ class UIHub:
         identity (monotonic, hub-assigned on equal version); a stale
         lower-version replay never rolls it back. Retention keeps the
         newest MAX_ARTIFACTS_PER_SESSION records and publishes
-        artifacts.removed for trimmed ids. Both events are must-deliver:
+        artifacts.removed for trimmed ids; a trimmed id leaves a
+        bounded tombstone (id+version+digest), so replaying the evicted
+        delivery is suppressed -- it returns the tombstone marked
+        removed, publishes nothing and evicts nothing -- while genuinely
+        newer content under the same id is adopted and retires the
+        tombstone. Both events are must-deliver:
         an open second tab sees the final artifact without a reload, and
         overflow forces resync instead of silently dropping it.
         """
@@ -1133,7 +1145,9 @@ class UIHub:
                 state = _SessionState()
                 self._sessions[session_id] = state
             previous_artifacts = state.artifacts
+            previous_tombstones = state.artifact_tombstones
             current = list(previous_artifacts)
+            next_tombstones = list(previous_tombstones)
             existing = next(
                 (item for item in current if item["id"] == incoming["id"]),
                 None,
@@ -1147,14 +1161,29 @@ class UIHub:
                     merged
                 ]
             else:
-                delivered = incoming
-                next_artifacts = [*current, incoming]
+                tombstone = next(
+                    (item for item in next_tombstones if item["id"] == incoming["id"]),
+                    None,
+                )
+                if tombstone is not None:
+                    accepted_record, accepted = merge_against_tombstone(tombstone, incoming)
+                    if not accepted or accepted_record is None:
+                        return {**tombstone, "removed": True}
+                    delivered = accepted_record
+                    next_tombstones = [
+                        item for item in next_tombstones if item["id"] != incoming["id"]
+                    ]
+                else:
+                    delivered = incoming
+                next_artifacts = [*current, delivered]
             trimmed_ids: list[JSONValue] = []
             if len(next_artifacts) > MAX_ARTIFACTS_PER_SESSION:
                 trimmed = next_artifacts[:-MAX_ARTIFACTS_PER_SESSION]
                 trimmed_ids = [item["id"] for item in trimmed]
                 next_artifacts = next_artifacts[-MAX_ARTIFACTS_PER_SESSION:]
+                next_tombstones = merge_artifact_tombstones(next_tombstones, trimmed)
             state.artifacts = next_artifacts
+            state.artifact_tombstones = next_tombstones
             state.updated_at = _utc_iso_now()
             try:
                 cancelled = await self._persist_session_state_locked_uninterruptible(
@@ -1163,8 +1192,11 @@ class UIHub:
             except Exception:
                 # Roll back: an unpersisted artifact must not satisfy the
                 # idempotent-append check on retry, or the retry would
-                # report success without persisting or publishing.
+                # report success without persisting or publishing. The
+                # tombstones roll back with it: an unpersisted eviction
+                # must not suppress the retry either.
                 state.artifacts = previous_artifacts
+                state.artifact_tombstones = previous_tombstones
                 raise
             self._prune_sessions_locked(keep_session_id=session_id)
             subscribers = list(state.subscribers.values())
@@ -1368,6 +1400,7 @@ class UIHub:
                         output_updated_at=state.output_updated_at,
                         files=list(state.files),
                         artifacts=[dict(item) for item in state.artifacts],
+                        artifact_tombstones=[dict(item) for item in state.artifact_tombstones],
                         workspace_root=state.workspace_root,
                         policy_profile=state.policy_profile,
                         tools_state=self._normalize_tools_state(state.tools_state),
@@ -1452,13 +1485,18 @@ class UIHub:
                     folder_id = None
                 imported_plan = dict(item.active_plan) if item.active_plan is not None else None
                 imported_task = dict(item.active_task) if item.active_task is not None else None
+                imported_artifacts, imported_tombstones = normalize_artifact_state(
+                    item.artifacts,
+                    item.artifact_tombstones,
+                )
                 next_state = _SessionState(
                     principal_id=normalized_principal,
                     messages=[dict(message) for message in item.messages],
                     output_text=item.output_text,
                     output_updated_at=item.output_updated_at,
                     files=list(item.files),
-                    artifacts=normalize_artifacts(item.artifacts),
+                    artifacts=imported_artifacts,
+                    artifact_tombstones=imported_tombstones,
                     subscribers=subscribers,
                     last_decision_id=last_decision_id,
                     decision_packet=decision,
@@ -3853,6 +3891,10 @@ class UIHub:
                 if isinstance(decision_id, str):
                     last_decision_id = decision_id
             principal_id = self._normalize_persisted_principal_id(restored.principal_id)
+            restored_artifacts, restored_tombstones = normalize_artifact_state(
+                restored.artifacts,
+                restored.artifact_tombstones,
+            )
             restored_plan = dict(restored.active_plan) if restored.active_plan is not None else None
             restored_task = dict(restored.active_task) if restored.active_task is not None else None
             self._sessions[restored.session_id] = _SessionState(
@@ -3861,7 +3903,8 @@ class UIHub:
                 output_text=restored.output_text,
                 output_updated_at=restored.output_updated_at,
                 files=list(restored.files),
-                artifacts=normalize_artifacts(restored.artifacts),
+                artifacts=restored_artifacts,
+                artifact_tombstones=restored_tombstones,
                 last_decision_id=last_decision_id,
                 decision_packet=decision,
                 status_state=self._normalize_status(restored.status),
@@ -3986,6 +4029,7 @@ class UIHub:
             output_updated_at=state.output_updated_at,
             files=list(state.files),
             artifacts=[dict(item) for item in state.artifacts],
+            artifact_tombstones=[dict(item) for item in state.artifact_tombstones],
             workspace_root=state.workspace_root,
             policy_profile=state.policy_profile,
             tools_state=self._normalize_tools_state(state.tools_state),

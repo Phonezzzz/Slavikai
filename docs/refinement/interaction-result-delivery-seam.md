@@ -151,10 +151,17 @@ clear, lane payload, клиентский дедуп append и подавлен�
 Не закрыто этим срезом: delivery ID и K-7 projection (§3, Execution
 seam) и семантический progress/wait/final поверх projection.
 
-Граница гарантии (DOT P2 на #377): дедупликация по id+digest действует,
-пока id хранится в retention-окне; tombstone удалённого id не
-сохраняется, поэтому повторная доставка уже вытесненного артефакта
-сохранится как новая. Idempotent replay `chat/send` не возвращает
+Граница гарантии (DOT P2 на #377, закрыта tombstone-срезом):
+вытесненный retention'ом id оставляет bounded tombstone (новейшие 500
+id+version+digest на сессию; SQLite schema v3, export/import, legacy
+payload без поля читается как «tombstone нет»). Повторная доставка
+вытесненного артефакта той же/старой version подавляется: не
+воскресает, живые не вытесняет, события нет. Новое содержимое того же
+id — та же merge-семантика, что у живого артефакта (equal version +
+другой digest принимается следующей version, higher version — как
+есть) и снимает tombstone. За пределами tombstone-окна id забыт
+честно: повторная доставка снова сохранится как новая. Клиентский
+snapshot tombstone не несёт, parse/merge клиента не меняется. Idempotent replay `chat/send` не возвращает
 сохранённый список артефактов: список и `display` освежаются из текущей
 проекции hub, поэтому replay не стирает новый финал и не воскрешает
 вытесненный; сам результат старого запроса (сообщения, decision, trace)
