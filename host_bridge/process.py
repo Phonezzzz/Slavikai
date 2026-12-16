@@ -2089,7 +2089,7 @@ def profiles_digest(profiles: tuple[ProcessProfile, ...]) -> str:
     return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _qualify_run_dirs(run_base: Path, process_id: str) -> None:
+def _qualify_run_dirs(run_base: Path, process_id: str) -> os.stat_result:
     """Create run_base/<id>/tmp through qualified directory fds."""
     try:
         run_base.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2132,6 +2132,10 @@ def _qualify_run_dirs(run_base: Path, process_id: str) -> None:
                             "spawn_failed", "run tmp dir is not owned by the broker UID"
                         )
                     os.fchmod(tmp_fd, 0o700)
+                    # Return the qualified fstat: a later pathname
+                    # lstat would reopen a symlink TOCTOU window and
+                    # could grant the wrong directory identity.
+                    return info
                 finally:
                     os.close(tmp_fd)
             finally:

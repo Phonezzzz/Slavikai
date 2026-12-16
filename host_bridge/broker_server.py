@@ -390,6 +390,7 @@ class BrokerServer:
     # -- connection handling -------------------------------------------
 
     def _handle_connection(self, conn: socket.socket) -> None:
+        reader = None
         try:
             cred = read_peer_cred(conn)
             if cred.uid != os.getuid():
