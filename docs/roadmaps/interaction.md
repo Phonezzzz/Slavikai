@@ -606,8 +606,14 @@ task_runs.db, standalone-писатели вне lease; effects-disabled boot
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
 исправляются здесь же. Secret boundary результатов: input/select success не несёт введённое/
 выбранное значение, его длину или unsalted hash (только read-back `verified`); model-visible
-URL — безопасное представление по умолчанию (`shared/sanitize.py`: scheme/host/port/path,
-userinfo, все query-значения и fragment убираются целиком, не по именам параметров; то же
+URL — безопасное представление по умолчанию (`shared/sanitize.py`: scheme/host/port и
+path с маскировкой секретов в сегментах — сегмент после sensitive-ключа
+(`reset`/`magic`/`token`/`password-reset` и т.п., action-слова типа `confirm` между
+ключом и значением сохраняются и контекст не снимают) и token-like сегмент по форме
+(длинный hex, base64url высокой энтропии, JWT-подобный; percent-encoding и
+`;jsessionid=`-параметры обходом не являются), обычные slug/даты/короткие id/имена
+файлов и ресурсные UUID вне sensitive-контекста сохраняются; userinfo, все
+query-значения и fragment убираются целиком, не по именам параметров; то же
 представление в navigate output/url, tabs/title, snapshot включая `/url:` ссылок, read/find,
 логах и http_client), текст browser-исключений маппится в стабильные коды
 (`profile_busy` распознаваем), а log-sanitize заменяет sensitive/payload поля
@@ -664,9 +670,11 @@ root недостижимы, отсутствие секретов не подт
 распознан), а не жёсткий дедлайн для driver loop, который вообще не может
 обработать отмену; non-strict masking при closed roots observation
 не запрещает (aria_snapshot/inner_text closed roots не пробивают — проверено
-на Chromium); секрет в самом path-сегменте URL безопасным представлением не
-убирается; предки выше dedicated roots проверяются, но не затягиваются.
-Claim `runtime.browser.session_service` v13.
+на Chromium); секрет в path-сегменте URL закрыт в объёме эвристики выше, честный
+остаток — секрет, неотличимый от обычного slug или ресурсного UUID и не имеющий
+sensitive-контекста, эвристикой не ловится; предки выше dedicated roots проверяются,
+но не затягиваются.
+Claim `runtime.browser.session_service` v14.
 
 ## Зависимости и порядок
 

@@ -362,3 +362,281 @@ def test_sanitize_record_scrubs_urls_in_any_string_field() -> None:
     assert "log-secret" not in serialized
     assert "cmd-secret" not in serialized
     assert "pw@" not in serialized
+
+
+def test_model_visible_url_masks_secret_after_sensitive_path_key() -> None:
+    # E02 residual: a magic-link/reset token in a path segment used
+    # to survive the safe representation verbatim. A sensitive-key
+    # segment arms masking for the rest of the path; route/action
+    # words between key and value stay visible and do not disarm it,
+    # so uid+token links lose both halves.
+    from shared.sanitize import redact_url_secrets
+
+    cases = {
+        "https://example.test/reset/abc123tokenvalue": ("https://example.test/reset/[redacted]"),
+        "https://example.test/auth/magic/xyz-123": ("https://example.test/auth/magic/[redacted]"),
+        "https://example.test/password-reset/abc": (
+            "https://example.test/password-reset/[redacted]"
+        ),
+        "https://example.test/resetPassword/abc123": (
+            "https://example.test/resetPassword/[redacted]"
+        ),
+        "https://example.test/RESET/abc": "https://example.test/RESET/[redacted]",
+        "https://example.test/password_reset/abc": (
+            "https://example.test/password_reset/[redacted]"
+        ),
+        "https://example.test/verify-email/abc123": (
+            "https://example.test/verify-email/[redacted]"
+        ),
+        "https://example.test/magiclink/abc": ("https://example.test/magiclink/[redacted]"),
+        "https://example.test/tokens/abc": "https://example.test/tokens/[redacted]",
+        "https://example.test/webhooks/abc123": ("https://example.test/webhooks/[redacted]"),
+        "https://example.test/otp/123456": "https://example.test/otp/[redacted]",
+        # Action words stay, values after them still go.
+        "https://example.test/reset/confirm": "https://example.test/reset/confirm",
+        "https://example.test/reset/confirm/MTIzNDU2Nzg5MA/c1234-abcdef0123": (
+            "https://example.test/reset/confirm/[redacted]/[redacted]"
+        ),
+        "https://example.test/verify/123456/success": (
+            "https://example.test/verify/[redacted]/success"
+        ),
+        "https://example.test/invite/abc123/accept": (
+            "https://example.test/invite/[redacted]/accept"
+        ),
+        "https://example.test/auth/login/help": ("https://example.test/auth/login/help"),
+        # Key and value in one segment / one pair.
+        "https://example.test/reset-abc123def": ("https://example.test/reset-[redacted]"),
+        "https://example.test/token=abc123": "https://example.test/token=[redacted]",
+        "https://example.test/token:abc123": "https://example.test/token:[redacted]",
+        "https://example.test/a=1&token=abc123": ("https://example.test/a=1&token=[redacted]"),
+        "https://example.test/callback/abc123": ("https://example.test/callback/[redacted]"),
+        "https://example.test/enroll/abc123": ("https://example.test/enroll/[redacted]"),
+        "https://example.test/2fa/123456": "https://example.test/2fa/[redacted]",
+        "https://example.test/reset2/abc123": ("https://example.test/reset2/[redacted]"),
+        "https://example.test/x-api-key/abc123": ("https://example.test/x-api-key/[redacted]"),
+        # Relative URLs (snapshot link targets) get the same scrub.
+        "/reset/abc123": "/reset/[redacted]",
+    }
+    for raw, expected in cases.items():
+        assert redact_url_secrets(raw) == expected, raw
+
+
+def test_model_visible_url_masks_token_like_path_segment_anywhere() -> None:
+    # Shape signal, no sensitive context needed. Thresholds: hex
+    # >= 32 (128-bit), mixed-case base64url >= 20 with frequent
+    # class transitions, JWT three-part shape, long letter+digit /
+    # base32-style / pure-digit runs.
+    from shared.sanitize import redact_url_secrets
+
+    cases = {
+        "https://example.test/x/d41d8cd98f00b204e9800998ecf8427e": (
+            "https://example.test/x/[redacted]"
+        ),
+        "https://example.test/x/Ab3dEf7Gh9JkLmN0pQrStUv": ("https://example.test/x/[redacted]"),
+        "https://example.test/x/Ab3dEf7Gh9JkLmN0pQrS==": ("https://example.test/x/[redacted]"),
+        "https://example.test/x/Ab3dEf7G-Hi9JkLmN-0pQrStUv": ("https://example.test/x/[redacted]"),
+        "https://example.test/x/a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6": (
+            "https://example.test/x/[redacted]"
+        ),
+        "https://example.test/x/JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP": (
+            "https://example.test/x/[redacted]"
+        ),
+        "https://example.test/x/1234567890123456": ("https://example.test/x/[redacted]"),
+        (
+            "https://example.test/x/eyJhbGciOiJIUzI1NiJ9"
+            ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+            ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c"
+        ): "https://example.test/x/[redacted]",
+        # A token stem keeps its plain file extension visible.
+        "https://example.test/download/Ab3dEf7Gh9JkLmN0pQrStUv.pdf": (
+            "https://example.test/download/[redacted].pdf"
+        ),
+    }
+    for raw, expected in cases.items():
+        assert redact_url_secrets(raw) == expected, raw
+
+
+def test_model_visible_url_keeps_ordinary_paths() -> None:
+    # Negative controls: slugs, dates, short ids, file names and
+    # resource UUIDs are the identity a model-visible URL exists to
+    # convey. A canonical UUID is kept outside a sensitive context
+    # on purpose (identifier, not credential); after a sensitive
+    # key it is masked like any other value. A 24-hex ObjectId and
+    # a CamelCase title slug stay under the token thresholds.
+    from shared.sanitize import redact_url_secrets
+
+    cases = [
+        "https://example.test/plain/path",
+        "https://example.test/articles/the-quick-brown-fox-jumps-over-2026",
+        "https://example.test/blog/how-to-reset-password/step-1",
+        "https://example.test/blog/password-reset-guide",
+        "https://example.test/users/550e8400-e29b-41d4-a716-446655440000/profile",
+        "https://example.test/files/report-2026-12-16.pdf",
+        "https://example.test/x/archive.tar.gz",
+        "https://example.test/x/507f1f77bcf86cd799439011",
+        "https://example.test/x/TheQuickBrownFox2026Jumps",
+        "https://example.test/x/release-notes-2026-12-16-version-2-final",
+        "https://example.test/x/IMG_20261216_123456.jpg",
+        "https://example.test/api/v1/users/12345",
+        "https://example.test/x/123456",
+        "https://example.test/lang=en/page=2",
+        "https://example.test/time/12:30",
+        "https://example.test/caf%C3%A9-menu",
+        "https://example.test/oauth2/token",
+    ]
+    for raw in cases:
+        assert redact_url_secrets(raw) == raw, raw
+    assert (
+        redact_url_secrets("https://example.test/share/550e8400-e29b-41d4-a716-446655440000")
+        == "https://example.test/share/[redacted]"
+    )
+
+
+def test_model_visible_url_path_masking_resists_encoding_and_matrix_params() -> None:
+    # Percent-encoding must not bypass classification (decoded copy
+    # is classified, a passing segment keeps its original bytes),
+    # and semicolon matrix params are the same class as query
+    # params: ``;jsessionid=`` goes, ``;lang=en`` stays.
+    from shared.sanitize import redact_url_secrets
+
+    cases = {
+        "https://example.test/%72eset/abc123": ("https://example.test/%72eset/[redacted]"),
+        "https://example.test/reset%2Fabc123": "https://example.test/[redacted]",
+        "https://example.test/reset%252Fabc123": "https://example.test/[redacted]",
+        (
+            "https://example.test/x/%41%62%33%64%45%66%37%47%68%39%4A%6B%4C%6D%4E%30%70%51%72%53%74"
+        ): "https://example.test/x/[redacted]",
+        "https://example.test/token%3Dabc123": "https://example.test/[redacted]",
+        "https://example.test/x/foo%3Ftoken%3Dabc": ("https://example.test/x/[redacted]"),
+        "https://example.test/app;jsessionid=ABC123DEF456/home": (
+            "https://example.test/app;jsessionid=[redacted]/home"
+        ),
+        "https://example.test/app%3Bjsessionid%3DABC123/home": (
+            "https://example.test/[redacted]/home"
+        ),
+        "https://example.test/app;lang=en/home": ("https://example.test/app;lang=en/home"),
+        "https://example.test/app%3Blang%3Den/home": ("https://example.test/app%3Blang%3Den/home"),
+        "https://example.test/reset;jsessionid=XYZ/abc": (
+            "https://example.test/reset;jsessionid=[redacted]/[redacted]"
+        ),
+        "https://example.test/reset/abc;lang=en/confirm": (
+            "https://example.test/reset/[redacted];lang=en/confirm"
+        ),
+    }
+    for raw, expected in cases.items():
+        assert redact_url_secrets(raw) == expected, raw
+
+
+def test_path_secret_scrub_reaches_text_and_log_consumers() -> None:
+    # Same representation in free text and in log sanitization, so
+    # read/find text, titles and records cannot carry the token
+    # either (scrub runs before truncation, lesson of #381).
+    from shared.sanitize import redact_urls_in_text
+
+    in_text = redact_urls_in_text("open https://example.test/reset/path-secret-1 now")
+    assert in_text == "open https://example.test/reset/[redacted] now"
+    sanitized = sanitize_record(
+        {
+            "url": "https://example.test/auth/magic/path-secret-2",
+            "output": "went to https://example.test/reset/path-secret-3",
+        }
+    )
+    serialized = str(sanitized)
+    assert "path-secret" not in serialized
+    assert "https://example.test/auth/magic/[redacted]" in serialized
+
+
+def test_path_secret_masking_pathological_inputs_stay_linear() -> None:
+    # Untrusted page text is scrubbed before truncation: a segment
+    # with tens of thousands of components, tens of thousands of
+    # segments, a huge percent-encoded run and many matrix params
+    # must stay linear and still fail closed.
+    import time
+
+    from shared.sanitize import redact_url_secrets, redact_urls_in_text
+
+    # Sizes are half the local probe: a quadratic implementation
+    # still takes orders of magnitude longer at 10k components,
+    # while the linear one stays well under the threshold even on
+    # a slow CI runner (2.9s at double size, 2026-12-16).
+    cases = [
+        "https://example.test/" + "-".join(["word"] * 10_000),
+        "https://example.test/" + "/".join(["segment"] * 10_000),
+        "https://example.test/reset/" + "a" * 50_000,
+        "https://example.test/" + "%41" * 25_000,
+        "https://example.test/x" + ";x=1" * 10_000,
+        "https://example.test/" + "&".join(["x=1"] * 10_000),
+    ]
+    started = time.monotonic()
+    for raw in cases:
+        redact_url_secrets(raw)
+    in_text = redact_urls_in_text(
+        " ".join("https://example.test/reset/abc123" for _ in range(2_500))
+    )
+    assert "abc123" not in in_text
+    assert time.monotonic() - started < 2.0
+
+
+def test_path_masking_encoded_separator_does_not_keep_secret_in_name() -> None:
+    # Codex P2 on #424: with an encoded '=', the original "name" is
+    # the whole pair including the secret; appending the marker to
+    # it kept the secret visible. The whole pair goes instead.
+    from shared.sanitize import redact_url_secrets
+
+    cases = {
+        "https://example.test/app;jsessionid%3DABC123/home": (
+            "https://example.test/app;[redacted]/home"
+        ),
+        "https://example.test/a=1&token%3Dabc123": ("https://example.test/a=1&[redacted]"),
+        "https://example.test/app;jsessionid%3DABC=xyz/home": (
+            "https://example.test/app;jsessionid=[redacted]/home"
+        ),
+    }
+    for raw, expected in cases.items():
+        result = redact_url_secrets(raw)
+        assert result == expected, raw
+        assert "ABC123" not in result
+        assert "abc123" not in result
+
+
+def test_path_masking_encoded_matrix_params_still_classify_base() -> None:
+    # Codex P2 on #424: innocuous percent-encoded matrix params
+    # used to return the segment unclassified, so an encoded
+    # ``reset;lang=en`` never armed masking for the next segment
+    # and an armed value with encoded params survived.
+    from shared.sanitize import redact_url_secrets
+
+    cases = {
+        "https://example.test/reset%3Blang%3Den/abc123": (
+            "https://example.test/reset%3Blang%3Den/[redacted]"
+        ),
+        "https://example.test/reset/abc123%3Blang%3Den": ("https://example.test/reset/[redacted]"),
+        "https://example.test/reset%3Bjsessionid%3DXYZ/abc123": (
+            "https://example.test/[redacted]/[redacted]"
+        ),
+        "https://example.test/app%3Blang%3Den/home": ("https://example.test/app%3Blang%3Den/home"),
+    }
+    for raw, expected in cases.items():
+        assert redact_url_secrets(raw) == expected, raw
+
+
+def test_path_masking_surrogate_segment_fails_closed_without_raising() -> None:
+    # Codex P2 on #424: a lone surrogate next to '%' made
+    # unquote_to_bytes raise UnicodeEncodeError, breaking log
+    # sanitization of untrusted text. The segment is masked whole.
+    sanitized = sanitize_record({"output": "https://example.test/a%20b\ud800" + "x" * 300})
+    assert sanitized == {"output": "https://example.test/[redacted]"}
+
+
+def test_path_masking_combining_marks_stay_linear() -> None:
+    # Codex P2 on #424: NFKC combining-mark reordering is quadratic
+    # on a long segment of alternating combining classes, so
+    # normalization is bounded to short segments.
+    import time
+
+    from shared.sanitize import redact_url_secrets
+
+    segment = "a" + "\u0301\u0327" * 8_000
+    started = time.monotonic()
+    redact_url_secrets(f"https://example.test/{segment}")
+    assert time.monotonic() - started < 2.0
