@@ -213,6 +213,12 @@ class ApprovalGrantRefusedError(RunConflictError):
         self.code = code
 
 
+def _stored_continuation_version(value: object, where: str) -> int:
+    if type(value) is not int or value < 1:
+        raise RunStateCorruptError(f"{where}: ожидалось целое >= 1")
+    return value
+
+
 def _grant_timestamp(value: object, field: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -246,7 +252,9 @@ def _approval_grant_from_row(row: sqlite3.Row) -> ApprovalGrant:
             tool=row["tool"],
             subject_digest=row["subject_digest"],
             request_sha256=row["request_sha256"],
-            continuation_version=int(row["continuation_version"]),
+            continuation_version=_stored_continuation_version(
+                row["continuation_version"], "approval_grant.continuation_version"
+            ),
             policy_sha256=row["policy_sha256"],
             required_categories=_grant_categories(row["required_categories"]),
             issued_at=row["issued_at"],
@@ -1254,7 +1262,9 @@ class TaskRunStore:
                 "WHERE task_run_id = ? AND kind = 'continuation'",
                 (task_run_id,),
             ).fetchone()[0]
-            if int(latest) != expected_continuation_version:
+            if type(latest) is not int or latest < 0:
+                raise RunStateCorruptError("run_state_records: повреждённая версия continuation")
+            if latest != expected_continuation_version:
                 return None
             self._consume_approval_grant(
                 conn,
@@ -1271,7 +1281,7 @@ class TaskRunStore:
                 "VALUES (?, 'continuation', ?, ?, ?, ?, ?)",
                 (
                     task_run_id,
-                    int(latest) + 1,
+                    latest + 1,
                     RUN_STATE_SCHEMA_VERSION,
                     text,
                     sha256_hex(text),
@@ -1647,7 +1657,10 @@ class TaskRunStore:
                 (now, scope.principal_id, scope.session_id, task_run_id),
             )
             if grant is not None:
-                stored_grant = replace(grant, continuation_version=int(version))
+                version = _stored_continuation_version(
+                    version, "run_state_records.continuation.version"
+                )
+                stored_grant = replace(grant, continuation_version=version)
                 if stored_grant.attempt_id != run_row["attempt_id"]:
                     raise ValueError("Approval grant names a different run attempt")
                 conn.execute(
@@ -1705,7 +1718,9 @@ class TaskRunStore:
                 "WHERE task_run_id = ? AND kind = 'continuation'",
                 (task_run_id,),
             ).fetchone()[0]
-            if int(latest) != grant.continuation_version:
+            if type(latest) is not int or latest < 0:
+                raise RunStateCorruptError("run_state_records: повреждённая версия continuation")
+            if latest != grant.continuation_version:
                 raise ValueError("Approval grant does not name the current pause")
             if grant.attempt_id != run_row["attempt_id"]:
                 raise ValueError("Approval grant names a different run attempt")
@@ -1976,7 +1991,9 @@ class TaskRunStore:
                 state = replace(
                     state,
                     continuation=RunContinuationState.from_payload(payload),
-                    continuation_version=int(row["version"]),
+                    continuation_version=_stored_continuation_version(
+                        row["version"], "run_state_records.continuation.version"
+                    ),
                 )
             elif kind == "postconditions":
                 state = replace(

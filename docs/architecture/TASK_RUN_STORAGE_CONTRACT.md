@@ -143,7 +143,7 @@ schema отклоняется. Ни reset, ни backfill результата и
 Accepted goal может содержать sensitive data, поэтому DB подчиняется private storage scope,
 а не operational log permissions. Encryption-at-rest здесь не реализована.
 
-E05-T06: grant привязан к `attempt_id` запуска; consume сверяет его с `task_runs.attempt_id` и ожиданием. Consume валидирует все поля строки grant (`issued_at`, `expires_at`, `consumed_at`, `revoked_at`, версия, категории); порча — `RunStateCorruptError` до записи. Pause writer пишет continuation, pending approval и строку `run_approval_grants`
+E05-T06: grant привязан к `attempt_id` запуска; consume сверяет его с `task_runs.attempt_id` и ожиданием. Consume валидирует все поля строки grant (`issued_at`, `expires_at`, `consumed_at`, `revoked_at`, версия, категории); версия должна быть точным целым `int >= 1` без приведения (REAL или текст отвергаются), порча — `RunStateCorruptError` до записи. Pause writer пишет continuation, pending approval и строку `run_approval_grants`
 одной транзакцией. Если запись grant не проходит, не остаётся ни возобновляемой паузы,
 ни pending approval. Без grant (нет policy или точного субъекта) continuation пишется
 без replayable `paused_call`, то есть пауза честно невозобновляема. Повреждённые поля grant (время, категории, версия) дают типизированный `RunStateCorruptError`, а не HTTP 500. Resume читает grant только из этой таблицы (не из процесса-broker)

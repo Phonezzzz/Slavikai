@@ -430,6 +430,55 @@ def test_a_corrupt_continuation_version_is_corrupt_state_not_unavailable(
         )
 
 
+@pytest.mark.parametrize(("stored", "kind"), [("1.9", "real"), ("abc", "text")])
+def test_a_non_integer_continuation_version_in_a_grant_row_is_corrupt_state(
+    tmp_path: Path, stored: str, kind: str
+) -> None:
+    _agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    with sqlite3.connect(store.path) as conn, conn:
+        conn.execute(
+            "INSERT INTO run_approval_grants "
+            "(grant_id, principal_id, session_id, task_run_id, attempt_id, call_id, tool, "
+            "subject_digest, request_sha256, continuation_version, policy_sha256, "
+            "required_categories, issued_at, expires_at, consumed_at, revoked_at) "
+            "SELECT ?, principal_id, session_id, task_run_id, attempt_id, call_id, tool, "
+            "subject_digest, request_sha256, ?, policy_sha256, required_categories, "
+            "issued_at, expires_at, NULL, NULL FROM run_approval_grants "
+            "WHERE task_run_id = ?",
+            ("corrupt-version-grant", stored, run_id),
+        )
+        stored_kind = conn.execute(
+            "SELECT typeof(continuation_version) FROM run_approval_grants "
+            "WHERE grant_id = 'corrupt-version-grant'"
+        ).fetchone()[0]
+    assert stored_kind == kind
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    before = (
+        store.get(scope, run_id).state,
+        _version(store, scope, run_id),
+        _records(store),
+    )
+
+    with pytest.raises(RunStateCorruptError):
+        store.claim_pause(
+            scope,
+            run_id,
+            expected_version=state.continuation_version,
+            continuation=replace(state.continuation, claimed=True, paused_call=None),
+            approval=_grant_expectation(state, binding.run.attempt_id),
+        )
+    with pytest.raises(RunStateCorruptError):
+        store.approval_grant(scope, run_id, grant_id="corrupt-version-grant")
+    assert (
+        store.get(scope, run_id).state,
+        _version(store, scope, run_id),
+        _records(store),
+    ) == before
+    assert executed == []
+
+
 @pytest.mark.parametrize("refusal", ["expired", "revoked", "mismatched"])
 def test_a_live_resume_refuses_an_invalid_grant_without_an_effect(
     tmp_path: Path, refusal: str
