@@ -981,7 +981,7 @@ export function Canvas({
               void handleAttachFiles(event);
             }}
           />
-          <div className="flex items-end gap-2 bg-zinc-900 rounded-xl border border-zinc-800 focus-within:border-zinc-800 transition-colors px-4 py-3">
+          <div className="flex items-end gap-2 rounded-[24px] bg-zinc-900 ring-1 ring-white/10 focus-within:ring-white/30 transition-shadow px-4 py-4">
             {/* Composer actions */}
             <div className="relative flex-shrink-0 pb-0.5">
               {actionsMenuOpen ? (
@@ -1082,7 +1082,7 @@ export function Canvas({
                   : "Type your message... (Shift+Enter for new line)"
               }
               rows={1}
-              className="composer-textarea flex-1 bg-transparent text-[14px] text-zinc-300 placeholder-zinc-500 resize-none outline-none min-h-[24px] max-h-[120px]"
+              className="composer-textarea min-w-0 flex-1 bg-transparent text-base text-zinc-100 placeholder-zinc-400 resize-none outline-none min-h-[24px] max-h-[120px]"
               style={{ lineHeight: "24px" }}
               disabled={generationActive || isTranscribing || composerBlocked}
               data-scrollbar="always"
@@ -1178,9 +1178,7 @@ export function Canvas({
             </button>
           </div>
 
-          <p className="text-[11px] text-zinc-600 text-center mt-2">
-            SlavikAI v1.0 - Python Agent
-          </p>
+
         </div>
       </div>
     </div>

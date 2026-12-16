@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { ChevronDown, ShieldCheck } from 'lucide-react';
 
-import { fetchTraceDiagnostics, type TraceDiagnostics } from '../trace-runtime';
+import { useTraceDetails } from '../use-trace-details';
 import { DetailsPanel } from './details-panel';
 
 type VerifierBlockProps = {
@@ -19,38 +19,7 @@ export function VerifierBlock({
   open,
   onToggle,
 }: VerifierBlockProps) {
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [diagnostics, setDiagnostics] = useState<TraceDiagnostics | null>(null);
-
-  useEffect(() => {
-    if (!open || !traceId || diagnostics || loading) {
-      return;
-    }
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    void fetchTraceDiagnostics(traceId)
-      .then((payload) => {
-        if (!cancelled) {
-          setDiagnostics(payload);
-        }
-      })
-      .catch((reason) => {
-        if (!cancelled) {
-          setError(reason instanceof Error ? reason.message : 'Failed to load verifier details.');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [diagnostics, loading, open, traceId]);
+  const { loading, error, diagnostics } = useTraceDetails(open, traceId);
 
   const detailsBody = useMemo(() => {
     if (loading) {

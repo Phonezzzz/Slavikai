@@ -1,5 +1,7 @@
 import {
   Bot,
+  Palette,
+  Keyboard,
   Database,
   Download,
   KeyRound,
@@ -34,7 +36,7 @@ interface SettingsProps {
   onOpenSessionControls?: () => void;
 }
 
-type SettingsTab = 'api' | 'personal' | 'data' | 'access' | 'developer';
+type SettingsTab = 'api' | 'personal' | 'appearance' | 'input' | 'data' | 'access' | 'developer';
 type ApiKeyProvider = 'xai' | 'openrouter' | 'local' | 'inception' | 'openai' | 'deepseek';
 type ModelProvider = string;
 type ApiKeySource = 'env' | 'file' | 'missing';
@@ -195,7 +197,9 @@ const RESPONSE_STYLE_OPTIONS = [
 
 const TAB_ITEMS: Array<{ id: SettingsTab; title: string }> = [
   { id: 'api', title: 'Models and connections' },
-  { id: 'personal', title: 'Conversation and interface' },
+  { id: 'personal', title: 'Personalization' },
+  { id: 'appearance', title: 'Appearance' },
+  { id: 'input', title: 'Message input' },
   { id: 'data', title: 'Memory and data' },
   { id: 'access', title: 'Access and environment' },
   { id: 'developer', title: 'Developer' },
@@ -204,6 +208,8 @@ const TAB_ITEMS: Array<{ id: SettingsTab; title: string }> = [
 const TAB_ICONS: Record<SettingsTab, typeof KeyRound> = {
   api: KeyRound,
   personal: Bot,
+  appearance: Palette,
+  input: Keyboard,
   data: Database,
   access: Shield,
   developer: Code2,
@@ -1723,7 +1729,7 @@ export function Settings({
             initial={{ opacity: 0, scale: 0.97, y: 20 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: 20 }}
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            className="fixed inset-0 z-50 flex bg-zinc-950"
             role="dialog"
             aria-modal="true"
             aria-label="Settings"
@@ -1745,13 +1751,10 @@ export function Settings({
               }
             }}
           >
-            <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl shadow-black/60">
-              <div className="flex items-center justify-between gap-4 border-b border-zinc-800 px-5 py-4">
+            <div className="mx-auto flex h-full w-full max-w-[1320px] flex-col overflow-hidden bg-zinc-950">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-4 md:px-8">
                 <div className="min-w-0">
-                  <h2 className="text-base font-semibold text-zinc-100">Settings</h2>
-                  <p className="mt-0.5 truncate text-xs text-zinc-500">
-                    Assistant, providers, memory, and data tools.
-                  </p>
+                  <h2 className="text-xl font-semibold text-zinc-100">Settings</h2>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <button
@@ -1783,15 +1786,16 @@ export function Settings({
                 </div>
               </div>
 
-              <div className="flex min-h-0 flex-1 overflow-hidden">
-                <nav className="w-48 shrink-0 border-r border-zinc-800 p-2.5">
-                  <div className="space-y-0.5">
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+                <nav className="flex shrink-0 items-center gap-2 overflow-auto border-b border-white/10 p-3 md:block md:w-64 md:border-r md:border-b-0 md:p-5">
+                  <div className="flex gap-1 md:flex-col">
                     {TAB_ITEMS.filter((tab) => (canManageInstallation || tab.id !== 'api') && (tab.id !== 'developer' || developerView)).map((tab) => (
                       <button
                         key={tab.id}
                         type="button"
+                        aria-current={activeTab === tab.id ? "page" : undefined}
                         onClick={() => setActiveTab(tab.id)}
-                        className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-[13px] transition-colors ${
+                        className={`flex shrink-0 items-center gap-3 rounded-xl px-3 py-3 text-left text-sm whitespace-nowrap transition-colors md:w-full md:whitespace-normal ${
                           activeTab === tab.id
                             ? 'bg-zinc-800 text-zinc-100'
                             : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
@@ -1810,11 +1814,14 @@ export function Settings({
                       setDeveloperView((current) => !current);
                       if (activeTab === 'developer') setActiveTab('personal');
                     }}
-                    className="mt-4 w-full rounded-md border border-zinc-800 px-2.5 py-2 text-left text-xs text-zinc-400 hover:bg-zinc-900"
+                    className="shrink-0 rounded-xl px-3 py-3 text-left text-sm whitespace-nowrap text-zinc-400 hover:bg-zinc-900 md:mt-6 md:w-full"
                   >Developer view</button>
                 </nav>
 
-                <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5" data-scrollbar="auto">
+                <div key={activeTab} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-5 py-6 md:px-10 lg:px-16" data-scrollbar="auto">
+                  <h3 className="mb-6 text-lg font-semibold text-zinc-100">
+                    {TAB_ITEMS.find(tab => tab.id === activeTab)?.title}
+                  </h3>
                   {status ? (
                     <div className="mb-4 rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-300">
                       {status}
@@ -2153,7 +2160,6 @@ export function Settings({
                       <SectionCard
                         title="Response style"
                         description="Applies to your next browser chat request. Existing runs keep their original preferences."
-                        scope="You"
                       >
                         <div>
                           {RESPONSE_STYLE_OPTIONS.map((option) => (
@@ -2196,7 +2202,6 @@ export function Settings({
                       <SectionCard
                         title="Your instructions"
                         description="Private instructions for your next browser chat request. System policy and approvals still apply."
-                        scope="You"
                       >
                         <div className="mt-4 space-y-3">
                           <div className="rounded-xl border border-amber-500/30 bg-amber-950/10 px-4 py-3 text-xs text-amber-100/90">
@@ -2215,10 +2220,14 @@ export function Settings({
                           </label>
                         </div>
                       </SectionCard>
+                    </div>
+                  ) : null}
+
+                  {settingsReady && !loading && activeTab === 'appearance' ? (
+                    <div>
                       <SectionCard
                         title="Theme"
                         description="Choose the app background style."
-                        scope="You"
                       >
                         <div className="inline-flex rounded-md border border-zinc-700 bg-zinc-900 p-0.5">
                           {APPEARANCE_THEME_OPTIONS.map((option) => (
@@ -2246,10 +2255,14 @@ export function Settings({
                           }
                         </p>
                       </SectionCard>
+                    </div>
+                  ) : null}
+
+                  {settingsReady && !loading && activeTab === 'input' ? (
+                    <div>
                       <SectionCard
                         title="Long paste handling"
                         description="Decide when large pasted text should become a file attachment in the message composer."
-                        scope="You"
                       >
                         <Row label="Convert long paste to file" description="Applies to the message composer before sending.">
                           <ToggleSwitch
@@ -2510,7 +2523,6 @@ export function Settings({
                       <SectionCard
                         title="Export chats"
                         description="Download your chats and saved session data as JSON."
-                        scope="You"
                       >
                         <div className="flex items-center justify-between gap-4">
                           <div className="text-xs text-zinc-500">
@@ -2533,7 +2545,6 @@ export function Settings({
                       <SectionCard
                         title="Import chats"
                         description="Import a chats JSON file into your account. Merge updates matching chat IDs; Replace first removes your existing chats."
-                        scope="You"
                       >
                         <input
                           ref={fileInputRef}

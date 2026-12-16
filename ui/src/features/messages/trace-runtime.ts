@@ -17,8 +17,8 @@ const parseRecordArray = (value: unknown): Record<string, unknown>[] => {
   });
 };
 
-const fetchJson = async (url: string): Promise<unknown> => {
-  const response = await fetch(url);
+const fetchJson = async (url: string, signal?: AbortSignal): Promise<unknown> => {
+  const response = await fetch(url, { signal });
   const payload: unknown = await response.json();
   if (!response.ok) {
     const fallback = `Request failed: ${response.status}`;
@@ -34,15 +34,15 @@ const fetchJson = async (url: string): Promise<unknown> => {
   return payload;
 };
 
-export const fetchTraceDiagnostics = async (traceId: string): Promise<TraceDiagnostics> => {
+export const fetchTraceDiagnostics = async (traceId: string, signal?: AbortSignal): Promise<TraceDiagnostics> => {
   const normalizedTrace = traceId.trim();
   if (!normalizedTrace) {
     throw new Error('trace_id is required.');
   }
 
   const [toolCallsPayload, tracePayload] = await Promise.all([
-    fetchJson(`/ui/api/tool-calls/${encodeURIComponent(normalizedTrace)}`),
-    fetchJson(`/ui/api/trace/${encodeURIComponent(normalizedTrace)}`),
+    fetchJson(`/ui/api/tool-calls/${encodeURIComponent(normalizedTrace)}`, signal),
+    fetchJson(`/ui/api/trace/${encodeURIComponent(normalizedTrace)}`, signal),
   ]);
 
   const toolCalls = parseRecordArray(

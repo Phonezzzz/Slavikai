@@ -32,8 +32,9 @@
 }
 
 .message-renderer--chat .message-card {
-  margin-top: 6px;
-  margin-bottom: 6px;
+  margin-block: 0.75rem;
+  font-size: 1rem;
+  color: #ececf0;
 }
 
 .message-renderer--workspace .message-card {
@@ -92,6 +93,14 @@
   font: inherit;
   font-size: 0.78rem;
   cursor: pointer;
+}
+
+.message-renderer--chat.message-renderer--user .message-card {
+  max-width: min(88%, 42rem);
+  padding: 0.7rem 1rem;
+  background: #26262b;
+  border-radius: 1.25rem;
+  overflow-wrap: anywhere;
 }
 
 .message-user-expand:hover {

@@ -19,8 +19,9 @@ verification/outcome — K-7 Execution, здесь только ссылка.
 - Цель: `plan.goal` (PlanPanel) и `autoState.goal` (workspace-заголовок
   и chat run strip). Пустая/нечитаемая цель stated явно, не blank.
 - Действия: live tool activity, шаги плана с `allowed_tool_kinds`,
-  computer events в workspace. Завершённый tool-блок утверждает только
-  трассировку, если нет execution_summary/stop_reason_code.
+  computer events в workspace. Без execution_summary/stop_reason_code один
+  trace_id доступен в рабочей области как трассировка и не создаёт
+  карточку инструмента в обычном чате.
 - Approval: decision packet (summary/reason/options с risk low/medium/
   high, blocking, updated_at). Нечитаемый risk — `unknown`, битые
   options — fail-closed без кнопок, executing виден без кнопок.

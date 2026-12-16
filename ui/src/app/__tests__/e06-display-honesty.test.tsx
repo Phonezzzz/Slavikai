@@ -165,12 +165,12 @@ describe('chat run status strip', () => {
 
 describe('final tool summary honesty', () => {
   it('does not claim tool activity from a trace id alone', () => {
-    const blocks = buildMessageBlocks('chat', {
+    const blocks = buildMessageBlocks('workspace', {
       kind: 'message',
       message: {
         id: 'm1', messageId: 'm1', role: 'assistant', content: 'Готово',
         runtimeMeta: {
-          messageId: 'm1', lane: 'chat', traceId: 'trace-1', isFinal: true, mwvReport: null,
+          messageId: 'm1', lane: 'workspace', traceId: 'trace-1', isFinal: true, mwvReport: null,
         },
       },
       meta: null,

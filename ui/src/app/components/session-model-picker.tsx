@@ -1,4 +1,4 @@
-import { ChevronRight, LoaderCircle, Play, Server } from 'lucide-react';
+import { ChevronDown, ChevronRight, LoaderCircle, Play, Server } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { isChatGptPlanProvider } from '../session-payload';
 import type { ProviderModels } from '../types';
@@ -138,8 +138,9 @@ export function SessionModelPicker({ sessionId, modelLabel, providerModels, sele
   }}>
     <button ref={triggerRef} type="button" disabled={!sessionId} aria-expanded={open}
       aria-label="Выбрать модель" onClick={() => setOpen((value) => !value)}
-      className="max-w-full truncate rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 disabled:opacity-50">
-      {modelLabel}
+      className="inline-flex max-w-full items-center gap-1.5 rounded-full px-3 py-2 text-sm font-medium text-zinc-200 transition-colors hover:bg-white/5 disabled:opacity-50">
+      <span className="truncate">{modelLabel}</span>
+      <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-zinc-400" />
     </button>
     {open ? <div role="region" aria-label="Выбор модели"
       style={{

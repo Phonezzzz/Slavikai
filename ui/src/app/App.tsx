@@ -231,7 +231,7 @@ export default function App() {
   const selectedProvider = providerModels.find((item) => item.provider === runtime.selectedModel?.provider);
   const modelLabel = runtime.selectedModel
     ? isChatGptPlanProvider(runtime.selectedModel.provider)
-      ? `${selectedProvider?.displayName ?? 'Подписка ChatGPT'} · ${selectedProvider?.modelDisplayNames?.get(runtime.selectedModel.model) ?? runtime.selectedModel.model}`
+      ? selectedProvider?.modelDisplayNames?.get(runtime.selectedModel.model) ?? runtime.selectedModel.model
       : `${runtime.selectedModel.provider}/${runtime.selectedModel.model}`
     : 'Model not selected';
   const sessionTitle =

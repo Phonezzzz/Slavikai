@@ -108,7 +108,7 @@ describe('Settings loading isolation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Models and connections' }));
     fireEvent.click(screen.getByRole('button', { name: 'Recheck connections' }));
     await screen.findAllByText('checking');
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     expect(input.value).toBe('unsaved draft');
     expect(screen.queryByText('Loading settings...')).toBeNull();
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' }).disabled).toBe(false);
@@ -131,7 +131,7 @@ describe('Settings loading isolation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Models and connections' }));
     fireEvent.click(screen.getByRole('button', { name: 'Recheck connections' }));
     await screen.findAllByText('Runtime: Provider offline');
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Custom instructions' }).value).toBe('keep this draft');
     expect(screen.queryByText('Provider offline')).toBeNull();
   });
@@ -312,7 +312,7 @@ describe('Settings loading isolation', () => {
     expect(signals[0]?.aborted).toBe(true);
     await act(async () => { oldBody.resolve({ model: 'stale-model', state: 'missing' }); });
     expect(screen.getByText('rechecked-model is available locally.')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Custom instructions' }).value).toBe('keep draft during retry');
   });
 
@@ -335,7 +335,7 @@ describe('Settings loading isolation', () => {
     expect(screen.getByText('Not configured')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Recheck connections' }));
     await screen.findByText('Configured');
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Custom instructions' }).value).toBe('local unsaved instructions');
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' }).disabled).toBe(false);
   });
@@ -392,7 +392,7 @@ describe('Settings loading isolation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Models and connections' }));
     fireEvent.click(screen.getByRole('button', { name: 'Recheck connections' }));
     await screen.findByText('Credential check: Snapshot offline');
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     expect(screen.queryByText(/Snapshot offline/)).toBeNull();
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Custom instructions' }).value).toBe('preserve after credential failure');
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' }).disabled).toBe(false);
@@ -552,7 +552,7 @@ describe('Settings loading isolation', () => {
     await vi.waitFor(() => expect(posts).toBe(1));
     rerender(<Settings isOpen={false} onClose={() => undefined} />);
     rerender(<Settings isOpen onClose={() => undefined} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     await editInstructions('reopened unsaved draft');
     await act(async () => { oldBody.resolve(settings('stale saved snapshot')); });
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Custom instructions' }).value).toBe('reopened unsaved draft');
@@ -583,7 +583,7 @@ describe('Settings loading isolation', () => {
     if (edit === 'text') fireEvent.change(input, { target: { value: 'new unsaved draft' } });
     if (edit === 'button') fireEvent.click(screen.getByRole('button', { name: /Professional/ }));
     if (edit === 'switch') {
-      fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Message input' }));
       fireEvent.click(screen.getByRole('switch', { name: 'Convert long paste to file' }));
     }
     await act(async () => {
@@ -597,7 +597,7 @@ describe('Settings loading isolation', () => {
       await screen.findByText(/Your draft was kept/);
       if (edit === 'switch') {
         expect(screen.getByRole('switch', { name: 'Convert long paste to file' }).getAttribute('aria-checked')).toBe('false');
-        fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
       }
       expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Custom instructions' }).value)
         .toBe(edit === 'text' ? 'new unsaved draft' : 'committed instructions');
@@ -750,7 +750,7 @@ describe('Settings loading isolation', () => {
       fireEvent.change(screen.getByRole('combobox', { name: 'Mode' }), { target: { value: 'replace' } });
     }
     await act(async () => { committed = true; post.resolve(json(settings('committed'))); });
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     await screen.findByDisplayValue('committed');
     expect(screen.queryByText(/Your draft was kept/)).toBeNull();
   });
@@ -795,7 +795,7 @@ describe('Settings loading isolation', () => {
     await vi.waitFor(() => expect(gets).toBeGreaterThanOrEqual(3));
     if (status === 200) await screen.findByRole('option', { name: 'test-model' });
     else await vi.waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Load models' }).disabled).toBe(false));
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     const reconciled = await screen.findByDisplayValue(editDraft ? 'unsaved draft' : 'committed');
     fireEvent.change(reconciled, { target: { value: 'next local preference' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
@@ -927,7 +927,7 @@ describe('settings scope transactions', () => {
     expect(writes[0].body).not.toHaveProperty('personalization');
     expect(writes[1].body).not.toHaveProperty('providers');
     expect(writes[1].etag).toBe('"preferences-fixture-0"');
-    fireEvent.click(screen.getByRole('button', { name: 'Conversation and interface' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
     expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Custom instructions' }).value).toBe('private pending draft');
   });
 
@@ -1033,7 +1033,7 @@ describe('provider connection cards', () => {
 
 
 describe('personal settings grouping', () => {
-  it.each([false, true])('keeps personal fields together and saves only their groups (owner=%s)', async (owner) => {
+  it.each([false, true])('saves personal changes across separate tabs (owner=%s)', async (owner) => {
     const writes: Array<{ body: unknown; etag: string | null }> = [];
     const snapshot = { settings: { ...settings().settings, can_manage_installation: owner,
       preferences_etag: '"personal-0"', composer: { long_paste_to_file_enabled: true, long_paste_threshold_chars: 19000 } } };
@@ -1046,12 +1046,13 @@ describe('personal settings grouping', () => {
       throw new Error(`Unexpected URL: ${url}`);
     }));
     render(<Settings isOpen onClose={() => undefined} />);
-    await screen.findByRole('button', { name: 'Conversation and interface' });
-    const instructions = await screen.findByRole('textbox', { name: 'Custom instructions' });
+    await screen.findByRole('button', { name: 'Personalization' });
+    await screen.findByRole('textbox', { name: 'Custom instructions' });
+    expect(screen.queryByRole('button', { name: 'OLED' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Appearance' }));
     expect(screen.getByRole('button', { name: 'OLED' })).toBeTruthy();
-    expect(screen.getByRole('switch', { name: 'Convert long paste to file' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Appearance' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Composer' })).toBeNull();
+    expect(screen.queryByRole('switch', { name: 'Convert long paste to file' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Message input' }));
     const advanced = screen.getByRole('button', { name: 'Advanced input settings' });
     expect(advanced.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByRole('spinbutton', { name: 'Long paste threshold (characters)' })).toBeNull();
@@ -1061,11 +1062,14 @@ describe('personal settings grouping', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await screen.findByText('No changes to save.');
     expect(writes).toEqual([]);
-    fireEvent.change(instructions, { target: { value: 'personal instructions' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Custom instructions' }), { target: { value: 'personal instructions' } });
     fireEvent.click(screen.getByRole('button', { name: /Professional/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Appearance' }));
     fireEvent.click(screen.getByRole('button', { name: 'OLED' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Message input' }));
     fireEvent.click(screen.getByRole('switch', { name: 'Convert long paste to file' }));
-    fireEvent.click(advanced);
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced input settings' }));
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Long paste threshold (characters)' }), { target: { value: '23000' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await screen.findByText('Settings saved.');

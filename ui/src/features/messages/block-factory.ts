@@ -93,7 +93,7 @@ const parseMarkdownBlocks = (markdown: string, isFinal: boolean): Array<TextMess
   return output;
 };
 
-const getToolSummary = (meta: MessageRuntimeMeta | null): string => {
+const getToolSummary = (meta: MessageRuntimeMeta | null): string | null => {
   const executionSummary = meta?.mwvReport?.execution_summary;
   if (typeof executionSummary === 'string' && executionSummary.trim()) {
     return executionSummary.trim();
@@ -103,7 +103,7 @@ const getToolSummary = (meta: MessageRuntimeMeta | null): string => {
     return `Трассировка зафиксирована (${stopCode.trim()})`;
   }
   // A trace id alone does not prove any tool ran: claim only the trace.
-  return 'Детали трассировки';
+  return null;
 };
 
 const getVerifierSummary = (verifier: Record<string, unknown> | null): string => {
@@ -178,12 +178,13 @@ const buildToolBlocks = (
     return blocks;
   }
 
-  if ((context === 'workspace' || context === 'chat') && runtimeMeta?.traceId) {
+  const summary = getToolSummary(runtimeMeta);
+  if (runtimeMeta?.traceId && (context === 'workspace' || summary)) {
     blocks.push({
       kind: 'tool',
       id: 'tool-0',
       traceId: runtimeMeta.traceId,
-      summary: getToolSummary(runtimeMeta),
+      summary: summary ?? 'Детали трассировки',
       report: runtimeMeta.mwvReport,
       activity: null,
     });

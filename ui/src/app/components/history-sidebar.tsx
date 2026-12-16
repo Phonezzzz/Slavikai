@@ -187,21 +187,10 @@ export function HistorySidebar({
             onMouseLeave={() => setHoveredChat(null)}
           >
             <div className="flex-1 min-w-0">
-              <div className="text-[13px] text-zinc-300 truncate">
+              <div className="truncate py-1 text-sm text-zinc-200" title={formatDate(chat.date)}>
                 {chat.title}
               </div>
-              <div className="flex items-center gap-2 mt-0.5">
-                <span className="text-[11px] text-zinc-500">
-                  C:{chat.chatMessageCount ?? chat.messageCount}
-                </span>
-                <span className="text-[11px] text-zinc-500">
-                  Tools:{chat.workspaceMessageCount ?? 0}
-                </span>
-                <span className="text-[11px] text-zinc-600">-</span>
-                <span className="text-[11px] text-zinc-500">
-                  {formatDate(chat.date)}
-                </span>
-              </div>
+
             </div>
 
             {/* Action buttons on hover */}

@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { AlertTriangle, CheckCircle2, ChevronDown, Loader2, Wrench, XCircle } from 'lucide-react';
 
-import { fetchTraceDiagnostics, type TraceDiagnostics } from '../trace-runtime';
+import { useTraceDetails } from '../use-trace-details';
 import { DetailsPanel } from './details-panel';
 import type { ToolActivity } from '../types';
 
@@ -46,38 +46,7 @@ const readPayload = (call: Record<string, unknown>): unknown => {
 };
 
 export function ToolBlock({ traceId, summary, open, onToggle, report, activity }: ToolBlockProps) {
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [diagnostics, setDiagnostics] = useState<TraceDiagnostics | null>(null);
-
-  useEffect(() => {
-    if (!open || diagnostics || loading) {
-      return;
-    }
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    void fetchTraceDiagnostics(traceId)
-      .then((payload) => {
-        if (!cancelled) {
-          setDiagnostics(payload);
-        }
-      })
-      .catch((reason) => {
-        if (!cancelled) {
-          setError(reason instanceof Error ? reason.message : 'Failed to load trace details.');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [diagnostics, loading, open, traceId]);
+  const { loading, error, diagnostics } = useTraceDetails(open, traceId);
 
   const detailBody = useMemo(() => {
     const toolCalls = diagnostics?.toolCalls ?? [];
@@ -199,16 +168,18 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity }
               </>
             ) : null}
           </div>
-          <button
-            type="button"
-            onClick={onToggle}
-            className="message-diagnostic-toggle"
-            aria-expanded={open}
-            aria-label={open ? 'Hide tool details' : 'Show tool details'}
-          >
-            <span>Details</span>
-            <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
-          </button>
+          {traceId.trim() ? (
+            <button
+              type="button"
+              onClick={onToggle}
+              className="message-diagnostic-toggle"
+              aria-expanded={open}
+              aria-label={open ? 'Hide tool details' : 'Show tool details'}
+            >
+              <span>Details</span>
+              <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
+            </button>
+          ) : null}
         </div>
         <DetailsPanel open={open}>{detailBody}</DetailsPanel>
       </div>
@@ -220,7 +191,7 @@ export function ToolBlock({ traceId, summary, open, onToggle, report, activity }
       <div className="message-diagnostic-summary">
         <div className="message-diagnostic-left">
           <Wrench className="h-3.5 w-3.5" />
-          <span>Tool run</span>
+          <span>Execution</span>
           <span className="message-diagnostic-divider" />
           <span className="message-diagnostic-text">{summary}</span>
         </div>
