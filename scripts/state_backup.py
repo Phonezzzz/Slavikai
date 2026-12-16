@@ -911,6 +911,18 @@ def _backup_locked(root: Path, output_arg: str, run_dir: Path) -> None:
             else:
                 entry.size, entry.sha256 = _copy_regular(entry.source, dest, entry.mode)
             _validate_staged_state_file(dest, entry.path)
+        # Caps are re-checked on staged sizes: a SQLite snapshot can
+        # be larger than its source file when WAL content is folded in,
+        # and an archive restore would reject must not be published.
+        staged_total = 0
+        for entry in entries:
+            if entry.kind != "file":
+                continue
+            if entry.size > MAX_BACKUP_FILE_BYTES:
+                raise StateBackupError(f"staged state file exceeds the safety cap: {entry.path}")
+            staged_total += entry.size
+            if staged_total > MAX_BACKUP_TOTAL_BYTES:
+                raise StateBackupError("staged backup total size exceeds the safety cap")
         manifest = {
             "format_version": FORMAT_VERSION,
             "created_at": created_at,

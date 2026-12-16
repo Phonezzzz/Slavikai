@@ -498,3 +498,20 @@ def test_backup_refuses_manifest_over_restore_cap(
     with pytest.raises(state_backup.StateBackupError, match="manifest exceeds"):
         state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
     assert not (tmp_path / "backup.tar.gz").exists()
+
+
+def test_backup_refuses_staged_snapshot_over_file_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    _seed_state(root)
+    real_snapshot = state_backup._snapshot_sqlite
+
+    def oversized_snapshot(source: Path, dest: Path) -> tuple[int, str, int]:
+        _size, digest, version = real_snapshot(source, dest)
+        return state_backup.MAX_BACKUP_FILE_BYTES + 1, digest, version
+
+    monkeypatch.setattr(state_backup, "_snapshot_sqlite", oversized_snapshot)
+    with pytest.raises(state_backup.StateBackupError, match="staged state file"):
+        state_backup.backup(str(root), str(tmp_path / "backup.tar.gz"))
+    assert not (tmp_path / "backup.tar.gz").exists()
