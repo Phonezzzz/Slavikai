@@ -114,8 +114,23 @@ class OpenAIStreamEventAdapter:
             events.append(Usage(usage=usage))
         return events
 
-    def finish(self) -> list[StreamEvent]:
+    @property
+    def completed(self) -> bool:
+        """Провайдер заявил завершение: finish_reason или terminal error."""
+        return self._terminal_error or self._finish_reason is not None
+
+    def finish(self, *, incomplete: bool = False) -> list[StreamEvent]:
         events: list[StreamEvent] = []
+        if incomplete and not self.completed:
+            # EOF без [DONE] и без finish_reason: поток оборвался,
+            # исход неизвестен — не маскируем это завершённым Done.
+            self._terminal_error = True
+            events.append(
+                Error(
+                    message="Поток провайдера завершился без terminal-события.",
+                    code="stream_incomplete",
+                )
+            )
         if not self._terminal_error:
             for index in sorted(self._pending_calls):
                 pending = self._pending_calls[index]
@@ -242,7 +257,7 @@ def iter_openai_sse_events(
         if any(isinstance(event, Error) for event in events):
             yield from adapter.finish()
             return
-    yield from adapter.finish()
+    yield from adapter.finish(incomplete=True)
 
 
 def stream_events_from_result(

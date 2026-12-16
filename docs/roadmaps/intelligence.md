@@ -2,7 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-Сверено с `4393d495`. Датированные срезы показывают границы доказательства.
+Сверено с `74f1cd06`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -260,7 +260,13 @@ SSLError+unknown-cause классифицируется как unknown; заве
 выполняется; маскирование запрещено, когда unknown уже случился —
 408/5xx, transport unknown, started без completed при ошибке/EOF);
 streaming по-прежнему без replay, live acceptance маршрутов — отдельно,
-видимые коды ошибок сохранены.
+видимые коды ошибок сохранены. Slice 26 закрыл P3-остаток Slice 22 по
+честности исхода: generic aiohttp `ClientSSLError` (TLS handshake)
+переводится в `SSLError` (`not_sent` без повтора), а не в retryable
+connector; ChatGPT plan классифицирует transport unknown той же
+функцией с cause-chain, что retry/cancellation; generic SSE EOF без
+`[DONE]` и без `finish_reason` — явный `stream_incomplete` error, а не
+`Done(finish_reason=None)`.
 
 
 

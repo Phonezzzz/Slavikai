@@ -134,6 +134,11 @@ async def _open_post(
         raise requests.ReadTimeout("Provider request timed out") from exc
     except aiohttp.ClientConnectorCertificateError as exc:
         raise requests.exceptions.SSLError("Provider certificate verification failed") from exc
+    except aiohttp.ClientSSLError as exc:
+        # TLS handshake до HTTP: запрос не отправлен, повтор с тем же
+        # TLS бессмысленен (retry классифицирует SSLError как not_sent
+        # без повтора), а не generic connector retry.
+        raise requests.exceptions.SSLError("Provider TLS handshake failed") from exc
     except aiohttp.ClientConnectorError as exc:
         # DNS/connect/TLS до отправки HTTP-запроса.
         error = requests.ConnectionError("Provider transport failed")

@@ -9,7 +9,7 @@ from contextlib import closing
 import requests
 
 from llm.brain_base import Brain
-from llm.cancellation import GenerationCancelled, cancellation_requested
+from llm.cancellation import GenerationCancelled, cancellation_requested, outcome_unknown
 from llm.chatgpt_plan import ChatGPTPlan, ChatGPTPlanError
 from llm.provider_http import post_stream_lines
 from llm.stream_model import Done, Error, StreamEvent, TextDelta, ToolCallCompleted, Usage
@@ -297,21 +297,14 @@ def _completed(response: JSONValue, tools: list[ToolSpec] | None) -> LLMResult:
 
 
 def _transport_outcome_unknown(exc: requests.RequestException) -> bool:
-    """Фаза отправки transport-ошибки: unknown нельзя маскировать отменой."""
-    marked = getattr(exc, "dispatch_state", None)
-    if marked == "unknown_sent":
-        return True
-    if marked == "not_sent":
+    """Фаза отправки transport-ошибки: unknown нельзя маскировать отменой.
+
+    Та же классификация, что retry/cancellation, включая cause-chain:
+    SSLError с unknown-причиной в цепочке — unknown, а не not_sent.
+    """
+    if isinstance(exc, (requests.exceptions.InvalidURL, requests.exceptions.MissingSchema)):
         return False
-    return not isinstance(
-        exc,
-        (
-            requests.ConnectTimeout,
-            requests.exceptions.SSLError,
-            requests.exceptions.InvalidURL,
-            requests.exceptions.MissingSchema,
-        ),
-    )
+    return outcome_unknown(exc)
 
 
 def _check_cancellation(token: asyncio.Event | None) -> None:
