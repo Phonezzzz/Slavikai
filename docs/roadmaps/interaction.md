@@ -557,7 +557,11 @@ domain, AUD, owner email) boot отвергает вместо «здорово�
 host запрещён на всех путях конструкции конфига. Smoke (`smoke_beta.py`)
 проверяет негативы: Bearer → `/ui/api/settings` = 401, unauth →
 diagnostics/metrics = 401, в `/healthz` нет version/build_sha; bypass-сервер
-smoke не проходит, Bearer по plaintext HTTP на не-loopback не отправляется.
+smoke не проходит, Bearer по plaintext HTTP на не-loopback не отправляется
+и через env-прокси не ходит (smoke говорит с origin напрямую, не с
+публичным доменом Access). Placeholder-issuer сравнивается по hostname
+(:443/trailing dot/path не маскируют), классификация loopback совпадает с
+фактическим bind (`[::1]`/пробелы — понятный boot-отказ, не краш bind).
 Seam зафиксирован в доках честно: member-allowlist живёт в политике
 Cloudflare Access (код проверить не может, ручная проверка входа
 member/не-member — операторская), TLS/непубликация origin — прокси/туннель,

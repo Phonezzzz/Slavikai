@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -20,7 +21,7 @@ BrowserAuthMode = Literal["token", "cloudflare"]
 # (docs/for-humans/DEPLOYMENT.md, README.md, .env.example). Booting with
 # them yields a healthy-looking server whose browser login can never
 # succeed, so boot refuses them instead of starting degraded-silently.
-_PLACEHOLDER_ISSUERS = frozenset({"https://your-team.cloudflareaccess.com"})
+_PLACEHOLDER_ISSUER_HOSTS = frozenset({"your-team.cloudflareaccess.com"})
 _PLACEHOLDER_AUDS = frozenset({"your-access-application-aud"})
 _PLACEHOLDER_OWNER_EMAILS = frozenset({"owner@example.com"})
 
@@ -38,6 +39,10 @@ class HttpServerConfig:
         # out-of-range numbers must refuse boot, not bind weirdly.
         if not isinstance(self.host, str) or not self.host.strip():
             raise ValueError("http_server.host должен быть непустой строкой.")
+        if self.host != self.host.strip():
+            # aiohttp cannot bind a host with surrounding whitespace;
+            # refuse at config time instead of crashing on bind.
+            raise ValueError("http_server.host не должен содержать пробелы по краям.")
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError("http_server.port должен быть int в диапазоне 1..65535.")
         if type(self.max_request_bytes) is not int or self.max_request_bytes <= 0:
@@ -140,19 +145,32 @@ def is_loopback_host(host: object) -> bool:
     127.0.0.0/8, ::1 and the literal name ``localhost`` qualify.
     Everything else -- wildcard binds, LAN/public addresses, other
     hostnames (never resolved: DNS answers are not a boot-time proof),
-    empty or non-string values -- is not loopback.
+    empty or non-string values -- is not loopback. Forms aiohttp
+    cannot bind at all (bracketed ``[::1]``, surrounding whitespace)
+    are not loopback either: classification matches the actual bind,
+    so refusal is a clear boot error, not a bind crash. Config
+    loading strips whitespace before this check on normal paths.
     """
     if not isinstance(host, str):
         return False
-    candidate = host.strip()
-    if candidate.casefold() == "localhost":
+    if host.casefold() == "localhost":
         return True
-    if candidate.startswith("[") and candidate.endswith("]"):
-        candidate = candidate[1:-1]
     try:
-        return ipaddress.ip_address(candidate).is_loopback
+        return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _is_placeholder_issuer(issuer: str) -> bool:
+    """True for the documentation team domain in any URL dressing.
+
+    Compares the parsed hostname, so :443, a trailing dot or a path
+    cannot dress the placeholder up as a real issuer. A real team
+    domain never equals the placeholder host, so legitimate config
+    is unaffected.
+    """
+    hostname = urllib.parse.urlparse(issuer.strip()).hostname
+    return hostname is not None and hostname.rstrip(".").casefold() in _PLACEHOLDER_ISSUER_HOSTS
 
 
 def ensure_http_auth_boot_config(
@@ -186,7 +204,7 @@ def ensure_http_auth_boot_config(
         )
     if not resolved.cloudflare_access_issuer:
         raise RuntimeError("SLAVIK_CLOUDFLARE_ACCESS_TEAM_DOMAIN is required.")
-    if resolved.cloudflare_access_issuer.strip().rstrip("/").casefold() in _PLACEHOLDER_ISSUERS:
+    if _is_placeholder_issuer(resolved.cloudflare_access_issuer):
         raise RuntimeError(
             "SLAVIK_CLOUDFLARE_ACCESS_TEAM_DOMAIN still holds the documentation "
             "placeholder; set the real Cloudflare Access team domain."

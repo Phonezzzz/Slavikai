@@ -206,7 +206,7 @@ def test_local_bypass_refuses_when_host_is_not_proven() -> None:
 
 
 @pytest.mark.parametrize(
-    "host", ["127.0.0.1", "127.0.0.2", "127.255.0.9", "::1", "[::1]", "localhost", "LOCALHOST"]
+    "host", ["127.0.0.1", "127.0.0.2", "127.255.0.9", "::1", "localhost", "LOCALHOST"]
 )
 def test_local_bypass_allows_loopback_bind(host: str) -> None:
     config = _bypass_config()
@@ -214,7 +214,10 @@ def test_local_bypass_allows_loopback_bind(host: str) -> None:
     assert is_loopback_host(host)
 
 
-@pytest.mark.parametrize("host", [None, 123, "0.0.0.0", "::", "localhost.evil.test"])
+@pytest.mark.parametrize(
+    "host",
+    [None, 123, "0.0.0.0", "::", "localhost.evil.test", "[::1]", " localhost ", "127.0.0.1 "],
+)
 def test_is_loopback_host_fails_closed(host: object) -> None:
     assert not is_loopback_host(host)
 
@@ -315,3 +318,25 @@ def test_resolve_http_server_config_rejects_out_of_range_env(
     monkeypatch.setenv(env_name, value)
     with pytest.raises(ValueError):
         resolve_http_server_config(path)
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    [
+        "https://your-team.cloudflareaccess.com:443",
+        "https://your-team.cloudflareaccess.com.",
+        "https://your-team.cloudflareaccess.com/some/path",
+        "https://YOUR-TEAM.cloudflareaccess.com:8443/",
+    ],
+)
+def test_cloudflare_boot_refuses_dressed_up_placeholder_issuer(issuer: str) -> None:
+    with pytest.raises(RuntimeError, match="TEAM_DOMAIN still holds"):
+        ensure_http_auth_boot_config(
+            _cloudflare_config(cloudflare_access_issuer=issuer), host="127.0.0.1"
+        )
+
+
+@pytest.mark.parametrize("host", [" 127.0.0.1", "127.0.0.1 ", " localhost "])
+def test_http_server_config_rejects_whitespace_host(host: str) -> None:
+    with pytest.raises(ValueError, match="host"):
+        HttpServerConfig(host=host)

@@ -48,7 +48,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         authorized = self.headers.get("Authorization") == "Bearer smoke-token"
-        if self.path == "/healthz":
+        if self.path == "/healthz" and self.mode == "non-utf8":
+            body = b"\xff\xfe not utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/healthz":
             payload: dict[str, object] = {"status": "ok"}
             if self.mode == "leaky-healthz":
                 payload["build_sha"] = "abc123"
@@ -132,3 +139,44 @@ def test_smoke_does_not_follow_redirects_with_bearer(serve) -> None:  # noqa: AN
     # token must not be carried to the redirect target.
     serve("redirect")
     assert smoke.main() == 1
+
+
+def test_smoke_ignores_env_proxy_and_never_sends_token_to_it(
+    serve,
+    monkeypatch: pytest.MonkeyPatch,  # noqa: ANN001
+) -> None:
+    # F1: build_opener honours http_proxy by default and urllib does
+    # not bypass proxies even for 127.0.0.1; smoke must talk to the
+    # origin directly so the Bearer token never reaches a proxy.
+    proxy_hits: list[str] = []
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            proxy_hits.append(self.headers.get("Authorization", ""))
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        serve("cloudflare")
+        proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
+        for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+            monkeypatch.setenv(name, proxy_url)
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        assert smoke.main() == 0
+        assert proxy_hits == []
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+
+
+def test_smoke_fails_cleanly_on_non_utf8_body(serve, capsys: pytest.CaptureFixture) -> None:  # noqa: ANN001
+    serve("non-utf8")
+    assert smoke.main() == 1
+    assert "/healthz" in capsys.readouterr().err

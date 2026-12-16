@@ -53,7 +53,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+# ProxyHandler({}) is load-bearing: build_opener otherwise honours
+# http_proxy/https_proxy from the environment (load_dotenv can pull
+# them from .env) and urllib does not bypass proxies even for
+# 127.0.0.1, which would send the Bearer token in plaintext to the
+# proxy and let it fabricate smoke answers. Smoke talks to the
+# origin directly, never through a proxy.
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
 
 
 def _get(
@@ -66,9 +72,14 @@ def _get(
     try:
         with _OPENER.open(request, timeout=10) as response:
             status = response.status
-            body = response.read().decode("utf-8")
+            raw = response.read()
     except urllib.error.HTTPError as exc:
         return exc.code, None
+    try:
+        body = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # A non-UTF8 body is a failed check, not a traceback.
+        return status, None
     try:
         payload = json.loads(body)
     except ValueError:

@@ -123,8 +123,12 @@ UI-проверку выполняй через домен за Cloudflare Acces
 Bearer → `/ui/api/settings` = `401`, без auth → `/ui/api/diagnostics` и
 `/ui/api/metrics` = `401`, в `/healthz` нет `version`/`build_sha`; сервер с
 включённым local bypass smoke не проходит. Bearer-токен smoke не отправляет
-по plaintext HTTP на не-loopback адрес. Browser login smoke не доказывает —
-нужен реальный вход через Access (owner и member).
+по plaintext HTTP на не-loopback адрес и не ходит через env-прокси
+(`http_proxy`/`https_proxy` игнорируются: smoke говорит с origin напрямую).
+Smoke целится в origin напрямую (loopback/внутренний адрес сервера), а не в
+публичный домен за Cloudflare Access: против публичного домена Access отдаст
+302 на login вместо ожидаемых 401, и smoke честно упадёт. Browser login
+smoke не доказывает — нужен реальный вход через Access (owner и member).
 
 `/v1/models` возвращает один публичный proxy model id `slavik`. Реальный provider/model
 выбирается в Settings и не является публичным model id этого API.
