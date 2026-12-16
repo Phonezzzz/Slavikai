@@ -80,7 +80,7 @@ def test_confirmed_promotion_records_provenance(tmp_path: Path) -> None:
     sources = canonical.list_atom_sources(result.stable_key or "")
     assert len(sources) == 1
     assert sources[0].source_kind == "categorized_item"
-    assert sources[0].source_id == item.id
+    assert sources[0].source_id == item.fingerprint
     assert sources[0].relation == "support"
     assert sources[0].is_explicit is True
     # Staging-запись не мутирует и не удаляется.
@@ -192,3 +192,89 @@ def test_conflicting_existing_atom_repeat_does_not_grow_counters(tmp_path: Path)
     second = promote_categorized_item(item, store=canonical, confirmed=True, now_iso=NOW)
     assert second.status == "already_promoted"
     assert second.atom == first.atom
+
+
+def test_delete_and_recreate_same_content_is_idempotent(tmp_path: Path) -> None:
+    categorized, canonical = _stores(tmp_path)
+    item = _item(categorized)
+    first = promote_categorized_item(item, store=canonical, confirmed=True, now_iso=NOW)
+    assert first.atom is not None
+
+    assert categorized.delete_item(item.id)
+    recreated = categorized.add_item(
+        MemoryCategory.FACTS,
+        item.content,
+        "triage",
+        title="Другой заголовок",
+        tags=["other"],
+    )
+    assert recreated.id != item.id
+    assert recreated.fingerprint == item.fingerprint
+
+    second = promote_categorized_item(recreated, store=canonical, confirmed=True, now_iso=NOW)
+    assert second.status == "already_promoted"
+    assert second.atom == first.atom
+    sources = canonical.list_atom_sources(first.stable_key or "")
+    assert len(sources) == 1
+    assert sources[0].claim_count == 1
+
+
+def test_title_tags_edit_does_not_change_curated_value(tmp_path: Path) -> None:
+    categorized, canonical = _stores(tmp_path)
+    item = _item(categorized)
+    first = promote_categorized_item(item, store=canonical, confirmed=True, now_iso=NOW)
+    assert first.atom is not None
+    assert isinstance(first.atom.value_json, dict)
+    assert "title" not in first.atom.value_json
+    assert "tags" not in first.atom.value_json
+
+    edited = categorized.update_item(item.id, title="  ", tags=["x"])
+    assert edited is not None
+    second = promote_categorized_item(edited, store=canonical, confirmed=True, now_iso=NOW)
+    assert second.status == "already_promoted"
+    assert second.atom == first.atom
+
+
+def test_notes_glossary_and_preferences_mapping(tmp_path: Path) -> None:
+    categorized, canonical = _stores(tmp_path)
+    for category, claim_type in (
+        (MemoryCategory.NOTES, ClaimType.FACT),
+        (MemoryCategory.GLOSSARY, ClaimType.FACT),
+        (MemoryCategory.PREFERENCES, ClaimType.PREFERENCE),
+    ):
+        item = _item(categorized, category, f"{category.value}: содержимое")
+        preview = preview_categorized_promotion(item, store=canonical)
+        assert preview.claim_type is claim_type
+        assert preview.requires_allow_dangerous is (category is MemoryCategory.PREFERENCES)
+        result = promote_categorized_item(
+            item,
+            store=canonical,
+            confirmed=True,
+            allow_dangerous=True,
+            now_iso=NOW,
+        )
+        assert result.status == "promoted"
+
+
+def test_allow_dangerous_must_be_exact_true_and_repeat_needs_no_allow(
+    tmp_path: Path,
+) -> None:
+    categorized, canonical = _stores(tmp_path)
+    item = _item(categorized, MemoryCategory.RULES, "rule: коротко")
+
+    truthy = promote_categorized_item(
+        item,
+        store=canonical,
+        confirmed=True,
+        allow_dangerous=1,  # type: ignore[arg-type]
+        now_iso=NOW,
+    )
+    assert truthy.status == "blocked_dangerous"
+
+    promoted = promote_categorized_item(
+        item, store=canonical, confirmed=True, allow_dangerous=True, now_iso=NOW
+    )
+    assert promoted.status == "promoted"
+    repeat = promote_categorized_item(item, store=canonical, confirmed=True, now_iso=NOW)
+    assert repeat.status == "already_promoted"
+    assert repeat.atom == promoted.atom

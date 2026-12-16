@@ -6,8 +6,8 @@
   только она читается retrieval-капсулой, только в неё пишется после
   явного подтверждения (K-8);
 - categorized (``CategorizedMemoryStore``) — staging: inbox и triage.
-  Откатегоризированные записи сами по себе не curated knowledge и в
-  runtime не читаются; попасть в canonical они могут только этим
+  Откатегоризированные записи сами по себе не curated knowledge и
+  retrieval их не читает; попасть в canonical они могут только этим
   promotion-путём и только через явный confirm;
 - companion (``MemoryCompanionStore``) — история Run и feedback, не
   curated memory (K-8: история Run отдельно); promotion из companion
@@ -19,14 +19,25 @@ Promotion — не авто-промоушен: preview ничего не пиш
 отдельного ``allow_dangerous=True`` поверх confirm. Inbox не
 промоутится: сначала triage в конкретную категорию.
 
-Идемпотентность по fingerprint: stable_key детерминирован от
-(category, fingerprint), а повторный confirm того же item не пишет
-повторно — проверка provenance (source_kind/source_id/claim_type) и
-upsert выполняются в одной immediate-транзакции canonical store,
-поэтому support/confidence/revision и claim_count при повторе не
-растут. Provenance сохраняется как source_kind="categorized_item",
-source_id=item.id; история Run не меняется, categorized-запись не
-удаляется и не мутирует (staging остаётся аудируемым источником).
+Идентичность promotion — (category, fingerprint), а не item.id:
+stable_key детерминирован от них, provenance пишется как
+source_kind="categorized_item", source_id=fingerprint (staging-запись
+находится по get_by_fingerprint(category, fingerprint)). Удаление и
+пересоздание staging-записи с тем же content, а также правка только
+title/tags (staging-метаданные, не curated value) повторной записи не
+создают: проверка provenance и upsert выполняются в одной
+immediate-транзакции canonical store, support/confidence/revision и
+claim_count при повторе не растут. Правка content или category — уже
+другая идентичность и другой атом; прежний атом сам не supersede'ится,
+его судьба — явный resolve/deprecate. История Run не меняется,
+categorized-запись не удаляется и не мутирует.
+
+Контракт вызывающего: item должен быть прочитан из principal-scoped
+CategorizedMemoryStore того же principal, что и canonical store;
+механизм снапшот item не перепроверяет по staging и principal не
+выводит. claim_payload preview — только для показа в confirm-UI;
+подавать его напрямую в memory_save apply нельзя: это обошло бы
+dangerous-гейт, идемпотентность и provenance этого модуля.
 """
 
 from __future__ import annotations
@@ -72,6 +83,7 @@ class CategorizedPromotionPreview:
     item_id: str
     category: MemoryCategory
     dangerous: bool
+    requires_allow_dangerous: bool
     promotable: bool
     blocked_reason: str | None
     stable_key: str | None
@@ -113,6 +125,7 @@ def preview_categorized_promotion(
             item_id=item.id,
             category=item.category,
             dangerous=dangerous,
+            requires_allow_dangerous=dangerous,
             promotable=False,
             blocked_reason="inbox_not_triaged",
             stable_key=None,
@@ -132,6 +145,7 @@ def preview_categorized_promotion(
         item_id=item.id,
         category=item.category,
         dangerous=dangerous,
+        requires_allow_dangerous=dangerous,
         promotable=blocked_reason is None,
         blocked_reason=blocked_reason,
         stable_key=stable_key,
@@ -177,9 +191,6 @@ def promote_categorized_item(
         return blocked("blocked_unconfirmed")
     if claim_type is None or stable_key is None:
         return blocked("blocked_inbox")
-    if dangerous and allow_dangerous is not True:
-        return blocked("blocked_dangerous")
-
     claim = Claim(
         claim_type=claim_type,
         stable_key=stable_key,
@@ -188,7 +199,7 @@ def promote_categorized_item(
         summary_text=_summary_text(item),
         is_explicit=True,
         source_kind=PROMOTION_SOURCE_KIND,
-        source_id=item.id,
+        source_id=item.fingerprint,
         created_at=now_iso or utc_now_iso(),
     )
     # Проверка идемпотентности и upsert в одной immediate-транзакции:
@@ -199,6 +210,8 @@ def promote_categorized_item(
             return blocked("blocked_deprecated", existing)
         if _already_recorded(store, item, stable_key, claim_type):
             return blocked("already_promoted", existing)
+        if dangerous and allow_dangerous is not True:
+            return blocked("blocked_dangerous", existing)
         atom = CanonicalAggregator(store).upsert_claim(claim)
     return CategorizedPromotionResult(
         status="promoted",
@@ -225,7 +238,7 @@ def _already_recorded(
     return store.has_claim_source(
         stable_key,
         source_kind=PROMOTION_SOURCE_KIND,
-        source_id=item.id,
+        source_id=item.fingerprint,
         claim_type=claim_type,
     )
 
@@ -234,15 +247,13 @@ def _value_json(item: MemoryItem) -> dict[str, JSONValue]:
     return {
         "category": item.category.value,
         "content": item.content,
-        "title": item.title,
-        "tags": list(item.tags),
         "item_source": item.source,
         "fingerprint": item.fingerprint,
     }
 
 
 def _summary_text(item: MemoryItem) -> str:
-    text = " ".join((item.title or item.content).split())
+    text = " ".join(item.content.split())
     return text[:200]
 
 

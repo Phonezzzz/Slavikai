@@ -107,7 +107,9 @@ principal-scoping у хранилищ разные, а смысловая гра
    stable_key детерминирован от (category, fingerprint), проверка
    provenance и upsert — одна immediate-транзакция, повторный confirm —
    `already_promoted` без роста support/confidence/revision/claim_count;
-   provenance — `source_kind="categorized_item"`, `source_id=item.id`,
+   provenance — `source_kind="categorized_item"`, `source_id=fingerprint`
+   (идентичность — category+fingerprint, не item.id; title/tags — staging-
+   метаданные вне curated value),
    staging-запись и история Run не мутируют. Граница: wiring promotion в
    HTTP/UI и vector sync после promotion — композиция Interaction/Execution
    поверх этого механизма; авто-промоушена нет.
