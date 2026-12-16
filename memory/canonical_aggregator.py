@@ -4,7 +4,7 @@ import json
 import uuid
 from datetime import datetime
 
-from memory.canonical_atom_store import CanonicalAtomStore
+from memory.canonical_atom_store import CanonicalAtomStore, ClaimSourceRelation
 from shared.canonical_atom_models import AtomStatus, CanonicalAtom, Claim, utc_now_iso
 from shared.models import JSONValue
 
@@ -21,6 +21,7 @@ class CanonicalAggregator:
             pending: dict[str, CanonicalAtom] = {}
             unchanged: dict[str, CanonicalAtom] = {}
             order: list[str] = []
+            sources: list[tuple[Claim, ClaimSourceRelation]] = []
             for claim in claims:
                 if claim.stable_key in unchanged:
                     continue
@@ -33,6 +34,7 @@ class CanonicalAggregator:
                         # invalidate the atom's vector meta for no change.
                         unchanged[claim.stable_key] = existing
                         continue
+                sources.append((claim, self._relation(existing, claim)))
                 pending[claim.stable_key] = self._merge_claim(existing, claim)
             written = {
                 atom.stable_key: atom
@@ -40,7 +42,21 @@ class CanonicalAggregator:
                     [pending[key] for key in order if key in pending]
                 )
             }
+            # Provenance в той же транзакции, что и атомы: источник не
+            # может появиться без атома или потеряться при откате.
+            for claim, relation in sources:
+                self._store.record_claim_source(claim, relation)
             return [unchanged.get(key) or written[key] for key in order]
+
+    @staticmethod
+    def _relation(existing: CanonicalAtom | None, claim: Claim) -> ClaimSourceRelation:
+        if existing is None:
+            return "support"
+        if existing.claim_type is not claim.claim_type:
+            return "type_conflict"
+        if _values_equal(existing.value_json, claim.value_json):
+            return "support"
+        return "contradict"
 
     @staticmethod
     def _merge_claim(existing: CanonicalAtom | None, claim: Claim) -> CanonicalAtom:

@@ -55,7 +55,7 @@ summary_text, pinned, revision`), `atom_delete_receipt` (`:78`),
 | W-C4 | `memory/management.py:92` | `MemoryManagement.preview()` — строка в `atom_delete_preview`, TTL 300 с; HTTP `server/http/handlers/memory_management.py:83-110` |
 | W-C5 | `memory/management.py:125` | `MemoryManagement._delete()` (`:112-134`) — только через `ToolGateway(confirmed_decision=True)`, tool `memory_delete_confirmed`; hard-DELETE атома + `_clear_vector` + receipt; HTTP action `confirm` |
 | W-C6 | `memory/atom_embedding_index.py:27` | `AtomEmbeddingIndex.sync_atom()` — запись вектора атома в `vectors.db` (namespace `atoms`); вызывается из `core/agent_memory.py:401,504,617` |
-| W-C7 | `core/agent_memory.py:389,501` | (a) `:389` — `_handle_confirmed_memory_save_tool()` (`:357`), tool `memory_save_confirmed` (зарегистрирован `core/agent.py:689-690`), только после подтверждённого `DecisionPacket` `memory_save`; (b) `:501` — `_apply_memory_claims()` (`:500`), только из `capture_memory_claims_from_text()` (`:287-301`) — мёртвый путь, см. §4 |
+| W-C7 | `core/agent_memory.py:389,501` | (a) `:389` — `_handle_confirmed_memory_save_tool()` (`:357`), tool `memory_save_confirmed` (зарегистрирован `core/agent.py:689-690`), только после подтверждённого `DecisionPacket` `memory_save`; (b) `:501` — `_apply_memory_claims()` (`:500`), только из `capture_memory_claims_from_text()` (`:287-301`) — мёртвый путь, см. §4 (удалён Slice 21) |
 | W-C8 | `memory/canonical_atom_store.py:203` | `_clear_vector()` при `status == DEPRECATED` — удаление вектора атома как побочный эффект upsert |
 
 Мёртвые (нет вызовов в prod, только тесты): `create_atom()` (`:241`);
@@ -254,7 +254,7 @@ Writers: Intelligence (W-V1/W-V2, через canonical) + Execution
    `create_atom`, `delete_atom`, `CategorizedMemoryStore.delete_item`,
    `MemoryCompanionStore.add_policy_rule`, `get_recent` (companion),
    `VectorIndex.index_batch/delete_path/clear_namespace`,
-   `AtomEmbeddingIndex.rebuild`, `capture_memory_claims_from_text` (+ весь
+   `AtomEmbeddingIndex.rebuild`, `capture_memory_claims_from_text` (удалён Slice 21; + весь
    implicit capture без approve — единственный путь записи canonical без
    DecisionPacket мёртв, что согласуется с B-2026-09-24-02),
    `_record_unknown_inbox`, `run_batch_review` + весь policy-candidate API,

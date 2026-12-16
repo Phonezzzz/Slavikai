@@ -8,14 +8,46 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 
-from shared.canonical_atom_models import AtomStatus, CanonicalAtom, ClaimType, utc_now_iso
+from shared.canonical_atom_models import (
+    AtomStatus,
+    CanonicalAtom,
+    Claim,
+    ClaimType,
+    utc_now_iso,
+)
 from shared.models import JSONValue
 from shared.sanitize import safe_json_loads
 from shared.sqlite import ThreadLocalSQLiteConnection
+
+ClaimSourceRelation = Literal["support", "contradict", "type_conflict"]
+
+
+@dataclass(frozen=True)
+class AtomClaimSource:
+    """Агрегированный источник claims одного атома (provenance, E07).
+
+    Одна строка на (stable_key, source_kind, source_id, claim_type,
+    relation): повторные claims того же источника не растят таблицу
+    безгранично, а увеличивают ``claim_count`` и двигают ``last_claim_at``
+    монотонно. ``relation`` — отношение claim к значению атома на момент
+    claim (at_claim_time), а не к текущему значению после resolve.
+    Store principal-scoped по пути БД, поэтому principal здесь не хранится.
+    """
+
+    stable_key: str
+    source_kind: str
+    source_id: str
+    claim_type: ClaimType
+    relation: ClaimSourceRelation
+    is_explicit: bool
+    claim_count: int
+    first_claim_at: str
+    last_claim_at: str
 
 
 class CanonicalAtomStore:
@@ -74,6 +106,11 @@ class CanonicalAtomStore:
                 "UPDATE canonical_atom SET revision = ? WHERE stable_key = ?",
                 (uuid.uuid4().hex, row["stable_key"]),
             )
+        self._ensure_atom_claim_source_table()
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_atom_claim_source_key "
+            "ON atom_claim_source (stable_key, last_claim_at)"
+        )
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS atom_delete_receipt (operation_id TEXT PRIMARY KEY, "
             "item_hash TEXT NOT NULL, revision TEXT NOT NULL, expires_at REAL NOT NULL)"
@@ -84,6 +121,44 @@ class CanonicalAtomStore:
             "atom_id TEXT NOT NULL, item_hash TEXT NOT NULL, revision TEXT NOT NULL, "
             "expires_at REAL NOT NULL)"
         )
+
+    def _ensure_atom_claim_source_table(self) -> None:
+        """Таблица источников claims; PK включает claim_type.
+
+        Ранняя версия таблицы (до review Slice 21) агрегировала без
+        claim_type и теряла тип при перезаписи. Если такая таблица уже
+        создана локально, пересоздаём её с сохранением строк: новый PK —
+        надмножество старого, конфликтов при копировании быть не может.
+        """
+        ddl = (
+            "CREATE TABLE {name} ("
+            "stable_key TEXT NOT NULL, "
+            "source_kind TEXT NOT NULL, "
+            "source_id TEXT NOT NULL, "
+            "claim_type TEXT NOT NULL, "
+            "relation TEXT NOT NULL, "
+            "is_explicit INTEGER NOT NULL, "
+            "claim_count INTEGER NOT NULL, "
+            "first_claim_at TEXT NOT NULL, "
+            "last_claim_at TEXT NOT NULL, "
+            "PRIMARY KEY (stable_key, source_kind, source_id, claim_type, relation))"
+        )
+        pk_rows = [
+            row
+            for row in self.conn.execute("PRAGMA table_info(atom_claim_source)")
+            if int(row["pk"]) > 0
+        ]
+        pk_columns = [str(row["name"]) for row in sorted(pk_rows, key=lambda row: int(row["pk"]))]
+        expected = ["stable_key", "source_kind", "source_id", "claim_type", "relation"]
+        if pk_columns and pk_columns != expected:
+            self.conn.execute("ALTER TABLE atom_claim_source RENAME TO atom_claim_source_legacy_pk")
+            self.conn.execute(ddl.format(name="atom_claim_source"))
+            self.conn.execute(
+                "INSERT INTO atom_claim_source SELECT * FROM atom_claim_source_legacy_pk"
+            )
+            self.conn.execute("DROP TABLE atom_claim_source_legacy_pk")
+        else:
+            self.conn.execute(ddl.format(name="IF NOT EXISTS atom_claim_source"))
 
     def _ensure_pinned_column(self) -> None:
         columns = {
@@ -349,6 +424,153 @@ class CanonicalAtomStore:
             atom.revision,
         )
 
+    def record_claim_source(self, claim: Claim, relation: ClaimSourceRelation) -> None:
+        """Записать источник принятого claim в той же транзакции, что атом.
+
+        Вызывающий (aggregator) уже держит транзакцию; вложенный вызов
+        безопасен. Deprecated-атомы сюда не попадают: автоматический claim
+        не мутирует ни атом, ни его provenance.
+        """
+        with self.transaction():
+            atom_row = self.conn.execute(
+                "SELECT 1 FROM canonical_atom WHERE stable_key = ?",
+                (claim.stable_key,),
+            ).fetchone()
+            if atom_row is None:
+                # Orphan provenance не должен наследоваться атомом,
+                # созданным позже с тем же stable_key.
+                raise ValueError(f"provenance без атома запрещён: {claim.stable_key}")
+            row = self.conn.execute(
+                "SELECT * FROM atom_claim_source WHERE stable_key = ? "
+                "AND source_kind = ? AND source_id = ? AND claim_type = ? "
+                "AND relation = ?",
+                (
+                    claim.stable_key,
+                    claim.source_kind,
+                    claim.source_id,
+                    claim.claim_type.value,
+                    relation,
+                ),
+            ).fetchone()
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO atom_claim_source VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                    (
+                        claim.stable_key,
+                        claim.source_kind,
+                        claim.source_id,
+                        claim.claim_type.value,
+                        relation,
+                        1 if claim.is_explicit else 0,
+                        claim.created_at,
+                        claim.created_at,
+                    ),
+                )
+                return
+            first = min(
+                (str(row["first_claim_at"]), claim.created_at),
+                key=lambda value: datetime.fromisoformat(value),
+            )
+            last = max(
+                (str(row["last_claim_at"]), claim.created_at),
+                key=lambda value: datetime.fromisoformat(value),
+            )
+            self.conn.execute(
+                "UPDATE atom_claim_source SET "
+                "is_explicit = MAX(is_explicit, ?), claim_count = claim_count + 1, "
+                "first_claim_at = ?, last_claim_at = ? "
+                "WHERE stable_key = ? AND source_kind = ? AND source_id = ? "
+                "AND claim_type = ? AND relation = ?",
+                (
+                    1 if claim.is_explicit else 0,
+                    first,
+                    last,
+                    claim.stable_key,
+                    claim.source_kind,
+                    claim.source_id,
+                    claim.claim_type.value,
+                    relation,
+                ),
+            )
+
+    def list_atom_sources(self, stable_key: str, *, limit: int = 50) -> list[AtomClaimSource]:
+        if limit <= 0:
+            raise ValueError("limit должен быть > 0")
+        rows = self.conn.execute(
+            "SELECT * FROM atom_claim_source WHERE stable_key = ? "
+            "ORDER BY last_claim_at DESC, source_kind ASC, source_id ASC, relation ASC "
+            "LIMIT ?",
+            (stable_key.strip(), limit),
+        ).fetchall()
+        return [self._row_to_source(row) for row in rows]
+
+    def sources_for_atoms(
+        self, stable_keys: list[str], *, per_atom_limit: int = 20
+    ) -> dict[str, list[AtomClaimSource]]:
+        """Источники набора атомов одним запросом; legacy-атомы — пустой список.
+
+        Список обрезан ``per_atom_limit``; истинные итоги для честного
+        ``source_count``/``sources_truncated`` даёт
+        :meth:`source_counts_for_atoms`.
+        """
+        if per_atom_limit <= 0:
+            raise ValueError("per_atom_limit должен быть > 0")
+        result: dict[str, list[AtomClaimSource]] = {key: [] for key in stable_keys}
+        if not stable_keys:
+            return result
+        placeholders = ",".join("?" for _ in stable_keys)
+        rows = self.conn.execute(
+            f"SELECT * FROM atom_claim_source WHERE stable_key IN ({placeholders}) "
+            "ORDER BY stable_key ASC, last_claim_at DESC, source_kind ASC, "
+            "source_id ASC, relation ASC",
+            tuple(stable_keys),
+        ).fetchall()
+        for row in rows:
+            source = self._row_to_source(row)
+            bucket = result[source.stable_key]
+            if len(bucket) < per_atom_limit:
+                bucket.append(source)
+        return result
+
+    def source_counts_for_atoms(self, stable_keys: list[str]) -> dict[str, tuple[int, int]]:
+        """Истинные итоги источников: (различных источников, всего строк).
+
+        Нужны рядом с обрезанным списком :meth:`sources_for_atoms`, чтобы
+        provenance не называл размер обрезанного списка общим числом.
+        Legacy-атомы без строк — ``(0, 0)``.
+        """
+        result: dict[str, tuple[int, int]] = {key: (0, 0) for key in stable_keys}
+        if not stable_keys:
+            return result
+        placeholders = ",".join("?" for _ in stable_keys)
+        rows = self.conn.execute(
+            "SELECT stable_key, COUNT(*) AS row_count, "
+            "COUNT(DISTINCT source_kind || char(31) || source_id) AS source_count "
+            f"FROM atom_claim_source WHERE stable_key IN ({placeholders}) "
+            "GROUP BY stable_key",
+            tuple(stable_keys),
+        ).fetchall()
+        for row in rows:
+            result[str(row["stable_key"])] = (
+                int(row["source_count"]),
+                int(row["row_count"]),
+            )
+        return result
+
+    @staticmethod
+    def _row_to_source(row: sqlite3.Row) -> AtomClaimSource:
+        return AtomClaimSource(
+            stable_key=str(row["stable_key"]),
+            source_kind=str(row["source_kind"]),
+            source_id=str(row["source_id"]),
+            claim_type=ClaimType(str(row["claim_type"])),
+            relation=cast(ClaimSourceRelation, str(row["relation"])),
+            is_explicit=bool(int(row["is_explicit"])),
+            claim_count=int(row["claim_count"]),
+            first_claim_at=str(row["first_claim_at"]),
+            last_claim_at=str(row["last_claim_at"]),
+        )
+
     def bind_vectors(self, db_path: str) -> None:
         """Bind the existing principal vector store, never a client-supplied path."""
         path = str(Path(db_path).resolve())
@@ -500,6 +722,10 @@ class CanonicalAtomStore:
             if atom.revision != expected_revision:
                 return "conflict"
             self._clear_vector(stable_key)
+            self.conn.execute(
+                "DELETE FROM atom_claim_source WHERE stable_key = ?",
+                (stable_key,),
+            )
             self.conn.execute(
                 "DELETE FROM canonical_atom WHERE stable_key = ? AND revision = ?",
                 (stable_key, expected_revision),

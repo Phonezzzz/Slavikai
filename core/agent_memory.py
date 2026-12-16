@@ -284,22 +284,6 @@ class AgentMemoryMixin:
         )
         self.tracer.log("policy_candidate_rejected", candidate_id)
 
-    def capture_memory_claims_from_text(
-        self,
-        text: str,
-        *,
-        source_kind: str,
-        source_id: str,
-        lang_hint: str | None = None,
-    ) -> list[dict[str, JSONValue]]:
-        claims = self._extract_memory_claims_from_text(
-            text,
-            source_kind=source_kind,
-            source_id=source_id,
-            lang_hint=lang_hint,
-        )
-        return self._apply_memory_claims(claims)
-
     def build_memory_save_preview(
         self,
         text: str,
@@ -494,27 +478,8 @@ class AgentMemoryMixin:
         return [
             claim
             for claim in self._claim_extractor.extract(payload)
-            if self._should_promote_claim(claim)
+            if self._claim_passes_preview_rating(claim)
         ]
-
-    def _apply_memory_claims(self, claims: list[Claim]) -> list[dict[str, JSONValue]]:
-        atoms = self._canonical_aggregator.upsert_claims(claims)
-        applied: list[dict[str, JSONValue]] = []
-        for atom in atoms:
-            self._atom_embedding_index.sync_atom(atom)
-            applied.append(self._applied_atom_payload(atom))
-        if applied:
-            first_claim = claims[0]
-            self.tracer.log(
-                "memory_claims_applied",
-                f"Applied {len(applied)} claims",
-                {
-                    "claims": applied,
-                    "source_kind": first_claim.source_kind,
-                    "source_id": first_claim.source_id,
-                },
-            )
-        return applied
 
     @staticmethod
     def _applied_atom_payload(atom: CanonicalAtom) -> dict[str, JSONValue]:
@@ -649,7 +614,13 @@ class AgentMemoryMixin:
         )
         return self._atom_to_payload(atom)
 
-    def _should_promote_claim(self, claim: Claim) -> bool:
+    def _claim_passes_preview_rating(self, claim: Claim) -> bool:
+        """Rating-фильтр preview, не promotion authority (K-8).
+
+        Класс claim и explicit-флаг только решают, что показать в
+        preview; запись в curated memory возможна лишь после явного
+        confirm конкретной записи через memory_save_confirmed.
+        """
         if claim.is_explicit:
             return True
         return claim.claim_type in {

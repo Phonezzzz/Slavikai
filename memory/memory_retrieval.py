@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from memory.canonical_atom_store import CanonicalAtomStore
+from memory.canonical_atom_store import AtomClaimSource, CanonicalAtomStore
 from memory.vector_index import VectorIndex
 from shared.canonical_atom_models import AtomStatus, CanonicalAtom, ClaimType
 from shared.models import JSONValue
@@ -16,13 +17,12 @@ logger = logging.getLogger("SlavikAI.MemoryRetrieval")
 #: метаданные РЯДОМ с текстом капсулы: сам текст (то, что уходит в prompt
 #: слотом canonical_memory) не меняется, чтобы не менять поведение prompt
 #: и не повышать доверие к retrieved-контенту.
-PROVENANCE_VERSION = 1
+PROVENANCE_VERSION = 2
 
-#: Источник атомов капсулы. Canonical store НЕ хранит source_kind/source_id
-#: исходного Claim (они есть только на входе extraction/aggregation и в
-#: таблицу canonical_atom не пишутся), поэтому provenance честно несёт
-#: source_kind=None / source_id=None, а не выдуманный источник. Добавление
-#: персистентного source — отдельное решение (схема + promotion authority).
+#: Источник атомов капсулы. Slice 21: canonical store персистит
+#: агрегированные источники claims (atom_claim_source) в той же
+#: транзакции, что и атом; legacy-атомы без записей честно несут
+#: пустой список источников, а не выдуманный источник.
 PROVENANCE_SOURCE_STORE = "canonical_atom_store"
 
 
@@ -157,22 +157,61 @@ def _vector_matches_atom(meta: dict[str, JSONValue], atom: CanonicalAtom) -> boo
     return True
 
 
-def atom_provenance(atom: CanonicalAtom) -> dict[str, JSONValue]:
-    """Provenance одного атома: только поля, реально хранящиеся в store.
+def atom_provenance(
+    atom: CanonicalAtom,
+    sources: Sequence[AtomClaimSource] = (),
+    *,
+    source_count: int | None = None,
+    sources_truncated: bool = False,
+) -> dict[str, JSONValue]:
+    """Provenance одного атома: ревизия store и персистентные источники.
 
     ``revision`` — ревизия canonical store на момент retrieval (пустая
-    строка у ещё не сохранённого атома нормализуется в ``None``: отсутствие
-    ревизии не маскируется под ревизию). ``source_kind``/``source_id``
-    исходного Claim в canonical store не персистятся — ``None`` явно.
+    строка у ещё не сохранённого атома нормализуется в ``None``).
+    ``sources`` — агрегированные источники claims (support/contradict/
+    type_conflict); пустой список у legacy-атомов означает unknown, а не
+    отсутствие источника в истории. ``relation`` каждого источника —
+    отношение claim к значению атома на момент claim
+    (``relation_basis="at_claim_time"``): после явного resolve
+    ``set_value`` исторические relation не переписываются и не обязаны
+    описывать текущее значение. Список может быть обрезан вызывающим;
+    тогда ``source_count`` несёт истинное число различных источников, а
+    ``sources_truncated=True`` помечает неполноту списка. Верхнеуровневые
+    ``source_kind``/``source_id`` заполнены только при ровно одном
+    различном источнике и полном списке, иначе ``None`` — сводка не
+    должна прятать множественность.
     """
+    distinct = {(source.source_kind, source.source_id) for source in sources}
+    total = len(distinct) if source_count is None else source_count
+    single = (
+        next(iter(distinct))
+        if len(distinct) == 1 and total == 1 and not sources_truncated
+        else None
+    )
     return {
         "version": PROVENANCE_VERSION,
         "stable_key": atom.stable_key,
         "atom_id": atom.atom_id,
         "revision": atom.revision or None,
         "source_store": PROVENANCE_SOURCE_STORE,
-        "source_kind": None,
-        "source_id": None,
+        "source_kind": single[0] if single else None,
+        "source_id": single[1] if single else None,
+        "source_count": total,
+        "sources_truncated": sources_truncated,
+        "relation_basis": "at_claim_time",
+        "sources": [
+            {
+                "source_kind": source.source_kind,
+                "source_id": source.source_id,
+                "claim_type": source.claim_type.value,
+                "relation": source.relation,
+                "is_explicit": source.is_explicit,
+                "claim_count": source.claim_count,
+                "first_claim_at": source.first_claim_at,
+                "last_claim_at": source.last_claim_at,
+            }
+            for source in sources
+        ],
         "claim_type": atom.claim_type.value,
         "status": atom.status.value,
         "confidence": atom.confidence,
@@ -183,10 +222,30 @@ def atom_provenance(atom: CanonicalAtom) -> dict[str, JSONValue]:
     }
 
 
+def _provenance_for(
+    atom: CanonicalAtom,
+    sources_by_key: Mapping[str, Sequence[AtomClaimSource]] | None,
+    source_counts_by_key: Mapping[str, tuple[int, int]] | None,
+) -> dict[str, JSONValue]:
+    sources = (sources_by_key or {}).get(atom.stable_key, ())
+    counts = (source_counts_by_key or {}).get(atom.stable_key)
+    if counts is None:
+        return atom_provenance(atom, sources)
+    source_count, row_count = counts
+    return atom_provenance(
+        atom,
+        sources,
+        source_count=source_count,
+        sources_truncated=row_count > len(sources),
+    )
+
+
 def pack_context(
     atoms: list[CanonicalAtom],
     *,
     max_chars: int,
+    sources_by_key: Mapping[str, Sequence[AtomClaimSource]] | None = None,
+    source_counts_by_key: Mapping[str, tuple[int, int]] | None = None,
 ) -> tuple[str, list[dict[str, JSONValue]]]:
     lines: list[str] = []
     items: list[dict[str, JSONValue]] = []
@@ -214,7 +273,7 @@ def pack_context(
                 "contradict_count": atom.contradict_count,
                 "last_seen_at": atom.last_seen_at,
                 "summary_text": atom.summary_text,
-                "provenance": atom_provenance(atom),
+                "provenance": _provenance_for(atom, sources_by_key, source_counts_by_key),
             }
         )
     return "\n".join(lines), items
@@ -247,7 +306,14 @@ def build_memory_capsule(
         top_k=config.top_k,
         allow_vector_runtime_init=allow_vector_runtime_init,
     )
-    packed_text, packed_items = pack_context(ranked, max_chars=config.max_context_chars)
+    ranked_keys = [atom.stable_key for atom in ranked]
+    sources_by_key = store.sources_for_atoms(ranked_keys)
+    packed_text, packed_items = pack_context(
+        ranked,
+        max_chars=config.max_context_chars,
+        sources_by_key=sources_by_key,
+        source_counts_by_key=store.source_counts_for_atoms(ranked_keys),
+    )
     return {
         "query": query,
         "items": packed_items,

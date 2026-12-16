@@ -2,7 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-Сверено с `6ec47cbb`. Датированные срезы показывают границы доказательства.
+Сверено с `0cca45d1`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -51,9 +51,26 @@
 4. Провенанс: retrieval объясним ссылкой на источник и ревизию; правка curated memory не меняет
    историю Run. Slice 5 дал provenance рядом с капсулой
    (`memory/memory_retrieval.py`: `atom_provenance`, поле `provenance` в items и
-   капсуле; текст капсулы для prompt не изменён). Честная граница: canonical
-   store не персистит `source_kind`/`source_id` исходного Claim, поэтому они
-   явно `None`; персистентный source зависит от выбора схемы при соблюдении K-8.
+   капсуле; текст капсулы для prompt не изменён). Slice 21 закрыл честную
+   границу Slice 5: canonical store персистит агрегированные источники
+   claims (`atom_claim_source`: source_kind/source_id, relation
+   support/contradict/type_conflict, claim_count, first/last claim time) в
+   той же транзакции, что и атом; provenance капсулы версии 2 несёт список
+   источников (кап 20 строк на атом, истинный `source_count` различных
+   источников и явный `sources_truncated` при обрезке), legacy-атомы —
+   явный пустой список (unknown), deprecated автоматическим claim не
+   мутирует включая provenance, подтверждённое удаление чистит источники
+   атомарно, orphan provenance без атома запрещён. Одновременно удалён
+   публичный bypass K-8 `capture_memory_claims_from_text`/
+   `_apply_memory_claims`: запись в curated memory только через preview +
+   явный confirm (`memory_save_confirmed`) либо явный resolve
+   `set_value`, класс claim остался rating-фильтром preview. Граница:
+   история источников агрегирована по источнику, claim_type и relation, а
+   не по каждому claim; `relation` — отношение claim к значению атома на
+   момент claim (`relation_basis="at_claim_time"`), после `set_value`
+   исторические relation не переписываются; основание retrieval
+   (semantic/fallback/score) и сведение хранилищ по смыслу — следующие
+   срезы.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.

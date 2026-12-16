@@ -62,8 +62,12 @@ def test_atom_provenance_carries_stored_fields_only() -> None:
         "atom_id": "a1",
         "revision": "rev-123",
         "source_store": PROVENANCE_SOURCE_STORE,
-        "source_kind": None,  # canonical store не персистит source Claim
+        "source_kind": None,  # legacy-атом без записей источников: unknown
         "source_id": None,
+        "source_count": 0,
+        "sources_truncated": False,
+        "relation_basis": "at_claim_time",
+        "sources": [],
         "claim_type": "preference",
         "status": "active",
         "confidence": 0.9,

@@ -32,23 +32,18 @@ def _build_agent(tmp_path: Path) -> Agent:
 def test_ask_mode_does_not_write_memory_or_claims(tmp_path: Path) -> None:
     agent = _build_agent(tmp_path)
 
-    calls = {"save": 0, "claims": 0}
+    calls = {"save": 0}
 
     def _save(_prompt: str, _answer: str) -> None:
         calls["save"] += 1
 
-    def _capture(*args: object, **kwargs: object) -> list[dict[str, object]]:
-        del args, kwargs
-        calls["claims"] += 1
-        return []
-
     agent.save_to_memory = _save  # type: ignore[method-assign]
-    agent.capture_memory_claims_from_text = _capture  # type: ignore[method-assign]
+    # Публичного пути записи claims без confirm больше нет (K-8).
+    assert not hasattr(agent, "capture_memory_claims_from_text")
     response = agent.respond([LLMMessage(role="user", content="Привет")]).text
 
     assert "ok" in response
     assert calls["save"] == 0
-    assert calls["claims"] == 0
 
 
 def test_ask_explicit_memory_request_only_builds_preview(tmp_path: Path) -> None:

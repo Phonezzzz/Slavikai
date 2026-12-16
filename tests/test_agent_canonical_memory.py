@@ -49,12 +49,23 @@ def _build_agent(tmp_path, monkeypatch) -> Agent:
     )
 
 
+def _confirmed_save(agent, text: str, *, source_kind: str, source_id: str):
+    """Единственный путь записи: preview -> явный confirm (K-8)."""
+    preview = agent.build_memory_save_preview(text, source_kind=source_kind, source_id=source_id)
+    result = agent.apply_confirmed_memory_save(
+        preview, source_kind=source_kind, source_id=source_id
+    )
+    assert result.ok
+    return result.data["claims"]
+
+
 def test_agent_build_context_includes_canonical_memory(tmp_path, monkeypatch) -> None:
     agent = _build_agent(tmp_path, monkeypatch)
     agent.memory.get_recent = lambda *args, **kwargs: []  # type: ignore[attr-defined]
     agent.memory.get_user_prefs = lambda: []  # type: ignore[attr-defined]
 
-    applied = agent.capture_memory_claims_from_text(
+    applied = _confirmed_save(
+        agent,
         "запомни: я предпочитаю короткие ответы",
         source_kind="chat.user_input",
         source_id="session-1",
@@ -321,7 +332,8 @@ def test_agent_context_includes_pinned_atoms_before_canonical_memory(tmp_path, m
     agent.memory.get_user_prefs = lambda: []  # type: ignore[attr-defined]
     agent.vectors.search = lambda *args, **kwargs: []  # type: ignore[attr-defined]
 
-    applied = agent.capture_memory_claims_from_text(
+    applied = _confirmed_save(
+        agent,
         "remember i prefer markdown output",
         source_kind="chat.explicit_remember",
         source_id="session-3",
@@ -344,7 +356,8 @@ def test_agent_context_includes_pinned_atoms_before_canonical_memory(tmp_path, m
 
 def test_pin_unpin_keeps_vector_revision_in_sync(tmp_path, monkeypatch) -> None:
     agent = _build_agent(tmp_path, monkeypatch)
-    agent.capture_memory_claims_from_text(
+    _confirmed_save(
+        agent,
         "remember i prefer markdown output",
         source_kind="chat.explicit_remember",
         source_id="session-pin",
@@ -365,7 +378,8 @@ def test_pin_unpin_keeps_vector_revision_in_sync(tmp_path, monkeypatch) -> None:
 
 def test_pin_succeeds_when_vector_sync_fails(tmp_path, monkeypatch) -> None:
     agent = _build_agent(tmp_path, monkeypatch)
-    agent.capture_memory_claims_from_text(
+    _confirmed_save(
+        agent,
         "remember i prefer markdown output",
         source_kind="chat.explicit_remember",
         source_id="session-pin-fail",
