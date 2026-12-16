@@ -2178,13 +2178,13 @@ def prepare_process_spawn(
         # create children relative to them, so a symlink planted by
         # a compromised worker cannot redirect broker writes
         # outside the FS matrix.
-        _qualify_run_dirs(run_base, process_id)
+        tmp_st = _qualify_run_dirs(run_base, process_id)
     else:
         run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp_dir.mkdir(mode=0o700, exist_ok=True)
+        tmp_st = tmp_dir.lstat()
     grants = _system_grants()
     grants.extend(_compute_cwd_grants(fs_service, registry, profile, token=token))
-    tmp_st = tmp_dir.lstat()
     grants.append(Grant(tmp_dir, "rw", dev=tmp_st.st_dev, ino=tmp_st.st_ino))
     grants.extend(_exec_grants(profile.binary))
     env = dict(_BASE_ENV)

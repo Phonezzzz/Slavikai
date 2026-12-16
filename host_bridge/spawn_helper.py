@@ -467,13 +467,13 @@ def _write_atomic_at(dir_fd: int, name: str, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         try:
             os.unlink(tmp_name, dir_fd=dir_fd)
         except OSError:
             pass
         raise
-    os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
 
 def _iso_now() -> str:

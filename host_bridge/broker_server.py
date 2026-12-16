@@ -347,9 +347,18 @@ class BrokerServer:
             raise error  # type: ignore[misc]
         return box["proc"]  # type: ignore[return-value]
 
+    def _reaper_loop(self) -> None:
+        while not self._stop.wait(5.0):
+            try:
+                self._reap_cul_children()
+                self._reap_process_leaders()
+            except Exception:  # noqa: BLE001 - reaper must not die
+                pass
+
     def serve_forever(self) -> None:
         if self._listener is None:
             raise BridgeConfigError("broker is not started")
+        threading.Thread(target=self._reaper_loop, name="broker-reaper", daemon=True).start()
         while not self._stop.is_set():
             try:
                 conn, _ = self._listener.accept()
