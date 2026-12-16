@@ -5,7 +5,7 @@ import { DecisionPanel } from '../components/decision-panel';
 import { PlanPanel } from '../components/plan-panel';
 import { RunStatusStrip } from '../components/run-status-strip';
 import { getDecisionDisplayState } from '../decision-display';
-import { assertKnownPlanRevision, parseAutoState, parsePlanEnvelope, parseUiDecision } from '../session-payload';
+import { assertKnownPlanRevision, mergeSessionArtifact, parseAutoState, parsePlanEnvelope, parseSessionArtifacts, parseUiDecision } from '../session-payload';
 import { buildMessageBlocks } from '../../features/messages/block-factory';
 
 afterEach(cleanup);
@@ -242,5 +242,53 @@ describe('review fix pass', () => {
       busy={false} cancelling={false} blocked={false} error={null}
       onDraft={vi.fn()} onApprove={vi.fn()} onExecute={vi.fn()} onCancel={vi.fn()} />);
     expect((screen.getByRole('button', { name: 'Согласовать план' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+describe('artifact version placeholder honesty', () => {
+  const artifact = (version: unknown, content: string) => parseSessionArtifacts([{
+    id: 'a1', kind: 'output', version, content, content_digest: `digest-${content}`,
+  }])[0];
+
+  it('a corrupt incoming version never proves stale or fresh against a known version', () => {
+    const known = artifact(3, 'newer');
+    const corrupt = artifact(2.5, 'corrupt');
+    expect(corrupt.versionKnown).toBe(false);
+    // Unknown incoming cannot prove it is newer: the known record stays.
+    expect(mergeSessionArtifact([known], corrupt)).toEqual([known]);
+    // A proven version replaces an unproven existing record.
+    expect(mergeSessionArtifact([corrupt], known)).toEqual([known]);
+  });
+
+  it('legacy absent version still parses as known version 1', () => {
+    const legacy = parseSessionArtifacts([{ id: 'a1', kind: 'output', content: 'old' }])[0];
+    expect(legacy.version).toBe(1);
+    expect(legacy.versionKnown).toBe(true);
+    const known = artifact(3, 'newer');
+    expect(mergeSessionArtifact([known], legacy)).toEqual([known]);
+    expect(mergeSessionArtifact([legacy], known)).toEqual([known]);
+  });
+});
+
+describe('placeholder re-parse honesty', () => {
+  it('re-parsing a parsed plan never launders the placeholder into a known revision', () => {
+    const base = {
+      plan_id: 'P', plan_hash: 'H', status: 'approved', goal: 'Цель',
+      scope_in: [], scope_out: [], assumptions: [], inputs_needed: [],
+      audit_log: [], steps: [], exit_criteria: [],
+      created_at: '', updated_at: '', approved_at: null, approved_by: null,
+    };
+    const parsed = parsePlanEnvelope({ ...base, plan_revision: 8.5 })!;
+    expect(parsed.plan_revision_known).toBe(false);
+    const reparsed = parsePlanEnvelope(parsed)!;
+    expect(reparsed.plan_revision_known).toBe(false);
+    expect(() => assertKnownPlanRevision(reparsed)).toThrow();
+  });
+
+  it('re-parsing a parsed artifact never launders the placeholder into a known version', () => {
+    const parsed = parseSessionArtifacts([{ id: 'a1', kind: 'output', version: 2.5, content: 'x' }])[0];
+    expect(parsed.versionKnown).toBe(false);
+    const reparsed = parseSessionArtifacts([parsed])[0];
+    expect(reparsed.versionKnown).toBe(false);
   });
 });

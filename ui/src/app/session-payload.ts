@@ -37,9 +37,13 @@ export const DEFAULT_UI_THEME: UiTheme = 'default';
 export type SessionArtifactRecord = {
   id: string;
   // Monotonic per id, hub-assigned; legacy records without a version
-  // parse as 1. contentDigest identifies the delivered payload: same
-  // id+digest is the same delivery, never a second artifact.
+  // parse as known 1. A present but unreadable version is unknown:
+  // version then carries only a placeholder and merge comparisons
+  // must not prove stale/fresh from it. contentDigest identifies
+  // the delivered payload: same id+digest is the same delivery,
+  // never a second artifact.
   version: number;
+  versionKnown: boolean;
   contentDigest: string | null;
   kind: 'output';
   title: string;
@@ -691,14 +695,17 @@ const parseSessionArtifact = (item: unknown): SessionArtifactRecord | null => {
     typeof candidate.title === 'string' && candidate.title.trim()
       ? candidate.title.trim()
       : candidate.content.split('\n').find((line) => line.trim())?.trim().slice(0, 80) || 'Result';
+  const versionKnown = (candidate as { versionKnown?: unknown }).versionKnown !== false
+    && (candidate.version === undefined
+      || (typeof candidate.version === 'number'
+        && Number.isInteger(candidate.version)
+        && candidate.version >= 1));
   return {
     id: candidate.id.trim(),
-    version:
-      typeof candidate.version === 'number'
-      && Number.isInteger(candidate.version)
-      && candidate.version >= 1
-        ? candidate.version
-        : 1,
+    version: versionKnown && typeof candidate.version === 'number'
+      ? candidate.version
+      : 1,
+    versionKnown,
     contentDigest:
       typeof candidate.content_digest === 'string' && candidate.content_digest
         ? candidate.content_digest
@@ -727,17 +734,27 @@ export const mergeSessionArtifact = (
 ): SessionArtifactRecord[] => {
   const existing = artifacts.find((item) => item.id === incoming.id);
   if (existing) {
-    if (incoming.version < existing.version) {
+    // Versions compare only when both are known facts. An unknown
+    // incoming version proves neither stale nor fresh, so the known
+    // record stays; a proven version replaces an unproven record.
+    if (incoming.versionKnown && existing.versionKnown
+        && incoming.version < existing.version) {
+      return artifacts;
+    }
+    if (!incoming.versionKnown && existing.versionKnown) {
       return artifacts;
     }
     if (
-      incoming.version === existing.version
+      incoming.versionKnown === existing.versionKnown
+      && incoming.version === existing.version
       && incoming.contentDigest !== null
       && incoming.contentDigest === existing.contentDigest
     ) {
       return artifacts;
     }
-    if (incoming.version === existing.version && incoming.content === existing.content) {
+    if (incoming.versionKnown === existing.versionKnown
+        && incoming.version === existing.version
+        && incoming.content === existing.content) {
       return artifacts;
     }
   }
@@ -1148,7 +1165,8 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
   // into a real-looking version (approve/execute fail closed on the
   // unknown flag; the placeholder below is never sent as a fact).
   const planRevisionKnown =
-    typeof candidate.plan_revision === 'number'
+    (candidate as { plan_revision_known?: unknown }).plan_revision_known !== false
+    && typeof candidate.plan_revision === 'number'
     && Number.isSafeInteger(candidate.plan_revision)
     && candidate.plan_revision > 0;
   const planRevision = planRevisionKnown

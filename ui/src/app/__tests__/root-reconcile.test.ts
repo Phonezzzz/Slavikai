@@ -1933,4 +1933,54 @@ describe('workflow snapshot atomicity (E06)', () => {
     expect(h.result.current.planCancel?.state).toBe('unconfirmed');
     expect(h.result.current.modeError).toBe('Failed to cancel plan.');
   });
+
+  // Placeholder revision honesty (#401 remainder): an unknown plan
+  // revision carries only a placeholder value, so it must never
+  // prove stale, fresh or superseded in workflow comparisons.
+  it('does not drop an unknown-revision plan group as stale beside a known revision', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    act(() => h.result.current.applyRuntimePayload(workflowAt(8, 'completed', 'completed', 'ask')));
+    expect(h.result.current.activePlan?.status).toBe('completed');
+    // Live payloads are ordered; a fractional revision is unknown,
+    // not revision 1, so it cannot prove this group stale.
+    act(() => h.result.current.applyRuntimePayload(workflowAt(8.5, 'running', 'running', 'plan')));
+    expect(h.result.current.activePlan?.status).toBe('running');
+    expect(h.result.current.activePlan?.plan_revision_known).toBe(false);
+    expect(h.result.current.activeTask?.status).toBe('running');
+  });
+
+  it('an unknown evidence revision does not prove a snapshot supersedes the fresher workflow', async () => {
+    const { h, resolveSession } = await startSelectB();
+    act(() => h.result.current.applyRuntimePayload(workflowAt(7.5, 'running', 'running', 'plan')));
+    expect(h.result.current.activePlan?.plan_revision_known).toBe(false);
+    // The snapshot revision is known and higher than the placeholder,
+    // but the fresher observation revision is unknown: supersede is
+    // unproven, so the snapshot group must not replace it whole.
+    await resolveSession(workflowAt(8, 'completed', 'completed', 'ask'));
+    expect(h.result.current.activePlan?.status).toBe('running');
+    expect(h.result.current.activePlan?.plan_revision_known).toBe(false);
+    expect(h.result.current.activeTask?.status).toBe('running');
+  });
+
+  it('does not refresh terminal permissions on placeholder revision equality', async () => {
+    const h = createHarness();
+    await waitFor(() => expect(h.result.current.selectedConversation).toBe('C'));
+    const metadata = deferred<Response>(); h.sessionRequests.set('C', metadata);
+    act(() => h.result.current.applyRuntimePayload(workflowAt(9.5, 'completed', 'completed', 'plan')));
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(false);
+    await act(async () => {
+      metadata.resolve(jsonResponse({
+        session: {
+          active_plan: planAt(9.5, 'completed'),
+          mode_transitions: transitionsFor('act', 'ask'),
+        },
+      }));
+      await metadata.promise;
+    });
+    // Both revisions are unknown placeholders: equality proves
+    // nothing, so the fetched permissions must not land.
+    expect(h.result.current.modeTransitions?.targets.ask.allowed).toBe(false);
+  });
+
 });

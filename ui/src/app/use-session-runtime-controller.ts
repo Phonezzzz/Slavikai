@@ -472,8 +472,12 @@ export function useSessionRuntimeController({
 
   const observeWorkflow = (field: WorkflowField, value: unknown) => {
     const plan = field === 'activePlan' ? parsePlanEnvelope(value) : null;
+    // An unknown revision carries only a placeholder: record no
+    // revision fact, so no comparison can prove stale/fresh from it.
     workflowEvidenceRef.current.set(field, { version: workflowVersionRef.current,
-      signature: JSON.stringify(value), ...(plan ? { planId: plan.plan_id, planRevision: plan.plan_revision } : {}),
+      signature: JSON.stringify(value),
+      ...(plan ? { planId: plan.plan_id,
+        ...(plan.plan_revision_known === true ? { planRevision: plan.plan_revision } : {}) } : {}),
     });
   };
   // mode/activePlan/activeTask/autoState/planCancel/modeTransitions
@@ -510,6 +514,7 @@ export function useSessionRuntimeController({
       && !!plan && plan.version > version
       && plan.planId === snapshot.activePlan.plan_id
       && plan.planRevision !== undefined
+      && snapshot.activePlan.plan_revision_known === true
       && snapshot.activePlan.plan_revision > plan.planRevision
       && blockers.every(
         (field) => workflowEvidenceRef.current.get(field)?.version === plan.version,
@@ -651,9 +656,13 @@ export function useSessionRuntimeController({
     const incomingPlan = body.active_plan !== undefined
       ? parsePlanEnvelope(body.active_plan) : null;
     const planEvidence = workflowEvidenceRef.current.get('activePlan');
+    // Only a known incoming revision can prove the group stale; an
+    // unknown revision is not revision 1 and proves neither stale
+    // nor fresh, so the ordered live group still applies.
     const stalePlanGroup = !!incomingPlan && incomingPlan.plan_id !== ''
       && planEvidence?.planId === incomingPlan.plan_id
       && planEvidence.planRevision !== undefined
+      && incomingPlan.plan_revision_known === true
       && incomingPlan.plan_revision < planEvidence.planRevision;
     const parsedModel = parseSelectedModel(body.selected_model);
     if (parsedModel) {
@@ -1454,6 +1463,7 @@ export function useSessionRuntimeController({
     const version = workflowVersionRef.current;
     const planId = activePlan.plan_id;
     const planRevision = activePlan.plan_revision;
+    const planRevisionKnown = activePlan.plan_revision_known === true;
     void (async () => {
       try {
         const response = await fetch(`/ui/api/sessions/${encodeURIComponent(selectedConversation)}`, {
@@ -1467,7 +1477,11 @@ export function useSessionRuntimeController({
         const planEvidence = workflowEvidenceRef.current.get('activePlan');
         const planMoved = !!planEvidence && planEvidence.version > version
           && (planEvidence.planId !== planId || planEvidence.planRevision !== planRevision);
-        if (plan?.plan_id === planId && plan.plan_revision === planRevision
+        // Placeholder equality proves nothing: refresh only when
+        // both revisions are known and equal.
+        if (plan?.plan_id === planId && planRevisionKnown
+            && plan.plan_revision_known === true
+            && plan.plan_revision === planRevision
             && !planMoved
             && canApplyWorkflow({ modeTransitions: transitions }, version)) {
           workflowVersionRef.current += 1;
@@ -1479,7 +1493,7 @@ export function useSessionRuntimeController({
       }
     })();
     return () => controller.abort();
-  }, [selectedConversation, sessionMode, activePlan?.plan_id, activePlan?.plan_revision, activePlan?.status, activeTask, autoState]);
+  }, [selectedConversation, sessionMode, activePlan?.plan_id, activePlan?.plan_revision, activePlan?.plan_revision_known, activePlan?.status, activeTask, autoState]);
 
   useEffect(() => {
     return () => {
