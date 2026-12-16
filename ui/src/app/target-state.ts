@@ -12,10 +12,12 @@ import { formatUpdatedAtLabel } from './session-payload';
 // registry this read does not cover, so the wording must not
 // claim their absence. Absent means the payload carries no fact at all (older
 // server): assert nothing. Present but unreadable is unknown,
-// never a clean state. The browser fact does not exist server-side
-// yet (explicit null, see
-// docs/refinement/interaction-e06-browser-state-seam.md): render
-// unknown, do not invent a session/lease state.
+// never a clean state. The browser fact is the server's read-only
+// session/lease projection for the caller's own profile (seam:
+// docs/refinement/interaction-e06-browser-state-seam.md), scoped to
+// that server process: absent/not_held claim no live session and no
+// stranded lease there, never that the profile flock is free
+// everywhere. An explicit null (older server) is unknown.
 
 export type BridgeTargetState =
   | { kind: 'known'; unconfirmedStopCount: number; readAt: string | null }
@@ -23,12 +25,25 @@ export type BridgeTargetState =
   | { kind: 'not_configured'; readAt: string | null }
   | { kind: 'absent' };
 
+export type BrowserLeaseState =
+  | 'held_by_session'
+  | 'unconfirmed'
+  | 'not_held'
+  | 'unknown';
+
+export type BrowserTargetState =
+  | {
+      kind: 'known';
+      session: 'present' | 'absent';
+      lease: BrowserLeaseState;
+      readAt: string | null;
+    }
+  | { kind: 'unknown'; readAt: string | null }
+  | { kind: 'absent' };
+
 export type TargetStateFact = {
   bridge: BridgeTargetState;
-  // True when the payload carries a browser field at all. Its value
-  // is null (no server fact yet) or unreadable in this slice; both
-  // render as explicit unknown. Absent field asserts nothing.
-  browserPresent: boolean;
+  browser: BrowserTargetState;
 };
 
 export const TARGET_STATE_STALE_MS = 60_000;
@@ -62,14 +77,64 @@ export const classifyBridgeTargetState = (bridge: unknown): BridgeTargetState =>
   return { kind: 'unknown', readAt };
 };
 
+const BROWSER_LEASE_STATES: ReadonlySet<string> = new Set([
+  'held_by_session',
+  'unconfirmed',
+  'not_held',
+  'unknown',
+]);
+
+export const classifyBrowserTargetState = (browser: unknown): BrowserTargetState => {
+  if (browser === undefined) {
+    return { kind: 'absent' };
+  }
+  // Explicit null is the older server's "no fact yet": unknown,
+  // never an invented session state.
+  if (!browser || typeof browser !== 'object' || Array.isArray(browser)) {
+    return { kind: 'unknown', readAt: null };
+  }
+  const body = browser as Record<string, unknown>;
+  const readAt = readAtOf(body);
+  const session = body.session;
+  const lease = body.lease;
+  if (
+    body.state !== 'known'
+    || (session !== 'present' && session !== 'absent')
+    || typeof lease !== 'string'
+    || !BROWSER_LEASE_STATES.has(lease)
+  ) {
+    return { kind: 'unknown', readAt };
+  }
+  // Inconsistent pairs are not a fact: a held lease implies a live
+  // session, a live session without any lease answer is lease
+  // unknown (never not_held), and absent with unknown lease is not
+  // a state the projection emits.
+  if (
+    (session === 'absent' && lease === 'held_by_session')
+    || (session === 'present' && lease === 'not_held')
+    || (session === 'absent' && lease === 'unknown')
+  ) {
+    return { kind: 'unknown', readAt };
+  }
+  return {
+    kind: 'known',
+    session,
+    lease: lease as BrowserLeaseState,
+    readAt,
+  };
+};
+
 export const classifyTargetState = (payload: unknown): TargetStateFact => {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return { bridge: { kind: 'unknown', readAt: null }, browserPresent: false };
+    return {
+      bridge: { kind: 'unknown', readAt: null },
+      browser: { kind: 'unknown', readAt: null },
+    };
   }
   const body = payload as Record<string, unknown>;
   return {
     bridge: classifyBridgeTargetState(body.bridge),
-    browserPresent: 'browser' in body,
+    browser: classifyBrowserTargetState(body.browser),
   };
 };
 
@@ -120,12 +185,48 @@ export const bridgeTargetStateLine = (
   }
 };
 
-export const browserTargetStateLine = (fact: TargetStateFact): TargetStateLine | null => {
-  if (!fact.browserPresent) {
-    return null;
+export const browserTargetStateLine = (
+  browser: BrowserTargetState,
+  now: Date,
+): TargetStateLine | null => {
+  switch (browser.kind) {
+    case 'absent':
+      return null;
+    case 'unknown':
+      // Muted, unlike an unknown bridge answer: the missing browser
+      // fact itself blocks no action in this environment.
+      return {
+        text: `Браузер: состояние неизвестно.${freshnessSuffix(browser.readAt, now)}`,
+        tone: 'muted',
+      };
+    case 'known': {
+      const fresh = freshnessSuffix(browser.readAt, now);
+      if (browser.lease === 'unconfirmed') {
+        // A stranded lease predicts real friction (the next launch
+        // can be refused) and a possibly-live previous browser.
+        return {
+          text: browser.session === 'present'
+            ? `Браузер: в этом сервере есть живая сессия вашего профиля, но lease профиля не подтверждённо освобождён после прежнего закрытия — прежний браузер мог ещё работать.${fresh}`
+            : `Браузер: живой сессии вашего профиля в этом сервере нет, но lease профиля не подтверждённо освобождён — прежний браузер мог ещё работать.${fresh}`,
+          tone: 'warn',
+        };
+      }
+      if (browser.session === 'present' && browser.lease === 'held_by_session') {
+        return {
+          text: `Браузер: в этом сервере есть живая сессия вашего профиля, lease профиля удерживается этой сессией.${fresh}`,
+          tone: 'muted',
+        };
+      }
+      if (browser.session === 'present') {
+        return {
+          text: `Браузер: в этом сервере есть живая сессия вашего профиля; состояние lease неизвестно.${fresh}`,
+          tone: 'warn',
+        };
+      }
+      return {
+        text: `Браузер: живой сессии вашего профиля в этом сервере нет.${fresh}`,
+        tone: 'muted',
+      };
+    }
   }
-  // No server browser fact exists yet; unknown is the honest state,
-  // shown muted because no action is blocked by the missing fact
-  // itself (unlike an unknown bridge answer in this environment).
-  return { text: 'Браузер: состояние неизвестно.', tone: 'muted' };
 };

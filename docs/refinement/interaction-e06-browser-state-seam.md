@@ -1,5 +1,15 @@
 # E06: состояние браузера в UI — seam-требование Interaction
 
+**Статус:** реализовано срезом browser state projection
+(`pr-interaction-e06-browser-state`): проекция в
+`core/browser_service.py`, reader в `server/http/common/browser_state.py`,
+факт в `GET /ui/api/target-state` за verified-owner гейтом, рендер в
+UI. Отклонение от §3.1 с обоснованием: enum lease дополнен scoped
+`not_held` (в этом процессе сессия lease не удерживает и stranded
+lease нет) — док не покрывал чистое отсутствие, а `unknown` там
+утверждал бы незнание, которого нет; flock чужих процессов чтением
+не пробуется. Привязка к Run остаётся seam Execution (§3.2).
+
 **Baseline:** `3ae51aed` (origin/main на момент среза)
 **Двигатель / worktree:** Interaction / `Slavikai-e06-bridge-state`,
 ветка `pr-interaction-e06-bridge-state`

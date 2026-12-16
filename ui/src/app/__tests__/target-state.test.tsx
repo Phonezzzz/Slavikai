@@ -5,6 +5,7 @@ import { TargetStateNotice } from '../components/target-state';
 import {
   bridgeTargetStateLine,
   browserTargetStateLine,
+  classifyBrowserTargetState,
   classifyTargetState,
 } from '../target-state';
 
@@ -22,7 +23,8 @@ describe('classifyTargetState', () => {
       browser: null,
     });
     expect(fact.bridge).toEqual({ kind: 'known', unconfirmedStopCount: 2, readAt: fresh });
-    expect(fact.browserPresent).toBe(true);
+    // Explicit null is the older server's missing fact: unknown.
+    expect(fact.browser.kind).toBe('unknown');
   });
 
   it('never reads a malformed count as a value', () => {
@@ -42,12 +44,39 @@ describe('classifyTargetState', () => {
       .toBe('unknown');
   });
 
-  it('browser field presence is explicit; absent asserts nothing', () => {
-    expect(classifyTargetState({ browser: null }).browserPresent).toBe(true);
-    expect(classifyTargetState({}).browserPresent).toBe(false);
-    expect(browserTargetStateLine(classifyTargetState({}))).toBeNull();
-    expect(browserTargetStateLine(classifyTargetState({ browser: null }))?.text)
-      .toBe('Браузер: состояние неизвестно.');
+  it('browser field absence asserts nothing; null is explicit unknown', () => {
+    expect(classifyTargetState({}).browser).toEqual({ kind: 'absent' });
+    expect(browserTargetStateLine(classifyTargetState({}).browser, now)).toBeNull();
+    expect(classifyTargetState({ browser: null }).browser.kind).toBe('unknown');
+    expect(browserTargetStateLine(classifyTargetState({ browser: null }).browser, now)?.text)
+      .toContain('Браузер: состояние неизвестно');
+  });
+
+  it('reads a known browser fact with session, lease and read time', () => {
+    const fact = classifyBrowserTargetState({
+      state: 'known', session: 'present', lease: 'held_by_session',
+      profile_class: 'owner', reason: 'ok', read_at: fresh,
+    });
+    expect(fact).toEqual({
+      kind: 'known', session: 'present', lease: 'held_by_session', readAt: fresh,
+    });
+  });
+
+  it('unreadable or inconsistent browser facts are unknown, never clean', () => {
+    const unreadable: unknown[] = [
+      'ready',
+      { state: 'ready', session: 'absent', lease: 'not_held', read_at: fresh },
+      { state: 'known', session: 'maybe', lease: 'not_held', read_at: fresh },
+      { state: 'known', session: 'absent', lease: 'free', read_at: fresh },
+      // Inconsistent pairs are not a fact the projection emits.
+      { state: 'known', session: 'absent', lease: 'held_by_session', read_at: fresh },
+      { state: 'known', session: 'present', lease: 'not_held', read_at: fresh },
+      { state: 'known', session: 'absent', lease: 'unknown', read_at: fresh },
+      { state: 'unknown', session: 'absent', lease: 'not_held', read_at: fresh },
+    ];
+    for (const browser of unreadable) {
+      expect(classifyBrowserTargetState(browser).kind).toBe('unknown');
+    }
   });
 });
 
@@ -91,8 +120,60 @@ describe('bridgeTargetStateLine', () => {
   });
 });
 
+describe('browserTargetStateLine', () => {
+  it('present session with held lease claims only the scoped fact', () => {
+    const line = browserTargetStateLine(
+      { kind: 'known', session: 'present', lease: 'held_by_session', readAt: fresh }, now,
+    );
+    expect(line?.tone).toBe('muted');
+    expect(line?.text).toContain('живая сессия вашего профиля');
+    expect(line?.text).toContain('lease профиля удерживается этой сессией');
+    expect(line?.text).toContain('обновлено');
+    expect(line?.text).not.toContain('устареть');
+  });
+
+  it('absent clean profile is scoped to this server', () => {
+    const line = browserTargetStateLine(
+      { kind: 'known', session: 'absent', lease: 'not_held', readAt: fresh }, now,
+    );
+    expect(line?.tone).toBe('muted');
+    expect(line?.text).toContain('живой сессии вашего профиля в этом сервере нет');
+  });
+
+  it('unconfirmed lease warns with or without a live session', () => {
+    for (const session of ['present', 'absent'] as const) {
+      const line = browserTargetStateLine(
+        { kind: 'known', session, lease: 'unconfirmed', readAt: fresh }, now,
+      );
+      expect(line?.tone).toBe('warn');
+      expect(line?.text).toContain('не подтверждённо освобождён');
+      expect(line?.text).toContain('прежний браузер мог ещё работать');
+    }
+  });
+
+  it('present session with unknown lease warns; unknown fact is muted', () => {
+    const line = browserTargetStateLine(
+      { kind: 'known', session: 'present', lease: 'unknown', readAt: fresh }, now,
+    );
+    expect(line?.tone).toBe('warn');
+    expect(line?.text).toContain('состояние lease неизвестно');
+    const unknown = browserTargetStateLine({ kind: 'unknown', readAt: fresh }, now);
+    expect(unknown?.tone).toBe('muted');
+    expect(unknown?.text).toContain('Браузер: состояние неизвестно');
+    expect(browserTargetStateLine({ kind: 'absent' }, now)).toBeNull();
+  });
+
+  it('a stale browser fact is not presented as current', () => {
+    const line = browserTargetStateLine(
+      { kind: 'known', session: 'absent', lease: 'not_held', readAt: '2026-12-16T09:50:00Z' },
+      now,
+    );
+    expect(line?.text).toContain('данные могли устареть');
+  });
+});
+
 describe('TargetStateNotice', () => {
-  it('renders the bridge fact and explicit browser unknown', async () => {
+  it('renders the bridge fact and explicit browser unknown for a null fact', async () => {
     const fetcher = vi.fn(async () => response({
       ok: true,
       bridge: {
@@ -106,7 +187,26 @@ describe('TargetStateNotice', () => {
     await act(async () => { await Promise.resolve(); });
     expect(fetcher).toHaveBeenCalledWith('/ui/api/target-state', expect.anything());
     expect(screen.getByText(/Неподтверждённых остановок процессов рабочего стола: 1/)).toBeTruthy();
-    expect(screen.getByText('Браузер: состояние неизвестно.')).toBeTruthy();
+    expect(screen.getByText(/Браузер: состояние неизвестно/)).toBeTruthy();
+  });
+
+  it('renders the browser session/lease fact', async () => {
+    const fetcher = vi.fn(async () => response({
+      ok: true,
+      bridge: {
+        state: 'known', unconfirmed_stop_count: 0, reason: 'ok', error: null,
+        read_at: new Date().toISOString(),
+      },
+      browser: {
+        state: 'known', session: 'present', lease: 'held_by_session',
+        profile_class: 'owner', reason: 'ok', read_at: new Date().toISOString(),
+      },
+    }));
+    vi.stubGlobal('fetch', fetcher);
+    render(<TargetStateNotice />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText(/живая сессия вашего профиля/)).toBeTruthy();
+    expect(screen.queryByText(/Браузер: состояние неизвестно/)).toBeNull();
   });
 
   it('renders nothing on denial instead of asserting a state', async () => {

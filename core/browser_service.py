@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import os
 import stat
+import threading
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -298,6 +300,36 @@ class _BrowserSession:
     lease: BrowserProfileLease | None = None
 
 
+SESSION_PRESENT = "present"
+SESSION_ABSENT = "absent"
+SESSION_UNKNOWN = "unknown"
+
+LEASE_HELD_BY_SESSION = "held_by_session"
+LEASE_UNCONFIRMED = "unconfirmed"
+LEASE_NOT_HELD = "not_held"
+LEASE_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class BrowserStateSnapshot:
+    """Read-only browser target fact for one principal profile.
+
+    ``session`` is ``present`` only when a live session for the
+    profile exists in this process; ``absent`` claims no more than
+    that (another process may hold the profile lease — the flock is
+    never probed by a read). ``lease`` is ``held_by_session`` when
+    the live session holds the profile lease, ``unconfirmed`` when a
+    stranded lease from an unconfirmed close is retained for the
+    profile in this process, ``not_held`` when neither is true in
+    this process, and ``unknown`` when the fact is unreadable or a
+    live session carries no lease whose state could be proven. No
+    counter is exposed: a count could reveal other principals.
+    """
+
+    session: str
+    lease: str
+
+
 class BrowserService:
     """Owns browser backends keyed by profile.
 
@@ -324,10 +356,18 @@ class BrowserService:
         self._backend_factory = backend_factory
         self._lease_provider = lease_provider
         self._sessions: dict[tuple[str, str], _BrowserSession] = {}
-        self._unconfirmed_leases: list[BrowserProfileLease] = []
+        # Stranded leases keep their profile key: the state projection
+        # must answer per profile without revealing other principals.
+        self._unconfirmed_leases: list[tuple[tuple[str, str], BrowserProfileLease]] = []
+        # Guards the session map and the stranded list only; backend
+        # operations never run under it.
+        self._lock = threading.Lock()
+        _register_live_service(self)
 
     def handle(self, profile: BrowserProfile, request: ToolRequest) -> ToolResult:
-        session = self._sessions.get(self._key(profile))
+        key = self._key(profile)
+        with self._lock:
+            session = self._sessions.get(key)
         if session is None:
             lease = self._acquire_lease(profile)
             try:
@@ -336,42 +376,47 @@ class BrowserService:
                 self._release_lease(lease)
                 raise
             session = _BrowserSession(backend=backend, lease=lease)
-            self._sessions[self._key(profile)] = session
+            with self._lock:
+                self._sessions[key] = session
         if _operation(request) != "close":
             return session.backend.handle(request)
         # Сессия снимается до закрытия: упавший close не оставляет в map
         # backend, который следующей операцией поднял бы второй Chromium.
-        self._sessions.pop(self._key(profile), None)
+        with self._lock:
+            self._sessions.pop(key, None)
         try:
             result = session.backend.handle(request)
         except BaseException:
-            self._strand(session.lease)
+            self._strand(key, session.lease)
             raise
         if result.ok:
             self._release_lease(session.lease)
         else:
-            self._strand(session.lease)
+            self._strand(key, session.lease)
         return result
 
     def close(self, profile: BrowserProfile) -> None:
-        session = self._sessions.pop(self._key(profile), None)
+        key = self._key(profile)
+        with self._lock:
+            session = self._sessions.pop(key, None)
         if session is not None:
-            self._close_session(session)
+            self._close_session(key, session)
 
     def close_all(self) -> None:
-        sessions = list(self._sessions.values())
-        self._sessions.clear()
+        with self._lock:
+            sessions = list(self._sessions.items())
+            self._sessions.clear()
         first_error: Exception | None = None
-        for session in sessions:
+        for key, session in sessions:
             try:
-                self._close_session(session)
+                self._close_session(key, session)
             except Exception as exc:  # noqa: BLE001 - shutdown is best-effort
                 if first_error is None:
                     first_error = exc
         if first_error is not None:
             raise first_error
 
-    def _close_session(self, session: _BrowserSession) -> None:
+    def _close_session(self, key: tuple[str, str], session: _BrowserSession) -> None:
         """Закрыть backend и только после подтверждённого закрытия отпустить lease.
 
         E02-T04 (решение владельца): lease профиля освобождается ТОЛЬКО после
@@ -383,17 +428,34 @@ class BrowserService:
         try:
             session.backend.close()
         except BaseException:
-            self._strand(session.lease)
+            self._strand(key, session.lease)
             raise
         self._release_lease(session.lease)
 
-    def _strand(self, lease: BrowserProfileLease | None) -> None:
+    def _strand(self, key: tuple[str, str], lease: BrowserProfileLease | None) -> None:
         if lease is not None:
-            self._unconfirmed_leases.append(lease)
+            with self._lock:
+                self._unconfirmed_leases.append((key, lease))
 
     def unconfirmed_close_count(self) -> int:
         """Сколько lease удержано из-за неподтверждённого закрытия Chromium."""
-        return len(self._unconfirmed_leases)
+        with self._lock:
+            return len(self._unconfirmed_leases)
+
+    def _profile_state(self, key: tuple[str, str]) -> tuple[bool, bool, bool]:
+        """(session present, lease held by it, stranded lease) for one key.
+
+        Pure read under the map lock: creates no session, takes and
+        releases no lease, launches nothing.
+        """
+        with self._lock:
+            session = self._sessions.get(key)
+            unconfirmed = any(stranded_key == key for stranded_key, _ in self._unconfirmed_leases)
+        return (
+            session is not None,
+            session is not None and session.lease is not None,
+            unconfirmed,
+        )
 
     def _acquire_lease(self, profile: BrowserProfile) -> BrowserProfileLease | None:
         if self._lease_provider is None:
@@ -415,7 +477,8 @@ class BrowserService:
         совпадает, policy спрашивает). ``page_id`` — идентификатор
         страницы в backend-состоянии, не источник origin.
         """
-        session = self._sessions.get(self._key(profile))
+        with self._lock:
+            session = self._sessions.get(self._key(profile))
         if session is None:
             return None
         page_url = getattr(session.backend, "page_url", None)
@@ -428,17 +491,81 @@ class BrowserService:
         return browser_origin_of_url(url if isinstance(url, str) else None)
 
     def is_active(self, profile: BrowserProfile) -> bool:
-        return self._key(profile) in self._sessions
+        with self._lock:
+            return self._key(profile) in self._sessions
 
     def active_profiles(self) -> tuple[BrowserProfile, ...]:
+        with self._lock:
+            keys = list(self._sessions)
         return tuple(
             BrowserProfile(profile_id=profile_id, owner_id=owner_id)
-            for owner_id, profile_id in self._sessions
+            for owner_id, profile_id in keys
         )
 
     @staticmethod
     def _key(profile: BrowserProfile) -> tuple[str, str]:
         return (profile.owner_id, profile.profile_id)
+
+
+# Live-instance registry for the read-only state projection. Agents are
+# scoped per principal/session and each owns its BrowserService, so no
+# single instance knows the whole process state; the instance owner
+# registers the projection here instead of the HTTP layer assembling a
+# fact from private fields (seam: interaction-e06-browser-state-seam).
+# Weak references only: a retired agent service leaves the registry
+# with its last strong reference, and the snapshot below is scoped to
+# one principal profile, so other principals are never enumerated.
+_live_services: weakref.WeakSet[BrowserService] = weakref.WeakSet()
+_live_services_lock = threading.Lock()
+
+
+def _register_live_service(service: BrowserService) -> None:
+    with _live_services_lock:
+        _live_services.add(service)
+
+
+def browser_state_snapshot(
+    owner_id: str, profile_id: str = DEFAULT_PROFILE_ID
+) -> BrowserStateSnapshot:
+    """Merged session/lease fact for one principal profile, read-only.
+
+    Merges every live service instance in this process: a session in
+    any instance is present, a stranded lease in any instance is
+    unconfirmed. The read creates no session, takes and releases no
+    lease and launches no browser; the profile flock is never probed,
+    so ``absent``/``not_held`` claim only this process state. A blank
+    owner or an unreadable instance is ``unknown``, never absent: a
+    failed read must not masquerade as a clean state, and a foreign
+    profile is indistinguishable from an absent one.
+    """
+    if not owner_id.strip() or not profile_id.strip():
+        return BrowserStateSnapshot(session=SESSION_UNKNOWN, lease=LEASE_UNKNOWN)
+    key = (owner_id, profile_id)
+    try:
+        with _live_services_lock:
+            services = list(_live_services)
+        present = held = unconfirmed = False
+        for service in services:
+            instance_present, instance_held, instance_unconfirmed = service._profile_state(key)
+            present = present or instance_present
+            held = held or instance_held
+            unconfirmed = unconfirmed or instance_unconfirmed
+    except Exception:  # noqa: BLE001 - unreadable projection is unknown, not absent
+        return BrowserStateSnapshot(session=SESSION_UNKNOWN, lease=LEASE_UNKNOWN)
+    if unconfirmed:
+        lease = LEASE_UNCONFIRMED
+    elif held:
+        lease = LEASE_HELD_BY_SESSION
+    elif present:
+        # Live session without a lease (disposable backend): the lease
+        # state is not proven either way.
+        lease = LEASE_UNKNOWN
+    else:
+        lease = LEASE_NOT_HELD
+    return BrowserStateSnapshot(
+        session=SESSION_PRESENT if present else SESSION_ABSENT,
+        lease=lease,
+    )
 
 
 def _operation(request: ToolRequest) -> str:

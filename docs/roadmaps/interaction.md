@@ -232,28 +232,35 @@ state, workflow event) под freshness capture и этим seq-watermark,
 только `run_stop`: `active_generation` — живое состояние реестра и
 не персистится. Claim `ui.mode_presentation` v6, по-прежнему partial.
 
-Состояние bridge в среде «Этот компьютер» показано по существующему
-факту: owner-only `GET /ui/api/target-state` отдаёт read-only
-stop-registry read демона (`DesktopHealthReader`, без doctor и spawn)
-с серверным `read_at`; member/automation получают явный отказ и
-никакого факта. UI рендерит known/unknown/not_configured fail-closed
+Состояние bridge и браузера в среде «Этот компьютер» показано по
+фактам: verified-owner-only `GET /ui/api/target-state` (граница
+diagnostics; локальный bypass с ролью owner — не проверенная
+identity и получает явный отказ до любого чтения, member/automation
+— отказ и никакого факта) отдаёт read-only stop-registry read
+демона (`DesktopHealthReader`, без doctor и spawn) и read-only
+проекцию browser session/lease профиля вызывающего
+(`core.browser_service`: реестр живых экземпляров, слияние по
+principal, seam `docs/refinement/interaction-e06-browser-state-seam.md`),
+оба с серверным `read_at`. Чтение проекции не создаёт сессию, не
+берёт lease и не запускает браузер; чужая сессия неотличима от
+отсутствующей, счётчик чужие principal не раскрывает,
+absent/not_held утверждают только состояние этого процесса (flock
+профиля чтением не пробуется). UI рендерит оба факта fail-closed
 (malformed count не читается как значение, absent ничего не
-утверждает), со свежестью и stale-маркировкой; формулировка
-утверждает только отвеченный registry read и счётчик
-неподтверждённых остановок рабочего стола (desktop-реестр;
-host-процессы вне его и этой формулировкой не покрыты),
-готовность desktop control и
-capabilities не заявляются. Состояние браузера серверно для UI не
-существует (`BrowserService` в core, наружу не отдаётся), поэтому
-показано явным unknown; недостающий факт и acceptance —
-`docs/refinement/interaction-e06-browser-state-seam.md`.
+утверждает, explicit null старого сервера и несогласованные пары
+session/lease — unknown), со свежестью и stale-маркировкой;
+формулировка bridge утверждает только отвеченный registry read и
+счётчик неподтверждённых остановок рабочего стола (desktop-реестр;
+host-процессы вне его и этой формулировкой не покрыты), готовность
+desktop control/browser и capabilities не заявляются. Привязка
+browser-сессии к Run — seam Execution.
 
 **Осталось.** Убрать runtime-разделение режимов после coverage parity,
 `Plan` как workflow и approval artifact, `Auto` как policy/budget preset, `Desktop` как
 ортогональный target — Execution seam. Также открыто полное отображение цели, действия,
-approval, effects, verification, процессов, состояния браузера
-(seam выше), STOP и финала; состояние bridge показано в объёме
-абзаца выше, не как готовность control.
+approval, effects, verification, процессов, STOP и финала;
+состояние bridge и браузера показано в объёме абзаца выше, не как
+готовность control/browser.
 По честному отображению Run остаются effects/verification/outcome (K-7) и
 локальные Desktop-процессы вне bridge scope (их cleanup не входит в
 `run_stop` settlement) — этот срез их не закрывает.

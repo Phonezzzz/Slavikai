@@ -14,7 +14,7 @@ type LoadState =
   | { kind: 'loaded'; fact: TargetStateFact };
 
 // Honest computer/browser target state for the computer
-// environment. The fact is fetched from the owner-only
+// environment. The fact is fetched from the verified-owner-only
 // target-state endpoint on mount and on window focus; between
 // fetches the line carries its server read time and is marked
 // stale past the bound instead of posing as current. Overlapping
@@ -88,7 +88,7 @@ export function TargetStateNotice() {
     ? [{ text: 'Состояние компьютера неизвестно: ответ не получен.', tone: 'warn' as const }]
     : [
       bridgeTargetStateLine(load.fact.bridge, now),
-      browserTargetStateLine(load.fact),
+      browserTargetStateLine(load.fact.browser, now),
     ].filter((line) => line !== null);
   if (lines.length === 0) {
     return null;

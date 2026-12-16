@@ -52,6 +52,7 @@ from server.agent_provider import (
 from server.bridge_client import BridgeClient
 from server.embedding_download import EmbeddingDownloadManager
 from server.http.common.auth import _legacy_owner_principal_aliases, _owner_principal_id
+from server.http.common.browser_state import BrowserStateReader
 from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.desktop_health import DesktopHealthReader
 from server.http.common.idempotency import IdempotencyStore
@@ -657,6 +658,10 @@ def create_app(
     app["chat_cancellation_registry"] = chat_cancellation_registry
     app["run_stop_caller"] = _build_run_stop_caller(app)
     app["desktop_health_reader"] = _build_desktop_health_reader(app)
+    # Read-only browser session/lease projection for target-state;
+    # the reader holds no state, live BrowserService instances
+    # register their projection in core.browser_service.
+    app["browser_state_reader"] = BrowserStateReader()
     app["plan_cancellation_registry"] = PlanCancellationRegistry()
     app["terminal_manager"] = TerminalTool()
     app["embedding_download_manager"] = EmbeddingDownloadManager()

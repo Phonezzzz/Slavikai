@@ -1,0 +1,198 @@
+"""Read-only browser session/lease projection (E06 browser target state).
+
+Acceptance from docs/refinement/interaction-e06-browser-state-seam.md:
+the fact is scoped to the caller's principal profile, a foreign
+session is indistinguishable from an absent one, and reading the fact
+creates no session, takes no lease and launches no backend.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from core.browser_service import (
+    LEASE_HELD_BY_SESSION,
+    LEASE_NOT_HELD,
+    LEASE_UNCONFIRMED,
+    LEASE_UNKNOWN,
+    SESSION_ABSENT,
+    SESSION_PRESENT,
+    SESSION_UNKNOWN,
+    BrowserProfile,
+    BrowserService,
+    browser_state_snapshot,
+)
+from shared.models import ToolRequest, ToolResult
+
+
+def _owner() -> str:
+    # The live-instance registry is process-wide; unique owners keep
+    # tests from observing each other's services.
+    return f"projection-test-{uuid.uuid4().hex}"
+
+
+class _FakeBackend:
+    def __init__(self, *, fail_close: bool = False) -> None:
+        self.closed = False
+        self._fail_close = fail_close
+
+    def handle(self, request: ToolRequest) -> ToolResult:
+        if request.args.get("operation") == "close":
+            self.closed = True
+        return ToolResult.success({"operation": request.args.get("operation", "")})
+
+    def close(self) -> None:
+        if self._fail_close:
+            raise RuntimeError("injected close failure")
+        self.closed = True
+
+
+class _FakeLease:
+    def __init__(self) -> None:
+        self.released = False
+
+    def release(self) -> None:
+        self.released = True
+
+
+def _request(operation: str = "snapshot") -> ToolRequest:
+    return ToolRequest("desktop_browser", {"operation": operation})
+
+
+def test_absent_clean_profile_is_absent_not_held() -> None:
+    snapshot = browser_state_snapshot(_owner())
+    assert snapshot.session == SESSION_ABSENT
+    assert snapshot.lease == LEASE_NOT_HELD
+
+
+def test_blank_owner_is_unknown_never_absent() -> None:
+    for owner_id in ("", "   "):
+        snapshot = browser_state_snapshot(owner_id)
+        assert snapshot.session == SESSION_UNKNOWN
+        assert snapshot.lease == LEASE_UNKNOWN
+
+
+def test_live_session_with_lease_is_present_held_by_session() -> None:
+    owner = _owner()
+    lease = _FakeLease()
+    service = BrowserService(
+        lambda _profile: _FakeBackend(),
+        lease_provider=lambda _profile: lease,  # type: ignore[arg-type,return-value]
+    )
+    profile = BrowserProfile.default(owner_id=owner)
+    assert service.handle(profile, _request()).ok
+
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_PRESENT
+    assert snapshot.lease == LEASE_HELD_BY_SESSION
+    assert not lease.released
+
+
+def test_live_session_without_lease_provider_lease_is_unknown() -> None:
+    owner = _owner()
+    service = BrowserService(lambda _profile: _FakeBackend())
+    profile = BrowserProfile.default(owner_id=owner)
+    assert service.handle(profile, _request()).ok
+
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_PRESENT
+    assert snapshot.lease == LEASE_UNKNOWN
+
+
+def test_stranded_lease_is_unconfirmed_boolean_without_session() -> None:
+    owner = _owner()
+    lease = _FakeLease()
+    service = BrowserService(
+        lambda _profile: _FakeBackend(fail_close=True),
+        lease_provider=lambda _profile: lease,  # type: ignore[arg-type,return-value]
+    )
+    profile = BrowserProfile.default(owner_id=owner)
+    assert service.handle(profile, _request()).ok
+    try:
+        service.close(profile)
+    except RuntimeError:
+        pass
+    assert service.unconfirmed_close_count() == 1
+    assert not lease.released
+
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_ABSENT
+    assert snapshot.lease == LEASE_UNCONFIRMED
+
+
+def test_foreign_session_is_indistinguishable_from_absent() -> None:
+    alice = _owner()
+    bob = _owner()
+    service = BrowserService(
+        lambda _profile: _FakeBackend(),
+        lease_provider=lambda _profile: _FakeLease(),  # type: ignore[arg-type,return-value]
+    )
+    assert service.handle(BrowserProfile.default(owner_id=alice), _request()).ok
+
+    # Bob sees exactly the clean-absent fact: no oracle for Alice's
+    # session or lease, and no counter that could reveal her.
+    assert browser_state_snapshot(bob) == browser_state_snapshot(_owner())
+    assert browser_state_snapshot(alice).session == SESSION_PRESENT
+
+
+def test_snapshot_merges_instances_of_one_principal() -> None:
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    first = BrowserService(lambda _profile: _FakeBackend())
+    second = BrowserService(
+        lambda _profile: _FakeBackend(),
+        lease_provider=lambda _profile: _FakeLease(),  # type: ignore[arg-type,return-value]
+    )
+    assert first.is_active(profile) is False
+    assert second.handle(profile, _request()).ok
+
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_PRESENT
+    assert snapshot.lease == LEASE_HELD_BY_SESSION
+
+
+def test_unconfirmed_lease_outranks_disposable_session() -> None:
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    stranded = BrowserService(
+        lambda _profile: _FakeBackend(fail_close=True),
+        lease_provider=lambda _profile: _FakeLease(),  # type: ignore[arg-type,return-value]
+    )
+    assert stranded.handle(profile, _request()).ok
+    try:
+        stranded.close(profile)
+    except RuntimeError:
+        pass
+    disposable = BrowserService(lambda _profile: _FakeBackend())
+    assert disposable.handle(profile, _request()).ok
+
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_PRESENT
+    assert snapshot.lease == LEASE_UNCONFIRMED
+
+
+def test_snapshot_read_creates_no_session_lease_or_backend() -> None:
+    owner = _owner()
+    created: list[BrowserProfile] = []
+    leased: list[BrowserProfile] = []
+
+    def factory(profile: BrowserProfile) -> _FakeBackend:
+        created.append(profile)
+        return _FakeBackend()
+
+    def lease_provider(profile: BrowserProfile) -> _FakeLease:
+        leased.append(profile)
+        return _FakeLease()
+
+    service = BrowserService(factory, lease_provider=lease_provider)  # type: ignore[arg-type]
+    profile = BrowserProfile.default(owner_id=owner)
+
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_ABSENT
+    assert snapshot.lease == LEASE_NOT_HELD
+    # Observation did not create the observed state.
+    assert created == []
+    assert leased == []
+    assert service.is_active(profile) is False
+    assert service.active_profiles() == ()
+    assert service.unconfirmed_close_count() == 0
