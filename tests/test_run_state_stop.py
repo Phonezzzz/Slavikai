@@ -313,6 +313,20 @@ def test_missing_evidence_and_no_targets_never_claim_stopped(tmp_path: Path) -> 
     assert blank_evidence.stopped is False
     assert blank_evidence.unconfirmed is True
 
+    # Unexpected target in a repeat STOP without census rejects the whole call
+    # before any record write: the earlier valid target is not partially applied.
+    with pytest.raises(RunStopError) as unexpected_repeat:
+        stop.stop(
+            "alice",
+            "opaque-run",
+            (
+                StopTargetReport("desktop", StopTargetState.CONFIRMED, "late-proof"),
+                StopTargetReport("browser", StopTargetState.CONFIRMED, "closed"),
+            ),
+        )
+    assert unexpected_repeat.value.code == "run_stop_unexpected_target"
+    assert stop.status("alice", "opaque-run") == blank_evidence
+
 
 def test_repeat_stop_is_idempotent_and_confirmed_proof_is_sticky(tmp_path: Path) -> None:
     store = _store(tmp_path / "runs.db")

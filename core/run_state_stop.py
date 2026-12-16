@@ -404,6 +404,8 @@ class UnifiedStop:
         status = self._store.run_stop_status(principal, run)
         if not status.expected_targets:
             return status
+        if any(target not in status.expected_targets for target in report_targets):
+            raise RunStopError("run_stop_unexpected_target")
         for target, state, evidence in normalized:
             self._store.record_run_stop(principal, run, target, state, evidence)
         return self._store.run_stop_status(principal, run)
