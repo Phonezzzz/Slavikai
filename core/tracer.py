@@ -59,14 +59,23 @@ def _rotate_log_if_needed(
 class Tracer:
     """Менеджер трассировки reasoning-цепочек агента."""
 
-    def __init__(self, path: Path | None = None, principal_id: str | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        principal_id: str | None = None,
+        instance_id: str | None = None,
+    ) -> None:
         self.path = path or TRACE_LOG
         # Bound principal: every record is stamped with it, overwriting
         # any caller-supplied meta value, so attribution in the shared
         # trace log cannot be forged through meta. None keeps legacy
         # unstamped records (direct/local construction without a known
-        # principal); readers treat those as ownerless.
+        # principal); readers treat those as ownerless. The instance
+        # stamp binds records to the producing Agent instance (one
+        # scoped Agent per principal/session), separating parallel
+        # chats of the same principal where exact binding matters.
         self.principal_id = principal_id
+        self.instance_id = instance_id
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._logger = logging.getLogger("SlavikAI.Tracer")
 
@@ -74,6 +83,8 @@ class Tracer:
         stamped_meta: dict[str, JSONValue] = dict(meta or {})
         if self.principal_id is not None:
             stamped_meta["principal_id"] = self.principal_id
+        if self.instance_id is not None:
+            stamped_meta["agent_instance_id"] = self.instance_id
         record: TraceRecord = {
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "event": event_type,
@@ -91,8 +102,15 @@ class Tracer:
         # The stamp is authoritative attribution, not caller payload:
         # sanitizer truncation of a heavy meta must not drop it.
         sanitized_meta = sanitized_record.get("meta")
-        if self.principal_id is not None and isinstance(sanitized_meta, dict):
-            sanitized_record["meta"] = {**sanitized_meta, "principal_id": self.principal_id}
+        if isinstance(sanitized_meta, dict) and (
+            self.principal_id is not None or self.instance_id is not None
+        ):
+            restamped = dict(sanitized_meta)
+            if self.principal_id is not None:
+                restamped["principal_id"] = self.principal_id
+            if self.instance_id is not None:
+                restamped["agent_instance_id"] = self.instance_id
+            sanitized_record["meta"] = restamped
         with _WRITE_LOCK:
             _rotate_log_if_needed(
                 self.path,
@@ -129,6 +147,11 @@ class Tracer:
             if (
                 self.principal_id is not None
                 and (meta or {}).get("principal_id") != self.principal_id
+            ):
+                continue
+            if (
+                self.instance_id is not None
+                and (meta or {}).get("agent_instance_id") != self.instance_id
             ):
                 continue
             record: TraceRecord = {

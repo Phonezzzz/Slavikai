@@ -20,11 +20,18 @@ _WRITE_LOCK = threading.Lock()
 class ToolCallLogger:
     """Журнал вызовов инструментов с хранением на диске."""
 
-    def __init__(self, path: Path | None = None, principal_id: str | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        principal_id: str | None = None,
+        instance_id: str | None = None,
+    ) -> None:
         self.path = path or DEFAULT_LOG_PATH
-        # Bound principal stamp, same contract as core.tracer.Tracer:
-        # overwrites caller meta, None keeps legacy unstamped records.
+        # Bound principal/instance stamps, same contract as
+        # core.tracer.Tracer: overwrite caller meta, None keeps
+        # legacy unstamped records.
         self.principal_id = principal_id
+        self.instance_id = instance_id
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._logger = logging.getLogger("SlavikAI.ToolCallLogger")
 
@@ -72,6 +79,8 @@ class ToolCallLogger:
         stamped_meta: dict[str, JSONValue] | None = dict(meta) if meta else None
         if self.principal_id is not None:
             stamped_meta = {**(stamped_meta or {}), "principal_id": self.principal_id}
+        if self.instance_id is not None:
+            stamped_meta = {**(stamped_meta or {}), "agent_instance_id": self.instance_id}
         record = ToolCallRecord(
             timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
             tool=tool,
@@ -82,8 +91,15 @@ class ToolCallLogger:
         )
         payload = sanitize_record(record.__dict__)
         payload_meta = payload.get("meta")
-        if self.principal_id is not None and isinstance(payload_meta, dict):
-            payload["meta"] = {**payload_meta, "principal_id": self.principal_id}
+        if isinstance(payload_meta, dict) and (
+            self.principal_id is not None or self.instance_id is not None
+        ):
+            restamped = dict(payload_meta)
+            if self.principal_id is not None:
+                restamped["principal_id"] = self.principal_id
+            if self.instance_id is not None:
+                restamped["agent_instance_id"] = self.instance_id
+            payload["meta"] = restamped
         with _WRITE_LOCK:
             self._rotate_log_if_needed()
             with self.path.open("a", encoding="utf-8") as handle:
@@ -107,6 +123,11 @@ class ToolCallLogger:
             meta_raw = data.get("meta")
             if self.principal_id is not None and (
                 not isinstance(meta_raw, dict) or meta_raw.get("principal_id") != self.principal_id
+            ):
+                continue
+            if self.instance_id is not None and (
+                not isinstance(meta_raw, dict)
+                or meta_raw.get("agent_instance_id") != self.instance_id
             ):
                 continue
             records.append(

@@ -760,8 +760,13 @@ class ToolCallCaptureAgent(DummyAgent):
         # principal (here the token-derived UI principal) and its
         # trace/tool-call loggers stamp that same principal.
         self.user_id = _principal_id_from_token(TEST_API_TOKEN)
-        self._tracer = Tracer(path=trace_log, principal_id=self.user_id)
-        self._tool_logger = ToolCallLogger(path=tool_log, principal_id=self.user_id)
+        self.trace_instance_id = "fake-agent-instance"
+        self._tracer = Tracer(
+            path=trace_log, principal_id=self.user_id, instance_id=self.trace_instance_id
+        )
+        self._tool_logger = ToolCallLogger(
+            path=tool_log, principal_id=self.user_id, instance_id=self.trace_instance_id
+        )
         self._counter = 0
         self.last_chat_interaction_id: str | None = None
 

@@ -283,7 +283,11 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
 
         self.brain = self._build_brain()
         self.logger = logging.getLogger("SlavikAI.Agent")
-        self.tracer = Tracer(principal_id=user_id)
+        # One scoped Agent serves one principal/session: the instance
+        # stamp separates parallel chats of the same principal in the
+        # shared trace/tool-call logs (exact binding for file merge).
+        self.trace_instance_id = uuid.uuid4().hex
+        self.tracer = Tracer(principal_id=user_id, instance_id=self.trace_instance_id)
         self.auto_preset = AutoPresetRunner(
             self,
             workspace_root=self.fallback_workspace_root,
@@ -352,7 +356,11 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
                 },
             )
         self.desktop_policy_runtime = DesktopPolicyRuntime(persistent_desktop_rules)
-        self.tool_registry = ToolRegistry(safe_block=SAFE_MODE_TOOLS_OFF, principal_id=user_id)
+        self.tool_registry = ToolRegistry(
+            safe_block=SAFE_MODE_TOOLS_OFF,
+            principal_id=user_id,
+            instance_id=self.trace_instance_id,
+        )
         # ADR-0007: agent-internal tools that spend provider keys
         # (TTS/STT/image/web-search/project embeddings) receive bounded
         # credential handles from the scoped factory, keyed by

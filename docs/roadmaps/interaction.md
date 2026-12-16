@@ -414,7 +414,7 @@ Legacy trace/tool-call записи без штампа владельца не 
 недоступны (session-owned legacy трейс отдаёт non-admin читателю пустое
 содержимое), admin/local читает всё; static/direct owner Agent штампует
 `local`, и это содержимое получает только owner-role UI читатель, scoped
-factory штампует точный request principal.
+factory штампует точный request principal. Параллельные чаты одного principal делят штамп: группировка trace по `user_input` может перемешивать его собственные события; merge файлов в сессию привязан к штампу производящего Agent instance и по одному временному окну не выполняется.
 Audio-файлы, которые member/automation синтез успел записать в ранее
 общий `sandbox/audio` до разделения, остаются в области owner и не
 мигрируются. Direct/local конструкция audio tools без привязанного root

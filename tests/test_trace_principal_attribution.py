@@ -128,6 +128,9 @@ def test_agent_binds_tracer_and_registry_to_user_id() -> None:
     assert agent.tracer.principal_id == "principal-alice"
     assert agent.tool_registry.principal_id == "principal-alice"
     assert agent.tool_registry._call_logger.principal_id == "principal-alice"
+    assert agent.tracer.instance_id == agent.trace_instance_id
+    assert agent.tool_registry.instance_id == agent.trace_instance_id
+    assert agent.tool_registry._call_logger.instance_id == agent.trace_instance_id
 
 
 def _event(ts: str, event: str, message: str, principal_id: str | None, **meta):
@@ -382,3 +385,67 @@ def test_trace_attribution_two_principals(monkeypatch, tmp_path) -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_instance_stamp_separates_parallel_same_principal_chats(tmp_path) -> None:
+    # DOT P2 on #408: principal + time window cannot tell parallel
+    # chats of one principal apart; the producing Agent instance
+    # stamp is the exact binding for tool-call/file attribution.
+    from server.http.common.trace_views import _tool_calls_for_trace_id
+
+    trace_log = tmp_path / "trace.log"
+    tool_log = tmp_path / "tool_calls.log"
+    trace_records = [
+        _event("2026-01-01 00:00:00", "user_input", "chat a", AUTO_PID),
+        _event(
+            "2026-01-01 00:00:10",
+            "interaction_logged",
+            "done",
+            AUTO_PID,
+            interaction_id="chat-a",
+        ),
+    ]
+    trace_log.write_text("\n".join(json.dumps(r) for r in trace_records) + "\n")
+    tool_records = [
+        {
+            "timestamp": "2026-01-01 00:00:05",
+            "tool": tool,
+            "ok": True,
+            "error": None,
+            "meta": {"principal_id": AUTO_PID, "agent_instance_id": instance},
+            "args": {"path": path},
+        }
+        for tool, instance, path in (
+            ("workspace_write", "instance-a", "a.py"),
+            ("workspace_write", "instance-b", "b.py"),
+        )
+    ]
+    tool_log.write_text("\n".join(json.dumps(r) for r in tool_records) + "\n")
+
+    own = _tool_calls_for_trace_id(
+        "chat-a",
+        trace_log=trace_log,
+        tool_calls_log=tool_log,
+        principal_id=AUTO_PID,
+        instance_id="instance-a",
+    )
+    assert own is not None
+    assert [c["args"] for c in own] == [{"path": "a.py"}]
+    assert "agent_instance_id" not in json.dumps(own)
+    # Without an instance stamp nothing matches: no window-only merge.
+    unbound = _tool_calls_for_trace_id(
+        "chat-a",
+        trace_log=trace_log,
+        tool_calls_log=tool_log,
+        principal_id=AUTO_PID,
+        instance_id="",
+    )
+    assert unbound == []
+
+    # Instance stamp also overwrites caller meta at write time.
+    forged_log = tmp_path / "forged.log"
+    ToolCallLogger(path=forged_log, principal_id="alice", instance_id="inst-a").log(
+        "fs", ok=True, meta={"agent_instance_id": "inst-b"}
+    )
+    record = json.loads(forged_log.read_text().splitlines()[0])
+    assert record["meta"]["agent_instance_id"] == "inst-a"

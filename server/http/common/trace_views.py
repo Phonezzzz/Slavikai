@@ -189,8 +189,11 @@ def _filter_tool_calls(
     start_ts: str | None,
     end_ts: str | None,
     principal_id: str | None = None,
+    instance_id: str | None = None,
 ) -> list[dict[str, JSONValue]]:
     # principal_id=None: admin/local lane, every call in the window.
+    # instance_id, when given, additionally requires the exact
+    # producing Agent instance stamp (parallel same-principal chats).
     # Otherwise only calls stamped with that principal: the time
     # window alone would leak intermixed foreign calls, and legacy
     # unstamped calls are excluded for non-admin readers. The stamp
@@ -221,6 +224,8 @@ def _filter_tool_calls(
             meta: dict[str, JSONValue] = meta_raw if isinstance(meta_raw, dict) else {}
             if principal_id is not None and _meta_principal_id(meta) != principal_id:
                 continue
+            if instance_id is not None and meta.get("agent_instance_id") != instance_id:
+                continue
             results.append(
                 {
                     "timestamp": ts_raw,
@@ -228,7 +233,11 @@ def _filter_tool_calls(
                     "ok": bool(data.get("ok")),
                     "error": data.get("error"),
                     "args": (data.get("args") if isinstance(data.get("args"), dict) else {}),
-                    "meta": {k: v for k, v in meta.items() if k != "principal_id"},
+                    "meta": {
+                        k: v
+                        for k, v in meta.items()
+                        if k not in {"principal_id", "agent_instance_id"}
+                    },
                 }
             )
     return results
@@ -240,6 +249,7 @@ def _tool_calls_for_trace_id(
     trace_log: Path = TRACE_LOG,
     tool_calls_log: Path = TOOL_CALLS_LOG,
     principal_id: str | None = None,
+    instance_id: str | None = None,
 ) -> list[dict[str, JSONValue]] | None:
     records = _parse_trace_log(trace_log)
     groups = _build_trace_groups(records)
@@ -255,6 +265,7 @@ def _tool_calls_for_trace_id(
         start_ts=target.start_ts,
         end_ts=target.end_ts,
         principal_id=principal_id,
+        instance_id=instance_id,
     )
 
 

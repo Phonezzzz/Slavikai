@@ -1831,6 +1831,11 @@ async def _handle_ui_send_impl(
         files_from_tools: list[str] = []
         if lane == "chat" and trace_id:
             agent_principal = getattr(agent, "user_id", None)
+            agent_instance = getattr(agent, "trace_instance_id", None)
+            # Files merge into the session only on exact producing-
+            # instance binding: principal + time window cannot tell
+            # parallel chats of the same principal apart, and without
+            # an instance stamp nothing is merged by window alone.
             tool_calls = (
                 _tool_calls_for_trace_id(
                     trace_id,
@@ -1838,6 +1843,9 @@ async def _handle_ui_send_impl(
                         agent_principal
                         if isinstance(agent_principal, str) and agent_principal
                         else _request_principal_id(request) or ""
+                    ),
+                    instance_id=(
+                        agent_instance if isinstance(agent_instance, str) and agent_instance else ""
                     ),
                 )
                 or []

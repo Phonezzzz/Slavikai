@@ -20,7 +20,9 @@ def _serialize_trace_events(
         # The principal stamp is server-side attribution, not reader
         # payload: never expose it (own or foreign) in trace output.
         public_meta: dict[str, JSONValue] = (
-            {k: v for k, v in meta.items() if k != "principal_id"} if isinstance(meta, dict) else {}
+            {k: v for k, v in meta.items() if k not in {"principal_id", "agent_instance_id"}}
+            if isinstance(meta, dict)
+            else {}
         )
         serialized.append(
             {

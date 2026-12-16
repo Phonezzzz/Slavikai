@@ -233,12 +233,14 @@ def _trace_log_path() -> Path:
 def _tool_calls_for_trace_id(
     trace_id: str,
     principal_id: str | None = None,
+    instance_id: str | None = None,
 ) -> list[dict[str, JSONValue]] | None:
     return _trace_views._tool_calls_for_trace_id(
         trace_id,
         trace_log=TRACE_LOG,
         tool_calls_log=TOOL_CALLS_LOG,
         principal_id=principal_id,
+        instance_id=instance_id,
     )
 
 
