@@ -86,7 +86,9 @@
    (`candidates_truncated` через fetch limit+1), счётчики фильтра по
    причинам (status/claim_type/confidence/recency, каждый атом ровно в
    одной), основание каждого ranked-атома (semantic+score либо
-   fallback), stale semantic-строки, unknown/duplicate semantic-хиты,
+   fallback), stale semantic-строки и unknown/duplicate semantic-хиты
+   просмотренного префикса с явным `semantic_examined`/
+   `semantic_unexamined` хвостом после раннего заполнения top_k,
    тип ошибки vector search при полном fallback, packed и
    pack-dropped ключи. Граница: объяснение — метаданные потребителя,
    в prompt не попадает и доверие к retrieved-контенту не повышает;

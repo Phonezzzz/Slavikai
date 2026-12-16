@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -175,15 +176,28 @@ class RankExplanation:
 
     ranked: tuple[RankedAtomBasis, ...]
     semantic_results: int = 0
+    semantic_examined: int = 0
     stale_skipped: tuple[str, ...] = ()
     unknown_path_results: int = 0
     duplicate_results: int = 0
     vector_error: str | None = None
 
+    @property
+    def semantic_unexamined(self) -> int:
+        """Semantic-хиты после раннего заполнения top_k: не классифицированы.
+
+        Счётчики stale/unknown/duplicate описывают только просмотренный
+        префикс (``semantic_examined``); хвост назван числом, а не
+        молчаливо читается как «таких хитов не было».
+        """
+        return self.semantic_results - self.semantic_examined
+
     def as_dict(self) -> dict[str, JSONValue]:
         return {
             "ranked": [item.as_dict() for item in self.ranked],
             "semantic_results": self.semantic_results,
+            "semantic_examined": self.semantic_examined,
+            "semantic_unexamined": self.semantic_unexamined,
             "stale_skipped": list(self.stale_skipped),
             "unknown_path_results": self.unknown_path_results,
             "duplicate_results": self.duplicate_results,
@@ -200,7 +214,7 @@ def rank_atoms_explained(
     top_k: int,
     allow_vector_runtime_init: bool,
 ) -> tuple[list[CanonicalAtom], RankExplanation]:
-    if not atoms:
+    if not atoms or top_k <= 0:
         return [], RankExplanation(ranked=())
     key_to_atom = {atom.stable_key: atom for atom in atoms}
     ranked: list[CanonicalAtom] = []
@@ -225,7 +239,9 @@ def rank_atoms_explained(
         semantic = []
         vector_error = type(exc).__name__
 
+    semantic_examined = 0
     for result in semantic:
+        semantic_examined += 1
         atom = key_to_atom.get(result.path)
         if atom is None:
             unknown_path_results += 1
@@ -242,7 +258,14 @@ def rank_atoms_explained(
             continue
         ranked.append(atom)
         basis.append(
-            RankedAtomBasis(stable_key=atom.stable_key, basis="semantic", score=result.score)
+            RankedAtomBasis(
+                stable_key=atom.stable_key,
+                basis="semantic",
+                # Не-конечный score (повреждённый embedding) — unknown,
+                # а не невалидный JSON-токен в капсуле; basis semantic
+                # отличает это от fallback с score=None.
+                score=result.score if math.isfinite(result.score) else None,
+            )
         )
         seen.add(atom.stable_key)
         if len(ranked) >= top_k:
@@ -260,6 +283,7 @@ def rank_atoms_explained(
     return ranked, RankExplanation(
         ranked=tuple(basis),
         semantic_results=len(semantic),
+        semantic_examined=semantic_examined,
         stale_skipped=tuple(stale_skipped),
         unknown_path_results=unknown_path_results,
         duplicate_results=duplicate_results,

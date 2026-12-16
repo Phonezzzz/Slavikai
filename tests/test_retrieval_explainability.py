@@ -109,6 +109,8 @@ def test_rank_explanation_semantic_fallback_stale() -> None:
             {"stable_key": "preference:stale", "basis": "fallback", "score": None},
         ],
         "semantic_results": 4,
+        "semantic_examined": 4,
+        "semantic_unexamined": 0,
         "stale_skipped": ["preference:stale"],
         "unknown_path_results": 1,
         "duplicate_results": 1,
@@ -158,3 +160,56 @@ def test_capsule_explanation_pack_drop_and_vector_error(tmp_path) -> None:
     assert len(packed) + len(dropped) == 3
     assert dropped, "pack limit must drop explicitly, not silently"
     assert capsule["count"] == len(packed)
+
+
+def test_rank_explanation_names_unexamined_semantic_tail() -> None:
+    atoms = [_atom("preference:a"), _atom("preference:b", revision="rev-new")]
+
+    class _TailVectorIndex:
+        def search(self, *args: object, **kwargs: object) -> list[VectorSearchResult]:
+            del args, kwargs
+            return [
+                VectorSearchResult(
+                    path="preference:a",
+                    snippet="a",
+                    score=float("nan"),
+                    meta={"stable_key": "preference:a", "revision": "rev-1"},
+                ),
+                VectorSearchResult(path="preference:ghost", snippet="g", score=0.9, meta={}),
+                VectorSearchResult(
+                    path="preference:b",
+                    snippet="b",
+                    score=0.8,
+                    meta={"stable_key": "preference:b", "revision": "rev-old"},
+                ),
+            ]
+
+    ranked, explanation = rank_atoms_explained(
+        "query",
+        atoms,
+        vector_index=_TailVectorIndex(),  # type: ignore[arg-type]
+        namespace="atoms",
+        top_k=1,
+        allow_vector_runtime_init=False,
+    )
+    assert [atom.stable_key for atom in ranked] == ["preference:a"]
+    data = explanation.as_dict()
+    assert data["semantic_results"] == 3
+    assert data["semantic_examined"] == 1
+    assert data["semantic_unexamined"] == 2
+    # Не-конечный score нормализован в unknown, капсула — строгий JSON.
+    assert data["ranked"] == [{"stable_key": "preference:a", "basis": "semantic", "score": None}]
+    import json
+
+    json.dumps(data, allow_nan=False)
+
+    empty, empty_explanation = rank_atoms_explained(
+        "query",
+        atoms,
+        vector_index=_TailVectorIndex(),  # type: ignore[arg-type]
+        namespace="atoms",
+        top_k=0,
+        allow_vector_runtime_init=False,
+    )
+    assert empty == []
+    assert empty_explanation.ranked == ()
