@@ -608,6 +608,7 @@ class AgentToolsMixin:
         # the one-time grant is what the consume compares against.
         expectation = ApprovalGrantExpectation(
             continuation_version=state.continuation_version,
+            attempt_id=run.attempt_id,
             call_id=paused_call.call_id,
             tool=paused_call.tool,
             subject_digest=subject.digest,

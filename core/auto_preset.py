@@ -350,6 +350,7 @@ def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
         raise DurablePauseRefused("resume_subject_unavailable")
     expectation = ApprovalGrantExpectation(
         continuation_version=state.continuation_version,
+        attempt_id=binding.run.attempt_id,
         call_id=paused_call.call_id,
         tool=paused_call.tool,
         subject_digest=subject.digest,

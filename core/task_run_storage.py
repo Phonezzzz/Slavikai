@@ -235,6 +235,31 @@ def _grant_categories(value: object) -> tuple[str, ...]:
     return tuple(decoded)
 
 
+def _approval_grant_from_row(row: sqlite3.Row) -> ApprovalGrant:
+    """Validate every stored grant field before it can authorize a resume."""
+    try:
+        return ApprovalGrant(
+            grant_id=row["grant_id"],
+            task_run_id=row["task_run_id"],
+            attempt_id=row["attempt_id"],
+            call_id=row["call_id"],
+            tool=row["tool"],
+            subject_digest=row["subject_digest"],
+            request_sha256=row["request_sha256"],
+            continuation_version=int(row["continuation_version"]),
+            policy_sha256=row["policy_sha256"],
+            required_categories=_grant_categories(row["required_categories"]),
+            issued_at=row["issued_at"],
+            expires_at=row["expires_at"],
+            consumed_at=row["consumed_at"],
+            revoked_at=row["revoked_at"],
+        )
+    except RunStateCorruptError:
+        raise
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise RunStateCorruptError("approval_grant: повреждённая запись") from exc
+
+
 class TaskRunStore:
     """Transactional admission/transition authority; runtime adoption is a separate slice."""
 
@@ -1578,7 +1603,7 @@ class TaskRunStore:
         now = datetime.now(UTC).isoformat()
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            self._owned_row(conn, scope, task_run_id)
+            run_row = self._owned_row(conn, scope, task_run_id)
             version = conn.execute(
                 "SELECT COALESCE(MAX(version), 0) + 1 FROM run_state_records "
                 "WHERE task_run_id = ? AND kind = 'continuation'",
@@ -1623,20 +1648,20 @@ class TaskRunStore:
             )
             if grant is not None:
                 stored_grant = replace(grant, continuation_version=int(version))
+                if stored_grant.attempt_id != run_row["attempt_id"]:
+                    raise ValueError("Approval grant names a different run attempt")
                 conn.execute(
                     "INSERT INTO run_approval_grants "
                     "(grant_id, principal_id, session_id, task_run_id, attempt_id, call_id, tool, "
                     "subject_digest, request_sha256, continuation_version, policy_sha256, "
                     "required_categories, issued_at, expires_at, consumed_at, revoked_at) "
-                    "VALUES (?, ?, ?, ?, "
-                    "(SELECT attempt_id FROM task_runs WHERE task_run_id = ?), "
-                    "?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
                     (
                         stored_grant.grant_id,
                         scope.principal_id,
                         scope.session_id,
                         task_run_id,
-                        task_run_id,
+                        stored_grant.attempt_id,
                         stored_grant.call_id,
                         stored_grant.tool,
                         stored_grant.subject_digest,
@@ -1682,6 +1707,8 @@ class TaskRunStore:
             ).fetchone()[0]
             if int(latest) != grant.continuation_version:
                 raise ValueError("Approval grant does not name the current pause")
+            if grant.attempt_id != run_row["attempt_id"]:
+                raise ValueError("Approval grant names a different run attempt")
             conn.execute(
                 "UPDATE run_approval_grants SET revoked_at = ? "
                 "WHERE principal_id = ? AND session_id = ? AND task_run_id = ? "
@@ -1745,27 +1772,7 @@ class TaskRunStore:
                 ).fetchone()
         if row is None:
             return None
-        try:
-            continuation_version = int(row["continuation_version"])
-        except (TypeError, ValueError) as exc:
-            raise RunStateCorruptError(
-                "approval_grant.continuation_version: некорректное значение"
-            ) from exc
-        return ApprovalGrant(
-            grant_id=row["grant_id"],
-            task_run_id=row["task_run_id"],
-            call_id=row["call_id"],
-            tool=row["tool"],
-            subject_digest=row["subject_digest"],
-            request_sha256=row["request_sha256"],
-            continuation_version=continuation_version,
-            policy_sha256=row["policy_sha256"],
-            required_categories=_grant_categories(row["required_categories"]),
-            issued_at=row["issued_at"],
-            expires_at=row["expires_at"],
-            consumed_at=row["consumed_at"],
-            revoked_at=row["revoked_at"],
-        )
+        return _approval_grant_from_row(row)
 
     def revoke_approval_grant(self, scope: RunScope, task_run_id: str, grant_id: str) -> bool:
         """Revoke an unconsumed grant; a consumed or missing grant changes nothing."""
@@ -1795,53 +1802,67 @@ class TaskRunStore:
         if expectation.continuation_version != expected_continuation_version:
             raise ApprovalGrantRefusedError("approval_grant_mismatch")
         if grant_id is not None:
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT * FROM run_approval_grants WHERE principal_id = ? "
                 "AND session_id = ? AND task_run_id = ? AND grant_id = ?",
                 (scope.principal_id, scope.session_id, task_run_id, grant_id),
-            ).fetchone()
+            ).fetchall()
         else:
-            row = conn.execute(
+            # Do not filter by continuation_version in SQL: a damaged version
+            # must fail as corrupt state, not look like a missing grant.
+            rows = conn.execute(
                 "SELECT * FROM run_approval_grants WHERE principal_id = ? "
-                "AND session_id = ? AND task_run_id = ? AND continuation_version = ?",
-                (
-                    scope.principal_id,
-                    scope.session_id,
-                    task_run_id,
-                    expectation.continuation_version,
-                ),
-            ).fetchone()
-        if row is None:
+                "AND session_id = ? AND task_run_id = ?",
+                (scope.principal_id, scope.session_id, task_run_id),
+            ).fetchall()
+        if not rows:
             raise ApprovalGrantRefusedError("approval_grant_unavailable")
-        if row["consumed_at"] is not None:
+        grants = [_approval_grant_from_row(row) for row in rows]
+        run_row = conn.execute(
+            "SELECT attempt_id FROM task_runs WHERE task_run_id = ?",
+            (task_run_id,),
+        ).fetchone()
+        if run_row is None:  # pragma: no cover - _owned_row already proved it
+            raise ApprovalGrantRefusedError("approval_grant_unavailable")
+        for grant in grants:
+            if (
+                grant.attempt_id != run_row["attempt_id"]
+                or grant.attempt_id != expectation.attempt_id
+            ):
+                raise ApprovalGrantRefusedError("approval_grant_mismatch")
+        if grant_id is None:
+            matches = [
+                grant
+                for grant in grants
+                if grant.continuation_version == expectation.continuation_version
+            ]
+            if not matches:
+                raise ApprovalGrantRefusedError("approval_grant_unavailable")
+            grant = matches[0]
+        else:
+            grant = grants[0]
+        if grant.consumed_at is not None:
             raise ApprovalGrantRefusedError("approval_grant_consumed")
-        if row["revoked_at"] is not None:
+        if grant.revoked_at is not None:
             raise ApprovalGrantRefusedError("approval_grant_revoked")
-        try:
-            expires_at = _grant_timestamp(row["expires_at"], "expires_at")
-            stored_categories = _grant_categories(row["required_categories"])
-            stored_version = int(row["continuation_version"])
-        except RunStateCorruptError:
-            raise
-        except (TypeError, ValueError) as exc:
-            raise RunStateCorruptError("approval_grant: повреждённая запись") from exc
+        expires_at = _grant_timestamp(grant.expires_at, "expires_at")
         if now >= expires_at:
             raise ApprovalGrantRefusedError("approval_grant_expired")
         if (
-            stored_version != expectation.continuation_version
-            or row["call_id"] != expectation.call_id
-            or row["tool"] != expectation.tool
-            or row["subject_digest"] != expectation.subject_digest
-            or row["request_sha256"] != expectation.request_sha256
-            or row["policy_sha256"] != expectation.policy_sha256
-            or stored_categories != expectation.required_categories
+            grant.continuation_version != expectation.continuation_version
+            or grant.call_id != expectation.call_id
+            or grant.tool != expectation.tool
+            or grant.subject_digest != expectation.subject_digest
+            or grant.request_sha256 != expectation.request_sha256
+            or grant.policy_sha256 != expectation.policy_sha256
+            or grant.required_categories != expectation.required_categories
         ):
             raise ApprovalGrantRefusedError("approval_grant_mismatch")
         cursor = conn.execute(
             "UPDATE run_approval_grants SET consumed_at = ? "
             "WHERE principal_id = ? AND session_id = ? AND task_run_id = ? "
             "AND grant_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
-            (now.isoformat(), scope.principal_id, scope.session_id, task_run_id, row["grant_id"]),
+            (now.isoformat(), scope.principal_id, scope.session_id, task_run_id, grant.grant_id),
         )
         if cursor.rowcount != 1:
             raise ApprovalGrantRefusedError("approval_grant_consumed")

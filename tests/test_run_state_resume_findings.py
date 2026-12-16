@@ -51,7 +51,7 @@ def _continuation_version(store: TaskRunStore, scope: object, run_id: str) -> in
     return store.run_state(scope, run_id).continuation_version
 
 
-def _grant_expectation(state: object) -> ApprovalGrantExpectation:
+def _grant_expectation(state: object, attempt_id: str) -> ApprovalGrantExpectation:
     """The exact pause facts a production resume passes to the store."""
     continuation = state.continuation  # type: ignore[attr-defined]
     policy = state.policy  # type: ignore[attr-defined]
@@ -60,6 +60,7 @@ def _grant_expectation(state: object) -> ApprovalGrantExpectation:
     assert paused_call is not None and subject is not None and policy is not None
     return ApprovalGrantExpectation(
         continuation_version=state.continuation_version,  # type: ignore[attr-defined]
+        attempt_id=attempt_id,
         call_id=paused_call.call_id,
         tool=paused_call.tool,
         subject_digest=subject.digest,
@@ -85,6 +86,7 @@ def _record_grant_for_current_pause(store: TaskRunStore, scope: object, run_id: 
         ApprovalGrant(
             grant_id=uuid4().hex,
             task_run_id=run_id,
+            attempt_id=store.get(scope, run_id).attempt_id,
             call_id=paused_call.call_id,
             tool=paused_call.tool,
             subject_digest=subject.digest,
@@ -118,14 +120,14 @@ def test_only_one_claim_of_the_same_pause_wins(tmp_path: Path) -> None:
         run_id,
         expected_version=state.continuation_version,
         continuation=claimed,
-        approval=_grant_expectation(state),
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
     second = store.claim_pause(
         scope,
         run_id,
         expected_version=state.continuation_version,
         continuation=claimed,
-        approval=_grant_expectation(state),
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     assert (first, second) == (True, False)
@@ -147,7 +149,7 @@ def test_a_claim_on_a_stale_revision_writes_nothing(tmp_path: Path) -> None:
         run_id,
         expected_version=state.continuation_version - 1,
         continuation=replace(state.continuation, claimed=True),
-        approval=_grant_expectation(state),
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     assert won is False
@@ -715,7 +717,7 @@ def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
         expected_version=run.version - 1,
         expected_continuation_version=state.continuation_version,
         continuation=claimed,
-        approval=_grant_expectation(state),
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     assert stale is None
@@ -728,7 +730,7 @@ def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
         expected_version=run.version,
         expected_continuation_version=state.continuation_version,
         continuation=claimed,
-        approval=_grant_expectation(state),
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     # The claim returns the row it wrote, not just success: the caller submits
@@ -745,7 +747,7 @@ def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
         expected_version=run.version,
         expected_continuation_version=state.continuation_version,
         continuation=claimed,
-        approval=_grant_expectation(state),
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
     assert again is None
 
@@ -780,7 +782,7 @@ def test_a_live_resume_refuses_an_already_claimed_pause(
         binding.run.task_run_id,
         expected_version=state.continuation_version,
         continuation=replace(state.continuation, claimed=True, paused_call=None),
-        approval=_grant_expectation(state),
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     with pytest.raises(AutoContinuationUnavailable, match="resume_already_claimed"):

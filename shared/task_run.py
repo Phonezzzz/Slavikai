@@ -775,6 +775,7 @@ class ApprovalGrant:
 
     grant_id: str
     task_run_id: str
+    attempt_id: str
     call_id: str
     tool: str
     subject_digest: str
@@ -791,6 +792,7 @@ class ApprovalGrant:
         for value, label in (
             (self.grant_id, "approval_grant.grant_id"),
             (self.task_run_id, "approval_grant.task_run_id"),
+            (self.attempt_id, "approval_grant.attempt_id"),
             (self.call_id, "approval_grant.call_id"),
             (self.tool, "approval_grant.tool"),
         ):
@@ -830,6 +832,7 @@ class ApprovalGrantExpectation:
     """
 
     continuation_version: int
+    attempt_id: str
     call_id: str
     tool: str
     subject_digest: str
@@ -840,7 +843,7 @@ class ApprovalGrantExpectation:
     def __post_init__(self) -> None:
         if type(self.continuation_version) is not int or self.continuation_version < 1:
             raise ValueError("approval expectation version must be positive")
-        for value in (self.call_id, self.tool):
+        for value in (self.attempt_id, self.call_id, self.tool):
             if not isinstance(value, str) or not value:
                 raise ValueError("approval expectation identity must be text")
         for value in (self.subject_digest, self.request_sha256, self.policy_sha256):

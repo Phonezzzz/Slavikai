@@ -15,7 +15,7 @@ import pytest
 
 from core.agent_tools import ChatApprovalUnavailable
 from core.task_run_storage import ApprovalGrantRefusedError, TaskRunStore
-from shared.task_run import sha256_hex
+from shared.task_run import RunStateCorruptError, sha256_hex
 from tests.test_run_state_recovery import _pause
 from tests.test_run_state_resume_findings import _grant_expectation, _records
 
@@ -47,6 +47,7 @@ def test_a_pause_writes_one_grant_for_its_exact_subject_version_and_scope(
 
     assert executed == []
     assert grant is not None and grant.consumed_at is None and grant.revoked_at is None
+    assert grant.attempt_id == binding.run.attempt_id
     assert grant.call_id == paused_call.call_id
     assert grant.tool == paused_call.tool
     assert grant.subject_digest == subject.digest
@@ -102,7 +103,7 @@ def test_an_expired_grant_is_refused_before_claim_without_an_effect(
             run_id,
             expected_version=state.continuation_version,
             continuation=replace(state.continuation, claimed=True, paused_call=None),
-            approval=_grant_expectation(state),
+            approval=_grant_expectation(state, binding.run.attempt_id),
         )
 
     assert exc.value.code == "approval_grant_expired"
@@ -119,7 +120,7 @@ def test_a_consumed_grant_cannot_be_spent_again(tmp_path: Path) -> None:
     run_id = binding.run.task_run_id
     state = store.run_state(scope, run_id)
     assert state.continuation is not None
-    expectation = _grant_expectation(state)
+    expectation = _grant_expectation(state, binding.run.attempt_id)
     grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
     assert grant is not None
 
@@ -164,7 +165,7 @@ def test_an_approval_for_an_older_pause_version_does_not_claim_the_new_one(
     run_id = binding.run.task_run_id
     old = store.run_state(scope, run_id)
     assert old.continuation is not None
-    old_expectation = _grant_expectation(old)
+    old_expectation = _grant_expectation(old, binding.run.attempt_id)
     store.record_continuation(
         scope, run_id, replace(old.continuation, started_at="2026-12-16T00:00:00+00:00")
     )
@@ -200,7 +201,7 @@ def test_a_grant_refuses_a_changed_subject_and_then_allows_the_correct_one(
     run_id = binding.run.task_run_id
     state = store.run_state(scope, run_id)
     assert state.continuation is not None
-    expected = _grant_expectation(state)
+    expected = _grant_expectation(state, binding.run.attempt_id)
     changed = replace(expected, subject_digest=sha256_hex("another operation"))
 
     with pytest.raises(ApprovalGrantRefusedError) as exc:
@@ -244,7 +245,7 @@ def test_a_revoked_grant_never_authorizes_a_resume(tmp_path: Path) -> None:
             run_id,
             expected_version=state.continuation_version,
             continuation=replace(state.continuation, claimed=True, paused_call=None),
-            approval=_grant_expectation(state),
+            approval=_grant_expectation(state, binding.run.attempt_id),
         )
 
     assert exc.value.code == "approval_grant_revoked"
@@ -334,9 +335,10 @@ def test_a_new_pause_revokes_the_old_grant_without_a_second_effect(
             run_id,
             expected_version=new.continuation_version,
             continuation=replace(new.continuation, claimed=True, paused_call=None),
-            approval=_grant_expectation(old),
+            approval=_grant_expectation(new, binding.run.attempt_id),
+            grant_id=old_grant.grant_id,
         )
-    assert exc.value.code == "approval_grant_mismatch"
+    assert exc.value.code == "approval_grant_revoked"
     assert (_version(store, scope, run_id), _records(store)) == before
     assert executed == []
 
@@ -345,14 +347,20 @@ def test_a_new_pause_revokes_the_old_grant_without_a_second_effect(
         run_id,
         expected_version=new.continuation_version,
         continuation=replace(new.continuation, claimed=True, paused_call=None),
-        approval=_grant_expectation(new),
+        approval=_grant_expectation(new, binding.run.attempt_id),
     )
     assert executed == []
 
 
 @pytest.mark.parametrize(
     ("column", "value"),
-    [("expires_at", "invalid"), ("required_categories", "not-json")],
+    [
+        ("expires_at", "invalid"),
+        ("issued_at", "invalid"),
+        ("consumed_at", "invalid"),
+        ("revoked_at", "invalid"),
+        ("required_categories", "not-json"),
+    ],
 )
 def test_a_corrupt_grant_is_a_typed_refusal_without_an_effect(
     tmp_path: Path, column: str, value: str
@@ -372,5 +380,81 @@ def test_a_corrupt_grant_is_a_typed_refusal_without_an_effect(
 
     with pytest.raises(ChatApprovalUnavailable, match="approval_continuation_unavailable"):
         agent.resume_restarted_auto_run(run_id, store=store)
+    assert (_version(store, scope, run_id), _records(store)) == before
+    assert executed == []
+
+
+def test_a_wrong_attempt_id_in_the_grant_is_refused_before_any_effect(
+    tmp_path: Path,
+) -> None:
+    agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE run_approval_grants SET attempt_id = 'wrong-attempt' "
+            "WHERE principal_id = ? AND session_id = ? AND task_run_id = ?",
+            (scope.principal_id, scope.session_id, run_id),
+        )
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    before = (_version(store, scope, run_id), _records(store))
+    store._mark_unfinished_for_recovery()
+
+    with pytest.raises(ChatApprovalUnavailable, match="resume_subject_unavailable"):
+        agent.resume_restarted_auto_run(run_id, store=store)
+    assert (_version(store, scope, run_id), _records(store)) == before
+    assert executed == []
+
+
+def test_a_corrupt_continuation_version_is_corrupt_state_not_unavailable(
+    tmp_path: Path,
+) -> None:
+    _agent, store, binding, scope, _preset, _executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE run_approval_grants SET continuation_version = 'abc' "
+            "WHERE principal_id = ? AND session_id = ? AND task_run_id = ?",
+            (scope.principal_id, scope.session_id, run_id),
+        )
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+
+    with pytest.raises(RunStateCorruptError):
+        store.claim_pause(
+            scope,
+            run_id,
+            expected_version=state.continuation_version,
+            continuation=replace(state.continuation, claimed=True, paused_call=None),
+            approval=_grant_expectation(state, binding.run.attempt_id),
+        )
+
+
+@pytest.mark.parametrize("refusal", ["expired", "revoked", "mismatched"])
+def test_a_live_resume_refuses_an_invalid_grant_without_an_effect(
+    tmp_path: Path, refusal: str
+) -> None:
+    from core.auto_preset import AutoContinuationUnavailable
+
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None
+    if refusal == "expired":
+        _expire(store, grant.grant_id)
+    elif refusal == "revoked":
+        assert store.revoke_approval_grant(scope, run_id, grant.grant_id)
+    else:
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(
+                "UPDATE run_approval_grants SET subject_digest = ? WHERE grant_id = ?",
+                (sha256_hex("another operation"), grant.grant_id),
+            )
+    before = (_version(store, scope, run_id), _records(store))
+
+    with pytest.raises(AutoContinuationUnavailable):
+        preset.resume(agent.last_auto_state["run_id"])
     assert (_version(store, scope, run_id), _records(store)) == before
     assert executed == []

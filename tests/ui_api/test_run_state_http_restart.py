@@ -15,6 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from config.http_server_config import HttpAuthConfig
@@ -1009,7 +1010,10 @@ def test_a_session_grant_renews_the_pause_categories(tmp_path, monkeypatch) -> N
     asyncio.run(run())
 
 
-def test_a_corrupt_durable_grant_is_a_typed_refusal_not_an_http_500(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+@pytest.mark.parametrize("column", ["expires_at", "issued_at"])
+def test_a_corrupt_durable_grant_is_a_typed_refusal_not_an_http_500(
+    tmp_path, monkeypatch, column: str
+) -> None:  # noqa: ANN001
     """A damaged grant must leave the decision answerable, not fail the request."""
     monkeypatch.chdir(tmp_path)
     executed: list[str] = []
@@ -1054,7 +1058,7 @@ def test_a_corrupt_durable_grant_is_a_typed_refusal_not_an_http_500(tmp_path, mo
         scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
         with sqlite3.connect(store.path) as conn:
             conn.execute(
-                "UPDATE run_approval_grants SET expires_at = 'invalid' "
+                f"UPDATE run_approval_grants SET {column} = 'invalid' "
                 "WHERE principal_id = ? AND session_id = ? AND task_run_id = ?",
                 (scope.principal_id, scope.session_id, run_id),
             )

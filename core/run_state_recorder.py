@@ -311,11 +311,13 @@ class RunOperatingStateRecorder:
         scope: RunScope,
         run_id: str,
         *,
+        run_attempt_id: str = "",
         logger: logging.Logger | None = None,
     ) -> None:
         self._store = store
         self._scope = scope
         self._run_id = run_id
+        self._run_attempt_id = run_attempt_id
         self._log = logger or _log
         self._policy_recorded = False
         self._policy_sha256: str | None = None
@@ -333,6 +335,7 @@ class RunOperatingStateRecorder:
             cast("OperatingStateStore", store),
             binding.run.scope,
             binding.run.task_run_id,
+            run_attempt_id=binding.run.attempt_id,
         )
 
     def record_policy(self, policy: RunPolicy | None) -> bool:
@@ -411,7 +414,8 @@ class RunOperatingStateRecorder:
         v2 carries the pending operation itself (its exact approval subject when
         it is safe to keep) plus the frame facts the run started with, so a
         restarted process can rebuild the pause without the process that made
-        it. Two independent writes: one failing does not drop the other fact.
+        it. With a full store the continuation, pending approval and grant are
+        one transaction; without a grant the replayable call is withheld.
         """
         from core.approval_policy import ApprovalRequest as _ApprovalRequest
 
@@ -504,12 +508,13 @@ class RunOperatingStateRecorder:
 
         grant: ApprovalGrant | None = None
         if isinstance(request, _ApprovalRequest):
-            if paused_call is not None and policy_sha256 is not None:
+            if paused_call is not None and policy_sha256 is not None and self._run_attempt_id:
                 issued_at = datetime.now(UTC)
                 try:
                     grant = ApprovalGrant(
                         grant_id=uuid4().hex,
                         task_run_id=self._run_id,
+                        attempt_id=self._run_attempt_id,
                         call_id=paused_call.call_id,
                         tool=paused_call.tool,
                         subject_digest=approval.subject.digest,
