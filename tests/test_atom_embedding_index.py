@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
-from memory.atom_embedding_index import AtomEmbeddingIndex
+from memory.atom_embedding_index import (
+    AtomEmbeddingIndex,
+    VectorRebuildEgressError,
+)
 from memory.canonical_atom_store import CanonicalAtomStore
 from memory.vector_index import VectorIndex
 from shared.canonical_atom_models import AtomStatus, CanonicalAtom, ClaimType
@@ -204,3 +208,97 @@ def test_verify_names_malformed_embedding(tmp_path, monkeypatch) -> None:
     report = index.verify([atom])
     assert not report.verified
     assert "malformed embedding for preference:a" in report.problems
+
+
+def test_rebuild_from_store_paginates_beyond_list_limit(tmp_path, monkeypatch) -> None:
+    vectors, store, index = _index(tmp_path, monkeypatch)
+    for number in range(250):
+        store.upsert(_named_atom(f"preference:{number:03d}", f"value-{number}"))
+    # Чужие namespace recovery не трогает.
+    vectors.index_text("docs/readme", "hello", namespace="docs")
+
+    first = index.rebuild_from_store()
+    assert first.verified
+    assert first.requested == 250
+    assert len(first.indexed) == 250
+
+    vectors.clear_namespace("atoms")
+    missing = index.verify_from_store()
+    assert len(missing.problems) == 250
+
+    second = index.rebuild_from_store()
+    assert second.verified
+    assert second.digest == first.digest
+    assert [record.path for record in vectors.list_namespace("docs")] == ["docs/readme"]
+
+
+def test_rebuild_from_store_refuses_remote_egress_by_default(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "memory.vector_index.VectorIndex.load_local_model",
+        lambda _self, _name: HashModel(),
+    )
+    credential_calls = []
+    vectors = VectorIndex(
+        str(tmp_path / "vec.db"),
+        provider="openai",
+        openai_api_key=lambda: credential_calls.append(1) or "secret",
+    )
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    store.upsert(_named_atom("preference:a", "one"))
+    index = AtomEmbeddingIndex(vectors, store)
+
+    def forbidden_encode(text):
+        raise AssertionError("encode must not run before egress opt-in")
+
+    monkeypatch.setattr(vectors, "encode_text", forbidden_encode)
+    with pytest.raises(VectorRebuildEgressError) as raised:
+        index.rebuild_from_store()
+    assert raised.value.code == "vector_rebuild_remote_egress_not_allowed"
+    assert credential_calls == []
+    assert vectors.list_namespace("atoms") == []
+
+    # Явный opt-in поверх credential handle — rebuild проходит.
+    monkeypatch.setattr(vectors, "encode_text", lambda text: b"\x00\x00\x80\x3f" * 3)
+    report = index.rebuild_from_store(allow_remote_egress=True)
+    assert report.verified
+    assert report.indexed == ("preference:a",)
+
+
+def test_rebuild_partial_failure_is_reported_not_silent(tmp_path, monkeypatch) -> None:
+    vectors, store, index = _index(tmp_path, monkeypatch)
+    store.upsert(_named_atom("preference:good", "one"))
+    store.upsert(_named_atom("preference:bad", "boom"))
+    real_encode = vectors.encode_text
+
+    def flaky_encode(text):
+        if "preference:bad" in text:
+            raise RuntimeError("encoder exploded")
+        return real_encode(text)
+
+    monkeypatch.setattr(vectors, "encode_text", flaky_encode)
+    report = index.rebuild_from_store()
+    assert not report.verified
+    assert report.indexed == ("preference:good",)
+    assert any(problem.startswith("sync failed for preference:bad") for problem in report.problems)
+    assert "missing vector for preference:bad" in report.problems
+
+
+def test_rebuild_from_store_is_principal_scoped(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "memory.vector_index.VectorIndex.load_local_model",
+        lambda _self, _name: HashModel(),
+    )
+    owner_vectors = VectorIndex(str(tmp_path / "owner-vec.db"))
+    owner_store = CanonicalAtomStore(str(tmp_path / "owner-atoms.db"))
+    owner_store.upsert(_named_atom("preference:owner", "one"))
+    member_vectors = VectorIndex(str(tmp_path / "member-vec.db"))
+    member_store = CanonicalAtomStore(str(tmp_path / "member-atoms.db"))
+    member_store.upsert(_named_atom("preference:member", "two"))
+
+    owner_report = AtomEmbeddingIndex(owner_vectors, owner_store).rebuild_from_store()
+    assert owner_report.indexed == ("preference:owner",)
+    assert member_vectors.list_namespace("atoms") == []
+
+    member_report = AtomEmbeddingIndex(member_vectors, member_store).rebuild_from_store()
+    assert member_report.indexed == ("preference:member",)
+    assert [r.path for r in owner_vectors.list_namespace("atoms")] == ["preference:owner"]

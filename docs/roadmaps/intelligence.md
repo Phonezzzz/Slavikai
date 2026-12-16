@@ -2,7 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-Сверено с `6f8ae11b`. Датированные срезы показывают границы доказательства.
+Сверено с `fbad3434`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -48,6 +48,14 @@
    атома (stale derived row не продвигает атом, fallback сохраняет его в выдаче).
    Граница: вызывающий обязан передать полный набор атомов; сведение хранилищ и promotion
    решаются соответственно Intelligence в рамках мандата и Owner, live embedding provider не проверялся.
+   Slice 23 закрыл recovery-границу Slice 14: `rebuild_from_store` читает полный набор
+   атомов principal-store курсорной пагинацией (без молчаливого лимита `list_atoms`),
+   remote embeddings provider без явного `allow_remote_egress=True` отклоняется до
+   первого encode (восстановление не становится тихим массовым egress), частичный сбой
+   sync попадает в `problems` отчёта, а не в тихий частичный индекс, чужие namespace
+   (code/docs) не трогаются; `verify_from_store` — та же полнота без мутаций.
+   Граница: wiring recovery entrypoint в runtime — отдельный запрос владельцам
+   Execution/Interaction; live remote provider не проверялся.
 4. Провенанс: retrieval объясним ссылкой на источник и ревизию; правка curated memory не меняет
    историю Run. Slice 5 дал provenance рядом с капсулой
    (`memory/memory_retrieval.py`: `atom_provenance`, поле `provenance` в items и

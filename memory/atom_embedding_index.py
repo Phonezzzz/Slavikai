@@ -36,6 +36,17 @@ class VectorRebuildReport:
         return not self.problems and not self.skipped_stale
 
 
+class VectorRebuildEgressError(RuntimeError):
+    """Rebuild would send atom texts to a remote embeddings provider.
+
+    Recovery must not become silent mass egress: the caller has to opt
+    in explicitly (``allow_remote_egress=True``) on top of whatever
+    credential delegation the provider already requires.
+    """
+
+    code = "vector_rebuild_remote_egress_not_allowed"
+
+
 class AtomEmbeddingIndex:
     def __init__(self, vector_index: VectorIndex, store: CanonicalAtomStore) -> None:
         self._vector_index = vector_index
@@ -75,8 +86,14 @@ class AtomEmbeddingIndex:
         unique = _unique_atoms(atoms)
         synced = 0
         skipped: list[str] = []
+        failures: list[str] = []
         for atom in unique:
-            if self.sync_atom(atom):
+            try:
+                published = self.sync_atom(atom)
+            except Exception as exc:  # noqa: BLE001 - report, never silent partial
+                failures.append(f"sync failed for {atom.stable_key}: {type(exc).__name__}")
+                continue
+            if published:
                 synced += 1
             else:
                 skipped.append(atom.stable_key)
@@ -97,9 +114,42 @@ class AtomEmbeddingIndex:
             skipped_stale=tuple(sorted(skipped)),
             removed_stale=tuple(sorted(removed)),
             indexed=report.indexed,
-            problems=report.problems,
+            problems=tuple(failures) + report.problems,
             digest=report.digest,
         )
+
+    def rebuild_from_store(self, *, allow_remote_egress: bool = False) -> VectorRebuildReport:
+        """Recover the ``atoms`` namespace from this principal's store.
+
+        The complete atom set is read from the canonical store with
+        cursor pagination (no silent ``list_atoms`` limit), so recovery
+        cannot quietly drop atoms beyond the first page. With a remote
+        embeddings provider every atom text would leave the machine:
+        that requires explicit ``allow_remote_egress=True`` and is
+        refused before the first encode otherwise. Other namespaces
+        (code/docs) are untouched; the store/vector paths are already
+        principal-scoped by construction.
+        """
+        if self._vector_index.provider != "local" and not allow_remote_egress:
+            raise VectorRebuildEgressError(
+                "vector rebuild with remote embeddings provider "
+                f"{self._vector_index.provider!r} requires explicit "
+                "allow_remote_egress=True"
+            )
+        return self.rebuild(self._all_atoms())
+
+    def verify_from_store(self) -> VectorRebuildReport:
+        """Verify-only recovery check over the complete principal store."""
+        return self.verify(self._all_atoms())
+
+    def _all_atoms(self) -> list[CanonicalAtom]:
+        atoms: list[CanonicalAtom] = []
+        after: str | None = None
+        while True:
+            page, after = self._store.list_page(after=after, limit=100)
+            atoms.extend(page)
+            if after is None:
+                return atoms
 
     def verify(self, atoms: list[CanonicalAtom]) -> VectorRebuildReport:
         """Verify-only pass: does the persisted index match these atoms?"""
