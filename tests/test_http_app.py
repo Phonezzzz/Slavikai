@@ -210,3 +210,21 @@ def test_create_app_passes_ui_embeddings_settings_to_scoped_agent(monkeypatch) -
     assert factory.kwargs["user_id"] == "principal-a"
     assert str(factory.kwargs["memory_db_path"]).endswith("/memory.db")
     assert str(factory.kwargs["vectors_db_path"]).endswith("/vectors.db")
+
+
+def test_run_server_refuses_incomplete_restore(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(http_app.api, "PROJECT_ROOT", tmp_path)
+    marker = tmp_path / ".run" / ".restore-in-progress"
+    marker.parent.mkdir(parents=True)
+    marker.write_text('{"entries": []}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="incomplete state restore"):
+        http_app.run_server(HttpServerConfig())
+    assert not (tmp_path / ".run" / "task_runs.db").exists()
+
+
+def test_run_server_refuses_restore_staging_leftover(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(http_app.api, "PROJECT_ROOT", tmp_path)
+    (tmp_path / ".restore-staging-crash").mkdir()
+    with pytest.raises(RuntimeError, match="incomplete state restore"):
+        http_app.run_server(HttpServerConfig())
+    assert not (tmp_path / ".run" / "task_runs.db").exists()

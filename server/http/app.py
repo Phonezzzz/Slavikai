@@ -760,8 +760,38 @@ def create_app(
     return app
 
 
+def _refuse_incomplete_restore() -> None:
+    """Boot must not serve a partially restored state (E08).
+
+    A crashed restore leaves ``.run/.restore-in-progress`` and/or a
+    ``.restore-staging-*`` directory; starting on that mixed state
+    would create fresh journals next to restored approvals/effects.
+    The operator rolls back with
+    ``make restore-state-rollback CONFIRM=ROLLBACK-RESTORE`` first.
+    """
+    root = api.PROJECT_ROOT
+    artifacts: list[str] = []
+    if (root / ".run" / ".restore-in-progress").exists():
+        artifacts.append(".run/.restore-in-progress")
+    if root.is_dir():
+        artifacts.extend(
+            sorted(
+                child.name for child in root.iterdir() if child.name.startswith(".restore-staging-")
+            )
+        )
+    if artifacts:
+        raise RuntimeError(
+            "incomplete state restore detected ("
+            + ", ".join(artifacts)
+            + "); refusing to start on partially restored state -- "
+            "roll back with make restore-state-rollback "
+            "CONFIRM=ROLLBACK-RESTORE"
+        )
+
+
 def run_server(config: HttpServerConfig) -> None:
     install_structured_logging()
+    _refuse_incomplete_restore()
     _load_project_dotenv()
     auth_config = ensure_http_auth_boot_config(host=config.host)
     path = api.PROJECT_ROOT / ".run" / "task_runs.db"

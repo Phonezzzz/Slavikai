@@ -283,7 +283,9 @@ SQLite integrity/foreign keys и JSON в staging, staging-ит файлы вну
 деревьях — отказ без перезаписи. Crash посреди публикации оставляет
 marker `.run/.restore-in-progress`; следующий backup/restore/clean-state
 откажет и укажет на `make restore-state-rollback
-CONFIRM=ROLLBACK-RESTORE`. Сервер и эффекты restore не запускает;
+CONFIRM=ROLLBACK-RESTORE`; сервер при старте тоже отказывает на
+marker/staging, чтобы не обслуживать частично восстановленное
+состояние. Сервер и эффекты restore не запускает;
 отдельного effects-disabled режима boot нет, поэтому первый старт после
 restore — отдельное решение оператора после повторного ввода секретов и
 проверки config.

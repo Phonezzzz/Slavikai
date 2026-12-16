@@ -589,7 +589,8 @@ round-trip project-local durable state: `.run` без эфемериды, не-�
 snapshot через backup API, архив `0600` только вне checkout и без
 перезаписи. Restore — только в пустой state: allowlist путей, проверка
 hash до записи, staging и rollback, существующий файл не перезаписывается,
-сервер/эффекты не запускаются. Честный остаток: секреты (`.env`, provider
+сервер/эффекты не запускаются, а boot отказывает при
+незавершённом restore (marker/staging). Честный остаток: секреты (`.env`, provider
 keys), security-posture config, derived vectors, browser/ChatGPT
 credentials вне checkout, managed/index/yolo roots и logs в backup не
 входят и восстанавливаются/перестраиваются оператором отдельно; архив
