@@ -422,7 +422,17 @@ Offline negative tests варианта: unit на построение ruleset 
   каждая spawn-операция возвращает broker-side handle с поколением, kill
   принимается только для текущего поколения handle-а, повторный STOP
   идемпотентен, settlement подтверждается отдельно от запроса отмены —
-  как сегодня в desktop/process коде, только через seam.
+  как сегодня в desktop/process коде, только через seam. Binding
+  распространяется на все kill-примитивы, а не только на
+  `broker.handle_stop`: обычный process STOP (SIGTERM/SIGKILL grace
+  worker-а) идёт через `kill_scope`/`broker.cgroup_kill` с
+  `handle_id`+`generation` цели, broker отклоняет kill по одному
+  имени unit-а, если у unit-а есть живой владелец handle-а
+  (`generation_required`), чужое/устаревшее поколение — typed
+  `stale_generation`/`unknown_handle`; settlement-probe несёт тот же
+  binding. Kill по имени без поколения остаётся только для orphan
+  scope без живого владельца — startup sweep после рестарта broker-а,
+  когда реестра с поколением уже нет.
 - Ownership состояния: реестры run-ов, stopped-marks, doctor cache, a11y
   cache, write-сессии — worker (память, как сегодня). Broker состояния
   кроме живых потомков и их handle-ов не держит; run_dir/status/tails

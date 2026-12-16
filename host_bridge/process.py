@@ -1427,6 +1427,14 @@ class BrokerProcessSpawner:
     service delegates the whole preparation to
     ``broker.process_spawn`` (profile id + raw slot values), so a
     spec path can never cross the seam.
+
+    STOP is generation-bound (§5.2): signals, ``cgroup.kill`` and
+    the settlement probe for a spawned handle carry its broker
+    handle id + generation, and the broker rejects a stale or
+    foreign binding typed instead of killing/confirming the current
+    incarnation. The only name-only kill left is
+    ``destroy_scope_checked`` — the startup orphan sweep, where the
+    broker accepts it only for a scope with no live handle owner.
     """
 
     def __init__(self, client: BrokerClient) -> None:
@@ -1435,12 +1443,23 @@ class BrokerProcessSpawner:
     def spawn(self, spec_path: Path, *, unit_name: str, run_dir: Path) -> SpawnHandle:
         raise SpawnError("split boundary: process spawn goes through broker.process_spawn")
 
+    @staticmethod
+    def _binding(handle: SpawnHandle) -> dict[str, object] | None:
+        """The generation binding of a broker-spawned handle, if any."""
+        if handle.broker_handle_id is None or handle.broker_generation is None:
+            return None
+        return {
+            "handle_id": handle.broker_handle_id,
+            "generation": handle.broker_generation,
+        }
+
     def _systemctl(
         self,
         operation: str,
         *,
         unit_name: str | None = None,
         sig: str | None = None,
+        handle: SpawnHandle | None = None,
         timeout_s: float = 10.0,
     ) -> dict[str, object]:
         params: dict[str, object] = {"operation": operation}
@@ -1448,6 +1467,10 @@ class BrokerProcessSpawner:
             params["unit_name"] = unit_name
         if sig is not None:
             params["signal"] = sig
+        if handle is not None:
+            binding = self._binding(handle)
+            if binding is not None:
+                params.update(binding)
         return self._client.request(BrokerCapability.SYSTEMCTL, params, timeout_s=timeout_s)
 
     def list_bridge_scopes(self) -> list[str]:
@@ -1463,16 +1486,29 @@ class BrokerProcessSpawner:
             raise BridgeConfigError("orphan sweep cannot parse broker scope list")
         return list(units)
 
-    def _unit_gone(self, unit_name: str, *, timeout_s: float = 1.0) -> bool:
+    def _unit_gone(
+        self,
+        unit_name: str,
+        *,
+        handle: SpawnHandle | None = None,
+        timeout_s: float = 1.0,
+    ) -> bool:
         try:
             result = self._systemctl(
-                "show_load_active", unit_name=unit_name, timeout_s=max(timeout_s, 0.05)
+                "show_load_active",
+                unit_name=unit_name,
+                handle=handle,
+                timeout_s=max(timeout_s, 0.05),
             )
         except (BrokerUnavailable, BrokerRemoteError):
             return False
         return result.get("load_state") == "not-found" or result.get("active_state") == "inactive"
 
     def destroy_scope_checked(self, unit_name: str, timeout_s: float = 5.0) -> bool:
+        # Name-only by design: this is the startup orphan sweep. The
+        # broker accepts it only when no live handle owns the unit
+        # (generation_required otherwise), so a live process target
+        # can never be swept from under its binding.
         try:
             self._systemctl("kill_scope", unit_name=unit_name, sig="SIGKILL", timeout_s=timeout_s)
         except (BrokerUnavailable, BrokerRemoteError):
@@ -1488,9 +1524,22 @@ class BrokerProcessSpawner:
         name = signal.Signals(sig).name
         if name not in ("SIGTERM", "SIGKILL"):
             raise SpawnError(f"broker systemctl kill signal is an enum; {name} is not in it")
+        if self._binding(handle) is None:
+            # No generation to name (e.g. spawn outcome unknown): a
+            # name-only kill could hit an incarnation this handle
+            # does not own, so nothing is sent. Settlement stays
+            # unconfirmed (cgroup_empty False while the scope lives)
+            # until worker-restart reconciliation terminates the
+            # live handle generation-bound — fail-closed, not a
+            # silent kill by unit name.
+            return
         try:
             self._systemctl(
-                "kill_scope", unit_name=handle.unit_name, sig=name, timeout_s=max(timeout_s, 1.0)
+                "kill_scope",
+                unit_name=handle.unit_name,
+                sig=name,
+                handle=handle,
+                timeout_s=max(timeout_s, 1.0),
             )
         except (BrokerUnavailable, BrokerRemoteError):
             # Best-effort signal: confirmation is cgroup_empty, which
@@ -1500,10 +1549,15 @@ class BrokerProcessSpawner:
 
     def kill_all(self, handle: SpawnHandle, *, timeout_s: float = 5.0) -> None:
         """SIGKILL the whole cgroup subtree via the broker primitive."""
+        binding = self._binding(handle)
+        if binding is None:
+            # Same fail-closed rule as signal_tree: no generation,
+            # no name-only kill.
+            return
         try:
             self._client.request(
                 BrokerCapability.CGROUP_KILL,
-                {"unit_name": handle.unit_name},
+                {"unit_name": handle.unit_name, **binding},
                 timeout_s=max(timeout_s, 1.0),
             )
             return
@@ -1517,7 +1571,11 @@ class BrokerProcessSpawner:
         # is bounded by the caller's remaining STOP budget.
         if timeout_s <= 0:
             return False
-        return self._unit_gone(handle.unit_name, timeout_s=timeout_s)
+        # The settlement probe carries the binding too: a stale
+        # generation is a typed broker rejection, which _unit_gone
+        # reports as not-gone — never confirmation of another
+        # incarnation's death.
+        return self._unit_gone(handle.unit_name, handle=handle, timeout_s=timeout_s)
 
 
 # --- probe ----------------------------------------------------------------

@@ -716,3 +716,258 @@ def test_broker_client_send_is_deadline_bounded() -> None:
     finally:
         left.close()
         right.close()
+
+
+def test_unit_kill_primitives_are_generation_bound() -> None:
+    """§5.2: kill_scope/cgroup_kill by unit name alone must not kill
+    a live handle's scope (DOT P1 on PR #421); only an orphan scope
+    with no live owner may be killed name-only (startup sweep)."""
+    from host_bridge.broker import (
+        BrokerError,
+        BrokerHandleRegistry,
+        HandleKind,
+        validate_broker_request,
+    )
+
+    namespace = "abc123def456"
+    unit = f"slavikai-bridge-{namespace}-{'a' * 32}.scope"
+    orphan = f"slavikai-bridge-{namespace}-{'b' * 32}.scope"
+
+    # Protocol shape: the binding pair is both-or-neither on both
+    # kill primitives and on the show probes.
+    for capability, params in (
+        (
+            "broker.systemctl",
+            {"operation": "kill_scope", "unit_name": unit, "signal": "SIGKILL"},
+        ),
+        ("broker.cgroup_kill", {"unit_name": unit}),
+    ):
+        bound = dict(params, handle_id="h1", generation=1)
+        request = validate_broker_request(
+            {"version": 1, "request_id": "r", "capability": capability, "params": bound},
+            unit_namespace=namespace,
+        )
+        assert request.params["handle_id"] == "h1"
+        for half in ({"handle_id": "h1"}, {"generation": 1}):
+            with pytest.raises(BrokerError) as invalid:
+                validate_broker_request(
+                    {
+                        "version": 1,
+                        "request_id": "r",
+                        "capability": capability,
+                        "params": dict(params, **half),
+                    },
+                    unit_namespace=namespace,
+                )
+            assert invalid.value.code == "invalid_params"
+
+    registry = BrokerHandleRegistry()
+    handle = registry.register(HandleKind.PROCESS, principal_id="p", run_id="r", unit_name=unit)
+
+    def check(
+        unit_name: str,
+        handle_id: object,
+        generation: object,
+        *,
+        require: bool = True,
+    ) -> object:
+        return registry.check_unit_binding(
+            unit_name, handle_id, generation, require_for_live=require
+        )
+
+    # Name-only kill of a live owner's unit: typed refusal.
+    with pytest.raises(BrokerError) as missing:
+        check(unit, None, None)
+    assert missing.value.code == "generation_required"
+    # Stale generation and foreign handle: typed refusals, no kill.
+    with pytest.raises(BrokerError) as stale:
+        check(unit, handle.handle_id, handle.generation + 1)
+    assert stale.value.code == "stale_generation"
+    with pytest.raises(BrokerError) as foreign:
+        check(unit, uuid.uuid4().hex, 1)
+    assert foreign.value.code == "unknown_handle"
+    # The right handle naming another unit is a mismatch, and a
+    # binding supplied for an orphan unit must still resolve.
+    with pytest.raises(BrokerError) as mismatch:
+        check(orphan, handle.handle_id, handle.generation)
+    assert mismatch.value.code == "handle_unit_mismatch"
+    with pytest.raises(BrokerError) as orphan_foreign:
+        check(orphan, uuid.uuid4().hex, 1)
+    assert orphan_foreign.value.code == "unknown_handle"
+    # Current generation passes; repeat after settlement stays
+    # idempotent, and name-only cleanup of a settled/orphan scope
+    # (startup sweep) remains allowed.
+    assert check(unit, handle.handle_id, handle.generation) is handle
+    assert check(orphan, None, None) is None
+    registry.confirm_stopped(handle.handle_id)
+    assert check(unit, handle.handle_id, handle.generation) is handle
+    assert check(unit, None, None) is None
+    # A new live incarnation owning the same unit supersedes the
+    # settled binding: the old generation must not kill it.
+    successor = registry.register(HandleKind.PROCESS, principal_id="p", run_id="r", unit_name=unit)
+    with pytest.raises(BrokerError) as superseded:
+        check(unit, handle.handle_id, handle.generation)
+    assert superseded.value.code == "stale_generation"
+    assert check(unit, successor.handle_id, successor.generation) is successor
+    # Read-only probes may omit the binding (orphan sweep), but a
+    # supplied stale binding is still rejected.
+    assert check(unit, None, None, require=False) is successor
+    with pytest.raises(BrokerError) as probe_stale:
+        check(unit, successor.handle_id, successor.generation + 1, require=False)
+    assert probe_stale.value.code == "stale_generation"
+
+
+def test_broker_spawner_stop_carries_generation_binding(tmp_path: Path) -> None:
+    """Worker side of §5.2: signal/kill/settlement probe carry the
+    handle binding; a handle without one sends no name-only kill."""
+    from host_bridge.process import BrokerProcessSpawner, SpawnHandle
+
+    calls: list[tuple[object, dict[str, object]]] = []
+
+    class _FakeClient:
+        def request(
+            self,
+            capability: object,
+            params: dict[str, object],
+            *,
+            timeout_s: float = 10.0,
+        ) -> dict[str, object]:
+            calls.append((capability, dict(params)))
+            return {"load_state": "not-found", "active_state": "inactive"}
+
+    spawner = BrokerProcessSpawner(_FakeClient())  # type: ignore[arg-type]
+    bound = SpawnHandle(
+        popen=None,
+        unit_name="slavikai-bridge-abc123def456-x.scope",
+        cgroup_path=None,
+        run_dir=tmp_path,
+        broker_handle_id="handle-1",
+        broker_generation=3,
+    )
+    spawner.signal_tree(bound, signal.SIGTERM)
+    spawner.kill_all(bound)
+    assert spawner.cgroup_empty(bound) is True
+    assert [params.get("handle_id") for _cap, params in calls] == ["handle-1"] * 3
+    assert [params.get("generation") for _cap, params in calls] == [3, 3, 3]
+
+    # No binding (spawn outcome unknown): no kill is sent at all —
+    # settlement stays unconfirmed instead of a name-only kill.
+    calls.clear()
+    unbound = SpawnHandle(
+        popen=None,
+        unit_name=bound.unit_name,
+        cgroup_path=None,
+        run_dir=tmp_path,
+    )
+    spawner.signal_tree(unbound, signal.SIGTERM)
+    spawner.kill_all(unbound)
+    assert calls == []
+
+
+def test_broker_process_stop_by_unit_name_alone_is_refused(
+    broker_env: tuple[_Env, subprocess.Popen[str]],
+) -> None:
+    """End-to-end DOT P1: a live process scope cannot be killed by
+    unit name or stale generation through the broker primitives;
+    the current generation stops it and repeats idempotently."""
+    env, _broker = broker_env
+    if landlock_abi() is None:
+        pytest.skip("Landlock is unavailable in this environment")
+    broker = _broker_client(env)
+    try:
+        spawned = broker.request(
+            BrokerCapability.PROCESS_SPAWN,
+            {
+                "profile_id": "sleep",
+                "slot_values": ["30"],
+                "process_id": uuid.uuid4().hex,
+                "timeout_s": 30,
+                "principal_id": "p1",
+                "run_id": "run-stop",
+            },
+            timeout_s=30.0,
+        )
+        handle_id = str(spawned["handle_id"])
+        generation = int(spawned["generation"])  # type: ignore[arg-type]
+        unit_name = str(spawned["unit_name"])
+
+        def refused(capability: BrokerCapability, params: dict[str, object]) -> str:
+            with pytest.raises(BrokerRemoteError) as excinfo:
+                broker.request(capability, params, timeout_s=15.0)
+            return excinfo.value.code
+
+        assert (
+            refused(
+                BrokerCapability.SYSTEMCTL,
+                {"operation": "kill_scope", "unit_name": unit_name, "signal": "SIGKILL"},
+            )
+            == "generation_required"
+        )
+        assert (
+            refused(BrokerCapability.CGROUP_KILL, {"unit_name": unit_name}) == "generation_required"
+        )
+        assert (
+            refused(
+                BrokerCapability.SYSTEMCTL,
+                {
+                    "operation": "kill_scope",
+                    "unit_name": unit_name,
+                    "signal": "SIGKILL",
+                    "handle_id": handle_id,
+                    "generation": generation + 1,
+                },
+            )
+            == "stale_generation"
+        )
+        assert (
+            refused(
+                BrokerCapability.SYSTEMCTL,
+                {
+                    "operation": "show_load_active",
+                    "unit_name": unit_name,
+                    "handle_id": handle_id,
+                    "generation": generation + 1,
+                },
+            )
+            == "stale_generation"
+        )
+        # None of the refusals killed it: the handle is still live.
+        live = broker.request(BrokerCapability.LIVE_HANDLES, {})["handles"]
+        assert isinstance(live, list)
+        assert [entry["handle_id"] for entry in live] == [handle_id]
+
+        # Current generation: kill primitive accepted, repeat is
+        # idempotent, and HANDLE_STOP confirms settlement.
+        killed = broker.request(
+            BrokerCapability.SYSTEMCTL,
+            {
+                "operation": "kill_scope",
+                "unit_name": unit_name,
+                "signal": "SIGKILL",
+                "handle_id": handle_id,
+                "generation": generation,
+            },
+            timeout_s=15.0,
+        )
+        assert killed["killed"] is True
+        again = broker.request(
+            BrokerCapability.CGROUP_KILL,
+            {"unit_name": unit_name, "handle_id": handle_id, "generation": generation},
+            timeout_s=15.0,
+        )
+        assert again["killed"] is True
+        stopped = broker.request(
+            BrokerCapability.HANDLE_STOP,
+            {"handle_id": handle_id, "generation": generation},
+            timeout_s=30.0,
+        )
+        assert stopped["confirmed"] is True
+        repeat = broker.request(
+            BrokerCapability.HANDLE_STOP,
+            {"handle_id": handle_id, "generation": generation},
+            timeout_s=30.0,
+        )
+        assert repeat["confirmed"] is True
+        assert repeat["already_stopped"] is True
+    finally:
+        broker.close()

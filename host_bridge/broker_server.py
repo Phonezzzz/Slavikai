@@ -524,7 +524,7 @@ class BrokerServer:
         if capability is BrokerCapability.SYSTEMCTL:
             return self._systemctl(params)
         if capability is BrokerCapability.CGROUP_KILL:
-            return self._cgroup_kill(str(params["unit_name"]))
+            return self._cgroup_kill(params)
         if capability is BrokerCapability.HANDLE_STOP:
             return self._stop_handle(
                 str(params["handle_id"]),
@@ -1076,6 +1076,17 @@ class BrokerServer:
             prefix = unit_namespace_prefix(self._namespace)
             return {"units": [u for u in units if u.startswith(prefix)]}
         unit_name = str(params["unit_name"])
+        # §5.2 generation binding: kill_scope of a live handle's unit
+        # must name the current generation; a supplied binding on the
+        # read-only show probes is validated too, so settlement is
+        # never confirmed for a stale incarnation. Name-only stays
+        # valid for orphan scopes (startup sweep) and show probes.
+        self._handles.check_unit_binding(
+            unit_name,
+            params.get("handle_id"),
+            params.get("generation"),
+            require_for_live=operation is SystemctlOperation.KILL_SCOPE,
+        )
         if operation is SystemctlOperation.SHOW_CONTROL_GROUP:
             cgroup = self._spawner._cgroup_of(unit_name)
             return {"control_group": str(cgroup) if cgroup is not None else None}
@@ -1118,7 +1129,16 @@ class BrokerServer:
         fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
         return fields.get("LoadState"), fields.get("ActiveState")
 
-    def _cgroup_kill(self, unit_name: str) -> dict[str, object]:
+    def _cgroup_kill(self, params: Mapping[str, object]) -> dict[str, object]:
+        unit_name = str(params["unit_name"])
+        # Same generation binding as kill_scope (§5.2): cgroup.kill
+        # by unit name alone must not kill a live handle's scope.
+        self._handles.check_unit_binding(
+            unit_name,
+            params.get("handle_id"),
+            params.get("generation"),
+            require_for_live=True,
+        )
         cgroup = self._spawner._cgroup_of(unit_name)
         if cgroup is not None:
             try:
@@ -1126,9 +1146,15 @@ class BrokerServer:
                 return {"killed": True, "via": "cgroup.kill"}
             except OSError:
                 pass
-        result = self._systemctl(
-            {"operation": "kill_scope", "unit_name": unit_name, "signal": "SIGKILL"}
-        )
+        fallback: dict[str, object] = {
+            "operation": "kill_scope",
+            "unit_name": unit_name,
+            "signal": "SIGKILL",
+        }
+        if "handle_id" in params:
+            fallback["handle_id"] = params["handle_id"]
+            fallback["generation"] = params["generation"]
+        result = self._systemctl(fallback)
         result["via"] = "systemctl"
         return result
 

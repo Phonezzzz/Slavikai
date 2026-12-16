@@ -36,6 +36,14 @@ Validation rules that carry the boundary:
 - STOP is generation-bound: a kill is accepted only for the current
   generation of a handle, a repeated STOP is idempotent, and a stale
   generation is a typed rejection, not a kill of the new incarnation.
+  That binds every kill primitive, not only ``broker.handle_stop``:
+  ``kill_scope``/``broker.cgroup_kill`` naming a unit owned by a live
+  handle must carry that handle's id + current generation; a
+  name-only kill is accepted only for an orphan scope with no live
+  owner (the startup sweep after a broker restart, when no registry
+  survives to name a generation). A supplied binding is always
+  validated, including on the read-only ``show_*`` probes the worker
+  uses to confirm settlement.
 """
 
 from __future__ import annotations
@@ -167,6 +175,20 @@ def _generation(params: Mapping[str, object]) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise _invalid("params.generation must be a positive integer")
     return value
+
+
+def _optional_handle_binding(params: Mapping[str, object]) -> None:
+    """Validate an optional (handle_id, generation) pair: both or neither.
+
+    The pair binds a unit-addressed primitive to the broker handle
+    that owns the unit (§5.2 generation binding). Half a binding is
+    malformed, never a weaker check.
+    """
+    if ("handle_id" in params) != ("generation" in params):
+        raise _invalid("params.handle_id and params.generation must be sent together")
+    if "handle_id" in params:
+        _bounded_id(params.get("handle_id"), "handle_id")
+        _generation(params)
 
 
 def unit_namespace_prefix(namespace: str) -> str:
@@ -317,7 +339,10 @@ def validate_broker_request(
         _optional_id(params, "principal_id")
         _optional_id(params, "run_id")
     elif capability is BrokerCapability.SYSTEMCTL:
-        _check_fields(params, frozenset({"operation", "unit_name", "signal"}))
+        _check_fields(
+            params,
+            frozenset({"operation", "unit_name", "signal", "handle_id", "generation"}),
+        )
         raw_operation = params.get("operation")
         try:
             operation = SystemctlOperation(raw_operation if isinstance(raw_operation, str) else "")
@@ -325,10 +350,11 @@ def validate_broker_request(
             raise _invalid("params.operation must be an allowlisted systemctl operation") from None
         params["operation"] = operation.value
         if operation is SystemctlOperation.LIST_BRIDGE_SCOPES:
-            if "unit_name" in params or "signal" in params:
+            if any(field in params for field in ("unit_name", "signal", "handle_id", "generation")):
                 raise _invalid("list_bridge_scopes takes no unit_name or signal")
         else:
             _check_unit_name(params.get("unit_name"), namespace=unit_namespace)
+            _optional_handle_binding(params)
             if operation is SystemctlOperation.KILL_SCOPE:
                 raw_signal = params.get("signal")
                 try:
@@ -339,8 +365,9 @@ def validate_broker_request(
             elif "signal" in params:
                 raise _invalid("params.signal is only valid for kill_scope")
     elif capability is BrokerCapability.CGROUP_KILL:
-        _check_fields(params, frozenset({"unit_name"}))
+        _check_fields(params, frozenset({"unit_name", "handle_id", "generation"}))
         _check_unit_name(params.get("unit_name"), namespace=unit_namespace)
+        _optional_handle_binding(params)
     elif capability is BrokerCapability.HANDLE_STOP:
         _check_fields(params, frozenset({"handle_id", "generation"}))
         _bounded_id(params.get("handle_id"), "handle_id")
@@ -524,6 +551,68 @@ class BrokerHandleRegistry:
     def lookup(self, handle_id: str) -> BrokerHandle | None:
         with self._lock:
             return self._handles.get(handle_id)
+
+    def check_unit_binding(
+        self,
+        unit_name: str,
+        handle_id: object,
+        generation: object,
+        *,
+        require_for_live: bool,
+    ) -> BrokerHandle | None:
+        """Generation check for a unit-addressed primitive (§5.2).
+
+        A kill (``require_for_live``) of a unit owned by a live handle
+        is accepted only with that handle's id + current generation:
+        addressing the unit by name alone must never kill the current
+        incarnation on a stale binding's behalf. Name-only remains
+        valid for an orphan scope with no live owner — the startup
+        sweep after a broker restart, when the registry that held
+        the generation is gone — and for a scope whose owner already
+        settled (idempotent cleanup). A supplied binding is always
+        validated: unknown handle, a handle owning a different unit,
+        a stale generation, or a settled binding superseded by a new
+        live owner of the same unit are typed rejections.
+        """
+        with self._lock:
+            live_owner = next(
+                (
+                    handle
+                    for handle in self._handles.values()
+                    if handle.unit_name == unit_name and not handle.stopped
+                ),
+                None,
+            )
+            if handle_id is None and generation is None:
+                if require_for_live and live_owner is not None:
+                    raise BrokerError(
+                        "generation_required",
+                        "kill of a live broker handle's unit must name "
+                        "its handle_id and current generation",
+                    )
+                return live_owner
+            handle = self._handles.get(handle_id) if isinstance(handle_id, str) else None
+            if handle is None:
+                raise BrokerError("unknown_handle", f"unknown broker handle: {handle_id!r:.64}")
+            if handle.unit_name != unit_name:
+                raise BrokerError(
+                    "handle_unit_mismatch",
+                    "the named handle does not own the named unit",
+                )
+            if generation != handle.generation:
+                raise BrokerError(
+                    "stale_generation",
+                    "kill names a stale generation; the current "
+                    "incarnation is not killed by an old binding",
+                )
+            if handle.stopped and live_owner is not None and live_owner is not handle:
+                raise BrokerError(
+                    "stale_generation",
+                    "the named binding already settled and a new "
+                    "incarnation owns the unit; it is not killed by "
+                    "the old binding",
+                )
+            return handle
 
     def confirm_stopped(self, handle_id: str) -> None:
         """Mark settlement confirmed: the handle leaves live_handles
