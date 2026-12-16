@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { useEffect, useState } from "react";
 import {
   Search,
@@ -66,6 +67,7 @@ export function HistorySidebar({
   compact = false,
   workspaceActive = false,
 }: HistorySidebarProps) {
+  const { language, t } = useLanguage();
   const [hoveredChat, setHoveredChat] = useState<string | null>(null);
   const [menuChatId, setMenuChatId] = useState<string | null>(null);
   const [folderPickerChatId, setFolderPickerChatId] = useState<string | null>(null);
@@ -89,7 +91,7 @@ export function HistorySidebar({
   const todayChats = chats.filter((c) => c.group === "today");
   const yesterdayChats = chats.filter((c) => c.group === "yesterday");
   const olderChats = chats.filter((c) => c.group === "older");
-  const workspaceButtonLabel = workspaceActive ? "Close Computer" : "Computer";
+  const workspaceButtonLabel = t(workspaceActive ? "Close Computer" : "Computer");
 
   if (compact) {
     return (
@@ -100,16 +102,16 @@ export function HistorySidebar({
         <button
           onClick={onNewChat}
           className="mb-2 flex h-9 w-9 items-center justify-center rounded-lg bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-          title="New Chat"
-          aria-label="New Chat"
+          title={t("New Chat")}
+          aria-label={t("New Chat")}
         >
           <Plus className="h-4 w-4" />
         </button>
         <button
           onClick={onOpenSearch}
           className="mb-2 flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-900"
-          title="Search"
-          aria-label="Search"
+          title={t("Search")}
+          aria-label={t("Search")}
         >
           <Search className="h-4 w-4" />
         </button>
@@ -126,8 +128,8 @@ export function HistorySidebar({
           <button
             onClick={onOpenSettings}
             className="flex h-9 w-9 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-900"
-            title="Settings"
-            aria-label="Settings"
+            title={t("Settings")}
+            aria-label={t("Settings")}
           >
             <Settings className="h-4 w-4" />
           </button>
@@ -139,13 +141,13 @@ export function HistorySidebar({
   const formatDate = (dateStr: string) => {
     try {
       const d = new Date(dateStr);
-      return d.toLocaleString("en-US", {
+      return d.toLocaleString(language === "ru" ? "ru-RU" : "en-US", {
         month: "numeric",
         day: "numeric",
         year: "numeric",
         hour: "numeric",
         minute: "2-digit",
-        hour12: true,
+        hour12: language !== "ru",
       });
     } catch {
       return dateStr;
@@ -235,7 +237,7 @@ export function HistorySidebar({
                   }}
                   className="w-full px-3 py-2 text-left text-[12px] text-zinc-200 hover:bg-zinc-800 transition-colors"
                 >
-                  Rename
+                  {t("Rename")}
                 </button>
                 <button
                   onClick={() => {
@@ -244,7 +246,7 @@ export function HistorySidebar({
                   }}
                   className="w-full px-3 py-2 text-left text-[12px] text-zinc-200 hover:bg-zinc-800 transition-colors"
                 >
-                  Send to folder
+                  {t("Send to folder")}
                 </button>
               </div>
             ) : null}
@@ -261,7 +263,7 @@ export function HistorySidebar({
                   }}
                   className="w-full px-3 py-2 text-left text-[12px] text-zinc-200 hover:bg-zinc-800 transition-colors"
                 >
-                  No folder
+                  {t("No folder")}
                 </button>
                 {hasFolders ? (
                   folders.map((folder) => (
@@ -284,7 +286,7 @@ export function HistorySidebar({
                     }}
                     className="w-full px-3 py-2 text-left text-[12px] text-zinc-400 hover:bg-zinc-800 transition-colors"
                   >
-                    Create folder
+                    {t("Create folder")}
                   </button>
                 )}
               </div>
@@ -318,7 +320,7 @@ export function HistorySidebar({
           className="flex items-center justify-center gap-2 w-full py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-[13px] text-zinc-300 transition-all cursor-pointer"
         >
           <Plus className="w-4 h-4" />
-          New Chat
+          {t("New Chat")}
         </button>
       </div>
 
@@ -329,14 +331,14 @@ export function HistorySidebar({
           className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900 transition-all cursor-pointer"
         >
           <Search className="w-4 h-4" />
-          Search
+          {t("Search")}
         </button>
         <button
           onClick={onOpenWorkspace}
           className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900 transition-all cursor-pointer"
         >
           <LayoutGrid className="w-4 h-4" />
-          Computer
+          {t("Computer")}
         </button>
       </div>
 
@@ -346,13 +348,13 @@ export function HistorySidebar({
           <div className="flex items-center gap-2">
             <FolderClosed className="w-3.5 h-3.5 text-zinc-500" />
             <span className="text-[11px] text-zinc-500 uppercase tracking-wider">
-              Folders
+              {t("Folders")}
             </span>
           </div>
           <button
             onClick={onCreateFolder}
             className="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-900 transition-colors cursor-pointer"
-            title="Create folder"
+            title={t("Create folder")}
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
@@ -370,7 +372,7 @@ export function HistorySidebar({
           </div>
         ) : (
           <p className="px-3 py-2 text-[12px] text-zinc-600 italic">
-            No folders yet
+            {t("No folders yet")}
           </p>
         )}
       </div>
@@ -381,7 +383,7 @@ export function HistorySidebar({
         <div className="flex items-center gap-2 px-4 py-1.5">
           <MessageSquare className="w-3.5 h-3.5 text-zinc-500" />
           <span className="text-[11px] text-zinc-500 uppercase tracking-wider">
-            Chats
+            {t("Chats")}
           </span>
         </div>
       </div>
@@ -390,24 +392,24 @@ export function HistorySidebar({
         {hasChats ? (
           <>
             <ChatGroup
-              label="Today"
+              label={t("Today")}
               icon={<Calendar className="w-3 h-3 text-zinc-500" />}
               items={todayChats}
             />
             <ChatGroup
-              label="Yesterday"
+              label={t("Yesterday")}
               icon={<Clock className="w-3 h-3 text-zinc-500" />}
               items={yesterdayChats}
             />
             <ChatGroup
-              label="Older"
+              label={t("Older")}
               icon={<Clock className="w-3 h-3 text-zinc-500" />}
               items={olderChats}
             />
           </>
         ) : (
           <div className="px-4 py-6 text-[12px] text-zinc-500">
-            No chats yet
+            {t("No chats yet")}
           </div>
         )}
       </div>
@@ -419,11 +421,8 @@ export function HistorySidebar({
           className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900 transition-all cursor-pointer"
         >
           <Settings className="w-4 h-4" />
-          Settings
+          {t("Settings")}
         </button>
-        <p className="text-[11px] text-zinc-600 text-center">
-          SlavikAI v1.0
-        </p>
       </div>
     </div>
   );

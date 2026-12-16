@@ -9,7 +9,7 @@ const setup = (owner = true, value: unknown = snapshot) => {
 };
 const advanced = async () => {
   await screen.findByRole('textbox', { name: 'Custom instructions' });
-  fireEvent.click(screen.getByRole('button', { name: 'Memory and data' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
   fireEvent.click(screen.getByRole('button', { name: 'Advanced memory settings' }));
 };
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
@@ -29,8 +29,8 @@ it('shows runtime context limits only in owner Advanced without edits or writes'
 it('withholds diagnostics from a member even if supplied by a bad response', async () => {
   setup(false);
   render(<Settings isOpen onClose={() => undefined} />);
-  await screen.findByRole('button', { name: 'Memory and data' });
-  fireEvent.click(screen.getByRole('button', { name: 'Memory and data' }));
+  await screen.findByRole('button', { name: 'Memory' });
+  fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
   expect(screen.queryByRole('region', { name: 'Runtime context limits' })).toBeNull();
   expect(screen.queryByText('109')).toBeNull();
 });
@@ -49,8 +49,8 @@ it('discards a late owner response after reopening for a member', async () => {
   const h = render(<Settings isOpen onClose={() => undefined} />);
   h.rerender(<Settings isOpen={false} onClose={() => undefined} />);
   h.rerender(<Settings isOpen onClose={() => undefined} />);
-  await screen.findByRole('button', { name: 'Memory and data' });
-  fireEvent.click(screen.getByRole('button', { name: 'Memory and data' }));
+  await screen.findByRole('button', { name: 'Memory' });
+  fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
   await act(async () => resolve(new Response(JSON.stringify({ settings: { can_manage_installation: true, preferences_subject: 'old-owner', runtime_context_limits_snapshot: snapshot } }))));
   expect(screen.queryByRole('region', { name: 'Runtime context limits' })).toBeNull();
   expect(screen.queryByText('109')).toBeNull();

@@ -63,7 +63,7 @@ describe('Settings access and developer presentation', () => {
     const h = setup(true);
     render(<Settings isOpen onClose={() => undefined} />);
     await screen.findByRole('textbox', { name: 'Custom instructions' });
-    fireEvent.click(screen.getByRole('button', { name: 'Memory and data' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
     expect(screen.getByRole('button', { name: 'Download model' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Local' })).toBeTruthy();
     expect(screen.queryByRole('spinbutton', { name: 'Inbox size' })).toBeNull();

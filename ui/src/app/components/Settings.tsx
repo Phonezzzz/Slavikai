@@ -1,3 +1,4 @@
+import { useLanguage, setLanguage } from '../language';
 import {
   Bot,
   Palette,
@@ -36,7 +37,7 @@ interface SettingsProps {
   onOpenSessionControls?: () => void;
 }
 
-type SettingsTab = 'api' | 'personal' | 'appearance' | 'input' | 'data' | 'access' | 'developer';
+type SettingsTab = 'api' | 'personal' | 'appearance' | 'input' | 'memory' | 'data' | 'access' | 'developer';
 type ApiKeyProvider = 'xai' | 'openrouter' | 'local' | 'inception' | 'openai' | 'deepseek';
 type ModelProvider = string;
 type ApiKeySource = 'env' | 'file' | 'missing';
@@ -200,7 +201,8 @@ const TAB_ITEMS: Array<{ id: SettingsTab; title: string }> = [
   { id: 'personal', title: 'Personalization' },
   { id: 'appearance', title: 'Appearance' },
   { id: 'input', title: 'Message input' },
-  { id: 'data', title: 'Memory and data' },
+  { id: 'memory', title: 'Memory' },
+  { id: 'data', title: 'Chat data' },
   { id: 'access', title: 'Access and environment' },
   { id: 'developer', title: 'Developer' },
 ];
@@ -210,7 +212,8 @@ const TAB_ICONS: Record<SettingsTab, typeof KeyRound> = {
   personal: Bot,
   appearance: Palette,
   input: Keyboard,
-  data: Database,
+  memory: Database,
+  data: Download,
   access: Shield,
   developer: Code2,
 };
@@ -754,8 +757,8 @@ function SectionCard({ title, description, scope, children }: SectionCardProps) 
     <section className="border-t border-zinc-800/70 pt-4 pb-5 first:border-t-0 first:pt-0">
       <div className="mb-3 flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-[13px] font-medium text-zinc-100">{title}</div>
-          <p className="mt-0.5 text-xs text-zinc-500">{description}</p>
+          <div className="text-base font-medium text-zinc-100">{title}</div>
+          <p className="mt-1 text-sm leading-6 text-zinc-400">{description}</p>
         </div>
         {scope ? <ScopeBadge>{scope}</ScopeBadge> : null}
       </div>
@@ -777,7 +780,7 @@ function Row({
     <div className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
       <div className="min-w-0">
         <div className="text-[13px] text-zinc-200">{label}</div>
-        {description ? <div className="mt-0.5 text-xs text-zinc-500">{description}</div> : null}
+        {description ? <div className="mt-1 text-sm leading-6 text-zinc-400">{description}</div> : null}
       </div>
       <div className="shrink-0">{children}</div>
     </div>
@@ -842,6 +845,8 @@ export function Settings({
   onRefreshModels,
   onOpenSessionControls,
 }: SettingsProps) {
+  const { language, t } = useLanguage();
+  const [temporaryLanguage, setTemporaryLanguage] = useState(false);
   const [activeTab, setActiveTab] = useState<SettingsTab>('personal');
   const [developerView, setDeveloperView] = useState(false);
   const [showModelAdvanced, setShowModelAdvanced] = useState(false);
@@ -1732,7 +1737,7 @@ export function Settings({
             className="fixed inset-0 z-50 flex bg-zinc-950"
             role="dialog"
             aria-modal="true"
-            aria-label="Settings"
+            aria-label={t("Settings")}
             onChangeCapture={(event) => {
               if (event.target instanceof Element) {
                 const field = event.target.closest('[data-settings-field]')?.getAttribute('data-settings-field');
@@ -1754,7 +1759,7 @@ export function Settings({
             <div className="mx-auto flex h-full w-full max-w-[1320px] flex-col overflow-hidden bg-zinc-950">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-4 md:px-8">
                 <div className="min-w-0">
-                  <h2 className="text-xl font-semibold text-zinc-100">Settings</h2>
+                  <h2 className="text-xl font-semibold text-zinc-100">{t("Settings")}</h2>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <button
@@ -1764,7 +1769,7 @@ export function Settings({
                     }}
                     className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800"
                   >
-                    Refresh
+                    {t("Refresh")}
                   </button>
                   <button
                     type="button"
@@ -1774,27 +1779,30 @@ export function Settings({
                     disabled={saving || loading || !settingsReady}
                     className="rounded-md border border-zinc-600 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    {saving ? 'Saving...' : 'Save changes'}
+                    {t(saving ? 'Saving...' : 'Save changes')}
                   </button>
                   <button
                     type="button"
                     onClick={onClose}
                     className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800"
                   >
-                    Close
+                    {t("Close")}
                   </button>
                 </div>
               </div>
 
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-                <nav className="flex shrink-0 items-center gap-2 overflow-auto border-b border-white/10 p-3 md:block md:w-64 md:border-r md:border-b-0 md:p-5">
+                <nav className="flex shrink-0 items-center gap-2 overflow-auto border-b border-white/10 p-3 md:block md:w-72 md:border-r md:border-b-0 md:p-5">
                   <div className="flex gap-1 md:flex-col">
                     {TAB_ITEMS.filter((tab) => (canManageInstallation || tab.id !== 'api') && (tab.id !== 'developer' || developerView)).map((tab) => (
                       <button
                         key={tab.id}
                         type="button"
                         aria-current={activeTab === tab.id ? "page" : undefined}
-                        onClick={() => setActiveTab(tab.id)}
+                        onClick={() => {
+                          if (tab.id !== 'data') setReplaceImportConfirmed(false);
+                          setActiveTab(tab.id);
+                        }}
                         className={`flex shrink-0 items-center gap-3 rounded-xl px-3 py-3 text-left text-sm whitespace-nowrap transition-colors md:w-full md:whitespace-normal ${
                           activeTab === tab.id
                             ? 'bg-zinc-800 text-zinc-100'
@@ -1805,7 +1813,7 @@ export function Settings({
                           const Icon = TAB_ICONS[tab.id];
                           return <Icon className="h-4 w-4 shrink-0" />;
                         })()}
-                        {tab.title}
+                        {t(tab.title)}
                       </button>
                     ))}
                   </div>
@@ -1815,34 +1823,34 @@ export function Settings({
                       if (activeTab === 'developer') setActiveTab('personal');
                     }}
                     className="shrink-0 rounded-xl px-3 py-3 text-left text-sm whitespace-nowrap text-zinc-400 hover:bg-zinc-900 md:mt-6 md:w-full"
-                  >Developer view</button>
+                  >{t("Developer view")}</button>
                 </nav>
 
-                <div key={activeTab} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-5 py-6 md:px-10 lg:px-16" data-scrollbar="auto">
+                <div key={activeTab} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-5 py-6 md:px-8 lg:px-14" data-scrollbar="auto">
                   <h3 className="mb-6 text-lg font-semibold text-zinc-100">
-                    {TAB_ITEMS.find(tab => tab.id === activeTab)?.title}
+                    {t(TAB_ITEMS.find(tab => tab.id === activeTab)?.title ?? '')}
                   </h3>
                   {status ? (
                     <div className="mb-4 rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-300">
-                      {status}
+                      {status === 'No changes to save.' || status === 'Settings saved.' ? t(status) : status}
                     </div>
                   ) : null}
                   {loading ? (
-                    <div className="text-sm text-zinc-400">Loading settings...</div>
+                    <div className="text-sm text-zinc-400">{t("Loading settings...")}</div>
                   ) : null}
 
                   {settingsReady && !loading && activeTab === 'access' ? (
                     <>
-                    <SectionCard title="Chat access and environment" description="Permissions belong to the selected chat and its execution environment." scope="Current chat">
-                      <p className="mb-3 text-xs text-zinc-400">Use the existing chat controls to inspect tools, policy and model qualification. Opening this screen does not grant access or approve a task.</p>
-                      <p className="mb-3 text-xs text-zinc-400">Task approvals stay with the action in the chat. Desktop is an explicit host environment with its own policy and approvals.</p>
+                    <SectionCard title={t("Chat access and environment")} description={t("Permissions belong to the selected chat and its execution environment.")} scope={t("Current chat")}>
+                      <p className="mb-3 text-xs text-zinc-400">{t("Use the existing chat controls to inspect tools, policy and model qualification. Opening this screen does not grant access or approve a task.")}</p>
+                      <p className="mb-3 text-xs text-zinc-400">{t("Task approvals stay with the action in the chat. Desktop is an explicit host environment with its own policy and approvals.")}</p>
                       <button type="button" disabled={!onOpenSessionControls}
                         onClick={() => { onClose(); onOpenSessionControls?.(); }}
                         className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200 disabled:opacity-40"
-                      >Open chat controls</button>
-                      {!onOpenSessionControls ? <p className="mt-2 text-xs text-zinc-500">Choose a chat first to use its controls.</p> : null}
+                      >{t("Open chat controls")}</button>
+                      {!onOpenSessionControls ? <p className="mt-2 text-xs text-zinc-500">{t("Choose a chat first to use its controls.")}</p> : null}
                     </SectionCard>
-                    {canManageInstallation ? <SectionCard title="Saved Desktop rules" description="Inspect your saved Desktop policy without changing access." scope="Your saved rules">
+                    {canManageInstallation ? <SectionCard title={t("Saved Desktop rules")} description={t("Inspect your saved Desktop policy without changing access.")} scope={t("Your saved rules")}>
                       <button type="button" aria-expanded={showDesktopRules} onClick={() => setShowDesktopRules(value => !value)}
                         className="rounded-lg border border-zinc-700 px-3 py-2 text-sm text-zinc-300"
                       >{showDesktopRules ? 'Hide saved Desktop rules' : 'Show saved Desktop rules'}</button>
@@ -1860,7 +1868,7 @@ export function Settings({
                       {canManageInstallation ? <ShellNumericDefaultsView snapshot={shellNumericDefaultsSnapshot} /> : null}
                       {canManageInstallation ? <SpeechToolDefaultsView snapshot={speechToolDefaultsSnapshot} /> : null}
                       {canManageInstallation ? (
-                        <SectionCard title="Operational memory settings" description="Owner-only installation configuration. Save changes to apply an edited value." scope="Installation">
+                        <SectionCard title="Operational memory settings" description="Owner-only installation configuration. Save changes to apply an edited value." scope={t("Installation")}>
                           <Row
                             label="Write rate limit"
                             description="Maximum memory writes allowed per minute."
@@ -1901,9 +1909,9 @@ export function Settings({
                         </SectionCard>
                       ) : null}
                       <SectionCard
-                        title="Connection checks"
+                        title={t("Connection checks")}
                         description="Connection status for providers and audio backends."
-                        scope="Read only"
+                        scope={t("Read only")}
                       >
                         <div className="flex items-center justify-between gap-3">
                           <div className="text-xs text-zinc-500">
@@ -1924,9 +1932,9 @@ export function Settings({
                         </div>
                       </SectionCard>
                       <SectionCard
-                        title="Provider connections"
+                        title={t("Provider connections")}
                         description="Manage credentials and inspect catalog evidence for each connection. Key and catalog checks do not verify inference or tool support."
-                        scope="Global"
+                        scope={t("Global")}
                       >
                         <p className="mb-3 text-xs text-zinc-500">
                           Saved keys stay masked and are never returned by the API. Environment
@@ -2028,9 +2036,9 @@ export function Settings({
                       </SectionCard>
 
                       <SectionCard
-                        title="Add provider"
+                        title={t("Add provider")}
                         description="Connect an OpenAI-compatible endpoint. Saving it does not switch the active model."
-                        scope="Global"
+                        scope={t("Global")}
                       >
                         <div className="grid gap-3">
                           <input
@@ -2094,9 +2102,9 @@ export function Settings({
                       </SectionCard>
 
                       <SectionCard
-                        title="Default chat model"
+                        title={t("Default chat model")}
                         description="Choose the provider and model used by every new chat. DeepSeek is the recommended beta starting point."
-                        scope="Global"
+                        scope={t("Global")}
                       >
                         <div className="grid gap-3 md:grid-cols-[minmax(0,0.7fr)_minmax(0,1.3fr)_auto]">
                           <label>
@@ -2158,8 +2166,8 @@ export function Settings({
                   {settingsReady && !loading && activeTab === 'personal' ? (
                     <div>
                       <SectionCard
-                        title="Response style"
-                        description="Applies to your next browser chat request. Existing runs keep their original preferences."
+                        title={t("Response style")}
+                        description={t("Applies to your next browser chat request. Existing runs keep their original preferences.")}
                       >
                         <div>
                           {RESPONSE_STYLE_OPTIONS.map((option) => (
@@ -2188,10 +2196,10 @@ export function Settings({
                                     tone === option.value ? 'text-zinc-100' : 'text-zinc-300'
                                   }`}
                                 >
-                                  {option.label}
+                                  {t(option.label)}
                                 </span>
                                 <span className="block text-xs text-zinc-500">
-                                  {option.description}
+                                  {t(option.description)}
                                 </span>
                               </span>
                             </button>
@@ -2200,22 +2208,22 @@ export function Settings({
                       </SectionCard>
 
                       <SectionCard
-                        title="Your instructions"
-                        description="Private instructions for your next browser chat request. System policy and approvals still apply."
+                        title={t("Your instructions")}
+                        description={t("Private instructions for your next browser chat request. System policy and approvals still apply.")}
                       >
                         <div className="mt-4 space-y-3">
                           <div className="rounded-xl border border-amber-500/30 bg-amber-950/10 px-4 py-3 text-xs text-amber-100/90">
-                            These instructions apply to your browser chats, below system policy. They do not grant tool permissions or replace task approvals.
+                            {t("These instructions apply to your browser chats, below system policy. They do not grant tool permissions or replace task approvals.")}
                           </div>
                           <label className="block">
-                            <span className="mb-2 block text-sm font-medium text-zinc-300">Custom instructions</span>
+                            <span className="mb-2 block text-sm font-medium text-zinc-300">{t("Custom instructions")}</span>
                             <textarea
                               data-settings-field="systemPrompt"
                               value={systemPrompt}
                               onChange={(event) => setSystemPrompt(event.target.value)}
                               rows={8}
                               className="w-full resize-none rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none"
-                              placeholder="Save your private instructions..."
+                              placeholder={t("Save your private instructions...")}
                             />
                           </label>
                         </div>
@@ -2225,9 +2233,21 @@ export function Settings({
 
                   {settingsReady && !loading && activeTab === 'appearance' ? (
                     <div>
+                      <SectionCard title={t('Language')} description={t('Applies immediately in this browser.')}>
+                        <select
+                          aria-label={t('Language')}
+                          value={language}
+                          className="rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm text-zinc-100"
+                          onChange={event => setTemporaryLanguage(!setLanguage(event.target.value === 'ru' ? 'ru' : 'en'))}
+                        >
+                          <option lang="en" value="en">English</option>
+                          <option lang="ru" value="ru">Русский</option>
+                        </select>
+                        {temporaryLanguage ? <p role="status">{t('Language changed for this tab only.')}</p> : null}
+                      </SectionCard>
                       <SectionCard
-                        title="Theme"
-                        description="Choose the app background style."
+                        title={t("Theme")}
+                        description={t("Choose the app background style.")}
                       >
                         <div className="inline-flex rounded-md border border-zinc-700 bg-zinc-900 p-0.5">
                           {APPEARANCE_THEME_OPTIONS.map((option) => (
@@ -2243,15 +2263,15 @@ export function Settings({
                                   : 'text-zinc-400 hover:text-zinc-200'
                               }`}
                             >
-                              {option.label}
+                              {t(option.label)}
                             </button>
                           ))}
                         </div>
                         <p className="mt-2 text-xs text-zinc-500">
                           {
-                            APPEARANCE_THEME_OPTIONS.find(
+                            t(APPEARANCE_THEME_OPTIONS.find(
                               (option) => option.value === appearanceTheme,
-                            )?.description
+                            )?.description ?? '')
                           }
                         </p>
                       </SectionCard>
@@ -2261,13 +2281,13 @@ export function Settings({
                   {settingsReady && !loading && activeTab === 'input' ? (
                     <div>
                       <SectionCard
-                        title="Long paste handling"
-                        description="Decide when large pasted text should become a file attachment in the message composer."
+                        title={t("Long paste handling")}
+                        description={t("Decide when large pasted text should become a file attachment in the message composer.")}
                       >
-                        <Row label="Convert long paste to file" description="Applies to the message composer before sending.">
+                        <Row label={t("Convert long paste to file")} description={t("Applies to the message composer before sending.")}>
                           <ToggleSwitch
                             checked={longPasteToFileEnabled}
-                            label="Convert long paste to file"
+                            label={t("Convert long paste to file")}
                             onToggle={() => {
                               dirtyFields.current.add('longPasteToFileEnabled');
                               setLongPasteToFileEnabled((current) => !current);
@@ -2280,12 +2300,12 @@ export function Settings({
                           onClick={() => setShowInputAdvanced((current) => !current)}
                           className="mt-3 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-300 transition-colors hover:bg-zinc-900"
                         >
-                          Advanced input settings
+                          {t("Advanced input settings")}
                         </button>
                         {showInputAdvanced ? (
                           <div className="border-t border-zinc-800/60 pt-3">
                             <div className="mb-2 text-[13px] text-zinc-200">
-                              Treat pasted text as a file when longer than
+                              {t("Treat pasted text as a file when longer than")}
                             </div>
                             <div className="flex items-center gap-2">
                               <div className="flex flex-wrap gap-1">
@@ -2310,7 +2330,7 @@ export function Settings({
                                 type="number"
                                 min={1000}
                                 max={80000}
-                                aria-label="Long paste threshold (characters)"
+                                aria-label={t("Long paste threshold (characters)")}
                                 data-settings-field="longPasteThresholdChars"
                                 value={longPasteThresholdChars}
                                 onChange={(event) => {
@@ -2330,42 +2350,41 @@ export function Settings({
                     </div>
                   ) : null}
 
-                  {settingsReady && !loading && activeTab === 'data' ? (
-                    <SectionCard title="Memory and privacy" description="Installation processing settings and your chat data have separate scopes." scope="Read only">
-                      <p className="mb-2 text-xs text-zinc-400">Memory writes require a preview and a separate explicit confirmation in the chat.</p>
+                  {settingsReady && !loading && activeTab === 'memory' ? (
+                    <SectionCard title={t("Memory and privacy")} description={t("Installation processing settings and your chat data have separate scopes.")} scope={t("Read only")}>
+                      <p className="mb-2 text-xs text-zinc-400">{t("Memory writes require a preview and a separate explicit confirmation in the chat.")}</p>
                       {memorySettingsProvided ? (
                         <div className="space-y-2 text-xs text-zinc-400">
-                          <div>{embeddingsProvider === 'local' ? 'Local embeddings' : 'Remote embeddings: OpenAI'}</div>
+                          <div>{t(embeddingsProvider === 'local' ? 'Local embeddings' : 'Remote embeddings: OpenAI')}</div>
                           <div>{embeddingsProvider === 'local'
-                            ? 'Processes embeddings locally using downloaded model files. Chat remains available without semantic search.'
-                            : 'Sends text for indexing and search queries to OpenAI.'}</div>
-                          <div>{memoryInboxTtlDays} days applies only to inbox entries, not chat history, confirmed Memory, or vectors.</div>
-                          {canManageInstallation ? <div>Selections below take effect after saving.</div>
-                            : <div>The owner manages installation settings. You can export and import your own chats below.</div>}
+                            ? t('Processes embeddings locally using downloaded model files. Chat remains available without semantic search.')
+                            : t('Sends text for indexing and search queries to OpenAI.')}</div>
+                          <div>{language === 'ru' ? <>Срок хранения входящих записей в днях — {memoryInboxTtlDays}. История чатов и сохранённая память этим сроком не ограничены.</> : <>{memoryInboxTtlDays} days applies only to inbox entries, not chat history, confirmed Memory, or vectors.</>}</div>
+                          {canManageInstallation ? <div>{t("Selections below take effect after saving.")}</div>
+                            : <div>{t("The owner manages installation settings. Use Chat data to export or import your chats.")}</div>}
                         </div>
-                      ) : <p className="text-xs text-zinc-400">Memory processing settings are unavailable.</p>}
+                      ) : <p className="text-xs text-zinc-400">{t("Memory processing settings are unavailable.")}</p>}
                     </SectionCard>
                   ) : null}
 
-                  {settingsReady && !loading && activeTab === 'data' && preferencesSubject.current ? (
+                  {settingsReady && !loading && activeTab === 'memory' && preferencesSubject.current ? (
                     <MemoryItems key={preferencesSubject.current} subject={preferencesSubject.current} pendingWrites={pendingMemoryWrites.current} />
                   ) : null}
 
-                  {canManageInstallation && settingsReady && !loading && activeTab === 'data' ? (
+                  {canManageInstallation && settingsReady && !loading && activeTab === 'memory' ? (
                     <div>
                       <SectionCard
-                        title="Memory behavior"
-                        description="Memory writes require a separate preview and explicit confirmation."
-                        scope="Global"
+                        title={t("Memory behavior")}
+                        description={t("Memory writes require a separate preview and explicit confirmation.")}
+                        scope={t("Global")}
                       >
                         <p className="mb-3 text-xs text-zinc-500">
-                          Slavik previews each requested Memory change. Nothing is saved until
-                          you confirm or edit it.
+                          {language === 'ru' ? 'Сначала проверьте предложенную запись. Её можно изменить до подтверждения.' : 'Slavik previews each requested Memory change. Nothing is saved until you confirm or edit it.'}
                         </p>
 
                         <Row
-                          label="Inbox retention window"
-                          description="Applies only to inbox entries, not chat history, confirmed Memory, or vectors."
+                          label={t("Inbox retention window")}
+                          description={t("Applies only to inbox entries, not chat history, confirmed Memory, or vectors.")}
                         >
                           <input
                             type="number"
@@ -2384,7 +2403,7 @@ export function Settings({
 
                       </SectionCard>
 
-                      <SectionCard title="Semantic search processing" description="Choose local processing or explicitly opt in to remote embeddings." scope="Installation">
+                      <SectionCard title={t("Semantic search processing")} description={t("Choose local processing or explicitly opt in to remote embeddings.")} scope={t("Installation")}>
                         <div className="inline-flex rounded-md border border-zinc-700 bg-zinc-900 p-0.5">
                           {(['local', 'openai'] as EmbeddingsProvider[]).map((provider) => (
                             <button
@@ -2399,30 +2418,30 @@ export function Settings({
                                   : 'text-zinc-400 hover:text-zinc-200'
                               }`}
                             >
-                              {provider === 'local' ? 'Local' : 'OpenAI'}
+                              {provider === 'local' ? (language === 'ru' ? 'На сервере' : 'Local') : 'OpenAI'}
                             </button>
                           ))}
                         </div>
                         <p className="mt-2 text-xs text-zinc-500">
                           {embeddingsProvider === 'local'
-                            ? 'Processes embeddings locally using downloaded model files. Without the package or files, semantic search is unavailable; chat remains available. Download is explicit.'
-                            : 'Sends text for indexing and search queries to OpenAI. Select and save this provider to enable remote embeddings using your configured OpenAI key.'}
+                            ? t("Processes embeddings locally using downloaded model files. Without the package or files, semantic search is unavailable; chat remains available. Download is explicit.")
+                            : t("Sends text for indexing and search queries to OpenAI. Select and save this provider to enable remote embeddings using your configured OpenAI key.")}
                         </p>
 
                       </SectionCard>
 
                       {embeddingsProvider === 'local' ? (
-                        <SectionCard title="Local model availability" description="Availability checks and explicit download remain separate from model configuration." scope="Installation">
+                        <SectionCard title={t("Local model availability")} description={t("Availability checks and explicit download remain separate from model configuration.")} scope={t("Installation")}>
                           <Row
-                            label="Model files"
+                            label={t("Model files")}
                             description={
                               embeddingRuntimeError ||
                                 (embeddingRuntime.state === 'package_missing'
-                                  ? 'Local embeddings library is missing. On the SlavikAI server, run make install-beta, restart the server, then recheck. Automatic installation is unavailable.'
+                                  ? t("Local embeddings library is missing. On the SlavikAI server, run make install-beta, restart the server, then recheck. Automatic installation is unavailable.")
                                   : embeddingRuntime.error) ||
                                 (embeddingRuntime.state === 'ready'
                                   ? `${embeddingRuntime.model} is available locally.`
-                                  : 'Save the model name first, then download it once.')
+                                  : t("Save the model name first, then download it once."))
                             }
                           >
                             <StatusBadge
@@ -2458,10 +2477,10 @@ export function Settings({
                             >
                               <Download className="h-3.5 w-3.5" />
                               {embeddingRuntime.state === 'downloading'
-                                ? 'Downloading...'
+                                ? t("Downloading...")
                                 : embeddingRuntime.state === 'ready'
-                                  ? 'Check again'
-                                  : 'Download model'}
+                                  ? t("Check again")
+                                  : t("Download model")}
                             </button> : null}
                           </Row>
                         </SectionCard>
@@ -2469,14 +2488,14 @@ export function Settings({
                       <button type="button" aria-expanded={showMemoryAdvanced}
                         onClick={() => setShowMemoryAdvanced((current) => !current)}
                         className="mb-4 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-300 hover:bg-zinc-900"
-                      >Advanced memory settings</button>
+                      >{t("Advanced memory settings")}</button>
                       {showMemoryAdvanced ? (
-                        <SectionCard title="Advanced memory settings" description="Inbox capacity and the indexing model. Changing these values does not rebuild the index automatically." scope="Advanced">
-                          <Row label="Inbox size" description="Maximum items kept in the inbox.">
+                        <SectionCard title={t("Advanced memory settings")} description={t("Inbox capacity and the indexing model. Changing these values does not rebuild the index automatically.")} scope={t("Advanced")}>
+                          <Row label={t("Inbox size")} description={t("Maximum items kept in the inbox.")}>
                             <input
                               type="number"
                               min={1}
-                              aria-label="Inbox size"
+                              aria-label={t("Inbox size")}
                               data-settings-field="memoryInboxMaxItems"
                               value={memoryInboxMaxItems}
                               onChange={(event) => {
@@ -2489,10 +2508,10 @@ export function Settings({
                             />
                           </Row>
                           {embeddingsProvider === 'local' ? (
-                            <Row label="Local embedding model">
+                            <Row label={t("Local embedding model")}>
                               <input
                                 type="text"
-                                aria-label="Local embedding model"
+                                aria-label={t("Local embedding model")}
                                 data-settings-field="embeddingsLocalModel"
                                 value={embeddingsLocalModel}
                                 onChange={(event) => setEmbeddingsLocalModel(event.target.value)}
@@ -2500,10 +2519,10 @@ export function Settings({
                               />
                             </Row>
                           ) : (
-                            <Row label="OpenAI embedding model">
+                            <Row label={t("OpenAI embedding model")}>
                             <input
                               type="text"
-                              aria-label="OpenAI embedding model"
+                              aria-label={t("OpenAI embedding model")}
                               data-settings-field="embeddingsOpenaiModel"
                               value={embeddingsOpenaiModel}
                               onChange={(event) => setEmbeddingsOpenaiModel(event.target.value)}
@@ -2521,12 +2540,12 @@ export function Settings({
                   {settingsReady && !loading && activeTab === 'data' ? (
                     <div>
                       <SectionCard
-                        title="Export chats"
-                        description="Download your chats and saved session data as JSON."
+                        title={t("Export chats")}
+                        description={t("Download your chats and saved session data as JSON.")}
                       >
                         <div className="flex items-center justify-between gap-4">
                           <div className="text-xs text-zinc-500">
-                            Export includes your chats and saved session data, not confirmed Memory or the semantic index. Exported conversations may contain private information.
+                            {t("Export includes your chats and saved session data, not confirmed Memory or the semantic index. Exported conversations may contain private information.")}
                           </div>
                           <button
                             type="button"
@@ -2537,18 +2556,18 @@ export function Settings({
                             className="inline-flex shrink-0 items-center gap-2 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
                           >
                             <Download className="h-4 w-4" />
-                            {exportingChats ? 'Exporting...' : 'Export chats'}
+                            {exportingChats ? t("Exporting...") : t('Export chats')}
                           </button>
                         </div>
                       </SectionCard>
 
                       <SectionCard
-                        title="Import chats"
-                        description="Import a chats JSON file into your account. Merge updates matching chat IDs; Replace first removes your existing chats."
+                        title={t("Import chats")}
+                        description={t("Import a chats JSON file into your account. Merge updates matching chat IDs; Replace first removes your existing chats.")}
                       >
                         <input
                           ref={fileInputRef}
-                          aria-label="Chat import file"
+                          aria-label={t("Chat import file")}
                           type="file"
                           accept="application/json,.json"
                           onChange={(event) => {
@@ -2564,10 +2583,10 @@ export function Settings({
                             className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm text-zinc-100 transition-colors hover:bg-zinc-800"
                           >
                             <Upload className="h-4 w-4" />
-                            Choose file
+                            {t("Choose file")}
                           </button>
                           <label className="flex items-center gap-2 text-sm text-zinc-300">
-                            <span>Mode</span>
+                            <span>{t("Mode")}</span>
                             <select
                               value={importMode}
                               disabled={importingChats}
@@ -2577,8 +2596,8 @@ export function Settings({
                               }}
                               className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-zinc-500 focus:outline-none"
                             >
-                              <option value="merge">Merge</option>
-                              <option value="replace">Replace</option>
+                              <option value="merge">{t("Merge")}</option>
+                              <option value="replace">{t("Replace")}</option>
                             </select>
                           </label>
                           <button
@@ -2589,7 +2608,7 @@ export function Settings({
                             disabled={!importPayloadText || importingChats || (importMode === 'replace' && !replaceImportConfirmed)}
                             className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm text-zinc-100 transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
                           >
-                            {importingChats ? 'Importing...' : 'Import chats'}
+                            {importingChats ? t("Importing...") : t('Import chats')}
                           </button>
                         </div>
 
@@ -2597,7 +2616,7 @@ export function Settings({
                           <label className="mt-3 flex items-start gap-2 text-xs text-amber-200">
                             <input type="checkbox" checked={replaceImportConfirmed} disabled={!importPayloadText || importingChats}
                               onChange={(event) => setReplaceImportConfirmed(event.target.checked)} />
-                            I understand that Replace removes my existing chats before importing this file. Export a backup first if needed.
+                            {t("I understand that Replace removes my existing chats before importing this file. Export a backup first if needed.")}
                           </label>
                         ) : null}
                         <p className="mt-3 text-xs text-zinc-500">Importing history does not guarantee that interrupted execution can resume. Confirmed Memory and semantic indexes are not imported.</p>
@@ -2617,9 +2636,9 @@ export function Settings({
                   {canManageInstallation && settingsReady && !loading && activeTab === 'api' ? (
                     <div>
                       <SectionCard
-                        title="Speech backend"
+                        title={t("Speech backend")}
                         description="Status for the text-to-speech backend configured from environment variables."
-                        scope="Read only"
+                        scope={t("Read only")}
                       >
                         <div>
                           <div className="flex items-center justify-between">

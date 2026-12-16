@@ -16,7 +16,7 @@ const setup = (post: (init: RequestInit) => Promise<Response>, etag: string | nu
 };
 const editMemory = async () => {
   await screen.findByRole('textbox', { name: 'Custom instructions' });
-  fireEvent.click(screen.getByRole('button', { name: 'Memory and data' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
   fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '31' } });
 };
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });

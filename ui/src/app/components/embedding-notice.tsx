@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { useEffect, useRef, useState } from 'react';
 
 import { extractErrorMessage } from '../session-payload';
@@ -31,6 +32,7 @@ function parseSnapshot(payload: unknown): Snapshot {
 }
 
 export function EmbeddingNotice() {
+  const { t, language } = useLanguage();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
@@ -106,32 +108,43 @@ export function EmbeddingNotice() {
     || (snapshot && (snapshot.provider !== 'local' || (snapshot.state === 'ready' && snapshot.runtimeReady)))) return null;
 
   return (
-    <aside aria-label="Semantic search availability" className="shrink-0 border-b border-zinc-700 bg-zinc-900 px-4 py-3 text-sm text-zinc-200">
-      <p role="status">
-        {error ? `Unable to check or restore semantic search: ${error}`
-          : snapshot?.state === 'package_missing' ? 'Semantic search is unavailable: the server is missing the local embeddings library.'
-            : snapshot?.state === 'missing' ? `Semantic search is unavailable: model files for ${snapshot.model} are missing.`
-              : snapshot?.state === 'downloading' ? 'Semantic search model files are downloading.'
-                : snapshot?.state === 'ready' ? 'Model files are available, but local semantic search has not been activated in this server process.'
-                : 'The local semantic search model could not be loaded.'}
-        {' '}Chat remains available.
-      </p>
-      {snapshot?.state === 'package_missing' ? (
-        <p className="mt-1 text-xs text-zinc-400">The server administrator can install the local embeddings dependencies with <code>make install-beta</code> in the SlavikAI server checkout, then restart the server and recheck. Automatic installation is unavailable.</p>
-      ) : null}
+    <aside aria-label={t("Semantic search availability")} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1 text-xs text-zinc-400">
+      {snapshot?.state === 'package_missing' && !error ? (
+        <div className="flex flex-wrap items-baseline gap-2">
+          <span role="status">{t('Semantic search is off. Chat remains available.')}</span>
+          <details>
+            <summary className="cursor-pointer text-zinc-200">{t('Why?')}</summary>
+            <p className="max-w-prose py-2 leading-5">
+              {language === 'ru' ? 'На сервере нет библиотеки поиска.' : 'The local embeddings library is missing.'}{' '}
+              {t('The server administrator can install the local embeddings dependencies with')}{' '}
+              <code>make install-beta</code>{' '}
+              {t('in the SlavikAI server checkout, then restart the server and recheck. Automatic installation is unavailable.')}
+            </p>
+          </details>
+        </div>
+      ) : (
+        <p role="status">
+          {error ? (language === 'ru' ? 'Не удалось настроить поиск' : 'Unable to check or restore semantic search') + ': ' + error
+            : snapshot?.state === 'missing' ? (language === 'ru' ? 'Нет файлов модели поиска ' : 'Missing search model files for ') + snapshot.model + '.'
+            : snapshot?.state === 'downloading' ? t('Semantic search model files are downloading.')
+            : snapshot?.state === 'ready' ? t('Model files are available, but local semantic search has not been activated in this server process.')
+            : t('The local semantic search model could not be loaded.')}
+          {' '}{t('Chat remains available.')}
+        </p>
+      )}
       {snapshot && ['missing', 'ready', 'error'].includes(snapshot.state) && !snapshot.canDownload && !snapshot.canActivate ? (
-        <p className="mt-1 text-xs text-zinc-400">Ask the owner to set up the model on the SlavikAI server.</p>
+        <p className="mt-1 text-xs text-zinc-400">{t("Ask the owner to set up the model on the SlavikAI server.")}</p>
       ) : null}
-      <div className="mt-2 flex gap-3">
+      <div className="flex flex-wrap items-center gap-2">
         {snapshot && ((snapshot.canDownload && ['missing', 'error'].includes(snapshot.state))
           || (snapshot.state === 'ready' && snapshot.canActivate)) ? (
           <button type="button" className="rounded-md bg-zinc-100 px-3 py-1.5 text-zinc-950 hover:bg-white disabled:opacity-40" disabled={busy} onClick={() => { void download(); }}>
-            {busy ? 'Starting model setup…' : snapshot.state === 'ready'
-              ? 'Activate local model' : snapshot.state === 'error' ? 'Retry model setup' : 'Download model to server'}
+            {busy ? t("Starting model setup…") : snapshot.state === 'ready'
+              ? t("Activate local model") : snapshot.state === 'error' ? t("Retry model setup") : t("Download model to server")}
           </button>
         ) : null}
-        <button type="button" className="rounded-md border border-zinc-600 px-3 py-1.5 hover:bg-zinc-800 disabled:opacity-40" disabled={busy} onClick={() => setRevision((value) => value + 1)}>Recheck semantic search</button>
-        <button type="button" className="px-2 py-1.5 text-zinc-400 hover:text-zinc-200" onClick={() => setDismissed(true)}>Dismiss notice</button>
+        <button type="button" className="rounded-lg px-2 py-1.5 hover:bg-zinc-800 disabled:opacity-40" disabled={busy} onClick={() => setRevision((value) => value + 1)}>{t("Recheck semantic search")}</button>
+        <button type="button" className="px-2 py-1.5 text-zinc-400 hover:text-zinc-200" onClick={() => setDismissed(true)}>{t("Dismiss notice")}</button>
       </div>
     </aside>
   );

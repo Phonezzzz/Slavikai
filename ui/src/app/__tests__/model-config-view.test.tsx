@@ -42,7 +42,7 @@ it.each([null, { state: 'unavailable' }, { ...config, basis: 'active_chat' }])('
 it('never renders owner diagnostics to a member', async () => {
   setup(false);
   render(<Settings isOpen onClose={() => undefined} />);
-  await screen.findByRole('button', { name: 'Memory and data' });
+  await screen.findByRole('button', { name: 'Memory' });
   expect(screen.queryByRole('button', { name: 'Models and connections' })).toBeNull();
   expect(screen.queryByText('0.23')).toBeNull();
 });
@@ -58,7 +58,7 @@ it('keeps saved identity separate from an unsaved provider selection', async () 
 it('does not send the read-only snapshot when saving another Memory setting', async () => {
   const mock = setup();
   render(<Settings isOpen onClose={() => undefined} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory and data' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Advanced memory settings' }));
   fireEvent.change(screen.getByRole('spinbutton', { name: 'Inbox size' }), { target: { value: '321' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));

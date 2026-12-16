@@ -16,7 +16,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 it('shows all configured values read-only in owner Advanced without dirtying or saving them', async () => {
   const { fetchMock } = setup();
   render(<Settings isOpen onClose={() => undefined} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory and data' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
   expect(screen.queryByRole('region', { name: 'Configured context budget' })).toBeNull();
   fireEvent.click(await screen.findByRole('button', { name: 'Advanced memory settings' }));
   const region = await screen.findByRole('region', { name: 'Configured context budget' });
@@ -33,14 +33,14 @@ it('shows all configured values read-only in owner Advanced without dirtying or 
 it('does not render owner diagnostics for a member even if a malformed server snapshot includes them', async () => {
   setup(false);
   render(<Settings isOpen onClose={() => undefined} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory and data' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
   expect(screen.queryByRole('button', { name: 'Advanced memory settings' })).toBeNull();
   expect(screen.queryByText('7000')).toBeNull();
 });
 it.each([null, { values: { total_chars: 7000 }, basis: 'server_configuration_at_refresh' }, { values, basis: 'effective_running_agent' }])('does not invent defaults for missing or untrusted metadata', async diagnostic => {
   setup(true, diagnostic);
   render(<Settings isOpen onClose={() => undefined} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory and data' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Advanced memory settings' }));
   await screen.findByText('Configured context budget is unavailable.');
   expect(screen.queryByText('12000')).toBeNull();
@@ -48,7 +48,7 @@ it.each([null, { values: { total_chars: 7000 }, basis: 'server_configuration_at_
 it('omits diagnostics when saving an unrelated Memory setting', async () => {
   const { fetchMock } = setup();
   render(<Settings isOpen onClose={() => undefined} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory and data' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Advanced memory settings' }));
   fireEvent.change(screen.getByRole('spinbutton', { name: 'Inbox size' }), { target: { value: '321' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
@@ -67,7 +67,7 @@ it('discards a stale owner snapshot after closing and reopening for a member', a
   const h = render(<Settings isOpen onClose={() => undefined} />);
   h.rerender(<Settings isOpen={false} onClose={() => undefined} />);
   h.rerender(<Settings isOpen onClose={() => undefined} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory and data' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
   await act(async () => resolve(new Response(JSON.stringify({ settings: { can_manage_installation: true, preferences_subject: 'old-owner', context_budget_snapshot: { values, source: 'old-owner', basis: 'server_configuration_at_refresh' } } }))));
   expect(screen.queryByRole('button', { name: 'Advanced memory settings' })).toBeNull();
   expect(screen.queryByText('7000')).toBeNull();

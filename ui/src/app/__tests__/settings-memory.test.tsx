@@ -23,7 +23,7 @@ const setup = (api: (url: string, init?: RequestInit) => Promise<Response>) => {
   return fetchMock;
 };
 const open = async () => {
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory and data' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
   return screen.findByRole('region', { name: 'Your Memory' });
 };
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); settings.preferences_subject = 'member'; });
@@ -38,7 +38,7 @@ it('reads own Memory only when its tab is open, pages, previews and explicitly c
     throw new Error(url);
   });
   render(<Settings isOpen onClose={() => undefined} />);
-  await screen.findByRole('button', { name: 'Memory and data' });
+  await screen.findByRole('button', { name: 'Memory' });
   expect(fetchMock.mock.calls.some(([url]) => url.includes('/memory/'))).toBe(false);
   const region = await open();
   await within(region).findByText(/one full value/);

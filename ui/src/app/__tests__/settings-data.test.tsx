@@ -24,7 +24,7 @@ const input = (container: HTMLElement) => {
   return result;
 };
 const openData = async () => {
-  fireEvent.click(await screen.findByRole('button', { name: /^(Data|Memory and data)$/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Chat data' }));
   await screen.findByRole('button', { name: 'Choose file' });
 };
 const setup = (extra?: (url: string, init?: RequestInit) => Promise<Response>, value = snapshot()) => {
@@ -43,11 +43,14 @@ describe('Memory and data settings', () => {
   it('shows actual remote processing and inbox retention to a member without installation controls', async () => {
     const fetchMock = setup();
     render(<Settings isOpen onClose={() => undefined} />);
-    await openData();
+    fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
+    await screen.findByText('Memory and privacy');
     expect(screen.getByText('Remote embeddings: OpenAI')).toBeTruthy();
     expect(screen.getByText(/41 days.*inbox entries/)).toBeTruthy();
     expect(screen.getByText(/Sends text for indexing and search queries to OpenAI/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Local' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Export chats' })).toBeNull();
+    await openData();
     expect(screen.getByRole('button', { name: 'Export chats' })).toBeTruthy();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
   });
@@ -55,7 +58,8 @@ describe('Memory and data settings', () => {
   it('does not claim local processing when the server omitted memory settings', async () => {
     setup(undefined, snapshot(false, null));
     render(<Settings isOpen onClose={() => undefined} />);
-    await openData();
+    fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
+    await screen.findByText('Memory and privacy');
     expect(screen.getByText('Memory processing settings are unavailable.')).toBeTruthy();
     expect(screen.queryByText('Local embeddings')).toBeNull();
   });
@@ -76,6 +80,10 @@ describe('Memory and data settings', () => {
     fireEvent.click(screen.getByRole('checkbox'));
     fireEvent.change(screen.getByRole('combobox', { name: 'Mode' }), { target: { value: 'merge' } });
     fireEvent.change(screen.getByRole('combobox', { name: 'Mode' }), { target: { value: 'replace' } });
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Personalization' }));
+    await openData();
     expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
     fireEvent.click(screen.getByRole('checkbox'));
     const button = screen.getByRole('button', { name: 'Import chats' });

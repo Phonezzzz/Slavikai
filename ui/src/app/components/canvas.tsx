@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import {
   useEffect,
   useMemo,
@@ -308,6 +309,7 @@ export function Canvas({
   const [webSearchNext, setWebSearchNext] = useState(false);
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const { t } = useLanguage();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -818,10 +820,9 @@ export function Canvas({
               alt="SlavikAI"
               className="h-12 w-12 object-contain opacity-50"
             />
-            <div className="text-[15px] text-zinc-300">Start a conversation</div>
+            <div className="text-[15px] text-zinc-300">{t("Start a conversation")}</div>
             <p className="max-w-sm text-[12px] leading-5 text-zinc-500">
-              Ask a question or describe a task. SlavikAI answers here, and the
-              Computer panel shows what a running task is doing.
+              {t('Ask a question or describe a task. SlavikAI answers here, and the Computer panel shows what a running task is doing.')}
             </p>
           </div>
         ) : (
@@ -944,7 +945,7 @@ export function Canvas({
                 onClick={handleUndoPaste}
                 className="rounded border border-zinc-800 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
               >
-                Undo
+                {t("Undo")}
               </button>
             </div>
           ) : null}
@@ -961,8 +962,8 @@ export function Canvas({
                     type="button"
                     onClick={() => handleRemoveComposerAttachment(attachment.id)}
                     className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-300"
-                    title="Remove attachment"
-                    aria-label="Remove attachment"
+                    title={t("Remove attachment")}
+                    aria-label={t("Remove attachment")}
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -990,10 +991,10 @@ export function Canvas({
                     type="button"
                     onClick={handleOpenFilePicker}
                     className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-zinc-300 transition-colors hover:bg-zinc-800"
-                    title="Add file"
+                    title={t("Add file")}
                   >
                     <Paperclip className="h-4 w-4 text-zinc-400" />
-                    <span>Add file</span>
+                    <span>{t("Add file")}</span>
                   </button>
                   <button
                     type="button"
@@ -1004,11 +1005,11 @@ export function Canvas({
                         ? "bg-[#173124] text-[#9fe3b8]"
                         : "text-zinc-300 hover:bg-zinc-800"
                     }`}
-                    title="Web search"
+                    title={t("Web search")}
                     aria-pressed={webSearchNext && webSearchAvailable}
                   >
                     <Globe2 className="h-4 w-4 text-current" />
-                    <span>Web search</span>
+                    <span>{t("Web search")}</span>
                   </button>
                   <button
                     type="button"
@@ -1018,11 +1019,11 @@ export function Canvas({
                         ? "bg-[#173124] text-[#9fe3b8]"
                         : "text-zinc-300 hover:bg-zinc-800"
                     }`}
-                    title="Canvas"
+                    title={t("Canvas")}
                     aria-pressed={forceCanvasNext}
                   >
                     <PanelRight className="h-4 w-4 text-current" />
-                    <span>Canvas</span>
+                    <span>{t("Canvas")}</span>
                   </button>
                 </div>
               ) : null}
@@ -1031,8 +1032,8 @@ export function Canvas({
                 onClick={() => setActionsMenuOpen((prev) => !prev)}
                 disabled={actionsDisabled}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-400 cursor-pointer disabled:cursor-not-allowed disabled:text-zinc-600"
-                title="Actions"
-                aria-label="Actions"
+                title={t("Actions")}
+                aria-label={t("Actions")}
                 aria-expanded={actionsMenuOpen}
               >
                 <Plus className="h-4.5 w-4.5" />
@@ -1079,7 +1080,7 @@ export function Canvas({
               placeholder={
                 composerBlocked
                   ? "Нужно решить запрос разрешения перед отправкой."
-                  : "Type your message... (Shift+Enter for new line)"
+                  : t("Type your message... (Shift+Enter for new line)")
               }
               rows={1}
               className="composer-textarea min-w-0 flex-1 bg-transparent text-base text-zinc-100 placeholder-zinc-400 resize-none outline-none min-h-[24px] max-h-[120px]"

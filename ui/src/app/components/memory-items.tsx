@@ -1,3 +1,4 @@
+import { useLanguage } from '../language';
 import { useEffect, useRef, useState } from 'react';
 
 type Item = {
@@ -25,6 +26,7 @@ async function payload(response: Response): Promise<Record<string, unknown>> {
 }
 
 export function MemoryItems({ subject, pendingWrites }: { subject: string; pendingWrites: MemoryWrites }) {
+  const { t } = useLanguage();
   const [items, setItems] = useState<Item[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -126,37 +128,37 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
     if (deleted && valid()) await load();
   };
   return (
-    <section aria-label="Your Memory" className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+    <section aria-label={t("Your Memory")} className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
       <div className="flex items-center justify-between gap-3">
-        <h3 className="text-sm font-medium text-zinc-100">Your Memory</h3>
-        <button type="button" className={button} disabled={loading || busy} onClick={() => { setNotice(null); void load(); }}>Reload Memory</button>
+        <h3 className="text-sm font-medium text-zinc-100">{t("Your Memory")}</h3>
+        <button type="button" className={button} disabled={loading || busy} onClick={() => { setNotice(null); void load(); }}>{t("Reload Memory")}</button>
       </div>
-      <p className="mt-2 text-xs text-zinc-400">Saved Memory for your account, including retired items. No model or active chat is required.</p>
-      <p className="mt-2 text-xs text-zinc-500">Delete removes only the selected saved item and its Memory search vector. Chat history, inbox, preferences, traces and backups remain. Existing chat context may still contain a copy. This is not secure disk erasure.</p>
-      {loading ? <p role="status" className="mt-3 text-xs text-zinc-400">Loading Memory…</p> : null}
-      {busy && !preview ? <p role="status" className="mt-3 text-xs text-zinc-400">Preparing deletion preview…</p> : null}
+      <p className="mt-2 text-xs text-zinc-400">{t("Saved Memory for your account, including retired items. No model or active chat is required.")}</p>
+      <p className="mt-2 text-xs text-zinc-500">{t("Delete removes only the selected saved item and its Memory search vector. Chat history, inbox, preferences, traces and backups remain. Existing chat context may still contain a copy. This is not secure disk erasure.")}</p>
+      {loading ? <p role="status" className="mt-3 text-xs text-zinc-400">{t("Loading Memory…")}</p> : null}
+      {busy && !preview ? <p role="status" className="mt-3 text-xs text-zinc-400">{t("Preparing deletion preview…")}</p> : null}
       {error ? <p role="alert" className="mt-3 text-xs text-red-300">{error}</p> : null}
       {notice ? <p role="status" className="mt-3 text-xs text-emerald-300">{notice}</p> : null}
-      {!loading && !error && !items.length ? <p className="mt-3 text-xs text-zinc-400">No saved Memory items.</p> : null}
+      {!loading && !error && !items.length ? <p className="mt-3 text-xs text-zinc-400">{t("No saved Memory items.")}</p> : null}
       <div className="mt-3 space-y-3">
         {items.map(item => <article key={item.atom_id} className="rounded-lg border border-zinc-800 p-3">
           <p className="whitespace-pre-wrap break-words text-sm text-zinc-200">{item.summary_text || item.stable_key}</p>
           <p className="mt-1 text-xs text-zinc-500">{item.claim_type} · {item.status}{item.pinned ? ' · Pinned' : ''}</p>
           <pre className="my-2 whitespace-pre-wrap break-all text-xs text-zinc-400">{JSON.stringify(item.value_json, null, 2)}</pre>
-          <button type="button" className={button} disabled={loading || busy || !!preview} onClick={() => void review(item)}>Review deletion</button>
-          {preview?.item.atom_id === item.atom_id ? <div role="group" aria-label="Deletion preview" className="mt-4 rounded-lg border border-red-900/60 p-3">
-            <h4 className="text-sm text-zinc-100">Delete this Memory item?</h4>
+          <button type="button" className={button} disabled={loading || busy || !!preview} onClick={() => void review(item)}>{t("Review deletion")}</button>
+          {preview?.item.atom_id === item.atom_id ? <div role="group" aria-label={t("Deletion preview")} className="mt-4 rounded-lg border border-red-900/60 p-3">
+            <h4 className="text-sm text-zinc-100">{t("Delete this Memory item?")}</h4>
             <p className="mt-2 whitespace-pre-wrap break-words text-sm text-zinc-200">{preview.item.summary_text || preview.item.stable_key}</p>
             <pre className="my-2 whitespace-pre-wrap break-all text-xs text-zinc-400">{JSON.stringify(preview.item.value_json, null, 2)}</pre>
-            <p className="mb-3 text-xs text-zinc-400">This permanently removes this saved item and its Memory search vector. The retained data listed above is unchanged. Confirmation expires after five minutes.</p>
+            <p className="mb-3 text-xs text-zinc-400">{t("This permanently removes this saved item and its Memory search vector. The retained data listed above is unchanged. Confirmation expires after five minutes.")}</p>
             <div className="flex gap-2">
-              <button type="button" className={button} disabled={busy} onClick={() => void confirm()}>{busy ? 'Deleting…' : 'Confirm delete'}</button>
-              <button type="button" className={button} disabled={busy} onClick={() => setPreview(null)}>Cancel deletion</button>
+              <button type="button" className={button} disabled={busy} onClick={() => void confirm()}>{t(busy ? 'Deleting…' : 'Confirm delete')}</button>
+              <button type="button" className={button} disabled={busy} onClick={() => setPreview(null)}>{t("Cancel deletion")}</button>
             </div>
           </div> : null}
         </article>)}
       </div>
-      {cursor ? <button type="button" className={`${button} mt-3`} disabled={loading || busy || !!preview} onClick={() => void load(cursor)}>Load more Memory</button> : null}
+      {cursor ? <button type="button" className={`${button} mt-3`} disabled={loading || busy || !!preview} onClick={() => void load(cursor)}>{t("Load more Memory")}</button> : null}
     </section>
   );
 }
