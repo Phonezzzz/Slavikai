@@ -129,6 +129,13 @@ principal-scoping у хранилищ разные, а смысловая гра
    staging-запись и история Run не мутируют. Граница: wiring promotion в
    HTTP/UI и vector sync после promotion — композиция Interaction/Execution
    поверх этого механизма; авто-промоушена нет.
+   Slice 30 добавил привязку подтверждения к показанной записи
+   (DOT-обязательство по #415): preview несёт category, fingerprint и
+   updated_at записи, confirm с expected_fingerprint/
+   expected_item_updated_at при расхождении возвращает
+   `blocked_stale_preview` без записи — изменившуюся запись надо
+   показать заново. Привязка к principal остаётся за сервером
+   Interaction при подключении UI.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.
@@ -309,6 +316,11 @@ connector; ChatGPT plan классифицирует transport unknown той ж
 функцией с cause-chain, что retry/cancellation; generic SSE EOF без
 `[DONE]` и без `finish_reason` — явный `stream_incomplete` error, а не
 `Done(finish_reason=None)`.
+Slice 30 закрыл DOT-обязательство по #412: TLS handshake failure
+проверяется через настоящий транспортный слой (локальный сервер
+отвечает plain HTTP на ClientHello) — ровно одна попытка, исход
+`not_sent` без повтора и без outcome_unknown, а не только
+классификация готового SSLError.
 
 
 

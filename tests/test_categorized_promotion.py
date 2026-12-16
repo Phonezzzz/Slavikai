@@ -278,3 +278,46 @@ def test_allow_dangerous_must_be_exact_true_and_repeat_needs_no_allow(
     repeat = promote_categorized_item(item, store=canonical, confirmed=True, now_iso=NOW)
     assert repeat.status == "already_promoted"
     assert repeat.atom == promoted.atom
+
+
+def test_confirm_bound_to_previewed_record(tmp_path: Path) -> None:
+    categorized, canonical = _stores(tmp_path)
+    item = _item(categorized)
+    preview = preview_categorized_promotion(item, store=canonical)
+    assert preview.fingerprint == item.fingerprint
+
+    stale_fingerprint = promote_categorized_item(
+        item,
+        store=canonical,
+        confirmed=True,
+        expected_fingerprint="0" * 64,
+        now_iso=NOW,
+    )
+    assert stale_fingerprint.status == "blocked_stale_preview"
+    assert canonical.get_by_stable_key(promotion_stable_key(item) or "") is None
+
+    edited = categorized.update_item(item.id, title="Новый заголовок")
+    assert edited is not None and edited.updated_at is not None
+    stale_updated = promote_categorized_item(
+        edited,
+        store=canonical,
+        confirmed=True,
+        expected_fingerprint=preview.fingerprint,
+        expected_item_updated_at=preview.item_updated_at,
+        now_iso=NOW,
+    )
+    # preview показывал запись без updated_at (пустая строка); правка
+    # после preview — согласие на неё не распространяется.
+    assert preview.item_updated_at == ""
+    assert stale_updated.status == "blocked_stale_preview"
+
+    fresh = preview_categorized_promotion(edited, store=canonical)
+    promoted = promote_categorized_item(
+        edited,
+        store=canonical,
+        confirmed=True,
+        expected_fingerprint=fresh.fingerprint,
+        expected_item_updated_at=fresh.item_updated_at,
+        now_iso=NOW,
+    )
+    assert promoted.status == "promoted"

@@ -23,7 +23,9 @@ Promotion — не авто-промоушен: preview ничего не пиш
 stable_key детерминирован от них, provenance пишется как
 source_kind="categorized_item", source_id=fingerprint (staging-запись
 находится по get_by_fingerprint(category, fingerprint)). Удаление и
-пересоздание staging-записи с тем же content, а также правка только
+пересоздание staging-записи с тем же content и тем же source
+(fingerprint включает source; другой source — параллельный атом), а
+также правка только
 title/tags (staging-метаданные, не curated value) повторной записи не
 создают: проверка provenance и upsert выполняются в одной
 immediate-транзакции canonical store, support/confidence/revision и
@@ -38,6 +40,11 @@ CategorizedMemoryStore того же principal, что и canonical store;
 выводит. claim_payload preview — только для показа в confirm-UI;
 подавать его напрямую в memory_save apply нельзя: это обошло бы
 dangerous-гейт, идемпотентность и provenance этого модуля.
+Подтверждение обязано быть привязано к показанной записи: preview
+несёт category, fingerprint и updated_at записи, confirm принимает
+expected_fingerprint/expected_item_updated_at и при расхождении
+возвращает blocked_stale_preview без записи — изменившуюся запись
+надо показать заново, а не промоутить по старому согласию.
 """
 
 from __future__ import annotations
@@ -73,6 +80,7 @@ PromotionStatus = Literal[
     "blocked_inbox",
     "blocked_dangerous",
     "blocked_deprecated",
+    "blocked_stale_preview",
 ]
 
 
@@ -82,6 +90,8 @@ class CategorizedPromotionPreview:
 
     item_id: str
     category: MemoryCategory
+    fingerprint: str
+    item_updated_at: str
     dangerous: bool
     requires_allow_dangerous: bool
     promotable: bool
@@ -124,6 +134,8 @@ def preview_categorized_promotion(
         return CategorizedPromotionPreview(
             item_id=item.id,
             category=item.category,
+            fingerprint=item.fingerprint,
+            item_updated_at=item.updated_at.isoformat() if item.updated_at else "",
             dangerous=dangerous,
             requires_allow_dangerous=dangerous,
             promotable=False,
@@ -144,6 +156,8 @@ def preview_categorized_promotion(
     return CategorizedPromotionPreview(
         item_id=item.id,
         category=item.category,
+        fingerprint=item.fingerprint,
+        item_updated_at=item.updated_at.isoformat() if item.updated_at else "",
         dangerous=dangerous,
         requires_allow_dangerous=dangerous,
         promotable=blocked_reason is None,
@@ -162,6 +176,8 @@ def promote_categorized_item(
     store: CanonicalAtomStore,
     confirmed: bool = False,
     allow_dangerous: bool = False,
+    expected_fingerprint: str | None = None,
+    expected_item_updated_at: str | None = None,
     now_iso: str | None = None,
 ) -> CategorizedPromotionResult:
     """Записать categorized-запись в canonical только по явному confirm.
@@ -189,6 +205,14 @@ def promote_categorized_item(
 
     if confirmed is not True:
         return blocked("blocked_unconfirmed")
+    # Привязка согласия к показанной записи: fingerprint покрывает
+    # content+source, updated_at — правки title/tags/category после
+    # preview. Расхождение — показать заново, а не писать.
+    if expected_fingerprint is not None and expected_fingerprint != item.fingerprint:
+        return blocked("blocked_stale_preview")
+    current_updated_at = item.updated_at.isoformat() if item.updated_at else ""
+    if expected_item_updated_at is not None and expected_item_updated_at != current_updated_at:
+        return blocked("blocked_stale_preview")
     if claim_type is None or stable_key is None:
         return blocked("blocked_inbox")
     claim = Claim(
