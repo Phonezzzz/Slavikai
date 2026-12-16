@@ -1,4 +1,5 @@
 import { SESSION_MODE_LABELS, type KnownSessionMode, type ModeTransitionsContract, type SessionMode, type UiDecision } from '../types';
+import { TargetStateNotice } from './target-state';
 
 type ComposerModesProps = {
   sessionId: string | null;
@@ -50,6 +51,7 @@ export function ComposerModes({ sessionId, mode, transitions, busy, decision = n
     {environment === 'computer' ? <p className="w-full text-xs text-amber-200">
       Действия на этом компьютере доступны по его правилам доступа и подтверждениям.
     </p> : null}
+    {environment === 'computer' ? <TargetStateNotice /> : null}
     {environment === 'computer' && fresh && !fresh.targets.ask.allowed && reason('ask')
       ? <p className="w-full text-xs text-zinc-400">{reason('ask')}</p> : null}
   </div>;

@@ -4,12 +4,17 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
 from aiohttp import web
 
-from server.http.common.auth import _require_verified_owner
+from server.http.common.auth import (
+    _request_identity,
+    _require_owner,
+    _require_verified_owner,
+)
 from server.http.common.desktop_health import DesktopHealthReader, not_configured
 from server.http.common.request_identity import RequestIdentity
 from server.http.common.responses import json_response
@@ -222,6 +227,38 @@ async def handle_ui_diagnostics(request: web.Request) -> web.Response:
             "auth": {"role": identity.role, "method": identity.auth_method},
         }
     )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def handle_ui_target_state(request: web.Request) -> web.Response:
+    """Honest browser/bridge target state for the computer environment.
+
+    Owner-only, the same gate as entering desktop mode: the bridge
+    fact describes the owner host, so members and automation get an
+    explicit denial and the UI asserts nothing for them. The bridge
+    part is the existing read-only stop-registry read
+    (``DesktopHealthReader``, no doctor, no spawn) stamped with the
+    server read time so the UI can show freshness and mark the fact
+    stale instead of presenting an old answer as current. A known
+    read proves the daemon answered that registry read; it does not
+    prove desktop control readiness or capabilities, and the UI
+    wording must not claim more.
+
+    ``browser`` is an explicit null: no server-side browser
+    session/lease fact is exposed to the UI yet, so the UI renders
+    unknown instead of inventing a state. The missing fact and its
+    acceptance are specified in
+    ``docs/refinement/interaction-e06-browser-state-seam.md``.
+    """
+    denial = _require_owner(request)
+    if denial is not None:
+        return denial
+    identity = _request_identity(request)
+    assert identity is not None  # _require_owner passed
+    bridge = await _desktop_bridge_health(request, identity)
+    bridge["read_at"] = datetime.now(UTC).isoformat()
+    response = json_response({"ok": True, "bridge": bridge, "browser": None})
     response.headers["Cache-Control"] = "no-store"
     return response
 
