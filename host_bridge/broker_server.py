@@ -491,6 +491,7 @@ class BrokerServer:
             }
         if capability is BrokerCapability.LIVE_HANDLES:
             self._reap_process_leaders()
+            self._reap_cul_children()
             return {"handles": list(self._handles.live_handles())}
         if capability is BrokerCapability.CUL_SPAWN:
             return self._cul_spawn(params)
@@ -532,6 +533,7 @@ class BrokerServer:
         return self._desktop_config
 
     def _cul_spawn(self, params: Mapping[str, object]) -> dict[str, object]:
+        self._reap_cul_children()
         config = self._desktop()
         for_read = params.get("for_read") is True
         try:
@@ -1120,6 +1122,22 @@ class BrokerServer:
         )
         result["via"] = "systemctl"
         return result
+
+    def _reap_cul_children(self) -> None:
+        """Settle CUL handles whose leader AND group are both dead.
+
+        Reader EOF alone is not settlement (a descendant may outlive
+        the leader); without this opportunistic reap such a handle
+        would stay live forever after the descendant dies, leaking
+        the binding. Called on live_handles and CUL spawn.
+        """
+        with self._children_lock:
+            items = list(self._cul_children.items())
+        for handle_id, child in items:
+            if child.proc.poll() is not None and not self._group_alive(child.proc.pid):
+                self._handles.note_exited(handle_id)
+                with self._children_lock:
+                    self._cul_children.pop(handle_id, None)
 
     def _reap_process_leaders(self) -> None:
         """Reap exited systemd-run leaders; mark finished handles.
