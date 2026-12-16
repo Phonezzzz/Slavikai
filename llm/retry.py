@@ -1,3 +1,20 @@
+"""Повторы provider-запросов без повтора неизвестного исхода (K-13).
+
+Автоматический повтор допустим только когда запрос доказуемо не был
+обработан провайдером:
+
+- ``not_sent`` — DNS/connect/TLS до отправки HTTP-запроса;
+- ``responded`` с admission-отказом 425/429 — провайдер явно не принял
+  запрос к обработке.
+
+Read timeout, обрыв после отправки, неклассифицируемая транспортная
+ошибка (``unknown_sent``), а также 408/5xx означают, что генерация могла
+выполниться и оплатиться: повтор запрещён, исход помечается
+``outcome_unknown``, usage не синтезируется. Отмена до первой попытки —
+ноль dispatch; отмена в backoff — нет следующей попытки; отмена не
+маскирует уже случившийся unknown.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -11,9 +28,11 @@ from typing import Literal
 
 import requests
 
+from llm.cancellation import GenerationCancelled
 from llm.chatgpt_plan import ChatGPTPlanError
 
 ProviderErrorKind = Literal["network", "timeout", "model"]
+DispatchState = Literal["not_sent", "responded", "unknown_sent"]
 
 logger = logging.getLogger("SlavikAI.LLMRetry")
 
@@ -27,12 +46,14 @@ class ProviderRequestError(RuntimeError):
         status_code: int | None,
         retryable: bool,
         attempts: int,
+        dispatch_state: DispatchState = "unknown_sent",
     ) -> None:
         self.provider = provider
         self.kind = kind
         self.status_code = status_code
         self.retryable = retryable
         self.attempts = attempts
+        self.dispatch_state = dispatch_state
         super().__init__(self.user_message)
 
     @property
@@ -44,7 +65,21 @@ class ProviderRequestError(RuntimeError):
         }[self.kind]
 
     @property
+    def outcome_unknown(self) -> bool:
+        """Провайдер мог обработать запрос; повтор может продублировать генерацию."""
+        if self.dispatch_state == "unknown_sent":
+            return True
+        return self.status_code == 408 or (
+            self.status_code is not None and 500 <= self.status_code <= 599
+        )
+
+    @property
     def user_message(self) -> str:
+        if self.outcome_unknown:
+            return (
+                f"Результат запроса к провайдеру {self.provider} неизвестен: "
+                "запрос мог быть обработан, автоматический повтор не выполнен."
+            )
         if self.kind == "timeout":
             return f"Таймаут при обращении к провайдеру {self.provider}. Повторите запрос."
         if self.kind == "network":
@@ -73,6 +108,12 @@ class RetryPolicy:
     ) -> T:
         attempts = max(1, self.max_attempts)
         for attempt in range(1, attempts + 1):
+            if stop_requested is not None and stop_requested():
+                logger.info(
+                    "provider_request_cancelled_before_dispatch",
+                    extra={"provider": provider, "attempt": attempt},
+                )
+                raise GenerationCancelled("Provider request cancelled before dispatch")
             logger.info(
                 "provider_request_attempt",
                 extra={"provider": provider, "attempt": attempt, "max_attempts": attempts},
@@ -80,13 +121,16 @@ class RetryPolicy:
             try:
                 return operation()
             except requests.RequestException as exc:
-                if stop_requested is not None and stop_requested():
+                failure = _classify_request_error(exc)
+                if failure.retryable and stop_requested is not None and stop_requested():
+                    # Предыдущая попытка доказуемо не обработана; отмена
+                    # просто запрещает следующую. Unknown сюда не попадает:
+                    # он не маскируется отменой и уходит ниже как факт.
                     logger.info(
                         "provider_request_retry_cancelled",
                         extra={"provider": provider, "attempt": attempt},
                     )
-                    raise
-                failure = _classify_request_error(exc)
+                    raise GenerationCancelled("Provider request cancelled before retry") from exc
                 if not failure.retryable or attempt >= attempts:
                     logger.error(
                         "provider_request_failed",
@@ -97,6 +141,7 @@ class RetryPolicy:
                             "kind": failure.kind,
                             "status_code": failure.status_code,
                             "retryable": failure.retryable,
+                            "dispatch_state": failure.dispatch_state,
                         },
                     )
                     raise ProviderRequestError(
@@ -105,6 +150,7 @@ class RetryPolicy:
                         status_code=failure.status_code,
                         retryable=failure.retryable,
                         attempts=attempt,
+                        dispatch_state=failure.dispatch_state,
                     ) from exc
                 retry_after = _retry_after_seconds(exc, now=now)
                 delay = (
@@ -130,7 +176,7 @@ class RetryPolicy:
                         "provider_request_retry_cancelled",
                         extra={"provider": provider, "attempt": attempt},
                     )
-                    raise
+                    raise GenerationCancelled("Provider request cancelled before retry") from exc
         raise AssertionError("retry loop must return or raise")
 
     def _backoff_seconds(
@@ -153,27 +199,113 @@ class _RequestFailure:
     kind: ProviderErrorKind
     status_code: int | None
     retryable: bool
+    dispatch_state: DispatchState
+
+
+# Причины urllib3, доказывающие, что HTTP-запрос не ушёл провайдеру.
+_NOT_SENT_CAUSES = frozenset(
+    {
+        "NewConnectionError",
+        "NameResolutionError",
+        "ConnectTimeoutError",
+    }
+)
+# Причины, при которых запрос мог дойти и обработаться.
+_UNKNOWN_CAUSES = frozenset(
+    {
+        "ReadTimeoutError",
+        "ProtocolError",
+        "ResponseError",
+        "DecodeError",
+        "HeaderParsingError",
+    }
+)
+
+
+def _cause_names(exc: BaseException) -> set[str]:
+    names: set[str] = set()
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        names.add(type(current).__name__)
+        # urllib3 MaxRetryError несёт исходную причину в .reason.
+        reason = getattr(current, "reason", None)
+        if isinstance(reason, BaseException):
+            names.add(type(reason).__name__)
+        current = current.__cause__ or current.__context__
+    return names
 
 
 def _classify_request_error(exc: requests.RequestException) -> _RequestFailure:
-    if isinstance(exc, requests.Timeout):
-        return _RequestFailure(kind="timeout", status_code=None, retryable=True)
-    if isinstance(exc, requests.ConnectionError):
-        return _RequestFailure(kind="network", status_code=None, retryable=True)
+    # Явная фаза от provider_http (aiohttp): requests-исключение помечено
+    # атрибутом, потому что тип сам по себе фазу не сохраняет.
+    marked = getattr(exc, "dispatch_state", None)
+    if marked in ("not_sent", "unknown_sent"):
+        kind: ProviderErrorKind = "timeout" if isinstance(exc, requests.Timeout) else "network"
+        return _RequestFailure(
+            kind=kind,
+            status_code=None,
+            retryable=marked == "not_sent",
+            dispatch_state=marked,
+        )
     if isinstance(exc, requests.HTTPError):
         status_code = exc.response.status_code if exc.response is not None else None
         return _RequestFailure(
             kind="model",
             status_code=status_code,
-            retryable=_is_transient_status(status_code),
+            # Только явный admission-отказ: 408/5xx могли обработать запрос.
+            retryable=status_code in {425, 429},
+            dispatch_state="responded",
         )
-    return _RequestFailure(kind="network", status_code=None, retryable=True)
-
-
-def _is_transient_status(status_code: int | None) -> bool:
-    if status_code is None:
-        return False
-    return status_code in {408, 425, 429} or 500 <= status_code <= 599
+    if isinstance(exc, requests.ConnectTimeout):
+        return _RequestFailure(
+            kind="timeout", status_code=None, retryable=True, dispatch_state="not_sent"
+        )
+    if isinstance(exc, requests.ReadTimeout):
+        return _RequestFailure(
+            kind="timeout", status_code=None, retryable=False, dispatch_state="unknown_sent"
+        )
+    if isinstance(exc, requests.Timeout):
+        # Фаза неизвестна: generic Timeout мог случиться после отправки.
+        return _RequestFailure(
+            kind="timeout", status_code=None, retryable=False, dispatch_state="unknown_sent"
+        )
+    if isinstance(exc, requests.exceptions.SSLError):
+        # TLS handshake до HTTP: запрос не отправлен, но повтор с тем же
+        # сертификатом бессмысленен — видимая ошибка конфигурации.
+        return _RequestFailure(
+            kind="network", status_code=None, retryable=False, dispatch_state="not_sent"
+        )
+    if isinstance(exc, requests.exceptions.InvalidURL) or isinstance(
+        exc, requests.exceptions.MissingSchema
+    ):
+        return _RequestFailure(
+            kind="network", status_code=None, retryable=False, dispatch_state="not_sent"
+        )
+    if isinstance(exc, requests.ConnectionError):
+        causes = _cause_names(exc)
+        if causes & {"SSLError", "CertificateError"}:
+            # Как прямой SSLError выше: не отправлено, но повтор бессмысленен.
+            return _RequestFailure(
+                kind="network", status_code=None, retryable=False, dispatch_state="not_sent"
+            )
+        if causes & _NOT_SENT_CAUSES and not causes & _UNKNOWN_CAUSES:
+            return _RequestFailure(
+                kind="network", status_code=None, retryable=True, dispatch_state="not_sent"
+            )
+        # Обрыв/reset/неклассифицируемое: запрос мог дойти.
+        return _RequestFailure(
+            kind="network", status_code=None, retryable=False, dispatch_state="unknown_sent"
+        )
+    if isinstance(exc, requests.exceptions.TooManyRedirects):
+        return _RequestFailure(
+            kind="network", status_code=None, retryable=False, dispatch_state="responded"
+        )
+    # ChunkedEncodingError и всё остальное: фаза не доказана.
+    return _RequestFailure(
+        kind="network", status_code=None, retryable=False, dispatch_state="unknown_sent"
+    )
 
 
 def _retry_after_seconds(
@@ -207,6 +339,22 @@ def visible_provider_error(exc: Exception) -> tuple[str, str, ProviderErrorKind]
         return exc.code, exc.user_message, exc.kind
     if isinstance(exc, requests.RequestException):
         failure = _classify_request_error(exc)
+        if (
+            failure.dispatch_state == "unknown_sent"
+            or failure.status_code == 408
+            or (failure.status_code is not None and 500 <= failure.status_code <= 599)
+        ):
+            code = {
+                "timeout": "provider_timeout",
+                "network": "provider_network_error",
+                "model": "provider_model_error",
+            }[failure.kind]
+            return (
+                code,
+                "Результат запроса к провайдеру неизвестен: запрос мог быть "
+                "обработан, автоматический повтор не выполнен.",
+                failure.kind,
+            )
         if failure.kind == "timeout":
             return (
                 "provider_timeout",

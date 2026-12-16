@@ -126,10 +126,27 @@ async def _open_post(
                     if 300 <= response.status_code < 400:
                         raise requests.HTTPError("Provider redirect rejected", response=response)
                     yield upstream
+    except aiohttp.ConnectionTimeoutError as exc:
+        # Connect-фаза: HTTP-запрос провайдеру не ушёл, повтор допустим.
+        raise requests.ConnectTimeout("Provider connect timed out") from exc
     except TimeoutError as exc:
-        raise requests.Timeout("Provider request timed out") from exc
+        # Read/total timeout: запрос мог быть обработан — unknown, без повтора.
+        raise requests.ReadTimeout("Provider request timed out") from exc
+    except aiohttp.ClientConnectorCertificateError as exc:
+        raise requests.exceptions.SSLError("Provider certificate verification failed") from exc
+    except aiohttp.ClientConnectorError as exc:
+        # DNS/connect/TLS до отправки HTTP-запроса.
+        error = requests.ConnectionError("Provider transport failed")
+        error.dispatch_state = "not_sent"  # type: ignore[attr-defined]
+        raise error from exc
+    except aiohttp.InvalidUrlClientError as exc:
+        raise requests.exceptions.InvalidURL("Provider URL is invalid") from exc
     except aiohttp.ClientError as exc:
-        raise requests.ConnectionError("Provider transport failed") from exc
+        # Disconnect/reset/payload и прочее после возможной отправки:
+        # исход неизвестен, автоматический повтор запрещён (K-13).
+        error = requests.ConnectionError("Provider transport failed")
+        error.dispatch_state = "unknown_sent"  # type: ignore[attr-defined]
+        raise error from exc
     finally:
         await resolver.close()
 

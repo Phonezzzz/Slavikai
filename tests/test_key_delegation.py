@@ -613,7 +613,8 @@ def test_retry_attempt_regates_delegation(monkeypatch) -> None:
     def _post(url, **kwargs):
         posts.append(kwargs)
         grants.clear()  # revoked while the first attempt fails
-        raise requests_lib.ConnectionError("transient")
+        # Connect-phase failure: not_sent, so a retry is attempted and must re-gate.
+        raise requests_lib.ConnectTimeout("transient")
 
     monkeypatch.setattr("llm.deepseek_brain.requests.post", _post)
     with pytest.raises(ProviderKeyDelegationRequired):

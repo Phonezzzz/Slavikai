@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 
+import aiohttp
 import pytest
 
 from llm.cancellation import cancel_generation
@@ -327,3 +328,15 @@ def test_native_sync_rejects_redirect_without_retry(monkeypatch):
     assert error.value.status_code == 307
     assert error.value.attempts == 1
     assert len(calls) == 1
+
+
+def test_aiohttp_dispatch_phase_exception_classes_exist() -> None:
+    """provider_http различает фазу по классам закреплённого aiohttp.
+
+    Если будущий апгрейд уберёт/переименует класс, тест упадёт здесь, а не
+    AttributeError в обработчике транспортной ошибки в production.
+    """
+    assert issubclass(aiohttp.ConnectionTimeoutError, aiohttp.ServerTimeoutError)
+    assert issubclass(aiohttp.ConnectionTimeoutError, TimeoutError)
+    assert issubclass(aiohttp.ClientConnectorCertificateError, aiohttp.ClientConnectorError)
+    assert issubclass(aiohttp.InvalidUrlClientError, aiohttp.ClientError)
