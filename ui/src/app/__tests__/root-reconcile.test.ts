@@ -54,7 +54,7 @@ const jsonResponse = (payload: unknown): Response =>
   }) as Response;
 
 const reviewedPlan: PlanEnvelope = {
-  plan_id: 'shown-plan', plan_hash: 'shown-hash', plan_revision: 7, status: 'approved', goal: 'goal',
+  plan_id: 'shown-plan', plan_hash: 'shown-hash', plan_revision: 7, plan_revision_known: true, status: 'approved', goal: 'goal',
   scope_in: [], scope_out: [], assumptions: [], inputs_needed: [], audit_log: [], steps: [], exit_criteria: [],
   created_at: '', updated_at: '', approved_at: null, approved_by: null,
 };
