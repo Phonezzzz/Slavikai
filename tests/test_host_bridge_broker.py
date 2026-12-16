@@ -1136,3 +1136,31 @@ def test_helper_atomic_writes_never_follow_planted_symlink(tmp_path: Path) -> No
     assert outside.read_text(encoding="utf-8") == "original"
     assert (run_dir / "status.json").read_bytes() == b'{"state":"running"}'
     assert (run_dir / "stdout").read_bytes() == b"tail-bytes"
+
+
+def test_broker_request_deadline_covers_lock_wait_and_response() -> None:
+    """Codex P2: timeout_s is one budget for write-lock wait, send
+    and response — a slow lock wait must not re-grant the full
+    timeout for the answer (STOP budget overrun)."""
+    import socket as socket_module
+    import threading
+
+    from host_bridge.broker_client import BrokerClient, BrokerRequestTimeout
+
+    left, right = socket_module.socketpair()
+    try:
+        broker = BrokerClient(Path("/nonexistent/broker.sock"))
+        broker._sock = left
+        broker._dead.clear()
+        broker._reader_thread = threading.current_thread()  # type: ignore[assignment]
+        broker._write_lock.acquire()
+        threading.Timer(0.3, broker._write_lock.release).start()
+        started = time.monotonic()
+        with pytest.raises(BrokerRequestTimeout):
+            broker.request(BrokerCapability.HELLO, {}, timeout_s=0.4)
+        elapsed = time.monotonic() - started
+        # Old behaviour: 0.3 lock wait + full 0.4 response wait.
+        assert elapsed < 0.55, elapsed
+    finally:
+        left.close()
+        right.close()

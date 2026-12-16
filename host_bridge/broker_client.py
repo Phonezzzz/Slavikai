@@ -209,6 +209,10 @@ class BrokerClient:
             "params": dict(params),
         }
         payload = (json.dumps(frame) + "\n").encode("utf-8")
+        # One monotonic deadline for lock wait + send + response:
+        # callers pass a remaining STOP budget, and re-granting the
+        # full timeout_s after a slow send would overrun it.
+        deadline = time.monotonic() + timeout_s
         if self._reader_thread is None:
             return self._request_sync(request_id, payload, timeout_s=timeout_s)
         pending = _Pending()
@@ -217,12 +221,12 @@ class BrokerClient:
                 raise BrokerUnavailable("broker connection is not available")
             self._pending[request_id] = pending
         try:
-            self._send(payload, timeout_s=timeout_s)
+            self._send(payload, timeout_s=max(0.0, deadline - time.monotonic()))
         except BrokerUnavailable:
             with self._pending_lock:
                 self._pending.pop(request_id, None)
             raise
-        if not pending.event.wait(timeout_s):
+        if not pending.event.wait(max(0.0, deadline - time.monotonic())):
             with self._pending_lock:
                 self._pending.pop(request_id, None)
             raise BrokerRequestTimeout(
@@ -298,9 +302,11 @@ class BrokerClient:
         reader = self._reader_file
         if sock is None or reader is None:
             raise BrokerUnavailable("broker connection is not available")
+        deadline = time.monotonic() + timeout_s
         sock.settimeout(timeout_s)
         try:
-            self._send(payload, timeout_s=timeout_s)
+            self._send(payload, timeout_s=max(0.0, deadline - time.monotonic()))
+            sock.settimeout(max(0.0, deadline - time.monotonic()))
             line = reader.readline(MAX_BROKER_FRAME_BYTES + 1)
         except TimeoutError as exc:
             raise BrokerRequestTimeout("broker request exceeded its deadline") from exc
