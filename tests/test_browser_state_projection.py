@@ -365,3 +365,60 @@ def test_concurrent_handle_waits_for_creator_instead_of_profile_busy() -> None:
     assert len(backends) == 1
     assert len(provider_calls) == 1
     assert service.is_active(profile)
+
+
+def test_concurrent_close_and_create_serialize_without_profile_busy() -> None:
+    # Exclusive-lease semantics: while close() is inside
+    # backend.close() the flock is still held. A concurrent creator
+    # must wait for the release (creation lock) and then start a
+    # fresh session, not fail with a spurious profile_busy.
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    close_entered = threading.Event()
+    release_close = threading.Event()
+    held = {"lease": False}
+    guard = threading.Lock()
+    backends: list[_FakeBackend] = []
+
+    class _BlockingCloseBackend(_FakeBackend):
+        def close(self) -> None:
+            close_entered.set()
+            assert release_close.wait(timeout=10)
+            super().close()
+
+    def factory(_profile: BrowserProfile) -> _FakeBackend:
+        backend = _BlockingCloseBackend() if not backends else _FakeBackend()
+        backends.append(backend)
+        return backend
+
+    class _ExclusiveLease(_FakeLease):
+        def release(self) -> None:
+            with guard:
+                held["lease"] = False
+            super().release()
+
+    def lease_provider(_profile: BrowserProfile) -> _FakeLease:
+        with guard:
+            if held["lease"]:
+                raise BrowserProfileBusyError("flock held")
+            held["lease"] = True
+        return _ExclusiveLease()
+
+    service = BrowserService(factory, lease_provider=lease_provider)  # type: ignore[arg-type]
+    assert service.handle(profile, _request()).ok
+
+    closer = threading.Thread(target=lambda: service.close(profile))
+    closer.start()
+    assert close_entered.wait(timeout=10)
+    results: list[ToolResult] = []
+    creator = threading.Thread(target=lambda: results.append(service.handle(profile, _request())))
+    creator.start()
+    release_close.set()
+    closer.join(timeout=15)
+    creator.join(timeout=15)
+
+    assert len(results) == 1
+    assert results[0].ok
+    assert len(backends) == 2
+    assert backends[0].closed
+    assert service.is_active(profile)

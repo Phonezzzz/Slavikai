@@ -376,6 +376,8 @@ class BrowserService:
 
     def handle(self, profile: BrowserProfile, request: ToolRequest) -> ToolResult:
         key = self._key(profile)
+        if _operation(request) == "close":
+            return self._handle_close(key, profile, request)
         with self._lock:
             session = self._sessions.get(key)
         if session is None:
@@ -384,22 +386,38 @@ class BrowserService:
                     session = self._sessions.get(key)
                 if session is None:
                     session = self._create_session(key, profile)
-        if _operation(request) != "close":
-            return session.backend.handle(request)
-        # Сессия снимается до закрытия: упавший close не оставляет в map
-        # backend, который следующей операцией поднял бы второй Chromium.
-        with self._lock:
-            self._sessions.pop(key, None)
-        try:
-            result = session.backend.handle(request)
-        except BaseException:
-            self._strand(key, session.lease)
-            raise
-        if result.ok:
-            self._release_lease(session.lease)
-        else:
-            self._strand(key, session.lease)
-        return result
+        return session.backend.handle(request)
+
+    def _handle_close(
+        self, key: tuple[str, str], profile: BrowserProfile, request: ToolRequest
+    ) -> ToolResult:
+        """Close operation, serialized with creation/close for the profile.
+
+        Holding the creation lock across pop, backend close and lease
+        release means a concurrent creator waits instead of hitting
+        the closing session's flock as a spurious profile_busy, and a
+        session installed by a racing creator is the one closed.
+        """
+        with self._creation_lock(key):
+            with self._lock:
+                session = self._sessions.pop(key, None)
+            if session is None:
+                session = self._create_session(key, profile)
+                # Сессия снимается до закрытия: упавший close не оставляет
+                # в map backend, который следующей операцией поднял бы
+                # второй Chromium.
+                with self._lock:
+                    self._sessions.pop(key, None)
+            try:
+                result = session.backend.handle(request)
+            except BaseException:
+                self._strand(key, session.lease)
+                raise
+            if result.ok:
+                self._release_lease(session.lease)
+            else:
+                self._strand(key, session.lease)
+            return result
 
     def _creation_lock(self, key: tuple[str, str]) -> threading.RLock:
         with self._lock:
@@ -449,19 +467,27 @@ class BrowserService:
 
     def close(self, profile: BrowserProfile) -> None:
         key = self._key(profile)
-        with self._lock:
-            session = self._sessions.pop(key, None)
-        if session is not None:
-            self._close_session(key, session)
+        # Serialized with creation for this profile: a concurrent
+        # creator waits for the lease release instead of seeing the
+        # closing session's flock as a spurious profile_busy, and a
+        # session being constructed is closed, not leaked past close.
+        with self._creation_lock(key):
+            with self._lock:
+                session = self._sessions.pop(key, None)
+            if session is not None:
+                self._close_session(key, session)
 
     def close_all(self) -> None:
         with self._lock:
-            sessions = list(self._sessions.items())
-            self._sessions.clear()
+            keys = list(self._sessions)
         first_error: Exception | None = None
-        for key, session in sessions:
+        for key in keys:
             try:
-                self._close_session(key, session)
+                with self._creation_lock(key):
+                    with self._lock:
+                        session = self._sessions.pop(key, None)
+                    if session is not None:
+                        self._close_session(key, session)
             except Exception as exc:  # noqa: BLE001 - shutdown is best-effort
                 if first_error is None:
                     first_error = exc
