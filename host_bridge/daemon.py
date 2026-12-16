@@ -53,6 +53,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Final
 
+from host_bridge.confinement import ConfinementState, apply_worker_confinement
 from host_bridge.desktop import DesktopError, HostDesktopService, build_desktop_service
 from host_bridge.diag import HostDiagService
 from host_bridge.effect import EFFECT_BUILD_FAILED, EFFECT_KINDS, EffectEmitter
@@ -248,6 +249,8 @@ class HostBridgeDaemon:
         diag_service: HostDiagService | None = None,
         desktop_service: HostDesktopService | None = None,
         capability_deadlines: Mapping[str, float] | None = None,
+        worker_confinement: bool = False,
+        confinement_apply_fn: Callable[..., ConfinementState] | None = None,
     ) -> None:
         self._socket_path = socket_path
         # Qualify the socket directory before building any service
@@ -279,6 +282,11 @@ class HostBridgeDaemon:
             )
         )
         self._fs_service.bind_effect_emitter(self._effect_emitter)
+        self._worker_confinement = worker_confinement
+        self._confinement_apply_fn = (
+            confinement_apply_fn if confinement_apply_fn is not None else apply_worker_confinement
+        )
+        self._confinement_state: ConfinementState | None = None
         self._process_service = (
             process_service
             if process_service is not None
@@ -287,6 +295,9 @@ class HostBridgeDaemon:
                 self._fs_service,
                 runtime_dir=socket_path.parent,
                 effect_emitter=self._effect_emitter,
+                # Confined worker: the reaper must start after
+                # restrict or it stays outside the Landlock domain.
+                autostart_reaper=not worker_confinement,
             )
         )
         self._process_service.bind_effect_emitter(self._effect_emitter)
@@ -317,6 +328,18 @@ class HostBridgeDaemon:
         )
         if self._desktop_service is not None:
             self._desktop_service.bind_effect_emitter(self._effect_emitter)
+        if worker_confinement and (
+            self._process_service.has_profiles() or self._desktop_service is not None
+        ):
+            # Split boundary slice 1 (E03-T11 §9.1): spawn surfaces
+            # belong to the broker (§9.2), which does not exist yet.
+            # Confined + configured spawn is a typed startup refusal,
+            # never a silently degraded desktop/process capability.
+            raise BridgeConfigError(
+                "worker confinement is enabled but process profiles or a "
+                "desktop section are configured; spawn surfaces require "
+                "the broker (E03-T11 split, broker pending)"
+            )
         self._listener: socket.socket | None = None
         self._socket_identity: tuple[int, int] | None = None
         # Exclusive-ownership lock file (E03-T06): held from start()
@@ -429,6 +452,18 @@ class HostBridgeDaemon:
             # by a dead daemon. Any failure is fatal — serving with
             # an unknown tree alive would violate ownership.
             self._process_service.reap_orphans()
+            # Worker confinement (E03-T11 split §9.1): restrict after
+            # lock/bind/orphan sweep (all of which need unconfined
+            # startup access: systemctl exec, socket bind) and before
+            # probes/serve. Fail-closed: any confinement failure is a
+            # BridgeConfigError and the daemon does not serve. The
+            # reaper starts only now, inheriting the domain.
+            if self._worker_confinement:
+                self._confinement_state = self._confinement_apply_fn(
+                    self._fs_service.registry,
+                    socket_dir=parent,
+                )
+            self._process_service.start_reaper()
         except BaseException:
             if listener is not None:
                 listener.close()
@@ -1118,6 +1153,10 @@ class HostBridgeDaemon:
                 "capabilities": capabilities,
                 "roots": self._fs_service.roots_description(),
                 "profiles": profiles,
+                # Honest confinement state (E03-T11 §4.2): "enforced"
+                # only after a successful restrict + self-probe in
+                # start(); an opt-in that failed never reaches serve.
+                "confinement": ("enforced" if self._confinement_state is not None else "disabled"),
             }
             if desktop_readiness is not None:
                 # Additive: existing clients read ``capabilities`` only

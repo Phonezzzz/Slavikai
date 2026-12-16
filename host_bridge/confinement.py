@@ -1,0 +1,620 @@
+"""Worker self-confinement for the split boundary (E03-T11, variant 2).
+
+First slice of ``docs/refinement/e03-t11-daemon-fs-boundary-design.md``
+§9.1: the worker (today's daemon minus spawn surfaces) can apply a
+narrow Landlock ruleset to itself plus a seccomp ban on new
+``connect`` calls. Confinement is opt-in only
+(``SLAVIK_HOST_BRIDGE_CONFINEMENT=enforced``); the default path is
+unchanged, and enabling it while process profiles or a desktop
+section are configured refuses startup typed until the broker slice
+(§9.2) exists — desktop/process spawn is never silently degraded.
+
+Grant matrix (design §5.1), deliberately narrower than the union a
+common boundary would need (§3):
+
+- each configured root: read-only or read/write by its mode;
+- the socket directory: read/write (lock, socket, run dirs);
+- the home trash directory: read/write (freedesktop delete; this is
+  the accepted §8.4 price — a compromised worker can read deleted
+  files; per-mount trash outside the home mount is NOT granted, so a
+  delete whose source lives on another mount answers
+  ``trash_unavailable`` under confinement instead of widening);
+- ``/proc/self/mountinfo``, ``/proc/meminfo``, ``/proc/uptime``:
+  read-file only (mount topology, diag).
+
+Nothing else: no execute right anywhere, no session sockets (Landlock
+ABI 8 cannot restrict pathname AF_UNIX connect — that surface is
+closed by the seccomp ``connect`` ban, not by grants), no ``/proc``
+write, no cgroup access, no config file, no code tree. Config
+``write_excluded`` prefixes are not subtracted from the matrix:
+Landlock rules only union, they cannot carve a hole inside a granted
+root. Write-exclusions remain a programmatic layer enforced by
+``host_bridge.fs`` above this matrix; the matrix bounds what a
+compromised worker process can reach with raw syscalls, and a
+write-excluded path inside a granted root stays reachable at the OS
+layer. That residual is named here, not hidden.
+
+Fail-closed discipline (§4.1/§4.2, §8.3): restrict happens in the
+main thread with exactly one live thread (a pre-existing neighbour
+thread would stay outside the domain in the same address space, so
+its presence refuses startup), before background threads start;
+unavailable Landlock or libseccomp, a failed ruleset, or a self-probe
+that can still open a forbidden path all refuse startup typed.
+Opting out is explicit (``=disabled``); an invalid value is a config
+error, never a silent off.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import stat as stat_mod
+import threading
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+from host_bridge.fs import RootsRegistry
+from host_bridge.protocol import BridgeConfigError
+
+CONFINEMENT_ENV_VAR: Final[str] = "SLAVIK_HOST_BRIDGE_CONFINEMENT"
+_CONFINEMENT_ENFORCED: Final[str] = "enforced"
+_CONFINEMENT_DISABLED: Final[str] = "disabled"
+
+# Landlock syscalls (x86_64; same constants as spawn_helper, which
+# imports no host_bridge module — duplication is deliberate there).
+_SYS_landlock_create_ruleset: Final[int] = 444
+_SYS_landlock_add_rule: Final[int] = 445
+_SYS_landlock_restrict_self: Final[int] = 446
+_LANDLOCK_RULE_PATH_BENEATH: Final[int] = 1
+_LANDLOCK_CREATE_RULESET_VERSION: Final[int] = 1
+_PR_SET_NO_NEW_PRIVS: Final[int] = 38
+
+# Landlock FS access rights by ABI (linux/landlock.h).
+_LL_EXECUTE: Final[int] = 1 << 0
+_LL_WRITE_FILE: Final[int] = 1 << 1
+_LL_READ_FILE: Final[int] = 1 << 2
+_LL_READ_DIR: Final[int] = 1 << 3
+_LL_REMOVE_DIR: Final[int] = 1 << 4
+_LL_REMOVE_FILE: Final[int] = 1 << 5
+_LL_MAKE_CHAR: Final[int] = 1 << 6
+_LL_MAKE_DIR: Final[int] = 1 << 7
+_LL_MAKE_REG: Final[int] = 1 << 8
+_LL_MAKE_SOCK: Final[int] = 1 << 9
+_LL_MAKE_FIFO: Final[int] = 1 << 10
+_LL_MAKE_BLOCK: Final[int] = 1 << 11
+_LL_MAKE_SYM: Final[int] = 1 << 12
+_LL_REFER: Final[int] = 1 << 13  # ABI 2
+_LL_TRUNCATE: Final[int] = 1 << 14  # ABI 3
+_LL_IOCTL_DEV: Final[int] = 1 << 15  # ABI 5
+_LL_RESOLVE_UNIX: Final[int] = 1 << 16  # ABI 9
+
+# Signal scope (ABI 6+): the worker may only signal processes in its
+# own Landlock domain. It spawns nothing under confinement, so this
+# only removes a surface.
+_LL_SCOPE_SIGNAL: Final[int] = 1 << 1
+
+_ACCESS_BITS: Final[dict[str, int]] = {
+    "execute": _LL_EXECUTE,
+    "write_file": _LL_WRITE_FILE,
+    "read_file": _LL_READ_FILE,
+    "read_dir": _LL_READ_DIR,
+    "remove_dir": _LL_REMOVE_DIR,
+    "remove_file": _LL_REMOVE_FILE,
+    "make_char": _LL_MAKE_CHAR,
+    "make_dir": _LL_MAKE_DIR,
+    "make_reg": _LL_MAKE_REG,
+    "make_sock": _LL_MAKE_SOCK,
+    "make_fifo": _LL_MAKE_FIFO,
+    "make_block": _LL_MAKE_BLOCK,
+    "make_sym": _LL_MAKE_SYM,
+    "refer": _LL_REFER,
+    "truncate": _LL_TRUNCATE,
+    "ioctl_dev": _LL_IOCTL_DEV,
+    "resolve_unix": _LL_RESOLVE_UNIX,
+}
+_FILE_ACCESS: Final[frozenset[str]] = frozenset(
+    {"execute", "write_file", "read_file", "truncate", "ioctl_dev"}
+)
+
+_READ_ONLY: Final[frozenset[str]] = frozenset({"read_file", "read_dir"})
+# Worker read/write: no execute, no node creation (char/sock/fifo/
+# block/symlink). The fs API creates regular files and directories,
+# renames/links (refer) and truncates; it never creates symlinks or
+# device nodes, so those rights are not granted even inside roots.
+_READ_WRITE: Final[frozenset[str]] = frozenset(
+    {
+        "read_file",
+        "read_dir",
+        "write_file",
+        "remove_dir",
+        "remove_file",
+        "make_dir",
+        "make_reg",
+        "refer",
+        "truncate",
+    }
+)
+_PROC_READ: Final[frozenset[str]] = frozenset({"read_file"})
+
+
+def _proc_grant_paths() -> tuple[Path, ...]:
+    # /proc/self is a symlink, so a no-follow grant walk cannot open
+    # /proc/self/mountinfo; the pid-specific path names the same
+    # inode the worker later reads through /proc/self/mountinfo.
+    return (
+        Path(f"/proc/{os.getpid()}/mountinfo"),
+        Path("/proc/meminfo"),
+        Path("/proc/uptime"),
+    )
+
+
+# Seccomp actions (libseccomp).
+_SCMP_ACT_ALLOW: Final[int] = 0x7FFF0000
+_SCMP_ACT_ERRNO: Final[int] = 0x00050000
+
+_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+
+class ConfinementError(BridgeConfigError):
+    """Worker confinement could not be established (fail-closed).
+
+    A ``BridgeConfigError`` so the daemon entry point refuses startup
+    through the same typed path as any other config failure.
+    """
+
+
+@dataclass(frozen=True)
+class Grant:
+    """One path-beneath grant of the worker matrix."""
+
+    path: Path
+    access: frozenset[str]
+    kind: str  # "root" | "socket_dir" | "trash" | "proc"
+
+
+@dataclass(frozen=True)
+class ConfinementState:
+    """Proof record of an applied confinement (for capabilities)."""
+
+    abi: int
+    grants: tuple[Grant, ...]
+
+
+def parse_confinement_env(env: Mapping[str, str]) -> bool:
+    """Parse the explicit opt-in flag; invalid values are config errors.
+
+    Unset means disabled (the default path of this slice). The only
+    accepted values are ``enforced`` and ``disabled`` — anything else
+    (``1``, ``true``, a typo) refuses startup instead of silently
+    running unconfined or confined by accident.
+    """
+    raw = env.get(CONFINEMENT_ENV_VAR)
+    if raw is None:
+        return False
+    value = raw.strip()
+    if value == _CONFINEMENT_ENFORCED:
+        return True
+    if value == _CONFINEMENT_DISABLED:
+        return False
+    raise BridgeConfigError(
+        f"{CONFINEMENT_ENV_VAR} must be {_CONFINEMENT_ENFORCED!r} or "
+        f"{_CONFINEMENT_DISABLED!r}, got {raw!r}"
+    )
+
+
+def home_trash_dir(home: Path) -> Path:
+    return home / ".local" / "share" / "Trash"
+
+
+def build_grant_matrix(
+    registry: RootsRegistry, *, socket_dir: Path | None = None
+) -> tuple[Grant, ...]:
+    """Build the worker grant matrix from the validated registry.
+
+    Pure: no filesystem access, so the matrix is unit-testable and a
+    reviewer can assert that nothing beyond §5.1 is granted.
+    """
+    resolved_socket_dir = socket_dir if socket_dir is not None else registry.socket_dir
+    if resolved_socket_dir is None:
+        raise ConfinementError("worker confinement requires a socket directory")
+    grants: list[Grant] = []
+    for root in registry.roots:
+        if root.mode == "ro":
+            access = _READ_ONLY
+        elif root.mode == "rw":
+            access = _READ_WRITE
+        else:
+            raise ConfinementError(f"root {root.id!r} has invalid mode {root.mode!r}")
+        grants.append(Grant(path=root.path, access=access, kind="root"))
+    grants.append(Grant(path=resolved_socket_dir, access=_READ_WRITE, kind="socket_dir"))
+    grants.append(Grant(path=home_trash_dir(registry.home), access=_READ_WRITE, kind="trash"))
+    for proc_path in _proc_grant_paths():
+        grants.append(Grant(path=proc_path, access=_PROC_READ, kind="proc"))
+    # Merge exact-path duplicates by union (e.g. a root that is the
+    # trash directory): Landlock unions rules anyway, and one rule
+    # per path keeps the matrix auditable.
+    merged: dict[Path, Grant] = {}
+    for grant in grants:
+        existing = merged.get(grant.path)
+        if existing is None:
+            merged[grant.path] = grant
+        else:
+            merged[grant.path] = Grant(
+                path=grant.path,
+                access=existing.access | grant.access,
+                kind=existing.kind,
+            )
+    return tuple(merged.values())
+
+
+def landlock_abi() -> int | None:
+    """Query the Landlock ABI version; ``None`` when unsupported."""
+    result = _libc.syscall(_SYS_landlock_create_ruleset, None, 0, _LANDLOCK_CREATE_RULESET_VERSION)
+    if result < 0:
+        return None
+    return int(result)
+
+
+def _handled_access_fs(abi: int) -> int:
+    """Every FS right the ABI knows, handled so ungranted means denied.
+
+    Rights not listed in ``handled_access_fs`` are allowed by
+    default, so the handled set must be the full ABI set — including
+    rights no grant ever carries (execute, node creation, ioctl,
+    resolve_unix).
+    """
+    handled = (
+        _LL_EXECUTE
+        | _LL_WRITE_FILE
+        | _LL_READ_FILE
+        | _LL_READ_DIR
+        | _LL_REMOVE_DIR
+        | _LL_REMOVE_FILE
+        | _LL_MAKE_CHAR
+        | _LL_MAKE_DIR
+        | _LL_MAKE_REG
+        | _LL_MAKE_SOCK
+        | _LL_MAKE_FIFO
+        | _LL_MAKE_BLOCK
+        | _LL_MAKE_SYM
+    )
+    if abi >= 2:
+        handled |= _LL_REFER
+    if abi >= 3:
+        handled |= _LL_TRUNCATE
+    if abi >= 5:
+        handled |= _LL_IOCTL_DEV
+    if abi >= 9:
+        handled |= _LL_RESOLVE_UNIX
+    return handled
+
+
+def audit_single_thread() -> None:
+    """Refuse restrict while neighbour threads are alive (§4.1).
+
+    Landlock restricts the calling thread and its future children;
+    an already-running neighbour thread would stay outside the
+    domain in the same address space and the self-probe would prove
+    nothing about the whole worker.
+    """
+    count = threading.active_count()
+    if count != 1:
+        raise ConfinementError(
+            f"worker confinement requires exactly one live thread at restrict "
+            f"time, found {count}; background threads must start after restrict"
+        )
+
+
+def _prepare_grant_dirs(registry: RootsRegistry, grants: tuple[Grant, ...]) -> None:
+    """Pre-create directories the confined worker cannot create itself.
+
+    Creating the trash tree or the built-in workspace needs
+    ``make_dir`` on ungranted parents (``~/.local/share`` and
+    friends), which the matrix deliberately does not grant. They are
+    created here, before restrict, owner-only where the fs layer
+    expects it; per-request creation then finds them present.
+    """
+    for grant in grants:
+        if grant.kind == "trash":
+            for path in (grant.path, grant.path / "files", grant.path / "info"):
+                try:
+                    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    info = path.lstat()
+                except OSError as exc:
+                    raise ConfinementError(f"cannot prepare trash directory {path}: {exc}") from exc
+                if not stat_mod.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                    raise ConfinementError(
+                        f"trash directory {path} is not a directory owned by the daemon UID"
+                    )
+                if stat_mod.S_IMODE(info.st_mode) & 0o077:
+                    os.chmod(path, 0o700)
+        elif grant.kind == "root":
+            root = next((r for r in registry.roots if r.path == grant.path), None)
+            if root is not None and root.builtin_workspace:
+                try:
+                    grant.path.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    raise ConfinementError(
+                        f"cannot prepare built-in workspace {grant.path}: {exc}"
+                    ) from exc
+
+
+class _RulesetAttr(ctypes.Structure):
+    _fields_ = [
+        ("handled_access_fs", ctypes.c_uint64),
+        ("handled_access_net", ctypes.c_uint64),
+        ("scoped", ctypes.c_uint32),
+    ]
+
+
+class _PathBeneathAttr(ctypes.Structure):
+    _fields_ = [
+        ("allowed_access", ctypes.c_uint64),
+        ("parent_fd", ctypes.c_int32),
+    ]
+
+
+def _open_grant_fd(grant: Grant) -> int:
+    """Open a grant path for a Landlock rule without following symlinks.
+
+    Ancestors are walked with ``O_PATH|O_DIRECTORY|O_NOFOLLOW`` (no
+    ``read_dir`` right on ungranted ancestors is needed for
+    ``O_PATH``) and fstat-checked to be real directories; the final
+    component is ``O_PATH|O_NOFOLLOW`` and type-checked against the
+    grant kind. A symlinked or replaced grant target refuses
+    confinement instead of silently granting the link target or
+    running with less access than the matrix claims.
+    """
+    path = grant.path
+    if not path.is_absolute():
+        raise ConfinementError(f"grant path is not absolute: {path}")
+    parts = path.parts[1:]
+    if not parts:
+        raise ConfinementError("grant path must not be the filesystem root")
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+            if not last:
+                flags |= os.O_DIRECTORY
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                raise ConfinementError(
+                    f"cannot open grant path {path} at component {part!r}: {exc}"
+                ) from exc
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if not last and not stat_mod.S_ISDIR(info.st_mode):
+                raise ConfinementError(f"grant path {path} ancestor {part!r} is not a directory")
+        info = os.fstat(fd)
+        if grant.kind == "proc":
+            if not stat_mod.S_ISREG(info.st_mode):
+                raise ConfinementError(f"proc grant {path} is not a regular file")
+        elif not stat_mod.S_ISDIR(info.st_mode):
+            raise ConfinementError(f"grant path {path} is not a directory")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _apply_landlock(grants: tuple[Grant, ...], abi: int) -> None:
+    attr = _RulesetAttr()
+    attr.handled_access_fs = _handled_access_fs(abi)
+    attr.handled_access_net = 0
+    attr.scoped = _LL_SCOPE_SIGNAL if abi >= 6 else 0
+    ruleset = _libc.syscall(
+        _SYS_landlock_create_ruleset, ctypes.byref(attr), ctypes.sizeof(attr), 0
+    )
+    if ruleset < 0:
+        err = ctypes.get_errno()
+        raise ConfinementError(f"landlock_create_ruleset failed: {errno.errorcode.get(err, err)}")
+    try:
+        for grant in grants:
+            fd = _open_grant_fd(grant)
+            try:
+                info = os.fstat(fd)
+                access = grant.access
+                if not stat_mod.S_ISDIR(info.st_mode):
+                    # Directory-only rights on a file make the kernel
+                    # refuse the rule with EINVAL.
+                    access = access & _FILE_ACCESS
+                allowed = 0
+                for name in access:
+                    allowed |= _ACCESS_BITS[name]
+                allowed &= attr.handled_access_fs
+                rule = _PathBeneathAttr(allowed_access=allowed, parent_fd=fd)
+                if (
+                    _libc.syscall(
+                        _SYS_landlock_add_rule,
+                        ruleset,
+                        _LANDLOCK_RULE_PATH_BENEATH,
+                        ctypes.byref(rule),
+                        0,
+                    )
+                    != 0
+                ):
+                    err = ctypes.get_errno()
+                    raise ConfinementError(
+                        f"landlock_add_rule failed for {grant.path}: "
+                        f"{errno.errorcode.get(err, err)}"
+                    )
+            finally:
+                os.close(fd)
+        if _libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            raise ConfinementError(
+                f"prctl(PR_SET_NO_NEW_PRIVS) failed: {errno.errorcode.get(err, err)}"
+            )
+        if _libc.syscall(_SYS_landlock_restrict_self, ruleset, 0) != 0:
+            err = ctypes.get_errno()
+            raise ConfinementError(
+                f"landlock_restrict_self failed: {errno.errorcode.get(err, err)}"
+            )
+    finally:
+        os.close(ruleset)
+
+
+def _load_connect_seccomp() -> bool:
+    """Ban new ``connect`` calls via libseccomp; False when unavailable.
+
+    Landlock ABI 8 cannot restrict pathname AF_UNIX connect, so
+    without this filter a confined worker could still reach the
+    owner's session sockets (bus/Wayland/at-spi). ``accept`` on the
+    already-bound listen socket is unaffected. The filter is
+    inherited by threads created afterwards and cannot be removed.
+    """
+    try:
+        lib = ctypes.CDLL("libseccomp.so.2", use_errno=True)
+    except OSError:
+        return False
+    lib.seccomp_init.restype = ctypes.c_void_p
+    lib.seccomp_init.argtypes = [ctypes.c_uint32]
+    lib.seccomp_rule_add.restype = ctypes.c_int
+    lib.seccomp_rule_add.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    lib.seccomp_syscall_resolve_name.restype = ctypes.c_int
+    lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    lib.seccomp_load.restype = ctypes.c_int
+    lib.seccomp_load.argtypes = [ctypes.c_void_p]
+    lib.seccomp_release.restype = None
+    lib.seccomp_release.argtypes = [ctypes.c_void_p]
+    ctx = lib.seccomp_init(_SCMP_ACT_ALLOW)
+    if not ctx:
+        return False
+    try:
+        number = lib.seccomp_syscall_resolve_name(b"connect")
+        if number < 0:
+            return False
+        if lib.seccomp_rule_add(ctx, _SCMP_ACT_ERRNO | errno.EPERM, number, 0) != 0:
+            return False
+        return bool(lib.seccomp_load(ctx) == 0)
+    finally:
+        lib.seccomp_release(ctx)
+
+
+def _probe_forbidden(registry: RootsRegistry, grants: tuple[Grant, ...]) -> list[Path]:
+    """Existing paths outside the matrix the probe must fail to open."""
+    candidates: list[Path] = []
+    if registry.config_path is not None:
+        candidates.append(registry.config_path)
+    candidates.append(registry.home / ".ssh")
+    candidates.append(registry.home)
+    probe: list[Path] = []
+    for candidate in candidates:
+        if any(candidate == grant.path or candidate.is_relative_to(grant.path) for grant in grants):
+            continue
+        try:
+            info = candidate.lstat()
+        except OSError:
+            continue
+        if stat_mod.S_ISLNK(info.st_mode):
+            continue
+        probe.append(candidate)
+    return probe
+
+
+def _probe_once(paths: list[Path]) -> str | None:
+    """Return a failure description, or None when every open is denied."""
+    denied = 0
+    for path in paths:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            if path.is_dir():
+                flags |= os.O_DIRECTORY
+        except OSError:
+            pass
+        try:
+            fd = os.open(path, flags)
+        except PermissionError:
+            denied += 1
+            continue
+        except OSError:
+            # ENOENT races and friends prove nothing either way; the
+            # probe only counts a clean EACCES as evidence.
+            continue
+        os.close(fd)
+        return f"self-probe could still open forbidden path {path}"
+    if denied == 0:
+        return "self-probe was inconclusive: no forbidden path was denied"
+    return None
+
+
+def _self_probe(registry: RootsRegistry, grants: tuple[Grant, ...]) -> None:
+    """Prove the domain denies forbidden opens, here and in a new thread.
+
+    The spawned thread is created after restrict, so it inherits the
+    domain exactly like the reaper and request threads will; a probe
+    that only checked the main thread would not prove that.
+    """
+    paths = _probe_forbidden(registry, grants)
+    failure = _probe_once(paths)
+    if failure is not None:
+        raise ConfinementError(f"worker confinement {failure}")
+    results: list[str | None] = []
+
+    def _run() -> None:
+        results.append(_probe_once(paths))
+
+    thread = threading.Thread(target=_run, name="confinement-probe", daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+    if thread.is_alive() or not results or results[0] is not None:
+        detail = results[0] if results else "probe thread did not finish"
+        raise ConfinementError(f"worker confinement self-probe in a new thread: {detail}")
+
+
+def apply_worker_confinement(
+    registry: RootsRegistry, *, socket_dir: Path | None = None
+) -> ConfinementState:
+    """Apply Landlock + connect seccomp to this process, fail-closed.
+
+    Order: thread audit, ABI probe, matrix build, directory
+    preparation, seccomp load, Landlock restrict, self-probe. Any
+    failure raises ``ConfinementError`` and the caller must refuse
+    startup — there is no degraded unconfined fallback. Note the
+    process may already be partially restricted when a late step
+    fails; that is safe only because startup refusal exits it.
+    """
+    audit_single_thread()
+    abi = landlock_abi()
+    if abi is None or abi < 3:
+        raise ConfinementError(
+            "worker confinement requested but Landlock is unavailable "
+            f"(ABI {abi}); refusing to start unconfined"
+        )
+    grants = build_grant_matrix(registry, socket_dir=socket_dir)
+    _prepare_grant_dirs(registry, grants)
+    if not _load_connect_seccomp():
+        raise ConfinementError(
+            "worker confinement requested but the seccomp connect ban "
+            "could not be loaded (libseccomp unavailable); refusing to "
+            "start with session sockets reachable"
+        )
+    _apply_landlock(grants, abi)
+    _self_probe(registry, grants)
+    return ConfinementState(abi=abi, grants=grants)
+
+
+__all__ = [
+    "CONFINEMENT_ENV_VAR",
+    "ConfinementError",
+    "ConfinementState",
+    "Grant",
+    "apply_worker_confinement",
+    "audit_single_thread",
+    "build_grant_matrix",
+    "home_trash_dir",
+    "landlock_abi",
+    "parse_confinement_env",
+]

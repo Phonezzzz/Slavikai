@@ -223,6 +223,8 @@ def _trash_candidate(name: str, attempt: int) -> str:
 
 
 _DIR_OPEN_FLAGS: Final[int] = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# Ungranted root ancestors (E03-T11): O_PATH pins without read_dir.
+_ANCESTOR_OPEN_FLAGS: Final[int] = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class CancelToken:
@@ -288,8 +290,11 @@ def _ensure_private_trash_dir(path: Path) -> None:
     user (or not a real directory) is refused, never used or
     chmodded.
     """
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = path.lstat()
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = path.lstat()
     if not stat_mod.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise FsError("trash_unavailable", "trash directory is not owned by the user")
     if stat_mod.S_IMODE(st.st_mode) & 0o077:
@@ -373,6 +378,12 @@ class RootsRegistry:
     # Raw "desktop" section (E03-T10); validated by
     # host_bridge.desktop, never interpreted here.
     desktop_raw: dict[str, object] | None = None
+    # Whether the config carries a non-empty "process_profiles"
+    # section (E03-T11 split): the profiles themselves are validated
+    # by host_bridge.process.load_profiles, but worker confinement
+    # must know spawn surfaces are configured before building them.
+    # Default False keeps existing constructors compatible.
+    has_process_profiles: bool = False
 
     def by_id(self, root_id: str) -> Root | None:
         for root in self.roots:
@@ -554,6 +565,7 @@ def load_registry(
     raw_desktop = payload.get("desktop")
     if raw_desktop is not None and not isinstance(raw_desktop, dict):
         raise BridgeConfigError("host bridge config desktop must be an object")
+    raw_profiles = payload.get("process_profiles")
     return RootsRegistry(
         roots=tuple(roots),
         write_excluded=write_excluded,
@@ -561,6 +573,7 @@ def load_registry(
         config_path=config_path,
         socket_dir=socket_dir,
         desktop_raw=raw_desktop,
+        has_process_profiles=isinstance(raw_profiles, list) and bool(raw_profiles),
     )
 
 
@@ -965,18 +978,45 @@ class HostFsService:
             raise FsError("io_error", "mount topology unavailable") from exc
 
     def _open_root(self, root: Root) -> int:
-        if root.builtin_workspace:
+        # Built-in workspace is pre-created before worker confinement
+        # restricts (E03-T11); only create it here when it is actually
+        # absent, so a confined worker never needs make_dir on the
+        # ungranted parents of an existing workspace.
+        if root.builtin_workspace and not root.path.is_dir():
             root.path.mkdir(parents=True, exist_ok=True)
-        fd = os.open("/", _DIR_OPEN_FLAGS)
+        # Ancestors of the root are walked with O_PATH (E03-T11
+        # §4.1): opening them O_RDONLY would require read_dir on
+        # every ungranted ancestor (the owner's HOME included) under
+        # worker confinement. O_PATH pins the component without a
+        # content right; O_NOFOLLOW plus the fstat directory check
+        # keep the symlink refusal, and the final root is opened
+        # O_RDONLY under its grant.
+        parts = root.path.parts[1:]
+        if not parts:
+            return os.open("/", _DIR_OPEN_FLAGS)
+        fd = os.open("/", _ANCESTOR_OPEN_FLAGS)
         try:
-            for part in root.path.parts[1:]:
-                nfd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=fd)
+            for part in parts[:-1]:
+                nfd = os.open(part, _ANCESTOR_OPEN_FLAGS, dir_fd=fd)
+                try:
+                    info = os.fstat(nfd)
+                except BaseException:
+                    os.close(nfd)
+                    raise
+                if not stat_mod.S_ISDIR(info.st_mode):
+                    os.close(nfd)
+                    raise FsError(
+                        "path_outside_root",
+                        "root ancestor is not a directory",
+                    )
                 os.close(fd)
                 fd = nfd
+            root_fd = os.open(parts[-1], _DIR_OPEN_FLAGS, dir_fd=fd)
         except BaseException:
             os.close(fd)
             raise
-        return fd
+        os.close(fd)
+        return root_fd
 
     def _open_dirs(
         self,

@@ -113,7 +113,21 @@ non-regular lock и чужой UID отказываются typed `BridgeConfigE
 демон chmod'ил цель симлинка socket-dir в 0700 и служил из неё); режимы — через
 квалифицированный fd, socket bind под umask 0177 без chmod по пути; `bridge.*` отвергают
 неизвестные params typed `invalid_params`, как остальные capabilities. Claim
-`runtime.host_bridge.daemon` v34, по-прежнему partial.
+`runtime.host_bridge.daemon` v34, по-прежнему partial. Split boundary: Owner
+2026-12-16 принял вариант 2 design-а границы FS-изоляции (§8 дефолты по
+рекомендациям design-а); первый шаг §9.1 реализован — worker confinement
+(Landlock-матрица roots/socket-dir/home-trash/proc-read без exec и session
+surface, seccomp-запрет новых `connect`, self-probe, аудит одного потока,
+fail-closed) как явный opt-in `SLAVIK_HOST_BRIDGE_CONFINEMENT=enforced`,
+fd-walk предков root через `O_PATH`, закрытый broker-протокол §5.2 как
+проверяемый контракт (enum capabilities, generation binding, live_handles
+reconciliation) без broker-процесса. При включённом confinement
+сконфигурированные process profiles/desktop отказываются typed на старте
+(broker pending), default path не изменён, `bridge.capabilities` честно
+отдаёт `confinement: enforced|disabled`. Claim
+`runtime.host_bridge.daemon` v35, по-прежнему partial: broker-процесс и CUL
+relay (§9.2), включение confinement по умолчанию после owner-live (§9.3) и
+T11 acceptance остаются открытыми.
 
 **Пакет.** `docs/refinement/E03-T11.md`. Design границы FS-изоляции демона (grant matrix, self-Landlock vs split, решение TD/Owner): `docs/refinement/e03-t11-daemon-fs-boundary-design.md`.
 

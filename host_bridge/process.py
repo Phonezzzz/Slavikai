@@ -1938,6 +1938,7 @@ class HostProcessService:
         profiles: tuple[ProcessProfile, ...] = (),
         spawner: SystemdRunSpawner | None = None,
         effect_emitter: EffectEmitter | None = None,
+        autostart_reaper: bool = True,
     ) -> None:
         self.fs_service = fs_service
         self.registry = registry
@@ -1998,7 +1999,21 @@ class HostProcessService:
         self._reaper = threading.Thread(
             target=self._reap_loop, name="host-process-reaper", daemon=True
         )
-        self._reaper.start()
+        # Worker confinement (E03-T11 split) restricts in the main
+        # thread with exactly one live thread; a reaper started here
+        # would stay outside the Landlock domain. The confined path
+        # passes autostart_reaper=False and the daemon calls
+        # start_reaper() after restrict, so the reaper inherits the
+        # domain. Default behaviour is unchanged.
+        self._reaper_started = False
+        if autostart_reaper:
+            self.start_reaper()
+
+    def start_reaper(self) -> None:
+        """Start the reaper thread once (idempotent)."""
+        if not self._reaper_started:
+            self._reaper_started = True
+            self._reaper.start()
 
     # -- availability / probe ------------------------------------------------
 
@@ -3505,7 +3520,8 @@ class HostProcessService:
 
     def shutdown(self) -> None:
         self._stop.set()
-        self._reaper.join(timeout=2.0)
+        if self._reaper_started:
+            self._reaper.join(timeout=2.0)
         with self._lock:
             records = list(self._records.values())
         for record in records:
@@ -3524,6 +3540,7 @@ def build_process_service(
     runtime_dir: Path,
     spawner: SystemdRunSpawner | None = None,
     effect_emitter: EffectEmitter | None = None,
+    autostart_reaper: bool = True,
 ) -> HostProcessService:
     """Build the process service from the same registry as the FS roots."""
     profiles = load_profiles(registry)
@@ -3534,6 +3551,7 @@ def build_process_service(
         profiles=profiles,
         spawner=spawner,
         effect_emitter=effect_emitter,
+        autostart_reaper=autostart_reaper,
     )
 
 

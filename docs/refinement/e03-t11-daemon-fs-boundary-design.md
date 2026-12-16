@@ -4,8 +4,17 @@
 **Двигатель / worktree:** Interaction / `/home/ki/Project/Slavikai-t11-design`
 **Зависимости:** пакет `docs/refinement/E03-T11.md`, `DEC-E03-T11-ARCH-001` Q1,
 ADR-0013, roadmap §E03-T11, claim `runtime.host_bridge.daemon` v34 (`partial`).
-**Статус:** design-only. Документ ничего не реализует, не меняет поведение и не
-переводит claim из `partial`. Решение по варианту — TD/Owner.
+**Статус:** вариант 2 (split boundary) принят Owner 2026-12-16; дефолты §8
+зафиксированы по рекомендациям design-а (broker отдельным user service;
+fail-closed при недоступном Landlock и явный opt-out; trash-грант worker-у;
+зона CUL не блокер варианта 2, live-измерение только со свежим согласием;
+`cgroup.kill` у broker-а с namespace-префиксом). Первый шаг §9.1 реализован:
+worker confinement (Landlock-матрица roots/socket-dir/home-trash/proc-read,
+seccomp-запрет новых `connect`, self-probe, аудит одного потока) как явный
+opt-in и закрытый broker-протокол как проверяемый контракт без broker-процесса.
+Confinement по умолчанию не включён, spawn при включённом confinement
+отказывается typed до broker-среза §9.2, claim остаётся `partial`, T11
+acceptance не заявляется.
 
 ## 1. Цель и фактическое состояние
 
@@ -472,6 +481,12 @@ FS-части write по `/proc` (helper id-map), write по cgroup-поддер
 
 ## 8. Открытые вопросы TD/Owner
 
+Решения Owner 2026-12-16: вариант 2; broker отдельным user service;
+fail-closed при недоступном Landlock, opt-out только явный; trash-грант
+worker-у принят; измерение зоны CUL не блокер варианта 2 и live только со
+свежим согласием; `cgroup.kill` остаётся у broker-а с проверкой
+namespace-префикса unit-а. Исходные вопросы сохранены ниже как запись выбора.
+
 1. TD/Owner: вариант 2 (split) или вариант 1 (общая граница с перевыдачей
    §3)? Рекомендация design-а — 2.
 2. Owner: второй systemd user service для broker-а приемлем как deploy-цена?
@@ -494,7 +509,9 @@ FS-части write по `/proc` (helper id-map), write по cgroup-поддер
 
 ### Если вариант 2 (рекомендуемый)
 
-1. **Worker confinement без broker-а** (offline): ruleset builder из config
+1. **Worker confinement без broker-а** (offline) — **реализован первым
+   срезом** (opt-in, broker-протокол как контракт, spawn typed-отказ при
+   включённом confinement до п.2): ruleset builder из config
    (roots/socket-dir/trash/proc-read), restrict после загрузки config,
    self-probe, `confinement` в capabilities, fail-closed/opt-out по решению
    п.8.3. Desktop/process spawn временно отключаются typed при включённом
