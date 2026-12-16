@@ -62,6 +62,7 @@ import json
 import os
 import select
 import signal
+import stat
 import struct
 import sys
 import time
@@ -539,6 +540,18 @@ def _open_grant_fd(path: Path) -> int:
             if not last:
                 flags |= os.O_DIRECTORY
             child = os.open(part, flags, dir_fd=fd)
+            child_info = os.fstat(child)
+            if (
+                not last
+                and child_info.st_uid not in (0, os.geteuid())
+                and stat.S_IMODE(child_info.st_mode) & 0o200
+            ):
+                # A foreign-owned writable ancestor can rename or
+                # replace everything below it; only root- or
+                # daemon-owned (or non-writable, e.g. /proc)
+                # ancestors may pin a grant path.
+                os.close(child)
+                raise OSError(errno.EACCES, "grant path ancestor is foreign-owned")
             try:
                 os.close(fd)
             except OSError:

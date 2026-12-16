@@ -1042,6 +1042,18 @@ class HostFsService:
                         "path_outside_root",
                         "root ancestor is not a directory",
                     )
+                if info.st_uid not in (0, os.geteuid()) and (
+                    stat_mod.S_IMODE(info.st_mode) & 0o200
+                ):
+                    # A foreign-owned writable ancestor can rename
+                    # or replace the root below it; only root- or
+                    # daemon-owned (or non-writable) ancestors may
+                    # pin a root path.
+                    os.close(nfd)
+                    raise FsError(
+                        "path_outside_root",
+                        "root ancestor is foreign-owned",
+                    )
                 os.close(fd)
                 fd = nfd
             root_fd = os.open(parts[-1], _DIR_OPEN_FLAGS, dir_fd=fd)

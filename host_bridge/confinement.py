@@ -453,6 +453,14 @@ def _prepare_grant_dirs(registry: RootsRegistry, grants: tuple[Grant, ...]) -> N
                             f"cannot open trash directory {path} safely: {exc}"
                         ) from exc
                     try:
+                        # Re-verify the opened descriptor itself: the
+                        # directory could have been swapped between
+                        # lstat and open (same check as fs.py).
+                        fst = os.fstat(fd)
+                        if not stat_mod.S_ISDIR(fst.st_mode) or fst.st_uid != os.getuid():
+                            raise ConfinementError(
+                                f"trash directory {path} is not a directory owned by the daemon UID"
+                            )
                         os.fchmod(fd, 0o700)
                     except OSError as exc:
                         raise ConfinementError(
@@ -521,6 +529,18 @@ def _open_grant_fd(grant: Grant) -> int:
             info = os.fstat(fd)
             if not last and not stat_mod.S_ISDIR(info.st_mode):
                 raise ConfinementError(f"grant path {path} ancestor {part!r} is not a directory")
+            if (
+                not last
+                and info.st_uid not in (0, os.geteuid())
+                and stat_mod.S_IMODE(info.st_mode) & 0o200
+            ):
+                # A foreign-owned writable ancestor can rename or
+                # replace everything below it; only root- or
+                # daemon-owned (or non-writable, e.g. /proc)
+                # ancestors may pin a grant path.
+                raise ConfinementError(
+                    f"grant path {path} ancestor {part!r} is foreign-owned (uid {info.st_uid})"
+                )
         info = os.fstat(fd)
         if grant.kind == "proc":
             if not stat_mod.S_ISREG(info.st_mode):
