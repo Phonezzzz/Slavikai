@@ -390,11 +390,46 @@ def _read_cgroup() -> str:
         return ""
 
 
+_libseccomp_cache: ctypes.CDLL | None = None
+_libseccomp_tried = False
+
+
+def _load_libseccomp() -> ctypes.CDLL | None:
+    """Load libseccomp once: direct soname first, discovery fallback.
+
+    ``find_library`` may shell out to ldconfig/gcc and create temp
+    files; in the spawn child that runs after Landlock restrict
+    (no EXECUTE grant, no writable /tmp) and would fail even
+    though the library is installed (Codex review, PR #413). The
+    direct soname is tried first, discovery only on soname
+    failure, and the supervisor resolves it before fork so the
+    child inherits the cached handle.
+    """
+    global _libseccomp_cache, _libseccomp_tried
+    if _libseccomp_tried:
+        return _libseccomp_cache
+    _libseccomp_tried = True
+    try:
+        _libseccomp_cache = ctypes.CDLL("libseccomp.so.2", use_errno=True)
+        return _libseccomp_cache
+    except OSError:
+        pass
+    try:
+        name = ctypes.util.find_library("seccomp")
+    except OSError:
+        name = None
+    if name:
+        try:
+            _libseccomp_cache = ctypes.CDLL(name, use_errno=True)
+        except OSError:
+            _libseccomp_cache = None
+    return _libseccomp_cache
+
+
 def _load_seccomp() -> object:
     """Build the socket-ban filter with libseccomp; None if unavailable."""
-    try:
-        lib = ctypes.CDLL(ctypes.util.find_library("seccomp") or "libseccomp.so.2", use_errno=True)
-    except OSError:
+    lib = _load_libseccomp()
+    if lib is None:
         return None
     lib.seccomp_init.restype = ctypes.c_void_p
     lib.seccomp_init.argtypes = [ctypes.c_uint32]
@@ -834,6 +869,10 @@ class _Supervisor:
         ready_r, ready_w = os.pipe()
         go_r, go_w = os.pipe()
         os.set_blocking(exec_w, False)
+        # Resolve libseccomp before fork: discovery may shell out,
+        # which the Landlock-confined child cannot do; the child
+        # inherits the cached handle.
+        _load_libseccomp()
         pid = os.fork()
         if pid == 0:
             for fd in (out_r, err_r, exec_r, ready_r, go_w):

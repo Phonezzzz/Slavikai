@@ -518,13 +518,17 @@ def _apply_landlock(grants: tuple[Grant, ...], abi: int) -> None:
 
 # Syscalls the confined worker must never make (seccomp, EPERM):
 #
-# - ``connect``/``sendto``/``sendmsg``/``sendmmsg``: Landlock ABI 8
-#   cannot restrict pathname AF_UNIX access, so without this ban a
-#   confined worker could still reach the owner's session sockets
-#   (bus/Wayland/at-spi) — by connect, or by an addressed datagram
-#   sendto/sendmsg that never connects (Codex review, PR #413).
-#   Serving the already-accepted bridge connection uses send/recv
-#   and accept on the pre-bound listener, none of which is banned.
+# - ``connect``/``sendmsg``/``sendmmsg`` and *addressed* ``sendto``:
+#   Landlock ABI 8 cannot restrict pathname AF_UNIX access, so
+#   without this ban a confined worker could still reach the
+#   owner's session sockets (bus/Wayland/at-spi) — by connect, or
+#   by an addressed datagram sendto/sendmsg that never connects
+#   (Codex review, PR #413). ``sendto`` itself is only banned with
+#   a non-NULL destination address (seccomp arg filter on arg 4):
+#   glibc ``send()``/``sendall()`` on the already-accepted bridge
+#   connection is the same syscall with a NULL address and must
+#   keep working. ``accept`` on the pre-bound listener and
+#   ``recv`` are not banned.
 # - Path-based metadata families (chmod/chown/setxattr/utimensat and
 #   their *at/l* variants): Landlock does not restrict them at all,
 #   so path variants would let a compromised worker chmod the
@@ -538,7 +542,6 @@ def _apply_landlock(grants: tuple[Grant, ...], abi: int) -> None:
 #   The worker legitimately uses none of them.
 _DENIED_SYSCALLS: Final[tuple[str, ...]] = (
     "connect",
-    "sendto",
     "sendmsg",
     "sendmmsg",
     "chmod",
@@ -568,7 +571,54 @@ _DENIED_SYSCALLS: Final[tuple[str, ...]] = (
 # the filter cannot prove the ban, so loading fails closed. Newer
 # names (fchmodat2, setxattrat, ...) may be unknown to an older
 # libseccomp and are skipped, mirroring spawn_helper.
-_REQUIRED_DENIED: Final[frozenset[str]] = frozenset({"connect", "sendto", "sendmsg"})
+_REQUIRED_DENIED: Final[frozenset[str]] = frozenset({"connect", "sendmsg"})
+# SCMP_CMP_NE (libseccomp scmp_compare enum).
+_SCMP_CMP_NE: Final[int] = 1
+
+
+class _ScmpArgCmp(ctypes.Structure):
+    """struct scmp_arg_cmp (libseccomp) for arg-filtered rules."""
+
+    _fields_ = [
+        ("arg", ctypes.c_uint),
+        ("op", ctypes.c_int),
+        ("datum_a", ctypes.c_uint64),
+        ("datum_b", ctypes.c_uint64),
+    ]
+
+
+_libseccomp_cache: ctypes.CDLL | None = None
+_libseccomp_tried = False
+
+
+def _load_libseccomp() -> ctypes.CDLL | None:
+    """Load libseccomp once: direct soname first, discovery fallback.
+
+    ``find_library`` may shell out to ldconfig/gcc and create temp
+    files, so it must never run after Landlock/seccomp restrict
+    (Codex review, PR #413): the direct soname is tried first and
+    discovery only runs when the soname load fails, which in the
+    worker happens before restrict. The result is cached.
+    """
+    global _libseccomp_cache, _libseccomp_tried
+    if _libseccomp_tried:
+        return _libseccomp_cache
+    _libseccomp_tried = True
+    try:
+        _libseccomp_cache = ctypes.CDLL("libseccomp.so.2", use_errno=True)
+        return _libseccomp_cache
+    except OSError:
+        pass
+    try:
+        name = ctypes.util.find_library("seccomp")
+    except OSError:
+        name = None
+    if name:
+        try:
+            _libseccomp_cache = ctypes.CDLL(name, use_errno=True)
+        except OSError:
+            _libseccomp_cache = None
+    return _libseccomp_cache
 
 
 def _load_worker_seccomp() -> bool:
@@ -577,9 +627,8 @@ def _load_worker_seccomp() -> bool:
     The filter is inherited by threads created afterwards and
     cannot be removed.
     """
-    try:
-        lib = ctypes.CDLL(ctypes.util.find_library("seccomp") or "libseccomp.so.2", use_errno=True)
-    except OSError:
+    lib = _load_libseccomp()
+    if lib is None:
         return False
     lib.seccomp_init.restype = ctypes.c_void_p
     lib.seccomp_init.argtypes = [ctypes.c_uint32]
@@ -589,6 +638,14 @@ def _load_worker_seccomp() -> bool:
         ctypes.c_uint32,
         ctypes.c_int,
         ctypes.c_uint,
+    ]
+    lib.seccomp_rule_add_array.restype = ctypes.c_int
+    lib.seccomp_rule_add_array.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.POINTER(_ScmpArgCmp),
     ]
     lib.seccomp_syscall_resolve_name.restype = ctypes.c_int
     lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
@@ -608,6 +665,20 @@ def _load_worker_seccomp() -> bool:
                 continue
             if lib.seccomp_rule_add(ctx, _SCMP_ACT_ERRNO | errno.EPERM, number, 0) != 0:
                 return False
+        # Addressed sendto only: dest_addr (arg 4) != NULL. A NULL
+        # address is glibc send()/sendall() on the accepted bridge
+        # connection and stays allowed.
+        sendto = lib.seccomp_syscall_resolve_name(b"sendto")
+        if sendto < 0:
+            return False
+        cmp_addr = _ScmpArgCmp(arg=4, op=_SCMP_CMP_NE, datum_a=0, datum_b=0)
+        if (
+            lib.seccomp_rule_add_array(
+                ctx, _SCMP_ACT_ERRNO | errno.EPERM, sendto, 1, ctypes.byref(cmp_addr)
+            )
+            != 0
+        ):
+            return False
         return bool(lib.seccomp_load(ctx) == 0)
     finally:
         lib.seccomp_release(ctx)

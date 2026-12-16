@@ -225,7 +225,7 @@ def validate_broker_request(
             raise _invalid("params.payload must be an object (one MCP frame)")
         try:
             size = len(json.dumps(frame).encode("utf-8"))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise _invalid("params.payload must be JSON-serializable") from exc
         if size > _MAX_STDIO_PAYLOAD_BYTES:
             raise BrokerError("frame_too_large", "cul_stdio payload exceeds the frame budget")
@@ -376,6 +376,16 @@ class BrokerHandleRegistry:
         unit_name: str | None = None,
         now: float | None = None,
     ) -> BrokerHandle:
+        # A plain string kind (dynamic reconstruction across the
+        # seam) must not bypass the conflict check via identity
+        # comparison; coerce to the enum or refuse typed.
+        if not isinstance(kind, HandleKind):
+            try:
+                kind = HandleKind(kind)
+            except (ValueError, TypeError):
+                raise BrokerError(
+                    "invalid_handle_kind", f"unknown handle kind: {kind!r:.64}"
+                ) from None
         with self._lock:
             return self._register_locked(
                 kind,
@@ -398,7 +408,7 @@ class BrokerHandleRegistry:
             for handle in self._handles.values():
                 if (
                     not handle.stopped
-                    and handle.kind is kind
+                    and handle.kind == kind
                     and handle.principal_id == principal_id
                     and handle.run_id == run_id
                 ):
@@ -470,6 +480,8 @@ def reconcile_live_handles(
     known = set(known_bindings)
     actions: list[ReconcileAction] = []
     for entry in live:
+        if not isinstance(entry, Mapping):
+            raise BrokerError("malformed_handle", "live handle entry is not an object")
         handle_id = entry.get("handle_id")
         generation = entry.get("generation")
         if not isinstance(handle_id, str) or not handle_id:

@@ -499,6 +499,41 @@ def test_broker_registry_concurrent_register_conflict_is_atomic() -> None:
     assert len(registry.live_handles()) == 1
 
 
+def test_broker_validation_typed_rejections_for_hostile_shapes() -> None:
+    # Deeply nested payload: RecursionError must surface as a typed
+    # rejection, not crash validation.
+    deep: dict[str, object] = {}
+    cursor = deep
+    for _ in range(50000):
+        nxt: dict[str, object] = {}
+        cursor["x"] = nxt
+        cursor = nxt
+    with pytest.raises(BrokerError):
+        validate_broker_request(
+            {
+                "version": 1,
+                "request_id": "r-deep",
+                "capability": "broker.cul_stdio",
+                "params": {"handle_id": "h1", "generation": 1, "payload": deep},
+            },
+            unit_namespace="test",
+        )
+    # Non-mapping live entries are typed malformed_handle.
+    with pytest.raises(BrokerError) as excinfo:
+        reconcile_live_handles(["nope"], known_bindings=set())  # type: ignore[list-item]
+    assert excinfo.value.code == "malformed_handle"
+    # A plain-string kind coerces to the enum and still conflicts;
+    # an unknown kind is a typed refusal.
+    registry = BrokerHandleRegistry()
+    registry.register(HandleKind.CUL, principal_id="owner", run_id="run-1")
+    with pytest.raises(BrokerError) as excinfo:
+        registry.register("cul", principal_id="owner", run_id="run-1")  # type: ignore[arg-type]
+    assert excinfo.value.code == "handle_conflict"
+    with pytest.raises(BrokerError) as excinfo:
+        registry.register("nope")  # type: ignore[arg-type]
+    assert excinfo.value.code == "invalid_handle_kind"
+
+
 def test_broker_live_handles_reconciliation_plan() -> None:
     registry = BrokerHandleRegistry()
     known = registry.register(HandleKind.CUL, principal_id="owner", run_id="run-1")
@@ -586,6 +621,20 @@ def _sendto():
         conn.close()
 
 attempt("sendto", _sendto)
+
+def _stream_exchange():
+    # Accepted-connection traffic: glibc send()/sendall() is the
+    # sendto syscall with a NULL address and must stay allowed.
+    left, right = socket.socketpair()
+    try:
+        left.sendall(b"ping")
+        data = right.recv(4)
+        right.sendall(b"pong")
+        return data + b"/" + left.recv(4)
+    finally:
+        left.close(); right.close()
+
+attempt("stream_exchange", lambda: _stream_exchange().decode())
 # Path-based metadata outside the matrix is seccomp-denied even
 # though Landlock does not restrict chmod; fd-based fchmod on a
 # granted file (fs copy/trash tightening) stays allowed.
@@ -670,6 +719,7 @@ def test_real_landlock_worker_confinement_subprocess(tmp_path: Path) -> None:
     assert results["socket_dir_write"] == "ok"
     assert results["connect"] == "denied"
     assert results["sendto"] == "denied"
+    assert results["stream_exchange"] == "ping/pong"
     assert results["chmod_config"] == "denied"
     assert results["setxattr_config"] == "denied"
     assert results["fchmod_root"] == "ok"
