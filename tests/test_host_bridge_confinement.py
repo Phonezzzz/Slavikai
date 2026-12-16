@@ -635,9 +635,9 @@ def _stream_exchange():
         left.close(); right.close()
 
 attempt("stream_exchange", lambda: _stream_exchange().decode())
-# Path-based metadata outside the matrix is seccomp-denied even
-# though Landlock does not restrict chmod; fd-based fchmod on a
-# granted file (fs copy/trash tightening) stays allowed.
+# The whole metadata family is seccomp-denied, including fd-based
+# fchmod on a granted file (a read-only grant would otherwise
+# still yield a mutable-metadata fd).
 attempt("chmod_config", lambda: os.chmod(config, 0) or "ok")
 attempt("setxattr_config", lambda: os.setxattr(config, "user.x", b"1") or "ok")
 
@@ -680,6 +680,14 @@ delete = service.handle(
                   params={"root_id": "ws", "path": "new.txt"}),
     CancelToken(),
 )
+patch = service.handle(
+    BridgeRequest(version=1, request_id="r3", capability="host.fs.patch",
+                  params={"root_id": "ws", "path": "hello.txt",
+                          "patch": "@@ -1 +1 @@\n-hello\n+hello2\n"}),
+    CancelToken(),
+)
+results["fs_patch_applied"] = patch["applied"]
+results["fs_patch_mode"] = oct((root / "hello.txt").stat().st_mode & 0o777)
 results["fs_delete_trash"] = delete["trash_name"]
 results["trash_has_file"] = (home / ".local/share/Trash/files/new.txt").is_file()
 print(json.dumps(results))
@@ -690,7 +698,9 @@ print(json.dumps(results))
 def test_real_landlock_worker_confinement_subprocess(tmp_path: Path) -> None:
     registry = _registry(tmp_path)
     home = registry.home
-    (home / "Project" / "ws" / "hello.txt").write_text("hello", encoding="utf-8")
+    hello = home / "Project" / "ws" / "hello.txt"
+    hello.write_text("hello\n", encoding="utf-8")
+    hello.chmod(0o755)
     (home / ".ssh" / "id").write_text("secret", encoding="utf-8")
     config = home / ".config" / "slavikai" / "host-bridge.json"
     config.parent.mkdir(parents=True, exist_ok=True)
@@ -709,7 +719,7 @@ def test_real_landlock_worker_confinement_subprocess(tmp_path: Path) -> None:
     assert completed.returncode == 0, completed.stderr
     results = json.loads(completed.stdout.strip().splitlines()[-1])
     assert results["abi"] >= 3
-    assert results["root_read"] == "hello"
+    assert results["root_read"] == "hello\n"
     assert results["root_write"] == "ok"
     assert results["ro_write"] == "denied"
     assert results["config_read"] == "denied"
@@ -722,11 +732,13 @@ def test_real_landlock_worker_confinement_subprocess(tmp_path: Path) -> None:
     assert results["stream_exchange"] == "ping/pong"
     assert results["chmod_config"] == "denied"
     assert results["setxattr_config"] == "denied"
-    assert results["fchmod_root"] == "ok"
+    assert results["fchmod_root"] == "denied"
     assert results["symlink_rename"] == "ok"
     assert results["fifo_rename"] == "ok"
     assert results["exec"] == "denied"
     assert results["thread_config"] == "denied"
-    assert results["fs_read"] == "hello"
+    assert results["fs_read"] == "hello\n"
+    assert results["fs_patch_applied"] is True
+    assert results["fs_patch_mode"] == "0o755"
     assert results["fs_delete_trash"] == "new.txt"
     assert results["trash_has_file"] is True

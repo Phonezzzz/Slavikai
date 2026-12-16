@@ -224,7 +224,11 @@ def _trash_candidate(name: str, attempt: int) -> str:
 
 _DIR_OPEN_FLAGS: Final[int] = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 # Ungranted root ancestors (E03-T11): O_PATH pins without read_dir.
-_ANCESTOR_OPEN_FLAGS: Final[int] = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# O_PATH is Linux-only; the getattr guard keeps this module
+# importable on other platforms, where the ancestor walk falls
+# back to O_RDONLY opens (the daemon itself is Linux-only).
+_O_PATH: Final[int] = getattr(os, "O_PATH", 0)
+_ANCESTOR_OPEN_FLAGS: Final[int] = _O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class CancelToken:
@@ -307,7 +311,17 @@ def _ensure_private_trash_dir(path: Path) -> None:
             fst = os.fstat(fd)
             if not stat_mod.S_ISDIR(fst.st_mode) or fst.st_uid != os.getuid():
                 raise FsError("trash_unavailable", "trash directory is not owned by the user")
-            os.fchmod(fd, 0o700)
+            try:
+                os.fchmod(fd, 0o700)
+            except PermissionError as exc:
+                # Confined worker: metadata syscalls are seccomp-
+                # banned, so a loose trash dir cannot be tightened.
+                # Refuse typed instead of using a world-readable
+                # trash (ADR-0013 §7).
+                raise FsError(
+                    "trash_unavailable",
+                    "trash directory permissions cannot be tightened",
+                ) from exc
         finally:
             os.close(fd)
 
@@ -2399,10 +2413,13 @@ class HostFsService:
                     "effect does not fit the response frame budget",
                 )
             temp_name = _staging_name()
+            # Create the staging file with the original mode already:
+            # under worker confinement fchmod is seccomp-banned, so
+            # the open mode (subject to umask) is what publish gets.
             tfd = os.open(
                 temp_name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
-                0o600,
+                stat_mod.S_IMODE(st.st_mode),
                 dir_fd=pfd,
             )
             temp_identity: tuple[int, int] | None = None
@@ -2415,7 +2432,21 @@ class HostFsService:
                     # Preserve the original file's permission bits: the
                     # publish replaces the inode, so without this an
                     # executable 0755 file would silently become 0600.
-                    os.fchmod(tfd, stat_mod.S_IMODE(st.st_mode))
+                    # The staging file was created with that mode; this
+                    # fchmod only restores bits the umask stripped. Under
+                    # worker confinement fchmod is seccomp-banned: if
+                    # the created mode already matches, publish proceeds;
+                    # if bits were stripped and cannot be restored,
+                    # refuse typed instead of silently changing mode.
+                    desired_mode = stat_mod.S_IMODE(st.st_mode)
+                    try:
+                        os.fchmod(tfd, desired_mode)
+                    except PermissionError as exc:
+                        if stat_mod.S_IMODE(os.fstat(tfd).st_mode) != desired_mode:
+                            raise FsError(
+                                "mode_preservation_unavailable",
+                                "original file mode cannot be preserved under worker confinement",
+                            ) from exc
                     os.fsync(tfd)
                 finally:
                     os.close(tfd)

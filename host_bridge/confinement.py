@@ -529,14 +529,18 @@ def _apply_landlock(grants: tuple[Grant, ...], abi: int) -> None:
 #   connection is the same syscall with a NULL address and must
 #   keep working. ``accept`` on the pre-bound listener and
 #   ``recv`` are not banned.
-# - Path-based metadata families (chmod/chown/setxattr/utimensat and
-#   their *at/l* variants): Landlock does not restrict them at all,
-#   so path variants would let a compromised worker chmod the
-#   config or ACL files outside the grant matrix. The fd-based
-#   forms (fchmod/fchown/fsetxattr/fremovexattr) stay allowed: an
-#   fd can only name a file Landlock already let the worker open,
-#   and the fs service needs fchmod for mode-preserving copies and
-#   trash tightening inside grants.
+# - Metadata families (chmod/chown/setxattr/utimensat and their
+#   *at/l*/f* variants): Landlock does not restrict them at all.
+#   Path variants would let a compromised worker chmod the config
+#   or ACL files outside the grant matrix; fd variants are not
+#   safe either, because a read-only grant still yields an fd the
+#   owner may fchmod/fsetxattr, so metadata of ro-root files
+#   would stay mutable (Codex review, PR #413). The whole family
+#   is banned, mirroring spawn_helper. Legitimate fs operations
+#   adapt: patch staging is created with the target mode at open
+#   time (fchmod only as an unconfined exactness step, typed
+#   refusal when the mode cannot be preserved confined), and
+#   trash tightening refuses typed when it cannot tighten.
 # - ``io_uring_*`` would bypass the seccomp bans above entirely;
 #   ``ptrace``/``process_vm_*`` reach other processes directly.
 #   The worker legitimately uses none of them.
@@ -545,15 +549,19 @@ _DENIED_SYSCALLS: Final[tuple[str, ...]] = (
     "sendmsg",
     "sendmmsg",
     "chmod",
+    "fchmod",
     "fchmodat",
     "fchmodat2",
     "chown",
+    "fchown",
     "lchown",
     "fchownat",
     "setxattr",
+    "fsetxattr",
     "lsetxattr",
     "setxattrat",
     "removexattr",
+    "fremovexattr",
     "lremovexattr",
     "removexattrat",
     "utime",
