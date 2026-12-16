@@ -2898,8 +2898,23 @@ class HostProcessService:
         if (
             not isinstance(handle_id, str)
             or not isinstance(generation, int)
+            or isinstance(generation, bool)
             or unit_name != expected_unit
         ):
+            # The broker accepted the spawn, so a live handle may
+            # exist even though its description is malformed: stop
+            # it generation-bound instead of leaving it live until
+            # restart reconciliation (symmetric to the
+            # outcome-unknown branch above).
+            if isinstance(handle_id, str) and isinstance(generation, int):
+                try:
+                    self._broker_client.request(
+                        BrokerCapability.HANDLE_STOP,
+                        {"handle_id": handle_id, "generation": generation},
+                        timeout_s=10.0,
+                    )
+                except (BrokerUnavailable, BrokerRemoteError):
+                    pass
             raise ProcessError("spawn_failed", "broker returned a malformed process handle")
         return SpawnHandle(
             popen=None,

@@ -58,6 +58,7 @@ from host_bridge.broker import (
     BrokerError,
     broker_config_digest,
     reconcile_live_handles,
+    roots_digest,
 )
 from host_bridge.broker_client import (
     BrokerClient,
@@ -545,16 +546,21 @@ class HostBridgeDaemon:
             desktop_config = (
                 self._desktop_service.config if self._desktop_service is not None else None
             )
+            registry = self._fs_service.registry
             expected_digest = broker_config_digest(
                 self._process_service.profiles_digest(),
                 desktop_binary=(str(desktop_config.binary) if desktop_config is not None else None),
                 desktop_sha256=(desktop_config.sha256 if desktop_config is not None else None),
+                roots_digest_hex=roots_digest(
+                    ((root.id, str(root.path), root.mode) for root in registry.roots),
+                    (str(path) for path in registry.write_excluded),
+                ),
             )
             if hello.get("config_digest") != expected_digest:
                 raise BridgeConfigError(
                     "broker config digest does not match the worker config; "
                     "restart the broker so both sides load the same "
-                    "profile/desktop definitions"
+                    "profile/desktop/root definitions"
                 )
             result = self._broker_client.request(BrokerCapability.LIVE_HANDLES, {}, timeout_s=10.0)
             handles = result.get("handles")

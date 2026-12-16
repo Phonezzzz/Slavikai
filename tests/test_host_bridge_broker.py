@@ -971,3 +971,99 @@ def test_broker_process_stop_by_unit_name_alone_is_refused(
         assert repeat["already_stopped"] is True
     finally:
         broker.close()
+
+
+def test_roots_digest_is_wired_into_config_digest() -> None:
+    """P2 (Freebuff review): roots/write_excluded decide broker-side
+    cwd and grants, so the HELLO config digest must cover them — a
+    one-sided restart after a root change must mismatch."""
+    from host_bridge.broker import broker_config_digest, roots_digest
+
+    base = roots_digest([("ws", "/home/o/ws", "rw")], ["/home/o/ws/secret"])
+    # Order-insensitive, but sensitive to path, mode and exclusions.
+    assert base == roots_digest([("ws", "/home/o/ws", "rw")], ["/home/o/ws/secret"])
+    assert base != roots_digest([("ws", "/home/o/ws", "ro")], ["/home/o/ws/secret"])
+    assert base != roots_digest([("ws", "/home/o/other", "rw")], ["/home/o/ws/secret"])
+    assert base != roots_digest([("ws", "/home/o/ws", "rw")], [])
+    digest = broker_config_digest(
+        "profiles", desktop_binary=None, desktop_sha256=None, roots_digest_hex=base
+    )
+    other = broker_config_digest(
+        "profiles",
+        desktop_binary=None,
+        desktop_sha256=None,
+        roots_digest_hex=roots_digest([("ws", "/home/o/ws", "ro")], []),
+    )
+    assert digest != other
+
+
+def test_broker_run_dir_grant_uses_qualified_fd_identity(tmp_path: Path) -> None:
+    """P3 (Freebuff review): the broker-branch tmp grant identity
+    comes from the O_NOFOLLOW-qualified fd, and a planted symlink
+    run dir is refused instead of granting its target."""
+    from host_bridge.fs import CancelToken, HostFsService, Root, RootsRegistry
+    from host_bridge.process import (
+        ProcessError,
+        ProcessProfile,
+        _qualify_run_dirs,
+        prepare_process_spawn,
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    registry = RootsRegistry(
+        roots=(Root(id="ws", path=ws, mode="rw"),),
+        write_excluded=(),
+        home=tmp_path,
+    )
+    binary = Path("/bin/true")
+    info = binary.stat()
+    profile = ProcessProfile(
+        id="true",
+        binary=binary,
+        binary_dev=info.st_dev,
+        binary_ino=info.st_ino,
+        binary_size=info.st_size,
+        binary_mtime_ns=info.st_mtime_ns,
+        argv_prefix=(),
+        args=(),
+        cwd_root_id="ws",
+        cwd_parts=(),
+        env={},
+        timeout_s=30,
+    )
+    run_base = tmp_path / "run"
+    spec_dir = tmp_path / "specs"
+    spec_dir.mkdir()
+    process_id = "a" * 32
+    spec_path = prepare_process_spawn(
+        HostFsService(registry),
+        registry,
+        profile,
+        [],
+        process_id=process_id,
+        run_base=run_base,
+        timeout_s=30,
+        token=CancelToken(),
+        spec_dir=spec_dir,
+    )
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    tmp_dir = run_base / process_id / "tmp"
+    tmp_grants = [g for g in spec["grants"] if g["path"] == str(tmp_dir)]
+    assert len(tmp_grants) == 1
+    qualified = _qualify_run_dirs(run_base, process_id)
+    assert tmp_grants[0]["dev"] == qualified.st_dev
+    assert tmp_grants[0]["ino"] == qualified.st_ino
+    assert tmp_grants[0]["ino"] == tmp_dir.stat().st_ino
+
+    # A symlink planted where the run dir belongs is refused typed,
+    # never qualified through to its target.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    planted_id = "b" * 32
+    run_base.mkdir(exist_ok=True)
+    (run_base / planted_id).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ProcessError) as refused:
+        _qualify_run_dirs(run_base, planted_id)
+    assert refused.value.code == "spawn_failed"
+    assert not (outside / "tmp").exists()

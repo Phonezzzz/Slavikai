@@ -55,6 +55,7 @@ from host_bridge.broker import (
     HandleKind,
     SystemctlOperation,
     broker_config_digest,
+    roots_digest,
     unit_namespace_prefix,
     validate_broker_request,
 )
@@ -190,13 +191,17 @@ class BrokerServer:
 
         The worker computes the same digest from its own config and
         refuses to start spawn surfaces on mismatch: restarting only
-        one side after a profile/desktop change must not execute a
+        one side after a profile/desktop/root change must not execute a
         stale definition.
         """
         return broker_config_digest(
             profiles_digest(tuple(self._profiles.values())),
             desktop_binary=(str(self._desktop_config.binary) if self._desktop_config else None),
             desktop_sha256=(self._desktop_config.sha256 if self._desktop_config else None),
+            roots_digest_hex=roots_digest(
+                ((root.id, str(root.path), root.mode) for root in self._registry.roots),
+                (str(path) for path in self._registry.write_excluded),
+            ),
         )
 
     # -- lifecycle -----------------------------------------------------
