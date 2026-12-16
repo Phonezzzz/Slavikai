@@ -401,13 +401,14 @@ class UnifiedStop:
         # crash, a capacity refusal or a later target write failure leaves the
         # dispatch ban permanently in force. Reports never create a census.
         self._store.request_run_stop(principal, run, explicit_expected)
-        status = self._store.run_stop_status(principal, run)
-        if not status.expected_targets:
-            return status
-        if any(target not in status.expected_targets for target in report_targets):
-            raise RunStopError("run_stop_unexpected_target")
+        if not explicit_expected:
+            status = self._store.run_stop_status(principal, run)
+            if not status.expected_targets:
+                return status
+            if any(target not in status.expected_targets for target in report_targets):
+                raise RunStopError("run_stop_unexpected_target")
         if not normalized:
-            return status
+            return self._store.run_stop_status(principal, run)
         for target, state, evidence in normalized:
             self._store.record_run_stop(principal, run, target, state, evidence)
         return self._store.run_stop_status(principal, run)
