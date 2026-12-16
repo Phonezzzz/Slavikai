@@ -326,57 +326,157 @@ def _read_holder_pid(fd: int) -> int | None:
 def _qualify_parent_chain(root: Path | None, parent: Path, *, what: str) -> None:
     """Qualify the dedicated root and owner directory above a leaf.
 
-    Top-down: the root first, then the owner directory below it, so by
-    the time the owner directory is created/checked its parent is
-    already private and another OS user cannot swap components between
-    creation and qualification. Each directory we own is tightened to
-    0700 through an ``O_NOFOLLOW`` fd (the #378 socket-namespace
-    pattern); a foreign-owned component is refused. Every existing
-    ancestor above the root is checked: ancestors are not ours to
-    chmod, and a group/other-writable non-sticky one could unlink/
-    replace the whole chain below it, so that is refused fail-closed.
-    Without a known root only the immediate parent is qualified.
+    One top-down fd walk from the filesystem anchor to ``parent``:
+    every component is opened relative to its parent fd with
+    ``O_PATH | O_DIRECTORY | O_NOFOLLOW`` (or created with
+    ``mkdirat`` when missing), so no component is ever re-resolved by
+    pathname between check and use. Ancestors above the dedicated
+    root are qualified but never chmod'ed — they are not ours: a
+    foreign-owned one (its owner can chmod it writable and unlink
+    the chain below, sticky bit or not) and a group/other-writable
+    non-sticky one (another OS user could unlink/replace the whole
+    chain) are refused fail-closed. An ancestor we create ourselves
+    is made private (0700): it is ours by creation. A component
+    planted in the mkdir race — under a sticky writable ancestor
+    another user can win that race — is qualified exactly like a
+    pre-existing one, so a planted foreign, writable or symlinked
+    ancestor is refused instead of silently adopted. The root and
+    everything below it are dedicated: foreign-owned is refused,
+    ours is tightened to 0700. Without a known root only the
+    immediate parent is qualified.
     """
     if root is None:
         _ensure_private_dir(parent, what=what)
         return
     # resolve, not abspath: a symlinked component must not hide a
-    # writable ancestor behind a private-looking lexical chain.
+    # writable ancestor behind a private-looking lexical chain. The
+    # walk below then sees only real components of the resolved
+    # chain; a symlink appearing afterwards is refused by O_NOFOLLOW.
     root = Path(root).resolve()
     parent = Path(parent).resolve()
     if parent != root and root not in parent.parents:
         raise BrowserProfileLeaseError(
             f"{what} parent {parent} is not under its dedicated root {root}"
         )
-    # Every existing ancestor above the root, not just the nearest:
-    # a writable grandparent lets another OS user replace the whole
-    # chain below it. Ancestors are not ours to chmod, so a
-    # group/other-writable non-sticky one is refused fail-closed.
-    # stat, not lstat: an ancestor may sit behind a symlink, and
-    # unlink/replace rights are governed by the target directory.
-    for ancestor in root.parents:
-        if not os.path.lexists(ancestor):
-            continue
-        try:
-            info = os.stat(ancestor)
-        except OSError as exc:
-            raise BrowserProfileLeaseError(
-                f"cannot inspect {what} root parent {ancestor}: {exc}"
-            ) from exc
-        # A foreign-owned ancestor is never safe: its owner can chmod
-        # it writable and unlink the chain below, sticky bit or not
-        # (sticky restrains other users, not the directory owner).
-        if info.st_uid not in (0, os.geteuid()):
-            raise BrowserProfileLeaseError(
-                f"{what} root parent is owned by another user: {ancestor}"
-            )
-        if (info.st_mode & 0o022) and not (info.st_mode & stat.S_ISVTX):
-            raise BrowserProfileLeaseError(
-                f"{what} root parent is group/other-writable: {ancestor}"
-            )
-    _ensure_private_dir(root, what=what)
-    if parent != root:
-        _ensure_private_dir(parent, what=what)
+    # Index into parent.parts where the dedicated root sits; parts
+    # before it are ancestors, the root and below are dedicated.
+    dedicated_from = len(root.parts) - 1
+    try:
+        dir_fd = os.open(parent.anchor, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise BrowserProfileLeaseError(
+            f"cannot inspect {what} root parent {parent.anchor}: {exc}"
+        ) from exc
+    try:
+        _qualify_chain_component(
+            dir_fd,
+            None,
+            Path(parent.anchor),
+            dedicated=dedicated_from == 0,
+            created=False,
+            what=what,
+        )
+        current = Path(parent.anchor)
+        for index, name in enumerate(parent.parts[1:], start=1):
+            current = current / name
+            next_fd, created = _open_or_create_component(dir_fd, name, current, what=what)
+            try:
+                _qualify_chain_component(
+                    next_fd,
+                    (dir_fd, name),
+                    current,
+                    dedicated=index >= dedicated_from,
+                    created=created,
+                    what=what,
+                )
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(dir_fd)
+            dir_fd = next_fd
+    finally:
+        os.close(dir_fd)
+
+
+def _open_or_create_component(
+    parent_fd: int, name: str, path: Path, *, what: str
+) -> tuple[int, bool]:
+    """Open one chain component relative to its parent fd, creating it if missing.
+
+    Returns ``(fd, created)``. ``created`` is true only when this call
+    made the directory; a component that appears between the failed
+    open and the mkdir (planted, or a concurrent creator) is reported
+    as pre-existing and qualified as such by the caller.
+    """
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        return os.open(name, flags, dir_fd=parent_fd), False
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise BrowserProfileLeaseError(f"{what} directory is unqualified: {path}: {exc}") from exc
+    created = True
+    try:
+        os.mkdir(name, _PRIVATE_DIR_MODE, dir_fd=parent_fd)
+    except FileExistsError:
+        created = False
+    except OSError as exc:
+        raise BrowserProfileLeaseError(f"cannot create {what} directory {path}: {exc}") from exc
+    try:
+        return os.open(name, flags, dir_fd=parent_fd), created
+    except OSError as exc:
+        raise BrowserProfileLeaseError(f"{what} directory is unqualified: {path}: {exc}") from exc
+
+
+def _qualify_chain_component(
+    dir_fd: int,
+    at: tuple[int, str] | None,
+    path: Path,
+    *,
+    dedicated: bool,
+    created: bool,
+    what: str,
+) -> None:
+    """Qualify one fd-walk component; tighten dedicated/created ones to 0700.
+
+    ``at`` is ``(parent_fd, name)`` for the chmod of a component we
+    may tighten (``None`` for the anchor, which is never chmod'ed
+    here: a dedicated anchor is foreign-owned in practice and
+    refused). The tightened mode is verified through the held fd, so
+    a chmod that landed on a swapped component is detected, not
+    trusted.
+    """
+    try:
+        info = os.fstat(dir_fd)
+    except OSError as exc:
+        raise BrowserProfileLeaseError(f"cannot inspect {what} root parent {path}: {exc}") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise BrowserProfileLeaseError(f"{what} directory is not a directory: {path}")
+    if dedicated or created:
+        if info.st_uid != os.geteuid():
+            raise BrowserProfileLeaseError(f"{what} directory is not owned by this user: {path}")
+        if stat.S_IMODE(info.st_mode) != _PRIVATE_DIR_MODE:
+            if at is None:
+                raise BrowserProfileLeaseError(f"{what} directory is unqualified: {path}")
+            parent_fd, name = at
+            try:
+                os.chmod(name, _PRIVATE_DIR_MODE, dir_fd=parent_fd, follow_symlinks=False)
+                tightened = os.fstat(dir_fd)
+            except OSError as exc:
+                raise BrowserProfileLeaseError(
+                    f"cannot make {what} directory private {path}: {exc}"
+                ) from exc
+            if stat.S_IMODE(tightened.st_mode) != _PRIVATE_DIR_MODE:
+                raise BrowserProfileLeaseError(f"cannot make {what} directory private {path}")
+        return
+    # Pre-existing ancestor above the root: not ours to chmod.
+    # A foreign-owned ancestor is never safe: its owner can chmod
+    # it writable and unlink the chain below, sticky bit or not
+    # (sticky restrains other users, not the directory owner).
+    if info.st_uid not in (0, os.geteuid()):
+        raise BrowserProfileLeaseError(f"{what} root parent is owned by another user: {path}")
+    if (info.st_mode & 0o022) and not (info.st_mode & stat.S_ISVTX):
+        raise BrowserProfileLeaseError(f"{what} root parent is group/other-writable: {path}")
 
 
 def _ensure_private_dir(path: Path, *, what: str) -> None:

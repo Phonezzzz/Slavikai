@@ -688,9 +688,14 @@ ancestor — для mutation/recursive; held lease нельзя увести н�
 Partial-start cleanup: старт, упавший после создания context/browser, закрывает всё
 созданное; ошибка самого cleanup оставляет close неподтверждённым (`_close_error`),
 lease удерживается (stranded), а не отпускается при возможно живом orphan Chromium.
-Parent directories: dedicated profile/lease roots и owner-каталоги квалифицируются
-сверху вниз (O_NOFOLLOW + fstat owner + fchmod 0700 через fd); любой group/other-writable
-non-sticky предок над root — fail-closed отказ.
+Parent directories: один top-down fd-walk от anchor до owner-каталога
+(openat/mkdirat относительно parent fd, O_PATH|O_DIRECTORY|O_NOFOLLOW, fstat через
+удерживаемый fd) квалифицирует каждый компонент без повторного pathname-resolve между
+проверкой и использованием; предки выше dedicated root квалифицируются, но не
+затягиваются (чужие и group/other-writable non-sticky — fail-closed отказ), созданный
+walk-ом предок делается 0700, а компонент, planted в mkdir-гонке под sticky writable
+предком, квалифицируется как pre-existing (foreign/writable/symlink — отказ, не
+adoption); root и все dedicated-компоненты ниже затягиваются в 0700 с проверкой по fd.
 Read/find `inner_text` идёт через ту же mask/verify/restore, что snapshot (strict на
 страницах ручного входа, структурно чувствительные поля — иначе). Маскировка покрывает
 contenteditable-корни (strict — все непустые, иначе — с password/OTP autocomplete;
@@ -735,9 +740,10 @@ root недостижимы, отсутствие секретов не подт
 не запрещает (aria_snapshot/inner_text closed roots не пробивают — проверено
 на Chromium); секрет в path-сегменте URL закрыт в объёме эвристики выше, честный
 остаток — секрет, неотличимый от обычного slug или ресурсного UUID и не имеющий
-sensitive-контекста, эвристикой не ловится; предки выше dedicated roots проверяются,
-но не затягиваются.
-Claim `runtime.browser.session_service` v14.
+sensitive-контекста, эвристикой не ловится; pre-existing предки выше dedicated roots квалифицируются, но не
+затягиваются (не наши для chmod); приватными делаются только предки, созданные самим
+walk-ом.
+Claim `runtime.browser.session_service` v15.
 
 ## Зависимости и порядок
 

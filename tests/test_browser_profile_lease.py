@@ -795,3 +795,145 @@ def test_symlink_hiding_writable_ancestor_is_refused(tmp_path: Path) -> None:
             acquire_browser_profile_lease(_profile(), root=alias / "profiles")
     finally:
         shared.chmod(0o755)
+
+
+def test_missing_ancestors_above_root_are_created_private(tmp_path: Path) -> None:
+    # E02 ancestors: components above the dedicated root that we
+    # create ourselves are ours, so they are made 0700; a
+    # pre-existing ancestor is qualified but never chmod'ed.
+    tmp_path.chmod(0o755)
+    root = tmp_path / "state" / "profiles"
+    lease = acquire_browser_profile_lease(_profile(), root=root)
+    try:
+        assert stat.S_IMODE(os.lstat(tmp_path).st_mode) == 0o755
+        assert stat.S_IMODE(os.lstat(tmp_path / "state").st_mode) == 0o700
+        assert stat.S_IMODE(os.lstat(root).st_mode) == 0o700
+    finally:
+        lease.release()
+
+
+def test_missing_ancestors_created_private_under_strict_umask(tmp_path: Path) -> None:
+    # mkdir mode is masked by umask; the fd walk chmods created and
+    # dedicated components to 0700 explicitly and verifies via fd.
+    root = tmp_path / "state" / "profiles"
+    previous = os.umask(0o777)
+    try:
+        lease = acquire_browser_profile_lease(_profile(), root=root)
+    finally:
+        os.umask(previous)
+    try:
+        for directory in (tmp_path / "state", root, lease.profile_dir.parent):
+            assert stat.S_IMODE(os.lstat(directory).st_mode) == 0o700, directory
+    finally:
+        lease.release()
+
+
+def test_sticky_writable_ancestor_with_missing_intermediate_works(
+    tmp_path: Path,
+) -> None:
+    # A sticky group/other-writable ancestor (the /tmp shape) cannot
+    # unlink our chain, so it is accepted; the missing intermediate
+    # below it is created private instead of inheriting the shared
+    # directory's exposure.
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    root = shared / "state" / "profiles"
+    lease = acquire_browser_profile_lease(_profile(), root=root)
+    try:
+        assert stat.S_IMODE(os.lstat(shared / "state").st_mode) == 0o700
+        assert stat.S_IMODE(os.lstat(root).st_mode) == 0o700
+    finally:
+        lease.release()
+        shared.chmod(0o755)
+
+
+def test_race_planted_writable_ancestor_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Under a sticky writable ancestor another user can win the mkdir
+    # race for a missing intermediate. The planted component must be
+    # qualified like a pre-existing ancestor, not silently adopted
+    # (the old pathname creation skipped it on FileExistsError).
+    root = tmp_path / "state" / "profiles"
+    real_mkdir = os.mkdir
+    planted = False
+
+    def planting_mkdir(path: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        nonlocal planted
+        if path == "state" and not planted:
+            planted = True
+            real_mkdir(path, 0o777, dir_fd=dir_fd)
+            os.chmod(path, 0o777, dir_fd=dir_fd)
+            raise FileExistsError(path)
+        real_mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", planting_mkdir)
+    with pytest.raises(BrowserProfileLeaseError, match="group/other-writable"):
+        acquire_browser_profile_lease(_profile(), root=root)
+    assert planted
+
+
+def test_race_planted_symlink_ancestor_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same race, symlink plant: the walk opens components O_NOFOLLOW
+    # relative to the parent fd, so the chain is never redirected
+    # into the planted target, even a private-looking one.
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o700)
+    root = tmp_path / "state" / "profiles"
+    real_mkdir = os.mkdir
+    planted = False
+
+    def planting_mkdir(path: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        nonlocal planted
+        if path == "state" and not planted:
+            planted = True
+            os.symlink(shared, path, dir_fd=dir_fd)
+            raise FileExistsError(path)
+        real_mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", planting_mkdir)
+    with pytest.raises(BrowserProfileLeaseError, match="unqualified"):
+        acquire_browser_profile_lease(_profile(), root=root)
+    assert planted
+    # Nothing was created inside the planted target.
+    assert list(shared.iterdir()) == []
+
+
+def test_deep_dedicated_intermediate_is_tightened(tmp_path: Path) -> None:
+    # Every component from the dedicated root down to the parent is
+    # dedicated, not just the root and the immediate parent: a
+    # writable intermediate would let another user replace the
+    # owner directory below it.
+    lease_parent = tmp_path / "leases" / "a" / "b"
+    lease_parent.mkdir(parents=True)
+    for directory in (tmp_path / "leases", tmp_path / "leases" / "a", lease_parent):
+        directory.chmod(0o777)
+    lease = acquire_profile_lease(
+        lease_parent / "x.lease",
+        profile_dir=tmp_path / "profiles" / "local" / "default",
+        holder="test",
+        lease_root=tmp_path / "leases",
+        profile_root=tmp_path / "profiles",
+    )
+    try:
+        for directory in (tmp_path / "leases", tmp_path / "leases" / "a", lease_parent):
+            assert stat.S_IMODE(os.lstat(directory).st_mode) == 0o700, directory
+    finally:
+        lease.release()
+
+
+def test_file_ancestor_above_root_is_refused(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    with pytest.raises(BrowserProfileLeaseError, match="unqualified"):
+        acquire_profile_lease(
+            blocker / "leases" / "local" / "x.lease",
+            profile_dir=tmp_path / "profiles" / "local" / "default",
+            holder="test",
+            lease_root=blocker / "leases",
+            profile_root=tmp_path / "profiles",
+        )
