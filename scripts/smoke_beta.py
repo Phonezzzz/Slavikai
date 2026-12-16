@@ -36,6 +36,16 @@ def _is_loopback_host(hostname: str | None) -> bool:
         return False
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: the Bearer token must stay on base_url."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN202
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _get(
     base_url: str, path: str, token: str | None = None
 ) -> tuple[int, dict[str, object] | None]:
@@ -44,7 +54,7 @@ def _get(
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(f"{base_url}{path}", headers=headers)  # noqa: S310
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310
+        with _OPENER.open(request, timeout=10) as response:
             status = response.status
             body = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:

@@ -55,6 +55,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, payload)
         elif self.path == "/v1/models":
             self._send(200 if authorized else 401, {"data": []})
+        elif self.path == "/ui/api/settings" and self.mode == "redirect":
+            self.send_response(302)
+            self.send_header("Location", "http://192.0.2.1/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif self.path == "/ui/api/settings":
             # Cloudflare lane: Bearer never authenticates the browser
             # API. Bypass: local identity is owner, settings opens.
@@ -120,3 +125,10 @@ def test_smoke_requires_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(smoke, "load_dotenv", lambda **kwargs: None)
     monkeypatch.delenv("SLAVIK_API_TOKEN", raising=False)
     assert smoke.main() == 2
+
+
+def test_smoke_does_not_follow_redirects_with_bearer(serve) -> None:  # noqa: ANN001
+    # A redirecting settings endpoint is not the 401 boundary, and the
+    # token must not be carried to the redirect target.
+    serve("redirect")
+    assert smoke.main() == 1
