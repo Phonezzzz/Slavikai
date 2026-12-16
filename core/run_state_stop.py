@@ -11,9 +11,12 @@ Invariants:
 - STOP is idempotent and monotone: a confirmed target keeps its evidence; an
   unconfirmed target may become confirmed only with non-empty evidence. A
   "confirmed" report without evidence is recorded as unconfirmed.
-- Missing evidence never yields ``stopped: true``. The full set of expected
-  targets is fixed when STOP opens; settlement means every expected target has
-  confirmed evidence. A partial target write stays unconfirmed.
+- Missing evidence never yields ``stopped: true``. Settlement needs an explicit
+  full census of expected targets fixed by an authoritative Run decision; STOP
+  never infers the census from the reports it receives. Without a census the
+  result is always ``stopped: false`` + ``unconfirmed``, regardless of reports.
+  A partial target write stays unconfirmed; a repeat STOP with a conflicting
+  census raises ``RunStopCensusConflictError``.
 - The dispatch ban is permanent: once STOP opens, no tool call or retry is
   admitted, even after settlement confirms that every target stopped. Settlement
   records completion; it never lifts the ban.
@@ -77,6 +80,12 @@ class RunStopCorruptError(RunStopError):
     """A stored STOP record failed validation; reads fail closed."""
 
     code = "run_stop_corrupt"
+
+
+class RunStopCensusConflictError(RunStopError):
+    """A repeat STOP supplied a census that contradicts the fixed one."""
+
+    code = "run_stop_census_conflict"
 
 
 RUN_STOP_FENCE_ACTIVE = "run_stop_fence_active"
@@ -352,9 +361,12 @@ class UnifiedStop:
     ) -> RunStopResult:
         """Block new dispatch first, then record each target outcome.
 
-        Repeating the call is idempotent: an existing confirmed target keeps
-        its proof and version, an unconfirmed target can become confirmed with
-        evidence, and repeating the same unconfirmed report changes nothing.
+        The expected-target census comes only from ``expected_targets`` (an
+        explicit authoritative Run decision); reports never infer it. Without
+        a fixed census the result stays ``stopped: false`` + ``unconfirmed``
+        while the dispatch ban is still durable. Repeating the call is
+        idempotent for the same census; a conflicting census is a typed
+        ``RunStopCensusConflictError`` and returns no prior success.
         """
         principal, run = validate_stop_scope(principal_id, run_id)
         explicit_expected = tuple(
@@ -385,11 +397,13 @@ class UnifiedStop:
         report_targets = tuple(sorted(seen_targets))
         if explicit_expected and any(target not in explicit_expected for target in report_targets):
             raise RunStopError("run_stop_unexpected_target")
-        expected_for_request = explicit_expected or report_targets
         # The fence is durable before any target outcome is recorded: even a
         # crash, a capacity refusal or a later target write failure leaves the
-        # dispatch ban permanently in force.
-        self._store.request_run_stop(principal, run, expected_for_request)
+        # dispatch ban permanently in force. Reports never create a census.
+        self._store.request_run_stop(principal, run, explicit_expected)
+        status = self._store.run_stop_status(principal, run)
+        if not status.expected_targets:
+            return status
         for target, state, evidence in normalized:
             self._store.record_run_stop(principal, run, target, state, evidence)
         return self._store.run_stop_status(principal, run)

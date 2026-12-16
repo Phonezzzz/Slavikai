@@ -17,6 +17,7 @@ from uuid import uuid4
 from core.run_state_stop import (
     MAX_STOP_RECORDS,
     RunStopCapacityError,
+    RunStopCensusConflictError,
     RunStopCorruptError,
     RunStopError,
     RunStopForeignScopeError,
@@ -1657,6 +1658,8 @@ class TaskRunStore:
             ).fetchone()
             if existing is not None:
                 stored_expected = self._parse_stop_expected_targets(existing["expected_targets"])
+                if stored_expected and checked_expected and stored_expected != checked_expected:
+                    raise RunStopCensusConflictError()
                 if not stored_expected and checked_expected:
                     conn.execute(
                         "UPDATE run_stop_requests SET expected_targets = ? "

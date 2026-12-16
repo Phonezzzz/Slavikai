@@ -11,6 +11,7 @@ from core.run_state_stop import (
     RUN_STOP_FENCE_SCOPE_MISSING,
     RUN_STOP_FENCE_UNAVAILABLE,
     RunStopCapacityError,
+    RunStopCensusConflictError,
     RunStopCorruptError,
     RunStopError,
     RunStopForeignScopeError,
@@ -89,7 +90,9 @@ def test_unconfirmed_stop_survives_restart_and_refuses_every_tool(tmp_path: Path
         "alice",
         run.task_run_id,
         (StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout"),),
+        expected_targets=("process",),
     )
+    assert result.expected_targets == ("process",)
     assert result.requested is True
     assert result.stopped is False
     assert result.unconfirmed is True
@@ -182,6 +185,93 @@ def test_invalid_input_is_rejected_before_store_or_skipped_not_silently(
     assert stop.status("alice", "dup-run").requested is False
 
 
+def test_stop_without_census_never_settles_even_with_confirmed_reports(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "runs.db"
+    store = _store(path)
+    stop = UnifiedStop(store)
+    registry, dispatched = _registry(tmp_path)
+    gateway = _gateway(registry, stop, run_id="run-no-census")
+
+    result = stop.stop(
+        "alice",
+        "run-no-census",
+        (
+            StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),
+            StopTargetReport("desktop", StopTargetState.CONFIRMED, "closed"),
+        ),
+    )
+    assert result.requested is True
+    assert result.stopped is False
+    assert result.unconfirmed is True
+    assert result.reason_code == "no_targets"
+    assert result.expected_targets == ()
+    assert result.targets == ()
+    refusal = gateway.call(ToolRequest("probe_read"))
+    assert not refusal.ok
+    assert refusal.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert dispatched == []
+
+    restarted = UnifiedStop(_store(path))
+    assert restarted.status("alice", "run-no-census") == result
+    assert restarted.dispatch_denied("alice", "run-no-census") is True
+
+
+def test_conflicting_census_is_refused_and_restart_keeps_fence(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "runs.db"
+    store = _store(path)
+    stop = UnifiedStop(store)
+    registry, dispatched = _registry(tmp_path)
+    gateway = _gateway(registry, stop, run_id="run-census")
+
+    first = stop.stop(
+        "alice",
+        "run-census",
+        (StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout"),),
+        expected_targets=("process",),
+    )
+    assert first.stopped is False
+    assert first.expected_targets == ("process",)
+
+    # Restart between STOPs keeps the unconfirmed census and the dispatch ban.
+    restarted = UnifiedStop(_store(path))
+    assert restarted.status("alice", "run-census") == first
+    with pytest.raises(RunStopCensusConflictError) as conflict:
+        restarted.stop(
+            "alice",
+            "run-census",
+            (
+                StopTargetReport("desktop", StopTargetState.CONFIRMED, "closed"),
+                StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),
+            ),
+            expected_targets=("desktop", "process"),
+        )
+    assert conflict.value.code == "run_stop_census_conflict"
+    assert restarted.status("alice", "run-census") == first
+    refused = gateway.call(ToolRequest("probe_read"))
+    assert not refused.ok
+    assert refused.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert dispatched == []
+
+    # The same census and real evidence settle the run; the ban remains.
+    settled = restarted.stop(
+        "alice",
+        "run-census",
+        (StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),),
+    )
+    assert settled.stopped is True
+    assert settled.unconfirmed is False
+    assert settled.expected_targets == ("process",)
+    assert restarted.dispatch_denied("alice", "run-census") is True
+    after_settlement = gateway.call(ToolRequest("probe_read"))
+    assert not after_settlement.ok
+    assert after_settlement.meta["reason_code"] == RUN_STOP_FENCE_ACTIVE
+    assert dispatched == []
+
+
 def test_missing_evidence_and_no_targets_never_claim_stopped(tmp_path: Path) -> None:
     store = _store(tmp_path / "runs.db")
     stop = UnifiedStop(store)
@@ -198,7 +288,9 @@ def test_missing_evidence_and_no_targets_never_claim_stopped(tmp_path: Path) -> 
         "alice",
         "opaque-run",
         (StopTargetReport("desktop", StopTargetState.CONFIRMED, None),),
+        expected_targets=("desktop",),
     )
+    assert no_evidence.expected_targets == ("desktop",)
     assert no_evidence.stopped is False
     assert no_evidence.unconfirmed is True
     assert no_evidence.targets[0].state == StopTargetState.UNCONFIRMED
@@ -230,7 +322,7 @@ def test_repeat_stop_is_idempotent_and_confirmed_proof_is_sticky(tmp_path: Path)
         StopTargetReport("process", StopTargetState.CONFIRMED, "host_bridge:all_final"),
     )
 
-    first = stop.stop("alice", "run-1", reports)
+    first = stop.stop("alice", "run-1", reports, expected_targets=("desktop", "process"))
     assert first.stopped is True
     assert {(row.target, row.version) for row in first.targets} == {
         ("desktop", 1),
@@ -257,6 +349,7 @@ def test_repeat_stop_is_idempotent_and_confirmed_proof_is_sticky(tmp_path: Path)
         "alice",
         "run-2",
         (StopTargetReport("process", StopTargetState.UNCONFIRMED, "timeout"),),
+        expected_targets=("process",),
     )
     repeated = stop.stop(
         "alice",
@@ -303,6 +396,7 @@ def test_foreign_principal_cannot_stop_confirm_or_read_another_run(tmp_path: Pat
         "alice",
         run.task_run_id,
         (StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),),
+        expected_targets=("process",),
     )
     assert settled.stopped is True
     with pytest.raises(RunStopForeignScopeError):
@@ -318,6 +412,7 @@ def test_foreign_principal_cannot_stop_confirm_or_read_another_run(tmp_path: Pat
         "bob",
         "bob-run",
         (StopTargetReport("process", StopTargetState.CONFIRMED, "bob-confirmed"),),
+        expected_targets=("process",),
     )
     assert bob.stopped is True
     assert stop.status("alice", run.task_run_id) == settled
@@ -437,6 +532,7 @@ def test_capacity_is_bounded_per_run_fail_closed_and_never_evicts_risk(
         "bob",
         "run-2",
         (StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),),
+        expected_targets=("process",),
     )
     assert other.stopped is True
     assert other.unconfirmed is False

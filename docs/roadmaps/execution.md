@@ -179,10 +179,16 @@ K-7: snapshot, продолжение вместо перезапуска, от�
 набором ожидаемых целей (`expected_targets`) и bounded per-run capacity на записи
 целей (`RunStopCapacityError`, без вытеснения живого риска); запись переживает рестарт.
 `core/run_state_stop.py` (`UnifiedStop`) даёт typed результат по каждому target:
-без доказательства или при частичной записи ожидаемых целей — `stopped: false` +
-`unconfirmed`; settlement = все цели зафиксированного набора подтверждены;
-повторный STOP идемпотентен, подтверждённое доказательство не перезаписывается,
-чужой principal не может остановить, подтвердить или прочитать чужой run.
+census ожидаемых целей задаётся только явным `expected_targets` от авторитетного
+состояния Run и никогда не выводится из присланных отчётов; без census STOP
+всегда даёт `stopped: false` + `unconfirmed` независимо от отчётов, но всё равно
+ставит необратимый dispatch-запрет. Без доказательства или при частичной записи
+ожидаемых целей — `stopped: false` + `unconfirmed`; settlement = все цели
+зафиксированного census подтверждены; повторный STOP идемпотентен для того же
+census, а census, противоречащий зафиксированному, даёт типизированный
+`RunStopCensusConflictError` (`run_stop_census_conflict`) и не возвращает прежний
+успех. Подтверждённое доказательство не перезаписывается, чужой principal не
+может остановить, подтвердить или прочитать чужой run.
 `ToolGateway` проверяет fence до каждого вызова и retry для всех инструментов и
 отказывает типизированно (`run_stop_fence_active`; scope-missing и
 store-unavailable — fail-closed). Запрет dispatch необратим: он ставится при любом
@@ -194,7 +200,8 @@ Claim — `runtime.execution.unified_stop_fence` (partial).
 
 **Осталось target / wiring Interaction.** Серверный cancel и адаптеры целей
 (host bridge process/desktop, browser) ещё не вызывают `UnifiedStop.stop` с
-реальным evidence по каждому target и не привязывают единый `run_id`
+реальным evidence по каждому target, явным полным census из авторитетного
+состояния Run и единым `run_id`
 (`task_run_id` для admitted run). Для non-captured Desktop-пути Interaction
 должен установить `agent._run_stop_store` (seam уже есть в `_build_tool_gateway`);
 для Auto-пути хранилище и `task_run_id` берутся из `CaptureBinding`. До этого
