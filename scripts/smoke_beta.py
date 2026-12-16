@@ -19,6 +19,8 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.message import Message
+from typing import IO
 
 from dotenv import load_dotenv
 
@@ -39,7 +41,15 @@ def _is_loopback_host(hostname: str | None) -> bool:
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never follow redirects: the Bearer token must stay on base_url."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN202
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: Message,
+        newurl: str,
+    ) -> None:
         return None
 
 
