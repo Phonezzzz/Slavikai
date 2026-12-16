@@ -8,6 +8,7 @@ creates no session, takes no lease and launches no backend.
 
 from __future__ import annotations
 
+import gc
 import uuid
 
 from core.browser_service import (
@@ -227,3 +228,23 @@ def test_disposable_clean_close_does_not_clear_unconfirmed_lease() -> None:
     snapshot = browser_state_snapshot(owner)
     assert snapshot.session == SESSION_ABSENT
     assert snapshot.lease == LEASE_UNCONFIRMED
+
+
+def test_retired_service_leaves_registry_without_breaking_snapshot() -> None:
+    owner = _owner()
+    profile = BrowserProfile.default(owner_id=owner)
+    service = BrowserService(
+        lambda _profile: _FakeBackend(),
+        lease_provider=lambda _profile: _FakeLease(),  # type: ignore[arg-type,return-value]
+    )
+    assert service.handle(profile, _request()).ok
+    assert browser_state_snapshot(owner).session == SESSION_PRESENT
+
+    del service
+    gc.collect()
+
+    # The weakref registry forgets the retired instance: its session
+    # no longer counts as present and the read stays a clean fact.
+    snapshot = browser_state_snapshot(owner)
+    assert snapshot.session == SESSION_ABSENT
+    assert snapshot.lease == LEASE_NOT_HELD

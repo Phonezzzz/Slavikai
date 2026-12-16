@@ -522,13 +522,43 @@ class BrowserService:
 # Weak references only: a retired agent service leaves the registry
 # with its last strong reference, and the snapshot below is scoped to
 # one principal profile, so other principals are never enumerated.
-_live_services: weakref.WeakSet[BrowserService] = weakref.WeakSet()
+# A plain set of weakref.ref, not WeakSet: WeakSet removal callbacks
+# mutate the set from whichever thread garbage-collects the service,
+# unsynchronized with the snapshot copy (RuntimeError: set changed
+# size during iteration). Here the callback takes the registry lock
+# or, if contended, leaves the dead ref for the next snapshot to
+# prune under the lock — mutation and iteration never race.
+_live_service_refs: set[weakref.ref[BrowserService]] = set()
 _live_services_lock = threading.Lock()
 
 
 def _register_live_service(service: BrowserService) -> None:
+    def _cleanup(ref: weakref.ref[BrowserService]) -> None:
+        if _live_services_lock.acquire(blocking=False):
+            try:
+                _live_service_refs.discard(ref)
+            finally:
+                _live_services_lock.release()
+
+    ref = weakref.ref(service, _cleanup)
     with _live_services_lock:
-        _live_services.add(service)
+        _live_service_refs.add(ref)
+
+
+def _live_services_snapshot() -> list[BrowserService]:
+    """Strong refs to every live service; dead refs pruned under the lock."""
+    with _live_services_lock:
+        services: list[BrowserService] = []
+        dead: list[weakref.ref[BrowserService]] = []
+        for ref in _live_service_refs:
+            service = ref()
+            if service is None:
+                dead.append(ref)
+            else:
+                services.append(service)
+        for ref in dead:
+            _live_service_refs.discard(ref)
+        return services
 
 
 def browser_state_snapshot(
@@ -554,20 +584,7 @@ def browser_state_snapshot(
         return BrowserStateSnapshot(session=SESSION_UNKNOWN, lease=LEASE_UNKNOWN)
     key = (owner_id, profile_id)
     try:
-        # A service being garbage-collected in another thread mutates
-        # the WeakSet through its weakref callback; retry the copy a
-        # bounded number of times instead of reporting unknown for a
-        # transient registry churn.
-        services: list[BrowserService] = []
-        for _attempt in range(3):
-            try:
-                with _live_services_lock:
-                    services = list(_live_services)
-                break
-            except RuntimeError:
-                continue
-        else:
-            return BrowserStateSnapshot(session=SESSION_UNKNOWN, lease=LEASE_UNKNOWN)
+        services = _live_services_snapshot()
         present = held = unconfirmed = False
         for service in services:
             instance_present, instance_held, instance_unconfirmed = service._profile_state(key)
