@@ -91,6 +91,30 @@ describe('goal and version honesty', () => {
     expect((screen.getByRole('button', { name: 'Согласовать план' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it('never rounds a fractional or unsafe plan revision into a known version', () => {
+    const base = {
+      plan_id: 'P', plan_hash: 'H', status: 'draft', goal: 'Цель',
+      scope_in: [], scope_out: [], assumptions: [], inputs_needed: [], audit_log: [],
+      steps: [], exit_criteria: [], created_at: '', updated_at: '',
+    };
+    for (const plan_revision of [1.5, 2 ** 53, '2', 0, -3]) {
+      const plan = parsePlanEnvelope({ ...base, plan_revision })!;
+      expect(plan.plan_revision_known).toBe(false);
+    }
+    const draft = parsePlanEnvelope({ ...base, plan_revision: 1.5 })!;
+    const { unmount } = render(<PlanPanel {...planProps(draft)} />);
+    expect(screen.getByText(/Версия неизвестна/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Согласовать план' }) as HTMLButtonElement).disabled).toBe(true);
+    unmount();
+    const approved = parsePlanEnvelope({ ...base, status: 'approved', plan_revision: 2.9 })!;
+    const second = render(<PlanPanel {...planProps(approved)} mode="act" />);
+    expect((screen.getByRole('button', { name: 'Выполнить план' }) as HTMLButtonElement).disabled).toBe(true);
+    second.unmount();
+    const running = parsePlanEnvelope({ ...base, status: 'running', plan_revision: 1.5 })!;
+    render(<PlanPanel {...planProps(running)} mode="act" />);
+    expect((screen.getByRole('button', { name: 'Остановить план' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('does not invent a worker pool size for an auto run', () => {
     const auto = parseAutoState({
       run_id: 'r', status: 'coding', goal: 'Цель', started_at: '', updated_at: '',

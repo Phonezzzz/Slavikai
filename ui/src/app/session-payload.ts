@@ -1133,12 +1133,16 @@ export const parsePlanEnvelope = (value: unknown): PlanEnvelope | null => {
     || candidate.status === 'cancelled'
       ? candidate.status
       : 'unknown';
+  // A plan revision is a binding identity fact: only a positive safe
+  // integer is known. A fractional or unsafe value is never rounded
+  // into a real-looking version (approve/execute fail closed on the
+  // unknown flag; the placeholder below is never sent as a fact).
   const planRevisionKnown =
     typeof candidate.plan_revision === 'number'
-    && Number.isFinite(candidate.plan_revision)
+    && Number.isSafeInteger(candidate.plan_revision)
     && candidate.plan_revision > 0;
   const planRevision = planRevisionKnown
-    ? Math.floor(candidate.plan_revision as number)
+    ? (candidate.plan_revision as number)
     : 1;
   let contentUnreadable = typeof candidate.goal !== 'string' || !candidate.goal.trim();
   const normalizeStringList = (input: unknown): string[] => {
