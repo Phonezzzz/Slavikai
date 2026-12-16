@@ -30,7 +30,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from llm.types import ContextLimitSource, ModelConfig
+from llm.types import (
+    ContextLimitSource,
+    ModelConfig,
+    is_chatgpt_plan_provider,
+    is_custom_provider_id,
+)
 
 #: Версия контракта бюджета маршрута.
 ROUTE_LIMITS_VERSION = 1
@@ -58,6 +63,12 @@ class RouteContextBudget:
     input_budget_chars: int | None
     limit_source: ContextLimitSource | None
     output_reserve_tokens: int | None
+    #: Отправляется ли сконфигурированный резерв в payload маршрута.
+    #: ``None`` — резерв не сконфигурирован или маршрут неизвестен.
+    #: Responses-маршруты (chatgpt-plan, xAI web_search) поле резерва
+    #: сейчас не отправляют: configured резерв там не effective, и
+    #: токенный бюджет не может быть ``known`` (Slice 36).
+    output_reserve_sent: bool | None = None
 
     def __post_init__(self) -> None:
         if not self.provider.strip():
@@ -90,8 +101,18 @@ class RouteContextBudget:
         return "known" if self.input_budget_chars is not None else "unknown"
 
     @property
+    def effective_output_reserve_tokens(self) -> int | None:
+        """Резерв, реально ограничивающий ответ; не сконфигурированный."""
+        if self.output_reserve_sent is True:
+            return self.output_reserve_tokens
+        return None
+
+    @property
     def token_budget_state(self) -> BudgetState:
-        if self.context_limit_tokens is not None and self.output_reserve_tokens is not None:
+        if (
+            self.context_limit_tokens is not None
+            and self.effective_output_reserve_tokens is not None
+        ):
             return "known"
         if self.context_limit_tokens is not None or self.output_reserve_tokens is not None:
             return "partial"
@@ -111,9 +132,10 @@ class RouteContextBudget:
 
         ``None``, пока не известны обе величины: резерв не выдумывается.
         """
-        if self.context_limit_tokens is None or self.output_reserve_tokens is None:
+        effective = self.effective_output_reserve_tokens
+        if self.context_limit_tokens is None or effective is None:
             return None
-        return self.context_limit_tokens - self.output_reserve_tokens
+        return self.context_limit_tokens - effective
 
     @property
     def budget_chars(self) -> int | None:
@@ -143,8 +165,34 @@ class RouteContextBudget:
             "input_budget_chars": self.input_budget_chars,
             "input_token_budget_tokens": self.input_token_budget_tokens,
             "output_reserve_tokens": self.output_reserve_tokens,
+            "output_reserve_sent": self.output_reserve_sent,
+            "effective_output_reserve_tokens": self.effective_output_reserve_tokens,
             "limit_source": self.limit_source,
         }
+
+
+_CHAT_RESERVE_PROVIDERS = frozenset({"openrouter", "deepseek", "inception", "local"})
+
+
+def _output_reserve_sent(config: ModelConfig) -> bool | None:
+    """Факт сериализации резерва по коду brain'ов, не по документации.
+
+    Chat-маршруты отправляют ``max_tokens``; Responses-маршруты
+    (chatgpt-plan-*, xAI с web_search) поле резерва не отправляют.
+    Отправка ``max_output_tokens`` — гипотеза без live acceptance,
+    поэтому здесь честное ``False``, а не молчаливое включение.
+    Неизвестный провайдер — ``None`` (unknown).
+    """
+    if config.max_tokens is None:
+        return None
+    provider = config.provider
+    if provider in _CHAT_RESERVE_PROVIDERS or is_custom_provider_id(provider):
+        return True
+    if provider == "xai":
+        return not config.web_search_enabled
+    if is_chatgpt_plan_provider(provider):
+        return False
+    return None
 
 
 def route_context_budget(config: ModelConfig) -> RouteContextBudget:
@@ -157,4 +205,5 @@ def route_context_budget(config: ModelConfig) -> RouteContextBudget:
         input_budget_chars=config.input_budget_chars,
         limit_source=config.context_limit_source,
         output_reserve_tokens=config.max_tokens,
+        output_reserve_sent=_output_reserve_sent(config),
     )

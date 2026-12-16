@@ -76,6 +76,7 @@ class GenerationObservation:
     budget_state: Literal["unknown", "partial", "known", "explicit_chars"] = "unknown"
     context_limit_tokens: int | None = None
     output_reserve_tokens: int | None = None
+    output_reserve_sent: bool | None = None
     limit_source: str | None = None
 
 
@@ -161,7 +162,12 @@ class GenerationObserver:
                 self._route_budget.context_limit_tokens if self._route_budget is not None else None
             ),
             output_reserve_tokens=(
-                self._route_budget.output_reserve_tokens if self._route_budget is not None else None
+                self._route_budget.effective_output_reserve_tokens
+                if self._route_budget is not None
+                else None
+            ),
+            output_reserve_sent=(
+                self._route_budget.output_reserve_sent if self._route_budget is not None else None
             ),
             limit_source=(
                 self._route_budget.limit_source if self._route_budget is not None else None

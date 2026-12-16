@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from hmac import compare_digest
 from typing import Literal
 
+from llm.types import is_chatgpt_plan_provider, is_custom_provider_id
+
 CapabilityState = Literal["unknown", "supported", "unsupported"]
 CapabilitySource = Literal["adapter_declaration", "not_observed", "inert_protocol_v1"]
 
@@ -206,10 +208,14 @@ def cache_capability_for(provider: str) -> ProviderCacheCapability | None:
 
     Неизвестный провайдер — None (unknown), а не выдуманная capability.
     """
-    if provider in PROVIDER_CACHE_CAPABILITIES:
+    # Bare "chatgpt-plan" — ключ шаблона таблицы, не маршрут: factory
+    # принимает только квалифицированный chatgpt-plan-<32hex>.
+    if provider in PROVIDER_CACHE_CAPABILITIES and provider != "chatgpt-plan":
         return PROVIDER_CACHE_CAPABILITIES[provider]
-    if provider.startswith("custom-"):
+    # Только квалифицированные dynamic id, которые принимает factory:
+    # custom-evil / chatgpt-plan-evil — unknown, а не известная capability.
+    if is_custom_provider_id(provider):
         return PROVIDER_CACHE_CAPABILITIES["local"]
-    if provider.startswith("chatgpt-plan-"):
+    if is_chatgpt_plan_provider(provider):
         return PROVIDER_CACHE_CAPABILITIES["chatgpt-plan"]
     return None

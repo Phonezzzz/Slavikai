@@ -276,6 +276,14 @@ stale/unknown явными фактами, обязательное содерж
   roundtrip в `config/model_store.py`), но значения по конкретным маршрутам ещё не
   заданы и wiring в production не подключён, поэтому там по-прежнему
   `budget_chars`/`over_budget` = `None` (явный unknown, не гарантия допуска).
+  Slice 36 (2026-12-16): сконфигурированный output reserve не равен
+  effective на Responses-маршрутах (chatgpt-plan-*, xAI web_search поле
+  резерва не отправляют): `output_reserve_sent`/`effective_*` в бюджете
+  маршрута, состояние не `known`, discrepancy
+  `output_reserve_configured_but_not_sent` блокирует
+  `matches_configuration`; отправка `max_output_tokens` без live
+  acceptance не включается. Capability признаёт только квалифицированные
+  dynamic provider id (`custom-<32hex>`, `chatgpt-plan-<32hex>`).
 - Граница этого среза: Auto Run (`core/auto_preset.py`) вызывает тот же `AgentToolLoop` без
   callback и замеров не даёт; проба и отправка собирают payload одним builder'ом, и тест
   сверяет замер с телом mock POST, но это не один объект, измеренный в точке отправки.

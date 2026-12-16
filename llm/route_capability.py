@@ -42,6 +42,7 @@ Discrepancy = Literal[
     "provider_support_not_verified_live",
     "context_budget_unknown",
     "context_budget_partial",
+    "output_reserve_configured_but_not_sent",
 ]
 
 
@@ -72,6 +73,7 @@ class RouteCapabilityReport:
             "unknown_provider",
             "cache_control_requested_but_not_sent",
             "pinning_requested_but_unavailable",
+            "output_reserve_configured_but_not_sent",
         }
         return not blocking.intersection(self.discrepancies)
 
@@ -116,6 +118,11 @@ def route_capability_report(
             discrepancies.append("provider_support_not_verified_live")
 
     if context_budget is not None:
+        if (
+            context_budget.output_reserve_tokens is not None
+            and context_budget.output_reserve_sent is False
+        ):
+            discrepancies.append("output_reserve_configured_but_not_sent")
         if context_budget.state == "unknown":
             discrepancies.append("context_budget_unknown")
         elif context_budget.state == "partial":

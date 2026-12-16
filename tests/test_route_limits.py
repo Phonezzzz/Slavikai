@@ -276,3 +276,52 @@ def test_capability_report_shows_budget_state() -> None:
     assert known.context_budget.state == "known"
     assert "context_budget_unknown" not in known.discrepancies
     assert "context_budget_partial" not in known.discrepancies
+
+
+def _full_config(provider: str, **kwargs: object) -> ModelConfig:
+    return ModelConfig(
+        provider=provider,
+        model="m",
+        max_tokens=1000,
+        context_limit_tokens=10000,
+        input_budget_chars=5000,
+        context_limit_source="route_configuration",
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize(
+    "provider", ["deepseek", "openrouter", "inception", "local", "custom-" + "b" * 32]
+)
+def test_chat_route_reserve_is_effective(provider: str) -> None:
+    budget = route_context_budget(_full_config(provider))
+    assert budget.output_reserve_sent is True
+    assert budget.effective_output_reserve_tokens == 1000
+    assert budget.state == "known"
+    assert budget.input_token_budget_tokens == 9000
+
+
+def test_xai_chat_reserve_sent_but_web_search_reserve_not_sent() -> None:
+    chat = route_context_budget(_full_config("xai"))
+    assert chat.output_reserve_sent is True
+    assert chat.state == "known"
+
+    responses = route_context_budget(_full_config("xai", web_search_enabled=True))
+    assert responses.output_reserve_sent is False
+    assert responses.effective_output_reserve_tokens is None
+    assert responses.state == "partial"
+    assert responses.input_token_budget_tokens is None
+
+
+def test_chatgpt_plan_reserve_configured_but_not_sent() -> None:
+    budget = route_context_budget(_full_config("chatgpt-plan-" + "c" * 32))
+    assert budget.output_reserve_tokens == 1000
+    assert budget.output_reserve_sent is False
+    assert budget.state == "partial"
+
+
+def test_unknown_provider_reserve_sent_is_unknown() -> None:
+    budget = route_context_budget(_full_config("mystery"))
+    assert budget.output_reserve_sent is None
+    assert budget.effective_output_reserve_tokens is None
+    assert budget.state == "partial"
