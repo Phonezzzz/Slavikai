@@ -799,3 +799,18 @@ def test_measure_provider_payload_rejects_empty_payload() -> None:
         measure_provider_payload({})
     with pytest.raises(ValueError):
         measure_provider_payload({"messages": []}, budget_chars=0)
+
+
+def test_invalid_reserve_alias_beside_valid_is_unknown() -> None:
+    report = measure_provider_payload(
+        {"messages": [], "max_tokens": 1000, "max_output_tokens": "1000"}
+    )
+    assert report.output_reserve_tokens is None
+    assert report.output_reserve_state == "unknown"
+
+
+def test_non_positive_reserve_alias_beside_valid_is_unknown() -> None:
+    report = measure_provider_payload(
+        {"messages": [], "max_tokens": 1000, "max_completion_tokens": 0}
+    )
+    assert report.output_reserve_tokens is None

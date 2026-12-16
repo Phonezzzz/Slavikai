@@ -179,3 +179,32 @@ def test_sum_usage_both_unknown_semantics_preserves_sums():
     assert total.cache_write_tokens == 12
     assert total.cache_accounting is None
     assert fresh_prompt_tokens(total) is None
+
+
+def test_invalid_cache_shape_beside_valid_is_unknown() -> None:
+    usage = parse_reported_usage(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "total_tokens": 110,
+            "prompt_tokens_details": {"cached_tokens": 40},
+            "prompt_cache_hit_tokens": "40",
+        }
+    )
+    assert usage is not None
+    assert usage.cache_read_tokens is None
+    assert usage.cache_accounting is None
+
+
+def test_invalid_details_beside_valid_shape_is_unknown() -> None:
+    usage = parse_reported_usage(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "total_tokens": 110,
+            "input_tokens_details": {"cached_tokens": -1},
+            "cache_read_input_tokens": 40,
+        }
+    )
+    assert usage is not None
+    assert usage.cache_read_tokens is None

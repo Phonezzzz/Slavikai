@@ -284,6 +284,9 @@ stale/unknown явными фактами, обязательное содерж
   `matches_configuration`; отправка `max_output_tokens` без live
   acceptance не включается. Capability признаёт только квалифицированные
   dynamic provider id (`custom-<32hex>`, `chatgpt-plan-<32hex>`).
+  Slice 37 (2026-12-16): присутствующий невалидный cache-shape или
+  reserve-alias рядом с валидным даёт явный unknown, а не игнорируется
+  в пользу валидного значения.
 - Граница этого среза: Auto Run (`core/auto_preset.py`) вызывает тот же `AgentToolLoop` без
   callback и замеров не даёт; проба и отправка собирают payload одним builder'ом, и тест
   сверяет замер с телом mock POST, но это не один объект, измеренный в точке отправки.

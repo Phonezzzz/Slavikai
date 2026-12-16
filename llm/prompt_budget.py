@@ -505,14 +505,28 @@ def measure_provider_payload(
     # Конфликтующие валидные значения резерва под разными ключами —
     # явный unknown, а не молчаливый выбор по приоритету ключа: какой
     # резерв провайдер применит, замер не знает.
+    reserve_keys = ("max_tokens", "max_output_tokens", "max_completion_tokens")
     reserve_values = {
         reserve_value
-        for reserve_key in ("max_tokens", "max_output_tokens", "max_completion_tokens")
+        for reserve_key in reserve_keys
         if isinstance((reserve_value := payload.get(reserve_key)), int)
         and not isinstance(reserve_value, bool)
         and reserve_value > 0
     }
-    output_reserve_tokens = reserve_values.pop() if len(reserve_values) == 1 else None
+    # Присутствующий невалидный alias рядом с валидным — тоже unknown:
+    # какой резерв применит провайдер, замер не знает (Slice 37).
+    invalid_reserve_alias = any(
+        reserve_key in payload
+        and not (
+            isinstance(payload.get(reserve_key), int)
+            and not isinstance(payload.get(reserve_key), bool)
+            and payload.get(reserve_key) > 0  # type: ignore[operator]
+        )
+        for reserve_key in reserve_keys
+    )
+    output_reserve_tokens = (
+        reserve_values.pop() if len(reserve_values) == 1 and not invalid_reserve_alias else None
+    )
     payload_chars = _serialized_chars(payload)
     over_budget = None if budget_chars is None else payload_chars > budget_chars
     over_by_chars = None if budget_chars is None else max(0, payload_chars - budget_chars)

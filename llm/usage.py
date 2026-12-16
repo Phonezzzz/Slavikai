@@ -29,12 +29,23 @@ def _cache_fields(
     и не угаданную семантику.
     """
     candidates: list[tuple[int | None, int | None, CacheAccounting | None]] = []
+    # Присутствующий, но невалидный shape — конфликтующее свидетельство,
+    # а не отсутствие данных: рядом с валидным shape он даёт unknown,
+    # а не молча игнорируется (Slice 37).
+    invalid_shape = False
 
     for key in ("prompt_tokens_details", "input_tokens_details"):
         if key in raw:
+            details = raw.get(key)
+            if not isinstance(details, dict):
+                invalid_shape = True
+            elif "cached_tokens" in details and _valid_count(details.get("cached_tokens")) is None:
+                invalid_shape = True
             candidates.append((_details_cached_tokens(raw, key), None, "subset_of_prompt"))
     if "prompt_cache_hit_tokens" in raw:
         # prompt_cache_miss_tokens намеренно не маппится в cache_write: miss != write.
+        if _valid_count(raw.get("prompt_cache_hit_tokens")) is None:
+            invalid_shape = True
         candidates.append(
             (_valid_count(raw.get("prompt_cache_hit_tokens")), None, "subset_of_prompt")
         )
@@ -54,8 +65,14 @@ def _cache_fields(
             if "cache_creation_input_tokens" in raw
             else None
         )
+        if ("cache_read_input_tokens" in raw and read is None) or (
+            "cache_creation_input_tokens" in raw and write is None
+        ):
+            invalid_shape = True
         candidates.append((read, write, None))
 
+    if invalid_shape:
+        return None, None, None
     known = [item for item in candidates if item[0] is not None or item[1] is not None]
     if len(known) != 1:
         # Нет данных либо несколько shape'ов сразу: семантика неоднозначна.
