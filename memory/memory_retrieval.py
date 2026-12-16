@@ -53,6 +53,84 @@ _DEFAULT_MWV_TYPES = {
 }
 
 
+@dataclass(frozen=True)
+class FilterExplanation:
+    """Почему кандидаты retrieval отфильтрованы: счётчики по причинам.
+
+    Каждый исключённый атом считается ровно в одной причине — первой
+    сработавшей в порядке status → claim_type → confidence → recency,
+    поэтому сумма счётчиков + ``kept`` равна числу кандидатов.
+    """
+
+    kept: int
+    excluded_status: int = 0
+    excluded_claim_type: int = 0
+    excluded_confidence: int = 0
+    excluded_recency_invalid: int = 0
+    excluded_recency_old: int = 0
+
+    def as_dict(self) -> dict[str, JSONValue]:
+        return {
+            "kept": self.kept,
+            "excluded_status": self.excluded_status,
+            "excluded_claim_type": self.excluded_claim_type,
+            "excluded_confidence": self.excluded_confidence,
+            "excluded_recency_invalid": self.excluded_recency_invalid,
+            "excluded_recency_old": self.excluded_recency_old,
+        }
+
+
+def filter_atoms_explained(
+    atoms: list[CanonicalAtom],
+    *,
+    min_confidence: float,
+    allowed_types: set[ClaimType],
+    include_conflicts: bool,
+    recency_days: int,
+    now: datetime | None = None,
+) -> tuple[list[CanonicalAtom], FilterExplanation]:
+    reference = now or datetime.now(UTC)
+    cutoff = reference - timedelta(days=recency_days)
+    allowed_statuses = {AtomStatus.ACTIVE}
+    if include_conflicts:
+        allowed_statuses.add(AtomStatus.CONFLICT)
+    filtered: list[CanonicalAtom] = []
+    excluded = {
+        "excluded_status": 0,
+        "excluded_claim_type": 0,
+        "excluded_confidence": 0,
+        "excluded_recency_invalid": 0,
+        "excluded_recency_old": 0,
+    }
+    for atom in atoms:
+        if atom.status not in allowed_statuses:
+            excluded["excluded_status"] += 1
+            continue
+        if atom.claim_type not in allowed_types:
+            excluded["excluded_claim_type"] += 1
+            continue
+        if atom.confidence < min_confidence:
+            excluded["excluded_confidence"] += 1
+            continue
+        try:
+            seen_at = datetime.fromisoformat(atom.last_seen_at)
+        except ValueError:
+            excluded["excluded_recency_invalid"] += 1
+            continue
+        if seen_at.tzinfo is None:
+            excluded["excluded_recency_invalid"] += 1
+            continue
+        if seen_at < cutoff:
+            excluded["excluded_recency_old"] += 1
+            continue
+        filtered.append(atom)
+    filtered.sort(
+        key=lambda item: (item.confidence, item.last_seen_at, item.support_count, item.stable_key),
+        reverse=True,
+    )
+    return filtered, FilterExplanation(kept=len(filtered), **excluded)
+
+
 def filter_atoms(
     atoms: list[CanonicalAtom],
     *,
@@ -62,36 +140,58 @@ def filter_atoms(
     recency_days: int,
     now: datetime | None = None,
 ) -> list[CanonicalAtom]:
-    reference = now or datetime.now(UTC)
-    cutoff = reference - timedelta(days=recency_days)
-    allowed_statuses = {AtomStatus.ACTIVE}
-    if include_conflicts:
-        allowed_statuses.add(AtomStatus.CONFLICT)
-    filtered: list[CanonicalAtom] = []
-    for atom in atoms:
-        if atom.status not in allowed_statuses:
-            continue
-        if atom.claim_type not in allowed_types:
-            continue
-        if atom.confidence < min_confidence:
-            continue
-        try:
-            seen_at = datetime.fromisoformat(atom.last_seen_at)
-        except ValueError:
-            continue
-        if seen_at.tzinfo is None:
-            continue
-        if seen_at < cutoff:
-            continue
-        filtered.append(atom)
-    filtered.sort(
-        key=lambda item: (item.confidence, item.last_seen_at, item.support_count, item.stable_key),
-        reverse=True,
+    filtered, _ = filter_atoms_explained(
+        atoms,
+        min_confidence=min_confidence,
+        allowed_types=allowed_types,
+        include_conflicts=include_conflicts,
+        recency_days=recency_days,
+        now=now,
     )
     return filtered
 
 
-def rank_atoms(
+@dataclass(frozen=True)
+class RankedAtomBasis:
+    """Основание попадания атома в ranked-выдачу."""
+
+    stable_key: str
+    basis: str  # "semantic" | "fallback"
+    score: float | None
+
+    def as_dict(self) -> dict[str, JSONValue]:
+        return {"stable_key": self.stable_key, "basis": self.basis, "score": self.score}
+
+
+@dataclass(frozen=True)
+class RankExplanation:
+    """Объяснение ranking: основание каждого атома и пропуски semantic.
+
+    ``stale_skipped`` — semantic-строки, чья ревизия не совпала с атомом
+    (similarity устаревшей derived-строки не продвигает атом; сам атом
+    может попасть через fallback). ``vector_error`` — тип исключения
+    поиска: выдача целиком fallback, а не тихий semantic-порядок.
+    """
+
+    ranked: tuple[RankedAtomBasis, ...]
+    semantic_results: int = 0
+    stale_skipped: tuple[str, ...] = ()
+    unknown_path_results: int = 0
+    duplicate_results: int = 0
+    vector_error: str | None = None
+
+    def as_dict(self) -> dict[str, JSONValue]:
+        return {
+            "ranked": [item.as_dict() for item in self.ranked],
+            "semantic_results": self.semantic_results,
+            "stale_skipped": list(self.stale_skipped),
+            "unknown_path_results": self.unknown_path_results,
+            "duplicate_results": self.duplicate_results,
+            "vector_error": self.vector_error,
+        }
+
+
+def rank_atoms_explained(
     query: str,
     atoms: list[CanonicalAtom],
     *,
@@ -99,12 +199,17 @@ def rank_atoms(
     namespace: str,
     top_k: int,
     allow_vector_runtime_init: bool,
-) -> list[CanonicalAtom]:
+) -> tuple[list[CanonicalAtom], RankExplanation]:
     if not atoms:
-        return []
+        return [], RankExplanation(ranked=())
     key_to_atom = {atom.stable_key: atom for atom in atoms}
     ranked: list[CanonicalAtom] = []
+    basis: list[RankedAtomBasis] = []
     seen: set[str] = set()
+    stale_skipped: list[str] = []
+    unknown_path_results = 0
+    duplicate_results = 0
+    vector_error: str | None = None
     try:
         semantic = vector_index.search(
             query,
@@ -118,29 +223,67 @@ def rank_atoms(
             exc,
         )
         semantic = []
+        vector_error = type(exc).__name__
 
     for result in semantic:
         atom = key_to_atom.get(result.path)
-        if atom is None or atom.stable_key in seen:
+        if atom is None:
+            unknown_path_results += 1
+            continue
+        if atom.stable_key in seen:
+            duplicate_results += 1
             continue
         if not _vector_matches_atom(result.meta or {}, atom):
             # Stale derived row (built from an older atom revision, or a
             # different atom): its similarity says nothing about the
             # current atom, so it must not promote it in ranking. The
             # atom still appears via deterministic fallback below.
+            stale_skipped.append(atom.stable_key)
             continue
         ranked.append(atom)
-        seen.add(atom.stable_key)
-        if len(ranked) >= top_k:
-            return ranked
-
-    for atom in atoms:
-        if atom.stable_key in seen:
-            continue
-        ranked.append(atom)
+        basis.append(
+            RankedAtomBasis(stable_key=atom.stable_key, basis="semantic", score=result.score)
+        )
         seen.add(atom.stable_key)
         if len(ranked) >= top_k:
             break
+
+    if len(ranked) < top_k:
+        for atom in atoms:
+            if atom.stable_key in seen:
+                continue
+            ranked.append(atom)
+            basis.append(RankedAtomBasis(stable_key=atom.stable_key, basis="fallback", score=None))
+            seen.add(atom.stable_key)
+            if len(ranked) >= top_k:
+                break
+    return ranked, RankExplanation(
+        ranked=tuple(basis),
+        semantic_results=len(semantic),
+        stale_skipped=tuple(stale_skipped),
+        unknown_path_results=unknown_path_results,
+        duplicate_results=duplicate_results,
+        vector_error=vector_error,
+    )
+
+
+def rank_atoms(
+    query: str,
+    atoms: list[CanonicalAtom],
+    *,
+    vector_index: VectorIndex,
+    namespace: str,
+    top_k: int,
+    allow_vector_runtime_init: bool,
+) -> list[CanonicalAtom]:
+    ranked, _ = rank_atoms_explained(
+        query,
+        atoms,
+        vector_index=vector_index,
+        namespace=namespace,
+        top_k=top_k,
+        allow_vector_runtime_init=allow_vector_runtime_init,
+    )
     return ranked
 
 
@@ -290,15 +433,18 @@ def build_memory_capsule(
     allow_vector_runtime_init: bool = True,
 ) -> dict[str, JSONValue]:
     allowed_types = _DEFAULT_MWV_TYPES if for_mwv else _DEFAULT_CHAT_TYPES
-    all_atoms = store.list_atoms(statuses={AtomStatus.ACTIVE, AtomStatus.CONFLICT}, limit=400)
-    filtered = filter_atoms(
+    # limit+1: усечение кандидатов видно явно, а не молча на 400.
+    fetched = store.list_atoms(statuses={AtomStatus.ACTIVE, AtomStatus.CONFLICT}, limit=401)
+    candidates_truncated = len(fetched) > 400
+    all_atoms = fetched[:400]
+    filtered, filter_explanation = filter_atoms_explained(
         all_atoms,
         min_confidence=config.min_confidence,
         allowed_types=allowed_types,
         include_conflicts=include_conflicts,
         recency_days=config.recency_days,
     )
-    ranked = rank_atoms(
+    ranked, rank_explanation = rank_atoms_explained(
         query,
         filtered,
         vector_index=vector_index,
@@ -314,6 +460,7 @@ def build_memory_capsule(
         sources_by_key=sources_by_key,
         source_counts_by_key=store.source_counts_for_atoms(ranked_keys),
     )
+    packed_keys = [str(item["stable_key"]) for item in packed_items]
     return {
         "query": query,
         "items": packed_items,
@@ -322,4 +469,15 @@ def build_memory_capsule(
         # Provenance в том же порядке, что items/text: потребитель может
         # объяснить retrieval (источник+ревизия), не парся текст капсулы.
         "provenance": [item["provenance"] for item in packed_items],
+        # Объяснение retrieval рядом с капсулой: текст не меняется,
+        # доверие к retrieved-контенту не повышается.
+        "explanation": {
+            "candidate_limit": 400,
+            "candidate_count": len(all_atoms),
+            "candidates_truncated": candidates_truncated,
+            "filter": filter_explanation.as_dict(),
+            "rank": rank_explanation.as_dict(),
+            "packed_keys": packed_keys,
+            "pack_dropped_keys": [atom.stable_key for atom in ranked[len(packed_items) :]],
+        },
     }

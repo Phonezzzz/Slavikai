@@ -2,7 +2,7 @@
 
 **Владелец:** разработчик, назначенный на Intelligence Engine (решение Owner).
 **Миссия и пути:** [`docs/team/ENGINES.md`](../team/ENGINES.md) §3.
-Сверено с `b21e81fa`. Датированные срезы показывают границы доказательства.
+Сверено с `4393d495`. Датированные срезы показывают границы доказательства.
 
 ## Что уже работает
 
@@ -80,9 +80,17 @@
    история источников агрегирована по источнику, claim_type и relation, а
    не по каждому claim; `relation` — отношение claim к значению атома на
    момент claim (`relation_basis="at_claim_time"`), после `set_value`
-   исторические relation не переписываются; основание retrieval
-   (semantic/fallback/score) и сведение хранилищ по смыслу — следующие
-   срезы.
+   исторические relation не переписываются. Slice 25 дал объяснение
+   retrieval рядом с капсулой (поле `explanation`, текст капсулы не
+   изменён): усечение кандидатов на лимите 400 явное
+   (`candidates_truncated` через fetch limit+1), счётчики фильтра по
+   причинам (status/claim_type/confidence/recency, каждый атом ровно в
+   одной), основание каждого ranked-атома (semantic+score либо
+   fallback), stale semantic-строки, unknown/duplicate semantic-хиты,
+   тип ошибки vector search при полном fallback, packed и
+   pack-dropped ключи. Граница: объяснение — метаданные потребителя,
+   в prompt не попадает и доверие к retrieved-контенту не повышает;
+   сведение хранилищ по смыслу — следующий срез.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.
