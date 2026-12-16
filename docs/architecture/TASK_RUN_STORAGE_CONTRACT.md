@@ -143,8 +143,10 @@ schema отклоняется. Ни reset, ни backfill результата и
 Accepted goal может содержать sensitive data, поэтому DB подчиняется private storage scope,
 а не operational log permissions. Encryption-at-rest здесь не реализована.
 
-E05-T06: pause writer создаёт одну строку `run_approval_grants` в той же БД, что и
-continuation/approval. Resume читает grant только из этой таблицы (не из процесса-broker)
+E05-T06: pause writer пишет continuation, pending approval и строку `run_approval_grants`
+одной транзакцией. Если запись grant не проходит, не остаётся ни возобновляемой паузы,
+ни pending approval. Без grant (нет policy или точного субъекта) continuation пишется
+без replayable `paused_call`, то есть пауза честно невозобновляема. Resume читает grant только из этой таблицы (не из процесса-broker)
 и атомарно погашает его в транзакции claim/`RECOVERY_REQUIRED → RUNNING`: при истечении,
 revocation, повторном использовании или расхождении версии/субъекта/policy/категорий
 запись не меняется и typed `ApprovalGrantRefusedError` возвращается до эффекта. Новая

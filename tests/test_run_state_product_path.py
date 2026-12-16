@@ -213,6 +213,7 @@ def test_a_failing_store_degrades_the_record_and_not_the_run(
         "record_postconditions",
         "record_continuation",
         "record_approvals",
+        "record_pause_with_grant",
     ):
         monkeypatch.setattr(store, name, broken)
 

@@ -1523,6 +1523,111 @@ class TaskRunStore:
         }
         return self._append_run_state(scope, task_run_id, "postconditions", payload)
 
+    def record_pause_with_grant(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        continuation: RunContinuationState,
+        approval: RunApprovalState,
+        grant: ApprovalGrant | None = None,
+    ) -> int:
+        """Write the replayable pause, its approval and its grant atomically.
+
+        A continuation that names a pending operation is not a useful pause
+        without the one-time grant that authorizes its resume. Writing them in
+        separate transactions creates a pause that looks resumable but can
+        never be authorized after a failed grant write. This method commits all
+        three facts or none; the grant revision is assigned from the same
+        transaction that wrote the continuation.
+        """
+        text = canonical_json(continuation.to_payload())
+        approval_payload: dict[str, object] = {
+            "entries": [approval.to_payload()],
+        }
+        approval_text = canonical_json(approval_payload)
+        for payload in (text, approval_text):
+            if len(payload.encode("utf-8")) > MAX_RUN_STATE_PAYLOAD_BYTES:
+                raise RunStateCorruptError(
+                    f"запись RunState больше {MAX_RUN_STATE_PAYLOAD_BYTES} байт"
+                )
+        if grant is not None and grant.task_run_id != task_run_id:
+            raise ValueError("Approval grant names a different run")
+        now = datetime.now(UTC).isoformat()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._owned_row(conn, scope, task_run_id)
+            version = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM run_state_records "
+                "WHERE task_run_id = ? AND kind = 'continuation'",
+                (task_run_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO run_state_records "
+                "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+                "VALUES (?, 'continuation', ?, ?, ?, ?, ?)",
+                (
+                    task_run_id,
+                    version,
+                    RUN_STATE_SCHEMA_VERSION,
+                    text,
+                    sha256_hex(text),
+                    now,
+                ),
+            )
+            approval_version = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM run_state_records "
+                "WHERE task_run_id = ? AND kind = 'approvals'",
+                (task_run_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO run_state_records "
+                "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+                "VALUES (?, 'approvals', ?, ?, ?, ?, ?)",
+                (
+                    task_run_id,
+                    approval_version,
+                    RUN_STATE_SCHEMA_VERSION,
+                    approval_text,
+                    sha256_hex(approval_text),
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE run_approval_grants SET revoked_at = ? "
+                "WHERE principal_id = ? AND session_id = ? AND task_run_id = ? "
+                "AND consumed_at IS NULL AND revoked_at IS NULL",
+                (now, scope.principal_id, scope.session_id, task_run_id),
+            )
+            if grant is not None:
+                stored_grant = replace(grant, continuation_version=int(version))
+                conn.execute(
+                    "INSERT INTO run_approval_grants "
+                    "(grant_id, principal_id, session_id, task_run_id, attempt_id, call_id, tool, "
+                    "subject_digest, request_sha256, continuation_version, policy_sha256, "
+                    "required_categories, issued_at, expires_at, consumed_at, revoked_at) "
+                    "VALUES (?, ?, ?, ?, "
+                    "(SELECT attempt_id FROM task_runs WHERE task_run_id = ?), "
+                    "?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+                    (
+                        stored_grant.grant_id,
+                        scope.principal_id,
+                        scope.session_id,
+                        task_run_id,
+                        task_run_id,
+                        stored_grant.call_id,
+                        stored_grant.tool,
+                        stored_grant.subject_digest,
+                        stored_grant.request_sha256,
+                        stored_grant.continuation_version,
+                        stored_grant.policy_sha256,
+                        canonical_json(list(stored_grant.required_categories)),
+                        stored_grant.issued_at,
+                        stored_grant.expires_at,
+                    ),
+                )
+            return int(version)
+
     def record_approvals(
         self, scope: RunScope, task_run_id: str, approvals: Sequence[RunApprovalState]
     ) -> int:

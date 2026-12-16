@@ -254,3 +254,97 @@ def test_a_revoked_grant_never_authorizes_a_resume(tmp_path: Path) -> None:
         _version(store, scope, run_id),
         _records(store),
     ) == before
+
+
+def test_a_failed_grant_write_rolls_back_the_whole_pause(tmp_path: Path) -> None:
+    """A pause that cannot get its grant is not left looking resumable."""
+    _agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.approvals
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None
+    before = (_version(store, scope, run_id), _records(store))
+    # Reusing the grant id makes the grant INSERT fail after the continuation
+    # and approval rows were written in the same transaction.
+    bad = replace(grant, continuation_version=1)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store.record_pause_with_grant(
+            scope,
+            run_id,
+            continuation=replace(state.continuation, started_at="2026-12-16T01:00:00+00:00"),
+            approval=state.approvals[-1],
+            grant=bad,
+        )
+
+    assert (_version(store, scope, run_id), _records(store)) == before
+    unchanged = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert unchanged is not None and unchanged.revoked_at is None
+    assert executed == []
+
+
+def test_a_failed_atomic_pause_write_has_no_replayable_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic grant write failure")
+
+    monkeypatch.setattr(TaskRunStore, "record_pause_with_grant", broken)
+    agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is None
+    assert state.approvals == ()
+
+    store._mark_unfinished_for_recovery()
+    with pytest.raises(ChatApprovalUnavailable, match="auto_continuation_unavailable"):
+        agent.resume_restarted_auto_run(run_id, store=store)
+    assert executed == []
+
+
+def test_a_new_pause_revokes_the_old_grant_without_a_second_effect(
+    tmp_path: Path,
+) -> None:
+    _agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    old = store.run_state(scope, run_id)
+    assert old.continuation is not None and old.approvals
+    old_grant = store.approval_grant(scope, run_id, continuation_version=old.continuation_version)
+    assert old_grant is not None
+
+    store.record_pause_with_grant(
+        scope,
+        run_id,
+        continuation=replace(old.continuation, started_at="2026-12-16T02:00:00+00:00"),
+        approval=old.approvals[-1],
+        grant=replace(old_grant, grant_id="new-pause-grant"),
+    )
+    new = store.run_state(scope, run_id)
+    assert new.continuation is not None
+    revoked = store.approval_grant(scope, run_id, grant_id=old_grant.grant_id)
+    active = store.approval_grant(scope, run_id, continuation_version=new.continuation_version)
+    assert revoked is not None and revoked.revoked_at is not None
+    assert active is not None and active.grant_id == "new-pause-grant"
+    before = (_version(store, scope, run_id), _records(store))
+
+    with pytest.raises(ApprovalGrantRefusedError) as exc:
+        store.claim_pause(
+            scope,
+            run_id,
+            expected_version=new.continuation_version,
+            continuation=replace(new.continuation, claimed=True, paused_call=None),
+            approval=_grant_expectation(old),
+        )
+    assert exc.value.code == "approval_grant_mismatch"
+    assert (_version(store, scope, run_id), _records(store)) == before
+    assert executed == []
+
+    assert store.claim_pause(
+        scope,
+        run_id,
+        expected_version=new.continuation_version,
+        continuation=replace(new.continuation, claimed=True, paused_call=None),
+        approval=_grant_expectation(new),
+    )
+    assert executed == []

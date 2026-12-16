@@ -169,9 +169,10 @@ K-7: snapshot, продолжение вместо перезапуска, от�
 `run_approval_grants`: одна авторитетная строка на паузу, привязанная к
 principal/session, run attempt, `call_id`, digest субъекта и аргументов, версии
 continuation, policy hash и required categories, с `issued_at`/`expires_at`,
-revocation и consumption. Writer паузы создаёт grant; live и restart resume
-передают expectation из проверенной записи и атомарно погашают grant вместе с
-claim и переходом `RECOVERY_REQUIRED → RUNNING`. Истёкший, отозванный, уже
+revocation и consumption. Writer паузы одной транзакцией пишет continuation, pending approval и grant;
+если запись grant не проходит, возобновляемой паузы не остаётся. Live и restart
+resume передают expectation из проверенной записи и атомарно погашают grant вместе
+с claim и переходом `RECOVERY_REQUIRED → RUNNING`. Истёкший, отозванный, уже
 погашенный или несовпавший grant даёт typed `ApprovalGrantRefusedError` до
 эффекта; state/версия/история не меняются. Новая пауза отзывает прежние
 невыполненные grants. TTL — 15 минут, отдельно от TTL decision packet.

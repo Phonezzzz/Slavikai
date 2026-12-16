@@ -20,6 +20,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
@@ -417,7 +418,6 @@ class RunOperatingStateRecorder:
         pending_call = continuation.pending_calls[0] if continuation.pending_calls else None
         subject: PendingSubject | None = None
         paused_call: PausedCallFacts | None = None
-        continuation_version: int | None = None
         try:
             subject = _pending_subject(continuation.approval, call=pending_call)
             # Only an approval pause is replayable: a manual user-auth pause
@@ -473,13 +473,8 @@ class RunOperatingStateRecorder:
             )
         except Exception as exc:  # noqa: BLE001 - recording never stops a run
             self._log.warning("run state not recorded (continuation): %s", exc)
-        else:
-            try:
-                continuation_version = self._store.record_continuation(
-                    self._scope, self._run_id, state
-                )
-            except Exception as exc:  # noqa: BLE001 - recording never stops a run
-                self._log.warning("run state not recorded (continuation): %s", exc)
+            return
+
         try:
             if subject is None:
                 subject = _pending_subject(request, call=pending_call)
@@ -490,53 +485,89 @@ class RunOperatingStateRecorder:
             )
         except Exception as exc:  # noqa: BLE001 - recording never stops a run
             self._log.warning("run state not recorded (approval): %s", exc)
-        else:
-            self._write(
-                "approval",
-                lambda: self._store.record_approvals(self._scope, self._run_id, (approval,)),
-            )
-            grant_writer = getattr(self._store, "record_approval_grant", None)
-            policy_sha256 = self._policy_sha256
-            if policy_sha256 is None:
-                # A restarted process records a new pause without replaying the
-                # start policy write. The run's own durable policy is the same
-                # authority the resume will compare against.
-                reader = getattr(self._store, "run_state", None)
-                if callable(reader):
-                    try:
-                        durable = reader(self._scope, self._run_id)
-                    except Exception as exc:  # noqa: BLE001 - no proof, no grant
-                        self._log.warning("approval grant policy unavailable: %s", exc)
-                    else:
-                        if durable is not None and durable.policy is not None:
-                            policy_sha256 = durable.policy.sha256
-            if (
-                continuation_version is not None
-                and subject is not None
-                and paused_call is not None
-                and policy_sha256 is not None
-                and callable(grant_writer)
-            ):
+            return
+
+        policy_sha256 = self._policy_sha256
+        if policy_sha256 is None:
+            # A restarted process records a new pause without replaying the
+            # start policy write. The run's own durable policy is the same
+            # authority the resume will compare against.
+            reader = getattr(self._store, "run_state", None)
+            if callable(reader):
+                try:
+                    durable = reader(self._scope, self._run_id)
+                except Exception as exc:  # noqa: BLE001 - no proof, no grant
+                    self._log.warning("approval grant policy unavailable: %s", exc)
+                else:
+                    if durable is not None and durable.policy is not None:
+                        policy_sha256 = durable.policy.sha256
+
+        grant: ApprovalGrant | None = None
+        if isinstance(request, _ApprovalRequest):
+            if paused_call is not None and policy_sha256 is not None:
                 issued_at = datetime.now(UTC)
-                grant = ApprovalGrant(
-                    grant_id=uuid4().hex,
-                    task_run_id=self._run_id,
-                    call_id=paused_call.call_id,
-                    tool=paused_call.tool,
-                    subject_digest=subject.digest,
-                    request_sha256=paused_call.request_sha256,
-                    continuation_version=continuation_version,
-                    policy_sha256=policy_sha256,
-                    required_categories=paused_call.required_categories,
-                    issued_at=issued_at.isoformat(),
-                    expires_at=(
-                        issued_at + timedelta(seconds=APPROVAL_GRANT_TTL_SECONDS)
-                    ).isoformat(),
-                )
-                self._write(
-                    "approval grant",
-                    lambda: grant_writer(self._scope, self._run_id, grant),
-                )
+                try:
+                    grant = ApprovalGrant(
+                        grant_id=uuid4().hex,
+                        task_run_id=self._run_id,
+                        call_id=paused_call.call_id,
+                        tool=paused_call.tool,
+                        subject_digest=approval.subject.digest,
+                        request_sha256=paused_call.request_sha256,
+                        # The store assigns the revision in the same transaction
+                        # that writes the continuation.
+                        continuation_version=1,
+                        policy_sha256=policy_sha256,
+                        required_categories=paused_call.required_categories,
+                        issued_at=issued_at.isoformat(),
+                        expires_at=(
+                            issued_at + timedelta(seconds=APPROVAL_GRANT_TTL_SECONDS)
+                        ).isoformat(),
+                    )
+                except Exception as exc:  # noqa: BLE001 - recording never stops a run
+                    self._log.warning("run state not recorded (approval grant): %s", exc)
+                    return
+            else:
+                # No grant means no safe replay. Keep the human pause visible,
+                # but withhold the operation so a restart refuses it instead of
+                # presenting a pause that can never be authorized.
+                state = replace(state, paused_call=None)
+
+        atomic_writer = getattr(self._store, "record_pause_with_grant", None)
+        if callable(atomic_writer):
+            self._write(
+                "pause",
+                lambda: atomic_writer(
+                    self._scope,
+                    self._run_id,
+                    continuation=state,
+                    approval=approval,
+                    grant=grant,
+                ),
+            )
+            return
+
+        # Capture-only stores have no transactional pause writer. They are not
+        # the production durable store; keep the best-effort writes, but never
+        # make an approval pause replayable without a grant.
+        continuation_version: int | None = None
+        try:
+            continuation_version = self._store.record_continuation(self._scope, self._run_id, state)
+        except Exception as exc:  # noqa: BLE001 - recording never stops a run
+            self._log.warning("run state not recorded (continuation): %s", exc)
+        if continuation_version is None:
+            return
+        self._write(
+            "approval",
+            lambda: self._store.record_approvals(self._scope, self._run_id, (approval,)),
+        )
+        grant_writer = getattr(self._store, "record_approval_grant", None)
+        if grant is not None and callable(grant_writer):
+            stored_grant = replace(grant, continuation_version=continuation_version)
+            self._write(
+                "approval grant",
+                lambda: grant_writer(self._scope, self._run_id, stored_grant),
+            )
 
     def note_policy_change(self, *, pinned: str, current: str) -> None:
         """A resumed frame runs under a different policy than it started with.
