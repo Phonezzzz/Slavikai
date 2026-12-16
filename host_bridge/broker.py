@@ -145,11 +145,21 @@ def _bounded_id(value: object, name: str) -> str:
     return value
 
 
+# Attribution ids keep the outer bridge contract limit
+# (MAX_ATTRIBUTION_CHARS = 256 in host_bridge.protocol): a request
+# the worker accepted must not become invalid at the broker seam.
+_MAX_ATTRIBUTION_CHARS: Final[int] = 256
+
+
 def _optional_id(params: Mapping[str, object], name: str) -> str | None:
     value = params.get(name)
     if value is None:
         return None
-    return _bounded_id(value, name)
+    if not isinstance(value, str) or not value or len(value) > _MAX_ATTRIBUTION_CHARS:
+        raise _invalid(f"params.{name} must be a non-empty string")
+    if "\x00" in value:
+        raise _invalid(f"params.{name} must not contain NUL")
+    return value
 
 
 def _generation(params: Mapping[str, object]) -> int:
@@ -591,11 +601,30 @@ def reconcile_live_handles(
     return tuple(actions)
 
 
+def roots_digest(
+    roots: Iterable[tuple[str, str, str]],
+    write_excluded: Iterable[str],
+) -> str:
+    """Digest of the FS policy process grants are computed from.
+
+    Roots (id, canonical path, mode) and write-excluded prefixes
+    decide cwd and grants broker-side; a one-sided restart after a
+    root/mode/exclusion change must mismatch, not silently keep the
+    old grants.
+    """
+    canonical = {
+        "roots": sorted([list(root) for root in roots]),
+        "write_excluded": sorted(write_excluded),
+    }
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def broker_config_digest(
     profiles_digest_hex: str,
     *,
     desktop_binary: str | None,
     desktop_sha256: str | None,
+    roots_digest_hex: str = "",
 ) -> str:
     """Digest binding worker and broker to the same spawn config.
 
@@ -609,7 +638,11 @@ def broker_config_digest(
     )
     return hashlib.sha256(
         json.dumps(
-            {"profiles": profiles_digest_hex, "desktop": desktop},
+            {
+                "profiles": profiles_digest_hex,
+                "desktop": desktop,
+                "roots": roots_digest_hex,
+            },
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
@@ -623,6 +656,7 @@ __all__ = [
     "BrokerHandleRegistry",
     "BrokerRequest",
     "broker_config_digest",
+    "roots_digest",
     "GdbusCommand",
     "HandleKind",
     "KillSignal",

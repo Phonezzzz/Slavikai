@@ -143,6 +143,10 @@ class BrokerServer:
         self._handles = BrokerHandleRegistry()
         self._cul_children: dict[str, _CulChild] = {}
         self._process_handles: dict[str, SpawnHandle] = {}
+        # Handles registered but whose child/scope is not published
+        # yet: a STOP landing here is unconfirmed, never proof of
+        # absence, and the spawn thread must not launch past it.
+        self._spawning: set[str] = set()
         self._children_lock = threading.Lock()
         self._a11y_bus_address: str | None = None
         self._a11y_lock = threading.Lock()
@@ -477,6 +481,8 @@ class BrokerServer:
             principal_id=params.get("principal_id"),  # type: ignore[arg-type]
             run_id=params.get("run_id"),  # type: ignore[arg-type]
         )
+        with self._children_lock:
+            self._spawning.add(handle.handle_id)
         verified_fd: int | None = None
         try:
             verified_fd = self._open_verified_binary(config)
@@ -501,6 +507,8 @@ class BrokerServer:
                 pass_fds=(verified_fd,),
             )
         except (BrokerError, OSError) as exc:
+            with self._children_lock:
+                self._spawning.discard(handle.handle_id)
             self._handles.note_exited(handle.handle_id)
             if isinstance(exc, BrokerError):
                 raise
@@ -513,6 +521,16 @@ class BrokerServer:
         child = _CulChild(handle.handle_id, proc)
         with self._children_lock:
             self._cul_children[handle.handle_id] = child
+            self._spawning.discard(handle.handle_id)
+        current = self._handles.lookup(handle.handle_id)
+        if current is not None and current.stop_requested:
+            # STOP landed while the spawn was in flight: never launch
+            # past it. Kill the just-started tree and confirm.
+            if self._kill_cul_child(child):
+                self._handles.confirm_stopped(handle.handle_id)
+                with self._children_lock:
+                    self._cul_children.pop(handle.handle_id, None)
+            raise BrokerError("desktop_unavailable", "CUL spawn was stopped before it completed")
         threading.Thread(
             target=self._read_cul_lines, args=(child,), daemon=True, name="broker-cul-reader"
         ).start()
@@ -568,20 +586,29 @@ class BrokerServer:
                     if not line:
                         break
                     if len(line) == _MAX_REPLY_LINE_CHARS + 1 and not line.endswith("\n"):
-                        self._kill_cul_child(child)
+                        if self._kill_cul_child(child):
+                            self._handles.confirm_stopped(child.handle_id)
                         return
                     with child.state_lock:
                         child.lines_bytes += len(line)
                         over = child.lines_bytes > _MAX_QUEUE_BYTES
                     if over:
-                        self._kill_cul_child(child)
+                        if self._kill_cul_child(child):
+                            self._handles.confirm_stopped(child.handle_id)
                         return
                     child.lines.put(line)
         except (OSError, ValueError):
             pass
         finally:
             child.lines.put(None)
-            self._handles.note_exited(child.handle_id)
+            # EOF is transport loss, not tree death: a descendant may
+            # survive the leader in its process group. Only a reaped
+            # leader AND a dead group confirm settlement; otherwise
+            # the handle stays live for STOP/reconciliation/shutdown.
+            if child.proc.poll() is not None and not self._group_alive(child.proc.pid):
+                self._handles.note_exited(child.handle_id)
+                with self._children_lock:
+                    self._cul_children.pop(child.handle_id, None)
 
     def _drain_cul_stderr(self, child: _CulChild) -> None:
         stream = child.proc.stderr
@@ -885,6 +912,8 @@ class BrokerServer:
             run_id=params.get("run_id"),  # type: ignore[arg-type]
             unit_name=unit_name,
         )
+        with self._children_lock:
+            self._spawning.add(handle.handle_id)
         token = CancelToken(deadline=time.monotonic() + 30.0)
         run_base = self._socket_dir / "host-bridge-proc"
         try:
@@ -903,13 +932,25 @@ class BrokerServer:
                 spec_path, unit_name=unit_name, run_dir=run_base / process_id
             )
         except ProcessError as exc:
+            with self._children_lock:
+                self._spawning.discard(handle.handle_id)
             self._handles.note_exited(handle.handle_id)
             raise BrokerError(exc.code, str(exc)) from exc
         except Exception as exc:
+            with self._children_lock:
+                self._spawning.discard(handle.handle_id)
             self._handles.note_exited(handle.handle_id)
             raise BrokerError("spawn_failed", str(exc)) from exc
         with self._children_lock:
             self._process_handles[handle.handle_id] = spawn_handle
+            self._spawning.discard(handle.handle_id)
+        current = self._handles.lookup(handle.handle_id)
+        if current is not None and current.stop_requested:
+            if self._spawner.destroy_scope_checked(unit_name):
+                self._handles.confirm_stopped(handle.handle_id)
+                with self._children_lock:
+                    self._process_handles.pop(handle.handle_id, None)
+            raise BrokerError("spawn_failed", "process spawn was stopped before it completed")
         return {
             "handle_id": handle.handle_id,
             "generation": handle.generation,
@@ -1019,8 +1060,11 @@ class BrokerServer:
         if handle.kind is HandleKind.CUL:
             with self._children_lock:
                 child = self._cul_children.get(handle_id)
+                spawning = handle_id in self._spawning
             if child is None:
-                confirmed = True
+                # Absence of a child proves death only when no spawn
+                # is in flight for this handle.
+                confirmed = not spawning
             else:
                 confirmed = self._kill_cul_child(child)
                 if confirmed:
@@ -1028,8 +1072,14 @@ class BrokerServer:
                         self._cul_children.pop(handle_id, None)
         else:
             unit_name = handle.unit_name
+            with self._children_lock:
+                spawning = handle_id in self._spawning
             if unit_name is None:
                 confirmed = True
+            elif spawning:
+                # The scope may not exist yet; its absence now is not
+                # settlement. The spawn thread destroys it on publish.
+                confirmed = False
             else:
                 confirmed = self._spawner.destroy_scope_checked(unit_name)
                 if confirmed:
