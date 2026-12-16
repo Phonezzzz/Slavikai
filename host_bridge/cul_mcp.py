@@ -141,6 +141,7 @@ from typing import IO, Final, cast
 from host_bridge.broker import BrokerCapability
 from host_bridge.broker_client import (
     BrokerClient,
+    BrokerOutcomeUnknown,
     BrokerRemoteError,
     BrokerRequestTimeout,
     BrokerUnavailable,
@@ -652,6 +653,16 @@ class CulMcpBackend(DesktopBackend):
                 raise DesktopError(
                     "desktop_unavailable", f"broker refused CUL spawn: {exc}"
                 ) from exc
+            except BrokerOutcomeUnknown as exc:
+                # The broker may have spawned the CUL: reconcile this
+                # binding through live_handles and stop it confirmedly
+                # instead of leaving an unaddressed backend beside
+                # the next spawn.
+                self._reconcile_unknown_cul_spawn()
+                raise DesktopError(
+                    "desktop_unavailable",
+                    f"broker CUL spawn outcome unknown: {exc}",
+                ) from exc
             except BrokerUnavailable as exc:
                 raise DesktopError(
                     "desktop_unavailable", f"broker unavailable for CUL spawn: {exc}"
@@ -698,6 +709,32 @@ class CulMcpBackend(DesktopBackend):
             except Exception:
                 self._kill_tree()
                 raise
+
+    def _reconcile_unknown_cul_spawn(self) -> None:
+        """Stop a possibly-spawned CUL for this binding (best effort)."""
+        assert self._broker_client is not None
+        try:
+            live = self._broker_client.request(BrokerCapability.LIVE_HANDLES, {}, timeout_s=10.0)
+            handles = live.get("handles")
+            if not isinstance(handles, list):
+                return
+            for entry in handles:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("kind") != "cul":
+                    continue
+                if (entry.get("principal_id"), entry.get("run_id")) != self._binding:
+                    continue
+                handle_id = entry.get("handle_id")
+                generation = entry.get("generation")
+                if isinstance(handle_id, str) and isinstance(generation, int):
+                    self._broker_client.request(
+                        BrokerCapability.HANDLE_STOP,
+                        {"handle_id": handle_id, "generation": generation},
+                        timeout_s=CUL_STOP_WAIT_S * 2 + 5.0,
+                    )
+        except (BrokerUnavailable, BrokerRemoteError):
+            pass
 
     def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None:
         """Start a fresh CUL subprocess and run the MCP handshake.

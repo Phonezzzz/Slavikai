@@ -40,6 +40,7 @@ Validation rules that carry the boundary:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -53,7 +54,7 @@ from typing import Final
 BROKER_PROTOCOL_VERSION: Final[int] = 1
 
 _MAX_ID_CHARS: Final[int] = 128
-_MAX_SLOT_VALUES: Final[int] = 32
+_MAX_SLOT_VALUES: Final[int] = 64  # == process MAX_ARGS
 _MAX_SLOT_VALUE_CHARS: Final[int] = 4096
 # One MCP frame worker->CUL. The bridge request frame is 64 KiB, but
 # json.dumps ensure_ascii expands non-ASCII text up to x6 in the MCP
@@ -362,6 +363,11 @@ class BrokerHandle:
     run_id: str | None
     unit_name: str | None
     spawned_at: float
+    # STOP requested vs settlement confirmed are separate facts
+    # (§5.2): an unconfirmed stop keeps the handle live for
+    # reconciliation and keeps its binding occupied; only a
+    # confirmed kill (or observed exit) frees it.
+    stop_requested: bool = False
     stopped: bool = False
 
     def describe(self) -> dict[str, object]:
@@ -450,7 +456,12 @@ class BrokerHandleRegistry:
         unit_name: str | None,
         now: float | None,
     ) -> BrokerHandle:
-        if principal_id is not None or run_id is not None:
+        # The one-live-handle-per-binding rule is the CUL rule (a
+        # second backend beside the old one). Process profiles may
+        # run several processes in one run (MAX_RUNNING_PROCESSES in
+        # the worker), so PROCESS handles are identified by their
+        # process_id/unit, not by the run binding.
+        if kind is HandleKind.CUL and (principal_id is not None or run_id is not None):
             for handle in self._handles.values():
                 if (
                     not handle.stopped
@@ -492,8 +503,8 @@ class BrokerHandleRegistry:
                 "STOP names a stale generation; the current incarnation "
                 "is not killed by an old binding",
             )
-        already = handle.stopped
-        handle.stopped = True
+        already = handle.stop_requested or handle.stopped
+        handle.stop_requested = True
         return StopOutcome(
             handle_id=handle.handle_id,
             generation=handle.generation,
@@ -503,6 +514,15 @@ class BrokerHandleRegistry:
     def lookup(self, handle_id: str) -> BrokerHandle | None:
         with self._lock:
             return self._handles.get(handle_id)
+
+    def confirm_stopped(self, handle_id: str) -> None:
+        """Mark settlement confirmed: the handle leaves live_handles
+        and its binding is freed for a new incarnation."""
+        with self._lock:
+            handle = self._handles.get(handle_id)
+            if handle is not None:
+                handle.stop_requested = True
+                handle.stopped = True
 
     def note_exited(self, handle_id: str) -> None:
         """Mark a handle whose child exited on its own as stopped.
@@ -571,6 +591,30 @@ def reconcile_live_handles(
     return tuple(actions)
 
 
+def broker_config_digest(
+    profiles_digest_hex: str,
+    *,
+    desktop_binary: str | None,
+    desktop_sha256: str | None,
+) -> str:
+    """Digest binding worker and broker to the same spawn config.
+
+    Both sides load the owner config independently; the worker
+    verifies the broker's digest at connect so a one-sided restart
+    after a profile/desktop change refuses instead of executing a
+    stale definition.
+    """
+    desktop = (
+        None if desktop_binary is None else {"binary": desktop_binary, "sha256": desktop_sha256}
+    )
+    return hashlib.sha256(
+        json.dumps(
+            {"profiles": profiles_digest_hex, "desktop": desktop},
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
 __all__ = [
     "BROKER_PROTOCOL_VERSION",
     "BrokerCapability",
@@ -578,6 +622,7 @@ __all__ = [
     "BrokerHandle",
     "BrokerHandleRegistry",
     "BrokerRequest",
+    "broker_config_digest",
     "GdbusCommand",
     "HandleKind",
     "KillSignal",

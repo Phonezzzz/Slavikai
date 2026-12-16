@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import socket
 import struct
 import threading
+import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -80,7 +82,19 @@ class BrokerUnavailable(Exception):
     code = "broker_unavailable"
 
 
-class BrokerRequestTimeout(BrokerUnavailable):
+class BrokerOutcomeUnknown(BrokerUnavailable):
+    """The request was sent but its outcome is unknown.
+
+    A spawn that timed out or lost the connection after sending may
+    still have been accepted by the broker; callers must treat the
+    target as possibly live (addressable cleanup), never as proof
+    that nothing started.
+    """
+
+    code = "broker_outcome_unknown"
+
+
+class BrokerRequestTimeout(BrokerOutcomeUnknown):
     """One broker request exceeded its deadline; connection may live."""
 
     code = "broker_timeout"
@@ -203,7 +217,7 @@ class BrokerClient:
                 raise BrokerUnavailable("broker connection is not available")
             self._pending[request_id] = pending
         try:
-            self._send(payload)
+            self._send(payload, timeout_s=timeout_s)
         except BrokerUnavailable:
             with self._pending_lock:
                 self._pending.pop(request_id, None)
@@ -219,16 +233,41 @@ class BrokerClient:
         assert pending.result is not None
         return pending.result
 
-    def _send(self, payload: bytes) -> None:
+    def _send(self, payload: bytes, *, timeout_s: float) -> None:
+        """Send one frame bounded by the request deadline.
+
+        The write lock acquisition and the send itself share the
+        deadline: a broker that stopped reading must not wedge the
+        caller (or a queued HANDLE_STOP behind it) forever. The send
+        loop uses select + os.write on the fd so the reader thread's
+        blocking buffered read on the same socket is undisturbed.
+        """
         sock = self._sock
         if sock is None:
             raise BrokerUnavailable("broker connection is not available")
-        with self._write_lock:
-            try:
-                sock.sendall(payload)
-            except OSError as exc:
-                self._mark_dead()
-                raise BrokerUnavailable(f"broker connection lost on send: {exc}") from exc
+        deadline = time.monotonic() + timeout_s
+        if not self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise BrokerRequestTimeout("broker write lock exceeded the request deadline")
+        try:
+            fd = sock.fileno()
+            view = memoryview(payload)
+            while view:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BrokerRequestTimeout("broker send exceeded the request deadline")
+                _readable, writable, _error = select.select([], [fd], [], remaining)
+                if not writable:
+                    raise BrokerRequestTimeout("broker send exceeded the request deadline")
+                try:
+                    written = os.write(fd, view)
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    self._mark_dead()
+                    raise BrokerOutcomeUnknown(f"broker connection lost on send: {exc}") from exc
+                view = view[written:]
+        finally:
+            self._write_lock.release()
 
     def _request_sync(
         self, request_id: str, payload: bytes, *, timeout_s: float
@@ -240,7 +279,7 @@ class BrokerClient:
             raise BrokerUnavailable("broker connection is not available")
         sock.settimeout(timeout_s)
         try:
-            self._send(payload)
+            self._send(payload, timeout_s=timeout_s)
             line = reader.readline(MAX_BROKER_FRAME_BYTES + 1)
         except TimeoutError as exc:
             raise BrokerRequestTimeout("broker request exceeded its deadline") from exc
@@ -315,7 +354,7 @@ class BrokerClient:
             pending = list(self._pending.values())
             self._pending.clear()
         for entry in pending:
-            entry.error = BrokerUnavailable("broker connection lost")
+            entry.error = BrokerOutcomeUnknown("broker connection lost after send")
             entry.event.set()
 
     def _teardown(self) -> None:
@@ -348,6 +387,7 @@ __all__ = [
     "BROKER_SOCKET_NAME",
     "MAX_BROKER_FRAME_BYTES",
     "BrokerClient",
+    "BrokerOutcomeUnknown",
     "BrokerRemoteError",
     "BrokerRequestTimeout",
     "BrokerUnavailable",

@@ -59,6 +59,7 @@ from pathlib import Path
 from host_bridge.broker import BrokerCapability
 from host_bridge.broker_client import (
     BrokerClient,
+    BrokerOutcomeUnknown,
     BrokerRemoteError,
     BrokerUnavailable,
 )
@@ -2032,6 +2033,47 @@ def _capture_poll_snapshot(
     )
 
 
+def profiles_digest(profiles: tuple[ProcessProfile, ...]) -> str:
+    """Digest of the profile definitions a spawn will execute.
+
+    Worker and broker load the same config independently; a restart
+    of only one side must not silently execute the other's stale
+    profile definition. The digest covers every field that decides
+    argv/env/cwd/grants, and the worker verifies the broker's at
+    connect (hello) before admitting spawn work.
+    """
+    canonical = [
+        {
+            "id": profile.id,
+            "binary": str(profile.binary),
+            "binary_dev": profile.binary_dev,
+            "binary_ino": profile.binary_ino,
+            "binary_size": profile.binary_size,
+            "binary_mtime_ns": profile.binary_mtime_ns,
+            "argv_prefix": list(profile.argv_prefix),
+            "args": [
+                {
+                    "name": slot.name,
+                    "kind": slot.kind,
+                    "required": slot.required,
+                    "values": list(slot.values),
+                    "minimum": slot.minimum,
+                    "maximum": slot.maximum,
+                    "form": slot.form,
+                    "flag": slot.flag,
+                }
+                for slot in profile.args
+            ],
+            "cwd_root_id": profile.cwd_root_id,
+            "cwd_parts": list(profile.cwd_parts),
+            "env": dict(sorted(profile.env.items())),
+            "timeout_s": profile.timeout_s,
+        }
+        for profile in sorted(profiles, key=lambda item: item.id)
+    ]
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def prepare_process_spawn(
     fs_service: HostFsService,
     registry: RootsRegistry,
@@ -2210,6 +2252,9 @@ class HostProcessService:
 
     def has_profiles(self) -> bool:
         return bool(self._profiles)
+
+    def profiles_digest(self) -> str:
+        return profiles_digest(tuple(self._profiles.values()))
 
     def probe(self) -> ProbeResult:
         with self._probe_lock:
@@ -2674,6 +2719,28 @@ class HostProcessService:
             )
         except BrokerRemoteError as exc:
             raise ProcessError(exc.code, str(exc)) from exc
+        except BrokerOutcomeUnknown as exc:
+            # The broker may have accepted the spawn: the scope unit
+            # name is deterministic, so keep an addressable handle
+            # and let the reaper destroy/confirm it instead of
+            # finalizing spawn_failed over a possibly live tree.
+            record.handle = SpawnHandle(
+                popen=None,
+                unit_name=scope_unit_name(self._scope_namespace, record.process_id),
+                cgroup_path=None,
+                run_dir=self._run_base / record.process_id,
+            )
+            record.spawn_started = True
+            record.kill_requested = True
+            record.kill_reason = "cancelled"
+            record.state = "killing"
+            record.kill_deadline = time.monotonic() + KILL_GRACE_S
+            record.settled.set()
+            try:
+                self._spawner.kill_all(record.handle)
+            except Exception:
+                pass  # reaper retries; settlement stays unconfirmed
+            raise ProcessError("spawn_failed", f"broker spawn outcome unknown: {exc}") from exc
         except BrokerUnavailable as exc:
             raise ProcessError("process_unavailable", f"broker unavailable: {exc}") from exc
         handle_id = result.get("handle_id")
@@ -3808,6 +3875,7 @@ __all__ = [
     "build_process_service",
     "load_profiles",
     "prepare_process_spawn",
+    "profiles_digest",
     "run_enforcement_probe",
     "scope_namespace_for",
     "scope_unit_name",

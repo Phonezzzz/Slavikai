@@ -494,6 +494,10 @@ def test_broker_handle_generation_binding_and_idempotent_stop() -> None:
     assert outcome.already_stopped is False
     again = registry.stop(first.handle_id, first.generation)
     assert again.already_stopped is True
+    # STOP requested is not settlement confirmed (§5.2): the handle
+    # stays live for reconciliation until confirm_stopped.
+    assert len(registry.live_handles()) == 1
+    registry.confirm_stopped(first.handle_id)
     assert registry.live_handles() == ()
 
     second = registry.register(HandleKind.CUL, principal_id="owner", run_id="run-1")

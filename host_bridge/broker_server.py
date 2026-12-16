@@ -54,6 +54,7 @@ from host_bridge.broker import (
     GdbusCommand,
     HandleKind,
     SystemctlOperation,
+    broker_config_digest,
     unit_namespace_prefix,
     validate_broker_request,
 )
@@ -92,6 +93,7 @@ from host_bridge.process import (
     SystemdRunSpawner,
     load_profiles,
     prepare_process_spawn,
+    profiles_digest,
     run_enforcement_probe,
     scope_namespace_for,
     scope_unit_name,
@@ -165,6 +167,20 @@ class BrokerServer:
     @property
     def namespace(self) -> str:
         return self._namespace
+
+    def config_digest(self) -> str:
+        """Digest of the spawn-relevant config this broker loaded.
+
+        The worker computes the same digest from its own config and
+        refuses to start spawn surfaces on mismatch: restarting only
+        one side after a profile/desktop change must not execute a
+        stale definition.
+        """
+        return broker_config_digest(
+            profiles_digest(tuple(self._profiles.values())),
+            desktop_binary=(str(self._desktop_config.binary) if self._desktop_config else None),
+            desktop_sha256=(self._desktop_config.sha256 if self._desktop_config else None),
+        )
 
     # -- lifecycle -----------------------------------------------------
 
@@ -403,6 +419,7 @@ class BrokerServer:
                 "pid": os.getpid(),
                 "namespace": self._namespace,
                 "capabilities": [c.value for c in BrokerCapability],
+                "config_digest": self.config_digest(),
             }
         if capability is BrokerCapability.LIVE_HANDLES:
             self._reap_process_leaders()
@@ -846,6 +863,7 @@ class BrokerServer:
     # -- process -----------------------------------------------------------
 
     def _process_spawn(self, params: Mapping[str, object]) -> dict[str, object]:
+        self._reap_process_leaders()
         profile_id = str(params["profile_id"])
         profile = self._profiles.get(profile_id)
         if profile is None:
@@ -1022,6 +1040,11 @@ class BrokerServer:
                             spawn_handle.popen.wait(timeout=2.0)
                         except subprocess.TimeoutExpired:
                             pass
+        if confirmed:
+            # Settlement confirmed: only now does the handle leave
+            # live_handles and free its binding. An unconfirmed stop
+            # stays live for reconciliation and broker shutdown.
+            self._handles.confirm_stopped(handle_id)
         return {
             "handle_id": outcome.handle_id,
             "generation": outcome.generation,

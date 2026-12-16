@@ -639,3 +639,80 @@ def test_broker_enabled_but_absent_refuses_worker_start(tmp_path: Path) -> None:
     )
     assert completed.returncode == 2
     assert "broker" in completed.stderr
+
+
+def test_registry_unconfirmed_stop_stays_live_and_process_handles_coexist() -> None:
+    from host_bridge.broker import (
+        BrokerHandleRegistry,
+        HandleKind,
+        validate_broker_request,
+    )
+
+    registry = BrokerHandleRegistry()
+    cul = registry.register(HandleKind.CUL, principal_id="p", run_id="r")
+    outcome = registry.stop(cul.handle_id, cul.generation)
+    assert outcome.already_stopped is False
+    # Settlement unconfirmed: still live, binding still occupied.
+    assert [h["handle_id"] for h in registry.live_handles()] == [cul.handle_id]
+    with pytest.raises(Exception) as conflict:
+        registry.register(HandleKind.CUL, principal_id="p", run_id="r")
+    assert getattr(conflict.value, "code", "") == "handle_conflict"
+    registry.confirm_stopped(cul.handle_id)
+    assert registry.live_handles() == ()
+    again = registry.register(HandleKind.CUL, principal_id="p", run_id="r")
+    assert again.generation == cul.generation + 1
+
+    # Several process handles in one run coexist (worker cap is
+    # MAX_RUNNING_PROCESSES, not one-per-run).
+    first = registry.register(
+        HandleKind.PROCESS, principal_id="p", run_id="r", unit_name="u1.scope"
+    )
+    second = registry.register(
+        HandleKind.PROCESS, principal_id="p", run_id="r", unit_name="u2.scope"
+    )
+    assert first.handle_id != second.handle_id
+
+    # Slot limit aligns with the process contract (MAX_ARGS = 64).
+    request = validate_broker_request(
+        {
+            "version": 1,
+            "request_id": "r",
+            "capability": "broker.process_spawn",
+            "params": {
+                "profile_id": "p",
+                "slot_values": ["x"] * 64,
+                "process_id": "a" * 32,
+                "timeout_s": 5,
+            },
+        },
+        unit_namespace="abc123def456",
+        known_profile_ids={"p"},
+    )
+    assert request.capability == "broker.process_spawn"
+
+
+def test_broker_client_send_is_deadline_bounded() -> None:
+    import socket as socket_module
+
+    from host_bridge.broker_client import BrokerClient, BrokerRequestTimeout
+
+    left, right = socket_module.socketpair()
+    try:
+        broker = BrokerClient(Path("/nonexistent/broker.sock"))
+        broker._sock = left
+        broker._dead.clear()
+        # Fill the socket buffer: the peer never reads.
+        left.setblocking(False)
+        try:
+            while True:
+                left.send(b"x" * 65536)
+        except BlockingIOError:
+            pass
+        left.setblocking(True)
+        started = time.monotonic()
+        with pytest.raises(BrokerRequestTimeout):
+            broker._send(b"y" * 65536, timeout_s=0.2)
+        assert time.monotonic() - started < 2.0
+    finally:
+        left.close()
+        right.close()
