@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import importlib
 import logging
 import os
 import subprocess
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import cast
 
@@ -789,9 +790,42 @@ def _refuse_incomplete_restore() -> None:
         )
 
 
+@contextmanager
+def _state_operation_shared_lock() -> Iterator[None]:
+    """Serialize server lifetime against backup/restore/clean-state.
+
+    State operations hold ``.state-operation.lock`` exclusively; the
+    server holds it shared for its whole lifetime. Without this, a
+    server starting while task_runs.db does not exist yet could create
+    and lease the DB inside a running state operation.
+    """
+    lock_path = api.PROJECT_ROOT / ".state-operation.lock"
+    fd = os.open(
+        lock_path,
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                "a state operation (backup/restore/clean-runtime-state) "
+                "is running; refusing to start the server"
+            ) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def run_server(config: HttpServerConfig) -> None:
     install_structured_logging()
-    _refuse_incomplete_restore()
+    with _state_operation_shared_lock():
+        _refuse_incomplete_restore()
+        _run_server_locked(config)
+
+
+def _run_server_locked(config: HttpServerConfig) -> None:
     _load_project_dotenv()
     auth_config = ensure_http_auth_boot_config(host=config.host)
     path = api.PROJECT_ROOT / ".run" / "task_runs.db"

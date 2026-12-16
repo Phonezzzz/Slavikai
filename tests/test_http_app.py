@@ -228,3 +228,32 @@ def test_run_server_refuses_restore_staging_leftover(monkeypatch, tmp_path) -> N
     with pytest.raises(RuntimeError, match="incomplete state restore"):
         http_app.run_server(HttpServerConfig())
     assert not (tmp_path / ".run" / "task_runs.db").exists()
+
+
+def test_run_server_refuses_while_state_operation_lock_held(monkeypatch, tmp_path) -> None:
+    import fcntl
+    import os
+
+    monkeypatch.setattr(http_app.api, "PROJECT_ROOT", tmp_path)
+    fd = os.open(tmp_path / ".state-operation.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match="state operation"):
+            http_app.run_server(HttpServerConfig())
+    finally:
+        os.close(fd)
+    assert not (tmp_path / ".run" / "task_runs.db").exists()
+
+
+def test_server_shared_lock_blocks_exclusive_state_operation(monkeypatch, tmp_path) -> None:
+    import fcntl
+    import os
+
+    monkeypatch.setattr(http_app.api, "PROJECT_ROOT", tmp_path)
+    with http_app._state_operation_shared_lock():
+        fd = os.open(tmp_path / ".state-operation.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
