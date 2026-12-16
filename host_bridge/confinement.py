@@ -157,6 +157,42 @@ _SCMP_ACT_ERRNO: Final[int] = 0x00050000
 
 _libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
+# Typed prototypes for the variadic libc entry points. A bare
+# an untyped syscall call has no argtypes, so ctypes passes Python ints
+# as 32-bit C ints and pointer/size arguments can truncate on 64-bit
+# (undefined behaviour; Gemini review on PR #413). Each signature gets
+# its own CFUNCTYPE cast of the same symbol so argtypes/restype are
+# exact per call site; use_errno keeps ctypes.get_errno() valid.
+_sys_landlock_create_ruleset = ctypes.CFUNCTYPE(
+    ctypes.c_long,
+    ctypes.c_long,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_uint32,
+    use_errno=True,
+)(("syscall", _libc))
+_sys_landlock_add_rule = ctypes.CFUNCTYPE(
+    ctypes.c_long,
+    ctypes.c_long,
+    ctypes.c_int,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    use_errno=True,
+)(("syscall", _libc))
+_sys_landlock_restrict_self = ctypes.CFUNCTYPE(
+    ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_uint32, use_errno=True
+)(("syscall", _libc))
+_prctl = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_ulong,
+    ctypes.c_ulong,
+    ctypes.c_ulong,
+    ctypes.c_ulong,
+    use_errno=True,
+)(("prctl", _libc))
+
 
 class ConfinementError(BridgeConfigError):
     """Worker confinement could not be established (fail-closed).
@@ -252,7 +288,9 @@ def build_grant_matrix(
 
 def landlock_abi() -> int | None:
     """Query the Landlock ABI version; ``None`` when unsupported."""
-    result = _libc.syscall(_SYS_landlock_create_ruleset, None, 0, _LANDLOCK_CREATE_RULESET_VERSION)
+    result = _sys_landlock_create_ruleset(
+        _SYS_landlock_create_ruleset, None, 0, _LANDLOCK_CREATE_RULESET_VERSION
+    )
     if result < 0:
         return None
     return int(result)
@@ -409,8 +447,8 @@ def _apply_landlock(grants: tuple[Grant, ...], abi: int) -> None:
     attr.handled_access_fs = _handled_access_fs(abi)
     attr.handled_access_net = 0
     attr.scoped = _LL_SCOPE_SIGNAL if abi >= 6 else 0
-    ruleset = _libc.syscall(
-        _SYS_landlock_create_ruleset, ctypes.byref(attr), ctypes.sizeof(attr), 0
+    ruleset = _sys_landlock_create_ruleset(
+        _SYS_landlock_create_ruleset, ctypes.addressof(attr), ctypes.sizeof(attr), 0
     )
     if ruleset < 0:
         err = ctypes.get_errno()
@@ -431,11 +469,11 @@ def _apply_landlock(grants: tuple[Grant, ...], abi: int) -> None:
                 allowed &= attr.handled_access_fs
                 rule = _PathBeneathAttr(allowed_access=allowed, parent_fd=fd)
                 if (
-                    _libc.syscall(
+                    _sys_landlock_add_rule(
                         _SYS_landlock_add_rule,
                         ruleset,
                         _LANDLOCK_RULE_PATH_BENEATH,
-                        ctypes.byref(rule),
+                        ctypes.addressof(rule),
                         0,
                     )
                     != 0
@@ -447,12 +485,12 @@ def _apply_landlock(grants: tuple[Grant, ...], abi: int) -> None:
                     )
             finally:
                 os.close(fd)
-        if _libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        if _prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             err = ctypes.get_errno()
             raise ConfinementError(
                 f"prctl(PR_SET_NO_NEW_PRIVS) failed: {errno.errorcode.get(err, err)}"
             )
-        if _libc.syscall(_SYS_landlock_restrict_self, ruleset, 0) != 0:
+        if _sys_landlock_restrict_self(_SYS_landlock_restrict_self, ruleset, 0) != 0:
             err = ctypes.get_errno()
             raise ConfinementError(
                 f"landlock_restrict_self failed: {errno.errorcode.get(err, err)}"
