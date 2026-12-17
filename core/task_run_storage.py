@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -35,6 +35,16 @@ from core.run_state_stop import (
     validate_stop_evidence,
     validate_stop_scope,
     validate_stop_target,
+)
+from core.run_state_targets import (
+    AuthoritativeProcessBinding,
+    ReconcileAction,
+    RunTargetError,
+    RunTargetSettlementConflictError,
+    TargetResolution,
+    TargetSettlement,
+    plan_restart_targets,
+    validate_target_evidence,
 )
 from shared.models import JSONValue
 from shared.task_run import (
@@ -178,6 +188,38 @@ _RUN_APPROVAL_SCHEMA = (
     BEGIN SELECT RAISE(ABORT, 'immutable approval grant'); END;""",
 )
 
+_RUN_TARGET_SETTLEMENT_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS run_target_settlements (
+        handle_id TEXT NOT NULL,
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        action TEXT NOT NULL CHECK (action IN ('restore','terminate')),
+        resolution TEXT NOT NULL CHECK (
+            resolution IN ('restored','terminated_confirmed','unconfirmed')
+        ),
+        evidence TEXT NOT NULL,
+        process_id TEXT,
+        principal_id TEXT,
+        session_id TEXT,
+        task_run_id TEXT,
+        recorded_at TEXT NOT NULL,
+        PRIMARY KEY (handle_id, generation),
+        CHECK ((resolution = 'restored') = (action = 'restore')),
+        CHECK (resolution != 'terminated_confirmed' OR length(evidence) > 0),
+        CHECK (
+            (principal_id IS NULL) = (session_id IS NULL)
+            AND (session_id IS NULL) = (task_run_id IS NULL)
+            AND (task_run_id IS NULL) = (process_id IS NULL)
+        )
+    );""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_target_settlement_delete
+    BEFORE DELETE ON run_target_settlements
+    BEGIN SELECT RAISE(ABORT, 'immutable target settlement'); END;""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_target_settlement_final
+    BEFORE UPDATE ON run_target_settlements
+    WHEN OLD.resolution = 'terminated_confirmed'
+    BEGIN SELECT RAISE(ABORT, 'final target settlement'); END;""",
+)
+
 _RUN_STATE_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS run_state_records (
         task_run_id TEXT NOT NULL REFERENCES task_runs(task_run_id),
@@ -218,6 +260,17 @@ class ApprovalGrantRefusedError(RunConflictError):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+class RunTargetsUnreconciledError(RunConflictError):
+    """A run still has process targets without a final restart reconciliation."""
+
+    code = "resume_targets_unreconciled"
+
+    def __init__(self, code: str | None = None) -> None:
+        effective = code or type(self).code
+        super().__init__(effective)
+        self.code = effective
 
 
 def _validate_reason_code(reason_code: str) -> None:
@@ -301,7 +354,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -310,6 +363,7 @@ class TaskRunStore:
                     run_state=version >= 7,
                     stop_fence=version >= 8,
                     approval_grants=version >= 9,
+                    target_settlements=version >= 10,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -323,6 +377,8 @@ class TaskRunStore:
                     self._upgrade_stop_fence(conn)
                 if version < 9:
                     self._upgrade_approval_grants(conn)
+                if version < 10:
+                    self._upgrade_target_settlements(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -333,6 +389,7 @@ class TaskRunStore:
                 self._upgrade_run_state(conn)
                 self._upgrade_stop_fence(conn)
                 self._upgrade_approval_grants(conn)
+                self._upgrade_target_settlements(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -349,6 +406,7 @@ class TaskRunStore:
             self._upgrade_run_state(conn)
             self._upgrade_stop_fence(conn)
             self._upgrade_approval_grants(conn)
+            self._upgrade_target_settlements(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -390,6 +448,7 @@ class TaskRunStore:
         run_state: bool = False,
         stop_fence: bool = False,
         approval_grants: bool = False,
+        target_settlements: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -493,6 +552,19 @@ class TaskRunStore:
                 "consumed_at",
                 "revoked_at",
             )
+        if target_settlements:
+            columns["run_target_settlements"] = (
+                "handle_id",
+                "generation",
+                "action",
+                "resolution",
+                "evidence",
+                "process_id",
+                "principal_id",
+                "session_id",
+                "task_run_id",
+                "recorded_at",
+            )
         if stop_fence:
             columns["run_stop_requests"] = (
                 "principal_id",
@@ -539,6 +611,11 @@ class TaskRunStore:
             }
         if approval_grants:
             required.add("immutable_approval_grant_delete")
+        if target_settlements:
+            required |= {
+                "immutable_run_target_settlement_delete",
+                "immutable_run_target_settlement_final",
+            }
         if capture:
             required |= {
                 "immutable_operation_update",
@@ -688,6 +765,12 @@ class TaskRunStore:
         for statement in _RUN_APPROVAL_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 9")
+
+    @staticmethod
+    def _upgrade_target_settlements(conn: sqlite3.Connection) -> None:
+        for statement in _RUN_TARGET_SETTLEMENT_SCHEMA:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 10")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -1277,6 +1360,8 @@ class TaskRunStore:
                 raise RunStateCorruptError("run_state_records: повреждённая версия continuation")
             if latest != expected_continuation_version:
                 return None
+            if not self._run_targets_reconciled(conn, scope, task_run_id):
+                raise RunTargetsUnreconciledError()
             self._consume_approval_grant(
                 conn,
                 scope,
@@ -1557,6 +1642,8 @@ class TaskRunStore:
             )
             if current_version != expected_version:
                 return False
+            if not self._run_targets_reconciled(conn, scope, task_run_id):
+                raise RunTargetsUnreconciledError()
             self._consume_approval_grant(
                 conn,
                 scope,
@@ -1904,6 +1991,305 @@ class TaskRunStore:
             "refs": self._bounded_list([ref.to_payload() for ref in refs], "processes")
         }
         return self._append_run_state(scope, task_run_id, "processes", payload)
+
+    def _process_bindings_conn(
+        self, conn: sqlite3.Connection
+    ) -> tuple[AuthoritativeProcessBinding, ...]:
+        rows = conn.execute(
+            "SELECT r.task_run_id, t.principal_id, t.session_id, "
+            "s.kind, s.version, s.schema_version, s.payload, s.payload_sha256 "
+            "FROM task_runs r JOIN task_revisions t "
+            "ON t.task_id = r.task_id AND t.revision = r.task_revision "
+            "JOIN run_state_records s ON s.task_run_id = r.task_run_id "
+            "AND s.kind = 'processes' "
+            "JOIN (SELECT task_run_id, kind, MAX(version) AS version "
+            "FROM run_state_records WHERE kind = 'processes' "
+            "GROUP BY task_run_id, kind) m "
+            "ON m.task_run_id = s.task_run_id AND m.version = s.version "
+            "ORDER BY r.task_run_id"
+        ).fetchall()
+        bindings: list[AuthoritativeProcessBinding] = []
+        for row in rows:
+            scope = RunScope(row["principal_id"], row["session_id"])
+            payload = self._verified_payload(row)
+            for item in self._record_items(payload, "refs", "processes"):
+                ref = RunProcessRef.from_payload(item)
+                if ref.handle_id is not None and ref.generation is not None:
+                    bindings.append(AuthoritativeProcessBinding(scope, row["task_run_id"], ref))
+        return tuple(bindings)
+
+    def process_bindings(self) -> tuple[AuthoritativeProcessBinding, ...]:
+        """Durable run-owned process bindings: the only restart authority."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            return self._process_bindings_conn(conn)
+
+    @staticmethod
+    def _target_settlement_from_row(row: sqlite3.Row) -> TargetSettlement:
+        try:
+            action = ReconcileAction(row["action"])
+            resolution = TargetResolution(row["resolution"])
+        except ValueError as exc:
+            raise RunStateCorruptError("target_settlement: повреждённое значение") from exc
+        for field in ("handle_id", "evidence", "recorded_at"):
+            value = row[field]
+            if not isinstance(value, str):
+                raise RunStateCorruptError(f"target_settlement.{field}: ожидалась строка")
+        generation = row["generation"]
+        if type(generation) is not int or generation < 1:
+            raise RunStateCorruptError("target_settlement.generation: ожидалось целое >= 1")
+        optional = ("process_id", "principal_id", "session_id", "task_run_id")
+        for field in optional:
+            value = row[field]
+            if value is not None and not isinstance(value, str):
+                raise RunStateCorruptError(f"target_settlement.{field}: ожидалась строка или null")
+        return TargetSettlement(
+            handle_id=row["handle_id"],
+            generation=generation,
+            action=action,
+            resolution=resolution,
+            evidence=row["evidence"],
+            process_id=row["process_id"],
+            principal_id=row["principal_id"],
+            session_id=row["session_id"],
+            task_run_id=row["task_run_id"],
+            recorded_at=row["recorded_at"],
+        )
+
+    def reconcile_restart_targets(
+        self,
+        live_handles: object,
+        confirmations: Mapping[tuple[str, int], str] | None = None,
+    ) -> tuple[TargetSettlement, ...]:
+        """Reconcile broker live handles with durable RunState bindings.
+
+        Ownership comes only from the durable ``processes`` records of runs.
+        A handle is restored only when its ``(handle_id, generation)`` matches
+        such a record; every other handle is terminated, and its settlement is
+        recorded separately only with confirmed evidence. ``unconfirmed`` rows
+        remain and block the run until a repeat call supplies evidence.
+        """
+        if confirmations is None:
+            confirmations = {}
+        if not isinstance(confirmations, Mapping):
+            raise RunTargetError("invalid_confirmations")
+        checked_confirmations: dict[tuple[str, int], str | None] = {}
+        for key, evidence in confirmations.items():
+            if (
+                not isinstance(key, tuple)
+                or len(key) != 2
+                or not isinstance(key[0], str)
+                or not key[0]
+                or type(key[1]) is not int
+                or key[1] < 1
+            ):
+                raise RunTargetError("invalid_confirmations")
+            checked_confirmations[key] = (
+                None if evidence in (None, "") else validate_target_evidence(evidence)
+            )
+        if isinstance(live_handles, (str, bytes)) or not isinstance(live_handles, Iterable):
+            raise RunTargetError("malformed_handle", "live handles must be an iterable of objects")
+        handles = tuple(live_handles)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            bindings = self._process_bindings_conn(conn)
+            actions = plan_restart_targets(handles, bindings)
+            terminate_keys = {
+                (action.handle_id, action.generation)
+                for action in actions
+                if action.action is ReconcileAction.TERMINATE
+            }
+            unknown = sorted(set(checked_confirmations) - terminate_keys)
+            if unknown:
+                raise RunTargetError(
+                    "unknown_confirmation",
+                    "confirmation names a handle that is not being terminated",
+                )
+            now = datetime.now(UTC).isoformat()
+            results: list[TargetSettlement] = []
+            for action in actions:
+                if action.action is ReconcileAction.RESTORE:
+                    resolution = TargetResolution.RESTORED
+                    draft_evidence = ""
+                else:
+                    confirmed = checked_confirmations.get((action.handle_id, action.generation))
+                    if confirmed is None:
+                        resolution = TargetResolution.UNCONFIRMED
+                        draft_evidence = ""
+                    else:
+                        resolution = TargetResolution.TERMINATED_CONFIRMED
+                        draft_evidence = confirmed
+                draft = TargetSettlement(
+                    handle_id=action.handle_id,
+                    generation=action.generation,
+                    action=action.action,
+                    resolution=resolution,
+                    evidence=draft_evidence,
+                    process_id=action.process_id,
+                    principal_id=action.principal_id,
+                    session_id=action.session_id,
+                    task_run_id=action.task_run_id,
+                    recorded_at=now,
+                )
+                existing_row = conn.execute(
+                    "SELECT * FROM run_target_settlements WHERE handle_id = ? AND generation = ?",
+                    (draft.handle_id, draft.generation),
+                ).fetchone()
+                if existing_row is not None:
+                    existing = self._target_settlement_from_row(existing_row)
+                    if (
+                        existing.action is draft.action
+                        and existing.resolution is draft.resolution
+                        and existing.evidence == draft.evidence
+                        and existing.process_id == draft.process_id
+                        and existing.principal_id == draft.principal_id
+                        and existing.session_id == draft.session_id
+                        and existing.task_run_id == draft.task_run_id
+                    ):
+                        results.append(existing)
+                        continue
+                    same_identity = (
+                        existing.process_id == draft.process_id
+                        and existing.principal_id == draft.principal_id
+                        and existing.session_id == draft.session_id
+                        and existing.task_run_id == draft.task_run_id
+                    )
+                    if (
+                        existing.resolution is TargetResolution.TERMINATED_CONFIRMED
+                        and draft.resolution is TargetResolution.UNCONFIRMED
+                        and existing.action is draft.action
+                        and same_identity
+                    ):
+                        # Confirmed settlement is sticky: a repeat reconciliation
+                        # without new evidence does not downgrade it.
+                        results.append(existing)
+                        continue
+                    if (
+                        existing.resolution is TargetResolution.RESTORED
+                        and draft.resolution is TargetResolution.UNCONFIRMED
+                        and draft.action is ReconcileAction.TERMINATE
+                        and same_identity
+                    ):
+                        # A restored binding stays until termination is confirmed.
+                        results.append(existing)
+                        continue
+                    if (
+                        existing.resolution
+                        in {TargetResolution.UNCONFIRMED, TargetResolution.RESTORED}
+                        and draft.resolution is TargetResolution.TERMINATED_CONFIRMED
+                        and draft.action is ReconcileAction.TERMINATE
+                        and same_identity
+                    ):
+                        conn.execute(
+                            "UPDATE run_target_settlements "
+                            "SET action = ?, resolution = ?, evidence = ?, recorded_at = ? "
+                            "WHERE handle_id = ? AND generation = ? "
+                            "AND resolution IN ('unconfirmed', 'restored')",
+                            (
+                                ReconcileAction.TERMINATE.value,
+                                draft.resolution.value,
+                                draft.evidence,
+                                now,
+                                draft.handle_id,
+                                draft.generation,
+                            ),
+                        )
+                        updated = conn.execute(
+                            "SELECT * FROM run_target_settlements "
+                            "WHERE handle_id = ? AND generation = ?",
+                            (draft.handle_id, draft.generation),
+                        ).fetchone()
+                        results.append(self._target_settlement_from_row(updated))
+                        continue
+                    raise RunTargetSettlementConflictError(
+                        "target_settlement_conflict",
+                        "a final target settlement already exists with another meaning",
+                    )
+                conn.execute(
+                    "INSERT INTO run_target_settlements "
+                    "(handle_id, generation, action, resolution, evidence, process_id, "
+                    "principal_id, session_id, task_run_id, recorded_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        draft.handle_id,
+                        draft.generation,
+                        draft.action.value,
+                        draft.resolution.value,
+                        draft.evidence,
+                        draft.process_id,
+                        draft.principal_id,
+                        draft.session_id,
+                        draft.task_run_id,
+                        draft.recorded_at,
+                    ),
+                )
+                results.append(draft)
+            return tuple(results)
+
+    def unresolved_target_settlements(self) -> tuple[TargetSettlement, ...]:
+        """Terminations still without confirmation; a worker must not be ready."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                "SELECT * FROM run_target_settlements WHERE resolution = 'unconfirmed' "
+                "ORDER BY handle_id, generation"
+            ).fetchall()
+            return tuple(self._target_settlement_from_row(row) for row in rows)
+
+    def _latest_process_refs(
+        self, conn: sqlite3.Connection, task_run_id: str
+    ) -> tuple[RunProcessRef, ...]:
+        row = conn.execute(
+            "SELECT kind, version, schema_version, payload, payload_sha256 "
+            "FROM run_state_records WHERE task_run_id = ? AND kind = 'processes' "
+            "ORDER BY version DESC LIMIT 1",
+            (task_run_id,),
+        ).fetchone()
+        if row is None:
+            return ()
+        payload = self._verified_payload(row)
+        return tuple(
+            RunProcessRef.from_payload(item)
+            for item in self._record_items(payload, "refs", "processes")
+        )
+
+    def _run_targets_reconciled(
+        self, conn: sqlite3.Connection, scope: RunScope, task_run_id: str
+    ) -> bool:
+        unconfirmed = conn.execute(
+            "SELECT 1 FROM run_target_settlements WHERE principal_id = ? "
+            "AND session_id = ? AND task_run_id = ? AND resolution = 'unconfirmed' LIMIT 1",
+            (scope.principal_id, scope.session_id, task_run_id),
+        ).fetchone()
+        if unconfirmed is not None:
+            return False
+        for ref in self._latest_process_refs(conn, task_run_id):
+            if ref.handle_id is None or ref.generation is None:
+                return False
+            settled = conn.execute(
+                "SELECT 1 FROM run_target_settlements WHERE handle_id = ? "
+                "AND generation = ? AND principal_id = ? AND session_id = ? "
+                "AND task_run_id = ? AND process_id = ? "
+                "AND resolution IN ('restored','terminated_confirmed')",
+                (
+                    ref.handle_id,
+                    ref.generation,
+                    scope.principal_id,
+                    scope.session_id,
+                    task_run_id,
+                    ref.process_id,
+                ),
+            ).fetchone()
+            if settled is None:
+                return False
+        return True
+
+    def run_targets_reconciled(self, scope: RunScope, task_run_id: str) -> bool:
+        """True only when every recorded target of the run has a final settlement."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            self._owned_row(conn, scope, task_run_id)
+            return self._run_targets_reconciled(conn, scope, task_run_id)
 
     def record_outcome(self, scope: RunScope, task_run_id: str, outcome: RunOutcomeState) -> int:
         # ADR-0002 combinations are validated by the canonical structure, not by a

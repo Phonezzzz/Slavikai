@@ -339,7 +339,7 @@ def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
     are not idempotent. The claim is written first; a store that cannot take it
     refuses the resume instead of risking a second execution.
     """
-    from core.task_run_storage import ApprovalGrantRefusedError
+    from core.task_run_storage import ApprovalGrantRefusedError, RunTargetsUnreconciledError
     from shared.task_run import ApprovalGrantExpectation
 
     continuation = state.continuation
@@ -376,6 +376,8 @@ def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
     except ApprovalGrantRefusedError as exc:
         # A typed refusal of the one-time grant is final for this answer: it
         # writes nothing, and the same pause can still be re-approved later.
+        raise DurablePauseRefused(exc.code) from exc
+    except RunTargetsUnreconciledError as exc:
         raise DurablePauseRefused(exc.code) from exc
     except Exception as exc:
         raise DurablePauseRefused("resume_pause_not_claimed") from exc
@@ -1584,6 +1586,9 @@ class AutoPresetRunner:
             if state is None:
                 raise DurablePauseRefused("auto_continuation_unavailable")
             restored = restore_pause(state)
+            reconciled = getattr(store, "run_targets_reconciled", None)
+            if callable(reconciled) and not reconciled(run.scope, run.task_run_id):
+                raise DurablePauseRefused("resume_targets_unreconciled")
             run_root = self._restored_run_root(restored)
         except DurablePauseRefused as exc:
             raise AutoContinuationUnavailable(exc.code) from exc
@@ -1637,6 +1642,11 @@ class AutoPresetRunner:
                     run_id=binding.run.task_run_id,
                     current_policy=self.parent._run_spec().policy,
                 )
+                reconciled = getattr(binding.store, "run_targets_reconciled", None)
+                if callable(reconciled) and not reconciled(
+                    binding.run.scope, binding.run.task_run_id
+                ):
+                    raise DurablePauseRefused("resume_targets_unreconciled")
             except DurablePauseRefused as exc:
                 raise AutoContinuationUnavailable(exc.code) from exc
 

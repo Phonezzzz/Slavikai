@@ -511,6 +511,9 @@ def test_existing_store_upgrades_to_run_state_schema(tmp_path: Path) -> None:
         conn.execute("DROP TABLE run_stop_requests")
         conn.execute("DROP TRIGGER immutable_approval_grant_delete")
         conn.execute("DROP TABLE run_approval_grants")
+        conn.execute("DROP TRIGGER immutable_run_target_settlement_delete")
+        conn.execute("DROP TRIGGER immutable_run_target_settlement_final")
+        conn.execute("DROP TABLE run_target_settlements")
         conn.execute("PRAGMA user_version = 6")
         conn.commit()
 
@@ -518,7 +521,7 @@ def test_existing_store_upgrades_to_run_state_schema(tmp_path: Path) -> None:
     assert upgraded.get(SCOPE, run_id).task_run_id == run_id
     assert upgraded.run_state(SCOPE, run_id).policy is None
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
         assert (
             conn.execute(
                 "SELECT count(*) FROM sqlite_master WHERE type='trigger' "
