@@ -20,14 +20,18 @@ import json
 import logging
 import re
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, cast
+from uuid import uuid4
 
 from core.run_contract import run_policy_state
 from core.run_outcome import RunOutcome, run_outcome_state
 from shared.task_run import (
+    APPROVAL_GRANT_TTL_SECONDS,
     CONTINUATION_SCHEMA_VERSION,
     MAX_PENDING_SUBJECT_BYTES,
+    ApprovalGrant,
     PausedCallFacts,
     PendingSubject,
     RunApprovalState,
@@ -307,13 +311,16 @@ class RunOperatingStateRecorder:
         scope: RunScope,
         run_id: str,
         *,
+        run_attempt_id: str = "",
         logger: logging.Logger | None = None,
     ) -> None:
         self._store = store
         self._scope = scope
         self._run_id = run_id
+        self._run_attempt_id = run_attempt_id
         self._log = logger or _log
         self._policy_recorded = False
+        self._policy_sha256: str | None = None
         self._outcome_recorded = False
 
     @classmethod
@@ -328,6 +335,7 @@ class RunOperatingStateRecorder:
             cast("OperatingStateStore", store),
             binding.run.scope,
             binding.run.task_run_id,
+            run_attempt_id=binding.run.attempt_id,
         )
 
     def record_policy(self, policy: RunPolicy | None) -> bool:
@@ -339,11 +347,15 @@ class RunOperatingStateRecorder:
         if self._policy_recorded or policy is None:
             return self._policy_recorded
         # An unrecorded policy stays unrecorded so a later frame can retry;
-        # only a write that landed pins the hash the caller keeps.
+        # only a write that landed pins the hash the caller keeps. The hash is
+        # also the scope a later approval grant is bound to.
+        policy_state = run_policy_state(policy)
         self._policy_recorded = self._write(
             "policy",
-            lambda: self._store.record_policy(self._scope, self._run_id, run_policy_state(policy)),
+            lambda: self._store.record_policy(self._scope, self._run_id, policy_state),
         )
+        if self._policy_recorded:
+            self._policy_sha256 = policy_state.sha256
         return self._policy_recorded
 
     def record_postconditions(self, postconditions: Sequence[Postcondition]) -> None:
@@ -402,12 +414,14 @@ class RunOperatingStateRecorder:
         v2 carries the pending operation itself (its exact approval subject when
         it is safe to keep) plus the frame facts the run started with, so a
         restarted process can rebuild the pause without the process that made
-        it. Two independent writes: one failing does not drop the other fact.
+        it. With a full store the continuation, pending approval and grant are
+        one transaction; without a grant the replayable call is withheld.
         """
         from core.approval_policy import ApprovalRequest as _ApprovalRequest
 
         pending_call = continuation.pending_calls[0] if continuation.pending_calls else None
         subject: PendingSubject | None = None
+        paused_call: PausedCallFacts | None = None
         try:
             subject = _pending_subject(continuation.approval, call=pending_call)
             # Only an approval pause is replayable: a manual user-auth pause
@@ -463,11 +477,8 @@ class RunOperatingStateRecorder:
             )
         except Exception as exc:  # noqa: BLE001 - recording never stops a run
             self._log.warning("run state not recorded (continuation): %s", exc)
-        else:
-            self._write(
-                "continuation",
-                lambda: self._store.record_continuation(self._scope, self._run_id, state),
-            )
+            return
+
         try:
             if subject is None:
                 subject = _pending_subject(request, call=pending_call)
@@ -478,10 +489,89 @@ class RunOperatingStateRecorder:
             )
         except Exception as exc:  # noqa: BLE001 - recording never stops a run
             self._log.warning("run state not recorded (approval): %s", exc)
-        else:
+            return
+
+        policy_sha256 = self._policy_sha256
+        if policy_sha256 is None:
+            # A restarted process records a new pause without replaying the
+            # start policy write. The run's own durable policy is the same
+            # authority the resume will compare against.
+            reader = getattr(self._store, "run_state", None)
+            if callable(reader):
+                try:
+                    durable = reader(self._scope, self._run_id)
+                except Exception as exc:  # noqa: BLE001 - no proof, no grant
+                    self._log.warning("approval grant policy unavailable: %s", exc)
+                else:
+                    if durable is not None and durable.policy is not None:
+                        policy_sha256 = durable.policy.sha256
+
+        grant: ApprovalGrant | None = None
+        if isinstance(request, _ApprovalRequest):
+            if paused_call is not None and policy_sha256 is not None and self._run_attempt_id:
+                issued_at = datetime.now(UTC)
+                try:
+                    grant = ApprovalGrant(
+                        grant_id=uuid4().hex,
+                        task_run_id=self._run_id,
+                        attempt_id=self._run_attempt_id,
+                        call_id=paused_call.call_id,
+                        tool=paused_call.tool,
+                        subject_digest=approval.subject.digest,
+                        request_sha256=paused_call.request_sha256,
+                        # The store assigns the revision in the same transaction
+                        # that writes the continuation.
+                        continuation_version=1,
+                        policy_sha256=policy_sha256,
+                        required_categories=paused_call.required_categories,
+                        issued_at=issued_at.isoformat(),
+                        expires_at=(
+                            issued_at + timedelta(seconds=APPROVAL_GRANT_TTL_SECONDS)
+                        ).isoformat(),
+                    )
+                except Exception as exc:  # noqa: BLE001 - recording never stops a run
+                    self._log.warning("run state not recorded (approval grant): %s", exc)
+                    return
+            else:
+                # No grant means no safe replay. Keep the human pause visible,
+                # but withhold the operation so a restart refuses it instead of
+                # presenting a pause that can never be authorized.
+                state = replace(state, paused_call=None)
+
+        atomic_writer = getattr(self._store, "record_pause_with_grant", None)
+        if callable(atomic_writer):
             self._write(
-                "approval",
-                lambda: self._store.record_approvals(self._scope, self._run_id, (approval,)),
+                "pause",
+                lambda: atomic_writer(
+                    self._scope,
+                    self._run_id,
+                    continuation=state,
+                    approval=approval,
+                    grant=grant,
+                ),
+            )
+            return
+
+        # Capture-only stores have no transactional pause writer. They are not
+        # the production durable store; keep the best-effort writes, but never
+        # make an approval pause replayable without a grant.
+        continuation_version: int | None = None
+        try:
+            continuation_version = self._store.record_continuation(self._scope, self._run_id, state)
+        except Exception as exc:  # noqa: BLE001 - recording never stops a run
+            self._log.warning("run state not recorded (continuation): %s", exc)
+        if continuation_version is None:
+            return
+        self._write(
+            "approval",
+            lambda: self._store.record_approvals(self._scope, self._run_id, (approval,)),
+        )
+        grant_writer = getattr(self._store, "record_approval_grant", None)
+        if grant is not None and callable(grant_writer):
+            stored_grant = replace(grant, continuation_version=continuation_version)
+            self._write(
+                "approval grant",
+                lambda: grant_writer(self._scope, self._run_id, stored_grant),
             )
 
     def note_policy_change(self, *, pinned: str, current: str) -> None:

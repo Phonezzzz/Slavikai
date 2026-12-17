@@ -124,7 +124,9 @@ class AgentRoutingMixin:
             *,
             history: list[LLMMessage] | None = None,
         ) -> None: ...
-        def _reset_approval_state(self, *, cancel_runtime: bool = True) -> None: ...
+        def _reset_approval_state(
+            self, *, cancel_runtime: bool = True, revoke_grant: bool = True
+        ) -> None: ...
         def _capture_chat_approval(
             self,
             exc: ApprovalRequired | UserAuthRequired,

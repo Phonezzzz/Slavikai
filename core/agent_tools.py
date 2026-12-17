@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -43,7 +44,7 @@ from core.run_state_stop import stop_fence_for
 from core.skills.candidates import CandidateDraft, sanitize_text, suggest_patterns
 from core.skills.index import SkillMatch, SkillMatchDecision, SkillResolution
 from core.skills.models import SkillRisk
-from core.task_run_storage import RunConflictError
+from core.task_run_storage import ApprovalGrantRefusedError, RunConflictError
 from core.tool_gateway import ToolGateway
 from core.tool_loop import (
     AgentToolLoop,
@@ -90,7 +91,14 @@ from shared.models import (
 from shared.policy_models import PolicyAction, PolicyRule, PolicyScope
 from shared.sandbox import normalize_sandbox_path
 from shared.sandbox_execution import sandbox_execution_failure
-from shared.task_run import RunScope, RunState, RunStateCorruptError, TaskRun
+from shared.task_run import (
+    ApprovalGrantExpectation,
+    RunApprovalState,
+    RunScope,
+    RunState,
+    RunStateCorruptError,
+    TaskRun,
+)
 from shared.tool_capture import CaptureBinding
 from tools.tool_registry import ExecutionMode
 from tools.workspace_tools import MAX_FILE_BYTES, WORKSPACE_ROOT
@@ -354,12 +362,14 @@ class AgentToolsMixin:
         self._workspace_diff_baselines.clear()
         self._workspace_diffs.clear()
 
-    def _reset_approval_state(self, *, cancel_runtime: bool = True) -> None:
+    def _reset_approval_state(
+        self, *, cancel_runtime: bool = True, revoke_grant: bool = True
+    ) -> None:
         if cancel_runtime:
             self.desktop_runtime.cancel_pending()
             pending = self._pending_chat_approval
             if pending is not None and pending.auto_run_id is not None:
-                self.auto_preset.cancel(pending.auto_run_id)
+                self.auto_preset.cancel(pending.auto_run_id, revoke_grant=revoke_grant)
             if self._pending_chat_approval is not None:
                 self.desktop_policy_runtime.consume_once_rule_ids(
                     {rule.rule_id for rule in self._pending_chat_approval.desktop_once_rules}
@@ -552,6 +562,18 @@ class AgentToolsMixin:
         assert pending is not None
         return pending.task_run
 
+    @staticmethod
+    def _approval_grant_refusal(code: str) -> ChatApprovalUnavailable:
+        """Map an Execution grant refusal to a retryable decision code.
+
+        The decision layer already knows these codes: the answer stays pending
+        and the pause is not claimed. The exact grant code remains available to
+        the store and to tests, not as an unhandled HTTP error.
+        """
+        if code in {"approval_grant_consumed", "approval_grant_revoked"}:
+            return ChatApprovalUnavailable("resume_already_claimed")
+        return ChatApprovalUnavailable("resume_subject_unavailable")
+
     def resume_restarted_auto_run(
         self,
         run_id: str,
@@ -582,6 +604,22 @@ class AgentToolsMixin:
         continuation = state.continuation
         if continuation is None:  # pragma: no cover - the prover requires one
             raise ChatApprovalUnavailable("auto_continuation_unavailable")
+        paused_call = continuation.paused_call
+        subject = continuation.pending_subject
+        if paused_call is None or subject is None or state.policy is None:
+            raise ChatApprovalUnavailable("resume_subject_unavailable")
+        # The expectation is built from the proved record, not from the grant:
+        # the one-time grant is what the consume compares against.
+        expectation = ApprovalGrantExpectation(
+            continuation_version=state.continuation_version,
+            attempt_id=run.attempt_id,
+            call_id=paused_call.call_id,
+            tool=paused_call.tool,
+            subject_digest=subject.digest,
+            request_sha256=paused_call.request_sha256,
+            policy_sha256=state.policy.sha256,
+            required_categories=paused_call.required_categories,
+        )
         # One write leaves recovery and consumes the pause on the exact revisions
         # the prover read: a loser writes nothing and never dispatches.
         claimed = replace(continuation, claimed=True, paused_call=None)
@@ -592,7 +630,10 @@ class AgentToolsMixin:
                 expected_version=run.version,
                 expected_continuation_version=state.continuation_version,
                 continuation=claimed,
+                approval=expectation,
             )
+        except ApprovalGrantRefusedError as exc:
+            raise self._approval_grant_refusal(exc.code) from exc
         except (LookupError, RunConflictError, RunStateCorruptError) as exc:
             raise ChatApprovalUnavailable("approval_continuation_unavailable") from exc
         if claimed_run is None:
@@ -627,6 +668,74 @@ class AgentToolsMixin:
             return AgentResponse(self._handle_user_auth_required(exc.request, raw_input=run_id))
         self._log_chat_interaction(raw_input=run_id, response_text=outcome.text)
         return AgentResponse(outcome.text, runtime_result=outcome, task_run=claimed_run)
+
+    def revoke_pause_grant_if_pending(self, run_id: str, store: TaskRunStore | None = None) -> bool:
+        """Reject the pending pause of a run and revoke its active grant.
+
+        Called when a decision rejects the pending operation: the approval fact
+        becomes ``rejected`` and the grant that would authorize a resume is
+        revoked, so a later resume cannot spend it. A run that was already
+        claimed or finished has no pending approval and revokes nothing.
+        Returns ``True`` only when a grant was revoked.
+        """
+        if not isinstance(run_id, str) or not run_id.strip():
+            return False
+        paused = self.auto_preset._paused_runs.get(run_id.strip())
+        binding = paused.frame.capture_binding if paused is not None else None
+        if binding is None:
+            # The pause may live in another process: read it from the durable
+            # store without claiming or changing it.
+            try:
+                from shared.tool_capture import CaptureBinding
+
+                session_id = self.session_id
+                if store is None or not isinstance(session_id, str):
+                    return False
+                task_run = store.get(RunScope(self.user_id, session_id), run_id.strip())
+            except Exception:  # noqa: BLE001 - no proof, no revoke
+                return False
+            try:
+                binding = CaptureBinding(store, task_run)
+            except Exception:  # noqa: BLE001 - a finished or foreign run has none
+                return False
+        from core.auto_preset import _durable_pause_of, _revoke_active_grant, _write_rejection_fact
+
+        state = _durable_pause_of(binding)
+        if state is not None and state.approvals and state.approvals[-1].decision == "pending":
+            _write_rejection_fact(
+                binding,
+                replace(
+                    state.approvals[-1],
+                    decision="rejected",
+                    recorded_at=datetime.now(UTC).isoformat(),
+                ),
+            )
+        return _revoke_active_grant(binding, reason="approval_rejected")
+
+    def rejected_approval_fact(self, run_id: str) -> RunApprovalState | None:
+        """The rejected approval fact to record for a paused run, or ``None``.
+
+        The fact carries the exact pending subject and call of the pause, so
+        the entry names the operation the human refused. A run that is not
+        paused in this process, or that has no durable pause, yields ``None``:
+        the caller then cancels without an extra fact.
+        """
+        from core.auto_preset import _durable_pause_of
+
+        paused = self.auto_preset._paused_runs.get(run_id.strip())
+        if paused is None:
+            return None
+        state = _durable_pause_of(paused.frame.capture_binding)
+        if state is None or state.approvals is None:
+            return None
+        last = state.approvals[-1]
+        if last.decision != "pending":
+            return None
+        return replace(
+            last,
+            decision="rejected",
+            recorded_at=datetime.now(UTC).isoformat(),
+        )
 
     def validate_chat_approval(self, identity: str) -> None:
         pending = self._pending_chat_approval
@@ -1584,11 +1693,12 @@ class AgentToolsMixin:
         run_id: str,
         *,
         reason: str = "cancelled_by_user",
+        reject_fact: RunApprovalState | None = None,
     ) -> dict[str, JSONValue] | None:
         run_id_clean = run_id.strip()
         if not run_id_clean:
             return None
-        return self.auto_preset.cancel(run_id_clean, reason=reason)
+        return self.auto_preset.cancel(run_id_clean, reason=reason, reject_fact=reject_fact)
 
     def reconfigure_models(
         self,

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 import uuid
@@ -117,7 +118,7 @@ from shared.auto_models import (
     utc_now_iso,
 )
 from shared.models import JSONValue, LLMMessage
-from shared.task_run import RunOperatingState, TaskRun
+from shared.task_run import RunApprovalState, RunOperatingState, RunScope, TaskRun
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -126,7 +127,9 @@ from tools.workspace_tools import WORKSPACE_ROOT, get_workspace_root
 
 if TYPE_CHECKING:
     from core.agent import Agent
+    from core.task_run_storage import TaskRunStore
 
+_log = logging.getLogger(__name__)
 
 AUTO_MAX_RUNTIME_SECONDS_ENV = "AUTO_MAX_RUNTIME_SECONDS"
 AUTO_MAX_TOOL_CALLS_ENV = "AUTO_MAX_TOOL_CALLS"
@@ -336,9 +339,28 @@ def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
     are not idempotent. The claim is written first; a store that cannot take it
     refuses the resume instead of risking a second execution.
     """
+    from core.task_run_storage import ApprovalGrantRefusedError
+    from shared.task_run import ApprovalGrantExpectation
+
     continuation = state.continuation
     if continuation is None:  # pragma: no cover - restore_pause guarantees one
         raise DurablePauseRefused("auto_continuation_unavailable")
+    paused_call = continuation.paused_call
+    subject = continuation.pending_subject
+    if paused_call is None or subject is None or state.policy is None:
+        # The record cannot name the operation, its exact subject and the
+        # permission scope it was shown under: no grant can authorize it.
+        raise DurablePauseRefused("resume_subject_unavailable")
+    expectation = ApprovalGrantExpectation(
+        continuation_version=state.continuation_version,
+        attempt_id=binding.run.attempt_id,
+        call_id=paused_call.call_id,
+        tool=paused_call.tool,
+        subject_digest=subject.digest,
+        request_sha256=paused_call.request_sha256,
+        policy_sha256=state.policy.sha256,
+        required_categories=paused_call.required_categories,
+    )
     claimed = replace(continuation, claimed=True, paused_call=None)
     claimer = getattr(binding.store, "claim_pause", None)
     if claimer is None:  # pragma: no cover - the durable store always claims
@@ -349,12 +371,141 @@ def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
             binding.run.task_run_id,
             expected_version=state.continuation_version,
             continuation=claimed,
+            approval=expectation,
         )
+    except ApprovalGrantRefusedError as exc:
+        # A typed refusal of the one-time grant is final for this answer: it
+        # writes nothing, and the same pause can still be re-approved later.
+        raise DurablePauseRefused(exc.code) from exc
     except Exception as exc:
         raise DurablePauseRefused("resume_pause_not_claimed") from exc
     if not won:
         # Another process claimed this pause between the read and the claim.
         raise DurablePauseRefused("resume_already_claimed")
+
+
+class ApprovalRejectionRefused(RuntimeError):
+    """A durable reject could not record the fact or revoke its grant."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+def reject_stored_pause(
+    store: TaskRunStore,
+    scope: RunScope,
+    task_run_id: str,
+) -> bool:
+    """Record rejection and revoke the grant of one stored pause, no Agent needed.
+
+    The pause is read from the durable record by its exact scope and run id;
+    the revoke names the grant bound to that pause's exact continuation
+    version. A storage failure raises ``ApprovalRejectionRefused`` so the
+    caller cannot answer success while an active grant remains.
+    """
+    try:
+        state = store.run_state(scope, task_run_id)
+    except Exception as exc:
+        raise ApprovalRejectionRefused("approval_rejection_unavailable") from exc
+    if state.continuation is None or state.continuation.claimed:
+        return False
+    pending = state.approvals[-1] if state.approvals else None
+    if pending is not None and pending.decision == "pending":
+        fact = replace(
+            pending,
+            decision="rejected",
+            recorded_at=datetime.now(UTC).isoformat(),
+        )
+        try:
+            store.record_approvals(scope, task_run_id, (fact,))
+        except Exception as exc:
+            raise ApprovalRejectionRefused("approval_rejection_not_recorded") from exc
+    try:
+        grant = store.approval_grant(
+            scope,
+            task_run_id,
+            continuation_version=state.continuation_version,
+        )
+    except Exception as exc:
+        raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
+    if grant is None or grant.revoked_at is not None or grant.consumed_at is not None:
+        return False
+    try:
+        revoked = store.revoke_approval_grant(scope, task_run_id, grant.grant_id)
+    except Exception as exc:
+        raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
+    if not revoked:
+        try:
+            after = store.approval_grant(scope, task_run_id, grant_id=grant.grant_id)
+        except Exception as exc:
+            raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
+        if after is not None and after.revoked_at is None and after.consumed_at is None:
+            raise ApprovalRejectionRefused("approval_grant_revoke_failed")
+    return revoked
+
+
+def _write_rejection_fact(
+    binding: CaptureBinding | None,
+    fact: RunApprovalState,
+) -> bool:
+    """Append the rejected approval fact of a paused operation, if it is pending.
+
+    The append is a new record of the same kind, so the run's history stays a
+    log: the pending entry stays and the rejected entry follows it. A reader
+    and a resume take the last entry, which is the decision. A capture-only
+    run, or a pause whose last approval is already decided, writes nothing.
+    """
+    if binding is None:
+        return False
+    writer = getattr(binding.store, "record_approvals", None)
+    if writer is None:  # pragma: no cover - the durable store always records
+        return False
+    state = _durable_pause_of(binding)
+    if state is None or state.continuation is None:
+        return False
+    if not state.approvals or state.approvals[-1].decision != "pending":
+        return False
+    try:
+        writer(binding.run.scope, binding.run.task_run_id, (fact,))
+    except Exception as exc:  # noqa: BLE001 - a write failure must not hide the cancel
+        _log.warning("rejected approval fact not recorded: %s", exc)
+        return False
+    return True
+
+
+def _revoke_active_grant(binding: CaptureBinding | None, *, reason: str) -> bool:
+    """Revoke the unconsumed grant of a paused run; ``False`` when there is none.
+
+    The grant is read and revoked in one store transaction, so a concurrent
+    resume cannot consume it between the read and the revoke. A run without a
+    durable store, or one whose grant is already spent or gone, revokes
+    nothing and is not an error: the run ends either way.
+    """
+    if binding is None:
+        return False
+    revoker = getattr(binding.store, "revoke_approval_grant", None)
+    if revoker is None:  # pragma: no cover - the durable store always revokes
+        return False
+    state = _durable_pause_of(binding)
+    if state is None or state.continuation is None:
+        return False
+    reader = getattr(binding.store, "approval_grant", None)
+    if reader is None:  # pragma: no cover - the durable store always reads
+        return False
+    grant = reader(
+        binding.run.scope,
+        binding.run.task_run_id,
+        continuation_version=state.continuation_version,
+    )
+    if grant is None or grant.revoked_at is not None or grant.consumed_at is not None:
+        return False
+    try:
+        revoked = bool(revoker(binding.run.scope, binding.run.task_run_id, grant.grant_id))
+    except Exception as exc:  # noqa: BLE001 - a revoke failure must not hide the cancel
+        _log.warning("approval grant revoke failed (%s): %s", reason, exc)
+        return False
+    return revoked
 
 
 def _durable_pause_of(binding: CaptureBinding | None) -> RunOperatingState | None:
@@ -1525,6 +1676,8 @@ class AutoPresetRunner:
         run_id: str,
         *,
         reason: str = "cancelled_by_user",
+        reject_fact: RunApprovalState | None = None,
+        revoke_grant: bool = True,
     ) -> dict[str, JSONValue] | None:
         paused = self._paused_runs.pop(run_id, None)
         if paused is None:
@@ -1533,6 +1686,25 @@ class AutoPresetRunner:
         state["status"] = AutoRunStatus.CANCELLED.value
         state["error"] = reason
         state["approval"] = {"status": "rejected"}
+        # A cancel is a terminal decision: the one-time grant that would
+        # authorize the pending call is revoked here, in the same place the
+        # rejection is recorded, so no later resume can spend it. The durable
+        # grant row is a fact of the pause, not of this process: when the
+        # binding has a store, the revoke writes there; a capture-only run
+        # has no grant to revoke.
+        if revoke_grant:
+            _revoke_active_grant(
+                paused.frame.capture_binding,
+                reason=reason,
+            )
+        if reject_fact is not None:
+            # A rejection is recorded as the fact it is: the approval entry
+            # of the paused operation becomes rejected, so a reader and a
+            # later resume see "the human refused" and not "still pending".
+            _write_rejection_fact(
+                paused.frame.capture_binding,
+                reject_fact,
+            )
         _write_stop_outcome(
             RunOperatingStateRecorder.from_binding(paused.frame.capture_binding),
             terminal_reason=TerminalReason.CANCELLED,

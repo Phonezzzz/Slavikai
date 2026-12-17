@@ -165,6 +165,28 @@ K-7: snapshot, продолжение вместо перезапуска, от�
 
 **Пакет.** `docs/refinement/E05-T06.md`.
 
+**Реализовано частично (E05-T06).** В `TaskRunStore` schema v9 добавлена таблица
+`run_approval_grants`: одна авторитетная строка на паузу, привязанная к
+principal/session, run attempt, `call_id`, digest субъекта и аргументов, версии
+continuation, policy hash и required categories, с `issued_at`/`expires_at`,
+revocation и consumption. Writer паузы одной транзакцией пишет continuation, pending approval и grant;
+если запись grant не проходит, возобновляемой паузы не остаётся. Live и restart
+resume передают expectation из проверенной записи и атомарно погашают grant вместе
+с claim и переходом `RECOVERY_REQUIRED → RUNNING`. Истёкший, отозванный, уже
+погашенный или несовпавший grant даёт typed `ApprovalGrantRefusedError` до
+эффекта; state/версия/история не меняются. Новая пауза отзывает прежние
+невыполненные grants. TTL — 15 минут, отдельно от TTL decision packet.
+Тесты: `tests/test_approval_grants.py` (истечение, повторное использование,
+устаревшая версия паузы, рестарт между подтверждением и исполнением, подмена
+субъекта/аргументов, revocation), `tests/ui_api/test_run_state_http_restart.py`.
+
+**Остаток target.** Decision/resume payload ещё не несёт ссылку на grant и
+показанную версию паузы; Interaction должен передать их в resume, а не выводить
+из последней записи. Поэтому выбор конкретного grant по `decision_id` и
+end-to-end доказ «показано N — применено N» остаются за границей среза. Ask/Desktop
+restart по-прежнему вне T06 (решение §12 п.6); неизвестный эффект и сверка
+результата — остаток E05.
+
 ### E05-T07 — unified STOP
 
 **Дополнительная приёмка (target).** STOP во время Auto, backoff и pending spawn закрывает все новые допуски. Доказательство завершения проверяется по каждому target.

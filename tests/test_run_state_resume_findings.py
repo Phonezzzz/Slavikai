@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -29,7 +31,10 @@ from llm.brain_base import Brain
 from llm.types import LLMResult, LLMUsage, ToolCall
 from shared.models import ToolResult
 from shared.task_run import (
+    APPROVAL_GRANT_TTL_SECONDS,
     CONTINUATION_SCHEMA_VERSION,
+    ApprovalGrant,
+    ApprovalGrantExpectation,
     RunContinuationState,
     RunState,
     RunStateCorruptError,
@@ -44,6 +49,55 @@ from tests.test_run_state_restart_process import _run_worker
 
 def _continuation_version(store: TaskRunStore, scope: object, run_id: str) -> int:
     return store.run_state(scope, run_id).continuation_version
+
+
+def _grant_expectation(state: object, attempt_id: str) -> ApprovalGrantExpectation:
+    """The exact pause facts a production resume passes to the store."""
+    continuation = state.continuation  # type: ignore[attr-defined]
+    policy = state.policy  # type: ignore[attr-defined]
+    paused_call = continuation.paused_call
+    subject = continuation.pending_subject
+    assert paused_call is not None and subject is not None and policy is not None
+    return ApprovalGrantExpectation(
+        continuation_version=state.continuation_version,  # type: ignore[attr-defined]
+        attempt_id=attempt_id,
+        call_id=paused_call.call_id,
+        tool=paused_call.tool,
+        subject_digest=subject.digest,
+        request_sha256=paused_call.request_sha256,
+        policy_sha256=policy.sha256,
+        required_categories=paused_call.required_categories,
+    )
+
+
+def _record_grant_for_current_pause(store: TaskRunStore, scope: object, run_id: str) -> None:
+    """Issue the grant a real pause writer would issue for the current revision."""
+    state = store.run_state(scope, run_id)
+    continuation = state.continuation
+    policy = state.policy
+    assert continuation is not None and policy is not None
+    paused_call = continuation.paused_call
+    subject = continuation.pending_subject
+    assert paused_call is not None and subject is not None
+    issued_at = datetime.now(UTC)
+    store.record_approval_grant(
+        scope,
+        run_id,
+        ApprovalGrant(
+            grant_id=uuid4().hex,
+            task_run_id=run_id,
+            attempt_id=store.get(scope, run_id).attempt_id,
+            call_id=paused_call.call_id,
+            tool=paused_call.tool,
+            subject_digest=subject.digest,
+            request_sha256=paused_call.request_sha256,
+            continuation_version=state.continuation_version,
+            policy_sha256=policy.sha256,
+            required_categories=paused_call.required_categories,
+            issued_at=issued_at.isoformat(),
+            expires_at=(issued_at + timedelta(seconds=APPROVAL_GRANT_TTL_SECONDS)).isoformat(),
+        ),
+    )
 
 
 def _records(store: TaskRunStore) -> int:
@@ -66,12 +120,14 @@ def test_only_one_claim_of_the_same_pause_wins(tmp_path: Path) -> None:
         run_id,
         expected_version=state.continuation_version,
         continuation=claimed,
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
     second = store.claim_pause(
         scope,
         run_id,
         expected_version=state.continuation_version,
         continuation=claimed,
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     assert (first, second) == (True, False)
@@ -93,6 +149,7 @@ def test_a_claim_on_a_stale_revision_writes_nothing(tmp_path: Path) -> None:
         run_id,
         expected_version=state.continuation_version - 1,
         continuation=replace(state.continuation, claimed=True),
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     assert won is False
@@ -601,6 +658,7 @@ def test_an_expired_budget_stop_reports_a_read_only_prefix_as_clean(tmp_path: Pa
             prior_state_changing=False,
         ),
     )
+    _record_grant_for_current_pause(store, scope, run_id)
 
     AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
         CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id))
@@ -628,6 +686,7 @@ def test_an_expired_budget_stop_keeps_a_recorded_effect(tmp_path: Path) -> None:
             prior_state_changing=True,
         ),
     )
+    _record_grant_for_current_pause(store, scope, run_id)
 
     AutoPresetRunner(agent, workspace_root=tmp_path).resume_durable(
         CaptureBinding(TaskRunStore(store.path), store.get(scope, run_id))
@@ -658,6 +717,7 @@ def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
         expected_version=run.version - 1,
         expected_continuation_version=state.continuation_version,
         continuation=claimed,
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     assert stale is None
@@ -670,6 +730,7 @@ def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
         expected_version=run.version,
         expected_continuation_version=state.continuation_version,
         continuation=claimed,
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     # The claim returns the row it wrote, not just success: the caller submits
@@ -686,6 +747,7 @@ def test_leaving_recovery_and_claiming_are_one_write(tmp_path: Path) -> None:
         expected_version=run.version,
         expected_continuation_version=state.continuation_version,
         continuation=claimed,
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
     assert again is None
 
@@ -720,6 +782,7 @@ def test_a_live_resume_refuses_an_already_claimed_pause(
         binding.run.task_run_id,
         expected_version=state.continuation_version,
         continuation=replace(state.continuation, claimed=True, paused_call=None),
+        approval=_grant_expectation(state, binding.run.attempt_id),
     )
 
     with pytest.raises(AutoContinuationUnavailable, match="resume_already_claimed"):
