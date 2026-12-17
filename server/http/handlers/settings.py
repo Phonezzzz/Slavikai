@@ -26,7 +26,7 @@ from server.http.common.auth import (
 from server.http.common.key_delegation import (
     KeyAccessContext,
 )
-from server.http.common.responses import error_response, json_response
+from server.http.common.responses import content_disposition, error_response, json_response
 from server.http.common.runtime_contract import (
     RuntimeModelStateProtocol,
     _agent_scope,
@@ -1153,14 +1153,13 @@ async def handle_ui_tts_speak(request: web.Request) -> web.Response:
             code="tts_failed",
         )
 
-    return web.Response(
+    response = web.Response(
         body=audio_bytes,
         content_type=f"audio/{format_value}",
-        headers={
-            "Content-Disposition": f'inline; filename="{audio_rel.name}"',
-            "Cache-Control": "no-store",
-        },
+        headers={"Cache-Control": "no-store"},
     )
+    response.headers["Content-Disposition"] = content_disposition("inline", audio_rel.name)
+    return response
 
 
 async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:

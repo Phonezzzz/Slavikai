@@ -25,7 +25,7 @@ from server.http.common.key_delegation import KeyAccessContext, ProviderKeyDeleg
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.http.common.model_config_snapshot import build_model_config_snapshot
 from server.http.common.plan_cancellation import PlanCancellationRegistry
-from server.http.common.responses import error_response, json_response
+from server.http.common.responses import content_disposition, error_response, json_response
 from server.http.common.runtime_contract import (
     AgentProtocol,
     RuntimeModelStateProtocol,
@@ -1072,7 +1072,7 @@ async def handle_ui_session_file_download(request: web.Request) -> web.Response:
     ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else ""
     mime = _artifact_mime_from_ext(ext)
     response = web.Response(body=content, content_type=mime)
-    response.headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    response.headers["Content-Disposition"] = content_disposition("attachment", safe_name)
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 
@@ -1125,7 +1125,7 @@ async def handle_ui_session_artifact_download(request: web.Request) -> web.Respo
         )
 
     response = web.Response(body=file_content.encode("utf-8"), content_type=mime)
-    response.headers["Content-Disposition"] = f'attachment; filename="{file_name}"'
+    response.headers["Content-Disposition"] = content_disposition("attachment", file_name)
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 
@@ -1170,7 +1170,7 @@ async def handle_ui_session_artifacts_download_all(request: web.Request) -> web.
     if len(file_items) == 1 and not force_zip:
         file_name, file_content, mime = file_items[0]
         response = web.Response(body=file_content.encode("utf-8"), content_type=mime)
-        response.headers["Content-Disposition"] = f'attachment; filename="{file_name}"'
+        response.headers["Content-Disposition"] = content_disposition("attachment", file_name)
         response.headers[UI_SESSION_HEADER] = session_id
         return response
 
@@ -1192,7 +1192,7 @@ async def handle_ui_session_artifacts_download_all(request: web.Request) -> web.
             archive.writestr(entry_name, file_content)
     zip_bytes = zip_buffer.getvalue()
     response = web.Response(body=zip_bytes, content_type="application/zip")
-    response.headers["Content-Disposition"] = 'attachment; filename="artifacts.zip"'
+    response.headers["Content-Disposition"] = content_disposition("attachment", "artifacts.zip")
     response.headers[UI_SESSION_HEADER] = session_id
     return response
 

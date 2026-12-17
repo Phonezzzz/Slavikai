@@ -848,6 +848,28 @@ CSP handler'а сохраняет прочие директивы, форсит�
 заявляются (HSTS — за TLS-прокси). Claim `deployment.health_readiness` v19
 остаётся partial: судьба shim (TD) и внешний остаток полного восстановления.
 
+**Residual E08 (download filename contract).** UI уже предпочитал
+`filename*=UTF-8''...` при именовании скачивания
+(`extractFilenameFromDisposition`), но сервер его никогда не отдавал:
+`_sanitize_download_filename` через `isalnum()` пропускал кириллицу
+как есть в `Content-Disposition`, браузер/fetch читает байты заголовка
+как latin-1 — сохранённое имя было mojibake; TTS readback
+интерполировал basename инструмента в заголовок без санитизации
+(кавычка/CRLF ломали заголовок). Теперь все значения
+`Content-Disposition` в `server/` строит одна точка
+`content_disposition()` (`server/http/common/responses.py`): чисто
+ASCII-имя — прежняя форма `filename="..."` байт-в-байт, не-ASCII —
+дополнительно RFC 6266 `filename*=UTF-8''` percent-encoding и ASCII
+fallback с сохранённым расширением; кавычка/backslash/control/`;` и
+path-разделители нейтрализуются в обеих формах (декодированное имя
+UI использует как имя файла дословно), длина ограничена 200 байтами
+UTF-8 с сохранением расширения. Сайты: session file/artifact/
+download-all (включая статический `artifacts.zip`) и TTS inline;
+AST guard `tests/test_download_filename_contract.py` запрещает
+конструкцию `filename=` вне helper. Claim
+`deployment.health_readiness` v20 остаётся partial: судьба shim (TD) и
+внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
