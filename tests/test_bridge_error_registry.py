@@ -89,6 +89,17 @@ def _codes_from_expr(expr: ast.expr, constants: dict[str, str]) -> set[str]:
     return set()
 
 
+def _codes_from_call_args(call: ast.Call, constants: dict[str, str]) -> set[str]:
+    """Code from a call's first positional arg or ``code=`` keyword."""
+    codes: set[str] = set()
+    if call.args:
+        codes |= _codes_from_expr(call.args[0], constants)
+    for keyword in call.keywords:
+        if keyword.arg == "code":
+            codes |= _codes_from_expr(keyword.value, constants)
+    return codes
+
+
 def _error_class_names(trees: dict[Path, ast.Module]) -> set[str]:
     """Known error classes plus every subclass defined in the package,
     and import aliases of either (``FsError as FE``), so a new error
@@ -140,22 +151,31 @@ def _scanned_raise_site_codes() -> set[str]:
                     else (func.attr if isinstance(func, ast.Attribute) else None)
                 )
                 if name in error_classes:
-                    if node.args:
-                        codes |= _codes_from_expr(node.args[0], constants)
-                    for keyword in node.keywords:
-                        if keyword.arg == "code":
-                            codes |= _codes_from_expr(keyword.value, constants)
+                    codes |= _codes_from_call_args(node, constants)
             elif isinstance(node, ast.ClassDef) and node.name in error_classes:
-                # Subclass defaults: super().__init__("<code>", ...).
+                # Subclass defaults: super().__init__("<code>", ...)
+                # or super().__init__(code="<code>", ...).
                 for sub in ast.walk(node):
-                    if isinstance(sub, ast.Call) and sub.args:
-                        codes |= _codes_from_expr(sub.args[0], constants)
+                    if isinstance(sub, ast.Call):
+                        codes |= _codes_from_call_args(sub, constants)
             elif isinstance(node, ast.Assign):
                 # Local selection: code = "a" if cond else "b"
                 # (desktop route/portal-denied selection).
                 if any(
                     isinstance(target, ast.Name) and target.id == "code" for target in node.targets
                 ):
+                    codes |= _codes_from_expr(node.value, constants)
+            elif isinstance(node, ast.AnnAssign):
+                # Annotated local selection: code: str = "a" if ...
+                if (
+                    isinstance(node.target, ast.Name)
+                    and node.target.id == "code"
+                    and node.value is not None
+                ):
+                    codes |= _codes_from_expr(node.value, constants)
+            elif isinstance(node, ast.NamedExpr):
+                # Walrus selection: (code := "a" if cond else "b").
+                if isinstance(node.target, ast.Name) and node.target.id == "code":
                     codes |= _codes_from_expr(node.value, constants)
     return codes
 
