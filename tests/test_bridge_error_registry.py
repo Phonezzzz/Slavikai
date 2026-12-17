@@ -80,6 +80,10 @@ def _codes_from_expr(expr: ast.expr, constants: dict[str, str]) -> set[str]:
     if isinstance(expr, ast.Name) and expr.id in constants:
         value = constants[expr.id]
         return {value} if _SNAKE.fullmatch(value) else set()
+    if isinstance(expr, ast.Attribute) and expr.attr in constants:
+        # Qualified constant: effect.EFFECT_BUILD_FAILED.
+        value = constants[expr.attr]
+        return {value} if _SNAKE.fullmatch(value) else set()
     if isinstance(expr, ast.IfExp):
         return _codes_from_expr(expr.body, constants) | _codes_from_expr(expr.orelse, constants)
     return set()
@@ -135,8 +139,12 @@ def _scanned_raise_site_codes() -> set[str]:
                     if isinstance(func, ast.Name)
                     else (func.attr if isinstance(func, ast.Attribute) else None)
                 )
-                if name in error_classes and node.args:
-                    codes |= _codes_from_expr(node.args[0], constants)
+                if name in error_classes:
+                    if node.args:
+                        codes |= _codes_from_expr(node.args[0], constants)
+                    for keyword in node.keywords:
+                        if keyword.arg == "code":
+                            codes |= _codes_from_expr(keyword.value, constants)
             elif isinstance(node, ast.ClassDef) and node.name in error_classes:
                 # Subclass defaults: super().__init__("<code>", ...).
                 for sub in ast.walk(node):
@@ -231,3 +239,13 @@ def test_guard_discovers_subclasses_and_aliases() -> None:
     )
     names = _error_class_names({Path("synthetic.py"): tree})
     assert {"FE", "MyNewError", "DeeperError"} <= names
+
+
+def test_guard_reads_keyword_and_qualified_constant_codes() -> None:
+    # Gemini #460 round 2: code="..." keyword form and qualified
+    # constants (effect.EFFECT_BUILD_FAILED) must be scanned too.
+    constants = {"EFFECT_BUILD_FAILED": "effect_build_failed"}
+    qualified = ast.parse("FsError(effect.EFFECT_BUILD_FAILED, 'x')").body[0].value
+    assert _codes_from_expr(qualified.args[0], constants) == {"effect_build_failed"}
+    keyword = ast.parse("FsError(code='brand_new_code', message='x')").body[0].value
+    assert _codes_from_expr(keyword.keywords[0].value, constants) == {"brand_new_code"}
