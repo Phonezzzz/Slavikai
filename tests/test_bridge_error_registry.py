@@ -80,10 +80,14 @@ def _codes_from_expr(expr: ast.expr, constants: dict[str, str]) -> set[str]:
     if isinstance(expr, ast.Name) and expr.id in constants:
         value = constants[expr.id]
         return {value} if _SNAKE.fullmatch(value) else set()
-    if isinstance(expr, ast.Attribute) and expr.attr in constants:
-        # Qualified constant: effect.EFFECT_BUILD_FAILED.
-        value = constants[expr.attr]
-        return {value} if _SNAKE.fullmatch(value) else set()
+    if isinstance(expr, ast.Attribute):
+        # Qualified constant: effect.EFFECT_BUILD_FAILED. The
+        # module-qualified key wins over the bare name so same-named
+        # constants in different modules cannot collide.
+        key = f"{expr.value.id}.{expr.attr}" if isinstance(expr.value, ast.Name) else expr.attr
+        value = constants.get(key) or constants.get(expr.attr)
+        if value:
+            return {value} if _SNAKE.fullmatch(value) else set()
     if isinstance(expr, ast.IfExp):
         return _codes_from_expr(expr.body, constants) | _codes_from_expr(expr.orelse, constants)
     return set()
@@ -127,6 +131,31 @@ def _error_class_names(trees: dict[Path, ast.Module]) -> set[str]:
     return names
 
 
+def _hardcoded_code_classes(trees: dict[Path, ast.Module]) -> set[str]:
+    """Error subclasses whose ``__init__`` hardcodes the wire code
+    (``super().__init__("<code>", ...)``): at their raise sites the
+    first argument is the message, not a code, so scanning it would
+    mistake a snake_case message for a code declaration. Their code
+    is captured by the class-body scan instead."""
+    names: set[str] = set()
+    for tree in trees.values():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "__init__"
+                    and sub.args
+                    and isinstance(sub.args[0], ast.Constant)
+                    and isinstance(sub.args[0].value, str)
+                    and _SNAKE.fullmatch(sub.args[0].value)
+                ):
+                    names.add(node.name)
+    return names
+
+
 def _scanned_raise_site_codes() -> set[str]:
     trees = {
         path: ast.parse(path.read_text(encoding="utf-8"))
@@ -135,9 +164,16 @@ def _scanned_raise_site_codes() -> set[str]:
     # Module-level string constants across the package (e.g.
     # EFFECT_BUILD_FAILED in effect.py, imported by its raise sites).
     constants: dict[str, str] = {}
-    for tree in trees.values():
-        constants.update(_module_string_constants(tree))
+    bare: dict[str, set[str]] = {}
+    for path, tree in trees.items():
+        for name, value in _module_string_constants(tree).items():
+            constants[f"{path.stem}.{name}"] = value
+            bare.setdefault(name, set()).add(value)
+    for name, values in bare.items():
+        if len(values) == 1:
+            constants[name] = values.pop()
     error_classes = _error_class_names(trees)
+    hardcoded = _hardcoded_code_classes(trees)
     codes: set[str] = set()
     for tree in trees.values():
         for node in ast.walk(tree):
@@ -150,7 +186,7 @@ def _scanned_raise_site_codes() -> set[str]:
                     if isinstance(func, ast.Name)
                     else (func.attr if isinstance(func, ast.Attribute) else None)
                 )
-                if name in error_classes:
+                if name in error_classes and name not in hardcoded:
                     codes |= _codes_from_call_args(node, constants)
             elif isinstance(node, ast.ClassDef) and node.name in error_classes:
                 # Subclass defaults: super().__init__("<code>", ...)
