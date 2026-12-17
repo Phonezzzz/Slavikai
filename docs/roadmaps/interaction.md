@@ -86,7 +86,11 @@ Desktop или browser. Идемпотентность повторной отм
 проверена и закрыта: повторный unnamed cancel при текущем rejected
 tool-approval decision (`chat.tool_continue`) отвечает тот же
 `cancelled: true` + `run_stop not_attempted/no_bound_run` без повторных
-side effects, включая проигравшего гонку двух одновременных cancel;
+side effects, включая проигравшего гонку двух одновременных cancel.
+Идемпотентный ответ ключуется на маркер завершённого cleanup на decision,
+а не только на `rejected`: если cleanup не завершился (persist failure
+после transition, reject через decision endpoint), повтор сначала
+завершает cleanup и только потом подтверждает отмену;
 resolved/expired decision по-прежнему 409. Граница — «decision всё ещё
 текущий»: более новая генерация отвечается registry раньше (live или
 retained settlement), а завершённый новый send заменяет decision, поэтому

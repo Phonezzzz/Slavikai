@@ -574,6 +574,57 @@ def test_chat_cancel_decision_branch_concurrent_double_cancel() -> None:
     asyncio.run(run())
 
 
+def test_chat_cancel_decision_branch_repeat_completes_failed_cleanup() -> None:
+    # Codex P2 (#439): the decision transition lands in memory
+    # before persistence and is not rolled back on a persist
+    # failure, so a first cancel can leave a rejected decision
+    # whose approval cleanup never ran. The repeat must complete
+    # the cleanup before confirming cancelled -- rejected alone
+    # is not proof -- and only then become side-effect-free.
+    async def run() -> None:
+        agent = _CountingApprovalAgent()
+        client = await _create_client(agent)
+        try:
+            session_id, headers, hub = await _seed_tool_continue_decision(
+                client, status="pending", execution_mode="auto"
+            )
+            real_transition = hub.transition_session_decision
+            failed = False
+
+            async def failing_transition(session, **kwargs):  # noqa: ANN001, ANN202
+                nonlocal failed
+                if not failed and kwargs.get("expected_status") == "pending":
+                    failed = True
+                    # In-memory state moved, persistence raised:
+                    # exactly the UIHub no-rollback failure mode.
+                    await hub.set_session_decision(session, kwargs["next_decision"])
+                    raise RuntimeError("persist failed")
+                return await real_transition(session, **kwargs)
+
+            hub.transition_session_decision = failing_transition  # type: ignore[method-assign]
+            first = await client.post("/ui/api/chat/cancel", headers=headers)
+            assert first.status == 500
+            decision = await hub.get_session_decision(session_id)
+            assert decision is not None and decision["status"] == "rejected"
+            assert agent.cancel_approval_calls == []
+            assert agent.drain_calls == 0
+
+            repeat = await client.post("/ui/api/chat/cancel", headers=headers)
+            assert repeat.status == 200
+            assert (await repeat.json())["cancelled"] is True
+            assert agent.cancel_approval_calls == ["continuation-1"]
+            assert agent.drain_calls == 1
+
+            third = await client.post("/ui/api/chat/cancel", headers=headers)
+            assert third.status == 200
+            assert agent.cancel_approval_calls == ["continuation-1"]
+            assert agent.drain_calls == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("status", ["resolved", "expired"])
 def test_chat_cancel_decision_branch_terminal_non_rejected_stays_409(status: str) -> None:
     # Only a rejected tool-approval decision is the idempotent

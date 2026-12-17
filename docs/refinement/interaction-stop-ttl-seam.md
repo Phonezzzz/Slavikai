@@ -66,7 +66,10 @@
    unnamed cancel при текущем rejected tool-approval decision
    (`chat.tool_continue`) идемпотентно отвечает `cancelled: true` +
    `run_stop not_attempted/no_bound_run` без повторных side effects
-   (включая auto drain и проигравшего гонку transition); resolved/expired
+   (включая auto drain и проигравшего гонку transition). Ответ ключуется
+   на маркер завершённого cleanup, а не только на `rejected` (transition
+   не откатывается при persist failure): незавершённый cleanup повтор
+   сначала завершает, затем подтверждает; resolved/expired
    — 409, named mismatch в decision-ветку не попадает. Граница — пока
    rejected decision текущий: новая генерация отвечается registry раньше,
    завершённый новый send decision заменяет.

@@ -2245,6 +2245,79 @@ def _decision_cancel_response(session_id: str) -> web.Response:
     return response
 
 
+def _decision_cancel_cleanup_done(decision: dict[str, JSONValue]) -> bool:
+    """True only when the cancel cleanup for this decision completed.
+
+    ``rejected`` alone is not that proof: the transition lands in
+    memory before persistence and is not rolled back on a persist
+    failure (UIHub), and the approval cancel / auto drain run after
+    it -- a failure anywhere there leaves a rejected decision whose
+    pending approval was never cancelled. The marker is written
+    only after the cleanup, so an idempotent repeat answer keyed on
+    it never confirms a cancellation that did not happen.
+    """
+    context = decision.get("context")
+    return isinstance(context, dict) and context.get("cancel_cleanup_completed") is True
+
+
+async def _complete_decision_cancel_cleanup(
+    request: web.Request,
+    *,
+    hub: UIHub,
+    session_id: str,
+    decision: dict[str, JSONValue],
+) -> bool:
+    """Run (or finish) the tool-approval cancel cleanup; mark it done.
+
+    Caller holds the provider lock for the session, so concurrent
+    cancels and the decision endpoint serialize here. Returns True
+    when the current decision is this same rejected decision with
+    cleanup completed; False when the decision was replaced
+    meanwhile (the caller then keeps its 409). A cleanup or marker
+    failure propagates: the repeat cancel retries from the
+    unmarked rejected decision instead of confirming a success
+    that never happened. ``cancel_chat_approval`` is itself
+    identity-bound and idempotent, so completing a half-done
+    cleanup does not repeat an effect.
+    """
+    tool_decision = _tool_continue_decision(decision)
+    if tool_decision is None:
+        return False
+    decision_id, identity, payload = tool_decision
+    if _decision_cancel_cleanup_done(decision):
+        return True
+    provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
+    agent = await provider.get_existing_for_current_task(_agent_scope(request, session_id))
+    if agent is not None:
+        await asyncio.to_thread(agent.cancel_chat_approval, identity)
+        if payload.get("execution_mode") == "auto":
+            auto_state = _normalize_auto_state(getattr(agent, "last_auto_state", None))
+            if auto_state is not None:
+                await hub.set_session_workflow(session_id, auto_state=auto_state)
+            await _drain_auto_progress(hub=hub, session_id=session_id, agent=agent)
+    context = decision.get("context")
+    marked_context = dict(context) if isinstance(context, dict) else {}
+    marked_context["cancel_cleanup_completed"] = True
+    marked = {**decision, "context": marked_context}
+    updated, _ = await hub.transition_session_decision(
+        session_id,
+        expected_id=decision_id,
+        expected_status="rejected",
+        next_decision=marked,
+    )
+    if updated:
+        return True
+    current = await hub.get_session_decision(session_id)
+    current_tool = _tool_continue_decision(current)
+    return (
+        current is not None
+        and current.get("status") == "rejected"
+        and current_tool is not None
+        and current_tool[0] == decision_id
+        and _decision_cancel_cleanup_done(current)
+    )
+
+
 async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     resolved_session_id, session_error = await _resolve_ui_session_id_for_principal(
@@ -2296,64 +2369,72 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     if result is None:
         # Decision branch (unnamed cancel only: a named generation
         # that is gone answers mismatch above and never lands here).
-        # A pending tool-approval decision is rejected with its side
-        # effects; a repeat cancel while that rejected decision is
-        # still the current one answers the same idempotent result
-        # without repeating them -- the analogue of the registry's
-        # retained settlement and of terminal plan cancel. The
-        # boundary is "still current": a newer generation is
-        # answered by the registry first (live, or its retained
-        # settlement), and a completed newer send replaces the
-        # decision, so this answer never claims a newer generation
-        # was cancelled. Resolved/expired decisions were not
-        # cancelled here and keep the 409 below.
+        # A pending tool-approval decision is rejected and its
+        # cleanup completed; a repeat cancel while that rejected
+        # decision is still the current one answers the same
+        # idempotent result -- the analogue of the registry's
+        # retained settlement and of terminal plan cancel -- but
+        # only once the cleanup is proven complete (marker on the
+        # decision): a rejected decision whose cleanup never ran
+        # (persist failure after the transition, decision-endpoint
+        # reject) completes it here first, so the answer never
+        # confirms a cancellation that did not happen, and a
+        # completed cleanup is never repeated. The boundary is
+        # "still current": a newer generation is answered by the
+        # registry first (live, or its retained settlement), and a
+        # completed newer send replaces the decision, so this
+        # answer never claims a newer generation was cancelled.
+        # Resolved/expired decisions were not cancelled here and
+        # keep the 409 below.
         decision = await hub.get_session_decision(resolved_session_id)
         tool_decision = _tool_continue_decision(decision)
         if tool_decision is not None and decision is not None:
-            decision_id, identity, payload = tool_decision
-            if decision.get("status") == "rejected":
+            decision_id = tool_decision[0]
+            if decision.get("status") == "rejected" and _decision_cancel_cleanup_done(decision):
                 return _decision_cancel_response(resolved_session_id)
-            if decision.get("status") == "pending":
+            if decision.get("status") in {"pending", "rejected"}:
                 provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
                 scope = _agent_scope(request, resolved_session_id)
-                agent = await provider.get_existing_for_current_task(scope)
                 async with provider.lock_for(scope):
-                    rejected = _decision_with_status(decision, status="rejected", resolved=True)
-                    updated, _ = await hub.transition_session_decision(
-                        resolved_session_id,
-                        expected_id=decision_id,
-                        expected_status="pending",
-                        next_decision=rejected,
-                    )
-                    if not updated:
-                        # Lost the race: a concurrent cancel (or a
-                        # decision answer) transitioned first. The
-                        # same decision now rejected is this cancel's
-                        # idempotent result; anything else keeps 409.
-                        current = await hub.get_session_decision(resolved_session_id)
-                        current_tool = _tool_continue_decision(current)
+                    current = await hub.get_session_decision(resolved_session_id)
+                    current_tool = _tool_continue_decision(current)
+                    if (
+                        current is not None
+                        and current_tool is not None
+                        and current_tool[0] == decision_id
+                    ):
+                        if current.get("status") == "pending":
+                            rejected = _decision_with_status(
+                                current, status="rejected", resolved=True
+                            )
+                            updated, _ = await hub.transition_session_decision(
+                                resolved_session_id,
+                                expected_id=decision_id,
+                                expected_status="pending",
+                                next_decision=rejected,
+                            )
+                            if updated:
+                                current = rejected
+                            else:
+                                # Lost the race: a concurrent cancel
+                                # (or a decision answer) transitioned
+                                # first; fall through to the rejected
+                                # handling below on the fresh state.
+                                current = await hub.get_session_decision(resolved_session_id)
+                                current_tool = _tool_continue_decision(current)
                         if (
                             current is not None
                             and current.get("status") == "rejected"
                             and current_tool is not None
                             and current_tool[0] == decision_id
+                            and await _complete_decision_cancel_cleanup(
+                                request,
+                                hub=hub,
+                                session_id=resolved_session_id,
+                                decision=current,
+                            )
                         ):
                             return _decision_cancel_response(resolved_session_id)
-                    else:
-                        if agent is not None:
-                            await asyncio.to_thread(agent.cancel_chat_approval, identity)
-                            if payload.get("execution_mode") == "auto":
-                                auto_state = _normalize_auto_state(
-                                    getattr(agent, "last_auto_state", None)
-                                )
-                                if auto_state is not None:
-                                    await hub.set_session_workflow(
-                                        resolved_session_id, auto_state=auto_state
-                                    )
-                                await _drain_auto_progress(
-                                    hub=hub, session_id=resolved_session_id, agent=agent
-                                )
-                        return _decision_cancel_response(resolved_session_id)
     if result is None:
         return error_response(
             status=409,
