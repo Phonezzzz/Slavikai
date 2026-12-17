@@ -7,11 +7,13 @@ import time
 
 import pytest
 
+from core.agent import Agent
 from core.agent_response import AgentResponse, ResponseProduced
+from llm.brain_base import Brain
 from llm.cancellation import bind_cancellation_resource
 from llm.local_http_brain import LocalHttpBrain
-from llm.stream_model import Done, TextDelta
-from llm.types import ModelConfig
+from llm.stream_model import Done, Error, TextDelta
+from llm.types import LLMResult, ModelConfig
 from server.agent_provider import AgentScope
 from server.http.common.chat_cancellation import (
     ChatCancellationMismatch,
@@ -673,3 +675,87 @@ def test_chat_cancel_unreadable_expected_stream_id_refuses() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+class _TerminalEvidenceBrain(Brain):
+    def __init__(self, terminal: str) -> None:
+        self.terminal = terminal
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.token = None
+
+    def generate(self, messages, config=None, tools=None):
+        del messages, config, tools
+        return LLMResult(text="fallback")
+
+    def generate_stream_events(self, messages, config=None, tools=None, cancellation_token=None):
+        del messages, config, tools
+        self.token = cancellation_token
+        yield TextDelta(text="known completion")
+        self.started.set()
+        assert self.release.wait(timeout=5)
+        if self.terminal == "done":
+            yield Done(finish_reason="stop")
+        else:
+            yield Error(message="provider failed", code="provider_network_error")
+            yield Done(finish_reason="error")
+
+
+class _TerminalEvidenceAgent(Agent):
+    pass
+
+
+@pytest.mark.parametrize("terminal", ["done", "error"])
+def test_chat_cancel_preserves_terminal_evidence(tmp_path, monkeypatch, terminal: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    brain = _TerminalEvidenceBrain(terminal)
+    agent = _TerminalEvidenceAgent(
+        brain=brain,
+        main_config=ModelConfig(provider="local", model="local"),
+        memory_companion_db_path=str(tmp_path / "companion.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+        canonical_atoms_db_path=str(tmp_path / "atoms.db"),
+    )
+
+    async def run() -> None:
+        client = await _create_client(agent)
+        try:
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            await _select_local_model(client, session_id)
+            headers = {"X-Slavik-Session": session_id}
+            send_task = asyncio.create_task(
+                client.post(
+                    "/ui/api/chat/send",
+                    json={"content": "finish"},
+                    headers=headers,
+                )
+            )
+            assert await asyncio.to_thread(brain.started.wait, 5) is True
+            cancel_task = asyncio.create_task(client.post("/ui/api/chat/cancel", headers=headers))
+            for _ in range(500):
+                if brain.token is not None and brain.token.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert brain.token is not None and brain.token.is_set()
+            brain.release.set()
+            cancel_response = await asyncio.wait_for(cancel_task, timeout=5)
+            assert cancel_response.status == 200
+            assert (await cancel_response.json())["cancelled"] is True
+            send_response = await asyncio.wait_for(send_task, timeout=5)
+            assert send_response.status == 200
+            payload = await send_response.json()
+            assert payload.get("cancelled") is not True
+            if terminal == "done":
+                assert payload["generation_error"] is None
+                assert payload["messages"][-1]["role"] == "assistant"
+                assert payload["messages"][-1]["content"] == "known completion"
+            else:
+                assert payload["generation_error"]["code"] == "provider_network_error"
+                assert "provider failed" in payload["messages"][-1]["content"]
+        finally:
+            await client.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        agent.close()

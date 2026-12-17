@@ -1001,6 +1001,7 @@ class AgentRoutingMixin:
         cancellation_token: asyncio.Event | None = None,
     ) -> Iterator[StreamEvent]:
         runtime_result: AgentToolLoopResult | LLMResult | None = None
+        terminal_tool_completion = False
         try:
             self.tracer.log("reasoning_start", "Потоковая генерация ответа моделью")
             policy_application = self._apply_policies(last_content)
@@ -1074,6 +1075,7 @@ class AgentRoutingMixin:
                     yield ResponseProduced(AgentResponse("", runtime_result))
                     yield Done(finish_reason="cancelled")
                     return
+                terminal_tool_completion = True
                 web_evidence = self._merge_tool_web_search_evidence(web_evidence, tool_loop_result)
                 collected_text = tool_loop_result.text
                 if tool_loop_result.tool_calls:
@@ -1101,7 +1103,7 @@ class AgentRoutingMixin:
                     yield ResponseProduced(AgentResponse(error_text, runtime_result, failure))
                     yield Done(finish_reason="error")
                     return
-            if cancellation_requested(cancellation_token):
+            if cancellation_requested(cancellation_token) and not terminal_tool_completion:
                 yield ResponseProduced(AgentResponse("", runtime_result))
                 yield Done(finish_reason="cancelled")
                 self.last_stream_response_raw = None
@@ -1110,7 +1112,7 @@ class AgentRoutingMixin:
             blocked = self._web_search_block_reason(reviewed, web_evidence)
             if blocked is not None:
                 reviewed = blocked
-            if cancellation_requested(cancellation_token):
+            if cancellation_requested(cancellation_token) and not terminal_tool_completion:
                 yield ResponseProduced(AgentResponse("", runtime_result))
                 yield Done(finish_reason="cancelled")
                 self.last_stream_response_raw = None
