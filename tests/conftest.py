@@ -113,3 +113,49 @@ def _isolate_http_bridge_effect_store(tmp_path: Path, monkeypatch: pytest.Monkey
 
     # Default bootstrap dependencies are test-owned; explicit injected stores retain their path.
     monkeypatch.setattr(http_app, "BridgeEffectStore", isolated_store)
+
+
+# Header a test sets to send a raw mutation without the browser
+# attestation the fixture below simulates; stripped before sending,
+# never seen by the server.
+RAW_NO_ORIGIN_HEADER = "X-Slavik-Test-Raw-No-Origin"
+
+
+@pytest.fixture(autouse=True)
+def _browser_origin_attestation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make TestClient behave like the browser UI it simulates.
+
+    Ambient-auth mutations require positive same-origin attestation
+    (``Origin`` / ``Sec-Fetch-Site``) unless they carry a verified
+    Bearer token.  A real browser always sends ``Origin`` on a
+    mutation; aiohttp's TestClient sends neither header, so without
+    this the whole suite would test a client that cannot exist in
+    production.  The fixture adds the same-origin ``Origin`` a
+    browser would send for mutating API requests that carry no
+    attestation and no ``Authorization`` header.  Tests of the guard
+    itself opt out per request with ``RAW_NO_ORIGIN_HEADER`` (see
+    tests/test_csrf_origin_contract.py).
+    """
+    from aiohttp.test_utils import TestClient
+
+    original_request = TestClient._request
+
+    async def _request(self, method, path, **kwargs):  # type: ignore[no-untyped-def]
+        headers = kwargs.get("headers")
+        header_map = dict(headers) if headers else {}
+        raw = header_map.pop(RAW_NO_ORIGIN_HEADER, None) is not None
+        if raw:
+            kwargs["headers"] = header_map
+        elif (
+            str(method).upper() in {"POST", "PUT", "PATCH", "DELETE"}
+            and str(path).startswith(("/ui/api/", "/v1/", "/slavik/"))
+            and not any(
+                name.casefold() in {"origin", "sec-fetch-site", "authorization"}
+                for name in header_map
+            )
+        ):
+            header_map["Origin"] = str(self.make_url("/")).rstrip("/")
+            kwargs["headers"] = header_map
+        return await original_request(self, method, path, **kwargs)
+
+    monkeypatch.setattr(TestClient, "_request", _request)

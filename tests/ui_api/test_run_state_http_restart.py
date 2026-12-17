@@ -455,10 +455,13 @@ app = create_app(
 async def main():
     client = TestClient(TestServer(app), headers=TEST_AUTH_HEADERS)
     await client.start_server()
+    # Browser mutations attest same-origin; this script runs outside
+    # pytest, so the conftest browser simulation does not apply.
+    origin = str(client.make_url("/")).rstrip("/")
     try:
         response = await client.post(
             "/ui/api/decision/respond",
-            headers={"X-Slavik-Session": session},
+            headers={"X-Slavik-Session": session, "Origin": origin},
             json={
                 "session_id": session,
                 "decision_id": decision_id,
@@ -546,6 +549,9 @@ app = create_app(
 async def main():
     client = TestClient(TestServer(app), headers=TEST_AUTH_HEADERS)
     await client.start_server()
+    # Browser mutations attest same-origin; this script runs outside
+    # pytest, so the conftest browser simulation does not apply.
+    origin = str(client.make_url("/")).rstrip("/")
     try:
         session = (await (await client.get("/ui/api/status")).json())["session_id"]
         models = await (await client.get("/ui/api/models?provider=local")).json()
@@ -557,7 +563,7 @@ async def main():
         )
         selected = await client.post(
             "/ui/api/session-model",
-            headers={"X-Slavik-Session": session},
+            headers={"X-Slavik-Session": session, "Origin": origin},
             json={"provider": "local", "model": model},
         )
         assert selected.status == 200
@@ -565,7 +571,11 @@ async def main():
         await hub.set_session_workflow(session, mode="auto")
         sent = await client.post(
             "/ui/api/chat/send",
-            headers={"X-Slavik-Session": session, "Idempotency-Key": "fresh-process"},
+            headers={
+                "X-Slavik-Session": session,
+                "Idempotency-Key": "fresh-process",
+                "Origin": origin,
+            },
             json={"content": "hi"},
         )
         assert sent.status == 200

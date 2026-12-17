@@ -7,8 +7,10 @@ local bypass also admits the automation surfaces.  A cross-site page
 in the owner's browser can therefore POST to these surfaces (form or
 ``fetch`` no-cors with a ``text/plain`` JSON body, which the handlers
 parse regardless of content type) unless the server checks the
-browser-attested origin.  Bearer automation clients are not browsers
-and send no ``Origin``; a browser mutation always carries one.
+browser-attested origin.  Mutations therefore require positive same-origin attestation
+(``Origin`` or ``Sec-Fetch-Site: same-origin``) unless the request
+carries a Bearer ``Authorization`` header, which a cross-site page
+cannot attach; absence of ``Origin`` alone proves nothing about the client.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from config.http_server_config import HttpAuthConfig
 from server.http_api import create_app
 from server.metrics import metrics_snapshot
 from server.ui_session_storage import InMemoryUISessionStorage
+from tests.conftest import RAW_NO_ORIGIN_HEADER
 from tests.ui_api.fakes import DummyAgent
 
 EVIL_ORIGIN = "https://evil.example"
@@ -112,20 +115,41 @@ def test_cross_site_mutations_are_refused_before_the_handler() -> None:
             assert folders["folders"] == []
             assert _invalid_origin_denials() > before
 
-            # The real UI (same-origin) and non-browser clients (no
-            # Origin at all) keep working.
+            # Absence of Origin is not proof of a non-browser client:
+            # an unattested ambient-auth mutation is refused, as is
+            # Sec-Fetch-Site: none (no same-origin attestation).
+            unattested = await client.post(
+                "/ui/api/folders",
+                json={"name": "no-origin"},
+                headers={RAW_NO_ORIGIN_HEADER: "1"},
+            )
+            assert unattested.status == 403
+            assert (await unattested.json())["error"]["code"] == "invalid_origin"
+            unattested_none = await client.post(
+                "/ui/api/folders",
+                json={"name": "fetch-none"},
+                headers={"Sec-Fetch-Site": "none"},
+            )
+            assert unattested_none.status == 403
+
+            # The real UI attests same-origin (Origin and/or fetch
+            # metadata) and keeps working.
             created = await client.post(
                 "/ui/api/folders",
                 json={"name": "ui-folder"},
                 headers={"Origin": same_origin, "Sec-Fetch-Site": "same-origin"},
             )
             assert created.status == 200
-            created_no_origin = await client.post("/ui/api/folders", json={"name": "curl-folder"})
-            assert created_no_origin.status == 200
+            created_meta = await client.post(
+                "/ui/api/folders",
+                json={"name": "meta-folder"},
+                headers={"Sec-Fetch-Site": "same-origin"},
+            )
+            assert created_meta.status == 200
             folders = await (await client.get("/ui/api/folders")).json()
             assert {folder["name"] for folder in folders["folders"]} == {
                 "ui-folder",
-                "curl-folder",
+                "meta-folder",
             }
         finally:
             await client.close()
@@ -146,13 +170,15 @@ def test_automation_surfaces_refuse_cross_site_mutations_under_local_bypass() ->
                 refused = await client.post(path, json=body, headers={"Origin": EVIL_ORIGIN})
                 assert refused.status == 403, path
                 assert (await refused.json())["error"]["code"] == "invalid_origin"
-            # Bearer-style non-browser automation (no Origin) is not
-            # refused by the origin guard; the handler decides.
-            allowed = await client.post(
+            # Under the local bypass there is no credential, so an
+            # unattested automation mutation is refused too.
+            unattested = await client.post(
                 "/slavik/feedback",
                 json={"interaction_id": "missing", "rating": "good", "labels": []},
+                headers={RAW_NO_ORIGIN_HEADER: "1"},
             )
-            assert allowed.status != 403
+            assert unattested.status == 403
+            assert (await unattested.json())["error"]["code"] == "invalid_origin"
         finally:
             await client.close()
 
@@ -216,6 +242,55 @@ def test_login_and_logout_are_guarded_despite_being_public_paths() -> None:
                 headers={"Origin": str(client.make_url("/")).rstrip("/")},
             )
             assert login.status == 200
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_bearer_mutations_need_no_origin_attestation() -> None:
+    async def run() -> None:
+        app = create_app(
+            agent=DummyAgent(),
+            max_request_bytes=1_000_000,
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(
+                api_token="test-token",
+                allow_unauth_local=False,
+                browser_auth_mode="token",
+            ),
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            # A Bearer Authorization header is the exemption proof: a
+            # cross-site page cannot attach it without a CORS
+            # preflight this server never grants.
+            allowed = await client.post(
+                "/slavik/feedback",
+                json={"interaction_id": "missing", "rating": "good", "labels": []},
+                headers={"Authorization": "Bearer test-token"},
+            )
+            assert allowed.status != 403
+            # Token validity is the auth gate's decision, not the
+            # CSRF guard's: a wrong token still gets its 401.
+            refused = await client.post(
+                "/slavik/feedback",
+                json={"interaction_id": "missing", "rating": "good", "labels": []},
+                headers={"Authorization": "Bearer wrong-token"},
+            )
+            assert refused.status == 401
+            # Even a Bearer header does not override a browser-
+            # attested foreign origin.
+            refused_foreign = await client.post(
+                "/slavik/feedback",
+                json={"interaction_id": "missing", "rating": "good", "labels": []},
+                headers={
+                    "Authorization": "Bearer test-token",
+                    "Origin": EVIL_ORIGIN,
+                },
+            )
+            assert refused_foreign.status == 403
         finally:
             await client.close()
 

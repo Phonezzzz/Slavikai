@@ -263,8 +263,22 @@ def _is_same_origin(origin_raw: str, host: str) -> bool:
     )
 
 
+def _has_bearer_header(request: web.Request) -> bool:
+    """True when the request carries a Bearer ``Authorization`` header.
+
+    Presence -- not the absence of ``Origin`` -- is the exemption
+    proof: a cross-site page cannot attach a custom ``Authorization``
+    header without a CORS preflight this server never grants, and a
+    form cannot set it at all, so such a request is not an ambient
+    browser request.  Whether the token is valid is the auth gate's
+    decision (401), not the CSRF guard's; under the local bypass a
+    garbage token gains nothing a local process does not already have.
+    """
+    return _extract_bearer_token(request) is not None
+
+
 def _cross_site_refusal(request: web.Request, *, guard_reads: bool) -> web.Response | None:
-    """Refuse browser-attested cross-site requests to ambient-auth APIs.
+    """Refuse cross-site requests to ambient-auth APIs (CSRF contract).
 
     These surfaces authenticate by ambient browser state (Cloudflare
     Access cookie exchanged for a JWT at the edge, the UI auth cookie)
@@ -273,22 +287,37 @@ def _cross_site_refusal(request: web.Request, *, guard_reads: bool) -> web.Respo
     foreign page in the owner browser could POST mutations here (form
     or no-cors fetch with a ``text/plain`` JSON body, which handlers
     parse regardless of content type) and trigger effectful UI reads
-    with an ``img``/``script`` tag.  A browser mutation always carries
-    ``Origin`` and modern browsers attest ``Sec-Fetch-Site``; a request
-    with neither is not a browser request (Bearer automation, curl,
-    operator tooling) and is left to the normal auth gate.  This does
-    not defend DNS rebinding, where the foreign name itself resolves
-    to this server and both headers attest same-origin; that needs a
-    Host allowlist policy and stays an explicit residual.
+    with an ``img``/``script`` tag.
+
+    Mutations therefore require positive same-origin attestation --
+    a same-origin ``Origin`` or ``Sec-Fetch-Site: same-origin`` --
+    unless the request carries a Bearer ``Authorization`` header,
+    which a cross-site page cannot attach (see ``_has_bearer_header``).  Absence of ``Origin`` is not
+    treated as proof of a non-browser client: cookie/local-bypass
+    mutations without attestation are refused, and operator tooling
+    on the UI lane must send ``Origin`` like the browser does.
+    Browser-attested foreign requests (``Sec-Fetch-Site``
+    cross-site/same-site, or a foreign ``Origin``) are refused even
+    with a Bearer token, and UI reads are refused on foreign
+    attestation.  This does not defend DNS rebinding, where the
+    foreign name itself resolves to this server and both headers
+    attest same-origin; that needs a Host allowlist policy and stays
+    an explicit residual.
     """
     mutating = request.method in _MUTATING_METHODS
     if not mutating and not guard_reads:
         return None
     fetch_site = request.headers.get("Sec-Fetch-Site")
     origin_raw = request.headers.get("Origin")
-    if fetch_site not in _FOREIGN_FETCH_SITES and (
-        origin_raw is None or _is_same_origin(origin_raw, request.host)
-    ):
+    foreign = fetch_site in _FOREIGN_FETCH_SITES or (
+        origin_raw is not None and not _is_same_origin(origin_raw, request.host)
+    )
+    if mutating and not foreign:
+        attested = fetch_site == "same-origin" or (
+            origin_raw is not None and _is_same_origin(origin_raw, request.host)
+        )
+        foreign = not attested and not _has_bearer_header(request)
+    if not foreign:
         return None
     increment_metric("auth_denials_total", reason="invalid_origin")
     return error_response(
@@ -314,10 +343,10 @@ async def auth_gate_middleware(
     # (effectful GET surfaces); automation reads require a Bearer
     # header a cross-site page cannot attach, so only their mutations
     # (ambient under the local bypass) are guarded.
+    auth_config: HttpAuthConfig = request.app["auth_config"]
     refusal = _cross_site_refusal(request, guard_reads=is_ui_api)
     if refusal is not None:
         return refusal
-    auth_config: HttpAuthConfig = request.app["auth_config"]
     if is_ui_api and auth_config.browser_auth_mode == "token" and request.path in AUTH_PUBLIC_PATHS:
         return await handler(request)
     identity = (
