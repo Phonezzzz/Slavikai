@@ -82,8 +82,15 @@ Execution seam: [`docs/refinement/interaction-stop-ttl-seam.md`](../refinement/i
 Срез S хранит состояние в памяти. В #362 появился серверный вызов
 `host.process.stop`, E06 доставляет процессный результат в UI и проверяет
 завершение отмены плана (см. E06). Это не доказывает остановку локального
-Desktop или browser. Остаётся проверить идемпотентность повторной отмены
-в ветке decision.
+Desktop или browser. Идемпотентность повторной отмены в ветке decision
+проверена и закрыта: повторный unnamed cancel при текущем rejected
+tool-approval decision (`chat.tool_continue`) отвечает тот же
+`cancelled: true` + `run_stop not_attempted/no_bound_run` без повторных
+side effects, включая проигравшего гонку двух одновременных cancel;
+resolved/expired decision по-прежнему 409. Граница — «decision всё ещё
+текущий»: более новая генерация отвечается registry раньше (live или
+retained settlement), а завершённый новый send заменяет decision, поэтому
+ответ не приписывает отмену более новой генерации.
 
 **Критерии приёмки.** Каждый срез O/C1/C2/S/R требуется проверить на соответствующем SHA. Семантика
 STOP не зависит от наличия profiles; `desktop.health` доступен; регрессионные тесты на

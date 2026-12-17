@@ -471,6 +471,130 @@ def test_chat_cancel_mismatch_never_reaches_decision_branch() -> None:
     asyncio.run(run())
 
 
+class _CountingApprovalAgent(DummyAgent):
+    """Counts decision-branch side effects: approval cancel + auto drain."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancel_approval_calls: list[str] = []
+        self.drain_calls = 0
+        self.last_auto_state = None
+
+    def cancel_chat_approval(self, identity):  # noqa: ANN001, ANN202
+        self.cancel_approval_calls.append(identity)
+
+    def drain_auto_progress_events(self):  # noqa: ANN202
+        self.drain_calls += 1
+        return []
+
+
+async def _seed_tool_continue_decision(client, *, status: str, execution_mode: str = "ask"):  # noqa: ANN001, ANN202
+    status_response = await client.get("/ui/api/status")
+    session_id = (await status_response.json())["session_id"]
+    hub = client.server.app["ui_hub"]
+    await hub.set_session_decision(
+        session_id,
+        {
+            "id": "decision-1",
+            "status": status,
+            "blocking": status == "pending",
+            "context": {
+                "source_endpoint": "chat.tool_continue",
+                "resume_payload": {
+                    "continuation_id": "continuation-1",
+                    "execution_mode": execution_mode,
+                },
+            },
+        },
+    )
+    return session_id, {"X-Slavik-Session": session_id}, hub
+
+
+def test_chat_cancel_decision_branch_repeat_is_idempotent() -> None:
+    # Remainder S (seam item 5): the first unnamed cancel rejects a
+    # pending tool-approval decision; a repeat while that rejected
+    # decision is still current answers the same idempotent 200
+    # (like the retained generation settlement and terminal plan
+    # cancel) instead of 409, without repeating side effects --
+    # including the auto-mode drain.
+    async def run() -> None:
+        agent = _CountingApprovalAgent()
+        client = await _create_client(agent)
+        try:
+            session_id, headers, hub = await _seed_tool_continue_decision(
+                client, status="pending", execution_mode="auto"
+            )
+            first = await client.post("/ui/api/chat/cancel", headers=headers)
+            assert first.status == 200
+            first_payload = await first.json()
+            assert first_payload["cancelled"] is True
+            assert first_payload["stream_id"] is None
+            assert first_payload["run_stop"]["attempted"] is False
+            assert first_payload["run_stop"]["reason"] == "no_bound_run"
+            assert first_payload["run_stop"]["stream_id"] is None
+
+            repeat = await client.post("/ui/api/chat/cancel", headers=headers)
+            assert repeat.status == 200
+            repeat_payload = await repeat.json()
+            assert repeat_payload == first_payload
+
+            decision = await hub.get_session_decision(session_id)
+            assert decision is not None and decision["status"] == "rejected"
+            assert agent.cancel_approval_calls == ["continuation-1"]
+            assert agent.drain_calls == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_chat_cancel_decision_branch_concurrent_double_cancel() -> None:
+    # Two simultaneous unnamed cancels: the loser of the decision
+    # transition (or the one reading the already-rejected decision)
+    # gets the same idempotent 200, not 409; side effects run once.
+    async def run() -> None:
+        agent = _CountingApprovalAgent()
+        client = await _create_client(agent)
+        try:
+            session_id, headers, hub = await _seed_tool_continue_decision(client, status="pending")
+            responses = await asyncio.gather(
+                client.post("/ui/api/chat/cancel", headers=headers),
+                client.post("/ui/api/chat/cancel", headers=headers),
+            )
+            assert [response.status for response in responses] == [200, 200]
+            payloads = [await response.json() for response in responses]
+            assert all(payload["cancelled"] is True for payload in payloads)
+            assert all(payload["stream_id"] is None for payload in payloads)
+            decision = await hub.get_session_decision(session_id)
+            assert decision is not None and decision["status"] == "rejected"
+            assert agent.cancel_approval_calls == ["continuation-1"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", ["resolved", "expired"])
+def test_chat_cancel_decision_branch_terminal_non_rejected_stays_409(status: str) -> None:
+    # Only a rejected tool-approval decision is the idempotent
+    # terminal state of a cancel; resolved/expired decisions were
+    # never cancelled by this path and keep the 409.
+    async def run() -> None:
+        agent = _CountingApprovalAgent()
+        client = await _create_client(agent)
+        try:
+            _session_id, headers, _hub = await _seed_tool_continue_decision(client, status=status)
+            response = await client.post("/ui/api/chat/cancel", headers=headers)
+            assert response.status == 409
+            assert (await response.json())["error"]["code"] == "chat_generation_not_active"
+            assert agent.cancel_approval_calls == []
+            assert agent.drain_calls == 0
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_chat_cancel_unreadable_expected_stream_id_refuses() -> None:
     # Fail-closed body parsing: a present but unreadable binding
     # never degrades to an unconditional cancel of the live

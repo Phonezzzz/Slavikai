@@ -61,8 +61,15 @@
    unconfirmed/unknown как отдельное предупреждение, а не как stopped.
    Локальные Desktop-процессы вне bridge scope в этот факт не входят.
 5. **Plan cancel.** E06 (`dfa5f102`) различает подтверждённое завершение
-   и unconfirmed, связывает отмену с показанным планом и задачей. Отдельно
-   проверить повторную отмену в decision-ветке chat cancel.
+   и unconfirmed, связывает отмену с показанным планом и задачей. Повторная
+   отмена в decision-ветке chat cancel проверена и закрыта: повторный
+   unnamed cancel при текущем rejected tool-approval decision
+   (`chat.tool_continue`) идемпотентно отвечает `cancelled: true` +
+   `run_stop not_attempted/no_bound_run` без повторных side effects
+   (включая auto drain и проигравшего гонку transition); resolved/expired
+   — 409, named mismatch в decision-ветку не попадает. Граница — пока
+   rejected decision текущий: новая генерация отвечается registry раньше,
+   завершённый новый send decision заменяет.
 
 ## Acceptance для закрытия seam
 

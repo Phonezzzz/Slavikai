@@ -2201,6 +2201,50 @@ async def _read_expected_stream_id(
     return expected.strip(), None
 
 
+def _tool_continue_decision(
+    decision: dict[str, JSONValue] | None,
+) -> tuple[str, str, dict[str, JSONValue]] | None:
+    """(decision_id, continuation_id, resume_payload) for a tool-approval
+    decision, whatever its status; None for anything else."""
+    if not isinstance(decision, dict):
+        return None
+    context = decision.get("context")
+    context = context if isinstance(context, dict) else {}
+    payload = context.get("resume_payload")
+    payload = payload if isinstance(payload, dict) else {}
+    identity = payload.get("continuation_id")
+    decision_id = decision.get("id")
+    if (
+        context.get("source_endpoint") == "chat.tool_continue"
+        and isinstance(identity, str)
+        and isinstance(decision_id, str)
+    ):
+        return decision_id, identity, payload
+    return None
+
+
+def _decision_cancel_response(session_id: str) -> web.Response:
+    """The decision-branch cancel answer, first cancel and repeats alike.
+
+    No generation ran, so no host STOP was attempted. The workflow
+    fact is left untouched: a previous attempted settlement stays
+    authoritative.
+    """
+    response = json_response(
+        {
+            "session_id": session_id,
+            "stream_id": None,
+            "cancelled": True,
+            "run_stop": {
+                **not_attempted(None, REASON_NO_BOUND_RUN).to_payload(),
+                "stream_id": None,
+            },
+        }
+    )
+    response.headers[UI_SESSION_HEADER] = session_id
+    return response
+
+
 async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     resolved_session_id, session_error = await _resolve_ui_session_id_for_principal(
@@ -2250,19 +2294,26 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
         response.headers[UI_SESSION_HEADER] = resolved_session_id
         return response
     if result is None:
+        # Decision branch (unnamed cancel only: a named generation
+        # that is gone answers mismatch above and never lands here).
+        # A pending tool-approval decision is rejected with its side
+        # effects; a repeat cancel while that rejected decision is
+        # still the current one answers the same idempotent result
+        # without repeating them -- the analogue of the registry's
+        # retained settlement and of terminal plan cancel. The
+        # boundary is "still current": a newer generation is
+        # answered by the registry first (live, or its retained
+        # settlement), and a completed newer send replaces the
+        # decision, so this answer never claims a newer generation
+        # was cancelled. Resolved/expired decisions were not
+        # cancelled here and keep the 409 below.
         decision = await hub.get_session_decision(resolved_session_id)
-        if isinstance(decision, dict) and decision.get("status") == "pending":
-            context = decision.get("context")
-            context = context if isinstance(context, dict) else {}
-            payload = context.get("resume_payload")
-            payload = payload if isinstance(payload, dict) else {}
-            identity = payload.get("continuation_id")
-            decision_id = decision.get("id")
-            if (
-                context.get("source_endpoint") == "chat.tool_continue"
-                and isinstance(identity, str)
-                and isinstance(decision_id, str)
-            ):
+        tool_decision = _tool_continue_decision(decision)
+        if tool_decision is not None and decision is not None:
+            decision_id, identity, payload = tool_decision
+            if decision.get("status") == "rejected":
+                return _decision_cancel_response(resolved_session_id)
+            if decision.get("status") == "pending":
                 provider = cast(ScopedAgentProvider[AgentProtocol], request.app["agent_provider"])
                 scope = _agent_scope(request, resolved_session_id)
                 agent = await provider.get_existing_for_current_task(scope)
@@ -2274,7 +2325,21 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                         expected_status="pending",
                         next_decision=rejected,
                     )
-                    if updated:
+                    if not updated:
+                        # Lost the race: a concurrent cancel (or a
+                        # decision answer) transitioned first. The
+                        # same decision now rejected is this cancel's
+                        # idempotent result; anything else keeps 409.
+                        current = await hub.get_session_decision(resolved_session_id)
+                        current_tool = _tool_continue_decision(current)
+                        if (
+                            current is not None
+                            and current.get("status") == "rejected"
+                            and current_tool is not None
+                            and current_tool[0] == decision_id
+                        ):
+                            return _decision_cancel_response(resolved_session_id)
+                    else:
                         if agent is not None:
                             await asyncio.to_thread(agent.cancel_chat_approval, identity)
                             if payload.get("execution_mode") == "auto":
@@ -2288,23 +2353,7 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
                                 await _drain_auto_progress(
                                     hub=hub, session_id=resolved_session_id, agent=agent
                                 )
-                        response = json_response(
-                            {
-                                "session_id": resolved_session_id,
-                                "stream_id": None,
-                                "cancelled": True,
-                                # No generation ran, so no host STOP was
-                                # attempted. The workflow fact is left
-                                # untouched: a previous attempted
-                                # settlement stays authoritative.
-                                "run_stop": {
-                                    **not_attempted(None, REASON_NO_BOUND_RUN).to_payload(),
-                                    "stream_id": None,
-                                },
-                            }
-                        )
-                        response.headers[UI_SESSION_HEADER] = resolved_session_id
-                        return response
+                        return _decision_cancel_response(resolved_session_id)
     if result is None:
         return error_response(
             status=409,
