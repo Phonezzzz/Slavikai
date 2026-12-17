@@ -114,7 +114,15 @@ principal-scoped (envelope principal, все его run'ы; run-скоуп — �
 principal и без маркера — типизированный отказ `principal_required`; attribution не является
 аутентификацией (ADR-0013 §4). Отклонение от формулировки acceptance пакета: недоверенный
 контекст получает записи своего principal (все run'ы), а не только одной пары (principal, run).
-Осталось: server-side adoption потребителя `host.diag.*` (потребителя пока нет), разделение GUI
+Server-side adoption закрыт в объёме diagnostics-сводки: verified-owner
+`GET /ui/api/diagnostics` читает principal-scoped `host.diag.process_list`
+(envelope principal — вызывающий owner, без `scope="all"` и без run_id) и публикует
+только счётчики (`host_bridge.host_processes`: total, truncated, per-state counts
+закрытого набора состояний демона; malformed/transport/effects-disabled — unknown
+с null-счётчиками, нет socket — not_configured; pid/process_id/run_id/cmdline/пути
+и principal id наружу не выходят; member/Bearer/local bypass/unauth получают прежние
+отказы без вызова bridge). Остальные `host.diag.*` (service_status/disk/host)
+потребителя не имеют. Осталось: разделение GUI
 (определения в каноне нет — границы доступа определяет Owner), OS-level FS isolation самого демона
 (Landlock/seccomp сейчас только на дочерних процессах), подтверждённый STOP на реальном target
 (live). Полная E2E-приёмка Desktop-target — после T10. Offline-проверки по Q4 допустимы

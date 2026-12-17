@@ -23,6 +23,13 @@ from server.http.common.desktop_health import (
 from server.http.common.desktop_health import (
     effects_disabled as desktop_effects_disabled,
 )
+from server.http.common.host_processes import HostProcessesReader
+from server.http.common.host_processes import (
+    effects_disabled as host_processes_effects_disabled,
+)
+from server.http.common.host_processes import (
+    not_configured as host_processes_not_configured,
+)
 from server.http.common.request_identity import RequestIdentity
 from server.http.common.responses import json_response
 from server.metrics import increment_metric, metrics_snapshot
@@ -166,6 +173,28 @@ async def _desktop_bridge_health(
     return outcome.to_payload()
 
 
+async def _host_processes(request: web.Request, identity: RequestIdentity) -> dict[str, JSONValue]:
+    """Principal-scoped host-process summary for diagnostics.
+
+    The server-side consumer of ``host.diag.process_list`` (E03-T11
+    residual): the envelope principal is the calling verified owner,
+    ``scope="all"`` is never sent and no run_id is given, so the
+    daemon answers exactly the caller's records. Only counters leave
+    the process (total, truncated flag, per-state counts); an
+    unreadable answer is ``unknown`` with null counters, never 0.
+    Observability only: no status, check or decision reads it.
+    """
+    if request.app.get("effects_disabled"):
+        # The bridge is not called in the verification boot; the
+        # summary is unknown, never reported as empty.
+        return host_processes_effects_disabled().to_payload()
+    reader = request.app.get("host_processes_reader")
+    if not isinstance(reader, HostProcessesReader):
+        return host_processes_not_configured().to_payload()
+    outcome = await reader.read(principal_id=identity.principal_id)
+    return outcome.to_payload()
+
+
 async def handle_health(request: web.Request) -> web.Response:
     """Liveness plus honest readiness in one unauthenticated surface.
 
@@ -271,7 +300,10 @@ async def handle_ui_diagnostics(request: web.Request) -> web.Response:
             # Observability only: this field never changes status or
             # checks. It is read at request time, like the probe, and
             # an unreadable counter is unknown with a null value.
-            "host_bridge": {"desktop": await _desktop_bridge_health(request, identity)},
+            "host_bridge": {
+                "desktop": await _desktop_bridge_health(request, identity),
+                "host_processes": await _host_processes(request, identity),
+            },
             "auth": {"role": identity.role, "method": identity.auth_method},
         }
     )
