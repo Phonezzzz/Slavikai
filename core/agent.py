@@ -951,7 +951,9 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
         self.desktop_gui_tool.close()
 
     def close(self) -> None:
-        self._reset_approval_state()
+        # Closing is not a rejection: clear in-process approval state without
+        # revoking the durable grant, so a restarted process can still resume.
+        self._reset_approval_state(revoke_grant=False)
         self.desktop_runtime.close()
         self.memory.close()
         self.vectors.close()

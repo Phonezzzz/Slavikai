@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -85,6 +86,8 @@ from server.principal_storage import principal_storage_paths
 from server.ui_hub import workflow_identity_fields
 from shared.models import JSONValue, ToolRequest, ToolResult
 from tools.workspace_tools import set_workspace_root as set_runtime_workspace_root
+
+_log = logging.getLogger(__name__)
 
 
 class _AgentCallGateway:
@@ -1696,7 +1699,33 @@ async def _complete_ui_decision(
                 if agent is not None:
                     async with _agent_lock_for_request(request, session_id):
                         await asyncio.to_thread(agent.cancel_chat_approval, identity)
+                        # A rejection ends the pending operation, so the grant
+                        # that would authorize it is revoked on the run's own
+                        # store: a later resume cannot spend it. Nothing else
+                        # is changed here; the cancel path writes the same fact.
+                        durable_run_id = resume_payload.get("durable_run_id")
+                        revoker = getattr(agent, "revoke_pause_grant_if_pending", None)
+                        if (
+                            isinstance(durable_run_id, str)
+                            and durable_run_id.strip()
+                            and callable(revoker)
+                        ):
+                            try:
+                                await asyncio.to_thread(
+                                    revoker,
+                                    durable_run_id.strip(),
+                                    store=request.app.get("task_run_store"),
+                                )
+                            except Exception:  # noqa: BLE001 - the decision stands
+                                _log.warning(
+                                    "grant revoke failed after reject %s",
+                                    durable_run_id,
+                                    exc_info=True,
+                                )
                         if resume_payload.get("execution_mode") == "auto":
+                            # Record the rejection as the approval fact before
+                            # the run is cancelled, so the durable pause shows
+                            # "rejected" and the grant is revoked with it.
                             auto_state = _normalize_auto_state(
                                 getattr(agent, "last_auto_state", None)
                             )
@@ -1732,7 +1761,13 @@ async def _complete_ui_decision(
                         )
                         cancel_method = getattr(agent, "cancel_auto_run", None)
                         if callable(cancel_method):
-                            cancelled = cancel_method(run_id, reason="rejected_by_user")
+                            fact_getter = getattr(agent, "rejected_approval_fact", None)
+                            rejected_fact = fact_getter(run_id) if callable(fact_getter) else None
+                            cancelled = cancel_method(
+                                run_id,
+                                reason="rejected_by_user",
+                                reject_fact=rejected_fact,
+                            )
                             cancelled_state = _normalize_auto_state(cancelled)
                             if cancelled_state is not None:
                                 await hub.set_session_workflow(

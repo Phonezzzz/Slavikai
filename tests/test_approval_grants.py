@@ -507,3 +507,196 @@ def test_a_live_resume_refuses_an_invalid_grant_without_an_effect(
         preset.resume(agent.last_auto_state["run_id"])
     assert (_version(store, scope, run_id), _records(store)) == before
     assert executed == []
+
+
+# --- A non-integer stored continuation version is corrupt state, never an int ---
+
+
+def _insert_corrupt_continuation_version(store: TaskRunStore, run_id: str, value: object) -> None:
+    """Store the latest continuation row with a non-integer version column."""
+    with sqlite3.connect(store.path) as conn, conn:
+        row = conn.execute(
+            "SELECT schema_version, payload, payload_sha256, created_at "
+            "FROM run_state_records WHERE task_run_id = ? AND kind = 'continuation' "
+            "ORDER BY version DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        assert row is not None
+        if isinstance(value, str):
+            # INTEGER affinity would turn TEXT '1' into an integer; rebuild the
+            # table without affinity so the corrupt text stays as it is stored.
+            rows = conn.execute("SELECT * FROM run_state_records").fetchall()
+            conn.execute("DROP TABLE run_state_records")
+            conn.execute(
+                "CREATE TABLE run_state_records ("
+                "task_run_id TEXT NOT NULL, kind TEXT NOT NULL, version NOT NULL, "
+                "schema_version INTEGER NOT NULL, payload TEXT NOT NULL, "
+                "payload_sha256 TEXT NOT NULL, created_at TEXT NOT NULL, "
+                "PRIMARY KEY (task_run_id, kind, version))"
+            )
+            conn.executemany("INSERT INTO run_state_records VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+        conn.execute(
+            "INSERT INTO run_state_records "
+            "(task_run_id, kind, version, schema_version, payload, payload_sha256, created_at) "
+            "VALUES (?, 'continuation', ?, ?, ?, ?, ?)",
+            (run_id, value, row[0], row[1], row[2], row[3]),
+        )
+
+
+def _raw_state(store: TaskRunStore, run_id: str) -> tuple[object, ...]:
+    with sqlite3.connect(store.path) as conn:
+        records = conn.execute(
+            "SELECT task_run_id, kind, version, schema_version, payload, "
+            "payload_sha256, created_at "
+            "FROM run_state_records WHERE task_run_id = ? ORDER BY kind, version",
+            (run_id,),
+        ).fetchall()
+        transitions = conn.execute(
+            "SELECT * FROM run_transitions WHERE task_run_id = ? ORDER BY version",
+            (run_id,),
+        ).fetchall()
+        run = conn.execute(
+            "SELECT state, version, terminal_at FROM task_runs WHERE task_run_id = ?",
+            (run_id,),
+        ).fetchone()
+    return (records, transitions, run)
+
+
+@pytest.mark.parametrize("value", [1.9, "1"])
+def test_a_non_integer_continuation_version_refuses_a_claim_without_an_effect(
+    tmp_path: Path, value: object
+) -> None:
+    _agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None
+    expectation = _grant_expectation(state, binding.run.attempt_id)
+    version = state.continuation_version
+    # The corrupt row becomes the current continuation row: the claim must
+    # refuse on its stored type before any comparison or write.
+    _insert_corrupt_continuation_version(store, run_id, value)
+    before = _raw_state(store, run_id)
+
+    with pytest.raises(RunStateCorruptError, match="continuation.version"):
+        store.claim_pause(
+            scope,
+            run_id,
+            expected_version=version,
+            continuation=replace(state.continuation, claimed=True, paused_call=None),
+            approval=expectation,
+            grant_id=grant.grant_id,
+        )
+
+    assert executed == []
+    # State, version and history are untouched, and the grant was not consumed.
+    assert _raw_state(store, run_id) == before
+    still = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert still is not None and still.consumed_at is None and still.revoked_at is None
+
+
+@pytest.mark.parametrize("value", [1.9, "1"])
+def test_a_non_integer_continuation_version_refuses_a_new_pause(
+    tmp_path: Path, value: object
+) -> None:
+    _agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.approvals
+    _insert_corrupt_continuation_version(store, run_id, value)
+    before = _raw_state(store, run_id)
+
+    with pytest.raises(RunStateCorruptError, match="continuation.version"):
+        store.record_pause_with_grant(
+            scope,
+            run_id,
+            continuation=replace(state.continuation, started_at="2026-12-17T01:00:00+00:00"),
+            approval=state.approvals[-1],
+        )
+
+    assert executed == []
+    # Nothing was appended: the write refused before it inserted anything.
+    assert _raw_state(store, run_id) == before
+
+
+def test_a_valid_next_version_is_still_written(tmp_path: Path) -> None:
+    """The strict check must not reject a correct integer record."""
+    _agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    next_version = _version(store, scope, run_id) + 1
+
+    written = store.record_pause_with_grant(
+        scope,
+        run_id,
+        continuation=replace(state.continuation, started_at="2026-12-17T02:00:00+00:00"),
+        approval=state.approvals[-1],
+    )
+
+    assert written == next_version
+    assert _version(store, scope, run_id) == next_version
+    assert executed == []
+
+
+def test_a_valid_pause_writes_the_pause_and_approval(tmp_path: Path) -> None:
+    _agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.approvals
+    before_count = _records(store)
+
+    written = store.record_pause_with_grant(
+        scope,
+        run_id,
+        continuation=replace(state.continuation, started_at="2026-12-17T03:00:00+00:00"),
+        approval=state.approvals[-1],
+    )
+
+    assert written == _version(store, scope, run_id)
+    # One continuation row and one approval entry, in the same transaction.
+    assert _records(store) == before_count + 2
+    after = store.run_state(scope, run_id)
+    assert after.continuation is not None
+    assert after.continuation.started_at == "2026-12-17T03:00:00+00:00"
+    assert after.approvals and after.approvals[-1].decision == "pending"
+    assert executed == []
+
+
+def test_cancel_revokes_the_grant_and_records_the_approval_rejected(tmp_path: Path) -> None:
+    """AutoPresetRunner.cancel is a rejection: revoke the grant, record the fact."""
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    auto_run_id = agent.last_auto_state["run_id"]
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.approvals
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
+    fact = replace(
+        state.approvals[-1],
+        decision="rejected",
+        recorded_at="2026-12-17T04:00:00+00:00",
+    )
+
+    cancelled = preset.cancel(auto_run_id, reason="rejected_by_user", reject_fact=fact)
+
+    assert cancelled is not None and cancelled["status"] == "cancelled"
+    after = store.run_state(scope, run_id)
+    assert after.continuation is not None
+    assert after.approvals and after.approvals[-1].decision == "rejected"
+    revoked = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert revoked is not None and revoked.revoked_at is not None
+    assert revoked.consumed_at is None
+    assert executed == []
+    # The revoked grant cannot authorize a resume claim.
+    with pytest.raises(ApprovalGrantRefusedError) as exc:
+        store.claim_pause(
+            scope,
+            run_id,
+            expected_version=after.continuation_version,
+            continuation=replace(after.continuation, claimed=True, paused_call=None),
+            approval=_grant_expectation(after, binding.run.attempt_id),
+        )
+    assert exc.value.code == "approval_grant_revoked"
+    assert executed == []

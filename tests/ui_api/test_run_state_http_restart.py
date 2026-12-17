@@ -1083,3 +1083,56 @@ def test_a_corrupt_durable_grant_is_a_typed_refusal_not_an_http_500(
     import asyncio
 
     asyncio.run(run())
+
+
+def test_the_decision_reject_revokes_the_grant_and_marks_the_approval_rejected(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    """A UI reject revokes the one-time grant and records the rejection fact."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+    agent = _agent_with_counter(tmp_path, _ApprovalBrain(), executed)
+
+    async def run() -> None:
+        client = await _create_client(agent)  # type: ignore[arg-type]
+        provider: ScopedAgentProvider[object] = ScopedAgentProvider(
+            factory=lambda _scope, _config: agent
+        )
+        client.app["agent_provider"] = provider
+        store = TaskRunStore(tmp_path / "runs.db")
+        client.app["task_run_store"] = store
+        session = (await (await client.get("/ui/api/status")).json())["session_id"]
+        await _select_local_model(client, session)
+        hub = client.app["ui_hub"]
+        await hub.set_session_workflow(session, mode="auto")
+        sent = await client.post(
+            "/ui/api/chat/send",
+            headers={"X-Slavik-Session": session, "Idempotency-Key": "reject-grant"},
+            json={"content": "hi"},
+        )
+        assert sent.status == 200
+        decision = await hub.get_session_decision(session)
+        assert decision is not None
+        run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
+        scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+        state = store.run_state(scope, run_id)
+        assert state.continuation is not None
+        grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+        assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
+
+        rejected = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "reject"},
+        )
+        payload = await rejected.json()
+        assert rejected.status == 200, payload
+
+        after = store.run_state(scope, run_id)
+        assert after.approvals and after.approvals[-1].decision == "rejected"
+        revoked = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+        assert revoked is not None and revoked.revoked_at is not None
+        assert revoked.consumed_at is None
+        assert executed == []
+
+    asyncio.run(run())
