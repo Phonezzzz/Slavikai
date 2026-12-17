@@ -63,7 +63,7 @@ async def workspace_root_for_session(
                 pass  # Foreign sandbox root: fall through to own root.
             else:
                 return candidate
-    if own_root != fallback_root:
+    if own_root != fallback_root and not hub.read_only:
         try:
             own_root.mkdir(parents=True, exist_ok=True)
         except OSError:

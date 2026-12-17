@@ -644,7 +644,11 @@ diagnostics/metrics остаются verified-owner. Startup в режиме н�
 False)`, Execution-семантика переходов не меняется), UI hub read-only
 (нет principal migration, session-end recovery rewrite, folder
 reconcile, prune, авто-создания сессии read-поверхностями и
-decision-expiry задач; persist из read-пути — fail-closed), workspace
+decision-expiry задач; persist из read-пути — fail-closed; read-пути
+не пишут и соседними механизмами: desktop approvals legacy-mapping
+не переписывает файл, истёкший pending decision не переводится в
+expired при чтении, member workspace root не создаётся резолвером),
+workspace
 qualification/staging pool и bridge-клиенты (STOP/desktop health) не
 запускаются, ChatGPT-plan не конструируется, destructive UI-storage
 reset игнорируется. `/healthz` и diagnostics показывают стабильный

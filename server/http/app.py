@@ -321,7 +321,10 @@ def create_app(
     resolved_desktop_policy_store = desktop_policy_store or DesktopPolicyStore(
         api.PROJECT_ROOT / ".run" / "desktop_approvals.json",
         legacy_subject_principal_id=owner_principal_id,
+        read_only=resolved_effects_disabled,
     )
+    if resolved_effects_disabled:
+        resolved_desktop_policy_store.read_only = True
     app["desktop_policy_store"] = resolved_desktop_policy_store
     computer_config = resolve_computer_backend_config()
     workspace_pool: ManagedWorkspacePool | None = None

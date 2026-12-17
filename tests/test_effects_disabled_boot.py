@@ -509,3 +509,146 @@ def test_task_run_server_can_skip_recovery_marking(tmp_path: Path) -> None:
         current = restarted.get(scope, pending.task_run_id)
         assert current.state == RunState.RECOVERY_REQUIRED
         assert current.version == pending.version + 1
+
+
+def test_desktop_approvals_read_does_not_migrate_restored_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2: list_rules persisted the legacy-subject mapping.
+
+    The allowed GET must map in memory only in the verification
+    boot; the restored approvals file stays byte-identical. Normal
+    mode keeps the migrating behaviour.
+    """
+    import json
+
+    from core.desktop_policy import DesktopApprovalRule, DesktopApprovalScope
+
+    legacy_rule = DesktopApprovalRule.create(
+        effect="deny",
+        scope=DesktopApprovalScope(tool="desktop_shell", action="run"),
+        source="persistent",
+    ).to_dict()
+    assert legacy_rule["subject_principal_id"] == "legacy"
+
+    async def run(effects_disabled: bool, directory: Path) -> bytes:
+        directory.mkdir(parents=True)
+        approvals_path = directory / "desktop_approvals.json"
+        approvals_path.write_text(json.dumps([legacy_rule]), encoding="utf-8")
+        before = approvals_path.read_bytes()
+        app = _make_app(directory, monkeypatch, effects_disabled=effects_disabled)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            response = await client.get("/ui/api/desktop/approvals", headers=_cookie_headers())
+            assert response.status == 200
+            payload = await response.json()
+            assert len(payload["rules"]) == 1
+        finally:
+            await client.close()
+        after = approvals_path.read_bytes()
+        if effects_disabled:
+            assert after == before
+        return after
+
+    asyncio.run(run(True, tmp_path / "disabled"))
+    migrated = asyncio.run(run(False, tmp_path / "enabled"))
+    assert b'"legacy"' not in migrated
+
+
+def test_session_get_does_not_expire_restored_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2: session GET transitioned a pending decision whose
+    deadline passed -- 500 from the read-only persist guard plus an
+    in-memory rewrite. The restored decision is served as persisted.
+    """
+    owner_principal = _principal_id_from_token(TEST_API_TOKEN)
+    storage = InMemoryUISessionStorage()
+    storage.save_session(
+        PersistedSession(
+            session_id=SEEDED_SESSION_ID,
+            created_at="2026-12-16T10:00:00+00:00",
+            updated_at="2026-12-16T10:05:00+00:00",
+            status="idle",
+            decision={
+                "id": "decision-pending-1",
+                "decision_type": "tool_approval",
+                "status": "pending",
+                "blocking": True,
+                "expires_at": "2026-12-16T10:06:00+00:00",
+            },
+            messages=[],
+            principal_id=owner_principal,
+        )
+    )
+
+    async def run() -> None:
+        app = _make_app(tmp_path, monkeypatch, effects_disabled=True, storage=storage)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            for _ in range(2):
+                response = await client.get(
+                    f"/ui/api/sessions/{SEEDED_SESSION_ID}",
+                    headers=_cookie_headers(),
+                )
+                assert response.status == 200
+                session = (await response.json())["session"]
+                assert session["decision"]["status"] == "pending"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    persisted = storage.load_sessions()[0]
+    assert persisted.decision is not None
+    assert persisted.decision["status"] == "pending"
+
+
+def test_workspace_root_resolution_does_not_create_member_root(
+    tmp_path: Path,
+) -> None:
+    """Codex P2: read paths created the member fallback workspace.
+
+    The shared resolver must not mkdir in the read-only hub mode;
+    normal mode keeps creating the principal root.
+    """
+    from server.http.common.workspace_paths import workspace_root_for_session
+
+    fallback = tmp_path / "sandbox" / "project"
+    fallback.mkdir(parents=True)
+
+    def hub_with_member_session(*, read_only: bool) -> UIHub:
+        storage = InMemoryUISessionStorage()
+        storage.save_session(
+            PersistedSession(
+                session_id="member-session",
+                created_at="2026-12-16T10:00:00+00:00",
+                updated_at="2026-12-16T10:05:00+00:00",
+                status="idle",
+                decision=None,
+                messages=[],
+                principal_id="member-1",
+            )
+        )
+        return UIHub(storage=storage, legacy_principal_id="owner-1", read_only=read_only)
+
+    root = asyncio.run(
+        workspace_root_for_session(
+            hub=hub_with_member_session(read_only=True),
+            session_id="member-session",
+            fallback_root=fallback,
+        )
+    )
+    assert root != fallback
+    assert not root.exists()
+
+    created = asyncio.run(
+        workspace_root_for_session(
+            hub=hub_with_member_session(read_only=False),
+            session_id="member-session",
+            fallback_root=fallback,
+        )
+    )
+    assert created == root
+    assert created.is_dir()

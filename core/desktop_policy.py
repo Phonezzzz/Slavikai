@@ -387,12 +387,25 @@ class DesktopPolicyStore:
         path: Path | None = None,
         *,
         legacy_subject_principal_id: str = "legacy",
+        read_only: bool = False,
     ) -> None:
         self.path = (path or DEFAULT_DESKTOP_POLICY_PATH).expanduser().resolve()
         normalized_subject = legacy_subject_principal_id.strip()
         self._legacy_subject_principal_id = normalized_subject or "legacy"
+        # E08 effects-disabled verification boot: reads map legacy
+        # subjects in memory only and never rewrite the restored
+        # approvals file; writes fail closed.
+        self._read_only = read_only
         self._lock = threading.Lock()
         self._load_errors: list[str] = []
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    @read_only.setter
+    def read_only(self, value: bool) -> None:
+        self._read_only = value
 
     def list_rules(
         self,
@@ -400,7 +413,7 @@ class DesktopPolicyStore:
         subject_principal_id: str | None = None,
     ) -> list[DesktopApprovalRule]:
         with self._lock:
-            rules = self._load_locked()
+            rules = self._load_locked(persist_legacy_mapping=not self._read_only)
             if subject_principal_id is None:
                 return rules
             normalized_subject = subject_principal_id.strip()
@@ -539,6 +552,8 @@ class DesktopPolicyStore:
         return rules
 
     def _write_locked(self, rules: list[DesktopApprovalRule]) -> None:
+        if self._read_only:
+            raise RuntimeError("Desktop approval store is read-only (effects disabled)")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
         payload = [rule.to_dict() for rule in rules]

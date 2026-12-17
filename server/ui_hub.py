@@ -778,6 +778,11 @@ class UIHub:
         self._reconcile_session_folders()
 
     @property
+    def read_only(self) -> bool:
+        """Effects-disabled verification boot: restored state as-is."""
+        return self._read_only
+
+    @property
     def legacy_principal_id(self) -> str:
         """Owner principal id sessions are normalized against."""
         return self._legacy_principal_id
@@ -3235,6 +3240,11 @@ class UIHub:
             if state is None:
                 return False, None
             current = dict(state.decision_packet) if state.decision_packet is not None else {}
+            if self._read_only:
+                # A read surface (session GET expiry) must not expire
+                # or otherwise rewrite a restored decision, in memory
+                # or in storage; the next normal boot transitions it.
+                return False, current
             current_id_raw = current.get("id")
             current_status_raw = current.get("status")
             current_id = current_id_raw if isinstance(current_id_raw, str) else None
