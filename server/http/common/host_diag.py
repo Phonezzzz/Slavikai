@@ -113,7 +113,7 @@ _MAX_INT = 2**63 - 1
 
 def _is_int(value: object) -> TypeGuard[int]:
     """A real, bounded integer; ``type(...) is int`` keeps bool out."""
-    return type(value) is int and -_MAX_INT <= value <= _MAX_INT
+    return type(value) is int and -_MAX_INT - 1 <= value <= _MAX_INT
 
 
 def _is_nonnegative_number(value: object) -> TypeGuard[int | float]:

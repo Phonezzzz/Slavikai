@@ -482,6 +482,14 @@ def test_huge_numbers_are_malformed_not_a_crash() -> None:
     )
 
 
+def test_is_int_covers_full_signed_64_bit_range() -> None:
+    assert host_diag._is_int(-(2**63))
+    assert host_diag._is_int(2**63 - 1)
+    assert not host_diag._is_int(-(2**63) - 1)
+    assert not host_diag._is_int(2**63)
+    assert not host_diag._is_int(True)
+
+
 def test_host_missing_fields_are_malformed_not_degraded() -> None:
     # Degradation is an explicit null from the daemon; a missing key
     # is a shape the daemon never sends.
