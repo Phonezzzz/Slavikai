@@ -143,14 +143,20 @@ def _hardcoded_code_classes(trees: dict[Path, ast.Module]) -> set[str]:
             if not isinstance(node, ast.ClassDef):
                 continue
             for sub in ast.walk(node):
-                if (
+                if not (
                     isinstance(sub, ast.Call)
                     and isinstance(sub.func, ast.Attribute)
                     and sub.func.attr == "__init__"
-                    and sub.args
-                    and isinstance(sub.args[0], ast.Constant)
-                    and isinstance(sub.args[0].value, str)
-                    and _SNAKE.fullmatch(sub.args[0].value)
+                ):
+                    continue
+                candidates = list(sub.args[:1]) + [
+                    keyword.value for keyword in sub.keywords if keyword.arg == "code"
+                ]
+                if any(
+                    isinstance(candidate, ast.Constant)
+                    and isinstance(candidate.value, str)
+                    and _SNAKE.fullmatch(candidate.value)
+                    for candidate in candidates
                 ):
                     names.add(node.name)
     return names
