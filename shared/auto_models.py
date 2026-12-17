@@ -213,6 +213,8 @@ def _normalize_model_usage_metrics(value: object) -> dict[str, JSONValue] | None
         sums.append(count)
     if reported == 0 and any(sums):
         return None
+    if sums[2] < sums[0] + sums[1]:
+        return None
     if "total_tokens" not in usage:
         return None
     total = usage.get("total_tokens")

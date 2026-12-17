@@ -153,6 +153,26 @@ class LLMUsage:
     cache_write_tokens: int | None = None
     cache_accounting: CacheAccounting | None = None
 
+    def __post_init__(self) -> None:
+        for value in (self.prompt_tokens, self.completion_tokens, self.total_tokens):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError("usage counters must be non-negative int")
+        for cache_value in (self.cache_read_tokens, self.cache_write_tokens):
+            if cache_value is not None and (
+                isinstance(cache_value, bool) or not isinstance(cache_value, int) or cache_value < 0
+            ):
+                raise ValueError("usage counters must be non-negative int")
+        if self.total_tokens < self.prompt_tokens + self.completion_tokens:
+            raise ValueError("total_tokens must cover prompt+completion")
+        if self.cache_accounting not in (None, "subset_of_prompt"):
+            raise ValueError("unknown cache_accounting")
+        if (
+            self.cache_accounting == "subset_of_prompt"
+            and self.cache_read_tokens is not None
+            and self.cache_read_tokens > self.prompt_tokens
+        ):
+            raise ValueError("cache_read exceeds prompt")
+
 
 @dataclass(frozen=True)
 class WebSearchEvidence:

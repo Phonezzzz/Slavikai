@@ -463,6 +463,8 @@ class RunContinuationState:
                 type(item) is not int or item < 0 for item in self.model_usage
             ):
                 raise RunStateCorruptError("continuation.model_usage: ожидались 6 неотрицательных")
+            if self.model_usage[5] < self.model_usage[3] + self.model_usage[4]:
+                raise RunStateCorruptError("continuation.model_usage: total < prompt+completion")
         if type(self.prior_effects) is not bool:
             raise RunStateCorruptError("continuation.prior_effects: ожидалось bool")
         if type(self.tool_calls_used) is not int or self.tool_calls_used < 0:

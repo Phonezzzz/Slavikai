@@ -273,3 +273,14 @@ def test_cache_unknown_when_hit_plus_miss_differs_from_prompt() -> None:
         }
     )
     assert usage is not None and usage.cache_read_tokens is None
+
+
+def test_llm_usage_invariants() -> None:
+    import pytest
+
+    from llm.types import LLMUsage
+
+    with pytest.raises(ValueError):
+        LLMUsage(-1, 0, 0)
+    with pytest.raises(ValueError):
+        LLMUsage(10, 5, 12)
