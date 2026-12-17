@@ -243,6 +243,12 @@ class CanonicalAtomStore:
     ) -> list[CanonicalAtom]:
         if limit <= 0:
             raise ValueError("limit должен быть > 0")
+        if statuses is not None and not statuses:
+            return []
+        if claim_types is not None and not claim_types:
+            return []
+        if stable_key_prefix is not None and not stable_key_prefix.strip():
+            return []
         query = (
             "SELECT * FROM canonical_atom WHERE 1=1 "
             "{status_clause} {type_clause} {stable_key_clause} "

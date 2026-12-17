@@ -375,3 +375,10 @@ def test_many_values_one_source_presented_as_one_source(tmp_path: Path) -> None:
     assert store.source_counts_for_atoms(["preference:response_length"]) == {
         "preference:response_length": (1, 2)
     }
+
+
+def test_list_atoms_empty_filter_matches_nothing(tmp_path) -> None:
+    store = CanonicalAtomStore(tmp_path / "c.db")
+    CanonicalAggregator(store).upsert_claim(_claim())
+    assert store.list_atoms(statuses=set()) == []
+    assert store.list_atoms(stable_key_prefix=" ") == []
