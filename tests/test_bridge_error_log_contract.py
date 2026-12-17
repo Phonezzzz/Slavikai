@@ -213,3 +213,63 @@ def test_log_event_rejects_invalid_field_values() -> None:
             "x",
             run_id="owner@example.com",
         )
+
+
+@pytest.mark.parametrize(
+    "raw_code",
+    ["totally_new_code", "principal_required\n", "totally_new_code\n"],
+)
+def test_client_maps_unregistered_wire_error_code_to_bridge_error(
+    tmp_path: Path, raw_code: str
+) -> None:
+    # DOT P2 #455: shape alone is not registration. A formally valid
+    # snake_case string the protocol never registered -- and a
+    # registered code with a trailing newline, which ``$`` used to
+    # let through -- must collapse at the wire boundary.
+    socket_path = tmp_path / "fake.sock"
+    thread = _serve_once(socket_path, _error_frame(raw_code))
+    with pytest.raises(BridgeClientError) as excinfo:
+        client.call(socket_path, "bridge.ping", request_id="req-1")
+    assert excinfo.value.code == "bridge_error"
+    thread.join(timeout=2.0)
+
+
+def test_run_stop_unregistered_code_is_unknown_not_refused(caplog) -> None:
+    # An unregistered STOP error proves nothing about whether the
+    # tree was stopped: unknown outcome, never a confirmed refusal.
+    caller = RunStopCaller(
+        _ErrorBridge(BridgeClientError("totally_new_code", SECRET_MESSAGE))  # type: ignore[arg-type]
+    )
+    with caplog.at_level(logging.WARNING, logger="SlavikAI.HttpAPI"):
+        outcome = asyncio.run(caller.stop(principal_id="owner", run_id="run-1"))
+    assert outcome.error == "bridge_error"
+    assert outcome.reason == "unknown_outcome"
+    assert outcome.settled is False
+    assert outcome.unconfirmed is True
+    events = [r for r in _formatted_records(caplog) if r["event"] != "legacy"]
+    assert events and events[-1]["reason_code"] == "bridge_error"
+
+
+def test_host_processes_unregistered_code_collapses_in_payload_and_log(caplog) -> None:
+    reader = HostProcessesReader(
+        _ErrorBridge(BridgeClientError("totally_new_code", SECRET_MESSAGE))  # type: ignore[arg-type]
+    )
+    with caplog.at_level(logging.WARNING, logger="SlavikAI.HttpAPI"):
+        outcome = asyncio.run(reader.read(principal_id="owner"))
+    payload = outcome.to_payload()
+    assert payload["state"] == "unknown"
+    assert payload["error"] == "bridge_error"
+    events = [r for r in _formatted_records(caplog) if r["event"] != "legacy"]
+    assert events and events[-1]["reason_code"] == "bridge_error"
+
+
+def test_log_event_rejects_trailing_newline_reason_code() -> None:
+    logger = logging.getLogger("test.bridge_error_log_contract")
+    with pytest.raises(ValueError, match="reason_code"):
+        log_event(
+            logger,
+            logging.WARNING,
+            "auth.access_denied",
+            "x",
+            reason_code="bridge_error\n",
+        )

@@ -1,0 +1,187 @@
+"""DOT P2 #455: the bridge error-code registry is closed and complete.
+
+``stable_bridge_error_code`` used to check only the shape of the
+wire string (bounded snake_case), so an unregistered code -- and,
+via ``$``, a code with a trailing newline -- travelled into
+diagnostics/run_stop payloads, the effect journal and the log. Now
+only codes registered in ``REGISTERED_BRIDGE_ERROR_CODES`` pass the
+client boundary as themselves; everything else collapses to
+``bridge_error``, which every consumer must treat as unknown
+outcome, never as a confirmed refusal.
+
+The AST guard below scans every raise site in ``host_bridge/`` so a
+new daemon/broker/client code cannot ship unregistered (it would
+silently collapse to ``bridge_error`` in production), and no stale
+registry entry can linger after its raise site is removed. Dynamic
+sites (``exc.code`` re-raises in daemon/diag/process) only propagate
+codes already raised at a scanned site.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+
+import pytest
+
+from core.bridge_effect_recorder import (
+    DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES,
+    OUTCOME_NO_EFFECT,
+    OUTCOME_UNKNOWN,
+    REASON_UNCLASSIFIED,
+    BridgeEffectRecorder,
+)
+from host_bridge.client import ERROR_BRIDGE_ERROR, stable_bridge_error_code
+from host_bridge.protocol import REGISTERED_BRIDGE_ERROR_CODES
+from server.http.common.run_stop import _UNKNOWN_OUTCOME_CODES
+
+_HOST_BRIDGE = Path(__file__).resolve().parent.parent / "host_bridge"
+_SNAKE = re.compile(r"[a-z][a-z0-9_]*")
+_ERROR_CLASSES = frozenset(
+    {
+        "BridgeProtocolError",
+        "MalformedRequestError",
+        "UnsupportedVersionError",
+        "InvalidRequestIdError",
+        "UnknownFieldError",
+        "UnknownCapabilityError",
+        "FrameTooLargeError",
+        "RequestTimeoutError",
+        "ProcessError",
+        "FsError",
+        "DiagError",
+        "DesktopError",
+        "BrokerError",
+        "BridgeClientError",
+    }
+)
+
+
+def _module_string_constants(tree: ast.Module) -> dict[str, str]:
+    constants: dict[str, str] = {}
+    for node in tree.body:
+        value: ast.expr | None = None
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            value, targets = node.value, list(node.targets)
+        elif isinstance(node, ast.AnnAssign):
+            value, targets = node.value, [node.target]
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    constants[target.id] = value.value
+    return constants
+
+
+def _codes_from_expr(expr: ast.expr, constants: dict[str, str]) -> set[str]:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return {expr.value} if _SNAKE.fullmatch(expr.value) else set()
+    if isinstance(expr, ast.Name) and expr.id in constants:
+        value = constants[expr.id]
+        return {value} if _SNAKE.fullmatch(value) else set()
+    if isinstance(expr, ast.IfExp):
+        return _codes_from_expr(expr.body, constants) | _codes_from_expr(expr.orelse, constants)
+    return set()
+
+
+def _scanned_raise_site_codes() -> set[str]:
+    trees = {
+        path: ast.parse(path.read_text(encoding="utf-8"))
+        for path in sorted(_HOST_BRIDGE.glob("*.py"))
+    }
+    # Module-level string constants across the package (e.g.
+    # EFFECT_BUILD_FAILED in effect.py, imported by its raise sites).
+    constants: dict[str, str] = {}
+    for tree in trees.values():
+        constants.update(_module_string_constants(tree))
+    codes: set[str] = set()
+    for tree in trees.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else None
+                if name in _ERROR_CLASSES and node.args:
+                    codes |= _codes_from_expr(node.args[0], constants)
+            elif isinstance(node, ast.ClassDef) and node.name in _ERROR_CLASSES:
+                # Subclass defaults: super().__init__("<code>", ...).
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and sub.args:
+                        codes |= _codes_from_expr(sub.args[0], constants)
+            elif isinstance(node, ast.Assign):
+                # Local selection: code = "a" if cond else "b"
+                # (desktop route/portal-denied selection).
+                if any(
+                    isinstance(target, ast.Name) and target.id == "code" for target in node.targets
+                ):
+                    codes |= _codes_from_expr(node.value, constants)
+    return codes
+
+
+def test_every_raise_site_code_is_registered() -> None:
+    scanned = _scanned_raise_site_codes()
+    assert len(scanned) > 80, "AST scan found suspiciously few codes"
+    assert scanned <= REGISTERED_BRIDGE_ERROR_CODES, (
+        "unregistered bridge error codes at raise sites: "
+        f"{sorted(scanned - REGISTERED_BRIDGE_ERROR_CODES)}"
+    )
+
+
+def test_registry_has_no_stale_entries() -> None:
+    scanned = _scanned_raise_site_codes()
+    assert REGISTERED_BRIDGE_ERROR_CODES <= scanned, (
+        f"registered codes with no raise site: {sorted(REGISTERED_BRIDGE_ERROR_CODES - scanned)}"
+    )
+    assert ERROR_BRIDGE_ERROR not in REGISTERED_BRIDGE_ERROR_CODES
+
+
+@pytest.mark.parametrize("code", sorted(REGISTERED_BRIDGE_ERROR_CODES))
+def test_every_registered_code_passes_the_boundary(code: str) -> None:
+    assert stable_bridge_error_code(code) == code
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "totally_new_code",
+        "principal_required\n",
+        "bridge_error\n",
+        "Has Caps",
+        "",
+        None,
+        42,
+    ],
+)
+def test_unregistered_code_collapses_to_bridge_error(raw: object) -> None:
+    assert stable_bridge_error_code(raw) == ERROR_BRIDGE_ERROR
+
+
+def test_bridge_error_fallback_passes_as_itself() -> None:
+    assert stable_bridge_error_code(ERROR_BRIDGE_ERROR) == ERROR_BRIDGE_ERROR
+
+
+def test_consumer_branch_sets_only_name_registered_codes() -> None:
+    allowed = REGISTERED_BRIDGE_ERROR_CODES | {ERROR_BRIDGE_ERROR}
+    assert _UNKNOWN_OUTCOME_CODES <= allowed
+    assert ERROR_BRIDGE_ERROR in _UNKNOWN_OUTCOME_CODES
+    assert DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES <= allowed
+
+
+def test_journal_classifies_bridge_error_as_unknown_not_no_effect() -> None:
+    outcome, reason = BridgeEffectRecorder._classify_error(
+        ERROR_BRIDGE_ERROR,
+        "unregistered wire code",
+        capability="host.process.stop",
+        is_retry=False,
+    )
+    assert outcome == OUTCOME_UNKNOWN
+    assert reason == REASON_UNCLASSIFIED
+    # Contrast: a registered pre-mutation refusal still proves
+    # no_effect, so the collapse does not blur real refusals.
+    outcome, _ = BridgeEffectRecorder._classify_error(
+        "unknown_capability",
+        "no such capability",
+        capability="host.process.stop",
+        is_retry=False,
+    )
+    assert outcome == OUTCOME_NO_EFFECT

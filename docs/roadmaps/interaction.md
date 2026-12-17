@@ -549,9 +549,18 @@ startup-факты workspace/UI/env. Host read-поверхности
 allowlist-поля, `exc_type` вместо traceback, текст исключения (socket
 path, сообщение демона) не публикуется и не логируется. Код ошибки
 демона с провода валидируется на клиентской границе моста
-(`stable_bridge_error_code`): не bounded snake_case — `bridge_error`,
-поэтому diagnostics/target-state/run_stop payload, effect journal и
-лог несут только стабильный код, а не daemon-controlled текст.
+(`stable_bridge_error_code`) по закрытому реестру протокола
+(`REGISTERED_BRIDGE_ERROR_CODES` в `host_bridge/protocol.py`, все
+коды демона/broker/клиента; AST guard
+`tests/test_bridge_error_registry.py` ловит новый код без
+регистрации и stale-записи): незарегистрированный код — включая
+формально корректный snake_case и код с завершающим переводом
+строки — схлопывается в `bridge_error`, поэтому
+diagnostics/target-state/run_stop payload, effect journal и лог
+несут только зарегистрированный код, а не daemon-controlled текст.
+`bridge_error` — unknown outcome: незарегистрированный исход STOP
+не превращается в подтверждённый отказ ни в run_stop, ни в effect
+journal (unclassified — unknown, не no_effect).
 `log_event` валидирует значения полей на записи, не только имена:
 внешний plain formatter не получит путь/email/free-text через
 `extra=`. Остаток legacy закрыт классом по всему `server/`: все 45

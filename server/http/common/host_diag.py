@@ -228,7 +228,7 @@ def interpret_service_status(result: dict[str, object]) -> Payload:
         return malformed
     if not _is_int(protocol) or protocol < 1:
         return malformed
-    if not isinstance(bridge, str) or not _BRIDGE_VERSION_PATTERN.match(bridge):
+    if not isinstance(bridge, str) or not _BRIDGE_VERSION_PATTERN.fullmatch(bridge):
         return malformed
     process_available = result.get("process_available")
     if type(process_available) is not bool:
@@ -245,7 +245,7 @@ def interpret_service_status(result: dict[str, object]) -> Payload:
         restarts = raw_unit.get("restarts")
         if not isinstance(active_state, str) or active_state not in _ACTIVE_STATES:
             return malformed
-        if not isinstance(sub_state, str) or not _SUB_STATE_PATTERN.match(sub_state):
+        if not isinstance(sub_state, str) or not _SUB_STATE_PATTERN.fullmatch(sub_state):
             return malformed
         if not _is_int(restarts) or restarts < 0:
             return malformed

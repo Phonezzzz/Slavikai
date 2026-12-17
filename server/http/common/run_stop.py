@@ -34,7 +34,7 @@ from typing import cast
 
 from core.bridge_effect_recorder import OUTCOME_NO_EFFECT, OUTCOME_UNKNOWN
 from host_bridge.client import BridgeClientError
-from host_bridge.protocol import CAPABILITY_PROCESS_STOP
+from host_bridge.protocol import CAPABILITY_PROCESS_STOP, ERROR_BRIDGE_ERROR
 from server.bridge_client import BridgeClient
 from server.observability import correlation_fields, log_event
 from shared.models import JSONValue
@@ -67,8 +67,19 @@ ERROR_TRANSPORT = "transport"
 # not have stopped the tree, so the outcome is unknown, never settled.
 # ``internal_error`` is an unexpected dispatch exception, raised after
 # the handler may already have mutated state (host_bridge/daemon.py).
+# ``bridge_error`` is the client fallback for an unregistered wire
+# code (DOT P2 #455): it proves nothing about whether the STOP took
+# effect, so it must stay unknown, never a confirmed refusal -- the
+# same classification the effect journal applies (unclassified code
+# is unknown, never no_effect).
 _UNKNOWN_OUTCOME_CODES = frozenset(
-    {"request_timeout", "connection_closed", "malformed_response", "internal_error"}
+    {
+        "request_timeout",
+        "connection_closed",
+        "malformed_response",
+        "internal_error",
+        ERROR_BRIDGE_ERROR,
+    }
 )
 
 

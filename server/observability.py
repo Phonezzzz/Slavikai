@@ -156,14 +156,14 @@ class StructuredLogFormatter(logging.Formatter):
         }
         for field in _CODE_FIELDS:
             value = getattr(record, field, None)
-            if isinstance(value, str) and _CODE_PATTERN.match(value):
+            if isinstance(value, str) and _CODE_PATTERN.fullmatch(value):
                 payload[field] = value
         for field in _ID_FIELDS:
             value = getattr(record, field, None)
-            if isinstance(value, str) and _OPAQUE_ID_PATTERN.match(value):
+            if isinstance(value, str) and _OPAQUE_ID_PATTERN.fullmatch(value):
                 payload[field] = value
         exc_type = getattr(record, "exc_type", None)
-        if isinstance(exc_type, str) and _EXC_TYPE_PATTERN.match(exc_type):
+        if isinstance(exc_type, str) and _EXC_TYPE_PATTERN.fullmatch(exc_type):
             payload["exc_type"] = exc_type
         elif record.exc_info and record.exc_info[0] is not None:
             # Legacy records that still carry raw exc_info: the type
@@ -178,7 +178,7 @@ def is_opaque_id(value: object) -> bool:
     Dynamic ids that fail this shape are omitted from the record by
     the caller instead of raising inside an error path.
     """
-    return isinstance(value, str) and _OPAQUE_ID_PATTERN.match(value) is not None
+    return isinstance(value, str) and _OPAQUE_ID_PATTERN.fullmatch(value) is not None
 
 
 class CorrelationFields(TypedDict, total=False):
@@ -236,7 +236,7 @@ def log_event(
     # first (e.g. ``stable_bridge_error_code``).
     for name, value in fields.items():
         pattern = _CODE_PATTERN if name in _CODE_FIELDS else _OPAQUE_ID_PATTERN
-        if not isinstance(value, str) or not pattern.match(value):
+        if not isinstance(value, str) or not pattern.fullmatch(value):
             raise ValueError(f"log field {name!r} value is not a stable code: {value!r}")
     extra: dict[str, str] = {"event": event, **fields}
     if exc is not None:
@@ -245,7 +245,7 @@ def log_event(
         # like the exc_info path below. A class name that is not a
         # plain identifier is omitted rather than echoed.
         exc_name = type(exc).__name__
-        if _EXC_TYPE_PATTERN.match(exc_name):
+        if _EXC_TYPE_PATTERN.fullmatch(exc_name):
             extra["exc_type"] = exc_name
     if exc_info:
         # Sanitize at the record, not only in our formatter: with an

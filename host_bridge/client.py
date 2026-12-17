@@ -19,7 +19,6 @@ retrying.
 from __future__ import annotations
 
 import json
-import re
 import socket
 import uuid
 from pathlib import Path
@@ -36,7 +35,9 @@ from host_bridge.protocol import (
     CAPABILITY_PING,
     CAPABILITY_PROCESS_STOP,
     CAPABILITY_VERSION,
+    ERROR_BRIDGE_ERROR,
     PROTOCOL_VERSION,
+    REGISTERED_BRIDGE_ERROR_CODES,
     FrameTooLargeError,
     capability_deadline,
     encode_request,
@@ -60,17 +61,21 @@ _PRE_ID_ERROR_CODES: Final[frozenset[str]] = frozenset(
 
 # The wire error code is daemon-controlled text. Consumers publish
 # it as a stable machine code (diagnostics/target-state/run_stop
-# payloads, effect journal, structured logs), so anything that is
-# not a bounded snake_case code -- a path, free text, a newline
-# injection, an overlong string -- collapses to ``bridge_error`` at
-# this boundary instead of travelling further (E08 stable codes).
-_ERROR_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-ERROR_BRIDGE_ERROR: Final[str] = "bridge_error"
+# payloads, effect journal, structured logs), so only codes in the
+# closed protocol registry (``REGISTERED_BRIDGE_ERROR_CODES``) pass
+# this boundary as themselves; anything else -- a path, free text, a
+# newline injection, or a formally valid snake_case string the
+# protocol never registered -- collapses to ``bridge_error``
+# instead of travelling further (E08 stable codes, DOT P2 #455).
+# ``ERROR_BRIDGE_ERROR`` is re-exported here for consumers that
+# branch on the fallback (run_stop treats it as unknown outcome).
 
 
 def stable_bridge_error_code(code: object) -> str:
-    """The code if it is a stable machine code, else ``bridge_error``."""
-    if isinstance(code, str) and _ERROR_CODE_PATTERN.match(code):
+    """The code if it is registered, else ``bridge_error``."""
+    if isinstance(code, str) and (
+        code in REGISTERED_BRIDGE_ERROR_CODES or code == ERROR_BRIDGE_ERROR
+    ):
         return code
     return ERROR_BRIDGE_ERROR
 
@@ -202,7 +207,7 @@ def call(
     if isinstance(error, dict):
         code = error.get("code")
         message = error.get("message")
-        # The constructor collapses any unstable wire code to
+        # The constructor collapses any unregistered wire code to
         # ``bridge_error``; no second validation here.
         raise BridgeClientError(
             code,

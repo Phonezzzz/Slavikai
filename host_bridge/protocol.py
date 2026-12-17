@@ -292,6 +292,116 @@ def _bounded_echo(text: str) -> str:
     return text[: MAX_ERROR_ECHO_CHARS - 1] + "…"
 
 
+# Closed registry of bridge error codes (DOT P2 #455). Every code
+# the daemon handlers (protocol/fs/process/diag/desktop/cul_mcp/
+# daemon), the broker contract, or the client itself (transport,
+# timeout, malformed response) can produce is registered here. The
+# client boundary collapses anything else -- including a formally
+# valid snake_case string the protocol never registered -- to
+# ``ERROR_BRIDGE_ERROR``, so consumers (diagnostics/target-state/
+# run_stop payloads, effect journal, structured logs) never
+# republish daemon-controlled text. ``ERROR_BRIDGE_ERROR`` is the
+# client-side fallback for an unregistered code; the daemon never
+# emits it, and it proves nothing about the outcome (an unregistered
+# STOP error stays unknown, never a confirmed refusal). Adding a
+# code at a raise site without registering it here fails the AST
+# guard in tests/test_bridge_error_registry.py.
+ERROR_BRIDGE_ERROR: Final[str] = "bridge_error"
+REGISTERED_BRIDGE_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "already_exists",
+        "ambiguous_focus",
+        "backend_error",
+        "binary_file",
+        "binding_mismatch",
+        "connection_closed",
+        "content_too_large",
+        "cropped_screenshot",
+        "cross_device_move",
+        "denied",
+        "desktop_protocol",
+        "desktop_stop_unconfirmed",
+        "desktop_unavailable",
+        "effect_build_failed",
+        "elevation_denied",
+        "file_too_large",
+        "frame_too_large",
+        "full_desktop_not_authorized",
+        "handle_conflict",
+        "indicator_unavailable",
+        "internal_error",
+        "invalid_args",
+        "invalid_handle_kind",
+        "invalid_move",
+        "invalid_params",
+        "invalid_patch",
+        "invalid_path",
+        "invalid_request_id",
+        "invalid_utf8",
+        "io_error",
+        "is_a_directory",
+        "key_not_allowed",
+        "malformed_handle",
+        "malformed_request",
+        "malformed_response",
+        "missing_run_attribution",
+        "mode_preservation_unavailable",
+        "no_atspi_action",
+        "no_focused_element",
+        "not_a_directory",
+        "not_a_file",
+        "not_allowlisted",
+        "offset_out_of_range",
+        "out_of_bounds",
+        "overlapping_window",
+        "password_field",
+        "password_role_unverified",
+        "password_status_unverified",
+        "patch_mismatch",
+        "path_not_found",
+        "path_outside_root",
+        "pinned_hash_mismatch",
+        "press_key_requires_tree",
+        "principal_required",
+        "process_not_found",
+        "process_unavailable",
+        "protected_path",
+        "request_timeout",
+        "root_read_only",
+        "route_not_atspi",
+        "route_not_guaranteed",
+        "route_not_portal",
+        "run_stopped",
+        "screenshot_failed",
+        "snapshot_inconsistent",
+        "spawn_failed",
+        "stale_generation",
+        "stale_screenshot",
+        "stale_snapshot",
+        "subtree_too_large",
+        "too_many_backends",
+        "too_many_processes",
+        "trash_unavailable",
+        "tree_not_scoped",
+        "truncated_tree",
+        "type_text_requires_tree",
+        "unit_outside_namespace",
+        "unknown_capability",
+        "unknown_field",
+        "unknown_handle",
+        "unknown_profile",
+        "unknown_root",
+        "unsupported_version",
+        "unverified",
+        "window_mismatch",
+        "window_not_focused",
+        "window_not_found",
+        "write_excluded",
+        "write_incomplete",
+    }
+)
+
+
 class BridgeConfigError(Exception):
     """Fatal host-bridge configuration problem (daemon refuses to start)."""
 
