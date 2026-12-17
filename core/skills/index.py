@@ -154,8 +154,12 @@ class SkillIndex:
                 best_by_entry[candidate.entry.id] = candidate
 
         ordered = sorted(best_by_entry.values(), key=lambda item: item.entry.id)
-        top_score = max(item.score for item in ordered)
-        top = [item for item in ordered if item.score == top_score]
+        # Deprecated матчится только когда активного match нет (lint):
+        # длинный deprecated pattern не перекрывает активный skill.
+        active_pool = [item for item in ordered if not item.entry.deprecated]
+        pool = active_pool or ordered
+        top_score = max(item.score for item in pool)
+        top = [item for item in pool if item.score == top_score]
         active = [item for item in top if not item.entry.deprecated]
 
         if active:

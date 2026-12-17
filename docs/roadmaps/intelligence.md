@@ -182,6 +182,8 @@ principal-scoping у хранилищ разные, а смысловая гра
    санитизируется, stub очищает reasoning/tool_calls/responses_items.
    Slice 51 (2026-12-17): cache accounting provider-aware; unknown
    маршруты не вычисляют fresh, read/write сохраняются как reported.
+   Slice 52 (2026-12-17): deprecated skill не перекрывает активный
+   более длинным pattern; deprecated только при отсутствии active match.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

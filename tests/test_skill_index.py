@@ -258,3 +258,24 @@ def test_manifest_rejects_lint_invalid_entries(tmp_path: Path) -> None:
         _write_manifest(path, skills)
         with pytest.raises(SkillManifestError):
             load_manifest(path, dev_mode=False)
+
+
+def test_deprecated_longer_pattern_does_not_shadow_active(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "skills.manifest.json"
+    _write_manifest(
+        manifest_path,
+        [
+            _valid_entry(id="aa", patterns=["deploy"], path="skills/aa/skill.md"),
+            _valid_entry(
+                id="zz",
+                patterns=["deploy service"],
+                path="skills/zz/skill.md",
+                deprecated=True,
+                replaced_by="aa",
+            ),
+        ],
+    )
+    index = SkillIndex(load_manifest(path=manifest_path, dev_mode=False))
+    decision = index.match_decision("deploy service please")
+    assert decision.status == "matched"
+    assert decision.match is not None and decision.match.entry.id == "aa"
