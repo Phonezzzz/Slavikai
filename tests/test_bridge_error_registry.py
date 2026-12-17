@@ -249,11 +249,17 @@ def _scanned_raise_site_codes() -> set[str]:
                                 codes |= _codes_from_call_args(sub, constants)
             elif isinstance(node, ast.Assign):
                 # Local selection: code = "a" if cond else "b"
-                # (desktop route/portal-denied selection).
-                if any(
-                    isinstance(target, ast.Name) and target.id == "code" for target in node.targets
-                ):
-                    codes |= _codes_from_expr(node.value, constants)
+                # (desktop route/portal-denied selection), including
+                # tuple unpacking: code, message = "a", "...".
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "code":
+                        codes |= _codes_from_expr(node.value, constants)
+                    elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(
+                        node.value, (ast.Tuple, ast.List)
+                    ):
+                        for element, value in zip(target.elts, node.value.elts, strict=False):
+                            if isinstance(element, ast.Name) and element.id == "code":
+                                codes |= _codes_from_expr(value, constants)
             elif isinstance(node, ast.AnnAssign):
                 # Annotated local selection: code: str = "a" if ...
                 if (

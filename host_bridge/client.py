@@ -73,9 +73,7 @@ _PRE_ID_ERROR_CODES: Final[frozenset[str]] = frozenset(
 
 def stable_bridge_error_code(code: object) -> str:
     """The code if it is registered, else ``bridge_error``."""
-    if isinstance(code, str) and (
-        code in REGISTERED_BRIDGE_ERROR_CODES or code == ERROR_BRIDGE_ERROR
-    ):
+    if isinstance(code, str) and code in REGISTERED_BRIDGE_ERROR_CODES:
         return code
     return ERROR_BRIDGE_ERROR
 
