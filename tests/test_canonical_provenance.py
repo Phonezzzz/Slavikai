@@ -160,7 +160,7 @@ def test_delete_confirmed_removes_sources_atomically(tmp_path: Path) -> None:
     import time
 
     result = store.delete_confirmed(
-        atom.stable_key,
+        f"  {atom.stable_key}  ",
         atom.revision,
         "op-1",
         expires_at=time.time() + 60,

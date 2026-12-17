@@ -188,6 +188,8 @@ principal-scoping у хранилищ разные, а смысловая гра
    bool-флаги без коэрсии, неизвестные ключи конфига отклоняются.
    Slice 54 (2026-12-17): extra_headers не могут заменить
    Authorization/Content-Type credential handle.
+   Slice 55 (2026-12-17): delete_confirmed нормализует padded stable_key,
+   deleted означает фактическое удаление атома и provenance.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

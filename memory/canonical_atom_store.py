@@ -804,6 +804,7 @@ class CanonicalAtomStore:
         expires_at: float,
     ) -> Literal["deleted", "conflict", "not_found", "expired"]:
         """Storage prerequisite only: callers must supply an exact confirmed binding."""
+        stable_key = stable_key.strip()
         if self._vectors_path is None:
             raise ValueError("canonical_vector_binding_required")
         if (
