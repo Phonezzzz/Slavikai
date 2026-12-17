@@ -208,7 +208,7 @@ def compact_history(
             kept.update(unit.indices)
             remaining -= unit.chars
 
-    dropped_indices = [i for unit in droppable for i in unit.indices if i not in kept]
+    dropped_indices = sorted(i for unit in droppable for i in unit.indices if i not in kept)
     dropped_set = set(dropped_indices)
 
     result: list[LLMMessage] = []
@@ -267,6 +267,57 @@ def compact_history(
     )
 
 
+def tool_pair_groups(messages: Sequence[LLMMessage]) -> tuple[tuple[int, ...], ...]:
+    """Атомарные группы tool-пар по индексам истории.
+
+    Группа: ``assistant`` с tool_calls, непосредственно следующие
+    ``tool`` результаты и любой ``tool`` результат с совпадающим
+    ``tool_call_id`` в любом месте истории. Неплотный результат
+    (между вызовом и результатом вклинилось другое сообщение) иначе
+    переживал бы свой вызов при compaction и становился orphan,
+    который провайдер отклоняет. Группы упорядочены по первому
+    индексу, индексы внутри отсортированы.
+    """
+    parent = list(range(len(messages)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    # Результат потребляет один незакрытый слот вызова с тем же id
+    # (ближайший предшествующий): fallback-id brain'ов повторяются
+    # каждый turn (tool-call-0), и привязка к первому владельцу
+    # склеила бы всю tool-историю в одну группу.
+    pending: dict[str, list[int]] = {}
+    block_owner: int | None = None
+    for index, message in enumerate(messages):
+        if message.role == "assistant" and message.tool_calls:
+            block_owner = index
+            for call in message.tool_calls:
+                call_id = call.get("id") if isinstance(call, dict) else None
+                if isinstance(call_id, str) and call_id:
+                    pending.setdefault(call_id, []).append(index)
+        elif message.role == "tool":
+            call_id = message.tool_call_id
+            if call_id is not None and pending.get(call_id):
+                union(pending[call_id].pop(), index)
+            elif block_owner is not None:
+                union(block_owner, index)
+        else:
+            block_owner = None
+    groups: dict[int, list[int]] = {}
+    for index in range(len(messages)):
+        groups.setdefault(find(index), []).append(index)
+    return tuple(tuple(groups[root]) for root in sorted(groups))
+
+
 def _build_units(
     messages: Sequence[LLMMessage],
     sizes: Sequence[int],
@@ -281,26 +332,17 @@ def _build_units(
         None,
     )
     units: list[_Unit] = []
-    index = 0
-    while index < len(messages):
-        message = messages[index]
-        indices = [index]
-        if message.role == "assistant" and message.tool_calls:
-            following = index + 1
-            while following < len(messages) and messages[following].role == "tool":
-                indices.append(following)
-                following += 1
+    for indices in tool_pair_groups(messages):
         preserved = any(
             i in preserved_marks or messages[i].role == "system" or i == first_user for i in indices
         )
         units.append(
             _Unit(
-                indices=tuple(indices),
+                indices=indices,
                 chars=sum(sizes[i] for i in indices),
                 preserved=preserved,
             )
         )
-        index = indices[-1] + 1
     return units
 
 

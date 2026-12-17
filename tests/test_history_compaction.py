@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from llm.history_compaction import STUB_PREFIX, compact_history
+from llm.history_compaction import STUB_PREFIX, compact_history, tool_pair_groups
 from llm.prompt_budget import message_chars
 from shared.models import LLMMessage
 
@@ -252,3 +252,58 @@ def test_recompaction_keeps_goal_after_stub() -> None:
     assert any(m.content == goal for m in second.messages), [
         m.content[:40] for m in second.messages
     ]
+
+
+def test_nonadjacent_tool_result_does_not_outlive_call() -> None:
+    """Slice 41: неплотный tool result не переживает свой вызов."""
+    history = [
+        LLMMessage(role="system", content="s" * 10),
+        LLMMessage(role="user", content="goal"),
+        LLMMessage(
+            role="assistant",
+            content="a" * 1000,
+            tool_calls=[
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ],
+        ),
+        LLMMessage(role="user", content="interject " + "i" * 90),
+        LLMMessage(role="tool", content="result-keep", tool_call_id="c1"),
+        LLMMessage(role="assistant", content="tail"),
+    ]
+    result = compact_history(history, budget_chars=400)
+    roles = [m.role for m in result.messages]
+    assert "tool" not in roles or any(m.tool_calls for m in result.messages), roles
+
+
+def _call(call_id: str) -> list[dict]:
+    return [{"id": call_id, "type": "function", "function": {"name": "f", "arguments": "{}"}}]
+
+
+def test_duplicate_tool_call_ids_do_not_merge_history() -> None:
+    """Review P1: fallback-id повторяются каждый turn."""
+    dense = [
+        LLMMessage(role="assistant", content="", tool_calls=_call("tool-call-0")),
+        LLMMessage(role="tool", content="r1", tool_call_id="tool-call-0"),
+        LLMMessage(role="assistant", content="", tool_calls=_call("tool-call-0")),
+        LLMMessage(role="tool", content="r2", tool_call_id="tool-call-0"),
+    ]
+    assert tool_pair_groups(dense) == ((0, 1), (2, 3))
+    sparse = [
+        LLMMessage(role="assistant", content="", tool_calls=_call("tool-call-0")),
+        LLMMessage(role="tool", content="r1", tool_call_id="tool-call-0"),
+        LLMMessage(role="assistant", content="", tool_calls=_call("tool-call-0")),
+        LLMMessage(role="user", content="interject"),
+        LLMMessage(role="tool", content="r2", tool_call_id="tool-call-0"),
+    ]
+    assert tool_pair_groups(sparse) == ((0, 1), (2, 4), (3,))
+
+
+def test_abandoned_duplicate_id_result_binds_nearest_call() -> None:
+    """Review P1: результат привязывается к ближайшему вызову, не раннему."""
+    history = [
+        LLMMessage(role="assistant", content="a", tool_calls=_call("tool-call-0")),
+        LLMMessage(role="user", content="retry"),
+        LLMMessage(role="assistant", content="b", tool_calls=_call("tool-call-0")),
+        LLMMessage(role="tool", content="r", tool_call_id="tool-call-0"),
+    ]
+    assert tool_pair_groups(history) == ((0,), (1,), (2, 3))

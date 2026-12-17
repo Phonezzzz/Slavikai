@@ -249,6 +249,9 @@ stale/unknown явными фактами, обязательное содерж
   Slice 40 (2026-12-17): stub прежней compaction не занимает место
   первого user (цели) при повторной compaction/working set/pipeline —
   цель после stub не теряется молча;
+  Slice 41 (2026-12-17): tool-пара атомарна и при неплотном результате
+  (группировка по tool_call_id в compaction и pipeline) — compaction
+  не создаёт orphan tool result;
 - версионированный формат сжатой истории;
 - стабильность префикса для cache;
 - учёт `fresh = max(0, input − cacheRead)`;

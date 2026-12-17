@@ -80,7 +80,12 @@ from llm.context_checkpoint import (
     memory_refs_from_provenance,
     serialize_checkpoint,
 )
-from llm.history_compaction import CompactionReport, compact_history, is_compaction_stub
+from llm.history_compaction import (
+    CompactionReport,
+    compact_history,
+    is_compaction_stub,
+    tool_pair_groups,
+)
 from llm.prefix_stability import (
     PrefixSegment,
     PrefixSnapshot,
@@ -211,18 +216,9 @@ def _expand_preserved_units(
             marked.add(index)
             first_user_seen = True
     expanded = set(marked)
-    index = 0
-    while index < len(original):
-        message = original[index]
-        unit = [index]
-        if message.role == "assistant" and message.tool_calls:
-            following = index + 1
-            while following < len(original) and original[following].role == "tool":
-                unit.append(following)
-                following += 1
+    for unit in tool_pair_groups(original):
         if marked.intersection(unit):
             expanded.update(unit)
-        index = unit[-1] + 1
     return tuple(sorted(expanded))
 
 
