@@ -436,6 +436,40 @@ def test_host_malformed_is_unknown(result: dict[str, object]) -> None:
     assert payload["uptime_s"] is None
 
 
+def test_huge_numbers_are_malformed_not_a_crash() -> None:
+    # float(10**400) raises OverflowError; an absurd daemon number
+    # must degrade its section to malformed_result, never escape
+    # into the diagnostics handler as a 500. Same class for every
+    # integer field: counts/bytes/restarts/versions are int64-bounded.
+    huge = 10**400
+    assert (
+        interpret_service_status(_service_result(daemon=_daemon(uptime_s=huge)))["state"]
+        == STATE_UNKNOWN
+    )
+    assert (
+        interpret_service_status(_service_result(daemon=_daemon(protocol=huge)))["state"]
+        == STATE_UNKNOWN
+    )
+    assert (
+        interpret_service_status(_service_result(unit=_unit(restarts=huge)))["state"]
+        == STATE_UNKNOWN
+    )
+    assert interpret_disk({"disks": [], "count": huge, "truncated": True})["state"] == STATE_UNKNOWN
+    assert (
+        interpret_disk({"disks": [_disk_entry(total_bytes=huge)], "count": 1, "truncated": False})[
+            "state"
+        ]
+        == STATE_UNKNOWN
+    )
+    assert interpret_host(_host_result(cpu_count=huge))["state"] == STATE_UNKNOWN
+    assert interpret_host(_host_result(load_average=[huge, 0.0, 0.0]))["state"] == STATE_UNKNOWN
+    assert interpret_host(_host_result(uptime_s=huge))["state"] == STATE_UNKNOWN
+    assert (
+        interpret_host(_host_result(memory={"total_bytes": huge, "available_bytes": 0}))["state"]
+        == STATE_UNKNOWN
+    )
+
+
 def test_host_missing_fields_are_malformed_not_degraded() -> None:
     # Degradation is an explicit null from the daemon; a missing key
     # is a shape the daemon never sends.

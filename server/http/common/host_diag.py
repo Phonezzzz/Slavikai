@@ -103,16 +103,29 @@ _BRIDGE_VERSION_PATTERN = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$")
 Payload = dict[str, JSONValue]
 
 
+# Every integer the daemon reports (counts, byte sizes, restarts,
+# versions) fits in a signed 64-bit word; anything larger is a
+# malformed answer, not a value to republish.
+_MAX_INT = 2**63 - 1
+
+
 def _is_int(value: object) -> TypeGuard[int]:
-    """A real integer; ``type(...) is int`` keeps bool out."""
-    return type(value) is int
+    """A real, bounded integer; ``type(...) is int`` keeps bool out."""
+    return type(value) is int and -_MAX_INT <= value <= _MAX_INT
 
 
 def _is_nonnegative_number(value: object) -> TypeGuard[int | float]:
-    """A finite, non-negative int/float; bool is not a measurement."""
+    """A finite, non-negative int/float; bool is not a measurement.
+
+    An int too large for float (``10**309`` and beyond) is malformed,
+    never an OverflowError escaping into the diagnostics handler.
+    """
     if type(value) not in (int, float):
         return False
-    number = float(value)  # type: ignore[arg-type]
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except OverflowError:
+        return False
     return math.isfinite(number) and number >= 0.0
 
 
