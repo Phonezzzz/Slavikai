@@ -57,6 +57,7 @@ from server.http.common.auth import _legacy_owner_principal_aliases, _owner_prin
 from server.http.common.browser_state import BrowserStateReader
 from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.desktop_health import DesktopHealthReader
+from server.http.common.host_diag import HostDiagReader
 from server.http.common.host_processes import HostProcessesReader
 from server.http.common.idempotency import IdempotencyStore
 from server.http.common.key_delegation import (
@@ -252,6 +253,18 @@ def _build_host_processes_reader(app: web.Application) -> HostProcessesReader | 
     if bridge is None:
         return None
     return HostProcessesReader(bridge)
+
+
+def _build_host_diag_reader(app: web.Application) -> HostDiagReader | None:
+    """Server-side consumer of the remaining ``host.diag.*`` (E03-T11).
+
+    None when no socket is configured: the diagnostics surface then
+    says ``not_configured`` instead of reporting empty summaries.
+    """
+    bridge = _build_bridge_client(app)
+    if bridge is None:
+        return None
+    return HostDiagReader(bridge)
 
 
 def create_app(
@@ -724,6 +737,7 @@ def create_app(
     app["host_processes_reader"] = (
         None if resolved_effects_disabled else _build_host_processes_reader(app)
     )
+    app["host_diag_reader"] = None if resolved_effects_disabled else _build_host_diag_reader(app)
     # Read-only browser session/lease projection for target-state;
     # the reader holds no state, live BrowserService instances
     # register their projection in core.browser_service.

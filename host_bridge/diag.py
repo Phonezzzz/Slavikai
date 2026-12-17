@@ -14,10 +14,12 @@ with neither a principal nor that marker is refused
 (``principal_required``) instead of answered with everything.
 Envelope attribution is not authentication (ADR-0013 §4): the
 server-side adopter must supply principal/scope from its trusted
-run context, never from model arguments. No server-side consumer
-of ``host.diag.*`` exists yet; this daemon-side default is defense
-in depth so a forgetful future adopter cannot leak other
-principals' records by omission.
+run context, never from model arguments. The server-side consumer
+is the verified-owner diagnostics surface (``server/http/common/
+host_processes.py`` + ``host_diag.py``: principal-scoped counters
+and allowlist summaries only); this daemon-side default is defense
+in depth so a forgetful adopter cannot leak other principals'
+records by omission.
 
 Read-only by construction (schema §4.6): no file is written, no run
 dir / scope / config is created, the process registry is only read
@@ -427,8 +429,9 @@ class HostDiagService:
         that principal across its runs. Attribution is not
         authentication (ADR-0013 §4): the server-side adopter must
         take principal/scope from its trusted run context, not
-        from model arguments; no such consumer exists yet. No
-        argv/env/cwd/stdout/scope names ever leave the daemon.
+        from model arguments; the diagnostics consumer supplies the
+        calling verified owner. No argv/env/cwd/stdout/scope names
+        ever leave the daemon.
 
         Frame budget (owner clarification 5): entries are dropped
         oldest-first until the serialized frame fits (the codebase

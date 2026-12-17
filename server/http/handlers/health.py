@@ -23,6 +23,13 @@ from server.http.common.desktop_health import (
 from server.http.common.desktop_health import (
     effects_disabled as desktop_effects_disabled,
 )
+from server.http.common.host_diag import HostDiagReader
+from server.http.common.host_diag import (
+    effects_disabled as host_diag_effects_disabled,
+)
+from server.http.common.host_diag import (
+    not_configured as host_diag_not_configured,
+)
 from server.http.common.host_processes import HostProcessesReader
 from server.http.common.host_processes import (
     effects_disabled as host_processes_effects_disabled,
@@ -195,6 +202,28 @@ async def _host_processes(request: web.Request, identity: RequestIdentity) -> di
     return outcome.to_payload()
 
 
+async def _host_diag(
+    request: web.Request, identity: RequestIdentity
+) -> dict[str, dict[str, JSONValue]]:
+    """Service/disk/host summaries for diagnostics (E03-T11 residual).
+
+    The server-side consumer of the remaining ``host.diag.*``
+    capabilities: allowlist summaries only (stable codes, counters
+    and measurements; no hostname, pid, unit name, root id, path or
+    principal id), each section independently ``unknown`` with null
+    values when its answer is unreadable. Observability only: no
+    status, check or decision reads them.
+    """
+    if request.app.get("effects_disabled"):
+        # The bridge is not called in the verification boot; the
+        # summaries are unknown, never reported as empty.
+        return host_diag_effects_disabled()
+    reader = request.app.get("host_diag_reader")
+    if not isinstance(reader, HostDiagReader):
+        return host_diag_not_configured()
+    return await reader.read(principal_id=identity.principal_id)
+
+
 async def handle_health(request: web.Request) -> web.Response:
     """Liveness plus honest readiness in one unauthenticated surface.
 
@@ -303,6 +332,7 @@ async def handle_ui_diagnostics(request: web.Request) -> web.Response:
             "host_bridge": {
                 "desktop": await _desktop_bridge_health(request, identity),
                 "host_processes": await _host_processes(request, identity),
+                **await _host_diag(request, identity),
             },
             "auth": {"role": identity.role, "method": identity.auth_method},
         }

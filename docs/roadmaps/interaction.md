@@ -121,8 +121,18 @@ Server-side adoption закрыт в объёме diagnostics-сводки: veri
 закрытого набора состояний демона; malformed/transport/effects-disabled — unknown
 с null-счётчиками, нет socket — not_configured; pid/process_id/run_id/cmdline/пути
 и principal id наружу не выходят; member/Bearer/local bypass/unauth получают прежние
-отказы без вызова bridge). Остальные `host.diag.*` (service_status/disk/host)
-потребителя не имеют. Осталось: разделение GUI
+отказы без вызова bridge). Остальные `host.diag.*` приняты тем же
+потребителем: `host_bridge.service` (process_available, uptime демона,
+версии protocol/bridge, active/sub state и restarts юнита, когда демон
+доказал, что юнит — его собственный инстанс; без pid/имени юнита),
+`host_bridge.disk` (число roots, число читаемых, truncated и минимальная
+доля свободного места только для полного списка; без root_id и байтов,
+roots одного filesystem не суммируются) и `host_bridge.host` (cpu_count,
+load average, память, uptime; без hostname и OS-идентификации). Три
+вызова идут параллельно, каждая секция падает независимо в unknown с
+null-значениями, явная деградация демона (unit/load/memory = null)
+остаётся known, отсутствующий ключ — malformed; observability only,
+status/checks не меняются. Осталось: разделение GUI
 (определения в каноне нет — границы доступа определяет Owner), OS-level FS isolation самого демона
 (Landlock/seccomp сейчас только на дочерних процессах), подтверждённый STOP на реальном target
 (live). Полная E2E-приёмка Desktop-target — после T10. Offline-проверки по Q4 допустимы
