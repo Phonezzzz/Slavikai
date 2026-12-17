@@ -47,6 +47,11 @@ _SCHEMA_KEY: Final[str] = "schema_version"
 _MAX_TOOL_OUTPUT_PREVIEW_CHARS: Final[int] = 2_000
 
 
+def _validate_limit(limit: int) -> None:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit must be a positive int")
+
+
 _MIGRATIONS: dict[int, str] = {}
 """Registry: old_version -> migrator_method_name. Пуст для baseline v4."""
 
@@ -236,6 +241,7 @@ class MemoryCompanionStore:
         raise TypeError(f"Unsupported InteractionLog: {type(log)}")
 
     def get_recent(self, limit: int = 50) -> list[InteractionLog]:
+        _validate_limit(limit)
         cur = self.conn.cursor()
         cur.execute(
             "SELECT * FROM interaction_log ORDER BY created_at DESC, interaction_id DESC LIMIT ?",
@@ -347,6 +353,7 @@ class MemoryCompanionStore:
             ) from exc
 
     def get_recent_feedback(self, *, user_id: str, limit: int = 50) -> list[FeedbackEvent]:
+        _validate_limit(limit)
         cur = self.conn.cursor()
         cur.execute(
             """
@@ -395,6 +402,7 @@ class MemoryCompanionStore:
         end_at: str,
         limit: int = 1000,
     ) -> list[FeedbackEvent]:
+        _validate_limit(limit)
         cur = self.conn.cursor()
         cur.execute(
             """
@@ -445,6 +453,7 @@ class MemoryCompanionStore:
     def get_recent_batch_review_runs(
         self, *, user_id: str, limit: int = 20
     ) -> list[BatchReviewRun]:
+        _validate_limit(limit)
         cur = self.conn.cursor()
         cur.execute(
             """
@@ -498,6 +507,7 @@ class MemoryCompanionStore:
         status: CandidateStatus | None = None,
         limit: int = 200,
     ) -> list[PolicyRuleCandidate]:
+        _validate_limit(limit)
         clauses = ["user_id = ?"]
         params: list[object] = [user_id]
         if run_id is not None:

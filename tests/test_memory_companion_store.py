@@ -241,3 +241,13 @@ def test_foreign_keys_enforced_on_worker_thread(tmp_path: Path) -> None:
     thread.start()
     thread.join()
     assert len(errors) == 1 and isinstance(errors[0], ValueError)
+
+
+def test_companion_negative_limit_rejected(tmp_path) -> None:
+    import pytest
+
+    store = MemoryCompanionStore(tmp_path / "c.db")
+    with pytest.raises(ValueError):
+        store.get_recent(limit=-1)
+    with pytest.raises(ValueError):
+        store.get_recent_feedback(user_id="u", limit=0)
