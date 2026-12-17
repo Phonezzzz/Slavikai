@@ -390,3 +390,14 @@ def test_sources_for_atoms_padded_key(tmp_path) -> None:
     key = "preference:response_length"
     assert store.sources_for_atoms([f" {key} "])[key]
     assert store.source_counts_for_atoms([f" {key} "])[key][0] == 1
+
+
+def test_set_pinned_idempotent_revision(tmp_path) -> None:
+    store = CanonicalAtomStore(tmp_path / "c.db")
+    CanonicalAggregator(store).upsert_claim(_claim())
+    key = "preference:response_length"
+    assert store.set_pinned(key, True)
+    rev = store.get_by_stable_key(key).revision
+    assert store.set_pinned(key, True)
+    assert store.get_by_stable_key(key).revision == rev
+    assert not store.set_pinned("fact:missing", True)

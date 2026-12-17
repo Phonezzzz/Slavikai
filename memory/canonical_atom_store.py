@@ -306,11 +306,15 @@ class CanonicalAtomStore:
         if not normalized:
             raise ValueError("stable_key должен быть непустым")
         with self.transaction():
+            value = 1 if pinned else 0
             cursor = self.conn.execute(
-                "UPDATE canonical_atom SET pinned = ?, revision = ? WHERE stable_key = ?",
-                (1 if pinned else 0, uuid.uuid4().hex, normalized),
+                "UPDATE canonical_atom SET pinned = ?, revision = ? "
+                "WHERE stable_key = ? AND pinned != ?",
+                (value, uuid.uuid4().hex, normalized, value),
             )
-        return cursor.rowcount > 0
+            if cursor.rowcount == 0:
+                return self.get_by_stable_key(normalized) is not None
+        return True
 
     def upsert(self, atom: CanonicalAtom) -> CanonicalAtom:
         return self.upsert_many([atom])[0]
