@@ -473,6 +473,13 @@ deprecated без replaced_by, висячий/deprecated replaced_by, path вн�
 `skills/.../skill.md`, не-sha256 content_hash отклоняются при загрузке;
 deprecated supporting dependency не инжектится (runtime resolve и lint).
 
+Slice 45 (2026-12-17): Local prepare_provider_payload не вызывает
+credential handle и не раскрывает payload запрещённых tools (None при
+qualification); невалидный prompt_cache_miss_tokens даёт cache unknown;
+skills runtime-парсер дополнительно отклоняет whitespace-only строки,
+дубли списков, pattern collision активных workflow, id != каталог path,
+tests-пути с `..`.
+
 ## Зависимости и порядок
 
 Порядок — намеренный, не очередь.

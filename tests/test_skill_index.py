@@ -96,7 +96,7 @@ def test_skill_index_ambiguous_same_score(tmp_path: Path) -> None:
                 "version": "1.0.0",
                 "title": "Beta",
                 "entrypoints": ["tool_b"],
-                "patterns": ["build"],
+                "patterns": ["pipel"],
                 "requires": [],
                 "risk": "medium",
                 "tests": [],
@@ -225,3 +225,36 @@ def test_deprecated_supporting_dependency_is_not_injected(tmp_path: Path) -> Non
     manifest = load_manifest(path, dev_mode=False)
     with pytest.raises(Exception, match="deprecated"):
         SkillIndex(manifest)
+
+
+def _entry(skill_id: str, **overrides: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "id": skill_id,
+        "version": "1.0.0",
+        "title": skill_id.title(),
+        "entrypoints": ["tool_a"],
+        "patterns": [skill_id],
+        "requires": [],
+        "risk": "low",
+        "tests": [],
+        "path": f"skills/{skill_id}/skill.md",
+        "content_hash": "a" * 64,
+    }
+    entry.update(overrides)
+    return entry
+
+
+def test_manifest_rejects_lint_invalid_entries(tmp_path: Path) -> None:
+    """Slice 45: runtime-парсер не слабее lint."""
+    cases = [
+        [_entry("alpha", patterns=[" "])],
+        [_entry("alpha", entrypoints=["tool_a", "tool_a"])],
+        [_entry("alpha", patterns=["Deploy"]), _entry("beta", patterns=[" deploy "])],
+        [_entry("alpha", path="skills/other/skill.md")],
+        [_entry("alpha", tests=["../outside.py"])],
+    ]
+    for skills in cases:
+        path = tmp_path / "skills.manifest.json"
+        _write_manifest(path, skills)
+        with pytest.raises(SkillManifestError):
+            load_manifest(path, dev_mode=False)

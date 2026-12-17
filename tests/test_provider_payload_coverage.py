@@ -13,9 +13,11 @@ from typing import cast
 
 import pytest
 
+from llm.capabilities import NativeToolQualification
 from llm.chatgpt_plan import ChatGPTPlan
 from llm.chatgpt_plan_brain import ChatGPTPlanBrain
 from llm.inception_brain import InceptionBrain
+from llm.local_http_brain import LocalHttpBrain
 from llm.openrouter_brain import OpenRouterBrain
 from llm.prompt_budget import measure_provider_payload
 from llm.types import ModelConfig, ToolSpec
@@ -145,3 +147,26 @@ def test_measure_budget_verdict_tri_state_and_unknown_reserve() -> None:
     # Non-positive / bool reserve values are unknown, not a fake reserve.
     bogus = measure_provider_payload({**payload, "max_output_tokens": True})
     assert bogus.output_reserve_tokens is None
+
+
+def test_local_prepare_never_calls_credential_and_hides_unsupported_tools() -> None:
+    """Slice 45: Local в coverage, forbidden credential, tools None."""
+    cfg = _config("local")
+    brain = LocalHttpBrain(
+        default_config=cfg, native_tools=False, api_key_provider=_forbidden_credential
+    )
+    assert brain.prepare_provider_payload(MESSAGES, cfg, tools=[TOOL]) is None
+    payload = brain.prepare_provider_payload(MESSAGES, cfg)
+    assert payload is not None and payload["model"] == "model-x"
+
+
+def test_local_qualified_prepare_returns_none_without_credential() -> None:
+    cfg = _config("local")
+    brain = LocalHttpBrain(
+        default_config=cfg,
+        qualification=NativeToolQualification("binding", lambda: True),
+        api_key_provider=_forbidden_credential,
+    )
+    assert brain.prepare_provider_payload(MESSAGES, cfg, tools=[TOOL]) is None
+    assert brain.prepare_provider_payload(MESSAGES, cfg, stream=True) is None
+    assert brain.prepare_provider_payload(MESSAGES, cfg) is not None

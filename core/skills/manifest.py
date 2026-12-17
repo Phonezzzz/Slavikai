@@ -105,6 +105,17 @@ def _parse_manifest(data: object) -> SkillManifest:
             raise SkillManifestError(f"duplicate skill id in manifest: {entry.id}")
         seen_ids.add(entry.id)
         skills.append(entry)
+    pattern_owners: dict[str, str] = {}
+    for entry in skills:
+        if entry.supporting or entry.deprecated:
+            continue
+        for pattern in entry.patterns:
+            normalized = pattern.strip().lower()
+            owner = pattern_owners.setdefault(normalized, entry.id)
+            if owner != entry.id:
+                raise SkillManifestError(
+                    f"pattern {normalized!r} claimed by both {owner} and {entry.id}"
+                )
     by_id = {entry.id: entry for entry in skills}
     for entry in skills:
         if entry.replaced_by is None:
@@ -170,6 +181,23 @@ def _parse_entry(raw: dict[str, object]) -> SkillEntry:
         or not path.endswith("/skill.md")
     ):
         raise SkillManifestError(f"skill {skill_id} path escapes skills root: {path}")
+    if path_parts[-2] != skill_id:
+        raise SkillManifestError(f"skill {skill_id} path directory does not match id: {path}")
+    for field, values in (
+        ("entrypoints", entrypoints),
+        ("patterns", patterns),
+        ("requires", requires),
+        ("tests", tests),
+    ):
+        normalized_values = [
+            value.strip().lower() if field == "patterns" else value for value in values
+        ]
+        if len(set(normalized_values)) != len(values):
+            raise SkillManifestError(f"skill {skill_id} {field} has duplicates")
+    for test_path in tests:
+        parts = Path(test_path).parts
+        if Path(test_path).is_absolute() or ".." in parts:
+            raise SkillManifestError(f"skill {skill_id} tests path escapes repo: {test_path}")
     return SkillEntry(
         id=skill_id,
         version=version,
@@ -191,7 +219,7 @@ def _parse_entry(raw: dict[str, object]) -> SkillEntry:
 
 def _require_str(raw: dict[str, object], key: str) -> str:
     value = raw.get(key)
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise SkillManifestError(f"{key} must be a non-empty string")
     return value
 
@@ -200,7 +228,7 @@ def _require_str_list(raw: dict[str, object], key: str) -> list[str]:
     value = raw.get(key)
     if not isinstance(value, list):
         raise SkillManifestError(f"{key} must be a list")
-    if not all(isinstance(item, str) and item for item in value):
+    if not all(isinstance(item, str) and item.strip() for item in value):
         raise SkillManifestError(f"{key} must be a list of non-empty strings")
     return list(value)
 
@@ -234,6 +262,6 @@ def _optional_str(raw: dict[str, object], key: str) -> str | None:
     value = raw.get(key)
     if value is None:
         return None
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise SkillManifestError(f"{key} must be a non-empty string")
     return value

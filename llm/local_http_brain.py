@@ -297,7 +297,14 @@ class LocalHttpBrain(Brain):
         cfg = self._resolve_config(config)
         if cfg is None:
             return None
-        effective_stream = stream and self._uses_sse_stream(config)
+        # Measure-only проба не вызывает credential handle: при
+        # qualification точный payload (tools/stream) без проверки
+        # binding неизвестен — честный None, а не вызов handle.
+        if self._qualification is not None and (tools or stream):
+            return None
+        if tools and not self.supports_native_tools:
+            return None
+        effective_stream = stream and self.supports_native_tools
         return self._build_chat_payload(cfg, messages, tools, stream=effective_stream)
 
     def generate_stream_events(

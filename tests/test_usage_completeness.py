@@ -15,6 +15,7 @@ from llm.stream_model import (
     iter_openai_sse_events,
 )
 from llm.types import LLMUsage, ModelConfig, ToolSpec
+from llm.usage import parse_reported_usage
 from llm.xai_brain import XAiBrain
 from shared.models import LLMMessage
 from tests.test_llm_clients import _mock_response
@@ -228,3 +229,18 @@ def test_invalid_usage_does_not_hide_provider_error():
         isinstance(event, Error) and event.message == "upstream rejected" for event in events
     )
     assert not any(isinstance(event, Usage) for event in events)
+
+
+def test_invalid_cache_miss_makes_cache_unknown() -> None:
+    usage = parse_reported_usage(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "total_tokens": 110,
+            "prompt_cache_hit_tokens": 40,
+            "prompt_cache_miss_tokens": "bad",
+        }
+    )
+    assert usage is not None
+    assert usage.cache_read_tokens is None
+    assert usage.cache_accounting is None

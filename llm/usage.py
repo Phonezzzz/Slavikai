@@ -42,8 +42,14 @@ def _cache_fields(
             elif "cached_tokens" in details and _valid_count(details.get("cached_tokens")) is None:
                 invalid_shape = True
             candidates.append((_details_cached_tokens(raw, key), None, "subset_of_prompt"))
-    if "prompt_cache_hit_tokens" in raw:
+    if "prompt_cache_hit_tokens" in raw or "prompt_cache_miss_tokens" in raw:
         # prompt_cache_miss_tokens намеренно не маппится в cache_write: miss != write.
+        # Но присутствующий невалидный miss — невалидная часть shape.
+        if (
+            "prompt_cache_miss_tokens" in raw
+            and _valid_count(raw.get("prompt_cache_miss_tokens")) is None
+        ):
+            invalid_shape = True
         if _valid_count(raw.get("prompt_cache_hit_tokens")) is None:
             invalid_shape = True
         candidates.append(
