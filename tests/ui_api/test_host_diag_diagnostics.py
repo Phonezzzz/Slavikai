@@ -26,6 +26,7 @@ from host_bridge.protocol import (
 )
 from server.bridge_client import BridgeCallResult
 from server.http import app as http_app
+from server.http.common import host_diag
 from server.http.common.host_diag import (
     STATE_KNOWN,
     STATE_NOT_CONFIGURED,
@@ -537,6 +538,23 @@ def test_reader_transport_failure_is_unknown() -> None:
     assert payloads["host"]["reason"] == "unknown_outcome"
     assert payloads["host"]["error"] == "transport"
     assert payloads["service"]["state"] == STATE_KNOWN
+    assert "secret" not in json.dumps(payloads)
+
+
+def test_reader_interpret_failure_unknowns_only_its_section(monkeypatch) -> None:
+    # An answer shape the interpreter did not foresee must not escape
+    # into the diagnostics handler (Gemini #450): only its section
+    # goes unknown/malformed, the others still answer.
+    def boom(result: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("unforeseen shape: secret")
+
+    monkeypatch.setattr(host_diag, "interpret_disk", boom)
+    bridge = _FakeBridge(results=_all_results())
+    payloads = asyncio.run(HostDiagReader(bridge).read(principal_id="owner"))
+    assert payloads["disk"]["state"] == STATE_UNKNOWN
+    assert payloads["disk"]["reason"] == "malformed_result"
+    assert payloads["service"]["state"] == STATE_KNOWN
+    assert payloads["host"]["state"] == STATE_KNOWN
     assert "secret" not in json.dumps(payloads)
 
 

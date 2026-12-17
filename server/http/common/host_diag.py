@@ -449,4 +449,11 @@ class HostDiagReader:
         except OSError as exc:
             logger.warning("Host bridge %s transport failure: %s", capability, exc)
             return _unknown(builder, error=ERROR_TRANSPORT)
-        return interpret(call.result)
+        try:
+            return interpret(call.result)
+        except Exception:  # noqa: BLE001 - a section must fail closed, not 500
+            # The interpreters validate every field, but an answer
+            # shape nobody foresaw must unknown only its own section,
+            # never fail the whole diagnostics request (Gemini #450).
+            logger.exception("Host bridge %s answer could not be interpreted", capability)
+            return builder(state=STATE_UNKNOWN, reason=REASON_MALFORMED)

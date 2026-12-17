@@ -21,6 +21,7 @@ from host_bridge.client import BridgeClientError
 from host_bridge.protocol import CAPABILITY_DESKTOP_STOP_STATE
 from server.bridge_client import BridgeCallResult
 from server.http import app as http_app
+from server.http.common import desktop_health
 from server.http.common.desktop_health import (
     STATE_KNOWN,
     STATE_NOT_CONFIGURED,
@@ -135,6 +136,27 @@ def test_negative_counter_is_malformed() -> None:
     assert payload["state"] == STATE_UNKNOWN
     assert payload["unconfirmed_stop_count"] is None
     assert payload["reason"] == "malformed_result"
+
+
+def test_huge_counter_is_malformed_not_republished() -> None:
+    payload = _read({"unconfirmed_stop_count": 10**400})
+    assert payload["state"] == STATE_UNKNOWN
+    assert payload["unconfirmed_stop_count"] is None
+    assert payload["reason"] == "malformed_result"
+
+
+def test_interpret_failure_is_unknown_not_a_crash(monkeypatch) -> None:
+    # Same class as Gemini #450: an unforeseen answer shape must
+    # unknown the counter, never escape into the diagnostics handler.
+    def boom(result: dict[str, object]) -> object:
+        raise RuntimeError("unforeseen shape: secret")
+
+    monkeypatch.setattr(desktop_health, "interpret_desktop_health", boom)
+    payload = _read({"unconfirmed_stop_count": 1})
+    assert payload["state"] == STATE_UNKNOWN
+    assert payload["unconfirmed_stop_count"] is None
+    assert payload["reason"] == "malformed_result"
+    assert "secret" not in json.dumps(payload)
 
 
 def test_lost_answer_is_unknown_not_zero() -> None:

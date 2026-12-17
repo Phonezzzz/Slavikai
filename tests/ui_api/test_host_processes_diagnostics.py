@@ -23,6 +23,7 @@ from host_bridge.client import BridgeClientError
 from host_bridge.protocol import CAPABILITY_DIAG_PROCESS_LIST
 from server.bridge_client import BridgeCallResult
 from server.http import app as http_app
+from server.http.common import host_processes
 from server.http.common.host_processes import (
     PROCESS_STATES,
     STATE_KNOWN,
@@ -217,6 +218,27 @@ def test_lost_answer_is_unknown_not_zero() -> None:
     assert payload["reason"] == "unknown_outcome"
     # Only the machine code travels; the exception text does not.
     assert payload["error"] == "request_timeout"
+    assert "secret" not in json.dumps(payload)
+
+
+def test_huge_count_is_malformed_not_republished() -> None:
+    payload, _ = _read(_result(count=10**400, truncated=True))
+    assert payload["state"] == STATE_UNKNOWN
+    assert payload["count"] is None
+    assert payload["reason"] == "malformed_result"
+
+
+def test_interpret_failure_is_unknown_not_a_crash(monkeypatch) -> None:
+    # Same class as Gemini #450: an unforeseen answer shape must
+    # unknown the summary, never escape into the diagnostics handler.
+    def boom(result: dict[str, object]) -> object:
+        raise RuntimeError("unforeseen shape: secret")
+
+    monkeypatch.setattr(host_processes, "interpret_host_processes", boom)
+    payload, _ = _read(_result("running"))
+    assert payload["state"] == STATE_UNKNOWN
+    assert payload["count"] is None
+    assert payload["reason"] == "malformed_result"
     assert "secret" not in json.dumps(payload)
 
 

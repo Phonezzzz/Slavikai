@@ -119,7 +119,7 @@ def interpret_desktop_health(result: dict[str, object]) -> DesktopHealthOutcome:
     count = result.get("unconfirmed_stop_count")
     # ``type(...) is int`` (not isinstance) keeps bool out. A known 0
     # means an empty registry right now, never a completed Run.
-    if type(count) is not int or count < 0:
+    if type(count) is not int or not 0 <= count <= 2**63 - 1:
         return _unknown(REASON_MALFORMED)
     return DesktopHealthOutcome(
         state=STATE_KNOWN,
@@ -158,4 +158,8 @@ class DesktopHealthReader:
         except OSError as exc:
             logger.warning("Host bridge desktop stop state transport failure: %s", exc)
             return _unknown(REASON_UNKNOWN, error=ERROR_TRANSPORT)
-        return interpret_desktop_health(call.result)
+        try:
+            return interpret_desktop_health(call.result)
+        except Exception:  # noqa: BLE001 - diagnostics must fail closed, not 500
+            logger.exception("Host bridge desktop stop state answer could not be interpreted")
+            return _unknown(REASON_MALFORMED)

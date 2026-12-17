@@ -166,7 +166,7 @@ def interpret_host_processes(result: dict[str, object]) -> HostProcessesOutcome:
     count = result.get("count")
     processes = result.get("processes")
     truncated = result.get("truncated")
-    if type(count) is not int or count < 0:
+    if type(count) is not int or not 0 <= count <= 2**63 - 1:
         return _unknown(REASON_MALFORMED)
     if not isinstance(processes, list) or type(truncated) is not bool:
         return _unknown(REASON_MALFORMED)
@@ -222,4 +222,8 @@ class HostProcessesReader:
         except OSError as exc:
             logger.warning("Host bridge diag process_list transport failure: %s", exc)
             return _unknown(REASON_UNKNOWN, error=ERROR_TRANSPORT)
-        return interpret_host_processes(call.result)
+        try:
+            return interpret_host_processes(call.result)
+        except Exception:  # noqa: BLE001 - diagnostics must fail closed, not 500
+            logger.exception("Host bridge diag process_list answer could not be interpreted")
+            return _unknown(REASON_MALFORMED)
