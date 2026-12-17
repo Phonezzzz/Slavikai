@@ -141,7 +141,7 @@ class OpenRouterBrain(Brain):
             else None
         )
 
-        usage = parse_reported_usage(data.get("usage"))
+        usage = parse_reported_usage(data.get("usage"), provider="openrouter")
 
         return LLMResult(text=content, reasoning=reasoning, usage=usage, raw=data)
 
@@ -176,7 +176,9 @@ class OpenRouterBrain(Brain):
             reject_redirect(response)
             response.encoding = "utf-8"
             yield from iter_cancellable(
-                iter_openai_sse_events(response.iter_lines(decode_unicode=True)),
+                iter_openai_sse_events(
+                    response.iter_lines(decode_unicode=True), provider="openrouter"
+                ),
                 cancellation_token=cancellation_token,
             )
 

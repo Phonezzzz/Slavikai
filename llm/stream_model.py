@@ -77,8 +77,11 @@ class _PendingToolCall:
 class OpenAIStreamEventAdapter:
     """Преобразует OpenAI-совместимый поток в типизированные события."""
 
-    def __init__(self, *, text_mode: StreamTextMode = "append") -> None:
+    def __init__(
+        self, *, text_mode: StreamTextMode = "append", provider: str | None = None
+    ) -> None:
         self.text_mode = text_mode
+        self.provider = provider
         self._pending_calls: dict[int, _PendingToolCall] = {}
         self._finish_reason: str | None = None
         self._terminal_error = False
@@ -109,7 +112,7 @@ class OpenAIStreamEventAdapter:
                 if isinstance(finish_reason_raw, str) and finish_reason_raw:
                     self._finish_reason = finish_reason_raw
 
-        usage = parse_reported_usage(payload.get("usage"))
+        usage = parse_reported_usage(payload.get("usage"), provider=self.provider)
         if usage is not None:
             events.append(Usage(usage=usage))
         return events
@@ -220,8 +223,9 @@ def iter_openai_sse_events(
     raw_lines: Iterable[str | bytes],
     *,
     text_mode: StreamTextMode = "append",
+    provider: str | None = None,
 ) -> Iterator[StreamEvent]:
-    adapter = OpenAIStreamEventAdapter(text_mode=text_mode)
+    adapter = OpenAIStreamEventAdapter(text_mode=text_mode, provider=provider)
     for raw_line in raw_lines:
         line = (
             raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line

@@ -241,7 +241,7 @@ class DeepSeekBrain(Brain):
             else None
         )
 
-        usage = parse_reported_usage(data.get("usage"))
+        usage = parse_reported_usage(data.get("usage"), provider="deepseek")
 
         return LLMResult(
             text=content,
@@ -278,6 +278,8 @@ class DeepSeekBrain(Brain):
             reject_redirect(response)
             response.encoding = "utf-8"
             yield from iter_cancellable(
-                iter_openai_sse_events(response.iter_lines(decode_unicode=True)),
+                iter_openai_sse_events(
+                    response.iter_lines(decode_unicode=True), provider="deepseek"
+                ),
                 cancellation_token=cancellation_token,
             )

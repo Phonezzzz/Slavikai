@@ -208,3 +208,17 @@ def test_invalid_details_beside_valid_shape_is_unknown() -> None:
     )
     assert usage is not None
     assert usage.cache_read_tokens is None
+
+
+def test_unknown_accounting_provider_does_not_compute_fresh() -> None:
+    raw = {**CORE, "prompt_tokens_details": {"cached_tokens": 80}}
+    for provider in ("openrouter", "local", "inception", "custom-foo"):
+        usage = parse_reported_usage(raw, provider=provider)
+        assert usage is not None
+        assert usage.cache_read_tokens == 80
+        assert usage.cache_accounting is None
+        assert fresh_prompt_tokens(usage) is None
+    qualified = parse_reported_usage(raw, provider="chatgpt-plan-" + "a" * 32)
+    assert qualified is not None and fresh_prompt_tokens(qualified) == 20
+    known = parse_reported_usage(raw, provider="xai")
+    assert known is not None and fresh_prompt_tokens(known) == 20

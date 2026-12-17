@@ -86,7 +86,7 @@ def _cache_fields(
     return known[0]
 
 
-def parse_reported_usage(raw: JSONValue) -> LLMUsage | None:
+def parse_reported_usage(raw: JSONValue, *, provider: str | None = None) -> LLMUsage | None:
     """Полные сообщённые counters либо unknown; это не проверка billing или quota.
 
     Ядро (prompt/completion/total) — all-or-nothing, как раньше. Cache-поля
@@ -102,6 +102,12 @@ def parse_reported_usage(raw: JSONValue) -> LLMUsage | None:
             return None
         counts.append(value)
     cache_read, cache_write, accounting = _cache_fields(raw)
+    if provider is not None:
+        from llm.capabilities import cache_capability_for
+
+        capability = cache_capability_for(provider)
+        if capability is None or capability.cache_accounting != "subset_of_prompt":
+            accounting = None
     return LLMUsage(
         prompt_tokens=counts[0],
         completion_tokens=counts[1],

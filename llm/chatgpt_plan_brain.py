@@ -239,7 +239,7 @@ def _function_call(item: dict[str, JSONValue]) -> ToolCall:
     return ToolCall(call_id, name, arguments, raw)
 
 
-def _completed(response: JSONValue, tools: list[ToolSpec] | None) -> LLMResult:
+def _completed(response: JSONValue, tools: list[ToolSpec] | None, provider: str) -> LLMResult:
     if not isinstance(response, dict) or response.get("status") != "completed":
         raise _protocol_error()
     output = response.get("output")
@@ -287,7 +287,7 @@ def _completed(response: JSONValue, tools: list[ToolSpec] | None) -> LLMResult:
         }
         if "input_tokens_details" in raw_usage:
             normalized_usage["input_tokens_details"] = raw_usage["input_tokens_details"]
-        usage = parse_reported_usage(normalized_usage)
+        usage = parse_reported_usage(normalized_usage, provider=provider)
     return LLMResult(
         text="".join(texts),
         usage=usage,
@@ -429,7 +429,7 @@ class ChatGPTPlanBrain(Brain):
                             raise _protocol_error()
                         yield delta
                     elif kind == "response.completed":
-                        result = _completed(event.get("response"), tools)
+                        result = _completed(event.get("response"), tools, active.provider)
                         self._plan.validate_grant(self._principal, active.provider)
                         return result
                     elif kind == "response.incomplete":

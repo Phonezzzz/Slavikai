@@ -91,7 +91,7 @@ def _extract_usage(data: dict[str, JSONValue]) -> LLMUsage | None:
     for key in ("prompt_tokens_details", "input_tokens_details"):
         if key in usage_block:
             normalized[key] = usage_block[key]
-    return parse_reported_usage(normalized)
+    return parse_reported_usage(normalized, provider="xai")
 
 
 def _extract_citations(data: dict[str, JSONValue]) -> list[JSONValue] | None:
@@ -541,7 +541,7 @@ class XAiBrain(Brain):
             reject_redirect(response)
             response.encoding = "utf-8"
             yield from iter_cancellable(
-                iter_openai_sse_events(response.iter_lines(decode_unicode=True)),
+                iter_openai_sse_events(response.iter_lines(decode_unicode=True), provider="xai"),
                 cancellation_token=cancellation_token,
             )
 

@@ -180,6 +180,8 @@ principal-scoping у хранилищ разные, а смысловая гра
    лимит на conflict-атомы; pack пропускает невмещающийся атом и точный fit.
    Slice 50 (2026-12-17): stub называет ближайший вызов, имя инструмента
    санитизируется, stub очищает reasoning/tool_calls/responses_items.
+   Slice 51 (2026-12-17): cache accounting provider-aware; unknown
+   маршруты не вычисляют fresh, read/write сохраняются как reported.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

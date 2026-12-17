@@ -168,7 +168,7 @@ class InceptionBrain(Brain):
             else None
         )
 
-        usage = parse_reported_usage(data.get("usage"))
+        usage = parse_reported_usage(data.get("usage"), provider="inception")
 
         return LLMResult(text=content, reasoning=reasoning, usage=usage, raw=data)
 
@@ -204,6 +204,7 @@ class InceptionBrain(Brain):
                 iter_openai_sse_events(
                     response.iter_lines(decode_unicode=True),
                     text_mode=stream_mode,
+                    provider="inception",
                 ),
                 cancellation_token=cancellation_token,
             )

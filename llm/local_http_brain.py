@@ -128,7 +128,7 @@ def _parse_chat_result(data_json: object) -> LLMResult:
         else None
     )
 
-    usage = parse_reported_usage(data.get("usage"))
+    usage = parse_reported_usage(data.get("usage"), provider="local")
 
     return LLMResult(
         text=content,
@@ -347,7 +347,8 @@ class LocalHttpBrain(Brain):
                 )
             ) as lines:
                 yield from iter_cancellable(
-                    iter_openai_sse_events(lines), cancellation_token=cancellation_token
+                    iter_openai_sse_events(lines, provider="local"),
+                    cancellation_token=cancellation_token,
                 )
         except GenerationCancelled:
             yield Done(finish_reason="cancelled")
