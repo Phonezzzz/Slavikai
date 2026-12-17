@@ -145,33 +145,62 @@ def test_no_raw_extra_payloads_under_server() -> None:
     assert _guard_violations(_extra_violations) == []
 
 
+def _log_event_violations(tree: ast.Module) -> tuple[list[str], set[str]]:
+    """Static/registered check for log_event, positional or keyword form."""
+    violations: list[str] = []
+    seen_events: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        if name != "log_event":
+            continue
+        keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        event_node = node.args[2] if len(node.args) > 2 else keywords.get("event")
+        message_node = node.args[3] if len(node.args) > 3 else keywords.get("message")
+        if event_node is None or message_node is None:
+            violations.append(f"{node.lineno}: log_event needs logger/level/event/message")
+            continue
+        if not (isinstance(event_node, ast.Constant) and isinstance(event_node.value, str)):
+            violations.append(f"{node.lineno}: event code is not a static string")
+        elif event_node.value not in EVENT_CODES:
+            violations.append(f"{node.lineno}: unregistered event {event_node.value!r}")
+        else:
+            seen_events.add(event_node.value)
+        if not (isinstance(message_node, ast.Constant) and isinstance(message_node.value, str)):
+            violations.append(f"{node.lineno}: message is not a static string")
+    return violations, seen_events
+
+
 def test_log_event_call_sites_are_static_and_registered() -> None:
     violations: list[str] = []
     seen_events: set[str] = set()
     for path in _server_sources():
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
-            if name != "log_event":
-                continue
-            where = f"{path.relative_to(SERVER_ROOT)}:{node.lineno}"
-            if len(node.args) < 4:
-                violations.append(f"{where}: log_event needs logger/level/event/message")
-                continue
-            event_node, message_node = node.args[2], node.args[3]
-            if not (isinstance(event_node, ast.Constant) and isinstance(event_node.value, str)):
-                violations.append(f"{where}: event code is not a static string")
-            elif event_node.value not in EVENT_CODES:
-                violations.append(f"{where}: unregistered event {event_node.value!r}")
-            else:
-                seen_events.add(event_node.value)
-            if not (isinstance(message_node, ast.Constant) and isinstance(message_node.value, str)):
-                violations.append(f"{where}: message is not a static string")
+        found, seen = _log_event_violations(tree)
+        violations.extend(f"{path.relative_to(SERVER_ROOT)}:{item}" for item in found)
+        seen_events |= seen
     assert violations == []
     assert seen_events  # the guard actually observed call sites
+
+
+@pytest.mark.parametrize(
+    "source,expected_violations",
+    [
+        ("log_event(logger, 20, 'server.starting', 'x')", []),
+        ("log_event(logger, 20, event='server.starting', message='x')", []),
+        ("log_event(logger, 20, event=code, message='x')", ["event code"]),
+        ("log_event(logger, 20, 'server.starting', message=f'{x}')", ["message"]),
+        ("log_event(logger, 20, 'made.up', 'x')", ["unregistered"]),
+        ("log_event(logger, 20)", ["needs logger"]),
+    ],
+)
+def test_log_event_guard_keyword_form(source, expected_violations) -> None:
+    violations, _seen = _log_event_violations(ast.parse(source))
+    assert len(violations) == len(expected_violations)
+    for fragment in expected_violations:
+        assert any(fragment in item for item in violations)
 
 
 def test_no_print_or_stderr_writes_under_server() -> None:

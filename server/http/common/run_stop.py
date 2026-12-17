@@ -195,7 +195,7 @@ def _failure_reason(exc: BridgeClientError) -> str:
     return REASON_UNKNOWN if exc.code in _UNKNOWN_OUTCOME_CODES else REASON_REFUSED
 
 
-def _log_stop_failed(run_id: str, *, reason_code: str) -> None:
+def _log_stop_failed(run_id: str | None, *, reason_code: str) -> None:
     """Structured STOP-failure record; run_id only when it is opaque.
 
     The message is static here, not a caller parameter, so no caller
