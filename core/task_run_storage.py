@@ -12,8 +12,15 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+from core.run_state_projection import (
+    MAX_TRANSITIONS,
+    EvidenceRef,
+    IntelligenceProjection,
+    InteractionProjection,
+    _project,
+)
 from core.run_state_stop import (
     MAX_STOP_RECORDS,
     RunStopCapacityError,
@@ -211,6 +218,15 @@ class ApprovalGrantRefusedError(RunConflictError):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def _validate_reason_code(reason_code: str) -> None:
+    if (
+        not reason_code
+        or len(reason_code) > 128
+        or not all(char.isascii() and (char.isalnum() or char == "_") for char in reason_code)
+    ):
+        raise ValueError("Invalid transition reason code")
 
 
 def _stored_continuation_version(value: object, where: str) -> int:
@@ -1158,12 +1174,7 @@ class TaskRunStore:
     ) -> TaskRun:
         if not isinstance(state, RunState) or not isinstance(authority, TransitionAuthority):
             raise ValueError("Typed transition state/authority required")
-        if (
-            not reason_code
-            or len(reason_code) > 128
-            or not all(char.isascii() and (char.isalnum() or char == "_") for char in reason_code)
-        ):
-            raise ValueError("Invalid transition reason code")
+        _validate_reason_code(reason_code)
         current = self._record(scope, self._owned_row(conn, scope, task_run_id))
         if current.version != expected_version:
             raise RunConflictError("Stale run version")
@@ -1487,23 +1498,20 @@ class TaskRunStore:
     def events(self, scope: RunScope, task_run_id: str) -> tuple[RunTransition, ...]:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN")
-            self._owned_row(conn, scope, task_run_id)
-            rows = conn.execute(
-                "SELECT * FROM run_transitions WHERE task_run_id = ? ORDER BY version",
-                (task_run_id,),
-            ).fetchall()
-            return tuple(
-                RunTransition(
-                    version=row["version"],
-                    prior_state=RunState(row["prior_state"]) if row["prior_state"] else None,
-                    state=RunState(row["state"]),
-                    authority=TransitionAuthority(row["authority"]),
-                    reason_code=row["reason_code"],
-                    occurred_at=row["occurred_at"],
-                    submission_id=row["submission_id"],
-                )
-                for row in rows
-            )
+            _, history = self._owned_history(conn, scope, task_run_id)
+            return tuple(self._event(row) for row in history)
+
+    @staticmethod
+    def _event(row: sqlite3.Row) -> RunTransition:
+        return RunTransition(
+            version=row["version"],
+            prior_state=RunState(row["prior_state"]) if row["prior_state"] else None,
+            state=RunState(row["state"]),
+            authority=TransitionAuthority(row["authority"]),
+            reason_code=row["reason_code"],
+            occurred_at=row["occurred_at"],
+            submission_id=row["submission_id"],
+        )
 
     # E05-T04: durable operating state. Every fact is appended as a new version of
     # its kind (immutable triggers make history append-only), bounded in size and
@@ -1981,16 +1989,24 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN")
             self._owned_row(conn, scope, task_run_id)
-            rows = conn.execute(
-                "SELECT kind, version, schema_version, payload, payload_sha256 "
-                "FROM run_state_records WHERE task_run_id = ? ORDER BY kind, version",
-                (task_run_id,),
-            ).fetchall()
-        latest: dict[str, sqlite3.Row] = {}
-        for row in rows:
-            latest[str(row["kind"])] = row
+            rows = self._latest_records(conn, task_run_id)
+        return self._operating_state(rows)
+
+    @staticmethod
+    def _latest_records(conn: sqlite3.Connection, task_run_id: str) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT kind, version, schema_version, payload, payload_sha256 "
+            "FROM run_state_records JOIN ("
+            "SELECT task_run_id, kind, MAX(version) AS version FROM run_state_records "
+            "WHERE task_run_id = ? GROUP BY task_run_id, kind"
+            ") USING (task_run_id, kind, version) ORDER BY kind",
+            (task_run_id,),
+        ).fetchall()
+
+    def _operating_state(self, rows: Sequence[sqlite3.Row]) -> RunOperatingState:
         state = RunOperatingState()
-        for kind, row in latest.items():
+        for row in rows:
+            kind = row["kind"]
             payload = self._verified_payload(row)
             if kind == "policy":
                 state = replace(state, policy=RunPolicyState.from_payload(payload))
@@ -2029,6 +2045,124 @@ class TaskRunStore:
             else:
                 state = replace(state, outcome=RunOutcomeState.from_payload(payload))
         return state
+
+    def interaction_projection(
+        self,
+        scope: RunScope,
+        task_run_id: str,
+        *,
+        after_version: int = -1,
+        limit: int = MAX_TRANSITIONS,
+    ) -> InteractionProjection:
+        """K-7. Передать Interaction только результат. Курсор исключающий, -1 включает приём."""
+        if (
+            type(after_version) is not int
+            or after_version < -1
+            or type(limit) is not int
+            or not 1 <= limit <= MAX_TRANSITIONS
+        ):
+            raise ValueError("K-7: недопустимый курсор или размер страницы")
+        return self._projections(scope, task_run_id, after_version, limit)[0]
+
+    def intelligence_projection(self, scope: RunScope, task_run_id: str) -> IntelligenceProjection:
+        """K-7. Только факты для Intelligence. Перед зависимым действием читать заново."""
+        return self._projections(scope, task_run_id, -1, 0)[1]
+
+    def _projections(
+        self, scope: RunScope, task_run_id: str, after: int, limit: int
+    ) -> tuple[InteractionProjection, IntelligenceProjection]:
+        # BEGIN до первой выборки фиксирует один снимок даже при конкурентном commit в WAL.
+        with closing(self._connect()) as conn, conn:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("BEGIN")
+            try:
+                row, history = self._owned_history(conn, scope, task_run_id)
+                run = self._record(scope, row)
+                goal = conn.execute(
+                    "SELECT goal FROM task_revisions WHERE task_id=? AND revision=?",
+                    (run.task_id, run.task_revision),
+                ).fetchone()[0]
+                if (
+                    not isinstance(goal, str)
+                    or not goal.strip()
+                    or len(goal.encode()) > 1024 * 1024
+                    or type(run.version) is not int
+                    or str(UUID(run.attempt_id)) != run.attempt_id
+                ):
+                    raise RunStateCorruptError("K-7: повреждена запись Run")
+                rows = self._latest_records(conn, task_run_id)
+                for record in rows:
+                    if (
+                        type(record["version"]) is not int
+                        or record["version"] < 1
+                        or not isinstance(record["payload"], str)
+                        or len(record["payload"].encode()) > MAX_RUN_STATE_PAYLOAD_BYTES
+                    ):
+                        raise RunStateCorruptError("K-7: повреждена запись состояния")
+                state = self._operating_state(rows)
+                try:
+                    submission = self._read_submission(conn, run)
+                except LookupError:
+                    submission = None
+                if submission is not None:
+                    UUID(submission.submission_id)
+                transitions = tuple(self._event(r) for r in history)
+                for event in transitions:
+                    _validate_reason_code(event.reason_code)
+                    if datetime.fromisoformat(event.occurred_at).tzinfo is None:
+                        raise RunStateCorruptError("K-7: время перехода без часового пояса")
+                    if event.state == RunState.RESULT_SUBMITTED:
+                        if submission is None or submission.version != event.version:
+                            raise RunStateCorruptError("K-7: отсутствует результат")
+                    elif event.submission_id is not None:
+                        raise RunStateCorruptError("K-7: неверная привязка результата")
+                refs, truncated = self._evidence_refs(conn, run)
+                return _project(
+                    run,
+                    goal,
+                    state,
+                    tuple((r["kind"], r["version"], r["payload_sha256"]) for r in rows),
+                    submission,
+                    refs,
+                    truncated,
+                    transitions,
+                    after,
+                    limit,
+                )
+            except (ValueError, RuntimeError, TypeError, AttributeError, KeyError, IndexError):
+                # Скрываем и данные, и внутреннюю структуру повреждённой записи.
+                raise RunStateCorruptError("K-7: повреждены данные Run") from None
+
+    @staticmethod
+    def _evidence_refs(
+        conn: sqlite3.Connection, run: TaskRun
+    ) -> tuple[tuple[EvidenceRef, ...], bool]:
+        # В continuation ссылки могут отсутствовать. Источник фактов — журнал захвата.
+        rows = conn.execute(
+            "SELECT o.operation_id, o.tool_attempt_id, o.run_attempt_id, "
+            "t.state AS admission_state, e.result_id FROM tool_operations o "
+            "LEFT JOIN run_transitions t ON t.task_run_id=o.task_run_id "
+            "AND t.version=o.run_version "
+            "LEFT JOIN tool_observations e ON e.operation_id=o.operation_id "
+            "WHERE o.task_run_id=? ORDER BY o.rowid DESC LIMIT ?",
+            (run.task_run_id, MAX_RUN_STATE_REFS + 1),
+        ).fetchall()
+        refs = []
+        for row in rows[:MAX_RUN_STATE_REFS]:
+            if (
+                row["run_attempt_id"] != run.attempt_id
+                or row["admission_state"] != RunState.RUNNING
+            ):
+                raise RunStateCorruptError("K-7: неверная привязка операции")
+            result = row["result_id"]
+            refs.append(
+                EvidenceRef(
+                    str(UUID(row["operation_id"])),
+                    str(UUID(row["tool_attempt_id"])),
+                    str(UUID(result)) if result is not None else None,
+                )
+            )
+        return tuple(refs), len(rows) > MAX_RUN_STATE_REFS
 
     # E05-T07 / K-12: durable STOP fence keyed by (principal_id, run_id, target).
     # Records are bounded, never evicted and read back after a restart; an
@@ -2246,6 +2380,12 @@ class TaskRunStore:
 
     @staticmethod
     def _owned_row(conn: sqlite3.Connection, scope: RunScope, run_id: str) -> sqlite3.Row:
+        return TaskRunStore._owned_history(conn, scope, run_id)[0]
+
+    @staticmethod
+    def _owned_history(
+        conn: sqlite3.Connection, scope: RunScope, run_id: str
+    ) -> tuple[sqlite3.Row, list[sqlite3.Row]]:
         row = conn.execute(
             """SELECT r.* FROM task_runs r JOIN task_revisions t
             ON t.task_id = r.task_id AND t.revision = r.task_revision
@@ -2276,7 +2416,7 @@ class TaskRunStore:
         )
         if row["terminal_at"] != expected_terminal:
             raise RuntimeError("Terminal history is inconsistent")
-        return cast(sqlite3.Row, row)
+        return cast(sqlite3.Row, row), history
 
     @staticmethod
     def _record(scope: RunScope, row: sqlite3.Row) -> TaskRun:
