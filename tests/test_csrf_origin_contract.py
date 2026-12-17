@@ -1,0 +1,222 @@
+"""Cross-site request forgery contract for ambient-auth API surfaces.
+
+The UI API authenticates by ambient browser state (Cloudflare Access
+cookie exchanged for a JWT at the edge, the UI auth cookie, or the
+loopback local bypass which needs no credential at all), and the
+local bypass also admits the automation surfaces.  A cross-site page
+in the owner's browser can therefore POST to these surfaces (form or
+``fetch`` no-cors with a ``text/plain`` JSON body, which the handlers
+parse regardless of content type) unless the server checks the
+browser-attested origin.  Bearer automation clients are not browsers
+and send no ``Origin``; a browser mutation always carries one.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from config.http_server_config import HttpAuthConfig
+from server.http_api import create_app
+from server.metrics import metrics_snapshot
+from server.ui_session_storage import InMemoryUISessionStorage
+from tests.ui_api.fakes import DummyAgent
+
+EVIL_ORIGIN = "https://evil.example"
+
+
+def _local_bypass_app():
+    return create_app(
+        agent=DummyAgent(),
+        max_request_bytes=1_000_000,
+        ui_storage=InMemoryUISessionStorage(),
+        auth_config=HttpAuthConfig(api_token="", allow_unauth_local=True),
+    )
+
+
+def _invalid_origin_denials() -> int:
+    snapshot = metrics_snapshot()
+    metrics = snapshot["metrics"]
+    assert isinstance(metrics, dict)
+    series = metrics["auth_denials_total"]
+    assert isinstance(series, list)
+    for entry in series:
+        assert isinstance(entry, dict)
+        labels = entry["labels"]
+        assert isinstance(labels, dict)
+        if labels.get("reason") == "invalid_origin":
+            value = entry["value"]
+            assert isinstance(value, int)
+            return value
+    return 0
+
+
+def test_cross_site_mutations_are_refused_before_the_handler() -> None:
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            same_origin = str(client.make_url("/")).rstrip("/")
+            before = _invalid_origin_denials()
+
+            # Cross-site browser POST (form / no-cors fetch): refused,
+            # and the handler never ran, so no folder exists.
+            refused = await client.post(
+                "/ui/api/folders",
+                json={"name": "csrf-folder"},
+                headers={"Origin": EVIL_ORIGIN},
+            )
+            assert refused.status == 403
+            payload = await refused.json()
+            assert payload["error"]["code"] == "invalid_origin"
+            folders = await (await client.get("/ui/api/folders")).json()
+            assert folders["folders"] == []
+
+            # Fetch metadata alone (no Origin) also attests cross-site.
+            refused_meta = await client.post(
+                "/ui/api/folders",
+                json={"name": "csrf-meta"},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            )
+            assert refused_meta.status == 403
+            assert (await refused_meta.json())["error"]["code"] == "invalid_origin"
+
+            # A same-site (sibling subdomain) attestation is not
+            # same-origin, even with a matching Origin header value.
+            refused_same_site = await client.post(
+                "/ui/api/folders",
+                json={"name": "csrf-same-site"},
+                headers={"Origin": same_origin, "Sec-Fetch-Site": "same-site"},
+            )
+            assert refused_same_site.status == 403
+
+            # Sandboxed / opaque origins serialize as "null".
+            refused_null = await client.post(
+                "/ui/api/folders",
+                json={"name": "csrf-null"},
+                headers={"Origin": "null"},
+            )
+            assert refused_null.status == 403
+
+            # Malformed and path-carrying Origin values never match.
+            for bad_origin in ("not a url", f"{same_origin}/path", f"{same_origin}, {EVIL_ORIGIN}"):
+                refused_bad = await client.post(
+                    "/ui/api/folders",
+                    json={"name": "csrf-bad"},
+                    headers={"Origin": bad_origin},
+                )
+                assert refused_bad.status == 403, bad_origin
+
+            folders = await (await client.get("/ui/api/folders")).json()
+            assert folders["folders"] == []
+            assert _invalid_origin_denials() > before
+
+            # The real UI (same-origin) and non-browser clients (no
+            # Origin at all) keep working.
+            created = await client.post(
+                "/ui/api/folders",
+                json={"name": "ui-folder"},
+                headers={"Origin": same_origin, "Sec-Fetch-Site": "same-origin"},
+            )
+            assert created.status == 200
+            created_no_origin = await client.post("/ui/api/folders", json={"name": "curl-folder"})
+            assert created_no_origin.status == 200
+            folders = await (await client.get("/ui/api/folders")).json()
+            assert {folder["name"] for folder in folders["folders"]} == {
+                "ui-folder",
+                "curl-folder",
+            }
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_automation_surfaces_refuse_cross_site_mutations_under_local_bypass() -> None:
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            for path, body in (
+                ("/v1/chat/completions", {"model": "x", "messages": []}),
+                ("/slavik/feedback", {"interaction_id": "x", "rating": "good"}),
+                ("/slavik/approve-session", {"session_id": "x"}),
+            ):
+                refused = await client.post(path, json=body, headers={"Origin": EVIL_ORIGIN})
+                assert refused.status == 403, path
+                assert (await refused.json())["error"]["code"] == "invalid_origin"
+            # Bearer-style non-browser automation (no Origin) is not
+            # refused by the origin guard; the handler decides.
+            allowed = await client.post(
+                "/slavik/feedback",
+                json={"interaction_id": "missing", "rating": "good", "labels": []},
+            )
+            assert allowed.status != 403
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_cross_site_fetch_metadata_refuses_ui_api_reads_but_not_navigation() -> None:
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            # Effectful GET surfaces must not be triggerable cross-site
+            # (img/script tags carry ambient auth but no Origin on GET).
+            refused = await client.get("/ui/api/status", headers={"Sec-Fetch-Site": "cross-site"})
+            assert refused.status == 403
+            assert (await refused.json())["error"]["code"] == "invalid_origin"
+
+            refused_origin = await client.get("/ui/api/status", headers={"Origin": EVIL_ORIGIN})
+            assert refused_origin.status == 403
+
+            for fetch_site in ("same-origin", "none"):
+                allowed = await client.get("/ui/api/status", headers={"Sec-Fetch-Site": fetch_site})
+                assert allowed.status == 200, fetch_site
+
+            # Plain navigation / health are not API surfaces.
+            health = await client.get("/healthz", headers={"Sec-Fetch-Site": "cross-site"})
+            assert health.status == 200
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_login_and_logout_are_guarded_despite_being_public_paths() -> None:
+    async def run() -> None:
+        app = create_app(
+            agent=DummyAgent(),
+            max_request_bytes=1_000_000,
+            ui_storage=InMemoryUISessionStorage(),
+            auth_config=HttpAuthConfig(
+                api_token="test-token",
+                allow_unauth_local=False,
+                browser_auth_mode="token",
+            ),
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            for path in ("/ui/api/auth/login", "/ui/api/auth/logout"):
+                refused = await client.post(
+                    path,
+                    json={"token": "test-token"},
+                    headers={"Origin": EVIL_ORIGIN},
+                )
+                assert refused.status == 403, path
+                assert (await refused.json())["error"]["code"] == "invalid_origin"
+            # Same-origin login still works.
+            login = await client.post(
+                "/ui/api/auth/login",
+                json={"token": "test-token"},
+                headers={"Origin": str(client.make_url("/")).rstrip("/")},
+            )
+            assert login.status == 200
+        finally:
+            await client.close()
+
+    asyncio.run(run())

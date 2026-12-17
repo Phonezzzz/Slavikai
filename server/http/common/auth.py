@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from aiohttp import web
+from yarl import URL
 
 from config.http_server_config import HttpAuthConfig
 from server.http.common.key_delegation import KeyAccessContext
@@ -233,6 +234,71 @@ def _resolve_automation_request_identity(
     )
 
 
+_MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# Fetch-metadata values that attest the request did not come from this
+# origin.  "same-site" (a sibling subdomain) is not same-origin: no
+# legitimate cross-origin browser client exists for these surfaces
+# (the UI is served by this app and no CORS is offered), so both are
+# refused rather than only "cross-site".
+_FOREIGN_FETCH_SITES: frozenset[str] = frozenset({"cross-site", "same-site"})
+
+
+def _is_same_origin(origin_raw: str, host: str) -> bool:
+    """True only for an exact serialized origin of this authority.
+
+    The browser sets ``Origin`` itself, so a foreign page cannot forge
+    a matching value; anything that is not exactly
+    ``scheme://authority`` for the request ``Host`` (opaque ``null``,
+    paths, userinfo, comma-joined duplicates, other schemes) fails.
+    """
+    try:
+        origin = URL(origin_raw)
+    except ValueError:
+        return False
+    return (
+        origin.scheme in {"http", "https"}
+        and origin.raw_authority is not None
+        and origin.raw_authority.casefold() == host.casefold()
+        and str(origin.origin()) == origin_raw
+    )
+
+
+def _cross_site_refusal(request: web.Request, *, guard_reads: bool) -> web.Response | None:
+    """Refuse browser-attested cross-site requests to ambient-auth APIs.
+
+    These surfaces authenticate by ambient browser state (Cloudflare
+    Access cookie exchanged for a JWT at the edge, the UI auth cookie)
+    or, under the loopback local bypass, by no credential at all; the
+    bypass also admits the automation surfaces.  Without this check a
+    foreign page in the owner browser could POST mutations here (form
+    or no-cors fetch with a ``text/plain`` JSON body, which handlers
+    parse regardless of content type) and trigger effectful UI reads
+    with an ``img``/``script`` tag.  A browser mutation always carries
+    ``Origin`` and modern browsers attest ``Sec-Fetch-Site``; a request
+    with neither is not a browser request (Bearer automation, curl,
+    operator tooling) and is left to the normal auth gate.  This does
+    not defend DNS rebinding, where the foreign name itself resolves
+    to this server and both headers attest same-origin; that needs a
+    Host allowlist policy and stays an explicit residual.
+    """
+    mutating = request.method in _MUTATING_METHODS
+    if not mutating and not guard_reads:
+        return None
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    origin_raw = request.headers.get("Origin")
+    if fetch_site not in _FOREIGN_FETCH_SITES and (
+        origin_raw is None or _is_same_origin(origin_raw, request.host)
+    ):
+        return None
+    increment_metric("auth_denials_total", reason="invalid_origin")
+    return error_response(
+        status=403,
+        message="Cross-site request refused.",
+        error_type="invalid_request_error",
+        code="invalid_origin",
+    )
+
+
 @web.middleware
 async def auth_gate_middleware(
     request: web.Request,
@@ -242,6 +308,15 @@ async def auth_gate_middleware(
     is_automation_api = request.path.startswith(("/v1/", "/slavik/"))
     if not is_ui_api and not is_automation_api:
         return await handler(request)
+    # Before identity and before the public auth paths: login/logout
+    # are mutations too, and a cross-site request must not reach any
+    # handler on ambient credentials.  UI reads are guarded as well
+    # (effectful GET surfaces); automation reads require a Bearer
+    # header a cross-site page cannot attach, so only their mutations
+    # (ambient under the local bypass) are guarded.
+    refusal = _cross_site_refusal(request, guard_reads=is_ui_api)
+    if refusal is not None:
+        return refusal
     auth_config: HttpAuthConfig = request.app["auth_config"]
     if is_ui_api and auth_config.browser_auth_mode == "token" and request.path in AUTH_PUBLIC_PATHS:
         return await handler(request)

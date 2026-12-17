@@ -39,6 +39,7 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
                 "verification_failed",
                 "owner_required",
                 "verified_identity_required",
+                "invalid_origin",
             }
         ),
     },

@@ -437,7 +437,26 @@ pathname-проверки `is_symlink()` нет; HTTP STT остаётся owner
 без диска (multipart bytes). Отдельных audio list/delete/download endpoints нет: листинг/
 чтение/запись audio — через fs tool в sandbox-области вызывающего,
 session download/export привязаны к principal сессии. Claim
-`identity.principal_isolation` v15 (partial — остаток ниже
+Cross-site request forgery класс ambient-auth закрыт в одной точке
+`auth_gate_middleware` (`server/http/common/auth.py`) до identity и до
+публичных login/logout: мутации `/ui/api/*`, `/v1/*` и `/slavik/*` с
+присутствующим `Origin` принимаются только same-origin (точная
+сериализация `scheme://authority` == `Host`; opaque `null`, path,
+userinfo и comma-дубли — отказ), `Sec-Fetch-Site: cross-site|same-site`
+отклоняется typed `403 invalid_origin` до handler-а, чтения `/ui/api/*`
+(включая effectful GET) — тот же отказ по fetch-metadata и чужому
+`Origin`; раньше проверка стояла только на chatgpt-plan actions (там
+остаётся строже: Origin обязателен) и session-model plan-пути, а
+остальные мутации принимали cross-site browser POST (form/no-cors fetch,
+`text/plain` JSON парсится handler-ами без проверки content type), при
+local bypass — вообще без credential. Запрос без `Origin` и
+fetch-metadata — не browser (Bearer automation/curl), идёт обычным
+auth-гейтом и не ломается; отказы считаются
+`auth_denials_total{reason="invalid_origin"}`. Честный остаток:
+DNS-rebinding (чужое имя резолвится на этот сервер, оба заголовка
+аттестуют same-origin) требует Host-allowlist политики — решение не
+выдумывается; framing/clickjacking статики этим срезом не закрыт.
+Claim `identity.principal_isolation` v16 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 audio — `tests/test_principal_audio_isolation.py`,
 trace attribution — `tests/test_trace_principal_attribution.py`.
