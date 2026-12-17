@@ -85,6 +85,33 @@ def _codes_from_expr(expr: ast.expr, constants: dict[str, str]) -> set[str]:
     return set()
 
 
+def _error_class_names(trees: dict[Path, ast.Module]) -> set[str]:
+    """Known error classes plus every subclass defined in the package,
+    and import aliases of either (``FsError as FE``), so a new error
+    subclass cannot slip past the guard by not being listed here."""
+    names = set(_ERROR_CLASSES)
+    changed = True
+    while changed:
+        changed = False
+        for tree in trees.values():
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef) and node.name not in names:
+                    bases = {
+                        base.id if isinstance(base, ast.Name) else base.attr
+                        for base in node.bases
+                        if isinstance(base, (ast.Name, ast.Attribute))
+                    }
+                    if bases & names:
+                        names.add(node.name)
+                        changed = True
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name in names and alias.asname and alias.asname not in names:
+                            names.add(alias.asname)
+                            changed = True
+    return names
+
+
 def _scanned_raise_site_codes() -> set[str]:
     trees = {
         path: ast.parse(path.read_text(encoding="utf-8"))
@@ -95,15 +122,22 @@ def _scanned_raise_site_codes() -> set[str]:
     constants: dict[str, str] = {}
     for tree in trees.values():
         constants.update(_module_string_constants(tree))
+    error_classes = _error_class_names(trees)
     codes: set[str] = set()
     for tree in trees.values():
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 func = node.func
-                name = func.id if isinstance(func, ast.Name) else None
-                if name in _ERROR_CLASSES and node.args:
+                # Bare and qualified calls: FsError(...) and
+                # protocol.BridgeProtocolError(...).
+                name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else (func.attr if isinstance(func, ast.Attribute) else None)
+                )
+                if name in error_classes and node.args:
                     codes |= _codes_from_expr(node.args[0], constants)
-            elif isinstance(node, ast.ClassDef) and node.name in _ERROR_CLASSES:
+            elif isinstance(node, ast.ClassDef) and node.name in error_classes:
                 # Subclass defaults: super().__init__("<code>", ...).
                 for sub in ast.walk(node):
                     if isinstance(sub, ast.Call) and sub.args:
@@ -185,3 +219,15 @@ def test_journal_classifies_bridge_error_as_unknown_not_no_effect() -> None:
         is_retry=False,
     )
     assert outcome == OUTCOME_NO_EFFECT
+
+
+def test_guard_discovers_subclasses_and_aliases() -> None:
+    # Gemini #460: a new error subclass or an import alias must not
+    # slip past the AST guard by not being listed in _ERROR_CLASSES.
+    tree = ast.parse(
+        "from host_bridge.fs import FsError as FE\n"
+        "class MyNewError(FsError):\n    pass\n"
+        "class DeeperError(MyNewError):\n    pass\n"
+    )
+    names = _error_class_names({Path("synthetic.py"): tree})
+    assert {"FE", "MyNewError", "DeeperError"} <= names
