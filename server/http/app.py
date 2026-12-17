@@ -138,19 +138,49 @@ async def _static_agent_refusal_middleware(
         )
 
 
-async def _neutral_server_header(_request: web.Request, response: web.StreamResponse) -> None:
-    """Replace aiohttp's default Server header (Python/aiohttp versions).
+async def _response_security_headers(_request: web.Request, response: web.StreamResponse) -> None:
+    """Neutral Server header plus anti-framing / nosniff on every response.
 
-    The default header fingerprints the runtime stack on every
-    application response, including unauthenticated ones; a bare
-    product name carries no version. Registered via
-    on_response_prepare so error responses from the router/middleware
-    are covered too. Scope limit: aiohttp answers HTTP parser errors
+    aiohttp's default Server header fingerprints the runtime stack
+    (Python/aiohttp versions) on every application response, including
+    unauthenticated ones; a bare product name carries no version.
+
+    The UI is a closed owner/member surface behind ambient browser
+    auth and nothing in the product embeds it in a frame, so framing
+    is refused outright (clickjacking): ``X-Frame-Options: DENY`` for
+    legacy browsers and CSP ``frame-ancestors 'none'`` for modern
+    ones. ``X-Content-Type-Options: nosniff`` stops browsers from
+    reinterpreting API/download payloads as HTML in this origin. A
+    handler-set weaker value does not survive; a handler CSP keeps
+    its other directives, only ``frame-ancestors`` is forced.
+
+    Registered via on_response_prepare so error responses from the
+    router/middleware, redirects, static assets and streams are
+    covered too. Scope limit: aiohttp answers HTTP parser errors
     (malformed requests) before routing, without this hook, so those
-    keep the default header - a whole-ingress guarantee would need
-    the reverse proxy in front to strip it.
+    keep the defaults - a whole-ingress guarantee would need the
+    reverse proxy in front to set them.
     """
     response.headers["Server"] = "SlavikAI"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    # A handler may set several CSP headers (browsers intersect
+    # them); get() would keep only the first and assignment would
+    # drop the rest, losing directives. Rewrite each in place.
+    existing_csps = response.headers.getall("Content-Security-Policy", [])
+    if not existing_csps:
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+    else:
+        response.headers.popall("Content-Security-Policy", None)
+        for csp in existing_csps:
+            directives = [
+                directive.strip()
+                for directive in csp.split(";")
+                if directive.strip()
+                and directive.strip().split(None, 1)[0].lower() != "frame-ancestors"
+            ]
+            directives.append("frame-ancestors 'none'")
+            response.headers.add("Content-Security-Policy", "; ".join(directives))
 
 
 # API surfaces carrying principal-scoped data: the browser UI API,
@@ -402,7 +432,7 @@ def create_app(
             state="effects_disabled",
             reason_code="effects_disabled",
         )
-    app.on_response_prepare.append(_neutral_server_header)
+    app.on_response_prepare.append(_response_security_headers)
     app.on_response_prepare.append(_private_api_cache_header)
     app["auth_config"] = resolved_auth_config
     # ADR-0007 seam: explicit owner grants injected by the (future)

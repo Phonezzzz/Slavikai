@@ -802,6 +802,22 @@ directive вовсе. Явная директива handler-а сохраняе�
 `deployment.health_readiness` v18 остаётся partial: судьба shim (TD)
 и внешний остаток полного восстановления.
 
+**Десятый срез.** Anti-framing и nosniff классом по всем ответам приложения:
+UI — закрытая owner/member поверхность за ambient browser auth, iframe-потребителя
+в продукте нет, поэтому каждая подготовленная приложением отдача (UI index,
+статика `/ui/assets/`, API JSON, SSE, download, redirect, ошибки роутера и
+middleware, включая unauth 401) несёт `X-Frame-Options: DENY`,
+`Content-Security-Policy: frame-ancestors 'none'` и
+`X-Content-Type-Options: nosniff` из одной точки `on_response_prepare` рядом с
+нейтральным `Server` первого среза. Более слабое значение handler'а не выживает;
+CSP handler'а сохраняет прочие директивы, форсится только `frame-ancestors`.
+Полный CSP для UI (script-src и т.д.) этим срезом не вводится — отдельное
+решение с проверкой inline-скриптов сборки. Честный остаток тот же, что у
+`Server`: ошибки HTTP-парсера aiohttp отвечает до маршрутизации без hook,
+гарантия на весь ingress — за reverse proxy; `Referrer-Policy`/HSTS не
+заявляются (HSTS — за TLS-прокси). Claim `deployment.health_readiness` v19
+остаётся partial: судьба shim (TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

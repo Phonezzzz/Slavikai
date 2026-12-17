@@ -1,0 +1,195 @@
+"""E08 anti-framing / nosniff contract for every application response.
+
+The UI is a closed owner/member surface behind ambient browser auth
+(Cloudflare Access / UI cookie). Nothing in the product embeds it in a
+frame (no iframe consumer in ui/src or server/), so every response the
+application prepares -- UI index, static assets, API JSON, SSE,
+downloads, redirects and router/middleware errors -- must refuse
+framing and MIME sniffing:
+
+- ``X-Frame-Options: DENY`` (legacy browsers),
+- ``Content-Security-Policy: frame-ancestors 'none'`` (modern),
+- ``X-Content-Type-Options: nosniff``.
+
+A handler-set weaker value must not survive: the contract is applied
+at the single ``on_response_prepare`` point, next to the neutral
+``Server`` header. A handler CSP keeps its other directives; only the
+``frame-ancestors`` directive is forced to ``'none'``. Scope limit,
+same as the Server header: aiohttp answers HTTP parser errors before
+routing, without the hook; a whole-ingress guarantee belongs to the
+reverse proxy.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import cast
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from config.http_server_config import HttpAuthConfig
+from core.bridge_effect_store import BridgeEffectStore
+from core.desktop_policy import DesktopPolicyStore
+from core.task_run_storage import TaskRunStore
+from server.http import app as http_app
+from server.http.common.auth import (
+    UI_AUTH_COOKIE,
+    _principal_id_from_token,
+    _ui_auth_cookie_value,
+)
+from server.ui_session_storage import InMemoryUISessionStorage
+
+TEST_API_TOKEN = "framing-headers-test-token"  # noqa: S105 - test fixture
+
+
+class _StubAgent:
+    pass
+
+
+def _make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> web.Application:
+    monkeypatch.setattr(http_app, "_load_project_dotenv", lambda: None)
+    monkeypatch.setattr(http_app, "load_model_configs", lambda: None)
+    monkeypatch.delenv("SLAVIK_EFFECTS_DISABLED", raising=False)
+    # A built UI in a tmp project root: index + one static asset, so the
+    # FileResponse and add_static paths are exercised for real.
+    dist = tmp_path / "ui" / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html>slavikai</html>", encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("console.log(1)", encoding="utf-8")
+    monkeypatch.setattr(http_app.api, "PROJECT_ROOT", tmp_path)
+    owner_principal = _principal_id_from_token(TEST_API_TOKEN)
+    return http_app.create_app(
+        agent=cast(http_app.AgentProtocol, _StubAgent()),
+        max_request_bytes=1_000_000,
+        ui_storage=InMemoryUISessionStorage(),
+        task_run_store=TaskRunStore(tmp_path / "task_runs.db"),
+        bridge_effect_store=BridgeEffectStore(tmp_path / "bridge_effects.db"),
+        desktop_policy_store=DesktopPolicyStore(
+            tmp_path / "desktop_approvals.json",
+            legacy_subject_principal_id=owner_principal,
+        ),
+        auth_config=HttpAuthConfig(
+            api_token=TEST_API_TOKEN,
+            allow_unauth_local=False,
+            browser_auth_mode="token",
+        ),
+        effects_disabled=False,
+    )
+
+
+def _cookie_headers() -> dict[str, str]:
+    return {"Cookie": f"{UI_AUTH_COOKIE}={_ui_auth_cookie_value(TEST_API_TOKEN)}"}
+
+
+def _assert_contract(headers: object) -> None:
+    get = headers.get  # type: ignore[attr-defined]
+    assert get("X-Frame-Options") == "DENY"
+    assert get("X-Content-Type-Options") == "nosniff"
+    csp = get("Content-Security-Policy") or ""
+    directives = [part.strip() for part in csp.split(";") if part.strip()]
+    frame = [d for d in directives if d.startswith("frame-ancestors")]
+    assert frame == ["frame-ancestors 'none'"], csp
+
+
+def test_every_response_class_refuses_framing_and_sniffing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _make_app(tmp_path, monkeypatch)
+
+    async def _weak_headers(_request: web.Request) -> web.Response:
+        # A handler trying to allow framing / sniffing must lose.
+        return web.json_response(
+            {"ok": True},
+            headers={
+                "X-Frame-Options": "SAMEORIGIN",
+                "X-Content-Type-Options": "sniff",
+                "Content-Security-Policy": "default-src 'self'",
+            },
+        )
+
+    async def _weak_frame_ancestors(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {"ok": True},
+            headers={
+                "Content-Security-Policy": "frame-ancestors 'self'; default-src 'self'",
+            },
+        )
+
+    async def _stream(_request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(_request)
+        await response.write(b"data: {}\n\n")
+        await response.write_eof()
+        return response
+
+    async def _multi_csp(_request: web.Request) -> web.Response:
+        # Several CSP headers intersect in browsers; none may be
+        # dropped, and a weaker frame-ancestors in any of them loses.
+        response = web.json_response({"ok": True})
+        response.headers.add("Content-Security-Policy", "script-src 'self'")
+        response.headers.add("Content-Security-Policy", "frame-ancestors 'self'; img-src 'self'")
+        return response
+
+    app.router.add_get("/ui/api/test-multi-csp", _multi_csp)
+    app.router.add_get("/ui/api/test-weak-headers", _weak_headers)
+    app.router.add_get("/ui/api/test-weak-frame", _weak_frame_ancestors)
+    app.router.add_get("/ui/api/test-stream", _stream)
+
+    async def run() -> None:
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            cases: list[tuple[str, str, dict[str, str], int]] = [
+                # Public liveness, unauthenticated.
+                ("GET", "/healthz", {}, 200),
+                # Auth refusal from middleware.
+                ("GET", "/ui/api/status", {}, 401),
+                # Router errors: unknown path and wrong method.
+                ("GET", "/no-such-path", {}, 404),
+                ("POST", "/healthz", {}, 405),
+                # UI redirect (HTTPFound raised by the handler).
+                ("GET", "/ui", {}, 302),
+                # UI index FileResponse and a static asset.
+                ("GET", "/ui/", _cookie_headers(), 200),
+                ("GET", "/ui/assets/app.js", _cookie_headers(), 200),
+                # Authenticated API JSON.
+                ("GET", "/ui/api/status", _cookie_headers(), 200),
+                # Bearer automation lane.
+                ("GET", "/v1/models", {"Authorization": f"Bearer {TEST_API_TOKEN}"}, 200),
+                # Handler-set weaker values are overwritten / merged.
+                ("GET", "/ui/api/test-weak-headers", _cookie_headers(), 200),
+                ("GET", "/ui/api/test-weak-frame", _cookie_headers(), 200),
+                ("GET", "/ui/api/test-multi-csp", _cookie_headers(), 200),
+                # Streaming (SSE-shaped) response.
+                ("GET", "/ui/api/test-stream", _cookie_headers(), 200),
+            ]
+            for method, path, headers, expected_status in cases:
+                response = await client.request(
+                    method, path, headers=headers, allow_redirects=False
+                )
+                await response.read()
+                assert response.status == expected_status, (method, path, response.status)
+                _assert_contract(response.headers)
+                if path == "/ui/api/test-weak-headers":
+                    # Other CSP directives survive; only framing is forced.
+                    assert "default-src 'self'" in (
+                        response.headers.get("Content-Security-Policy") or ""
+                    )
+                if path == "/ui/api/test-multi-csp":
+                    csps = response.headers.getall("Content-Security-Policy", [])
+                    assert len(csps) == 2, csps
+                    assert any("script-src 'self'" in csp for csp in csps)
+                    assert any("img-src 'self'" in csp for csp in csps)
+                    assert all("frame-ancestors 'none'" in csp for csp in csps)
+                    assert all("frame-ancestors 'self'" not in csp for csp in csps)
+                if path == "/ui/api/test-weak-frame":
+                    csp = response.headers.get("Content-Security-Policy") or ""
+                    assert "default-src 'self'" in csp
+                    assert "'self'" not in csp.split("default-src")[0]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
