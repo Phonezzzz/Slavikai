@@ -215,7 +215,7 @@ def interpret_service_status(result: dict[str, object]) -> Payload:
     bridge = daemon.get("bridge")
     if not _is_nonnegative_number(uptime_s):
         return malformed
-    if not _is_int(protocol) or int(protocol) < 1:
+    if not _is_int(protocol) or protocol < 1:
         return malformed
     if not isinstance(bridge, str) or not _BRIDGE_VERSION_PATTERN.match(bridge):
         return malformed
@@ -236,19 +236,19 @@ def interpret_service_status(result: dict[str, object]) -> Payload:
             return malformed
         if not isinstance(sub_state, str) or not _SUB_STATE_PATTERN.match(sub_state):
             return malformed
-        if not _is_int(restarts) or int(restarts) < 0:
+        if not _is_int(restarts) or restarts < 0:
             return malformed
         unit = {
             "active_state": active_state,
             "sub_state": sub_state,
-            "restarts": int(restarts),
+            "restarts": restarts,
         }
     return _service_payload(
         state=STATE_KNOWN,
         reason=REASON_OK,
         process_available=process_available,
         daemon_uptime_s=float(uptime_s),
-        protocol_version=int(protocol),
+        protocol_version=protocol,
         bridge_version=bridge,
         unit=unit,
     )
@@ -271,13 +271,13 @@ def interpret_disk(result: dict[str, object]) -> Payload:
     count = result.get("count")
     disks = result.get("disks")
     truncated = result.get("truncated")
-    if not _is_int(count) or int(count) < 0:
+    if not _is_int(count) or count < 0:
         return malformed
     if not isinstance(disks, list) or type(truncated) is not bool:
         return malformed
-    if int(count) < len(disks):
+    if count < len(disks):
         return malformed
-    if truncated != (int(count) > len(disks)):
+    if truncated != (count > len(disks)):
         return malformed
     seen_root_ids: set[str] = set()
     readable_count = 0
@@ -296,7 +296,7 @@ def interpret_disk(result: dict[str, object]) -> Payload:
             continue  # the daemon's per-root degradation
         if not (_is_int(total) and _is_int(used) and _is_int(free)):
             return malformed
-        total_i, used_i, free_i = int(total), int(used), int(free)
+        total_i, used_i, free_i = total, used, free
         if total_i <= 0 or not 0 <= used_i <= total_i or not 0 <= free_i <= total_i:
             return malformed
         readable_count += 1
@@ -308,7 +308,7 @@ def interpret_disk(result: dict[str, object]) -> Payload:
     return _disk_payload(
         state=STATE_KNOWN,
         reason=REASON_OK,
-        root_count=int(count),
+        root_count=count,
         readable_count=readable_count,
         truncated=truncated,
         min_free_fraction=min_free_fraction,
@@ -327,7 +327,7 @@ def interpret_host(result: dict[str, object]) -> Payload:
         if key not in result:
             return malformed
     cpu_count = result["cpu_count"]
-    if cpu_count is not None and (not _is_int(cpu_count) or int(cpu_count) < 1):
+    if cpu_count is not None and (not _is_int(cpu_count) or cpu_count < 1):
         return malformed
     raw_load = result["load_average"]
     load_average: list[float] | None = None
@@ -346,7 +346,7 @@ def interpret_host(result: dict[str, object]) -> Payload:
         available = raw_memory.get("available_bytes")
         if not (_is_int(total) and _is_int(available)):
             return malformed
-        total_i, available_i = int(total), int(available)
+        total_i, available_i = total, available
         if total_i <= 0 or not 0 <= available_i <= total_i:
             return malformed
         memory = {"total_bytes": total_i, "available_bytes": available_i}
@@ -356,7 +356,7 @@ def interpret_host(result: dict[str, object]) -> Payload:
     return _host_payload(
         state=STATE_KNOWN,
         reason=REASON_OK,
-        cpu_count=None if cpu_count is None else int(cpu_count),
+        cpu_count=cpu_count,
         load_average=load_average,
         memory=memory,
         uptime_s=None if uptime_s is None else float(uptime_s),
