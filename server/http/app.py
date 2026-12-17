@@ -153,6 +153,66 @@ async def _neutral_server_header(_request: web.Request, response: web.StreamResp
     response.headers["Server"] = "SlavikAI"
 
 
+# API surfaces carrying principal-scoped data: the browser UI API,
+# the Bearer automation lane and the /slavik diagnostics lane.
+_PRIVATE_API_PREFIXES = ("/ui/api/", "/v1/", "/slavik/")
+_PRIVATE_API_PATHS = frozenset({"/ui/api", "/v1", "/slavik"})
+
+
+def _classification_path(path: str) -> str:
+    """Collapse repeated slashes and dot segments for classification.
+
+    Routing does not match ``//ui/api/...`` or ``/ui//api/...``
+    (they 404 before any handler), but the cache contract is about
+    the API surface, not the spelling: an error response on a
+    respelled API path is still an API response. Normalizing only
+    for this check can at worst add ``no-store`` to a response
+    whose normalized form lands on an API prefix.
+    """
+    segments: list[str] = []
+    for segment in path.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(segment)
+    return "/" + "/".join(segments)
+
+
+async def _private_api_cache_header(request: web.Request, response: web.StreamResponse) -> None:
+    """Cache-Control: no-store on every private API response.
+
+    Principal-scoped payloads (sessions, state, settings, trace,
+    bridge effects, workspace reads) must not be stored by a
+    browser or shared cache -- the deployment sits behind
+    Cloudflare Access, and a cached response would outlive the
+    identity that authorized it. The directive used to be set
+    per-handler on a few surfaces (diagnostics, metrics, settings
+    read views, recovery, memory management) while the rest of
+    the API went out without any cache directive; this hook is
+    the single enforcement point, registered via
+    on_response_prepare so router/middleware errors (401/403/404
+    on an API path) are covered too, including repeated-slash
+    and dot-segment spellings of an API path (they 404 in the
+    router but classify as the API surface they spell). An
+    explicit handler
+    directive wins: SSE streams keep no-cache, no-transform
+    and the per-view no-store/Vary pairs are untouched.
+    Non-API responses (UI index, static assets, /healthz with
+    its own explicit directive) are not modified. Scope limit:
+    aiohttp answers HTTP parser errors before routing, without
+    this hook -- the same whole-ingress seam as the Server
+    header above.
+    """
+    if "Cache-Control" in response.headers:
+        return
+    path = _classification_path(request.path)
+    if path in _PRIVATE_API_PATHS or path.startswith(_PRIVATE_API_PREFIXES):
+        response.headers["Cache-Control"] = "no-store"
+
+
 def _load_project_dotenv() -> None:
     global _DOTENV_LOAD_ATTEMPTED
     if _DOTENV_LOAD_ATTEMPTED:
@@ -343,6 +403,7 @@ def create_app(
             reason_code="effects_disabled",
         )
     app.on_response_prepare.append(_neutral_server_header)
+    app.on_response_prepare.append(_private_api_cache_header)
     app["auth_config"] = resolved_auth_config
     # ADR-0007 seam: explicit owner grants injected by the (future)
     # delegation authority. Empty by default, so non-owner provider

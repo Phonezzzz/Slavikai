@@ -755,6 +755,27 @@ placeholder даёт upstream 401, а не известный inbound досту
 контракт не входит. Claim `deployment.health_readiness` v17 остаётся
 partial: судьба shim (TD) и внешний остаток полного восстановления.
 
+**Девятый срез.** Private API cache contract: каждый ответ
+principal-scoped API-поверхностей (`/ui/api/*`, `/v1/*`, `/slavik/*`)
+несёт `Cache-Control: no-store` из одной точки `on_response_prepare`
+в `server/http/app.py`, включая ошибки роутера/middleware
+(401/403/404 на API-пути): browser/shared cache за Cloudflare Access
+не может сохранить payload дольше identity, которая его авторизовала.
+Раньше директива стояла точечно по handler-ам (diagnostics, metrics,
+settings read-views, recovery, memory management), а сессии, state,
+settings, trace, bridge effects и workspace уходили без cache
+directive вовсе. Явная директива handler-а сохраняется (SSE —
+`no-cache, no-transform`, пары `no-store`/`Vary` read-views не
+тронуты), не-API ответы (UI index, статика, `/healthz` со своей
+директивой) не меняются; написания API-пути с повторными слешами
+и dot-сегментами (`//ui/api/...`, `/ui//api/...`) классифицируются
+как та же API-поверхность (роутер отвечает на них 404 до handler-а,
+но error-ответ всё равно несёт `no-store`); ошибки HTTP-парсера до
+маршрутизации —
+тот же reverse-proxy seam, что и у заголовка `Server`. Claim
+`deployment.health_readiness` v18 остаётся partial: судьба shim (TD)
+и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
