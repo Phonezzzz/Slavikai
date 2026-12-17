@@ -20,9 +20,11 @@ class ThreadLocalSQLiteConnection:
         db_path: str | Path,
         *,
         row_factory: type[sqlite3.Row] | None = None,
+        foreign_keys: bool = False,
     ) -> None:
         self._db_path = str(db_path)
         self._row_factory = row_factory
+        self._foreign_keys = foreign_keys
         self._state = _ThreadConnectionState()
         self._connections: list[sqlite3.Connection] = []
         self._lifecycle_lock = threading.Lock()
@@ -91,6 +93,10 @@ class ThreadLocalSQLiteConnection:
             connection = sqlite3.connect(self._db_path, check_same_thread=False)
             if self._row_factory is not None:
                 connection.row_factory = self._row_factory
+            if self._foreign_keys:
+                # FK в SQLite per-connection: pragma в init-потоке не
+                # защищает соединения рабочих потоков.
+                connection.execute("PRAGMA foreign_keys = ON")
             self._connections.append(connection)
             self._state.connection = connection
         return connection

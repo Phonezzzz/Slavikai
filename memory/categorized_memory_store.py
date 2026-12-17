@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import unicodedata
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -336,7 +337,9 @@ def _fingerprint(content: str, source: MemorySource) -> str:
 
 
 def _new_id(created_at: datetime) -> str:
-    return f"mem-{created_at.strftime('%Y%m%d%H%M%S%f')}"
+    # Timestamp сам по себе коллидирует при одинаковом created_at
+    # (явном или в одну микросекунду): уникальная компонента обязательна.
+    return f"mem-{created_at.strftime('%Y%m%d%H%M%S%f')}-{uuid.uuid4().hex[:8]}"
 
 
 def _utc_now() -> datetime:

@@ -124,3 +124,11 @@ def test_nfc_nfd_same_fingerprint(tmp_path: Path) -> None:
     first = store.add_item(MemoryCategory.INBOX, "caf\u00e9", "agent")
     second = store.add_item(MemoryCategory.INBOX, "cafe\u0301", "agent")
     assert first.id == second.id
+
+
+def test_same_created_at_ids_do_not_collide(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    when = datetime(2026, 1, 1, tzinfo=UTC)
+    first = store.add_item(MemoryCategory.INBOX, "one", "agent", created_at=when)
+    second = store.add_item(MemoryCategory.INBOX, "two", "agent", created_at=when)
+    assert first.id != second.id

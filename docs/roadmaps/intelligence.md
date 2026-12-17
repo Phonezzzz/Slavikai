@@ -182,6 +182,11 @@ principal-scoping у хранилищ разные, а смысловая гра
    отклоняется моделью, LIKE-prefix экранирует wildcards, source_count
    не склеивает источники разделителем, categorized fingerprint
    NFC-нормализован.
+   Slice 44 (2026-12-17): companion FK действует на каждом соединении
+   (не только init-поток), categorized id не коллидирует при одинаковом
+   created_at, vector verify называет TEXT-embedding проблемой,
+   publish отклоняет пустой embedding активного атома и неположительные
+   caps, OpenAI embeddings валидируются по index/finite/размерности.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.

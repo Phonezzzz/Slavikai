@@ -14,6 +14,8 @@ from memory.memory_companion_store import (
 from shared.memory_companion_models import (
     BlockedReason,
     ChatInteractionLog,
+    FeedbackEvent,
+    FeedbackRating,
     InteractionKind,
     InteractionMode,
     ToolInteractionLog,
@@ -212,3 +214,30 @@ def test_migration_error_rolls_back_db(tmp_path: Path, monkeypatch: pytest.Monke
     conn.close()
 
     assert mcs.MIN_SCHEMA_VERSION == 4
+
+
+def test_foreign_keys_enforced_on_worker_thread(tmp_path: Path) -> None:
+    """Slice 44: FK per-connection, рабочий поток не обходит проверку."""
+    import threading
+
+    store = MemoryCompanionStore(tmp_path / "companion.db")
+    errors: list[Exception] = []
+
+    def orphan() -> None:
+        try:
+            store.add_feedback_event(
+                FeedbackEvent(
+                    feedback_id="fb-1",
+                    interaction_id="missing",
+                    user_id="u1",
+                    rating=FeedbackRating.GOOD,
+                    created_at="2026-12-17T00:00:00Z",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=orphan)
+    thread.start()
+    thread.join()
+    assert len(errors) == 1 and isinstance(errors[0], ValueError)

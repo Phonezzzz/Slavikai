@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -284,6 +285,8 @@ class VectorIndex:
                 raise ValueError(f"vector meta is not valid JSON for {path}: {exc}") from exc
             if not isinstance(meta, dict):
                 raise ValueError(f"vector meta is not a JSON object for {path}")
+            if embedding is not None and not isinstance(embedding, (bytes, memoryview)):
+                raise ValueError(f"vector embedding is not bytes for {path}")
             records.append(
                 VectorRecord(
                     path=path or "",
@@ -488,17 +491,40 @@ class VectorIndex:
         if not isinstance(data, list):
             raise RuntimeError("OpenAI embeddings payload missing data[]")
 
-        vectors: list[list[float]] = []
+        # Порядок data[] не гарантирован: index — единственный ключ
+        # соответствия тексту; bool/NaN/Inf и разная размерность —
+        # повреждённый ответ, а не вектор для derived index.
+        indexed: dict[int, list[float]] = {}
         for item in data:
             if not isinstance(item, dict):
                 raise RuntimeError("OpenAI embeddings payload has invalid item type")
+            index = item.get("index")
+            if isinstance(index, bool) or not isinstance(index, int) or index in indexed:
+                raise RuntimeError("OpenAI embeddings payload has invalid index")
             emb_raw = item.get("embedding")
-            if not isinstance(emb_raw, list):
+            if not isinstance(emb_raw, list) or not emb_raw:
                 raise RuntimeError("OpenAI embeddings payload item missing embedding[]")
-            try:
-                vectors.append([float(value) for value in emb_raw])
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError("OpenAI embeddings payload contains non-numeric vector") from exc
+            vector: list[float] = []
+            for value in emb_raw:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise RuntimeError("OpenAI embeddings payload contains non-numeric vector")
+                try:
+                    number = float(value)
+                except OverflowError as exc:
+                    raise RuntimeError(
+                        "OpenAI embeddings payload contains non-finite vector"
+                    ) from exc
+                # Вектор хранится float32: конечный float64 за его
+                # диапазоном стал бы inf в derived index.
+                if not math.isfinite(number) or abs(number) > 3.4028235e38:
+                    raise RuntimeError("OpenAI embeddings payload contains non-finite vector")
+                vector.append(number)
+            indexed[index] = vector
+        if sorted(indexed) != list(range(len(texts))):
+            raise RuntimeError("OpenAI embeddings payload index set does not match input")
+        vectors = [indexed[i] for i in range(len(texts))]
+        if len({len(vector) for vector in vectors}) > 1:
+            raise RuntimeError("OpenAI embeddings payload has inconsistent dimensions")
 
         if len(vectors) != len(texts):
             raise RuntimeError(

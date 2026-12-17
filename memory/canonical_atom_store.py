@@ -717,10 +717,19 @@ class CanonicalAtomStore:
     ) -> bool:
         if self._vectors_path is None or namespace != "atoms":
             raise ValueError("canonical_vector_binding_required")
+        if not isinstance(embedding, (bytes, memoryview)):
+            raise ValueError("embedding must be bytes")
+        for cap in (max_records, max_total_records):
+            if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+                raise ValueError("vector caps must be positive int")
         with self.transaction():
             current = self.get_by_stable_key(atom.stable_key)
             if not atom.revision or current is None or current.revision != atom.revision:
                 return False
+            # Пустой embedding — tombstone deprecated-атома по БД
+            # (строка не вставляется); статус аргумента не доверяется.
+            if not embedding and current.status is not AtomStatus.DEPRECATED:
+                raise ValueError("embedding must be non-empty bytes for an active atom")
             self._clear_vector(atom.stable_key)
             if current.status is AtomStatus.DEPRECATED:
                 return True
@@ -738,7 +747,7 @@ class CanonicalAtomStore:
                             "atom_id": current.atom_id,
                             "revision": current.revision,
                             "claim_type": atom.claim_type.value,
-                            "status": atom.status.value,
+                            "status": current.status.value,
                             "confidence": atom.confidence,
                             "last_seen_at": atom.last_seen_at,
                         }
