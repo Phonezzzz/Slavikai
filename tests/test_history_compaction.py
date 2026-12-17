@@ -229,3 +229,26 @@ def test_fragmented_dropped_indices_do_not_exceed_budget() -> None:
     assert result.report.compacted is True
     assert result.report.result_chars <= 439
     assert result.report.over_budget is False
+
+
+def test_recompaction_keeps_goal_after_stub() -> None:
+    """Slice 40: stub прежней compaction не занимает место цели."""
+    goal = "GOAL " + "g" * 195
+    history = [
+        LLMMessage(role="assistant", content="a" * 500),
+        LLMMessage(role="user", content=goal),
+        LLMMessage(role="assistant", content="b" * 500),
+    ]
+    first = compact_history(history, budget_chars=600)
+    assert any(m.content == goal for m in first.messages)
+    assert first.messages[0].content.startswith(STUB_PREFIX)
+
+    grown = [
+        *first.messages,
+        LLMMessage(role="assistant", content="c" * 2000),
+        LLMMessage(role="user", content="u" * 100),
+    ]
+    second = compact_history(grown, budget_chars=650)
+    assert any(m.content == goal for m in second.messages), [
+        m.content[:40] for m in second.messages
+    ]

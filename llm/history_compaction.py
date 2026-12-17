@@ -67,6 +67,18 @@ COMPACTION_FORMAT_VERSION = 1
 STUB_PREFIX = "[COMPACTED HISTORY v1]"
 
 
+def is_compaction_stub(message: LLMMessage) -> bool:
+    """Служебный stub прежней compaction, а не сообщение пользователя.
+
+    Stub имеет роль ``user`` и при повторной compaction не должен
+    занимать место первого user-сообщения (цели задачи): иначе цель,
+    стоящая после stub, перестаёт быть preserved и молча выбрасывается.
+    Цена: настоящая цель, буквально начинающаяся с префикса stub,
+    первой не считается — префикс версионированный служебный маркер.
+    """
+    return message.role == "user" and message.content.startswith(STUB_PREFIX)
+
+
 @dataclass(frozen=True)
 class CompactionReport:
     """Результат компакции. Только данные; политику решает вызывающий.
@@ -261,7 +273,11 @@ def _build_units(
     preserved_marks: set[int],
 ) -> list[_Unit]:
     first_user = next(
-        (i for i, message in enumerate(messages) if message.role == "user"),
+        (
+            i
+            for i, message in enumerate(messages)
+            if message.role == "user" and not is_compaction_stub(message)
+        ),
         None,
     )
     units: list[_Unit] = []

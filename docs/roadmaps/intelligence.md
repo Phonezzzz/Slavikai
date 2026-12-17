@@ -246,6 +246,9 @@ stale/unknown явными фактами, обязательное содерж
   `assemble_context` кладут его в checkpoint (сериализация с digest,
   legacy payload без поля принимается), `validate_resume` проверяет
   manifest сам и называет `missing_preserved` без required_contents;
+  Slice 40 (2026-12-17): stub прежней compaction не занимает место
+  первого user (цели) при повторной compaction/working set/pipeline —
+  цель после stub не теряется молча;
 - версионированный формат сжатой истории;
 - стабильность префикса для cache;
 - учёт `fresh = max(0, input − cacheRead)`;

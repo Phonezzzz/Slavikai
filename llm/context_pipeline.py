@@ -80,7 +80,7 @@ from llm.context_checkpoint import (
     memory_refs_from_provenance,
     serialize_checkpoint,
 )
-from llm.history_compaction import CompactionReport, compact_history
+from llm.history_compaction import CompactionReport, compact_history, is_compaction_stub
 from llm.prefix_stability import (
     PrefixSegment,
     PrefixSnapshot,
@@ -207,7 +207,7 @@ def _expand_preserved_units(
     for index, message in enumerate(original):
         if message.role == "system":
             marked.add(index)
-        elif message.role == "user" and not first_user_seen:
+        elif message.role == "user" and not first_user_seen and not is_compaction_stub(message):
             marked.add(index)
             first_user_seen = True
     expanded = set(marked)

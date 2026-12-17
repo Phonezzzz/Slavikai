@@ -42,6 +42,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 
+from llm.history_compaction import is_compaction_stub
 from llm.prompt_budget import BudgetUnit, message_chars
 from shared.models import LLMMessage
 
@@ -130,7 +131,7 @@ def apply_working_set(
     for index, message in enumerate(messages):
         if message.role == "system":
             preserved.add(index)
-        elif message.role == "user" and not first_user_seen:
+        elif message.role == "user" and not first_user_seen and not is_compaction_stub(message):
             preserved.add(index)
             first_user_seen = True
 
