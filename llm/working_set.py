@@ -42,7 +42,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 
-from llm.history_compaction import is_compaction_stub
+from llm.history_compaction import is_compaction_stub, safe_tool_name
 from llm.prompt_budget import BudgetUnit, message_chars
 from shared.models import LLMMessage
 
@@ -71,24 +71,18 @@ class WorkingSetResult:
     report: WorkingSetReport
 
 
-def _tool_names_by_call_id(messages: Sequence[LLMMessage]) -> dict[str, str]:
-    names: dict[str, str] = {}
-    for message in messages:
-        for call in message.tool_calls or ():
-            if not isinstance(call, dict):
-                continue
-            call_id = call.get("id")
-            function = call.get("function")
-            name = function.get("name") if isinstance(function, dict) else None
-            if isinstance(call_id, str) and call_id and isinstance(name, str) and name:
-                names[call_id] = name
-    return names
-
-
-def _tool_name(names: dict[str, str], tool_call_id: str | None) -> str | None:
+def _tool_name_for_index(messages: Sequence[LLMMessage], index: int) -> str:
+    """Ближайший предшествующий вызов с тем же id (fallback-id повторяются)."""
+    tool_call_id = messages[index].tool_call_id
     if not tool_call_id:
-        return None
-    return names.get(tool_call_id)
+        return "unknown"
+    for prior in range(index - 1, -1, -1):
+        for call in reversed(messages[prior].tool_calls or ()):
+            if isinstance(call, dict) and call.get("id") == tool_call_id:
+                function = call.get("function")
+                name = function.get("name") if isinstance(function, dict) else call.get("name")
+                return safe_tool_name(name)
+    return "unknown"
 
 
 def _stub_content(index: int, tool_name: str | None, original_chars: int) -> str:
@@ -151,16 +145,19 @@ def apply_working_set(
             ),
         )
 
-    names = _tool_names_by_call_id(messages)
     candidates: list[tuple[int, str, int]] = []  # index, stub content, saving
     for index, message in enumerate(messages):
         if message.role != "tool" or index in preserved:
             continue
         if sizes[index] < min_stub_chars:
             continue
-        tool_name = _tool_name(names, message.tool_call_id)
+        tool_name = _tool_name_for_index(messages, index)
         stub = _stub_content(index, tool_name, sizes[index])
-        stub_chars = message_chars(replace(message, content=stub))
+        stub_chars = message_chars(
+            replace(
+                message, content=stub, tool_calls=None, reasoning_content=None, responses_items=()
+            )
+        )
         if stub_chars < sizes[index]:
             candidates.append((index, stub, sizes[index] - stub_chars))
 
@@ -170,13 +167,17 @@ def apply_working_set(
     for index, stub, saving in candidates:
         if result_chars <= budget_chars:
             break
-        result[index] = replace(messages[index], content=stub)
+        result[index] = replace(
+            messages[index],
+            content=stub,
+            tool_calls=None,
+            reasoning_content=None,
+            responses_items=(),
+        )
         result_chars -= saving
         stubbed.append(index)
 
-    stubbed_names = tuple(
-        sorted({_tool_name(names, messages[i].tool_call_id) or "unknown" for i in stubbed})
-    )
+    stubbed_names = tuple(sorted({_tool_name_for_index(messages, i) for i in stubbed}))
     return WorkingSetResult(
         messages=tuple(result),
         report=WorkingSetReport(

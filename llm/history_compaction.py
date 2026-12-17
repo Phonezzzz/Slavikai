@@ -51,6 +51,7 @@ Preserved set
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -346,6 +347,14 @@ def _build_units(
     return units
 
 
+_SAFE_TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def safe_tool_name(name: object) -> str:
+    """Имя инструмента в stub/отчёт: только безопасный идентификатор."""
+    return name if isinstance(name, str) and _SAFE_TOOL_NAME.fullmatch(name) else "unknown"
+
+
 def _tool_names(
     messages: Sequence[LLMMessage],
     indices: Sequence[int],
@@ -357,12 +366,12 @@ def _tool_names(
                 raise ValueError("LLMMessage.tool_calls должен содержать dict")
             function = call.get("function")
             if isinstance(function, dict):
-                name = function.get("name")
-                if isinstance(name, str) and name not in names:
+                name = safe_tool_name(function.get("name"))
+                if name not in names:
                     names.append(name)
             else:
-                name = call.get("name")
-                if isinstance(name, str) and name not in names:
+                name = safe_tool_name(call.get("name"))
+                if name not in names:
                     names.append(name)
     return tuple(names)
 
