@@ -174,6 +174,8 @@ principal-scoping у хранилищ разные, а смысловая гра
    Slice 47 (2026-12-17): triage сохраняет исходный source в meta,
    undo восстанавливает его и исходный fingerprint (legacy без meta —
    прежний source=triage).
+   Slice 48 (2026-12-17): promotion при занятом другим значением ключе —
+   blocked_conflict в preview/confirm без записи и ложного promoted.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

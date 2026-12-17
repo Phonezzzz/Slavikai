@@ -183,14 +183,16 @@ def test_conflicting_existing_atom_repeat_does_not_grow_counters(tmp_path: Path)
         )
     )
 
+    preview = preview_categorized_promotion(item, store=canonical)
+    assert preview.promotable is False
+    assert preview.blocked_reason == "conflicting_atom"
     first = promote_categorized_item(item, store=canonical, confirmed=True, now_iso=NOW)
-    assert first.status == "promoted"
+    assert first.status == "blocked_conflict"
     assert first.atom is not None
-    assert first.atom.status is AtomStatus.CONFLICT
-    assert first.atom.contradict_count == 1
+    assert first.atom.contradict_count == 0
 
     second = promote_categorized_item(item, store=canonical, confirmed=True, now_iso=NOW)
-    assert second.status == "already_promoted"
+    assert second.status == "blocked_conflict"
     assert second.atom == first.atom
 
 

@@ -78,6 +78,7 @@ PromotionStatus = Literal[
     "blocked_dangerous",
     "blocked_deprecated",
     "blocked_stale_preview",
+    "blocked_conflict",
 ]
 
 
@@ -150,6 +151,12 @@ def preview_categorized_promotion(
         blocked_reason = "deprecated_atom"
     elif _already_recorded(store, item, stable_key, claim_type):
         blocked_reason = "already_promoted"
+    elif existing is not None and (
+        existing.claim_type is not claim_type or existing.value_json != _value_json(item)
+    ):
+        # Ключ занят другим значением: promotion не resolve, ложное
+        # promoted не возвращаем и конфликт счётчиками не создаём.
+        blocked_reason = "conflicting_atom"
     return CategorizedPromotionPreview(
         item_id=item.id,
         category=item.category,
@@ -231,6 +238,10 @@ def promote_categorized_item(
             return blocked("blocked_deprecated", existing)
         if _already_recorded(store, item, stable_key, claim_type):
             return blocked("already_promoted", existing)
+        if existing is not None and (
+            existing.claim_type is not claim_type or existing.value_json != _value_json(item)
+        ):
+            return blocked("blocked_conflict", existing)
         if dangerous and allow_dangerous is not True:
             return blocked("blocked_dangerous", existing)
         atom = CanonicalAggregator(store).upsert_claim(claim)
