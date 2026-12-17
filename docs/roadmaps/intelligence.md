@@ -190,6 +190,8 @@ principal-scoping у хранилищ разные, а смысловая гра
    Authorization/Content-Type credential handle.
    Slice 55 (2026-12-17): delete_confirmed нормализует padded stable_key,
    deleted означает фактическое удаление атома и provenance.
+   Slice 56 (2026-12-17): VectorIndex caps/batch/top_k положительные,
+   нулевой embedding — malformed в verify.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

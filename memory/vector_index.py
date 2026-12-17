@@ -81,6 +81,14 @@ class VectorIndex:
         base = openai_base_url.strip() if isinstance(openai_base_url, str) else ""
         self.openai_base_url = base or DEFAULT_OPENAI_BASE_URL
         self.openai_timeout_seconds = openai_timeout_seconds
+        for name, value in (
+            ("max_records", max_records),
+            ("max_total_records", max_total_records),
+            ("batch_size", batch_size),
+            ("openai_timeout_seconds", openai_timeout_seconds),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive int")
         self.max_records = max_records
         self.max_total_records = max_total_records
         self.batch_size = batch_size
@@ -332,6 +340,8 @@ class VectorIndex:
         *,
         allow_runtime_init: bool = True,
     ) -> list[VectorSearchResult]:
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
+            raise ValueError("top_k must be a positive int")
         if not query.strip():
             return []
         if not allow_runtime_init and not self.is_runtime_ready():

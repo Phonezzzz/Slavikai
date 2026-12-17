@@ -153,3 +153,14 @@ def test_vector_index_local_provider_errors_without_sentence_transformers(
     index = VectorIndex(str(db_path), provider="local", local_model="all-MiniLM-L6-v2")
     with pytest.raises(RuntimeError, match="не смог загрузить локальную модель"):
         index.search("query", namespace="default", top_k=1)
+
+
+def test_vector_index_rejects_destructive_params(tmp_path) -> None:
+    import pytest
+
+    for kwargs in ({"max_records": 0}, {"batch_size": -1}, {"max_total_records": True}):
+        with pytest.raises(ValueError):
+            VectorIndex(str(tmp_path / "v.db"), **kwargs)
+    index = VectorIndex(str(tmp_path / "v.db"))
+    with pytest.raises(ValueError):
+        index.search("q", top_k=-1)

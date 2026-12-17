@@ -241,7 +241,7 @@ class AtomEmbeddingIndex:
             for record in rows:
                 if not record.embedding:
                     problems.append(f"empty embedding for {path}")
-                elif len(record.embedding) % 4 or not _finite_float32(record.embedding):
+                elif len(record.embedding) % 4 or not _usable_float32(record.embedding):
                     problems.append(f"malformed embedding for {path}")
                 dimensions.add(len(record.embedding))
                 if atom is None:
@@ -321,7 +321,7 @@ def _records_digest(records: list[VectorRecord]) -> str:
     return digest.hexdigest()
 
 
-def _finite_float32(embedding: bytes) -> bool:
+def _usable_float32(embedding: bytes) -> bool:
     values = array("f")
     values.frombytes(embedding)
-    return all(math.isfinite(value) for value in values)
+    return all(math.isfinite(value) for value in values) and any(values)
