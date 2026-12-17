@@ -141,15 +141,25 @@ def _hardcoded_code_classes(trees: dict[Path, ast.Module]) -> set[str]:
     (``super().__init__("<code>", ...)``): at their raise sites the
     first argument is the message, not a code, so scanning it would
     mistake a snake_case message for a code declaration. Their code
-    is captured by the class-body scan instead."""
-    names: set[str] = set()
+    is captured by the class-body scan instead. A subclass that
+    inherits such an ``__init__`` without overriding it is hardcoded
+    too."""
+    directly: set[str] = set()
+    defines_init: set[str] = set()
+    bases_of: dict[str, set[str]] = {}
     for tree in trees.values():
         for node in ast.walk(tree):
             if not isinstance(node, ast.ClassDef):
                 continue
+            bases_of[node.name] = {
+                base.id if isinstance(base, ast.Name) else base.attr
+                for base in node.bases
+                if isinstance(base, (ast.Name, ast.Attribute))
+            }
             for item in node.body:
                 if not (isinstance(item, ast.FunctionDef) and item.name == "__init__"):
                     continue
+                defines_init.add(node.name)
                 for sub in ast.walk(item):
                     if not (
                         isinstance(sub, ast.Call)
@@ -166,7 +176,15 @@ def _hardcoded_code_classes(trees: dict[Path, ast.Module]) -> set[str]:
                         and _SNAKE.fullmatch(candidate.value)
                         for candidate in candidates
                     ):
-                        names.add(node.name)
+                        directly.add(node.name)
+    names = set(directly)
+    changed = True
+    while changed:
+        changed = False
+        for name, bases in bases_of.items():
+            if name not in names and name not in defines_init and bases & names:
+                names.add(name)
+                changed = True
     return names
 
 
