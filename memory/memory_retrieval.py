@@ -434,9 +434,9 @@ def pack_context(
             f"(confidence={atom.confidence:.2f}, support={atom.support_count}, "
             f"contradict={atom.contradict_count}, status={atom.status.value})"
         )
-        line_len = len(line) + 1
+        line_len = len(line) + (1 if lines else 0)
         if used + line_len > max_chars:
-            break
+            continue
         lines.append(line)
         used += line_len
         items.append(
@@ -468,7 +468,10 @@ def build_memory_capsule(
 ) -> dict[str, JSONValue]:
     allowed_types = _DEFAULT_MWV_TYPES if for_mwv else _DEFAULT_CHAT_TYPES
     # limit+1: усечение кандидатов видно явно, а не молча на 400.
-    fetched = store.list_atoms(statuses={AtomStatus.ACTIVE, AtomStatus.CONFLICT}, limit=401)
+    statuses = (
+        {AtomStatus.ACTIVE, AtomStatus.CONFLICT} if include_conflicts else {AtomStatus.ACTIVE}
+    )
+    fetched = store.list_atoms(statuses=statuses, limit=401)
     candidates_truncated = len(fetched) > 400
     all_atoms = fetched[:400]
     filtered, filter_explanation = filter_atoms_explained(
@@ -512,6 +515,8 @@ def build_memory_capsule(
             "filter": filter_explanation.as_dict(),
             "rank": rank_explanation.as_dict(),
             "packed_keys": packed_keys,
-            "pack_dropped_keys": [atom.stable_key for atom in ranked[len(packed_items) :]],
+            "pack_dropped_keys": [
+                atom.stable_key for atom in ranked if atom.stable_key not in set(packed_keys)
+            ],
         },
     }

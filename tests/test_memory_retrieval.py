@@ -5,7 +5,12 @@ import pytest
 
 from memory.atom_embedding_index import AtomEmbeddingIndex
 from memory.canonical_atom_store import CanonicalAtomStore
-from memory.memory_retrieval import RetrievalConfig, build_memory_capsule, filter_atoms
+from memory.memory_retrieval import (
+    RetrievalConfig,
+    build_memory_capsule,
+    filter_atoms,
+    pack_context,
+)
 from memory.vector_index import VectorIndex
 from shared.canonical_atom_models import AtomStatus, ClaimType
 
@@ -193,3 +198,75 @@ def test_rank_atoms_skips_stale_vector_revision(tmp_path) -> None:
         "preference:fresh",
         "preference:stale",
     ]
+
+
+def test_capsule_conflicts_do_not_starve_active(tmp_path) -> None:
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    for i in range(401):
+        store.create_atom(
+            atom_id=f"c{i}",
+            stable_key=f"fact:c{i}",
+            claim_type=ClaimType.FACT,
+            value_json={"v": i},
+            confidence=0.9,
+            support_count=1,
+            contradict_count=1,
+            last_seen_at="2026-12-17T00:00:00+00:00",
+            status=AtomStatus.CONFLICT,
+            summary_text="conflict",
+        )
+    store.create_atom(
+        atom_id="a",
+        stable_key="fact:active",
+        claim_type=ClaimType.FACT,
+        value_json={"v": "x"},
+        confidence=0.9,
+        support_count=1,
+        contradict_count=0,
+        last_seen_at="2026-01-01T00:00:00+00:00",
+        status=AtomStatus.ACTIVE,
+        summary_text="active",
+    )
+    capsule = build_memory_capsule(
+        query="active",
+        store=store,
+        vector_index=FailingVectorIndex(),  # type: ignore[arg-type]
+        for_mwv=False,
+        config=RetrievalConfig(
+            min_confidence=0.5, top_k=5, max_context_chars=500, recency_days=3650
+        ),
+        include_conflicts=False,
+    )
+    assert capsule["count"] == 1
+
+
+def test_pack_skips_oversized_and_exact_fit(tmp_path) -> None:
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    big = store.create_atom(
+        atom_id="b",
+        stable_key="fact:big",
+        claim_type=ClaimType.FACT,
+        value_json={"v": "x" * 500},
+        confidence=0.9,
+        support_count=1,
+        contradict_count=0,
+        last_seen_at="2026-01-01T00:00:00+00:00",
+        status=AtomStatus.ACTIVE,
+        summary_text="big",
+    )
+    small = store.create_atom(
+        atom_id="s",
+        stable_key="fact:small",
+        claim_type=ClaimType.FACT,
+        value_json={"v": "y"},
+        confidence=0.9,
+        support_count=1,
+        contradict_count=0,
+        last_seen_at="2026-01-01T00:00:00+00:00",
+        status=AtomStatus.ACTIVE,
+        summary_text="small",
+    )
+    text, items = pack_context([big, small], max_chars=200)
+    assert [i["stable_key"] for i in items] == ["fact:small"]
+    exact, exact_items = pack_context([small], max_chars=len(text))
+    assert exact == text and len(exact_items) == 1

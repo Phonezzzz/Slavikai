@@ -176,6 +176,8 @@ principal-scoping у хранилищ разные, а смысловая гра
    прежний source=triage).
    Slice 48 (2026-12-17): promotion при занятом другим значением ключе —
    blocked_conflict в preview/confirm без записи и ложного promoted.
+   Slice 49 (2026-12-17): capsule без conflicts не тратит кандидатный
+   лимит на conflict-атомы; pack пропускает невмещающийся атом и точный fit.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;
