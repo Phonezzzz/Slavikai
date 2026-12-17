@@ -12,14 +12,15 @@ from core.agent_response import AgentResponse, ResponseProduced
 from llm.brain_base import Brain
 from llm.cancellation import bind_cancellation_resource
 from llm.local_http_brain import LocalHttpBrain
-from llm.stream_model import Done, Error, TextDelta
-from llm.types import LLMResult, ModelConfig
+from llm.stream_model import Done, Error, TextDelta, ToolCallCompleted
+from llm.types import ModelConfig, ToolCall
 from server.agent_provider import AgentScope
 from server.http.common.chat_cancellation import (
     ChatCancellationMismatch,
     ChatCancellationRegistry,
     ChatCancellationResult,
 )
+from shared.models import ToolResult
 
 from .fakes import *
 
@@ -62,7 +63,7 @@ class _CancellableStreamingAgent(DummyAgent):
 
 async def _start_cancellable_send(
     client: TestClient,
-    agent: _CancellableStreamingAgent,
+    agent: _CancellableStreamingAgent | _TerminalEvidenceBrain,
 ) -> tuple[str, asyncio.Task]:
     status_response = await client.get("/ui/api/status")
     status_payload = await status_response.json()
@@ -678,34 +679,42 @@ def test_chat_cancel_unreadable_expected_stream_id_refuses() -> None:
 
 
 class _TerminalEvidenceBrain(Brain):
+    supports_native_tools = True
+    supports_streaming_tools = True
+
     def __init__(self, terminal: str) -> None:
         self.terminal = terminal
         self.started = threading.Event()
-        self.release = threading.Event()
-        self.token = None
+        self.provider_response = _FakeProviderResponse()
+        self.calls = 0
 
     def generate(self, messages, config=None, tools=None):
-        del messages, config, tools
-        return LLMResult(text="fallback")
+        raise AssertionError("unexpected synchronous generation")
 
     def generate_stream_events(self, messages, config=None, tools=None, cancellation_token=None):
-        del messages, config, tools
-        self.token = cancellation_token
-        yield TextDelta(text="known completion")
-        self.started.set()
-        assert self.release.wait(timeout=5)
-        if self.terminal == "done":
-            yield Done(finish_reason="stop")
-        else:
-            yield Error(message="provider failed", code="provider_network_error")
-            yield Done(finish_reason="error")
+        self.calls += 1
+        assert cancellation_token is not None
+        with bind_cancellation_resource(cancellation_token, self.provider_response):
+            if self.terminal == "pending":
+                assert any(tool.name == "lookup" for tool in tools)
+                yield ToolCallCompleted(call=ToolCall(id="pending", name="lookup", arguments={}))
+            else:
+                yield TextDelta(text="known completion")
+            self.started.set()
+            assert self.provider_response.closed.wait(timeout=5)
+            assert cancellation_token.is_set()
+            if self.terminal == "error":
+                yield Error(message="provider failed", code="provider_network_error")
+                yield Done(finish_reason="error")
+            else:
+                yield Done(finish_reason="stop")
 
 
 class _TerminalEvidenceAgent(Agent):
     pass
 
 
-@pytest.mark.parametrize("terminal", ["done", "error"])
+@pytest.mark.parametrize("terminal", ["done", "error", "pending"])
 def test_chat_cancel_preserves_terminal_evidence(tmp_path, monkeypatch, terminal: str) -> None:
     monkeypatch.chdir(tmp_path)
     brain = _TerminalEvidenceBrain(terminal)
@@ -717,35 +726,32 @@ def test_chat_cancel_preserves_terminal_evidence(tmp_path, monkeypatch, terminal
         canonical_atoms_db_path=str(tmp_path / "atoms.db"),
     )
 
+    executions = []
+    agent.tool_registry.register(
+        "lookup",
+        lambda request: executions.append(request) or ToolResult.success({}),
+        capability="read",
+        description="Read lookup",
+        parameters_schema={"type": "object"},
+        chat_exposed=True,
+    )
+
     async def run() -> None:
         client = await _create_client(agent)
         try:
-            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
-            await _select_local_model(client, session_id)
-            headers = {"X-Slavik-Session": session_id}
-            send_task = asyncio.create_task(
-                client.post(
-                    "/ui/api/chat/send",
-                    json={"content": "finish"},
-                    headers=headers,
-                )
-            )
-            assert await asyncio.to_thread(brain.started.wait, 5) is True
-            cancel_task = asyncio.create_task(client.post("/ui/api/chat/cancel", headers=headers))
-            for _ in range(500):
-                if brain.token is not None and brain.token.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert brain.token is not None and brain.token.is_set()
-            brain.release.set()
-            cancel_response = await asyncio.wait_for(cancel_task, timeout=5)
+            session_id, send_task = await _start_cancellable_send(client, brain)
+            cancel_response = await asyncio.wait_for(_cancel_generation(client, session_id), 5)
             assert cancel_response.status == 200
             assert (await cancel_response.json())["cancelled"] is True
             send_response = await asyncio.wait_for(send_task, timeout=5)
             assert send_response.status == 200
             payload = await send_response.json()
-            assert payload.get("cancelled") is not True
-            if terminal == "done":
+            assert brain.calls == 1
+            assert executions == []
+            assert bool(payload.get("cancelled")) is (terminal == "pending")
+            if terminal == "pending":
+                assert payload.get("generation_error") is None
+            elif terminal == "done":
                 assert payload["generation_error"] is None
                 assert payload["messages"][-1]["role"] == "assistant"
                 assert payload["messages"][-1]["content"] == "known completion"

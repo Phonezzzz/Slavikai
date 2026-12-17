@@ -1075,7 +1075,7 @@ class AgentRoutingMixin:
                     yield ResponseProduced(AgentResponse("", runtime_result))
                     yield Done(finish_reason="cancelled")
                     return
-                terminal_tool_completion = True
+                terminal_tool_completion = tool_loop_result.provider_done
                 web_evidence = self._merge_tool_web_search_evidence(web_evidence, tool_loop_result)
                 collected_text = tool_loop_result.text
                 if tool_loop_result.tool_calls:

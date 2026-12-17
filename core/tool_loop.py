@@ -81,6 +81,7 @@ class AgentToolLoopResult:
     model_usage: ModelUsageSummary | None = None
     provider_stopped: bool = False
     error_code: str | None = None
+    provider_done: bool = False
 
 
 class ToolLoopExecutionError(RuntimeError):
@@ -718,8 +719,7 @@ class AgentToolLoop:
                         cancellation_token=cancellation_token,
                     )
                 for event in provider_events:
-                    # Terminal evidence is a fact even when STOP was already
-                    # requested: record Error/Done before honoring cancellation.
+                    # STOP запрещает новый dispatch, но не стирает уже полученный исход.
                     if isinstance(event, Error):
                         stream_error = event
                         yield event
@@ -743,16 +743,7 @@ class AgentToolLoop:
                             break
                         continue
                     if cancellation_requested(cancellation_token):
-                        if stream_error is not None or terminal_done:
-                            break
-                        yield Done(finish_reason="cancelled")
-                        return AgentToolLoopResult(
-                            text=visible_text,
-                            messages=history,
-                            tool_calls=executed,
-                            iterations=iteration,
-                            cancelled=True,
-                        )
+                        break
                     if isinstance(event, TextDelta):
                         if event.mode == "replace":
                             iteration_text = event.text
@@ -861,6 +852,7 @@ class AgentToolLoop:
                     tool_calls=executed,
                     iterations=iteration,
                     provider_stopped=provider_stopped,
+                    provider_done=terminal_done,
                 )
 
             for call_index, tool_call in enumerate(pending_calls):
@@ -873,6 +865,7 @@ class AgentToolLoop:
                         iterations=iteration,
                         cancelled=True,
                         provider_stopped=provider_stopped,
+                        provider_done=terminal_done,
                     )
                 expired = _expiry_stop(
                     self.expires_at_monotonic, visible_text, history, executed, iteration
@@ -907,6 +900,7 @@ class AgentToolLoop:
                         iterations=iteration,
                         cancelled=True,
                         provider_stopped=provider_stopped,
+                        provider_done=terminal_done,
                     )
                 try:
                     if _is_login_handoff_call(tool_call):

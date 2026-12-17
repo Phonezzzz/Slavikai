@@ -303,11 +303,11 @@ acceptance и безопасный continuation остаются отдельн�
 Ask sync сохраняет result до review, web-evidence presentation и interaction logging.
 Ask stream сохраняет generator return tool loop, включая выполненные tool calls, explicit
 error/cancelled observation. При отмене до получения result envelope не фабрикуется.
-Отмена после получения result передаёт observation и cancelled Done, без assertion acceptance.
-Полученные terminal Error/Done события провайдера принимаются как факт до проверки
-cancellation: известный исход сохраняется, а dispatch после STOP не продолжается.
-Если STOP уже действует, новые tool calls не dispatch; terminal Done с pending calls
-даёт cancelled result с сохранённым provider_stopped evidence.
+При одновременной отмене уже полученные Error и Done сохраняют известный исход
+без автоматической приёмки ответа. Сам EOF не подтверждает завершение провайдера.
+Если после Done остались ожидающие вызовы, STOP запрещает их запуск. Результат
+цикла остаётся cancelled и сохраняет признак нормальной остановки провайдера
+только для finish_reason=stop.
 Streaming dispatch записывает завершённый ToolResult и исходный call ID до проверки
 cancellation, как sync path. Следующий tool не выполняется. HTTP при cancellation
 дочитывает owning Agent iterator до request-local ResponseProduced либо его завершения;

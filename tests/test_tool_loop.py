@@ -564,101 +564,33 @@ def test_stream_provider_exception_retains_previous_dispatch(stage, tool_ok):
     assert result.messages[-1].tool_call_id == "original"
 
 
-def test_stream_terminal_done_survives_cancellation() -> None:
-    token = asyncio.Event()
-
-    class DoneBrain:
-        def generate_stream_events(
-            self, messages, config=None, tools=None, cancellation_token=None
-        ):
-            del messages, config, tools, cancellation_token
-            yield TextDelta(text="known final")
-            token.set()
-            yield Done(finish_reason="stop")
-
-    events = []
-    generator = AgentToolLoop(max_iterations=2).run_stream_events(
-        brain=DoneBrain(),
-        gateway=ToolGateway(ToolRegistry()),
-        messages=[LLMMessage(role="user", content="done")],
-        tools=[],
-        cancellation_token=token,
-    )
-    while True:
-        try:
-            events.append(next(generator))
-        except StopIteration as stopped:
-            result = stopped.value
-            break
-
-    assert result.cancelled is False
-    assert result.error is None
-    assert result.provider_stopped is True
-    assert result.text == "known final"
-    assert isinstance(events[-1], Done)
-    assert events[-1].finish_reason != "cancelled"
-
-
-def test_stream_terminal_error_survives_cancellation() -> None:
-    token = asyncio.Event()
-
-    class ErrorBrain:
-        def generate_stream_events(
-            self, messages, config=None, tools=None, cancellation_token=None
-        ):
-            del messages, config, tools, cancellation_token
-            yield TextDelta(text="partial")
-            token.set()
-            yield Error(message="provider failed", code="provider_stream_error")
-            yield Done(finish_reason="error")
-
-    events = []
-    generator = AgentToolLoop(max_iterations=2).run_stream_events(
-        brain=ErrorBrain(),
-        gateway=ToolGateway(ToolRegistry()),
-        messages=[LLMMessage(role="user", content="error")],
-        tools=[],
-        cancellation_token=token,
-    )
-    while True:
-        try:
-            events.append(next(generator))
-        except StopIteration as stopped:
-            result = stopped.value
-            break
-
-    assert result.cancelled is False
-    assert result.error == "provider failed"
-    assert result.error_code == "provider_stream_error"
-    assert result.text == "partial"
-    assert any(
-        isinstance(event, Error) and event.code == "provider_stream_error" for event in events
-    )
-    assert isinstance(events[-1], Done)
-    assert events[-1].finish_reason == "error"
-
-
-def test_stream_terminal_done_after_stop_never_dispatches_pending_call() -> None:
+@pytest.mark.parametrize("terminal", ["stop", "error", "pending", "eof", "cancelled"])
+def test_stream_terminal_evidence_at_stop(terminal: str) -> None:
     token = asyncio.Event()
     executions = []
     registry = ToolRegistry()
     registry.register(
         "lookup",
         lambda request: executions.append(request.name) or ToolResult.success({}),
+        capability="read",
     )
 
-    class PendingBrain:
+    class TerminalBrain:
         def generate_stream_events(
             self, messages, config=None, tools=None, cancellation_token=None
         ):
-            del messages, config, tools, cancellation_token
-            yield ToolCallCompleted(call=ToolCall(id="pending", name="lookup", arguments={}))
+            yield TextDelta(text="visible")
+            if terminal == "pending":
+                yield ToolCallCompleted(call=ToolCall(id="pending", name="lookup", arguments={}))
             token.set()
-            yield Done(finish_reason="stop")
+            if terminal == "error":
+                yield Error(message="provider failed", code="provider_stream_error")
+            elif terminal != "eof":
+                yield Done(finish_reason="stop" if terminal == "pending" else terminal)
 
     events = []
     generator = AgentToolLoop(max_iterations=2).run_stream_events(
-        brain=PendingBrain(),
+        brain=TerminalBrain(),
         gateway=ToolGateway(registry),
         messages=[LLMMessage(role="user", content="lookup")],
         tools=registry.list_tool_specs(),
@@ -672,7 +604,18 @@ def test_stream_terminal_done_after_stop_never_dispatches_pending_call() -> None
             break
 
     assert executions == []
-    assert result.cancelled is True
-    assert result.provider_stopped is True
+    assert result.tool_calls == []
+    assert result.text == "visible"
+    assert result.cancelled is (terminal in {"pending", "eof", "cancelled"})
+    assert result.provider_stopped is (terminal in {"stop", "pending"})
     assert isinstance(events[-1], Done)
-    assert events[-1].finish_reason == "cancelled"
+    if terminal == "error":
+        assert result.error == "provider failed"
+        assert result.error_code == "provider_stream_error"
+        assert events[-2] == Error(message="provider failed", code="provider_stream_error")
+        assert events[-1].finish_reason == "error"
+    elif terminal == "stop":
+        assert result.error is None
+        assert events[-1].finish_reason != "cancelled"
+    else:
+        assert events[-1].finish_reason == "cancelled"
