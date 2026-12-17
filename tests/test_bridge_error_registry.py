@@ -108,26 +108,31 @@ def _error_class_names(trees: dict[Path, ast.Module]) -> set[str]:
     """Known error classes plus every subclass defined in the package,
     and import aliases of either (``FsError as FE``), so a new error
     subclass cannot slip past the guard by not being listed here."""
+    classes: list[tuple[str, set[str]]] = []
+    imports: list[tuple[str, str | None]] = []
+    for tree in trees.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                bases = {
+                    base.id if isinstance(base, ast.Name) else base.attr
+                    for base in node.bases
+                    if isinstance(base, (ast.Name, ast.Attribute))
+                }
+                classes.append((node.name, bases))
+            elif isinstance(node, ast.ImportFrom):
+                imports.extend((alias.name, alias.asname) for alias in node.names)
     names = set(_ERROR_CLASSES)
     changed = True
     while changed:
         changed = False
-        for tree in trees.values():
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ClassDef) and node.name not in names:
-                    bases = {
-                        base.id if isinstance(base, ast.Name) else base.attr
-                        for base in node.bases
-                        if isinstance(base, (ast.Name, ast.Attribute))
-                    }
-                    if bases & names:
-                        names.add(node.name)
-                        changed = True
-                elif isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        if alias.name in names and alias.asname and alias.asname not in names:
-                            names.add(alias.asname)
-                            changed = True
+        for name, bases in classes:
+            if name not in names and bases & names:
+                names.add(name)
+                changed = True
+        for name, asname in imports:
+            if name in names and asname and asname not in names:
+                names.add(asname)
+                changed = True
     return names
 
 
@@ -142,23 +147,26 @@ def _hardcoded_code_classes(trees: dict[Path, ast.Module]) -> set[str]:
         for node in ast.walk(tree):
             if not isinstance(node, ast.ClassDef):
                 continue
-            for sub in ast.walk(node):
-                if not (
-                    isinstance(sub, ast.Call)
-                    and isinstance(sub.func, ast.Attribute)
-                    and sub.func.attr == "__init__"
-                ):
+            for item in node.body:
+                if not (isinstance(item, ast.FunctionDef) and item.name == "__init__"):
                     continue
-                candidates = list(sub.args[:1]) + [
-                    keyword.value for keyword in sub.keywords if keyword.arg == "code"
-                ]
-                if any(
-                    isinstance(candidate, ast.Constant)
-                    and isinstance(candidate.value, str)
-                    and _SNAKE.fullmatch(candidate.value)
-                    for candidate in candidates
-                ):
-                    names.add(node.name)
+                for sub in ast.walk(item):
+                    if not (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "__init__"
+                    ):
+                        continue
+                    candidates = list(sub.args[:1]) + [
+                        keyword.value for keyword in sub.keywords if keyword.arg == "code"
+                    ]
+                    if any(
+                        isinstance(candidate, ast.Constant)
+                        and isinstance(candidate.value, str)
+                        and _SNAKE.fullmatch(candidate.value)
+                        for candidate in candidates
+                    ):
+                        names.add(node.name)
     return names
 
 
@@ -199,13 +207,15 @@ def _scanned_raise_site_codes() -> set[str]:
                 # or super().__init__(code="<code>", ...). Only
                 # __init__ calls: any other call inside the class
                 # (logging, helpers) is not a code declaration.
-                for sub in ast.walk(node):
-                    if (
-                        isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Attribute)
-                        and sub.func.attr == "__init__"
-                    ):
-                        codes |= _codes_from_call_args(sub, constants)
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Attribute)
+                                and sub.func.attr == "__init__"
+                            ):
+                                codes |= _codes_from_call_args(sub, constants)
             elif isinstance(node, ast.Assign):
                 # Local selection: code = "a" if cond else "b"
                 # (desktop route/portal-denied selection).
