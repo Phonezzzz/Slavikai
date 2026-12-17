@@ -170,10 +170,13 @@ K-7: snapshot, продолжение вместо перезапуска, от�
 
 **Реализовано частично (E05-T05, DOT P2 §5.2).** `RunProcessRef` получил optional
 `handle_id`/`generation` (старые 3-полевые payload совместимы; pair обязательна вместе,
-generation ≥ 1). Schema `TaskRunStore` v10 добавляет отдельный `run_target_settlements`
+generation ≥ 1). Schema `TaskRunStore` v11 добавляет отдельный `run_target_settlements`
 (PK `(handle_id, generation)`) с действиями restore/terminate и разрешениями
 restored/unconfirmed/terminated_confirmed, обязательным evidence для подтверждения
-завершения и immutable/монотонными триггерами. Авторитетный источник владельца цели —
+завершения и immutable/монотонными триггерами, а также append-only историю
+`run_target_reconciliations`. Историческая запись `restored` сохраняется и доступна, но
+не разрешает resume сама по себе: gate требует актуальный результат последней сверки
+(`restored`) либо финальный `terminated_confirmed`. Авторитетный источник владельца цели —
 только durable `processes`-запись RunState: handle восстанавливается лишь при точном
 совпадении `(handle_id, generation)` с durable binding; broker-reported
 principal/session/run игнорируются для ownership; конфликт с RunState и durable binding

@@ -220,6 +220,39 @@ _RUN_TARGET_SETTLEMENT_SCHEMA = (
     BEGIN SELECT RAISE(ABORT, 'final target settlement'); END;""",
 )
 
+_RUN_TARGET_RECONCILIATION_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS run_target_reconciliations (
+        handle_id TEXT NOT NULL,
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        action TEXT NOT NULL CHECK (action IN ('restore','terminate')),
+        resolution TEXT NOT NULL CHECK (
+            resolution IN ('restored','terminated_confirmed','unconfirmed')
+        ),
+        evidence TEXT NOT NULL,
+        process_id TEXT,
+        principal_id TEXT,
+        session_id TEXT,
+        task_run_id TEXT,
+        recorded_at TEXT NOT NULL,
+        reconciliation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        CHECK ((resolution = 'restored') = (action = 'restore')),
+        CHECK (resolution != 'terminated_confirmed' OR length(evidence) > 0),
+        CHECK (
+            (principal_id IS NULL) = (session_id IS NULL)
+            AND (session_id IS NULL) = (task_run_id IS NULL)
+            AND (task_run_id IS NULL) = (process_id IS NULL)
+        )
+    );""",
+    """CREATE INDEX IF NOT EXISTS run_target_reconciliations_key
+    ON run_target_reconciliations (handle_id, generation, reconciliation_id);""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_target_reconciliation_update
+    BEFORE UPDATE ON run_target_reconciliations
+    BEGIN SELECT RAISE(ABORT, 'immutable target reconciliation'); END;""",
+    """CREATE TRIGGER IF NOT EXISTS immutable_run_target_reconciliation_delete
+    BEFORE DELETE ON run_target_reconciliations
+    BEGIN SELECT RAISE(ABORT, 'immutable target reconciliation'); END;""",
+)
+
 _RUN_STATE_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS run_state_records (
         task_run_id TEXT NOT NULL REFERENCES task_runs(task_run_id),
@@ -354,7 +387,7 @@ class TaskRunStore:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in {3, 4, 5, 6, 7, 8, 9, 10}:
+            if version in {3, 4, 5, 6, 7, 8, 9, 10, 11}:
                 self._validate_v3_schema(
                     conn,
                     capture=version >= 4,
@@ -364,6 +397,7 @@ class TaskRunStore:
                     stop_fence=version >= 8,
                     approval_grants=version >= 9,
                     target_settlements=version >= 10,
+                    target_reconciliations=version >= 11,
                 )
                 if version == 3:
                     self._upgrade_capture(conn)
@@ -379,6 +413,8 @@ class TaskRunStore:
                     self._upgrade_approval_grants(conn)
                 if version < 10:
                     self._upgrade_target_settlements(conn)
+                if version < 11:
+                    self._upgrade_target_reconciliations(conn)
                 return
             if version == 2:
                 self._validate_v2_schema(conn)
@@ -390,6 +426,7 @@ class TaskRunStore:
                 self._upgrade_stop_fence(conn)
                 self._upgrade_approval_grants(conn)
                 self._upgrade_target_settlements(conn)
+                self._upgrade_target_reconciliations(conn)
                 return
             occupied = conn.execute(
                 "SELECT count(*) FROM sqlite_master "
@@ -407,6 +444,7 @@ class TaskRunStore:
             self._upgrade_stop_fence(conn)
             self._upgrade_approval_grants(conn)
             self._upgrade_target_settlements(conn)
+            self._upgrade_target_reconciliations(conn)
 
     def _mark_unfinished_for_recovery(self) -> None:
         """Canonical server startup calls this under the exclusive DB lease."""
@@ -449,6 +487,7 @@ class TaskRunStore:
         stop_fence: bool = False,
         approval_grants: bool = False,
         target_settlements: bool = False,
+        target_reconciliations: bool = False,
     ) -> None:
         columns = {
             "task_revisions": (
@@ -565,6 +604,20 @@ class TaskRunStore:
                 "task_run_id",
                 "recorded_at",
             )
+        if target_reconciliations:
+            columns["run_target_reconciliations"] = (
+                "handle_id",
+                "generation",
+                "action",
+                "resolution",
+                "evidence",
+                "process_id",
+                "principal_id",
+                "session_id",
+                "task_run_id",
+                "recorded_at",
+                "reconciliation_id",
+            )
         if stop_fence:
             columns["run_stop_requests"] = (
                 "principal_id",
@@ -615,6 +668,11 @@ class TaskRunStore:
             required |= {
                 "immutable_run_target_settlement_delete",
                 "immutable_run_target_settlement_final",
+            }
+        if target_reconciliations:
+            required |= {
+                "immutable_run_target_reconciliation_update",
+                "immutable_run_target_reconciliation_delete",
             }
         if capture:
             required |= {
@@ -771,6 +829,21 @@ class TaskRunStore:
         for statement in _RUN_TARGET_SETTLEMENT_SCHEMA:
             conn.execute(statement)
         conn.execute("PRAGMA user_version = 10")
+
+    @staticmethod
+    def _upgrade_target_reconciliations(conn: sqlite3.Connection) -> None:
+        for statement in _RUN_TARGET_RECONCILIATION_SCHEMA:
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO run_target_reconciliations "
+            "(handle_id, generation, action, resolution, evidence, process_id, "
+            "principal_id, session_id, task_run_id, recorded_at) "
+            "SELECT handle_id, generation, action, resolution, evidence, process_id, "
+            "principal_id, session_id, task_run_id, recorded_at "
+            "FROM run_target_settlements "
+            "ORDER BY recorded_at, handle_id, generation"
+        )
+        conn.execute("PRAGMA user_version = 11")
 
     @staticmethod
     def _read_publication(value: object, digest: str | None) -> WorkspacePublicationEvidence | None:
@@ -2131,6 +2204,24 @@ class TaskRunStore:
                     task_run_id=action.task_run_id,
                     recorded_at=now,
                 )
+                conn.execute(
+                    "INSERT INTO run_target_reconciliations "
+                    "(handle_id, generation, action, resolution, evidence, process_id, "
+                    "principal_id, session_id, task_run_id, recorded_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        draft.handle_id,
+                        draft.generation,
+                        draft.action.value,
+                        draft.resolution.value,
+                        draft.evidence,
+                        draft.process_id,
+                        draft.principal_id,
+                        draft.session_id,
+                        draft.task_run_id,
+                        draft.recorded_at,
+                    ),
+                )
                 existing_row = conn.execute(
                     "SELECT * FROM run_target_settlements WHERE handle_id = ? AND generation = ?",
                     (draft.handle_id, draft.generation),
@@ -2170,8 +2261,11 @@ class TaskRunStore:
                         and draft.action is ReconcileAction.TERMINATE
                         and same_identity
                     ):
-                        # A restored binding stays until termination is confirmed.
-                        results.append(existing)
+                        # Keep the historical restored settlement, but the
+                        # current reconciliation row above is unconfirmed: the
+                        # resume gate uses the latest reconciliation result, so
+                        # a past restore alone no longer allows resume.
+                        results.append(draft)
                         continue
                     if (
                         existing.resolution
@@ -2227,14 +2321,43 @@ class TaskRunStore:
             return tuple(results)
 
     def unresolved_target_settlements(self) -> tuple[TargetSettlement, ...]:
-        """Terminations still without confirmation; a worker must not be ready."""
+        """Targets whose latest reconciliation is unconfirmed and not finally terminated."""
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN")
             rows = conn.execute(
-                "SELECT * FROM run_target_settlements WHERE resolution = 'unconfirmed' "
-                "ORDER BY handle_id, generation"
+                "SELECT rec.* FROM run_target_reconciliations rec "
+                "WHERE rec.resolution = 'unconfirmed' AND rec.reconciliation_id = ("
+                "SELECT MAX(r2.reconciliation_id) FROM run_target_reconciliations r2 "
+                "WHERE r2.handle_id = rec.handle_id AND r2.generation = rec.generation) "
+                "AND NOT EXISTS (SELECT 1 FROM run_target_settlements s "
+                "WHERE s.handle_id = rec.handle_id AND s.generation = rec.generation "
+                "AND s.action = 'terminate' AND s.resolution = 'terminated_confirmed') "
+                "ORDER BY rec.handle_id, rec.generation"
             ).fetchall()
             return tuple(self._target_settlement_from_row(row) for row in rows)
+
+    def target_reconciliation_history(self) -> tuple[TargetSettlement, ...]:
+        """Append-only history of every reconciliation outcome, oldest first."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                "SELECT * FROM run_target_reconciliations ORDER BY reconciliation_id"
+            ).fetchall()
+            return tuple(self._target_settlement_from_row(row) for row in rows)
+
+    def target_settlement(self, handle_id: str, generation: int) -> TargetSettlement | None:
+        """Stored settlement row for one target, including historical restored."""
+        if not isinstance(handle_id, str) or not handle_id:
+            raise RunTargetError("malformed_handle", "handle_id is required")
+        if type(generation) is not int or generation < 1:
+            raise RunTargetError("malformed_handle", "generation must be a positive int")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT * FROM run_target_settlements WHERE handle_id = ? AND generation = ?",
+                (handle_id, generation),
+            ).fetchone()
+            return None if row is None else self._target_settlement_from_row(row)
 
     def _latest_process_refs(
         self, conn: sqlite3.Connection, task_run_id: str
@@ -2256,21 +2379,28 @@ class TaskRunStore:
     def _run_targets_reconciled(
         self, conn: sqlite3.Connection, scope: RunScope, task_run_id: str
     ) -> bool:
-        unconfirmed = conn.execute(
-            "SELECT 1 FROM run_target_settlements WHERE principal_id = ? "
-            "AND session_id = ? AND task_run_id = ? AND resolution = 'unconfirmed' LIMIT 1",
+        current_unconfirmed = conn.execute(
+            "SELECT 1 FROM run_target_reconciliations rec "
+            "WHERE rec.principal_id = ? AND rec.session_id = ? AND rec.task_run_id = ? "
+            "AND rec.resolution = 'unconfirmed' AND rec.reconciliation_id = ("
+            "SELECT MAX(r2.reconciliation_id) FROM run_target_reconciliations r2 "
+            "WHERE r2.handle_id = rec.handle_id AND r2.generation = rec.generation) "
+            "AND NOT EXISTS (SELECT 1 FROM run_target_settlements s "
+            "WHERE s.handle_id = rec.handle_id AND s.generation = rec.generation "
+            "AND s.action = 'terminate' AND s.resolution = 'terminated_confirmed') "
+            "LIMIT 1",
             (scope.principal_id, scope.session_id, task_run_id),
         ).fetchone()
-        if unconfirmed is not None:
+        if current_unconfirmed is not None:
             return False
         for ref in self._latest_process_refs(conn, task_run_id):
             if ref.handle_id is None or ref.generation is None:
                 return False
-            settled = conn.execute(
+            final = conn.execute(
                 "SELECT 1 FROM run_target_settlements WHERE handle_id = ? "
                 "AND generation = ? AND principal_id = ? AND session_id = ? "
                 "AND task_run_id = ? AND process_id = ? "
-                "AND resolution IN ('restored','terminated_confirmed')",
+                "AND action = 'terminate' AND resolution = 'terminated_confirmed'",
                 (
                     ref.handle_id,
                     ref.generation,
@@ -2280,7 +2410,26 @@ class TaskRunStore:
                     ref.process_id,
                 ),
             ).fetchone()
-            if settled is None:
+            if final is not None:
+                # A confirmed termination stays settled for this run.
+                continue
+            latest = conn.execute(
+                "SELECT * FROM run_target_reconciliations WHERE handle_id = ? "
+                "AND generation = ? ORDER BY reconciliation_id DESC LIMIT 1",
+                (ref.handle_id, ref.generation),
+            ).fetchone()
+            if latest is None:
+                return False
+            if latest["action"] != ReconcileAction.RESTORE.value or latest["resolution"] != (
+                TargetResolution.RESTORED.value
+            ):
+                return False
+            if (
+                latest["principal_id"] != scope.principal_id
+                or latest["session_id"] != scope.session_id
+                or latest["task_run_id"] != task_run_id
+                or latest["process_id"] != ref.process_id
+            ):
                 return False
         return True
 

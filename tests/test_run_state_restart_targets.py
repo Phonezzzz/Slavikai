@@ -304,6 +304,100 @@ def test_settlement_is_monotone_final_and_conflicts_are_refused(tmp_path: Path) 
         )
 
 
+def test_historical_restored_settlement_does_not_allow_resume_after_unconfirmed_recheck(
+    tmp_path: Path,
+) -> None:
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    store.record_processes(scope, run_id, (_ref("handle-1", 1),))
+
+    restored = store.reconcile_restart_targets([{"handle_id": "handle-1", "generation": 1}])
+    assert restored[0].resolution is TargetResolution.RESTORED
+    assert store.run_targets_reconciled(scope, run_id) is True
+
+    # The target is gone and the new reconciliation has no confirmation yet.
+    unchecked = store.reconcile_restart_targets([])
+    assert unchecked[0].resolution is TargetResolution.UNCONFIRMED
+    assert store.run_targets_reconciled(scope, run_id) is False
+
+    # The historical restored settlement is kept and readable; history is append-only.
+    current = store.target_settlement("handle-1", 1)
+    assert current is not None and current.resolution is TargetResolution.RESTORED
+    history = store.target_reconciliation_history()
+    assert [(row.handle_id, row.generation, row.resolution) for row in history] == [
+        ("handle-1", 1, TargetResolution.RESTORED),
+        ("handle-1", 1, TargetResolution.UNCONFIRMED),
+    ]
+    assert [row.handle_id for row in store.unresolved_target_settlements()] == ["handle-1"]
+
+    with pytest.raises(AutoContinuationUnavailable, match="resume_targets_unreconciled"):
+        preset.resume(agent.last_auto_state["run_id"])
+    assert executed == []
+
+    # A fresh reconciliation that again matches the durable binding is current,
+    # so the gate opens without any historical row being erased.
+    again = store.reconcile_restart_targets([{"handle_id": "handle-1", "generation": 1}])
+    assert again[0].resolution is TargetResolution.RESTORED
+    assert store.run_targets_reconciled(scope, run_id) is True
+    assert [row.resolution for row in store.target_reconciliation_history()] == [
+        TargetResolution.RESTORED,
+        TargetResolution.UNCONFIRMED,
+        TargetResolution.RESTORED,
+    ]
+    with sqlite3.connect(store.path) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="immutable target reconciliation"):
+            conn.execute("DELETE FROM run_target_reconciliations")
+
+
+def test_terminated_confirmed_final_stays_allowed_after_unconfirmed_recheck(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    scope = RunScope("owner", "session")
+    run_id = _run(store, scope=scope)
+    store.record_processes(scope, run_id, (_ref("handle-1", 1),))
+    assert store.reconcile_restart_targets([])[0].resolution is TargetResolution.UNCONFIRMED
+    confirmed = store.reconcile_restart_targets([], {("handle-1", 1): "scope gone and confirmed"})
+    assert confirmed[0].resolution is TargetResolution.TERMINATED_CONFIRMED
+    assert store.run_targets_reconciled(scope, run_id) is True
+
+    # Later observation without evidence keeps the confirmed final settlement:
+    # the invariant accepts confirmed termination even if the latest check is open.
+    repeated = store.reconcile_restart_targets([])
+    assert repeated[0].resolution is TargetResolution.TERMINATED_CONFIRMED
+    assert store.run_targets_reconciled(scope, run_id) is True
+    assert store.unresolved_target_settlements() == ()
+    assert [row.resolution for row in store.target_reconciliation_history()] == [
+        TargetResolution.UNCONFIRMED,
+        TargetResolution.TERMINATED_CONFIRMED,
+        TargetResolution.UNCONFIRMED,
+    ]
+    final = store.target_settlement("handle-1", 1)
+    assert final is not None and final.resolution is TargetResolution.TERMINATED_CONFIRMED
+
+
+def test_v10_settlement_is_backfilled_into_reconciliation_history(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    scope = RunScope("owner", "session")
+    run_id = _run(store, scope=scope)
+    store.record_processes(scope, run_id, (_ref("handle-1", 1),))
+    store.reconcile_restart_targets([{"handle_id": "handle-1", "generation": 1}])
+
+    # Simulate a v10 store: only the settlement table exists.
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("DROP TRIGGER immutable_run_target_reconciliation_update")
+        conn.execute("DROP TRIGGER immutable_run_target_reconciliation_delete")
+        conn.execute("DROP TABLE run_target_reconciliations")
+        conn.execute("PRAGMA user_version = 10")
+        conn.commit()
+
+    upgraded = TaskRunStore(store.path)
+    assert upgraded.run_targets_reconciled(scope, run_id) is True
+    assert [row.resolution for row in upgraded.target_reconciliation_history()] == [
+        TargetResolution.RESTORED
+    ]
+
+
 def test_reconciliation_is_separate_from_stop_request_and_fence(tmp_path: Path) -> None:
     store = _store(tmp_path)
     scope = RunScope("owner", "session")

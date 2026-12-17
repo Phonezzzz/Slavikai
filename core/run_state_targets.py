@@ -17,10 +17,14 @@ Rules:
 - the settlement is recorded separately from the STOP request and records and
   is monotone: ``unconfirmed`` may become ``terminated_confirmed`` with
   non-empty evidence, a final resolution never changes;
+- every reconciliation is appended to an immutable history, while the current
+  settlement row keeps the binding history (including a past ``restored``);
+  a past ``restored`` row alone never authorizes resume: the gate requires the
+  latest reconciliation for every durable reference to be ``restored`` or a
+  final ``terminated_confirmed`` settlement;
 - a run with recorded target references is not resumable until every reference
-  has a final binding in the settlement table (restored from RunState or
-  confirmed termination), and a reference without a handle binding cannot be
-  proven reconciled.
+  passes that gate, and a reference without a handle binding cannot be proven
+  reconciled.
 """
 
 from __future__ import annotations

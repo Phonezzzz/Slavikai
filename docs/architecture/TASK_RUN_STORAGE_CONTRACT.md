@@ -135,8 +135,8 @@ Foreign и missing IDs дают одинаковый unavailable error. Reattach
 Session prune не вызывает удаление task/run DB: session attachment не является lifetime.
 
 DB создаётся mode 0600, новый parent directory — 0700; file symlink отклоняется.
-Existing parent directory должен быть доверенным bootstrap directory. Schema version — 10.
-SQLite `PRAGMA user_version` и версия сериализованного RunState различны. В `core/task_run_storage.py` последовательные расширения v2→v3 (producer report), v3→v4 (bounded tool capture), v4→v5 (workspace publication evidence), v5→v6 (publication snapshot digest), v6→v7 (RunState, проверка `tests/test_run_state_records.py::test_existing_store_upgrades_to_run_state_schema`), v7→v8 (durable STOP fence K-12: `run_stop_requests` с зафиксированным `expected_targets`/`run_stop_records`, постоянный dispatch-запрет, per-run bounded capacity записей целей с durable маркером fence при переполнении, проверка `tests/test_run_state_stop.py`) и v8→v9 (одноразовые approval grants E05-T06: `run_approval_grants`, привязка к principal/session/run attempt, call_id, subject/request digest, continuation version, policy hash и required categories, срок, revocation и consumption; проверка `tests/test_approval_grants.py`) и v9→v10 (restart reconciliation process targets E05-T05: `run_target_settlements` с ключом `(handle_id, generation)`, action `restore|terminate`, resolution `restored|unconfirmed|terminated_confirmed`, отдельный от STOP settlement с обязательным evidence для подтверждения завершения и запретом удаления/понижения подтверждённой записи; проверка `tests/test_run_state_restart_targets.py`)
+Existing parent directory должен быть доверенным bootstrap directory. Schema version — 11.
+SQLite `PRAGMA user_version` и версия сериализованного RunState различны. В `core/task_run_storage.py` последовательные расширения v2→v3 (producer report), v3→v4 (bounded tool capture), v4→v5 (workspace publication evidence), v5→v6 (publication snapshot digest), v6→v7 (RunState, проверка `tests/test_run_state_records.py::test_existing_store_upgrades_to_run_state_schema`), v7→v8 (durable STOP fence K-12: `run_stop_requests` с зафиксированным `expected_targets`/`run_stop_records`, постоянный dispatch-запрет, per-run bounded capacity записей целей с durable маркером fence при переполнении, проверка `tests/test_run_state_stop.py`) и v8→v9 (одноразовые approval grants E05-T06: `run_approval_grants`, привязка к principal/session/run attempt, call_id, subject/request digest, continuation version, policy hash и required categories, срок, revocation и consumption; проверка `tests/test_approval_grants.py`) и v9→v10 (restart reconciliation process targets E05-T05: `run_target_settlements` с ключом `(handle_id, generation)`, action `restore|terminate`, resolution `restored|unconfirmed|terminated_confirmed`, отдельный от STOP settlement с обязательным evidence для подтверждения завершения и запретом удаления/понижения подтверждённой записи; проверка `tests/test_run_state_restart_targets.py`) и v10→v11 (append-only история сверок `run_target_reconciliations` с backfill из существующих settlements; проверка `tests/test_run_state_restart_targets.py`)
 выполняются транзакционно после проверки исходной shipped schema. Старые IDs/state/history сохраняются; неизвестная/посторонняя
 schema отклоняется. Ни reset, ни backfill результата из prose/logs не выполняются.
 Никакие raw tool payloads или secrets не копируются в events; reason — bounded code.
@@ -175,13 +175,20 @@ binding без живого handle терминируется (`no_live_handle`)
 `ambiguous_binding`. Reconciliation пишет `restored` или `unconfirmed`; повторный
 вызов с непустым evidence переводит `unconfirmed` в `terminated_confirmed`, а
 `restored` — в `terminated_confirmed` после отдельного подтверждения завершения.
-Подтверждённый settlement не понижается и не удаляется. Таблица не пишет и не снимает
-STOP fence и не является STOP-записью. `run_targets_reconciled(scope, run_id)` требует
-финальный settlement для каждого durable ref с handle binding и отсутствие
+Подтверждённый settlement не понижается и не удаляется. Каждая сверка дополнительно
+пишется в append-only `run_target_reconciliations` (schema v11); при миграции v10→v11
+существующие строки settlements переносятся туда как история. Исторический `restored`
+сохраняется в `run_target_settlements`, но сам по себе не разрешает resume: если новая
+сверка не подтвердила состояние цели, последняя запись истории — `unconfirmed`.
+`run_targets_reconciled(scope, run_id)` требует для каждого durable ref с handle
+binding либо финальный `terminated_confirmed` settlement, либо последнюю запись
+истории `restored` с совпадающей durable identity, а также отсутствие актуального
 `unconfirmed` для run; гейт встроен в claim pause и resume (включая restart) и в
-`resume_targets_unreconciled`. `unresolved_target_settlements()` отдаёт глобальные
-`unconfirmed` для будущего readiness-гейта. Проводка worker/broker readiness и
-реального broker-процесса остаётся вне среза.
+`resume_targets_unreconciled`. `target_settlement()`/`target_reconciliation_history()`
+дают доступ к сохранённой истории. `unresolved_target_settlements()` отдаёт цели с
+последней `unconfirmed` записью без финального `terminated_confirmed` для будущего
+readiness-гейта. Таблица не пишет и не снимает STOP fence и не является STOP-записью.
+Проводка worker/broker readiness и реального broker-процесса остаётся вне среза.
 
 ## Durable producer submission — bounded R2a
 
