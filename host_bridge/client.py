@@ -83,7 +83,7 @@ class BridgeClientError(Exception):
     here so no consumer can republish daemon-controlled text.
     """
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: object, message: str) -> None:
         super().__init__(message)
         self.code = stable_bridge_error_code(code)
 
@@ -202,8 +202,10 @@ def call(
     if isinstance(error, dict):
         code = error.get("code")
         message = error.get("message")
+        # The constructor collapses any unstable wire code to
+        # ``bridge_error``; no second validation here.
         raise BridgeClientError(
-            stable_bridge_error_code(code),
+            code,
             message if isinstance(message, str) else "bridge returned an error",
         )
     raise BridgeClientError("malformed_response", "bridge response carries no result or error")
