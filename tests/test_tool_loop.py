@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 from core.approval_policy import ApprovalContext
 from core.tool_gateway import ToolGateway
 from core.tool_loop import AgentToolLoop
-from llm.stream_model import Done, Error, ToolCallCompleted
+from llm.stream_model import Done, Error, TextDelta, ToolCallCompleted
 from llm.types import LLMResult, ToolCall, ToolSpec
 from shared.models import LLMMessage, ToolResult
 from tools.tool_registry import ToolRegistry
@@ -561,3 +562,60 @@ def test_stream_provider_exception_retains_previous_dispatch(stage, tool_ok):
     assert result.tool_calls[0].result is observed
     assert result.tool_calls[0].call.id == "original"
     assert result.messages[-1].tool_call_id == "original"
+
+
+@pytest.mark.parametrize("terminal", ["stop", "error", "pending", "eof", "cancelled"])
+def test_stream_terminal_evidence_at_stop(terminal: str) -> None:
+    token = asyncio.Event()
+    executions = []
+    registry = ToolRegistry()
+    registry.register(
+        "lookup",
+        lambda request: executions.append(request.name) or ToolResult.success({}),
+        capability="read",
+    )
+
+    class TerminalBrain:
+        def generate_stream_events(
+            self, messages, config=None, tools=None, cancellation_token=None
+        ):
+            yield TextDelta(text="visible")
+            if terminal == "pending":
+                yield ToolCallCompleted(call=ToolCall(id="pending", name="lookup", arguments={}))
+            token.set()
+            if terminal == "error":
+                yield Error(message="provider failed", code="provider_stream_error")
+            elif terminal != "eof":
+                yield Done(finish_reason="stop" if terminal == "pending" else terminal)
+
+    events = []
+    generator = AgentToolLoop(max_iterations=2).run_stream_events(
+        brain=TerminalBrain(),
+        gateway=ToolGateway(registry),
+        messages=[LLMMessage(role="user", content="lookup")],
+        tools=registry.list_tool_specs(),
+        cancellation_token=token,
+    )
+    while True:
+        try:
+            events.append(next(generator))
+        except StopIteration as stopped:
+            result = stopped.value
+            break
+
+    assert executions == []
+    assert result.tool_calls == []
+    assert result.text == "visible"
+    assert result.cancelled is (terminal in {"pending", "eof", "cancelled"})
+    assert result.provider_stopped is (terminal in {"stop", "pending"})
+    assert isinstance(events[-1], Done)
+    if terminal == "error":
+        assert result.error == "provider failed"
+        assert result.error_code == "provider_stream_error"
+        assert events[-2] == Error(message="provider failed", code="provider_stream_error")
+        assert events[-1].finish_reason == "error"
+    elif terminal == "stop":
+        assert result.error is None
+        assert events[-1].finish_reason != "cancelled"
+    else:
+        assert events[-1].finish_reason == "cancelled"

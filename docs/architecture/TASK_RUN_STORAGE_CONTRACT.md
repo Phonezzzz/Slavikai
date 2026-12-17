@@ -303,11 +303,16 @@ acceptance и безопасный continuation остаются отдельн�
 Ask sync сохраняет result до review, web-evidence presentation и interaction logging.
 Ask stream сохраняет generator return tool loop, включая выполненные tool calls, explicit
 error/cancelled observation. При отмене до получения result envelope не фабрикуется.
-Отмена после получения result передаёт observation и cancelled Done, без assertion acceptance.
+При одновременной отмене уже полученные Error и Done сохраняют известный исход
+без автоматической приёмки ответа. Сам EOF не подтверждает завершение провайдера.
+Если после Done остались ожидающие вызовы, STOP запрещает их запуск. Результат
+цикла остаётся cancelled и сохраняет признак нормальной остановки провайдера
+только для finish_reason=stop.
 Streaming dispatch записывает завершённый ToolResult и исходный call ID до проверки
 cancellation, как sync path. Следующий tool не выполняется. HTTP при cancellation
 дочитывает owning Agent iterator до request-local ResponseProduced либо его завершения;
-отменённые text/tool transport events не публикуются. Полученный typed result остаётся
+отменённые text/tool transport events не публикуются, а полученные terminal Error/Done
+сохраняют известный исход. Полученный typed result остаётся
 request-local и не добавляется в wire payload или durable storage.
 `ResponseFailure` отдельно фиксирует исключение generation/projection/transport; она не меняет
 `ToolResult.ok` или Auto outcome. Сбой review/logging после возвращённого result сохраняет
@@ -316,7 +321,7 @@ request-local и не добавляется в wire payload или durable stor
 `ApprovalRequired` проходит через sync/stream Ask наружу к существующему approval handler;
 это policy control signal, а не `provider_model_error`. До подтверждения tool не выполняется.
 Эта ограниченная current-гарантия зарегистрирована как
-`runtime.agent.request_local_response` version 6 в `docs/runtime_contract_claims.json`.
+`runtime.agent.request_local_response` version 9 в `docs/runtime_contract_claims.json`.
 
 Это volatile boundary, **не full canonical capture или durable evidence**. LLMResult и
 вложенные collections не immutable. При provider exception во время создания или чтения
@@ -338,6 +343,9 @@ request isolation и отсутствие rerun после stream contract error
 result, diagnostics/meta, original call ID/history и отсутствие второго dispatch в sync/stream.
 `tests/ui_api/test_stream_and_events.py` проверяет тот же путь через настоящий Agent/HTTP:
 typed observation дочитывается transport consumer, а response остаётся cancelled.
+`tests/ui_api/test_chat_cancellation.py` проверяет terminal Done/Error при одновременной
+отмене через настоящий Agent/HTTP: известный исход сохраняется, dispatch после STOP
+не продолжается.
 
 ## Следующий обязательный срез B2
 

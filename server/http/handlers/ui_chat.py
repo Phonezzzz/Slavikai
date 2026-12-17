@@ -159,10 +159,12 @@ async def _iterate_stream_in_thread(
                 raise
             if item is _STREAM_EXHAUSTED:
                 return
-            if cancellation_token.is_set() and not isinstance(item, ResponseProduced):
+            if cancellation_token.is_set() and not isinstance(
+                item, (ResponseProduced, Done, Error)
+            ):
                 continue
             yield item
-            if cancellation_token.is_set():
+            if cancellation_token.is_set() and isinstance(item, Done):
                 return
     finally:
         close = getattr(iterator, "close", None)
@@ -1295,9 +1297,6 @@ async def _handle_ui_send_impl(
                                 raise RuntimeError("duplicate ResponseProduced event")
                             agent_response = stream_item.response
                             continue
-                        if active_generation.token.is_set():
-                            generation_cancelled = True
-                            continue
                         if isinstance(stream_item, Done):
                             if stream_item.finish_reason == "cancelled":
                                 generation_cancelled = True
@@ -1308,6 +1307,8 @@ async def _handle_ui_send_impl(
                         if isinstance(stream_item, Error):
                             stream_error_message = stream_item.message
                             stream_error_code = stream_item.code
+                        elif active_generation.token.is_set():
+                            continue
                         if isinstance(stream_item, StreamEvent) and not isinstance(
                             stream_item,
                             TextDelta,
@@ -1425,7 +1426,11 @@ async def _handle_ui_send_impl(
                                 live_stream_sent = True
                                 await asyncio.sleep(0.005)
                         pending_chat_chunks = []
-                    if active_generation.token.is_set():
+                    if (
+                        active_generation.token.is_set()
+                        and not stream_done_received
+                        and stream_error_message is None
+                    ):
                         generation_cancelled = True
                     if generation_cancelled:
                         raise _ChatGenerationCancelled
