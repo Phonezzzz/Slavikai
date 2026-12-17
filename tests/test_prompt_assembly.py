@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from llm.prompt_assembly import (
+    PromptAssemblyPlan,
     assemble_context,
     plan_from_texts,
     plan_prompt_assembly,
@@ -137,3 +138,35 @@ def test_plan_from_texts_measures_tool_schemas() -> None:
     plan = plan_from_texts(total_budget_chars=10000, tools=tools)
     assert plan.tool_schemas_chars == tool_schemas_chars(tools)
     assert plan.tool_schemas_chars > 0
+
+
+def test_hand_built_inconsistent_plan_rejected() -> None:
+    """Slice 42: план в обход plan_prompt_assembly не расширяет бюджет."""
+    with pytest.raises(ValueError):
+        PromptAssemblyPlan(
+            version=1,
+            total_budget_chars=100,
+            system_chars=90,
+            memory_slots_chars=0,
+            tool_schemas_chars=0,
+            policy_chars=0,
+            output_reserve_chars=0,
+            fixed_chars=0,
+            history_budget_chars=10000,
+            feasible=True,
+            shortfall_chars=0,
+        )
+    with pytest.raises(ValueError):
+        PromptAssemblyPlan(
+            version=99,
+            total_budget_chars=100,
+            system_chars=0,
+            memory_slots_chars=0,
+            tool_schemas_chars=0,
+            policy_chars=0,
+            output_reserve_chars=0,
+            fixed_chars=0,
+            history_budget_chars=100,
+            feasible=True,
+            shortfall_chars=0,
+        )

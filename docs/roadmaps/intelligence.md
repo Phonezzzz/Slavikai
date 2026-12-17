@@ -252,6 +252,9 @@ stale/unknown явными фактами, обязательное содерж
   Slice 41 (2026-12-17): tool-пара атомарна и при неплотном результате
   (группировка по tool_call_id в compaction и pipeline) — compaction
   не создаёт orphan tool result;
+  Slice 42 (2026-12-17): строгая загрузка checkpoint проверяет смысл
+  отчётов compaction/working_set (не только типы), NaN не проходит как
+  JSON; PromptAssemblyPlan валидирует инварианты при конструировании;
 - версионированный формат сжатой истории;
 - стабильность префикса для cache;
 - учёт `fresh = max(0, input − cacheRead)`;

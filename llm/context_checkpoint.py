@@ -115,7 +115,9 @@ def _working_set_to_payload(report: WorkingSetReport) -> dict[str, JSONValue]:
 
 
 def _canonical_json(payload: Mapping[str, JSONValue]) -> str:
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
 
 
 def _digest(payload: Mapping[str, JSONValue]) -> str:
@@ -251,7 +253,7 @@ def _compaction_from_payload(value: JSONValue) -> CompactionReport | None:
         raise ValueError("checkpoint.compaction.unit должен быть 'chars'")
     if payload["version"] != COMPACTION_FORMAT_VERSION:
         raise ValueError("checkpoint.compaction.version не поддерживается")
-    return CompactionReport(
+    report = CompactionReport(
         version=_require_int(payload["version"], "compaction.version"),
         budget_chars=_require_int(payload["budget_chars"], "compaction.budget_chars"),
         original_chars=_require_int(payload["original_chars"], "compaction.original_chars"),
@@ -265,6 +267,18 @@ def _compaction_from_payload(value: JSONValue) -> CompactionReport | None:
         compacted=_require_bool(payload["compacted"], "compaction.compacted"),
         over_budget=_require_bool(payload["over_budget"], "compaction.over_budget"),
     )
+    # Инварианты производителя: digest честно посчитан и поверх
+    # бессмысленного отчёта, строгая загрузка обязана назвать его.
+    if (
+        report.budget_chars <= 0
+        or report.kept_count + report.dropped_count != report.original_count
+        or report.compacted != (report.dropped_count > 0)
+        or report.over_budget != (report.result_chars > report.budget_chars)
+        or (report.compacted and report.result_chars >= report.original_chars)
+        or (not report.compacted and report.result_chars != report.original_chars)
+    ):
+        raise ValueError("checkpoint.compaction: отчёт противоречит сам себе")
+    return report
 
 
 def _working_set_from_payload(value: JSONValue) -> WorkingSetReport | None:
@@ -289,7 +303,7 @@ def _working_set_from_payload(value: JSONValue) -> WorkingSetReport | None:
         raise ValueError("checkpoint.working_set.unit должен быть 'chars'")
     if payload["version"] != WORKING_SET_FORMAT_VERSION:
         raise ValueError("checkpoint.working_set.version не поддерживается")
-    return WorkingSetReport(
+    report = WorkingSetReport(
         version=_require_int(payload["version"], "working_set.version"),
         budget_chars=_require_int(payload["budget_chars"], "working_set.budget_chars"),
         original_chars=_require_int(payload["original_chars"], "working_set.original_chars"),
@@ -302,6 +316,18 @@ def _working_set_from_payload(value: JSONValue) -> WorkingSetReport | None:
         ),
         over_budget=_require_bool(payload["over_budget"], "working_set.over_budget"),
     )
+    if (
+        report.budget_chars <= 0
+        or report.over_budget != (report.result_chars > report.budget_chars)
+        or report.result_chars > report.original_chars
+        or (not report.stubbed_indices and report.result_chars != report.original_chars)
+        or (report.stubbed_indices and report.result_chars >= report.original_chars)
+        or any(index < 0 for index in report.stubbed_indices)
+        or len(set(report.stubbed_indices)) != len(report.stubbed_indices)
+        or tuple(sorted(report.stubbed_indices)) != report.stubbed_indices
+    ):
+        raise ValueError("checkpoint.working_set: отчёт противоречит сам себе")
+    return report
 
 
 def deserialize_checkpoint(payload: Mapping[str, JSONValue]) -> ContextCheckpoint:

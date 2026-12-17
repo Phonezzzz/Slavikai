@@ -85,6 +85,47 @@ class PromptAssemblyPlan:
     shortfall_chars: int
     unit: BudgetUnit = "chars"
 
+    def __post_init__(self) -> None:
+        # План, собранный вручную в обход plan_prompt_assembly, не
+        # должен давать истории бюджет больше остатка полного.
+        if self.version != PROMPT_ASSEMBLY_VERSION or self.unit != "chars":
+            raise ValueError("неподдерживаемая версия/unit плана assembly")
+        if (
+            isinstance(self.total_budget_chars, bool)
+            or not isinstance(self.total_budget_chars, int)
+            or self.total_budget_chars <= 0
+        ):
+            raise ValueError("total_budget_chars должен быть положительным int")
+        for name in (
+            "system_chars",
+            "memory_slots_chars",
+            "tool_schemas_chars",
+            "policy_chars",
+            "output_reserve_chars",
+            "fixed_chars",
+            "shortfall_chars",
+        ):
+            _validate_non_negative_int(name, getattr(self, name))
+        fixed = (
+            self.system_chars
+            + self.memory_slots_chars
+            + self.tool_schemas_chars
+            + self.policy_chars
+            + self.output_reserve_chars
+        )
+        if self.fixed_chars != fixed or not isinstance(self.feasible, bool):
+            raise ValueError("план assembly противоречит сам себе")
+        history = self.total_budget_chars - fixed
+        if history > 0:
+            if not self.feasible or self.history_budget_chars != history or self.shortfall_chars:
+                raise ValueError("feasible план assembly противоречит сам себе")
+        elif (
+            self.feasible
+            or self.history_budget_chars is not None
+            or (self.shortfall_chars != fixed + 1 - self.total_budget_chars)
+        ):
+            raise ValueError("infeasible план assembly противоречит сам себе")
+
     def breakdown(self) -> dict[str, int | None]:
         """Разбивка аллокации для логов/tracer."""
         return {

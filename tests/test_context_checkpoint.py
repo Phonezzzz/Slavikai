@@ -156,3 +156,47 @@ def test_memory_refs_from_slice5_provenance() -> None:
         memory_refs_from_provenance([{"stable_key": " ", "revision": None}])
     with pytest.raises(ValueError):
         MemoryProvenanceRef(" ", None)
+
+
+def _redigest(payload: dict) -> dict:
+    body = {k: v for k, v in payload.items() if k != "digest"}
+    payload["digest"] = hashlib.sha256(
+        json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return payload
+
+
+def test_self_contradictory_reports_rejected_despite_digest() -> None:
+    """Slice 42: строгая загрузка проверяет смысл отчётов, не только типы."""
+    history = _history()
+    compaction = compact_history(history, budget_chars=400).report
+    working = apply_working_set(history, budget_chars=400).report
+    base = serialize_checkpoint(
+        ContextCheckpoint(messages=tuple(history), compaction=compaction, working_set=working)
+    )
+    bad = copy.deepcopy(base)
+    bad["compaction"].update(
+        budget_chars=10,
+        result_chars=9999,
+        original_count=99,
+        kept_count=1,
+        dropped_count=1,
+        compacted=False,
+        over_budget=False,
+    )
+    with pytest.raises(ValueError):
+        deserialize_checkpoint(_redigest(bad))
+    bad = copy.deepcopy(base)
+    bad["working_set"].update(budget_chars=0, stubbed_indices=[-5, 999, 999])
+    with pytest.raises(ValueError):
+        deserialize_checkpoint(_redigest(bad))
+
+
+def test_nan_tool_call_rejected() -> None:
+    checkpoint = ContextCheckpoint(
+        messages=(
+            LLMMessage(role="assistant", content="", tool_calls=[{"id": "c", "x": float("nan")}]),
+        )
+    )
+    with pytest.raises(ValueError):
+        serialize_checkpoint(checkpoint)
