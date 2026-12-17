@@ -118,7 +118,7 @@ from shared.auto_models import (
     utc_now_iso,
 )
 from shared.models import JSONValue, LLMMessage
-from shared.task_run import RunApprovalState, RunOperatingState, TaskRun
+from shared.task_run import RunApprovalState, RunOperatingState, RunScope, TaskRun
 from shared.tool_capture import CaptureBinding, ToolCaptureFault
 from shared.workspace_binding import WorkspaceBinding
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -127,6 +127,7 @@ from tools.workspace_tools import WORKSPACE_ROOT, get_workspace_root
 
 if TYPE_CHECKING:
     from core.agent import Agent
+    from core.task_run_storage import TaskRunStore
 
 _log = logging.getLogger(__name__)
 
@@ -381,6 +382,67 @@ def _claim_pause(binding: CaptureBinding, state: RunOperatingState) -> None:
     if not won:
         # Another process claimed this pause between the read and the claim.
         raise DurablePauseRefused("resume_already_claimed")
+
+
+class ApprovalRejectionRefused(RuntimeError):
+    """A durable reject could not record the fact or revoke its grant."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+def reject_stored_pause(
+    store: TaskRunStore,
+    scope: RunScope,
+    task_run_id: str,
+) -> bool:
+    """Record rejection and revoke the grant of one stored pause, no Agent needed.
+
+    The pause is read from the durable record by its exact scope and run id;
+    the revoke names the grant bound to that pause's exact continuation
+    version. A storage failure raises ``ApprovalRejectionRefused`` so the
+    caller cannot answer success while an active grant remains.
+    """
+    try:
+        state = store.run_state(scope, task_run_id)
+    except Exception as exc:
+        raise ApprovalRejectionRefused("approval_rejection_unavailable") from exc
+    if state.continuation is None or state.continuation.claimed:
+        return False
+    pending = state.approvals[-1] if state.approvals else None
+    if pending is not None and pending.decision == "pending":
+        fact = replace(
+            pending,
+            decision="rejected",
+            recorded_at=datetime.now(UTC).isoformat(),
+        )
+        try:
+            store.record_approvals(scope, task_run_id, (fact,))
+        except Exception as exc:
+            raise ApprovalRejectionRefused("approval_rejection_not_recorded") from exc
+    try:
+        grant = store.approval_grant(
+            scope,
+            task_run_id,
+            continuation_version=state.continuation_version,
+        )
+    except Exception as exc:
+        raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
+    if grant is None or grant.revoked_at is not None or grant.consumed_at is not None:
+        return False
+    try:
+        revoked = store.revoke_approval_grant(scope, task_run_id, grant.grant_id)
+    except Exception as exc:
+        raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
+    if not revoked:
+        try:
+            after = store.approval_grant(scope, task_run_id, grant_id=grant.grant_id)
+        except Exception as exc:
+            raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
+        if after is not None and after.revoked_at is None and after.consumed_at is None:
+            raise ApprovalRejectionRefused("approval_grant_revoke_failed")
+    return revoked
 
 
 def _write_rejection_fact(

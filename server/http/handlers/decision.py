@@ -12,6 +12,7 @@ from aiohttp import web
 
 from core.agent_computer import execute_local_commit
 from core.approval_policy import ApprovalRequired
+from core.auto_preset import reject_stored_pause
 from core.decision.session_end import is_session_end_decision
 from core.desktop_policy import (
     DesktopApprovalRule,
@@ -85,6 +86,7 @@ from server.http_api import (
 from server.principal_storage import principal_storage_paths
 from server.ui_hub import workflow_identity_fields
 from shared.models import JSONValue, ToolRequest, ToolResult
+from shared.task_run import RunScope
 from tools.workspace_tools import set_workspace_root as set_runtime_workspace_root
 
 _log = logging.getLogger(__name__)
@@ -1689,6 +1691,41 @@ async def _complete_ui_decision(
                 expected_id=decision_id,
                 actual_decision=normalized_latest,
             )
+        durable_run_id_raw = resume_payload.get("durable_run_id")
+        durable_run_id = (
+            durable_run_id_raw.strip()
+            if isinstance(durable_run_id_raw, str) and durable_run_id_raw.strip()
+            else ""
+        )
+        if durable_run_id and source_endpoint in {"chat.tool_continue", "auto.run"}:
+            run_store = request.app.get("task_run_store")
+            if run_store is None:
+                return error_response(
+                    status=409,
+                    message="Не удалось отозвать согласование.",
+                    error_type="server_error",
+                    code="approval_rejection_failed",
+                )
+            rejection_scope = _agent_scope(request, session_id)
+            try:
+                await asyncio.to_thread(
+                    reject_stored_pause,
+                    run_store,
+                    RunScope(rejection_scope.principal_id, session_id),
+                    durable_run_id,
+                )
+            except Exception:  # noqa: BLE001 - no success with an active grant
+                _log.warning(
+                    "stored pause rejection failed for %s",
+                    durable_run_id,
+                    exc_info=True,
+                )
+                return error_response(
+                    status=409,
+                    message="Не удалось отозвать согласование.",
+                    error_type="server_error",
+                    code="approval_rejection_failed",
+                )
         if source_endpoint == "chat.tool_continue":
             identity = resume_payload.get("continuation_id")
             if isinstance(identity, str):
@@ -1699,29 +1736,6 @@ async def _complete_ui_decision(
                 if agent is not None:
                     async with _agent_lock_for_request(request, session_id):
                         await asyncio.to_thread(agent.cancel_chat_approval, identity)
-                        # A rejection ends the pending operation, so the grant
-                        # that would authorize it is revoked on the run's own
-                        # store: a later resume cannot spend it. Nothing else
-                        # is changed here; the cancel path writes the same fact.
-                        durable_run_id = resume_payload.get("durable_run_id")
-                        revoker = getattr(agent, "revoke_pause_grant_if_pending", None)
-                        if (
-                            isinstance(durable_run_id, str)
-                            and durable_run_id.strip()
-                            and callable(revoker)
-                        ):
-                            try:
-                                await asyncio.to_thread(
-                                    revoker,
-                                    durable_run_id.strip(),
-                                    store=request.app.get("task_run_store"),
-                                )
-                            except Exception:  # noqa: BLE001 - the decision stands
-                                _log.warning(
-                                    "grant revoke failed after reject %s",
-                                    durable_run_id,
-                                    exc_info=True,
-                                )
                         if resume_payload.get("execution_mode") == "auto":
                             # Record the rejection as the approval fact before
                             # the run is cancelled, so the durable pause shows

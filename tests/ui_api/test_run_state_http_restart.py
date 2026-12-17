@@ -1136,3 +1136,124 @@ def test_the_decision_reject_revokes_the_grant_and_marks_the_approval_rejected(
         assert executed == []
 
     asyncio.run(run())
+
+
+def test_the_decision_reject_revokes_the_stored_grant_without_a_loaded_agent(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    """After restart, reject revokes the exact stored pause grant with no agent."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+    agent = _agent_with_counter(tmp_path, _ApprovalBrain(), executed)
+
+    async def run() -> None:
+        client = await _create_client(agent)  # type: ignore[arg-type]
+        provider: ScopedAgentProvider[object] = ScopedAgentProvider(
+            factory=lambda _scope, _config: agent
+        )
+        client.app["agent_provider"] = provider
+        store = TaskRunStore(tmp_path / "runs.db")
+        client.app["task_run_store"] = store
+        session = (await (await client.get("/ui/api/status")).json())["session_id"]
+        await _select_local_model(client, session)
+        hub = client.app["ui_hub"]
+        await hub.set_session_workflow(session, mode="auto")
+        sent = await client.post(
+            "/ui/api/chat/send",
+            headers={"X-Slavik-Session": session, "Idempotency-Key": "reject-restart"},
+            json={"content": "hi"},
+        )
+        assert sent.status == 200
+        decision = await hub.get_session_decision(session)
+        assert decision is not None
+        run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
+        scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+        state = store.run_state(scope, run_id)
+        assert state.continuation is not None
+        grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+        assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
+
+        # The restarted process has no loaded agent for this session.
+        provider._agents.clear()
+        rejected = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "reject"},
+        )
+        payload = await rejected.json()
+        assert rejected.status == 200, payload
+
+        after = store.run_state(scope, run_id)
+        assert after.approvals and after.approvals[-1].decision == "rejected"
+        revoked = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+        assert revoked is not None and revoked.revoked_at is not None
+        assert revoked.consumed_at is None
+        assert executed == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["record_approvals", "revoke_approval_grant"])
+def test_the_decision_reject_fails_closed_when_a_store_write_fails(
+    tmp_path, monkeypatch, failure: str
+) -> None:  # noqa: ANN001
+    """A failed rejection fact write or grant revoke never returns success."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+    agent = _agent_with_counter(tmp_path, _ApprovalBrain(), executed)
+
+    async def run() -> None:
+        client = await _create_client(agent)  # type: ignore[arg-type]
+        provider: ScopedAgentProvider[object] = ScopedAgentProvider(
+            factory=lambda _scope, _config: agent
+        )
+        client.app["agent_provider"] = provider
+        store = TaskRunStore(tmp_path / "runs.db")
+        client.app["task_run_store"] = store
+        session = (await (await client.get("/ui/api/status")).json())["session_id"]
+        await _select_local_model(client, session)
+        hub = client.app["ui_hub"]
+        await hub.set_session_workflow(session, mode="auto")
+        sent = await client.post(
+            "/ui/api/chat/send",
+            headers={"X-Slavik-Session": session, "Idempotency-Key": f"reject-fail-{failure}"},
+            json={"content": "hi"},
+        )
+        assert sent.status == 200
+        decision = await hub.get_session_decision(session)
+        assert decision is not None
+        run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
+        scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+        state = store.run_state(scope, run_id)
+        assert state.continuation is not None
+        grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+        assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
+
+        provider._agents.clear()
+
+        def _boom(*_args: object, **_kwargs: object) -> object:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(store, failure, _boom)
+        rejected = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "reject"},
+        )
+        payload = await rejected.json()
+        assert rejected.status == 409, payload
+        assert payload["error"]["code"] == "approval_rejection_failed", payload
+        assert executed == []
+        if failure == "record_approvals":
+            # The grant is still active, but the response is an error, not success.
+            after_grant = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+            assert after_grant is not None and after_grant.revoked_at is None
+            after = store.run_state(scope, run_id)
+            assert after.approvals and after.approvals[-1].decision == "pending"
+        else:
+            after = store.run_state(scope, run_id)
+            assert after.approvals and after.approvals[-1].decision == "rejected"
+            after_grant = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+            assert after_grant is not None and after_grant.revoked_at is None
+
+    asyncio.run(run())
