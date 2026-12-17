@@ -22,6 +22,7 @@ from config.http_server_config import (
     HttpAuthConfig,
     HttpServerConfig,
     ensure_http_auth_boot_config,
+    resolve_effects_disabled,
     resolve_http_auth_config,
     resolve_http_server_config,
 )
@@ -74,6 +75,7 @@ from server.http.common.runtime_model_state import (
     RuntimeModelResolver,
     build_runtime_model_state_from_persisted,
 )
+from server.http.effects_gate import effects_disabled_middleware
 from server.observability import install_structured_logging, log_event
 from server.preferences_store import PreferencesStore
 from server.principal_storage import (
@@ -250,14 +252,36 @@ def create_app(
     cloudflare_access_verifier: CloudflareAccessVerifier | None = None,
     desktop_policy_store: DesktopPolicyStore | None = None,
     provider_key_delegations: tuple[ProviderKeyDelegation, ...] = (),
+    effects_disabled: bool | None = None,
 ) -> web.Application:
     _load_project_dotenv()
+    # E08 effects-disabled verification boot: strict env opt-in,
+    # resolved before any store/pool construction so an invalid
+    # value refuses boot instead of silently enabling effects.
+    resolved_effects_disabled = (
+        resolve_effects_disabled() if effects_disabled is None else effects_disabled
+    )
     config_max_bytes = max_request_bytes or DEFAULT_MAX_REQUEST_BYTES
     resolved_auth_config = auth_config or resolve_http_auth_config()
     app = web.Application(
         client_max_size=config_max_bytes,
-        middlewares=[api.auth_gate_middleware, _static_agent_refusal_middleware],
+        middlewares=[
+            api.auth_gate_middleware,
+            effects_disabled_middleware,
+            _static_agent_refusal_middleware,
+        ],
     )
+    app["effects_disabled"] = resolved_effects_disabled
+    if resolved_effects_disabled:
+        log_event(
+            logger,
+            logging.WARNING,
+            "server.effects_disabled",
+            "Effects are disabled; serving restored state read-only",
+            component="server",
+            state="effects_disabled",
+            reason_code="effects_disabled",
+        )
     app.on_response_prepare.append(_neutral_server_header)
     app["auth_config"] = resolved_auth_config
     # ADR-0007 seam: explicit owner grants injected by the (future)
@@ -276,7 +300,7 @@ def create_app(
                 audience=resolved_auth_config.cloudflare_access_aud,
             )
         )
-        if os.environ.get("SLAVIK_CHATGPT_PLAN_LOCAL") == "true":
+        if not resolved_effects_disabled and os.environ.get("SLAVIK_CHATGPT_PLAN_LOCAL") == "true":
             chatgpt_plan = ChatGPTPlan(CHATGPT_PLAN_STORAGE)
             app["chatgpt_plan"] = chatgpt_plan
     app["preferences_store"] = PreferencesStore(api.PROJECT_ROOT / ".run" / "preferences.db")
@@ -304,7 +328,17 @@ def create_app(
     workspace_profile: RootlessPodmanProfile | None = None
     workspace_limits: WorkspaceLimits | None = None
     staging_pool: RootlessStagePool | None = None
-    if computer_config.rootless_state_root is not None:
+    workspace_startup: dict[str, object]
+    if resolved_effects_disabled:
+        # No profile qualification (subprocess) and no staging pool
+        # open in the verification boot: workspace execution readiness
+        # is honestly unknown, never probed.
+        workspace_startup = {
+            "state": "unknown",
+            "step": "effects_disabled",
+            "reason_code": "effects_disabled",
+        }
+    elif computer_config.rootless_state_root is not None:
         state_root = Path(computer_config.rootless_state_root)
         sandbox = (api.PROJECT_ROOT / "sandbox").resolve()
         canonical_state = state_root.resolve()
@@ -327,7 +361,7 @@ def create_app(
         # E04-T04: the refusal is a typed fact, not only a log line. The step
         # says what failed, so the user and the operator see why the tool is
         # missing instead of a silently absent capability.
-        workspace_startup: dict[str, object] = {"state": "available"}
+        workspace_startup = {"state": "available"}
         try:
             if computer_config.container_image != QUALIFIED_PYTHON_IMAGE:
                 raise WorkspaceUnavailable("Container image must use the qualified immutable ID")
@@ -396,6 +430,12 @@ def create_app(
 
     def _workspace_execution_probe() -> dict[str, str]:
         nonlocal _probe_cache_at, _probe_cache_result
+        if resolved_effects_disabled:
+            return {
+                "state": "unknown",
+                "step": "effects_disabled",
+                "reason_code": "effects_disabled",
+            }
         if _probe_state_root is None:
             return {"state": "not_configured"}
         with _probe_lock:
@@ -495,10 +535,11 @@ def create_app(
             legacy_workspace_root=api.WORKSPACE_ROOT,
         ):
             return selected
-        try:
-            own_root.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
+        if not resolved_effects_disabled:
+            try:
+                own_root.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
         return str(own_root)
 
     app["managed_workspace_pool"] = workspace_pool
@@ -657,8 +698,13 @@ def create_app(
     generation_snapshot_lock = asyncio.Lock()
     chat_cancellation_registry = ChatCancellationRegistry(lock=generation_snapshot_lock)
     app["chat_cancellation_registry"] = chat_cancellation_registry
-    app["run_stop_caller"] = _build_run_stop_caller(app)
-    app["desktop_health_reader"] = _build_desktop_health_reader(app)
+    # No bridge client in the verification boot: STOP/health calls
+    # would reach the daemon (and journal effects) from a boot whose
+    # whole point is that nothing executes.
+    app["run_stop_caller"] = None if resolved_effects_disabled else _build_run_stop_caller(app)
+    app["desktop_health_reader"] = (
+        None if resolved_effects_disabled else _build_desktop_health_reader(app)
+    )
     # Read-only browser session/lease projection for target-state;
     # the reader holds no state, live BrowserService instances
     # register their projection in core.browser_service.
@@ -666,7 +712,11 @@ def create_app(
     app["plan_cancellation_registry"] = PlanCancellationRegistry()
     app["terminal_manager"] = TerminalTool()
     app["embedding_download_manager"] = EmbeddingDownloadManager()
-    if os.environ.get("SLAVIK_UI_STORAGE_ALLOW_DESTRUCTIVE_RESET") == "true":
+    destructive_reset = (
+        os.environ.get("SLAVIK_UI_STORAGE_ALLOW_DESTRUCTIVE_RESET") == "true"
+        and not resolved_effects_disabled
+    )
+    if destructive_reset:
         logger.warning(
             "UI session storage destructive reset is ENABLED: an unsupported "
             "schema will discard all stored sessions instead of failing the "
@@ -674,8 +724,7 @@ def create_app(
         )
     resolved_ui_storage = ui_storage or SQLiteUISessionStorage(
         api.PROJECT_ROOT / ".run" / "ui_sessions.db",
-        allow_destructive_reset=os.environ.get("SLAVIK_UI_STORAGE_ALLOW_DESTRUCTIVE_RESET")
-        == "true",
+        allow_destructive_reset=destructive_reset,
     )
     provider = cast(ScopedAgentProvider[AgentProtocol], app["agent_provider"])
 
@@ -697,6 +746,7 @@ def create_app(
         legacy_principal_id=owner_principal_id,
         legacy_principal_aliases=_legacy_owner_principal_aliases(),
         on_session_pruned=_on_session_pruned,
+        read_only=resolved_effects_disabled,
         lock=generation_snapshot_lock,
         active_generation_provider=chat_cancellation_registry.snapshot_now,
     )
@@ -820,17 +870,23 @@ def _state_operation_shared_lock() -> Iterator[None]:
 
 def run_server(config: HttpServerConfig) -> None:
     install_structured_logging()
+    _load_project_dotenv()
+    # Strict parse before the state lock / any store opens: an
+    # invalid value is a boot refusal, not a silent normal boot.
+    effects_disabled = resolve_effects_disabled()
     with _state_operation_shared_lock():
         _refuse_incomplete_restore()
-        _run_server_locked(config)
+        _run_server_locked(config, effects_disabled=effects_disabled)
 
 
-def _run_server_locked(config: HttpServerConfig) -> None:
-    _load_project_dotenv()
+def _run_server_locked(config: HttpServerConfig, *, effects_disabled: bool) -> None:
+    # .env is loaded by run_server before the strict effects parse.
     auth_config = ensure_http_auth_boot_config(host=config.host)
     path = api.PROJECT_ROOT / ".run" / "task_runs.db"
     with (
-        open_task_run_server(path) as task_run_store,
+        open_task_run_server(
+            path, mark_unfinished_for_recovery=not effects_disabled
+        ) as task_run_store,
         ThreadPoolExecutor() as workers,
         closing(asyncio.new_event_loop()) as loop,
     ):
@@ -839,6 +895,7 @@ def _run_server_locked(config: HttpServerConfig) -> None:
             max_request_bytes=config.max_request_bytes,
             auth_config=auth_config,
             task_run_store=task_run_store,
+            effects_disabled=effects_disabled,
         )
         # aiohttp closes the loop without joining running to_thread calls.
         # The executor context drains them before the DB lease is released.

@@ -35,7 +35,11 @@ def test_health_ok_when_ui_built_and_workspace_available(tmp_path: Path) -> None
     assert status == 200
     assert payload["status"] == "ok"
     assert payload["ui_built"] is True
-    assert payload["checks"] == {"ui": "ok", "workspace_execution": "available"}
+    assert payload["checks"] == {
+        "ui": "ok",
+        "workspace_execution": "available",
+        "effects": "enabled",
+    }
     assert payload["workspace_execution"] == {"state": "available", "scope": "startup"}
     assert cache == "no-store"
 

@@ -17,6 +17,8 @@ DEFAULT_PATH = Path("config/http_server.json")
 DEFAULT_ALLOW_UNAUTH_LOCAL = False
 BrowserAuthMode = Literal["token", "cloudflare"]
 
+EFFECTS_DISABLED_ENV = "SLAVIK_EFFECTS_DISABLED"
+
 # Placeholder values copied verbatim from the deployment docs
 # (docs/for-humans/DEPLOYMENT.md, README.md, .env.example). Booting with
 # them yields a healthy-looking server whose browser login can never
@@ -113,6 +115,24 @@ def resolve_http_server_config(path: Path = DEFAULT_PATH) -> HttpServerConfig:
             raise ValueError("SLAVIK_HTTP_MAX_REQUEST_BYTES должен быть int.") from exc
 
     return HttpServerConfig(host=host, port=port, max_request_bytes=max_bytes)
+
+
+def resolve_effects_disabled() -> bool:
+    """Strict opt-in for the effects-disabled verification boot (E08).
+
+    Unset/empty means effects are enabled (the normal boot). Only the
+    literal ``true``/``false`` (case-insensitive, surrounding space
+    ignored) are accepted: a typo such as ``yes`` or ``1`` must refuse
+    boot instead of silently booting with effects enabled while the
+    operator believes the restored instance is inert.
+    """
+    raw = os.getenv(EFFECTS_DISABLED_ENV, "")
+    normalized = raw.strip().lower()
+    if normalized in {"", "false"}:
+        return False
+    if normalized == "true":
+        return True
+    raise ValueError(f"{EFFECTS_DISABLED_ENV} must be true or false, refusing to boot on {raw!r}.")
 
 
 def resolve_http_auth_config() -> HttpAuthConfig:

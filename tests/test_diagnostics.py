@@ -109,7 +109,11 @@ def test_diagnostics_owner_current_available(tmp_path: Path) -> None:
     )
     assert status == 200
     assert payload["status"] == "ok"
-    assert payload["checks"] == {"ui": "ok", "workspace_execution": "available"}
+    assert payload["checks"] == {
+        "ui": "ok",
+        "workspace_execution": "available",
+        "effects": "enabled",
+    }
     assert payload["workspace_execution"] == {
         "startup": {"state": "available", "scope": "startup"},
         "current": {"state": "available", "scope": "current"},

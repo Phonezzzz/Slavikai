@@ -49,6 +49,7 @@ REASON_OK = "ok"
 REASON_MALFORMED = "malformed_result"
 REASON_UNKNOWN = "unknown_outcome"
 REASON_NOT_CONFIGURED = "bridge_not_configured"
+REASON_EFFECTS_DISABLED = "effects_disabled"
 
 # Machine-only transport error code: the exception text stays in the
 # server log, never in an API response (same rule as run_stop.py).
@@ -83,6 +84,19 @@ def not_configured() -> DesktopHealthOutcome:
         state=STATE_NOT_CONFIGURED,
         unconfirmed_stop_count=None,
         reason=REASON_NOT_CONFIGURED,
+    )
+
+
+def effects_disabled() -> DesktopHealthOutcome:
+    """Effects-disabled boot: the bridge is not called at all.
+
+    The counter stays unknown with a null value -- the mode proves
+    nothing about retained desktop kills, it only refuses to ask.
+    """
+    return DesktopHealthOutcome(
+        state=STATE_UNKNOWN,
+        unconfirmed_stop_count=None,
+        reason=REASON_EFFECTS_DISABLED,
     )
 
 

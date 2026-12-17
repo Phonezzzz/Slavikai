@@ -289,7 +289,36 @@ marker `.run/.restore-in-progress`; следующий backup/restore/clean/clea
 откажет и укажет на `make restore-state-rollback
 CONFIRM=ROLLBACK-RESTORE`; сервер при старте тоже отказывает на
 marker/staging, чтобы не обслуживать частично восстановленное
-состояние. Сервер и эффекты restore не запускает;
-отдельного effects-disabled режима boot нет, поэтому первый старт после
-restore — отдельное решение оператора после повторного ввода секретов и
-проверки config.
+состояние. Сервер и эффекты restore не запускает.
+
+Первый старт после restore — проверка в effects-disabled режиме:
+
+```bash
+SLAVIK_EFFECTS_DISABLED=true make run-prod PROD_HOST=127.0.0.1 PROD_PORT=8000
+```
+
+Режим — явный opt-in только литералами `true`/`false`: любое другое
+значение (`yes`, `1`, опечатка) — отказ boot, а не молчаливый обычный
+старт с эффектами. В режиме сервер поднимается и отдаёт read-поверхности
+восстановленного состояния (`/healthz`, owner diagnostics/metrics,
+state/status, список и чтение сессий, export, settings), а каждая
+мутация/эффект — chat send/cancel, decision, plan, settings write,
+создание/удаление/импорт сессий, workspace git/file write и run,
+terminal, desktop approvals, memory write, TTS/STT, provider probe,
+automation `/v1` и `/slavik/*` — отклоняется до handler'а typed
+`503 effects_disabled`, без записи состояния, egress и spawn. Startup
+recovery не выполняется: незавершённые task runs не помечаются
+recovery_required, executing session-end decision не переписывается,
+principal migration и prune сессий не идут, workspace qualification и
+bridge-клиенты не запускаются; всё это сделает первый обычный boot.
+`/healthz` и diagnostics честно показывают `effects.state=disabled`,
+статус при этом `degraded` (экземпляр не готов к обычному трафику).
+Auth-границы режим не расширяет: diagnostics/metrics по-прежнему
+только verified owner, local bypass и Bearer их не открывают.
+Честный остаток: локальные store при boot по-прежнему открываются
+обычным путём (schema-ensure/migration SQLite и WAL), а проверка
+Cloudflare JWT может ходить за JWKS — это auth lane, не эффект
+восстановленного состояния. После проверки режим выключается
+(`SLAVIK_EFFECTS_DISABLED=false` или убрать переменную) и сервер
+стартует обычно, уже после повторного ввода секретов и проверки
+config.

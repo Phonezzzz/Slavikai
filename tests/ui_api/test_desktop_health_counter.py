@@ -233,7 +233,11 @@ def test_health_answer_carries_the_counter(tmp_path: Path) -> None:
     }
     # Observability only: the status and the checks mirror are untouched.
     assert payload["status"] == "ok"
-    assert payload["checks"] == {"ui": "ok", "workspace_execution": "available"}
+    assert payload["checks"] == {
+        "ui": "ok",
+        "workspace_execution": "available",
+        "effects": "enabled",
+    }
 
 
 def test_health_answer_reports_unknown_not_zero(tmp_path: Path) -> None:

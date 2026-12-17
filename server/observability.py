@@ -51,6 +51,7 @@ EVENT_CODES = frozenset(
         "auth.assertion_rejected",
         "auth.verification_failed",
         "diagnostics.probe_unknown",
+        "server.effects_disabled",
         "server.env_loaded",
         "server.env_missing",
         "server.starting",

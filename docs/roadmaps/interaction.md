@@ -473,7 +473,7 @@ legacy-источники STT_API_KEY и config/web_search_api_key.txt (тепе
 
 ### E08 — deployment, observability и UI-аудиты
 
-**Дополнительная приёмка (target).** Проверить сохранность данных при clean и полное восстановление согласованной копии на пустом экземпляре с отключёнными эффектами. Project-local часть закрыта седьмым срезом ниже; полное восстановление внешних credentials/workspace roots и effects-disabled boot остаются seam.
+**Дополнительная приёмка (target).** Проверить сохранность данных при clean и полное восстановление согласованной копии на пустом экземпляре с отключёнными эффектами. Project-local часть закрыта седьмым срезом, effects-disabled boot — восьмым ниже; полное восстановление внешних credentials/workspace roots остаётся внешним seam оператора.
 
 **Факт.** Часть эксплуатации и UI-чистки принадлежит Interaction: deployment, наблюдаемость,
 удаление legacy UI (пятый срез ниже, guard `make check-no-legacy-ui`), судьба shim `server/http_api.py`.
@@ -597,7 +597,7 @@ credentials вне checkout, managed/index/yolo roots и logs в backup не
 доверенный (restore откатывает approvals/STOP), hash — не подпись;
 согласованность набора — остановленный сервер под flock-lease
 task_runs.db, standalone-писатели вне lease; effects-disabled boot
-режима нет. Claim
+закрыт восьмым срезом ниже. Claim
 `deployment.health_readiness` остаётся partial: судьба shim (TD) и этот
 внешний остаток полного восстановления открыты.
 
@@ -616,6 +616,49 @@ shared lock без pid → отказ и файлы на месте для вс�
 проходит. `ui-build`/install-цели — не очистка, а замена артефактов на
 месте (путь обновления), в этот контракт не входят. Claim остаётся
 partial: судьба shim (TD) и внешний остаток полного восстановления.
+
+**Восьмой срез.** Effects-disabled boot для проверки восстановленного
+состояния: явный opt-in `SLAVIK_EFFECTS_DISABLED=true` (только литералы
+`true`/`false`, иное значение — отказ boot до открытия store, не
+молчаливый обычный старт). Одна классификационная граница
+(`server/http/effects_gate.py`): каждый зарегистрированный route явно
+read или effect, guard-тест route inventory ломается на
+неклассифицированном новом route, matched-but-unclassified
+отклоняется fail-closed; WebSocket routes нет, SSE — read. В режиме
+read-поверхности служат восстановленное состояние (healthz,
+diagnostics/metrics verified owner, state/status, сессии list/get,
+export, settings, trace/tool-calls, bridge effects journal,
+recovery read), а все мутации/эффекты — chat send/cancel, decision,
+plan, settings/provider write и probe, session/folder
+create/delete/import, workspace git/file write и run, terminal,
+desktop approvals, memory write, TTS/STT, embeddings download,
+ollama start, auth login/logout, automation `/v1` и `/slavik/*`, плюс
+effectful GET (provider models egress, memory conflicts/pinned/items
+с конструированием Agent/store, chatgpt-plan) — отклоняются до
+handler'а typed `503 effects_disabled` без записи, egress и spawn.
+Auth-гейт идёт первым: unauthenticated получает прежний 401,
+member/local bypass/Bearer новых поверхностей не получают,
+diagnostics/metrics остаются verified-owner. Startup в режиме не
+выполняет recovery и отложенную работу: task-run recovery marking
+пропускается (seam `open_task_run_server(mark_unfinished_for_recovery=
+False)`, Execution-семантика переходов не меняется), UI hub read-only
+(нет principal migration, session-end recovery rewrite, folder
+reconcile, prune, авто-создания сессии read-поверхностями и
+decision-expiry задач; persist из read-пути — fail-closed), workspace
+qualification/staging pool и bridge-клиенты (STOP/desktop health) не
+запускаются, ChatGPT-plan не конструируется, destructive UI-storage
+reset игнорируется. `/healthz` и diagnostics показывают стабильный
+`effects.state=disabled|enabled` и `checks.effects`, статус в режиме
+`degraded` (не готов к обычному трафику), workspace current и desktop
+counter — `unknown` с `reason_code=effects_disabled` без probe/bridge
+call; отказы считаются bounded метрикой по классу поверхности.
+Честный остаток: локальные SQLite store открываются обычным boot-путём
+(schema-ensure/migration и WAL — не recovery и не эффект, но запись в
+файлы возможна при старой схеме), Cloudflare JWT verification может
+ходить за JWKS (auth lane), внешние credentials/workspace roots
+по-прежнему восстанавливает оператор. Claim
+`deployment.health_readiness` v11 остаётся partial: судьба shim (TD)
+и внешний остаток полного восстановления.
 
 ### Поддержание E02
 

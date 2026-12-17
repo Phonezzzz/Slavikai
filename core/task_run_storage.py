@@ -1840,8 +1840,16 @@ class TaskRunStore:
 
 
 @contextmanager
-def open_task_run_server(path: Path) -> Iterator[TaskRunStore]:
-    """Hold the DB inode lease through startup, serving and executor settlement."""
+def open_task_run_server(
+    path: Path, *, mark_unfinished_for_recovery: bool = True
+) -> Iterator[TaskRunStore]:
+    """Hold the DB inode lease through startup, serving and executor settlement.
+
+    ``mark_unfinished_for_recovery=False`` is the effects-disabled
+    verification boot seam (E08): the lease and store still open, but
+    startup recovery transitions are not applied to restored state;
+    the next normal boot marks unfinished runs then.
+    """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
@@ -1856,7 +1864,8 @@ def open_task_run_server(path: Path) -> Iterator[TaskRunStore]:
         if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
             raise RuntimeError("TaskRunStore path changed while acquiring its lease")
         store = TaskRunStore(path)
-        store._mark_unfinished_for_recovery()
+        if mark_unfinished_for_recovery:
+            store._mark_unfinished_for_recovery()
         yield store
     finally:
         os.close(fd)

@@ -702,7 +702,14 @@ class UIHub:
         active_generation_provider: (
             Callable[[str], ActiveGenerationSnapshot | None] | None
         ) = None,
+        read_only: bool = False,
     ) -> None:
+        # E08 effects-disabled verification boot: restored state is
+        # served as persisted. No principal migration, no session-end
+        # recovery rewrite, no folder reconcile, no prune, no session
+        # creation and no decision-expiry background task -- the next
+        # normal boot performs all of those exactly as before.
+        self._read_only = read_only
         self._workspace_root_policy = workspace_root_policy
         self._storage: UISessionStorage = storage or InMemoryUISessionStorage()
         normalized_legacy_principal = legacy_principal_id.strip()
@@ -716,11 +723,12 @@ class UIHub:
         migration_subject = hashlib.sha256(self._legacy_principal_id.encode("utf-8")).hexdigest()[
             :16
         ]
-        self._storage.migrate_principals_once(
-            migration_id=f"owner-principal-v1:{migration_subject}",
-            source_principal_ids=legacy_aliases,
-            target_principal_id=self._legacy_principal_id,
-        )
+        if not self._read_only:
+            self._storage.migrate_principals_once(
+                migration_id=f"owner-principal-v1:{migration_subject}",
+                source_principal_ids=legacy_aliases,
+                target_principal_id=self._legacy_principal_id,
+            )
         self._sessions: dict[str, _SessionState] = {}
         self._folders: dict[str, _FolderState] = {}
         self._session_ttl_seconds = session_ttl_seconds
@@ -831,6 +839,16 @@ class UIHub:
     async def get_or_create_session(self, session_id: str | None, principal_id: str) -> str:
         normalized = session_id.strip() if session_id else ""
         normalized_principal = self._normalize_principal_id(principal_id)
+        if self._read_only:
+            # Read surfaces resolve through here; in the verification
+            # boot they may only name an already-restored session.
+            # Missing, foreign and unnamed are indistinguishable
+            # (the caller maps PermissionError to 404 session_not_found).
+            async with self._lock:
+                state = self._sessions.get(normalized) if normalized else None
+                if state is None or state.principal_id != normalized_principal:
+                    raise PermissionError("session is not available read-only")
+                return normalized
         async with self._lock:
             self._prune_sessions_locked(keep_session_id=normalized if normalized else None)
             if normalized:
@@ -3278,6 +3296,8 @@ class UIHub:
         :meth:`transition_session_decision`. Любая замена decision
         отменяет прежнюю задачу; не-pending decision задачу не создаёт.
         """
+        if self._read_only:
+            return
         previous = self._decision_expiry_tasks.pop(session_id, None)
         if previous is not None and previous is not asyncio.current_task():
             previous.cancel()
@@ -3760,7 +3780,8 @@ class UIHub:
             decision = dict(restored.decision) if restored.decision is not None else None
             messages = [dict(message) for message in restored.messages]
             if (
-                is_session_end_decision(decision)
+                not self._read_only
+                and is_session_end_decision(decision)
                 and decision is not None
                 and decision.get("status") == "executing"
             ):
@@ -3860,7 +3881,7 @@ class UIHub:
             )
             if restored.principal_id != principal_id:
                 migrated_session_ids.append(restored.session_id)
-        for session_id in migrated_session_ids:
+        for session_id in [] if self._read_only else migrated_session_ids:
             # Sync __init__ path: save directly (the async funnel cannot
             # run before the event loop exists). Same storage call, no
             # split/rejoin round-trip, so the loaded seq order is kept.
@@ -3890,7 +3911,7 @@ class UIHub:
             )
             if item.principal_id != principal_id:
                 migrated_folder_ids.append(item.folder_id)
-        for folder_id in migrated_folder_ids:
+        for folder_id in [] if self._read_only else migrated_folder_ids:
             state = self._folders[folder_id]
             self._storage.save_folder(
                 PersistedFolder(
@@ -3903,6 +3924,8 @@ class UIHub:
             )
 
     def _reconcile_session_folders(self) -> None:
+        if self._read_only:
+            return
         for session_id, state in self._sessions.items():
             if state.folder_id is None:
                 continue
@@ -3973,6 +3996,11 @@ class UIHub:
         expected_security_revision: str | None = None,
         restore_owner_principal_id: str | None = None,
     ) -> None:
+        if self._read_only:
+            # Second line behind the HTTP effects gate: a read path
+            # that tries to persist fails closed instead of writing
+            # restored state.
+            raise RuntimeError("UI hub is read-only (effects disabled)")
         # The in-memory message order is persisted as-is: no split/rejoin
         # round-trip here. The round-trip reorders messages lane-major,
         # which would misassign the v2 global seq to interleaved messages.
@@ -4046,6 +4074,10 @@ class UIHub:
         return False
 
     def _prune_sessions_locked(self, *, keep_session_id: str | None = None) -> None:
+        if self._read_only:
+            # TTL/capacity eviction deletes restored sessions; the
+            # verification boot must show the restored set as-is.
+            return
         to_remove: set[str] = set()
         now = datetime.now(timezone.utc)  # noqa: UP017
         if self._session_ttl_seconds > 0:

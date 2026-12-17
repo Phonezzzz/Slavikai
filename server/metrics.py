@@ -52,11 +52,18 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
                 "unknown_probe_unavailable",
                 "unknown_probe_failed",
                 "unknown_probe_timeout",
+                "unknown_effects_disabled",
             }
         ),
     },
     "health_observations_total": {
         "status": frozenset({"ok", "degraded"}),
+    },
+    # E08 effects-disabled boot: refused mutation/effect requests by
+    # surface class only -- never the concrete route, principal or
+    # session, so cardinality stays closed.
+    "effects_disabled_denials_total": {
+        "surface": frozenset({"ui_api", "automation", "other"}),
     },
 }
 

@@ -16,7 +16,13 @@ from server.http.common.browser_state import (
     BrowserStateReader,
     unknown_browser_state,
 )
-from server.http.common.desktop_health import DesktopHealthReader, not_configured
+from server.http.common.desktop_health import (
+    DesktopHealthReader,
+    not_configured,
+)
+from server.http.common.desktop_health import (
+    effects_disabled as desktop_effects_disabled,
+)
 from server.http.common.request_identity import RequestIdentity
 from server.http.common.responses import json_response
 from server.metrics import increment_metric, metrics_snapshot
@@ -127,6 +133,16 @@ async def _current_workspace_execution(request: web.Request) -> dict[str, str]:
     return _public_workspace_execution(result, scope="current")
 
 
+def _effects_state(request: web.Request) -> dict[str, str]:
+    """Stable effects-mode code for health/diagnostics (E08).
+
+    Only the mode itself leaves the process: no env value, no path,
+    no principal. ``disabled`` is the restored-state verification
+    boot; anything else is the normal ``enabled`` boot.
+    """
+    return {"state": "disabled" if request.app.get("effects_disabled") else "enabled"}
+
+
 async def _desktop_bridge_health(
     request: web.Request, identity: RequestIdentity
 ) -> dict[str, JSONValue]:
@@ -139,6 +155,10 @@ async def _desktop_bridge_health(
     every unreadable answer stays ``unknown`` with a null counter — a
     lost answer or a malformed field is never reported as 0.
     """
+    if request.app.get("effects_disabled"):
+        # The bridge is not called in the verification boot; the
+        # counter is unknown, never reported as clean.
+        return desktop_effects_disabled().to_payload()
     reader = request.app.get("desktop_health_reader")
     if not isinstance(reader, DesktopHealthReader):
         return not_configured().to_payload()
@@ -164,7 +184,15 @@ async def handle_health(request: web.Request) -> web.Response:
     dist_path: Path = request.app["ui_dist_path"]
     ui_built = (dist_path / "index.html").is_file()
     workspace = _public_workspace_execution(request.app.get("workspace_execution_startup"))
-    degraded = not ui_built or workspace["state"] in {"unavailable", "unknown"}
+    effects = _effects_state(request)
+    # An effects-disabled verification boot is live but not ready
+    # for normal traffic: degraded, so deployment gates do not
+    # mistake it for a serving instance.
+    degraded = (
+        not ui_built
+        or workspace["state"] in {"unavailable", "unknown"}
+        or effects["state"] == "disabled"
+    )
     increment_metric("health_observations_total", status="degraded" if degraded else "ok")
     # No version/build_sha here: this surface is unauthenticated and
     # must not fingerprint the deployed build. Both fields live on
@@ -176,8 +204,10 @@ async def handle_health(request: web.Request) -> web.Response:
             "checks": {
                 "ui": "ok" if ui_built else "unavailable",
                 "workspace_execution": workspace["state"],
+                "effects": effects["state"],
             },
             "workspace_execution": workspace,
+            "effects": effects,
         }
     )
     response.headers["Cache-Control"] = "no-store"
@@ -204,9 +234,24 @@ async def handle_ui_diagnostics(request: web.Request) -> web.Response:
     dist_path: Path = request.app["ui_dist_path"]
     ui_built = (dist_path / "index.html").is_file()
     startup = _public_workspace_execution(request.app.get("workspace_execution_startup"))
-    current = await _current_workspace_execution(request)
+    effects = _effects_state(request)
+    if effects["state"] == "disabled":
+        # No qualification subprocess in the verification boot:
+        # current readiness is unknown with the stable mode code.
+        current = {
+            "state": "unknown",
+            "scope": "current",
+            "step": "effects_disabled",
+            "reason_code": "effects_disabled",
+        }
+    else:
+        current = await _current_workspace_execution(request)
     _count_diagnostics_outcome(current)
-    degraded = not ui_built or current["state"] in {"unavailable", "unknown"}
+    degraded = (
+        not ui_built
+        or current["state"] in {"unavailable", "unknown"}
+        or effects["state"] == "disabled"
+    )
     response = json_response(
         {
             "status": "degraded" if degraded else "ok",
@@ -216,7 +261,9 @@ async def handle_ui_diagnostics(request: web.Request) -> web.Response:
             "checks": {
                 "ui": "ok" if ui_built else "unavailable",
                 "workspace_execution": current["state"],
+                "effects": effects["state"],
             },
+            "effects": effects,
             "workspace_execution": {
                 "startup": startup,
                 "current": current,

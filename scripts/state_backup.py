@@ -41,8 +41,11 @@ Restore is empty-instance only: it never overwrites an existing file,
 validates the manifest, hashes and an allowlist of state paths before
 writing, stages inside the target root and rolls back created files on
 failure. Restore does not start the server or any effect; starting the
-restored instance is a separate operator decision. There is no
-effects-disabled boot mode to claim here.
+restored instance is a separate operator decision. The first boot
+after restore is the effects-disabled verification boot
+(``SLAVIK_EFFECTS_DISABLED=true``): read surfaces serve the restored
+state, mutations/effects are refused typed, and startup recovery
+does not run until the first normal boot.
 """
 
 from __future__ import annotations
