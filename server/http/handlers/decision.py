@@ -83,6 +83,7 @@ from server.http_api import (
     _utc_now_iso,
     _workspace_root_for_session,
 )
+from server.observability import correlation_fields, log_event
 from server.principal_storage import principal_storage_paths
 from server.ui_hub import workflow_identity_fields
 from shared.models import JSONValue, ToolRequest, ToolResult
@@ -390,10 +391,16 @@ async def _complete_ui_decision(
                             retry_run_id,
                         )
                     except Exception:  # noqa: BLE001 - no success with an active grant
-                        _log.warning(
-                            "stored pause rejection retry failed for %s",
-                            retry_run_id,
+                        log_event(
+                            _log,
+                            logging.WARNING,
+                            "decision.pause_rejection_failed",
+                            "Stored pause rejection retry failed",
+                            component="decision",
+                            state="failed",
+                            reason_code="stored_pause_retry_failed",
                             exc_info=True,
+                            **correlation_fields(session_id=session_id, run_id=retry_run_id),
                         )
                         return error_response(
                             status=409,
@@ -1218,8 +1225,16 @@ async def _complete_ui_decision(
                     source_id=session_id,
                 )
             except Exception:  # noqa: BLE001
-                request.app["http_api_logger"].exception(
-                    "Confirmed Memory tool call failed unexpectedly"
+                log_event(
+                    request.app["http_api_logger"],
+                    logging.ERROR,
+                    "decision.memory_save_failed",
+                    "Confirmed Memory tool call failed unexpectedly",
+                    component="decision",
+                    state="failed",
+                    reason_code="memory_save_failed",
+                    exc_info=True,
+                    **correlation_fields(session_id=session_id),
                 )
                 return {
                     "ok": False,
@@ -1795,10 +1810,16 @@ async def _complete_ui_decision(
                     durable_run_id,
                 )
             except Exception:  # noqa: BLE001 - no success with an active grant
-                _log.warning(
-                    "stored pause rejection failed for %s",
-                    durable_run_id,
+                log_event(
+                    _log,
+                    logging.WARNING,
+                    "decision.pause_rejection_failed",
+                    "Stored pause rejection failed",
+                    component="decision",
+                    state="failed",
+                    reason_code="stored_pause_rejection_failed",
                     exc_info=True,
+                    **correlation_fields(session_id=session_id, run_id=durable_run_id),
                 )
                 return error_response(
                     status=409,
@@ -2181,7 +2202,17 @@ async def _complete_ui_decision(
     except Exception:  # noqa: BLE001
         if not completed_session_end:
             raise
-        request.app["http_api_logger"].exception("Session closed; decision persistence failed")
+        log_event(
+            request.app["http_api_logger"],
+            logging.ERROR,
+            "session.decision_persistence_failed",
+            "Session closed; decision persistence failed",
+            component="decision",
+            state="failed",
+            reason_code="decision_persistence_failed",
+            exc_info=True,
+            **correlation_fields(session_id=session_id),
+        )
         if isinstance(session_end_result_data, dict):
             session_end_result_data["decision_persistence_failed"] = True
         updated_resolved = False

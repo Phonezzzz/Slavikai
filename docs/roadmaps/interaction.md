@@ -554,8 +554,26 @@ path, сообщение демона) не публикуется и не ло�
 лог несут только стабильный код, а не daemon-controlled текст.
 `log_event` валидирует значения полей на записи, не только имена:
 внешний plain formatter не получит путь/email/free-text через
-`extra=`. Остальные legacy call sites вне host read-поверхностей
-(app cleanup, ui_chat, agent_provider) по-прежнему `event=legacy`.
+`extra=`. Остаток legacy закрыт классом по всему `server/`: все 45
+прямых `logger.*`/`_log.*`/`.exception()` call sites вне host
+read-поверхностей (app cleanup, ui_chat, agent_provider, decision,
+session_end, workflow_runtime, ui_hub, ui_session_storage, project,
+settings, slavik, workspace, ui_runtime) переведены на `log_event` —
+статичные сообщения, allowlist-поля, `exc_type` вместо
+traceback/текста исключения; текст cleanup/close-ошибок (free-text
+строки провайдера), `principal_id`, категории approval, workspace
+пути/tree_meta, trace/stream id в лог не попадают, session/run id
+едут только opaque (`correlation_fields`, не-opaque дропается, а не
+роняет error path), захваченные исключения задач дают только тип
+(`log_event(exc=...)`). Счётчики (pending retirements) в allowlist
+не заведены и в лог не едут. Guard
+`tests/test_legacy_log_contract.py` (AST по всему `server/`):
+прямые logger-вызовы, сырой `extra=`, нестатичные event/message у
+`log_event`, `print`/stderr — запрещены, возврат класса ловится
+тестом. Честный остаток: записи вне `server/` (core/llm/tools/
+host_bridge и третьи библиотеки, включая aiohttp access) контрактом
+не покрыты и по-прежнему честно `event=legacy`; их миграция —
+владельцы тех подсистем, не Interaction-поверхность.
 Legacy UI удалён пятым срезом ниже; shim остаётся открытым. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт unknown/probe_timeout, а не доказанную недоступность.
 
 **Четвёртый срез.** Bounded metrics-контракт (`server/metrics.py`):

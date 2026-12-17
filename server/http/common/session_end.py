@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import uuid
 from typing import cast
 
@@ -22,6 +23,7 @@ from server.http.common.runtime_contract import (
     _agent_scope,
     _resolve_agent,
 )
+from server.observability import correlation_fields, log_event
 from shared.models import JSONValue
 
 
@@ -105,7 +107,17 @@ async def _publish_close_notice(
             session_id, hub.create_message(role="assistant", content=text, lane="chat"), lane="chat"
         )
     except Exception:  # noqa: BLE001
-        request.app["http_api_logger"].exception("Session closed; notice publication failed")
+        log_event(
+            request.app["http_api_logger"],
+            logging.ERROR,
+            "session.notice_failed",
+            "Session closed; notice publication failed",
+            component="session_end",
+            state="failed",
+            reason_code="notice_publication_failed",
+            exc_info=True,
+            **correlation_fields(session_id=session_id),
+        )
         return [
             {
                 "code": "session_notice_failed",
@@ -150,7 +162,17 @@ async def resolve_session_end(
         except PermissionError:
             return {**result, "error": "model_access_denied"}
         except Exception:  # noqa: BLE001
-            request.app["http_api_logger"].exception("Session model resolution failed")
+            log_event(
+                request.app["http_api_logger"],
+                logging.ERROR,
+                "session.model_resolution_failed",
+                "Session model resolution failed",
+                component="session_end",
+                state="failed",
+                reason_code="model_resolution_failed",
+                exc_info=True,
+                **correlation_fields(session_id=session_id),
+            )
             return {**result, "error": "session_summary_failed"}
         async with _agent_lock_for_request(request, session_id):
             if await _busy(request, session_id) or (
@@ -205,7 +227,17 @@ async def resolve_session_end(
                         cancellation_token=generation.token,
                     )
                 except Exception:  # noqa: BLE001
-                    request.app["http_api_logger"].exception("Session summary preparation failed")
+                    log_event(
+                        request.app["http_api_logger"],
+                        logging.ERROR,
+                        "session.summary_failed",
+                        "Session summary preparation failed",
+                        component="session_end",
+                        state="failed",
+                        reason_code="summary_preparation_failed",
+                        exc_info=True,
+                        **correlation_fields(session_id=session_id),
+                    )
                     return {**result, "error": "session_summary_failed"}
                 if cancellation.is_set() or generation.token.is_set():
                     return {**result, "error": "session_end_cancelled"}
@@ -261,7 +293,17 @@ async def resolve_session_end(
                     preview, source_kind="session.summary", source_id=session_id
                 )
             except Exception:  # noqa: BLE001
-                request.app["http_api_logger"].exception("Session Memory confirmation failed")
+                log_event(
+                    request.app["http_api_logger"],
+                    logging.ERROR,
+                    "session.memory_confirmation_failed",
+                    "Session Memory confirmation failed",
+                    component="session_end",
+                    state="failed",
+                    reason_code="memory_confirmation_failed",
+                    exc_info=True,
+                    **correlation_fields(session_id=session_id),
+                )
                 return {**result, "error": "memory_write_failed"}
             if not saved.ok:
                 return {**result, "error": "memory_write_failed"}

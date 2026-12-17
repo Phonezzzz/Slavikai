@@ -159,7 +159,15 @@ def _load_project_dotenv() -> None:
         return
     _DOTENV_LOAD_ATTEMPTED = True
     if _load_dotenv is None:
-        logger.debug("python-dotenv is unavailable; skipping .env loading")
+        log_event(
+            logger,
+            logging.DEBUG,
+            "server.env_missing",
+            "python-dotenv is unavailable; skipping .env loading",
+            component="server",
+            state="missing",
+            reason_code="dotenv_unavailable",
+        )
         return
     project_root = Path(__file__).resolve().parents[2]
     env_path = project_root / ".env"
@@ -178,15 +186,33 @@ async def _close_terminal_manager(app: web.Application) -> None:
 async def _close_chat_generations(app: web.Application) -> None:
     registry: ChatCancellationRegistry = app["chat_cancellation_registry"]
     errors = await registry.shutdown()
-    for error in errors:
-        logger.warning("Chat cancellation cleanup failed: %s", error)
+    for _error in errors:
+        # The error strings are provider free text; only the fact and
+        # the component enter the log.
+        log_event(
+            logger,
+            logging.WARNING,
+            "server.cleanup_failed",
+            "Chat cancellation cleanup failed",
+            component="chat_cancellation",
+            state="failed",
+            reason_code="cleanup_failed",
+        )
 
 
 async def _close_plan_executions(app: web.Application) -> None:
     registry: PlanCancellationRegistry = app["plan_cancellation_registry"]
     errors = await registry.shutdown()
-    for error in errors:
-        logger.warning("Plan cancellation cleanup failed: %s", error)
+    for _error in errors:
+        log_event(
+            logger,
+            logging.WARNING,
+            "server.cleanup_failed",
+            "Plan cancellation cleanup failed",
+            component="plan_cancellation",
+            state="failed",
+            reason_code="cleanup_failed",
+        )
 
 
 async def _close_embedding_downloads(app: web.Application) -> None:
@@ -212,7 +238,15 @@ def _build_bridge_client(app: web.Application) -> BridgeClient | None:
     try:
         socket_path = resolve_socket_path()
     except BridgeConfigError:
-        logger.debug("Host bridge socket is not configured; bridge callers are disabled")
+        log_event(
+            logger,
+            logging.DEBUG,
+            "host_bridge.not_configured",
+            "Host bridge socket is not configured; bridge callers are disabled",
+            component="host_bridge",
+            state="not_configured",
+            reason_code="socket_not_configured",
+        )
         return None
     store = cast(BridgeEffectStore, app["bridge_effect_store"])
     return BridgeClient(socket_path, BridgeEffectRecorder(store))
@@ -634,7 +668,16 @@ def create_app(
                 try:
                     owner = workspace_pool.for_principal(scope.principal_id)
                 except (WorkspaceUnavailable, OSError):
-                    logger.warning("Managed workspace unavailable for scoped Agent")
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "workspace.execution_unavailable",
+                        "Managed workspace unavailable for scoped Agent",
+                        component="managed_workspace",
+                        state="unavailable",
+                        reason_code="managed_workspace_unavailable",
+                        exc_info=True,
+                    )
                 if owner is not None:
                     workspace_kwargs["fallback_workspace_root"] = owner.root
                     workspace_kwargs["fallback_sandbox_root"] = owner.root
@@ -750,10 +793,15 @@ def create_app(
         and not resolved_effects_disabled
     )
     if destructive_reset:
-        logger.warning(
+        log_event(
+            logger,
+            logging.WARNING,
+            "server.destructive_reset_enabled",
             "UI session storage destructive reset is ENABLED: an unsupported "
-            "schema will discard all stored sessions instead of failing the "
-            "start (SLAVIK_UI_STORAGE_ALLOW_DESTRUCTIVE_RESET=true)"
+            "schema will discard all stored sessions instead of failing the start",
+            component="ui_session_storage",
+            state="enabled",
+            reason_code="destructive_reset",
         )
     resolved_ui_storage = ui_storage or SQLiteUISessionStorage(
         api.PROJECT_ROOT / ".run" / "ui_sessions.db",

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from llm.types import ModelConfig
+from server.observability import log_event
 
 DEFAULT_AGENT_RETIREMENT_TIMEOUT_SECONDS = 5.0
 logger = logging.getLogger("SlavikAI.AgentProvider")
@@ -255,9 +256,16 @@ class ScopedAgentProvider[T]:
                 timeout=self._retirement_timeout_seconds,
             )
             if pending:
-                logger.warning(
-                    "Agent shutdown deferred for %s active retirement(s); owners remain retained.",
-                    len(pending),
+                # No count field in the allowlist; the deferred fact is
+                # the record, the count stays in process state.
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "agent_provider.shutdown_deferred",
+                    "Agent shutdown deferred for active retirements; owners remain retained",
+                    component="agent_provider",
+                    state="deferred",
+                    reason_code="active_retirements",
                 )
 
     def _scheduled_release_done(self, task: asyncio.Task[None]) -> None:
@@ -266,7 +274,16 @@ class ScopedAgentProvider[T]:
             return
         error = task.exception()
         if error is not None:
-            logger.error("Scheduled agent release failed", exc_info=error)
+            log_event(
+                logger,
+                logging.ERROR,
+                "agent_provider.release_failed",
+                "Scheduled agent release failed",
+                component="agent_provider",
+                state="failed",
+                reason_code="release_failed",
+                exc=error,
+            )
 
     def _borrow_for_current_task(self, entry: _AgentEntry[T]) -> None:
         task = asyncio.current_task()
@@ -312,7 +329,16 @@ class ScopedAgentProvider[T]:
             return
         error = task.exception()
         if error is not None:
-            logger.error("Agent retirement failed", exc_info=error)
+            log_event(
+                logger,
+                logging.ERROR,
+                "agent_provider.retirement_failed",
+                "Agent retirement failed",
+                component="agent_provider",
+                state="failed",
+                reason_code="retirement_failed",
+                exc=error,
+            )
 
     async def _retire_entry(self, entry: _AgentEntry[T], run_lock: asyncio.Lock) -> None:
         await entry.idle.wait()

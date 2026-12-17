@@ -108,6 +108,7 @@ from server.http_api import (
     _utc_now_iso,
     _workspace_root_for_session,
 )
+from server.observability import correlation_fields, log_event
 from server.preferences_store import PreferencesStore
 from server.ui_hub import MessageHistoryConflictError, UIHub
 from shared.models import JSONValue, LLMMessage
@@ -152,9 +153,17 @@ async def _iterate_stream_in_thread(
                         continue
                     except Exception:  # noqa: BLE001
                         break
-                if not worker.cancelled() and worker.exception() is not None:
-                    logger.warning(
-                        "Stream worker failed during cancellation", exc_info=worker.exception()
+                worker_error = None if worker.cancelled() else worker.exception()
+                if worker_error is not None:
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "chat.stream_worker_failed",
+                        "Stream worker failed during cancellation",
+                        component="ui_chat",
+                        state="failed",
+                        reason_code="stream_worker_failed",
+                        exc=worker_error,
                     )
                 raise
             if item is _STREAM_EXHAUSTED:
@@ -1195,15 +1204,17 @@ async def _handle_ui_send_impl(
                     set_desktop_policy_context(desktop_rules, principal_id)
                 elif callable(clear_desktop_policy_context):
                     clear_desktop_policy_context()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
+            except Exception:  # noqa: BLE001
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "session.context_failed",
                     "Failed to set session context for ui",
+                    component="ui_chat",
+                    state="failed",
+                    reason_code="session_context_failed",
                     exc_info=True,
-                    extra={
-                        "session_id": session_id,
-                        "approved_categories": sorted(approved_categories),
-                        "error": str(exc),
-                    },
+                    **correlation_fields(session_id=session_id),
                 )
                 if mode == "desktop" or admitted_run is not None:
                     set_runtime_workspace_root(None)
@@ -1491,10 +1502,16 @@ async def _handle_ui_send_impl(
                         chat_content_stream_open = False
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "chat.live_stream_failed",
                         "Live stream failed",
+                        component="ui_chat",
+                        state="failed",
+                        reason_code="live_stream_failed",
                         exc_info=True,
-                        extra={"session_id": session_id, "error": str(exc)},
+                        **correlation_fields(session_id=session_id),
                     )
                     stream_error = Error(message=str(exc), code="stream_contract_error")
                     generation_error = {
@@ -2030,12 +2047,16 @@ async def _handle_ui_send_impl(
         resolved_trace_id = trace_id or _normalize_trace_id(
             getattr(agent, "last_chat_interaction_id", None)
         )
-        logger.exception(
+        log_event(
+            logger,
+            logging.ERROR,
+            "chat.send_failed",
             "UI chat send failed",
-            extra={
-                "session_id": session_id,
-                "trace_id": resolved_trace_id,
-            },
+            component="ui_chat",
+            state="failed",
+            reason_code="send_failed",
+            exc_info=True,
+            **correlation_fields(session_id=session_id),
         )
         if status_opened and session_id is not None:
             await _publish_agent_activity(
@@ -2159,10 +2180,20 @@ async def _cancel_run_stop(
         run_id=run_id,
     )
     if outcome.unconfirmed:
-        logger.warning(
-            "Run STOP is unconfirmed during chat cancellation: %s",
-            outcome.reason,
-            extra={"session_id": generation.session_id, "run_id": run_id},
+        log_event(
+            logger,
+            logging.WARNING,
+            "chat.stop_unconfirmed",
+            "Run STOP is unconfirmed during chat cancellation",
+            component="ui_chat",
+            state="unconfirmed",
+            reason_code=(
+                outcome.reason
+                if outcome.reason
+                in {"unconfirmed_stop", "stop_refused", "unknown_outcome", "malformed_result"}
+                else "unconfirmed_stop"
+            ),
+            **correlation_fields(session_id=generation.session_id, run_id=run_id),
         )
     return outcome
 
@@ -2447,11 +2478,16 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="chat_generation_not_active",
         )
-    for close_error in result.close_errors:
-        logger.warning(
-            "Provider resource close failed during chat cancellation: %s",
-            close_error,
-            extra={"session_id": resolved_session_id},
+    for _close_error in result.close_errors:
+        log_event(
+            logger,
+            logging.WARNING,
+            "chat.provider_close_failed",
+            "Provider resource close failed during chat cancellation",
+            component="ui_chat",
+            state="failed",
+            reason_code="provider_close_failed",
+            **correlation_fields(session_id=resolved_session_id),
         )
     try:
         await asyncio.wait_for(result.generation.finished.wait(), timeout=10)
@@ -2490,14 +2526,16 @@ async def handle_ui_chat_cancel(request: web.Request) -> web.Response:
             run_stop=run_stop_payload,
         )
         if not recorded:
-            logger.info(
+            log_event(
+                logger,
+                logging.INFO,
+                "chat.stop_settlement_late",
                 "Late run STOP settlement for a superseded generation "
                 "not recorded as current workflow state",
-                extra={
-                    "session_id": resolved_session_id,
-                    "stream_id": result.generation.stream_id,
-                    "run_id": run_stop.run_id,
-                },
+                component="ui_chat",
+                state="superseded",
+                reason_code="late_settlement",
+                **correlation_fields(session_id=resolved_session_id, run_id=run_stop.run_id),
             )
     response = json_response(
         {
@@ -2920,7 +2958,17 @@ async def handle_ui_approval_continue(
                         except ChatApprovalUnavailable as exc:
                             # The pause stays usable for this answer; a later
                             # approval of it will be refused, as before.
-                            logger.warning("chat approval pause left unbound: %s", exc)
+                            log_event(
+                                logger,
+                                logging.WARNING,
+                                "chat.approval_pause_unbound",
+                                "Chat approval pause left unbound",
+                                component="ui_chat",
+                                state="unbound",
+                                reason_code="approval_pause_unbound",
+                                exc=exc,
+                                **correlation_fields(session_id=session_id),
+                            )
                 user_auth = _serialize_user_auth_request(
                     getattr(agent, "last_user_auth_request", None)
                 )

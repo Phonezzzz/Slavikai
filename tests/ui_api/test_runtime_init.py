@@ -216,7 +216,14 @@ def test_plan_shutdown_timeout_allows_later_cleanup(monkeypatch, caplog) -> None
                 assert token.is_set()
                 assert later_cleanup == [True]
                 assert other_app["agent_provider"]._closed
-                assert "Timed out" in caplog.text
+                # E08: cleanup error strings are provider free text and
+                # no longer enter the log; the structured fact does.
+                assert "Timed out" not in caplog.text
+                assert any(
+                    getattr(record, "event", None) == "server.cleanup_failed"
+                    and getattr(record, "component", None) == "plan_cancellation"
+                    for record in caplog.records
+                )
         finally:
             monkeypatch.setattr(asyncio, "wait_for", original_wait_for)
 

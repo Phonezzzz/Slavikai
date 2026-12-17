@@ -33,6 +33,7 @@ from server.http.common.runtime_contract import (
     _resolve_agent,
 )
 from server.http.handlers.chatgpt_plan import chatgpt_plan_context
+from server.observability import correlation_fields, log_event
 from server.preferences_store import PERSONAL_FIELDS, PreferencesConflictError, PreferencesStore
 from server.ui_hub import UIHub
 from shared.models import JSONValue
@@ -193,18 +194,22 @@ def _log_agent_apply_failures(
 ) -> None:
     for failure in failures:
         scope = failure.scope
-        logger.warning(
+        # principal_id never enters the log; operation is an internal
+        # literal, whitelisted into reason_code.
+        log_event(
+            logger,
+            logging.WARNING,
+            "settings.agent_apply_failed",
             "Persisted settings could not be applied to an existing Agent",
-            extra={
-                "operation": operation,
-                "principal_id": scope.principal_id if scope is not None else "static",
-                "session_id": scope.session_id if scope is not None else "static",
-            },
-            exc_info=(
-                type(failure.error),
-                failure.error,
-                failure.error.__traceback__,
+            component="settings",
+            state="failed",
+            reason_code=(
+                f"{operation}_apply_failed"
+                if operation in {"embeddings", "tools"}
+                else "settings_apply_failed"
             ),
+            exc=failure.error,
+            **correlation_fields(session_id=scope.session_id if scope is not None else None),
         )
 
 

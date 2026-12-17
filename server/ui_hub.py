@@ -22,6 +22,7 @@ from server.artifact_records import (
     normalize_artifact_state,
 )
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
+from server.observability import correlation_fields, log_event
 from server.ui_session_storage import (
     InMemoryUISessionStorage,
     PersistedFolder,
@@ -2209,11 +2210,29 @@ class UIHub:
             try:
                 self._append_event_record_locked(next_state, event)
             except Exception:  # noqa: BLE001
-                logging.getLogger(__name__).exception("Committed plan approval buffering failed")
+                log_event(
+                    logging.getLogger(__name__),
+                    logging.ERROR,
+                    "ui_hub.event_buffering_failed",
+                    "Committed plan approval buffering failed",
+                    component="ui_hub",
+                    state="failed",
+                    reason_code="plan_approval_buffering_failed",
+                    exc_info=True,
+                )
         try:
             self._publish_to_subscribers(subscribers, event)
         except Exception:  # noqa: BLE001
-            logging.getLogger(__name__).exception("Committed plan approval delivery failed")
+            log_event(
+                logging.getLogger(__name__),
+                logging.ERROR,
+                "ui_hub.event_delivery_failed",
+                "Committed plan approval delivery failed",
+                component="ui_hub",
+                state="failed",
+                reason_code="plan_approval_delivery_failed",
+                exc_info=True,
+            )
         if cancelled:
             raise asyncio.CancelledError()
         return payload
@@ -2301,11 +2320,29 @@ class UIHub:
             try:
                 self._append_event_record_locked(next_state, event)
             except Exception:  # noqa: BLE001
-                logging.getLogger(__name__).exception("Committed plan edit buffering failed")
+                log_event(
+                    logging.getLogger(__name__),
+                    logging.ERROR,
+                    "ui_hub.event_buffering_failed",
+                    "Committed plan edit buffering failed",
+                    component="ui_hub",
+                    state="failed",
+                    reason_code="plan_edit_buffering_failed",
+                    exc_info=True,
+                )
         try:
             self._publish_to_subscribers(subscribers, event)
         except Exception:  # noqa: BLE001
-            logging.getLogger(__name__).exception("Committed plan edit delivery failed")
+            log_event(
+                logging.getLogger(__name__),
+                logging.ERROR,
+                "ui_hub.event_delivery_failed",
+                "Committed plan edit delivery failed",
+                component="ui_hub",
+                state="failed",
+                reason_code="plan_edit_delivery_failed",
+                exc_info=True,
+            )
         if cancelled:
             raise asyncio.CancelledError()
         return payload, None
@@ -3122,12 +3159,30 @@ class UIHub:
                 for event in events:
                     self._append_event_record_locked(next_state, event)
             except Exception:  # noqa: BLE001
-                logging.getLogger(__name__).exception("Committed approval event buffering failed")
+                log_event(
+                    logging.getLogger(__name__),
+                    logging.ERROR,
+                    "ui_hub.event_buffering_failed",
+                    "Committed approval event buffering failed",
+                    component="ui_hub",
+                    state="failed",
+                    reason_code="approval_buffering_failed",
+                    exc_info=True,
+                )
         for event in events:
             try:
                 self._publish_to_subscribers(subscribers, event)
             except Exception:  # noqa: BLE001
-                logging.getLogger(__name__).exception("Committed approval event delivery failed")
+                log_event(
+                    logging.getLogger(__name__),
+                    logging.ERROR,
+                    "ui_hub.event_delivery_failed",
+                    "Committed approval event delivery failed",
+                    component="ui_hub",
+                    state="failed",
+                    reason_code="approval_delivery_failed",
+                    exc_info=True,
+                )
         if cancelled:
             raise asyncio.CancelledError()
         return True
@@ -3396,8 +3451,16 @@ class UIHub:
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - фоновая публикация; lazy GET остаётся запасным путём
-            logging.getLogger(__name__).exception(
-                "decision expiry publication failed for session %s", session_id
+            log_event(
+                logging.getLogger(__name__),
+                logging.ERROR,
+                "decision.expiry_publication_failed",
+                "Decision expiry publication failed",
+                component="ui_hub",
+                state="failed",
+                reason_code="expiry_publication_failed",
+                exc_info=True,
+                **correlation_fields(session_id=session_id),
             )
         finally:
             if self._decision_expiry_tasks.get(session_id) is asyncio.current_task():
@@ -3948,8 +4011,16 @@ class UIHub:
                 if state is not None:
                     self._storage.save_session(self._build_persisted_session(session_id, state))
             except Exception:  # noqa: BLE001
-                logging.getLogger(__name__).exception(
-                    "Recovered session decision persistence failed"
+                log_event(
+                    logging.getLogger(__name__),
+                    logging.ERROR,
+                    "session.decision_persistence_failed",
+                    "Recovered session decision persistence failed",
+                    component="ui_hub",
+                    state="failed",
+                    reason_code="recovered_decision_persistence_failed",
+                    exc_info=True,
+                    **correlation_fields(session_id=session_id),
                 )
 
     def _restore_folders(self) -> None:

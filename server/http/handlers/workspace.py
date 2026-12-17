@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 
 from aiohttp import web
@@ -52,6 +53,7 @@ from server.http_api import (
     _workspace_git_diff,
     _workspace_root_for_session,
 )
+from server.observability import correlation_fields, log_event
 from server.principal_storage import principal_storage_paths
 from server.ui_hub import SessionSecuritySnapshot, UIHub
 from shared.models import JSONValue, ToolRequest, ToolResult
@@ -634,9 +636,16 @@ async def _call_workspace_tool(
                 await api._apply_agent_runtime_state(agent=agent, hub=hub, session_id=session_id)
                 agent.set_session_context(session_id, approved_categories)
             except Exception:  # noqa: BLE001
-                api.logger.debug(
+                log_event(
+                    api.logger,
+                    logging.DEBUG,
+                    "session.context_failed",
                     "Failed to set session context for workspace tool call",
+                    component="workspace_tool",
+                    state="failed",
+                    reason_code="session_context_failed",
                     exc_info=True,
+                    **correlation_fields(session_id=session_id),
                 )
             try:
                 return agent.call_tool(
@@ -765,14 +774,17 @@ async def handle_ui_workspace_tree(request: web.Request) -> web.Response:
             "max_children_per_dir": 0,
         }
     if tree_meta.get("truncated") is True:
-        api.logger.info(
+        # listed_path is a workspace path and tree_meta carries entry
+        # counts: neither enters the log, only the truncation fact.
+        log_event(
+            api.logger,
+            logging.INFO,
+            "workspace.tree_truncated",
             "Workspace tree truncated",
-            extra={
-                "path": "/ui/api/workspace/tree",
-                "session_id": session_id,
-                "tree_path": listed_path,
-                "tree_meta": tree_meta,
-            },
+            component="workspace_tree",
+            state="truncated",
+            reason_code="tree_truncated",
+            **correlation_fields(session_id=session_id),
         )
     root_path = await _workspace_root_for_session(hub, session_id)
     response = json_response(

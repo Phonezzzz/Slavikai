@@ -29,6 +29,7 @@ from server.http_api import (
     _trace_group_owner,
     _trace_log_path,
 )
+from server.observability import correlation_fields, log_event
 from server.ui_hub import UIHub
 from shared.memory_companion_models import FeedbackLabel, FeedbackRating
 
@@ -381,13 +382,17 @@ async def handle_approve_session(request: web.Request) -> web.Response:
             session_id=session_id.strip(),
         )
         approved_categories = await session_store.approve(approval_scope, categories)
-        logger.info(
+        # principal_id and the approved categories never enter the
+        # log; the session correlation id is the only identifier.
+        log_event(
+            logger,
+            logging.INFO,
+            "automation.approval_granted",
             "Automation session approval granted",
-            extra={
-                "principal_id": approval_scope.principal_id,
-                "session_id": approval_scope.session_id,
-                "categories": sorted(approved_categories),
-            },
+            component="automation",
+            state="granted",
+            reason_code="approval_granted",
+            **correlation_fields(session_id=approval_scope.session_id),
         )
     return json_response(
         {

@@ -10,7 +10,11 @@ Rules:
 - ``event`` is a registered stable code (``EVENT_CODES``). A record
   without an event code is legacy free-text logging and is reported
   honestly as ``event="legacy"``; a present but unregistered or
-  malformed code is ``event="unknown"``, never echoed back.
+  malformed code is ``event="unknown"``, never echoed back. No call
+  site under ``server/`` emits legacy records any more (guarded by
+  ``tests/test_legacy_log_contract.py``); ``legacy`` now covers only
+  records from outside ``server/`` (core/llm/tools, third-party
+  libraries such as aiohttp) that reach the same handler.
 - Structured fields are allowlisted (``component``, ``state``,
   ``reason_code``, ``run_id``, ``session_id``) and validated:
   machine codes for the first three, opaque ids for correlation.
@@ -47,20 +51,51 @@ from typing import IO
 
 EVENT_CODES = frozenset(
     {
+        "agent_provider.release_failed",
+        "agent_provider.retirement_failed",
+        "agent_provider.shutdown_deferred",
         "auth.access_denied",
         "auth.assertion_rejected",
         "auth.verification_failed",
+        "automation.approval_granted",
+        "browser_state.projection_failed",
+        "chat.approval_pause_unbound",
+        "chat.live_stream_failed",
+        "chat.provider_close_failed",
+        "chat.send_failed",
+        "chat.stop_settlement_late",
+        "chat.stop_unconfirmed",
+        "chat.stream_worker_failed",
+        "decision.expiry_publication_failed",
+        "decision.memory_save_failed",
+        "decision.pause_rejection_failed",
         "diagnostics.probe_unknown",
+        "host_bridge.not_configured",
         "host_bridge.read_failed",
         "host_bridge.read_malformed",
         "host_bridge.stop_failed",
-        "browser_state.projection_failed",
+        "server.cleanup_failed",
+        "server.destructive_reset_enabled",
         "server.effects_disabled",
         "server.env_loaded",
         "server.env_missing",
         "server.starting",
+        "session.context_failed",
+        "session.decision_persistence_failed",
+        "session.memory_confirmation_failed",
+        "session.model_resolution_failed",
+        "session.notice_failed",
+        "session.summary_failed",
+        "settings.agent_apply_failed",
+        "ui.activity_publish_failed",
         "ui.assets_missing",
+        "ui_hub.event_buffering_failed",
+        "ui_hub.event_delivery_failed",
+        "ui_session_storage.schema_reset",
+        "workflow.plan_publication_failed",
+        "workflow.sync_drain_failed",
         "workspace.execution_unavailable",
+        "workspace.tree_truncated",
     }
 )
 
@@ -146,6 +181,22 @@ def is_opaque_id(value: object) -> bool:
     return isinstance(value, str) and _OPAQUE_ID_PATTERN.match(value) is not None
 
 
+def correlation_fields(*, session_id: object = None, run_id: object = None) -> dict[str, str]:
+    """Allowlisted correlation fields for dynamic ids, or nothing.
+
+    Session/run ids arrive from payloads and stored state, so they are
+    not trusted to be opaque: an id shaped like an email or a path is
+    dropped here instead of raising inside an error path or entering
+    the record. Spread into ``log_event(..., **correlation_fields(...))``.
+    """
+    fields: dict[str, str] = {}
+    if is_opaque_id(session_id):
+        fields["session_id"] = session_id  # type: ignore[assignment]
+    if is_opaque_id(run_id):
+        fields["run_id"] = run_id  # type: ignore[assignment]
+    return fields
+
+
 def log_event(
     logger: logging.Logger,
     level: int,
@@ -153,6 +204,7 @@ def log_event(
     message: str,
     *,
     exc_info: bool = False,
+    exc: BaseException | None = None,
     **fields: str,
 ) -> None:
     """Emit one contract-conforming record; programmer errors raise.
@@ -163,6 +215,8 @@ def log_event(
     """
     if event not in EVENT_CODES:
         raise ValueError(f"unregistered log event code: {event!r}")
+    if exc is not None and exc_info:
+        raise ValueError("log_event exc and exc_info are mutually exclusive")
     unknown_fields = set(fields) - ALLOWED_FIELDS
     if unknown_fields:
         raise ValueError(f"log fields not in allowlist: {sorted(unknown_fields)}")
@@ -178,6 +232,14 @@ def log_event(
         if not isinstance(value, str) or not pattern.match(value):
             raise ValueError(f"log field {name!r} value is not a stable code: {value!r}")
     extra: dict[str, str] = {"event": event, **fields}
+    if exc is not None:
+        # A captured exception object (task.exception(), a stored apply
+        # failure): only its type name may enter the record, exactly
+        # like the exc_info path below. A class name that is not a
+        # plain identifier is omitted rather than echoed.
+        exc_name = type(exc).__name__
+        if _EXC_TYPE_PATTERN.match(exc_name):
+            extra["exc_type"] = exc_name
     if exc_info:
         # Sanitize at the record, not only in our formatter: with an
         # external handler the JSON formatter may not be installed,

@@ -55,6 +55,7 @@ from server.http_api import (
     _set_current_plan_step_status,
     _sync_session_runtime_override,
 )
+from server.observability import correlation_fields, log_event
 from server.principal_storage import principal_storage_paths
 from server.ui_hub import UIHub
 from shared.models import JSONValue
@@ -481,15 +482,17 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
             try:
                 await _apply_agent_runtime_state(agent=agent, hub=hub, session_id=session_id)
                 agent.set_session_context(session_id, approved_categories)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
+            except Exception:  # noqa: BLE001
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "session.context_failed",
                     "Failed to set session context for ui project command",
+                    component="project_command",
+                    state="failed",
+                    reason_code="session_context_failed",
                     exc_info=True,
-                    extra={
-                        "session_id": session_id,
-                        "approved_categories": sorted(approved_categories),
-                        "error": str(exc),
-                    },
+                    **correlation_fields(session_id=session_id),
                 )
             await _publish_agent_activity(
                 hub,

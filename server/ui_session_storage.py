@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol
 
+from server.observability import log_event
 from shared.models import JSONValue
 from shared.sanitize import safe_json_loads
 from shared.session_domain import normalize_policy_profile
@@ -989,10 +990,14 @@ class SQLiteUISessionStorage:
         Only reachable from _initialize_schema when allow_destructive_reset
         is set. Logs loudly: this destroys stored sessions.
         """
-        logger.warning(
-            "Resetting UI session storage schema to v%d; all stored sessions "
-            "are discarded (SLAVIK_UI_STORAGE_ALLOW_DESTRUCTIVE_RESET=true)",
-            SCHEMA_VERSION_CURRENT,
+        log_event(
+            logger,
+            logging.WARNING,
+            "ui_session_storage.schema_reset",
+            "Resetting UI session storage schema; all stored sessions are discarded",
+            component="ui_session_storage",
+            state="reset",
+            reason_code=f"destructive_reset_v{SCHEMA_VERSION_CURRENT}",
         )
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")

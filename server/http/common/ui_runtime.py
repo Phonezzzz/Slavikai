@@ -13,6 +13,7 @@ from core.approval_policy import ALL_CATEGORIES, ApprovalCategory, ApprovalReque
 from core.mwv.models import TaskPacket
 from core.user_auth import UserAuthRequest
 from server.http.common import decision_flow, plan_edit, streaming, workflow_runtime, workflow_state
+from server.observability import correlation_fields, log_event
 from server.ui_hub import UIHub, workflow_identity_fields, workflow_identity_matches
 from shared.auto_models import normalize_auto_state
 from shared.models import JSONValue
@@ -550,7 +551,17 @@ async def _publish_agent_activity(
     try:
         await hub.publish(session_id, event)
     except Exception:  # noqa: BLE001
-        logger.debug("Failed to publish agent activity event", exc_info=True)
+        log_event(
+            logger,
+            logging.DEBUG,
+            "ui.activity_publish_failed",
+            "Failed to publish agent activity event",
+            component="ui_runtime",
+            state="failed",
+            reason_code="activity_publish_failed",
+            exc_info=True,
+            **correlation_fields(session_id=session_id),
+        )
 
 
 async def _run_plan_runner(

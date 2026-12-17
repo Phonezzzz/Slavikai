@@ -52,6 +52,7 @@ from server.http.common.key_delegation import (
 from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.ui_settings import _provider_key_handle, _resolve_provider_api_key
 from server.http.common.workflow_state import plan_hash_payload
+from server.observability import log_event
 from server.principal_storage import (
     is_foreign_principal_workspace,
     principal_workspace_root,
@@ -87,7 +88,16 @@ async def _run_owned_sync_thread[T](call: Callable[[], T], token: asyncio.Event)
         try:
             worker.result()
         except Exception:  # noqa: BLE001
-            logging.getLogger(__name__).exception("Cancelled owned sync call failed during drain")
+            log_event(
+                logging.getLogger(__name__),
+                logging.ERROR,
+                "workflow.sync_drain_failed",
+                "Cancelled owned sync call failed during drain",
+                component="workflow_runtime",
+                state="failed",
+                reason_code="sync_drain_failed",
+                exc_info=True,
+            )
         raise
 
 
@@ -1434,7 +1444,16 @@ async def run_plan_runner(
                     raise RuntimeError("plan loop approval publication refused")
             except Exception:  # noqa: BLE001
                 loop_checkpoints.take(checkpoint.checkpoint_id)
-                logging.getLogger(__name__).exception("plan loop approval publication failed")
+                log_event(
+                    logging.getLogger(__name__),
+                    logging.ERROR,
+                    "workflow.plan_publication_failed",
+                    "Plan loop approval publication failed",
+                    component="workflow_runtime",
+                    state="failed",
+                    reason_code="approval_publication_failed",
+                    exc_info=True,
+                )
                 failed_plan = dict(plan, status="failed")
                 failed_task = dict(task, status="failed", current_step_id=None)
                 failed_task["execution"] = {
@@ -1447,8 +1466,15 @@ async def run_plan_runner(
                         session_id, active_plan=failed_plan, active_task=failed_task
                     )
                 except Exception:  # noqa: BLE001
-                    logging.getLogger(__name__).exception(
-                        "plan loop approval failure publication failed"
+                    log_event(
+                        logging.getLogger(__name__),
+                        logging.ERROR,
+                        "workflow.plan_publication_failed",
+                        "Plan loop approval failure publication failed",
+                        component="workflow_runtime",
+                        state="failed",
+                        reason_code="approval_failure_publication_failed",
+                        exc_info=True,
                     )
             return True
         except Exception as exc:  # noqa: BLE001
@@ -1507,7 +1533,16 @@ async def run_plan_runner(
                 # Исполнение уже завершено в canonical loop. Проекция не
                 # может вернуть consumed approval в pending или выбросить
                 # типизированные доказательства.
-                logging.getLogger(__name__).exception("plan loop terminal projection failed")
+                log_event(
+                    logging.getLogger(__name__),
+                    logging.ERROR,
+                    "workflow.plan_publication_failed",
+                    "Plan loop terminal projection failed",
+                    component="workflow_runtime",
+                    state="failed",
+                    reason_code="terminal_projection_failed",
+                    exc_info=True,
+                )
                 failed_plan = dict(plan, status="failed")
                 failed_task = dict(task, status="failed", current_step_id=None)
                 failed_task["execution"] = {
@@ -1521,7 +1556,16 @@ async def run_plan_runner(
                         session_id, active_plan=failed_plan, active_task=failed_task
                     )
                 except Exception:  # noqa: BLE001
-                    logging.getLogger(__name__).exception("plan loop terminal publication failed")
+                    log_event(
+                        logging.getLogger(__name__),
+                        logging.ERROR,
+                        "workflow.plan_publication_failed",
+                        "Plan loop terminal publication failed",
+                        component="workflow_runtime",
+                        state="failed",
+                        reason_code="terminal_publication_failed",
+                        exc_info=True,
+                    )
             return True
 
         # E01-T08: legacy MWV-путь удалён; сюда доходит только canonical loop,
