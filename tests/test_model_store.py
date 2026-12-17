@@ -156,6 +156,8 @@ def test_model_config_from_dict_rejects_coercion_and_unknown_keys() -> None:
         {**base, "base_url": 123},
         {**base, "mode": "bogus"},
         {**base, "max_tokens": 10**400},
+        {**base, "extra_headers": {"Authorization": "Bearer x"}},
+        {**base, "extra_headers": {"content-type": "text/plain"}},
     ):
         with pytest.raises(ValueError):
             model_config_from_dict(bad)

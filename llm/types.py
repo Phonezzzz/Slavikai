@@ -92,6 +92,8 @@ class ModelConfig:
         ):
             raise ValueError("extra_headers must be dict[str, str]")
         for header_key, header_value in self.extra_headers.items():
+            if header_key.strip().lower() in ("authorization", "content-type"):
+                raise ValueError("extra_headers must not override Authorization/Content-Type")
             try:
                 header_key.encode("utf-8")
                 header_value.encode("utf-8")
