@@ -42,10 +42,10 @@ def claim_value_fingerprint(value_json: JSONValue) -> str:
 class AtomClaimSource:
     """Агрегированный источник claims одного атома (provenance, E07).
 
-    Одна строка на (stable_key, source_kind, source_id, claim_type,
-    relation): повторные claims того же источника не растят таблицу
-    безгранично, а увеличивают ``claim_count`` и двигают ``last_claim_at``
-    монотонно. ``relation`` — отношение claim к значению атома на момент
+    Представление агрегирует ledger-строки (одна на значение, Slice 46)
+    по (stable_key, source_kind, source_id, claim_type, relation):
+    ``claim_count`` суммируется, времена — min/max. ``relation`` —
+    отношение claim к значению атома на момент
     claim (at_claim_time), а не к текущему значению после resolve.
     Store principal-scoped по пути БД, поэтому principal здесь не хранится.
     """
@@ -153,7 +153,8 @@ class CanonicalAtomStore:
             "first_claim_at TEXT NOT NULL, "
             "last_claim_at TEXT NOT NULL, "
             "value_fingerprint TEXT NOT NULL DEFAULT '', "
-            "PRIMARY KEY (stable_key, source_kind, source_id, claim_type, relation))"
+            "PRIMARY KEY (stable_key, source_kind, source_id, claim_type, relation, "
+            "value_fingerprint))"
         )
         pk_rows = [
             row
@@ -161,7 +162,14 @@ class CanonicalAtomStore:
             if int(row["pk"]) > 0
         ]
         pk_columns = [str(row["name"]) for row in sorted(pk_rows, key=lambda row: int(row["pk"]))]
-        expected = ["stable_key", "source_kind", "source_id", "claim_type", "relation"]
+        expected = [
+            "stable_key",
+            "source_kind",
+            "source_id",
+            "claim_type",
+            "relation",
+            "value_fingerprint",
+        ]
         if pk_columns and pk_columns != expected:
             self.conn.execute("ALTER TABLE atom_claim_source RENAME TO atom_claim_source_legacy_pk")
             self.conn.execute(ddl.format(name="atom_claim_source"))
@@ -478,16 +486,18 @@ class CanonicalAtomStore:
                 # Orphan provenance не должен наследоваться атомом,
                 # созданным позже с тем же stable_key.
                 raise ValueError(f"provenance без атома запрещён: {claim.stable_key}")
+            fingerprint = claim_value_fingerprint(claim.value_json)
             row = self.conn.execute(
                 "SELECT * FROM atom_claim_source WHERE stable_key = ? "
                 "AND source_kind = ? AND source_id = ? AND claim_type = ? "
-                "AND relation = ?",
+                "AND relation = ? AND value_fingerprint = ?",
                 (
                     claim.stable_key,
                     claim.source_kind,
                     claim.source_id,
                     claim.claim_type.value,
                     relation,
+                    fingerprint,
                 ),
             ).fetchone()
             if row is None:
@@ -502,7 +512,7 @@ class CanonicalAtomStore:
                         1 if claim.is_explicit else 0,
                         claim.created_at,
                         claim.created_at,
-                        claim_value_fingerprint(claim.value_json),
+                        fingerprint,
                     ),
                 )
                 return
@@ -517,19 +527,19 @@ class CanonicalAtomStore:
             self.conn.execute(
                 "UPDATE atom_claim_source SET "
                 "is_explicit = MAX(is_explicit, ?), claim_count = claim_count + 1, "
-                "first_claim_at = ?, last_claim_at = ?, value_fingerprint = ? "
+                "first_claim_at = ?, last_claim_at = ? "
                 "WHERE stable_key = ? AND source_kind = ? AND source_id = ? "
-                "AND claim_type = ? AND relation = ?",
+                "AND claim_type = ? AND relation = ? AND value_fingerprint = ?",
                 (
                     1 if claim.is_explicit else 0,
                     first,
                     last,
-                    claim_value_fingerprint(claim.value_json),
                     claim.stable_key,
                     claim.source_kind,
                     claim.source_id,
                     claim.claim_type.value,
                     relation,
+                    fingerprint,
                 ),
             )
 
@@ -537,8 +547,14 @@ class CanonicalAtomStore:
         if limit <= 0:
             raise ValueError("limit должен быть > 0")
         rows = self.conn.execute(
-            "SELECT * FROM atom_claim_source WHERE stable_key = ? "
-            "ORDER BY last_claim_at DESC, source_kind ASC, source_id ASC, relation ASC "
+            "SELECT stable_key, source_kind, source_id, claim_type, relation, "
+            "MAX(is_explicit) AS is_explicit, SUM(claim_count) AS claim_count, "
+            "MIN(first_claim_at) AS first_claim_at, MAX(last_claim_at) AS last_claim_at "
+            "FROM atom_claim_source "
+            "WHERE stable_key = ? "
+            "GROUP BY stable_key, source_kind, source_id, claim_type, relation "
+            "ORDER BY last_claim_at DESC, source_kind ASC, source_id ASC, "
+            "claim_type ASC, relation ASC "
             "LIMIT ?",
             (stable_key.strip(), limit),
         ).fetchall()
@@ -587,9 +603,14 @@ class CanonicalAtomStore:
             return result
         placeholders = ",".join("?" for _ in stable_keys)
         rows = self.conn.execute(
-            f"SELECT * FROM atom_claim_source WHERE stable_key IN ({placeholders}) "
+            "SELECT stable_key, source_kind, source_id, claim_type, relation, "
+            "MAX(is_explicit) AS is_explicit, SUM(claim_count) AS claim_count, "
+            "MIN(first_claim_at) AS first_claim_at, MAX(last_claim_at) AS last_claim_at "
+            "FROM atom_claim_source "
+            f"WHERE stable_key IN ({placeholders}) "
+            "GROUP BY stable_key, source_kind, source_id, claim_type, relation "
             "ORDER BY stable_key ASC, last_claim_at DESC, source_kind ASC, "
-            "source_id ASC, relation ASC",
+            "source_id ASC, claim_type ASC, relation ASC",
             tuple(stable_keys),
         ).fetchall()
         for row in rows:
@@ -611,7 +632,10 @@ class CanonicalAtomStore:
             return result
         placeholders = ",".join("?" for _ in stable_keys)
         rows = self.conn.execute(
-            "SELECT stable_key, COUNT(*) AS row_count, "
+            "SELECT stable_key, "
+            "COUNT(DISTINCT length(source_kind) || char(31) || source_kind "
+            "|| char(31) || source_id || char(31) || claim_type "
+            "|| char(31) || relation) AS row_count, "
             "COUNT(DISTINCT length(source_kind) || char(31) || source_kind "
             "|| char(31) || source_id) AS source_count "
             f"FROM atom_claim_source WHERE stable_key IN ({placeholders}) "

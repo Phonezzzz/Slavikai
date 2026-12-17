@@ -166,11 +166,10 @@ principal-scoping у хранилищ разные, а смысловая гра
    provenance); дубль в батче, retry после unknown и двойной confirm
    того же preview не растят support/confidence/revision/claim_count.
    Новый источник с тем же значением — настоящий support и считается;
-   другое значение того же источника считается. Граница: provenance
-   помнит последнее значение источника по relation, поэтому
-   чередование значений одного источника (long→medium→long) второй
-   long посчитает заново — полная идентичность потребовала бы
-   отдельного ledger. Legacy provenance без fingerprint: первый
+   другое значение того же источника считается. Slice 46 (2026-12-17):
+   value_fingerprint входит в PK provenance — чередование значений
+   одного источника (long→medium→long) идемпотентно, миграция схемы
+   сохраняет строки. Legacy provenance без fingerprint: первый
    повтор после апгрейда считается один раз.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —

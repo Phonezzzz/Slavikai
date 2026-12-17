@@ -302,7 +302,14 @@ def test_legacy_source_table_without_claim_type_in_pk_is_migrated(
             key=lambda row: row[5],
         )
     ]
-    assert pk == ["stable_key", "source_kind", "source_id", "claim_type", "relation"]
+    assert pk == [
+        "stable_key",
+        "source_kind",
+        "source_id",
+        "claim_type",
+        "relation",
+        "value_fingerprint",
+    ]
 
 
 def test_legacy_source_table_gains_value_fingerprint(tmp_path: Path) -> None:
@@ -313,7 +320,22 @@ def test_legacy_source_table_gains_value_fingerprint(tmp_path: Path) -> None:
     store.close()
     # Откатить схему к legacy: без value_fingerprint.
     conn = sqlite3.connect(db_path)
-    conn.execute("ALTER TABLE atom_claim_source DROP COLUMN value_fingerprint")
+    conn.execute("ALTER TABLE atom_claim_source RENAME TO legacy_source")
+    conn.execute(
+        "CREATE TABLE atom_claim_source ("
+        "stable_key TEXT NOT NULL, source_kind TEXT NOT NULL, "
+        "source_id TEXT NOT NULL, claim_type TEXT NOT NULL, "
+        "relation TEXT NOT NULL, is_explicit INTEGER NOT NULL, "
+        "claim_count INTEGER NOT NULL, first_claim_at TEXT NOT NULL, "
+        "last_claim_at TEXT NOT NULL, "
+        "PRIMARY KEY (stable_key, source_kind, source_id, claim_type, relation))"
+    )
+    conn.execute(
+        "INSERT INTO atom_claim_source SELECT stable_key, source_kind, source_id, "
+        "claim_type, relation, is_explicit, claim_count, first_claim_at, "
+        "last_claim_at FROM legacy_source"
+    )
+    conn.execute("DROP TABLE legacy_source")
     conn.commit()
     conn.close()
 
@@ -326,4 +348,30 @@ def test_legacy_source_table_gains_value_fingerprint(tmp_path: Path) -> None:
     agg.upsert_claim(_claim())
     atom = agg.upsert_claim(_claim())
     assert atom.support_count == 2
-    assert reopened.list_atom_sources("preference:response_length")[0].claim_count == 2
+    sources = reopened.list_atom_sources("preference:response_length")
+    assert sum(source.claim_count for source in sources) == 2
+
+
+def test_alternating_values_repeat_is_idempotent(tmp_path: Path) -> None:
+    """Slice 46: provenance помнит все значения источника, не последнее."""
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    aggregator = CanonicalAggregator(store)
+    for value in ("1", "2", "3", "2"):
+        atom = aggregator.upsert_claim(_claim(value=value))
+    # Повтор v=2 не вырос: contradict только от v=2 и v=3 по одному разу.
+    assert atom.support_count == 1
+    assert atom.contradict_count == 2
+    sources = store.list_atom_sources("preference:response_length", limit=50)
+    assert sum(source.claim_count for source in sources) == 3
+
+
+def test_many_values_one_source_presented_as_one_source(tmp_path: Path) -> None:
+    store = CanonicalAtomStore(str(tmp_path / "atoms.db"))
+    aggregator = CanonicalAggregator(store)
+    for i in range(25):
+        aggregator.upsert_claim(_claim(value=str(i)))
+    sources = store.sources_for_atoms(["preference:response_length"])["preference:response_length"]
+    assert len(sources) == 2  # support + contradict, не 25 значений
+    assert store.source_counts_for_atoms(["preference:response_length"]) == {
+        "preference:response_length": (1, 2)
+    }
