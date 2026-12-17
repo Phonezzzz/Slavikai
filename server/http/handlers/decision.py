@@ -92,6 +92,32 @@ from tools.workspace_tools import set_workspace_root as set_runtime_workspace_ro
 _log = logging.getLogger(__name__)
 
 
+def _decision_state_body(
+    workflow: dict[str, JSONValue],
+    normalized: dict[str, JSONValue] | None,
+    resolved_status: str,
+    resume_payload_response: dict[str, JSONValue] | None,
+) -> dict[str, JSONValue]:
+    return {
+        "ok": True,
+        "decision": normalized,
+        "status": resolved_status,
+        "resume_started": False,
+        "already_resolved": resolved_status in {"resolved", "rejected"},
+        "resume": resume_payload_response,
+        "mode": _normalize_mode_value(workflow.get("mode"), default="ask"),
+        "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
+        "active_task": _normalize_task_payload(workflow.get("active_task")),
+        "auto_state": _normalize_auto_state(workflow.get("auto_state")),
+        "run_stop": workflow.get("run_stop"),
+        "plan_cancel": workflow.get("plan_cancel"),
+        "active_generation": workflow.get("active_generation"),
+        "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
+        "generation_snapshot_epoch": workflow.get("generation_snapshot_epoch"),
+        "mode_transitions": _mode_transitions_payload(workflow),
+    }
+
+
 class _AgentCallGateway:
     """Bridges agent.call_tool() to the call(ToolRequest) interface for execute_local_commit."""
 
@@ -333,6 +359,60 @@ async def _complete_ui_decision(
                 details={"decision": current_decision},
             )
         if status_value in {"resolved", "rejected"}:
+            if status_value == "rejected" and choice == "reject":
+                retry_context_raw = current_decision.get("context")
+                retry_context = retry_context_raw if isinstance(retry_context_raw, dict) else {}
+                retry_source_raw = retry_context.get("source_endpoint")
+                retry_source = retry_source_raw if isinstance(retry_source_raw, str) else ""
+                retry_payload_raw = retry_context.get("resume_payload")
+                retry_payload = retry_payload_raw if isinstance(retry_payload_raw, dict) else {}
+                retry_run_raw = retry_payload.get("durable_run_id")
+                retry_run_id = (
+                    retry_run_raw.strip()
+                    if isinstance(retry_run_raw, str) and retry_run_raw.strip()
+                    else ""
+                )
+                if retry_run_id and retry_source in {"chat.tool_continue", "auto.run"}:
+                    retry_store = request.app.get("task_run_store")
+                    if retry_store is None:
+                        return error_response(
+                            status=409,
+                            message="Не удалось отозвать согласование.",
+                            error_type="server_error",
+                            code="approval_rejection_failed",
+                        )
+                    retry_scope = _agent_scope(request, session_id)
+                    try:
+                        await asyncio.to_thread(
+                            reject_stored_pause,
+                            retry_store,
+                            RunScope(retry_scope.principal_id, session_id),
+                            retry_run_id,
+                        )
+                    except Exception:  # noqa: BLE001 - no success with an active grant
+                        _log.warning(
+                            "stored pause rejection retry failed for %s",
+                            retry_run_id,
+                            exc_info=True,
+                        )
+                        return error_response(
+                            status=409,
+                            message="Не удалось отозвать согласование.",
+                            error_type="server_error",
+                            code="approval_rejection_failed",
+                        )
+                    normalized_retry = _normalize_ui_decision(
+                        current_decision, session_id=session_id
+                    )
+                    retry_workflow = await hub.get_session_workflow(session_id)
+                    return json_response(
+                        _decision_state_body(
+                            retry_workflow,
+                            normalized_retry if normalized_retry is not None else current_decision,
+                            "rejected",
+                            None,
+                        )
+                    )
             return error_response(
                 status=409,
                 message="Decision уже завершён и не может быть выполнен повторно.",
@@ -1808,24 +1888,12 @@ async def _complete_ui_decision(
                                 }
         workflow = await hub.get_session_workflow(session_id)
         return json_response(
-            {
-                "ok": True,
-                "decision": normalized,
-                "status": resolved_status,
-                "resume_started": False,
-                "already_resolved": resolved_status in {"resolved", "rejected"},
-                "resume": resume_payload_response,
-                "mode": _normalize_mode_value(workflow.get("mode"), default="ask"),
-                "active_plan": _normalize_plan_payload(workflow.get("active_plan")),
-                "active_task": _normalize_task_payload(workflow.get("active_task")),
-                "auto_state": _normalize_auto_state(workflow.get("auto_state")),
-                "run_stop": workflow.get("run_stop"),
-                "plan_cancel": workflow.get("plan_cancel"),
-                "active_generation": workflow.get("active_generation"),
-                "generation_snapshot_seq": workflow.get("generation_snapshot_seq"),
-                "generation_snapshot_epoch": workflow.get("generation_snapshot_epoch"),
-                "mode_transitions": _mode_transitions_payload(workflow),
-            }
+            _decision_state_body(
+                workflow,
+                normalized,
+                resolved_status,
+                resume_payload_response,
+            )
         )
 
     async def _resolve_user_auth_decision() -> dict[str, JSONValue]:

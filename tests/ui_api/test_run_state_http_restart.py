@@ -1234,6 +1234,7 @@ def test_the_decision_reject_fails_closed_when_a_store_write_fails(
         def _boom(*_args: object, **_kwargs: object) -> object:
             raise sqlite3.OperationalError("disk I/O error")
 
+        original = getattr(store, failure)
         monkeypatch.setattr(store, failure, _boom)
         rejected = await client.post(
             "/ui/api/decision/respond",
@@ -1255,5 +1256,33 @@ def test_the_decision_reject_fails_closed_when_a_store_write_fails(
             assert after.approvals and after.approvals[-1].decision == "rejected"
             after_grant = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
             assert after_grant is not None and after_grant.revoked_at is None
+
+        # A retry while the store still fails must keep answering an error.
+        still_failing = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "reject"},
+        )
+        still_failing_payload = await still_failing.json()
+        assert still_failing.status == 409, still_failing_payload
+        assert still_failing_payload["error"]["code"] == "approval_rejection_failed"
+
+        # After the write is healthy again, the same reject request must finish
+        # revoking the grant of the same decision and pause version.
+        monkeypatch.setattr(store, failure, original)
+        retried = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "reject"},
+        )
+        retried_payload = await retried.json()
+        assert retried.status == 200, retried_payload
+        assert retried_payload["ok"] is True
+        after_retry = store.run_state(scope, run_id)
+        assert after_retry.approvals and after_retry.approvals[-1].decision == "rejected"
+        final_grant = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+        assert final_grant is not None and final_grant.revoked_at is not None
+        assert final_grant.consumed_at is None
+        assert executed == []
 
     asyncio.run(run())
