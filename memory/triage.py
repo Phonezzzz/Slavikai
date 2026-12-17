@@ -170,7 +170,7 @@ def triage_apply(
     for suggestion in plan.suggestions:
         if suggestion.proposed_category == MemoryCategory.INBOX:
             continue
-        if suggestion.proposed_category in DANGEROUS_CATEGORIES and not allow_dangerous:
+        if suggestion.proposed_category in DANGEROUS_CATEGORIES and allow_dangerous is not True:
             blocked_dangerous.append(suggestion.item_id)
             continue
         item = store.get_item(suggestion.item_id)

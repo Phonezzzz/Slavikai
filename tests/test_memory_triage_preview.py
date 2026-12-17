@@ -115,6 +115,8 @@ def test_triage_dangerous_derived_from_category_not_client_flag(tmp_path: Path) 
     kept = store.get_item(item.id)
     assert kept is not None and kept.category is MemoryCategory.INBOX
 
+    truthy = triage_apply(store=store, plan=plan, allow_dangerous="false")  # type: ignore[arg-type]
+    assert truthy.blocked_dangerous == [item.id]
     allowed = triage_apply(store=store, plan=plan, allow_dangerous=True)
     assert allowed.applied == [item.id]
 
