@@ -45,9 +45,7 @@ from typing import Protocol, cast
 MAX_STOP_ID_LENGTH = 256
 MAX_STOP_TARGET_LENGTH = 64
 MAX_STOP_EVIDENCE_LENGTH = 512
-# Bounded capacity of the durable fence (requests + target records). The store
-# refuses a new request/target when the cap is reached; it never evicts an
-# existing risk record.
+# Лимит записей целей на один Run. Маркер STOP не расходует эту ёмкость.
 MAX_STOP_RECORDS = 256
 
 _TARGET_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
@@ -94,8 +92,17 @@ RUN_STOP_FENCE_SCOPE_MISSING = "run_stop_fence_scope_missing"
 
 STOP_REASON_NOT_REQUESTED = "not_requested"
 STOP_REASON_NO_TARGETS = "no_targets"
-STOP_REASON_UNCONFIRMED = "unconfirmed"
-STOP_REASON_SETTLED = "settled"
+
+
+class StopSettlement(StrEnum):
+    """Исход STOP для одной ожидаемой цели или всего Run."""
+
+    SETTLED = "settled"
+    UNCONFIRMED = "unconfirmed"
+
+
+STOP_REASON_UNCONFIRMED = StopSettlement.UNCONFIRMED.value
+STOP_REASON_SETTLED = StopSettlement.SETTLED.value
 
 
 def validate_stop_scope(principal_id: object, run_id: object) -> tuple[str, str]:
@@ -202,6 +209,36 @@ class StopTargetRecord:
         }
 
 
+def _target_outcomes(
+    expected_targets: tuple[str, ...], records: tuple[StopTargetRecord, ...]
+) -> dict[str, StopSettlement]:
+    # Отсутствие записи не создаёт доказательства и не исключает цель из результата.
+    outcomes = dict.fromkeys(expected_targets, StopSettlement.UNCONFIRMED)
+    seen: set[str] = set()
+    for record in records:
+        if record.target not in outcomes or record.target in seen:
+            raise RunStopCorruptError()
+        seen.add(record.target)
+        if record.state is StopTargetState.CONFIRMED:
+            outcomes[record.target] = StopSettlement.SETTLED
+    return outcomes
+
+
+def _stop_summary(
+    requested: bool, expected_targets: tuple[str, ...], records: tuple[StopTargetRecord, ...]
+) -> tuple[bool, bool, str]:
+    if not requested:
+        if expected_targets or records:
+            raise RunStopCorruptError()
+        return False, False, STOP_REASON_NOT_REQUESTED
+    outcomes = _target_outcomes(expected_targets, records)
+    if not outcomes:
+        return False, True, STOP_REASON_NO_TARGETS
+    if all(outcome is StopSettlement.SETTLED for outcome in outcomes.values()):
+        return True, False, STOP_REASON_SETTLED
+    return False, True, STOP_REASON_UNCONFIRMED
+
+
 @dataclass(frozen=True)
 class RunStopResult:
     """Typed settlement of a run STOP across all recorded targets."""
@@ -223,9 +260,7 @@ class RunStopResult:
         for flag in (self.requested, self.stopped, self.unconfirmed):
             if type(flag) is not bool:
                 raise RunStopCorruptError("run_stop_corrupt")
-        if self.stopped and self.unconfirmed:
-            raise RunStopCorruptError("run_stop_corrupt")
-        if not isinstance(self.expected_targets, tuple):
+        if not isinstance(self.expected_targets, tuple) or not isinstance(self.targets, tuple):
             raise RunStopCorruptError("run_stop_corrupt")
         try:
             validated_expected = tuple(
@@ -235,15 +270,33 @@ class RunStopResult:
             raise RunStopCorruptError("run_stop_corrupt") from exc
         if tuple(sorted(set(validated_expected))) != validated_expected:
             raise RunStopCorruptError("run_stop_corrupt")
-        for record in self.targets:
-            if not isinstance(record, StopTargetRecord):
-                raise RunStopCorruptError("run_stop_corrupt")
+        if not all(isinstance(record, StopTargetRecord) for record in self.targets):
+            raise RunStopCorruptError()
+        if (self.stopped, self.unconfirmed, self.reason_code) != _stop_summary(
+            self.requested, self.expected_targets, self.targets
+        ):
+            raise RunStopCorruptError()
+
+    @property
+    def outcome(self) -> StopSettlement | None:
+        """До запроса STOP факта settlement нет."""
+        if not self.requested:
+            return None
+        return StopSettlement.SETTLED if self.stopped else StopSettlement.UNCONFIRMED
+
+    @property
+    def target_outcomes(self) -> dict[str, StopSettlement]:
+        return _target_outcomes(self.expected_targets, self.targets)
 
     def to_payload(self) -> dict[str, object]:
         return {
             "principal_id": self.principal_id,
             "run_id": self.run_id,
             "requested": self.requested,
+            "outcome": self.outcome.value if self.outcome is not None else None,
+            "target_outcomes": {
+                target: outcome.value for target, outcome in self.target_outcomes.items()
+            },
             "stopped": self.stopped,
             "unconfirmed": self.unconfirmed,
             "reason_code": self.reason_code,
@@ -270,50 +323,14 @@ def build_run_stop_result(
     except RunStopError as exc:
         raise RunStopCorruptError("run_stop_corrupt") from exc
     ordered = tuple(sorted(records, key=lambda record: record.target))
-    if not requested:
-        return RunStopResult(
-            principal_id=principal_id,
-            run_id=run_id,
-            requested=False,
-            stopped=False,
-            unconfirmed=False,
-            reason_code=STOP_REASON_NOT_REQUESTED,
-            expected_targets=(),
-            targets=ordered,
-        )
-    if not validated_expected:
-        return RunStopResult(
-            principal_id=principal_id,
-            run_id=run_id,
-            requested=True,
-            stopped=False,
-            unconfirmed=True,
-            reason_code=STOP_REASON_NO_TARGETS,
-            expected_targets=(),
-            targets=ordered,
-        )
-    expected_set = set(validated_expected)
-    if any(record.target not in expected_set for record in ordered):
-        raise RunStopCorruptError("run_stop_corrupt")
-    confirmed = {record.target for record in ordered if record.state == StopTargetState.CONFIRMED}
-    if confirmed != expected_set:
-        return RunStopResult(
-            principal_id=principal_id,
-            run_id=run_id,
-            requested=True,
-            stopped=False,
-            unconfirmed=True,
-            reason_code=STOP_REASON_UNCONFIRMED,
-            expected_targets=validated_expected,
-            targets=ordered,
-        )
+    stopped, unconfirmed, reason_code = _stop_summary(requested, validated_expected, ordered)
     return RunStopResult(
         principal_id=principal_id,
         run_id=run_id,
-        requested=True,
-        stopped=True,
-        unconfirmed=False,
-        reason_code=STOP_REASON_SETTLED,
+        requested=requested,
+        stopped=stopped,
+        unconfirmed=unconfirmed,
+        reason_code=reason_code,
         expected_targets=validated_expected,
         targets=ordered,
     )
