@@ -96,8 +96,12 @@ def _codes_from_expr(expr: ast.expr, constants: dict[str, str]) -> set[str]:
 def _codes_from_call_args(call: ast.Call, constants: dict[str, str]) -> set[str]:
     """Code from a call's first positional arg or ``code=`` keyword."""
     codes: set[str] = set()
-    if call.args:
-        codes |= _codes_from_expr(call.args[0], constants)
+    args = call.args
+    if args and isinstance(args[0], ast.Name) and args[0].id == "self":
+        # Direct base call: FsError.__init__(self, "<code>", ...).
+        args = args[1:]
+    if args:
+        codes |= _codes_from_expr(args[0], constants)
     for keyword in call.keywords:
         if keyword.arg == "code":
             codes |= _codes_from_expr(keyword.value, constants)
@@ -167,7 +171,14 @@ def _hardcoded_code_classes(trees: dict[Path, ast.Module]) -> set[str]:
                         and sub.func.attr == "__init__"
                     ):
                         continue
-                    candidates = list(sub.args[:1]) + [
+                    start = (
+                        1
+                        if sub.args
+                        and isinstance(sub.args[0], ast.Name)
+                        and sub.args[0].id == "self"
+                        else 0
+                    )
+                    candidates = list(sub.args[start : start + 1]) + [
                         keyword.value for keyword in sub.keywords if keyword.arg == "code"
                     ]
                     if any(
@@ -191,14 +202,16 @@ def _hardcoded_code_classes(trees: dict[Path, ast.Module]) -> set[str]:
 def _scanned_raise_site_codes() -> set[str]:
     trees = {
         path: ast.parse(path.read_text(encoding="utf-8"))
-        for path in sorted(_HOST_BRIDGE.glob("*.py"))
+        for path in sorted(_HOST_BRIDGE.rglob("*.py"))
     }
     # Module-level string constants across the package (e.g.
     # EFFECT_BUILD_FAILED in effect.py, imported by its raise sites).
     constants: dict[str, str] = {}
     bare: dict[str, set[str]] = {}
     for path, tree in trees.items():
+        module = ".".join(path.relative_to(_HOST_BRIDGE).with_suffix("").parts)
         for name, value in _module_string_constants(tree).items():
+            constants[f"{module}.{name}"] = value
             constants[f"{path.stem}.{name}"] = value
             bare.setdefault(name, set()).add(value)
     for name, values in bare.items():
