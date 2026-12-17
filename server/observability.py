@@ -51,6 +51,10 @@ EVENT_CODES = frozenset(
         "auth.assertion_rejected",
         "auth.verification_failed",
         "diagnostics.probe_unknown",
+        "host_bridge.read_failed",
+        "host_bridge.read_malformed",
+        "host_bridge.stop_failed",
+        "browser_state.projection_failed",
         "server.effects_disabled",
         "server.env_loaded",
         "server.env_missing",
@@ -133,6 +137,15 @@ class StructuredLogFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def is_opaque_id(value: object) -> bool:
+    """True when ``value`` may travel as a run/session correlation id.
+
+    Dynamic ids that fail this shape are omitted from the record by
+    the caller instead of raising inside an error path.
+    """
+    return isinstance(value, str) and _OPAQUE_ID_PATTERN.match(value) is not None
+
+
 def log_event(
     logger: logging.Logger,
     level: int,
@@ -153,6 +166,17 @@ def log_event(
     unknown_fields = set(fields) - ALLOWED_FIELDS
     if unknown_fields:
         raise ValueError(f"log fields not in allowlist: {sorted(unknown_fields)}")
+    # Values are validated at the record too, not only in our
+    # formatter: with external logging configuration a plain
+    # formatter may print extra fields, so a path/email/free-text
+    # value must fail loudly at the call site instead of entering
+    # the record (same class as raw exc_info, DOT P2 2026-12-14).
+    # Callers with dynamic values sanitize them to a stable code
+    # first (e.g. ``stable_bridge_error_code``).
+    for name, value in fields.items():
+        pattern = _CODE_PATTERN if name in _CODE_FIELDS else _OPAQUE_ID_PATTERN
+        if not isinstance(value, str) or not pattern.match(value):
+            raise ValueError(f"log field {name!r} value is not a stable code: {value!r}")
     extra: dict[str, str] = {"event": event, **fields}
     if exc_info:
         # Sanitize at the record, not only in our formatter: with an

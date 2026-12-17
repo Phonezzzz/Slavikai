@@ -30,6 +30,7 @@ from core.browser_service import (
     SESSION_UNKNOWN,
     browser_state_snapshot,
 )
+from server.observability import log_event
 from shared.models import JSONValue
 
 logger = logging.getLogger("SlavikAI.HttpAPI")
@@ -69,7 +70,16 @@ class BrowserStateReader:
         try:
             snapshot = browser_state_snapshot(principal_id)
         except Exception:  # noqa: BLE001 - target state must fail closed, not 500
-            logger.warning("Browser state projection read failed", exc_info=True)
+            log_event(
+                logger,
+                logging.WARNING,
+                "browser_state.projection_failed",
+                "Browser state projection read failed",
+                component="browser_state",
+                state="unknown",
+                reason_code=REASON_UNREADABLE,
+                exc_info=True,
+            )
             return unknown_browser_state(profile_class=profile_class, reason=REASON_UNREADABLE)
         if snapshot.session == SESSION_UNKNOWN:
             return unknown_browser_state(profile_class=profile_class, reason=REASON_UNREADABLE)

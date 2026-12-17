@@ -57,9 +57,19 @@ from host_bridge.protocol import (
     CAPABILITY_DIAG_SERVICE_STATUS,
 )
 from server.bridge_client import BridgeClient
+from server.observability import log_event
 from shared.models import JSONValue
 
 logger = logging.getLogger("SlavikAI.HttpAPI")
+
+# Structured-log component per capability: capability names carry
+# dots and are not machine codes, so the log contract gets this
+# closed mapping instead of the raw capability string.
+_LOG_COMPONENTS = {
+    CAPABILITY_DIAG_SERVICE_STATUS: "host_diag_service",
+    CAPABILITY_DIAG_DISK: "host_diag_disk",
+    CAPABILITY_DIAG_HOST: "host_diag_host",
+}
 
 STATE_KNOWN = "known"
 STATE_UNKNOWN = "unknown"
@@ -71,8 +81,9 @@ REASON_UNKNOWN = "unknown_outcome"
 REASON_NOT_CONFIGURED = "bridge_not_configured"
 REASON_EFFECTS_DISABLED = "effects_disabled"
 
-# Machine-only transport error code: the exception text stays in the
-# server log, never in an API response (same rule as desktop_health).
+# Machine-only transport error code: the exception text (socket
+# path, daemon message) is neither published nor logged -- only
+# stable codes travel (E08 log contract, same rule as desktop_health).
 ERROR_TRANSPORT = "transport"
 
 # The only service/unit the daemon reports (host_bridge/diag.py). A
@@ -446,10 +457,26 @@ class HostDiagReader:
         except BridgeClientError as exc:
             # A read-only capability is never journaled, so an error
             # here says nothing about the daemon's state either way.
-            logger.warning("Host bridge %s failed: %s (%s)", capability, exc.code, exc)
+            log_event(
+                logger,
+                logging.WARNING,
+                "host_bridge.read_failed",
+                "Host bridge diagnostics read failed",
+                component=_LOG_COMPONENTS.get(capability, "host_diag"),
+                state="unknown",
+                reason_code=exc.code,
+            )
             return _unknown(builder, error=exc.code)
-        except OSError as exc:
-            logger.warning("Host bridge %s transport failure: %s", capability, exc)
+        except OSError:
+            log_event(
+                logger,
+                logging.WARNING,
+                "host_bridge.read_failed",
+                "Host bridge diagnostics transport failure",
+                component=_LOG_COMPONENTS.get(capability, "host_diag"),
+                state="unknown",
+                reason_code=ERROR_TRANSPORT,
+            )
             return _unknown(builder, error=ERROR_TRANSPORT)
         try:
             return interpret(call.result)
@@ -457,5 +484,14 @@ class HostDiagReader:
             # The interpreters validate every field, but an answer
             # shape nobody foresaw must unknown only its own section,
             # never fail the whole diagnostics request (Gemini #450).
-            logger.exception("Host bridge %s answer could not be interpreted", capability)
+            log_event(
+                logger,
+                logging.WARNING,
+                "host_bridge.read_malformed",
+                "Host bridge diagnostics answer could not be interpreted",
+                component=_LOG_COMPONENTS.get(capability, "host_diag"),
+                state="unknown",
+                reason_code=REASON_MALFORMED,
+                exc_info=True,
+            )
             return builder(state=STATE_UNKNOWN, reason=REASON_MALFORMED)

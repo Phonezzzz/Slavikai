@@ -543,7 +543,20 @@ Legacy free-text записи честно помечаются `event=legacy`, 
 email и абсолютных путей (страховочная граница для legacy, не гарантия).
 Formatter ставится при старте сервера в одной точке; внешняя конфигурация
 логирования не перебивается. Мигрированы auth-отказы, diagnostics probe,
-startup-факты workspace/UI/env. Legacy UI удалён пятым срезом ниже; shim остаётся открытым. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт unknown/probe_timeout, а не доказанную недоступность.
+startup-факты workspace/UI/env. Host read-поверхности
+(`host_diag`, `host_processes`, `desktop_health`, `browser_state`) и
+`run_stop` мигрированы тем же контрактом: статичные сообщения,
+allowlist-поля, `exc_type` вместо traceback, текст исключения (socket
+path, сообщение демона) не публикуется и не логируется. Код ошибки
+демона с провода валидируется на клиентской границе моста
+(`stable_bridge_error_code`): не bounded snake_case — `bridge_error`,
+поэтому diagnostics/target-state/run_stop payload, effect journal и
+лог несут только стабильный код, а не daemon-controlled текст.
+`log_event` валидирует значения полей на записи, не только имена:
+внешний plain formatter не получит путь/email/free-text через
+`extra=`. Остальные legacy call sites вне host read-поверхностей
+(app cleanup, ui_chat, agent_provider) по-прежнему `event=legacy`.
+Legacy UI удалён пятым срезом ниже; shim остаётся открытым. В тот же срез закрыт DOT P2 2026-12-14 по diagnostics probe: single-flight задача создаётся до executor (ожидающие не занимают потоки), qualification/check timeout даёт unknown/probe_timeout, а не доказанную недоступность.
 
 **Четвёртый срез.** Bounded metrics-контракт (`server/metrics.py`):
 in-process счётчики поверх тех же стабильных кодов, что health,

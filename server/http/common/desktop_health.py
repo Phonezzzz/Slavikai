@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from host_bridge.client import BridgeClientError
 from host_bridge.protocol import CAPABILITY_DESKTOP_STOP_STATE
 from server.bridge_client import BridgeClient
+from server.observability import log_event
 from shared.models import JSONValue
 
 logger = logging.getLogger("SlavikAI.HttpAPI")
@@ -51,8 +52,9 @@ REASON_UNKNOWN = "unknown_outcome"
 REASON_NOT_CONFIGURED = "bridge_not_configured"
 REASON_EFFECTS_DISABLED = "effects_disabled"
 
-# Machine-only transport error code: the exception text stays in the
-# server log, never in an API response (same rule as run_stop.py).
+# Machine-only transport error code: the exception text (socket
+# path, daemon message) is neither published nor logged -- only
+# stable codes travel (E08 log contract, same rule as run_stop.py).
 ERROR_TRANSPORT = "transport"
 
 
@@ -153,13 +155,38 @@ class DesktopHealthReader:
             # Unknown outcome unless the journal proved nothing ran.
             # A read-only capability is never journaled, so an error
             # here says nothing about the daemon's state either way.
-            logger.warning("Host bridge desktop stop state failed: %s (%s)", exc.code, exc)
+            log_event(
+                logger,
+                logging.WARNING,
+                "host_bridge.read_failed",
+                "Host bridge desktop stop state read failed",
+                component="desktop_health",
+                state="unknown",
+                reason_code=exc.code,
+            )
             return _unknown(REASON_UNKNOWN, error=exc.code)
-        except OSError as exc:
-            logger.warning("Host bridge desktop stop state transport failure: %s", exc)
+        except OSError:
+            log_event(
+                logger,
+                logging.WARNING,
+                "host_bridge.read_failed",
+                "Host bridge desktop stop state transport failure",
+                component="desktop_health",
+                state="unknown",
+                reason_code=ERROR_TRANSPORT,
+            )
             return _unknown(REASON_UNKNOWN, error=ERROR_TRANSPORT)
         try:
             return interpret_desktop_health(call.result)
         except Exception:  # noqa: BLE001 - diagnostics must fail closed, not 500
-            logger.exception("Host bridge desktop stop state answer could not be interpreted")
+            log_event(
+                logger,
+                logging.WARNING,
+                "host_bridge.read_malformed",
+                "Host bridge desktop stop state answer could not be interpreted",
+                component="desktop_health",
+                state="unknown",
+                reason_code=REASON_MALFORMED,
+                exc_info=True,
+            )
             return _unknown(REASON_MALFORMED)

@@ -36,6 +36,7 @@ from core.bridge_effect_recorder import OUTCOME_NO_EFFECT, OUTCOME_UNKNOWN
 from host_bridge.client import BridgeClientError
 from host_bridge.protocol import CAPABILITY_PROCESS_STOP
 from server.bridge_client import BridgeClient
+from server.observability import is_opaque_id, log_event
 from shared.models import JSONValue
 
 logger = logging.getLogger("SlavikAI.HttpAPI")
@@ -57,8 +58,9 @@ REASON_NOT_CONFIGURED = "bridge_not_configured"
 # whole Run.
 STOP_SCOPE = "host_bridge_processes"
 
-# Machine-only transport error code: the exception text stays in the
-# server log (review P2), never in an API response.
+# Machine-only transport error code: the exception text (socket
+# path, daemon message) is neither published nor logged -- only
+# stable codes travel (E08 log contract; review P2).
 ERROR_TRANSPORT = "transport"
 
 # Lost-answer codes from ``host_bridge.client``: the daemon may or may
@@ -193,6 +195,31 @@ def _failure_reason(exc: BridgeClientError) -> str:
     return REASON_UNKNOWN if exc.code in _UNKNOWN_OUTCOME_CODES else REASON_REFUSED
 
 
+def _log_stop_failed(run_id: str, *, message: str, reason_code: str) -> None:
+    """Structured STOP-failure record; run_id only when it is opaque."""
+    if is_opaque_id(run_id):
+        log_event(
+            logger,
+            logging.WARNING,
+            "host_bridge.stop_failed",
+            message,
+            component="run_stop",
+            state="unconfirmed",
+            reason_code=reason_code,
+            run_id=run_id,
+        )
+    else:
+        log_event(
+            logger,
+            logging.WARNING,
+            "host_bridge.stop_failed",
+            message,
+            component="run_stop",
+            state="unconfirmed",
+            reason_code=reason_code,
+        )
+
+
 class RunStopCaller:
     """Calls ``host.process.stop`` for one ``(principal, run)`` pair."""
 
@@ -211,13 +238,9 @@ class RunStopCaller:
                 params={"run_id": run_id},
             )
         except BridgeClientError as exc:
-            # Review P2: the machine code travels, the text stays here.
-            logger.warning(
-                "Host bridge STOP failed for run %s: %s (%s)",
-                run_id,
-                exc.code,
-                exc,
-            )
+            # Review P2 + E08: the machine code travels, the text
+            # goes nowhere -- not the response, not the log.
+            _log_stop_failed(run_id, message="Host bridge STOP failed", reason_code=exc.code)
             return RunStopOutcome(
                 run_id=run_id,
                 attempted=True,
@@ -226,10 +249,14 @@ class RunStopCaller:
                 reason=_failure_reason(exc),
                 error=exc.code,
             )
-        except OSError as exc:
+        except OSError:
             # The socket is missing or unreachable: nothing was sent,
             # and nothing is known about the tree — unconfirmed.
-            logger.warning("Host bridge STOP transport failure for run %s: %s", run_id, exc)
+            _log_stop_failed(
+                run_id,
+                message="Host bridge STOP transport failure",
+                reason_code=ERROR_TRANSPORT,
+            )
             return RunStopOutcome(
                 run_id=run_id,
                 attempted=True,

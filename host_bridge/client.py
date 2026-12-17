@@ -19,6 +19,7 @@ retrying.
 from __future__ import annotations
 
 import json
+import re
 import socket
 import uuid
 from pathlib import Path
@@ -57,12 +58,34 @@ _PRE_ID_ERROR_CODES: Final[frozenset[str]] = frozenset(
 )
 
 
+# The wire error code is daemon-controlled text. Consumers publish
+# it as a stable machine code (diagnostics/target-state/run_stop
+# payloads, effect journal, structured logs), so anything that is
+# not a bounded snake_case code -- a path, free text, a newline
+# injection, an overlong string -- collapses to ``bridge_error`` at
+# this boundary instead of travelling further (E08 stable codes).
+_ERROR_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+ERROR_BRIDGE_ERROR: Final[str] = "bridge_error"
+
+
+def stable_bridge_error_code(code: object) -> str:
+    """The code if it is a stable machine code, else ``bridge_error``."""
+    if isinstance(code, str) and _ERROR_CODE_PATTERN.match(code):
+        return code
+    return ERROR_BRIDGE_ERROR
+
+
 class BridgeClientError(Exception):
-    """Typed bridge failure; ``code`` is the wire error code."""
+    """Typed bridge failure; ``code`` is always a stable machine code.
+
+    The message stays free text for internal diagnostics and is
+    never published by the server surfaces; ``code`` is sanitized
+    here so no consumer can republish daemon-controlled text.
+    """
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
-        self.code = code
+        self.code = stable_bridge_error_code(code)
 
 
 def _validate_effect(result: dict[str, object], capability: str) -> None:
@@ -180,7 +203,7 @@ def call(
         code = error.get("code")
         message = error.get("message")
         raise BridgeClientError(
-            code if isinstance(code, str) else "bridge_error",
+            stable_bridge_error_code(code),
             message if isinstance(message, str) else "bridge returned an error",
         )
     raise BridgeClientError("malformed_response", "bridge response carries no result or error")
