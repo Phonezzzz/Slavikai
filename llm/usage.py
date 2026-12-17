@@ -104,7 +104,16 @@ def parse_reported_usage(raw: JSONValue, *, provider: str | None = None) -> LLMU
     if counts[2] < counts[0] + counts[1]:
         return None
     cache_read, cache_write, accounting = _cache_fields(raw)
-    if accounting == "subset_of_prompt" and cache_read is not None and cache_read > counts[0]:
+    hit = _valid_count(raw.get("prompt_cache_hit_tokens"))
+    miss = _valid_count(raw.get("prompt_cache_miss_tokens"))
+    if (
+        accounting == "subset_of_prompt"
+        and cache_read is not None
+        and (
+            cache_read > counts[0]
+            or (hit is not None and miss is not None and hit + miss != counts[0])
+        )
+    ):
         cache_read, cache_write, accounting = None, None, None
     if provider is not None:
         from llm.capabilities import cache_capability_for

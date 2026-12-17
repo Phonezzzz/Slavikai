@@ -195,6 +195,7 @@ principal-scoping у хранилищ разные, а смысловая гра
    Slice 57 (2026-12-17): usage total < prompt+completion — unknown;
    cache_read > prompt при subset — cache unknown.
    Slice 58 (2026-12-17): triage allow_dangerous только True.
+   Slice 59 (2026-12-17): hit+miss != prompt — cache unknown.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

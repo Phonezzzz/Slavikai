@@ -260,3 +260,16 @@ def test_inconsistent_core_and_cache_unknown() -> None:
         }
     )
     assert usage is not None and usage.cache_read_tokens is None
+
+
+def test_cache_unknown_when_hit_plus_miss_differs_from_prompt() -> None:
+    usage = parse_reported_usage(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "total_tokens": 105,
+            "prompt_cache_hit_tokens": 40,
+            "prompt_cache_miss_tokens": 200,
+        }
+    )
+    assert usage is not None and usage.cache_read_tokens is None
