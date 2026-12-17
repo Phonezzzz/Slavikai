@@ -198,6 +198,7 @@ principal-scoping у хранилищ разные, а смысловая гра
    Slice 59 (2026-12-17): hit+miss != prompt — cache unknown.
    Slice 60 (2026-12-17): companion limit положительный.
    Slice 61 (2026-12-17): пустой canonical filter — пустой результат.
+   Slice 62 (2026-12-17): sources padded keys нормализуются.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

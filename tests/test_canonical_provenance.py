@@ -382,3 +382,11 @@ def test_list_atoms_empty_filter_matches_nothing(tmp_path) -> None:
     CanonicalAggregator(store).upsert_claim(_claim())
     assert store.list_atoms(statuses=set()) == []
     assert store.list_atoms(stable_key_prefix=" ") == []
+
+
+def test_sources_for_atoms_padded_key(tmp_path) -> None:
+    store = CanonicalAtomStore(tmp_path / "c.db")
+    CanonicalAggregator(store).upsert_claim(_claim())
+    key = "preference:response_length"
+    assert store.sources_for_atoms([f" {key} "])[key]
+    assert store.source_counts_for_atoms([f" {key} "])[key][0] == 1

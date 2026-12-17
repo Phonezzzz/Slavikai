@@ -604,6 +604,7 @@ class CanonicalAtomStore:
         """
         if per_atom_limit <= 0:
             raise ValueError("per_atom_limit должен быть > 0")
+        stable_keys = [key.strip() for key in stable_keys]
         result: dict[str, list[AtomClaimSource]] = {key: [] for key in stable_keys}
         if not stable_keys:
             return result
@@ -633,6 +634,7 @@ class CanonicalAtomStore:
         provenance не называл размер обрезанного списка общим числом.
         Legacy-атомы без строк — ``(0, 0)``.
         """
+        stable_keys = [key.strip() for key in stable_keys]
         result: dict[str, tuple[int, int]] = {key: (0, 0) for key in stable_keys}
         if not stable_keys:
             return result
