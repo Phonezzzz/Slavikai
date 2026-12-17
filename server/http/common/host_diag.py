@@ -98,7 +98,9 @@ _ACTIVE_STATES = frozenset(
     }
 )
 _SUB_STATE_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
-_BRIDGE_VERSION_PATTERN = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$")
+# SemVer with build metadata (0.1.0-beta.1+sha.<hash>) legitimately
+# exceeds 32 chars; the bound only keeps free-form text out.
+_BRIDGE_VERSION_PATTERN = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]{0,127}$")
 
 Payload = dict[str, JSONValue]
 

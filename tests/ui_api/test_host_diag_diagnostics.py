@@ -189,6 +189,17 @@ def test_service_summary_is_allowlist_only() -> None:
         assert secret not in dumped
 
 
+def test_service_long_semver_bridge_version_is_known() -> None:
+    version = "0.1.0-beta.1+sha.a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+    payload = interpret_service_status(_service_result(daemon=_daemon(bridge=version)))
+    assert payload["state"] == STATE_KNOWN
+    assert payload["bridge_version"] == version
+    too_long = "0.1.0+" + "a" * 200
+    payload = interpret_service_status(_service_result(daemon=_daemon(bridge=too_long)))
+    assert payload["state"] == STATE_UNKNOWN
+    assert payload["reason"] == "malformed_result"
+
+
 def test_service_unit_null_is_a_known_degradation() -> None:
     payload = interpret_service_status(_service_result(unit=None, process_available=False))
     assert payload["state"] == STATE_KNOWN
