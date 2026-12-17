@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Final, Literal
@@ -60,11 +61,59 @@ class ModelConfig:
     context_limit_source: ContextLimitSource | None = None
 
     def __post_init__(self) -> None:
+        for name in ("provider", "model"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string")
+        for name in ("temperature", "top_p"):
+            value = getattr(self, name)
+            if value is None and name == "top_p":
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or abs(value) > 2**53 - 1
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"{name} must be a finite number")
+        for name in ("thinking_enabled", "web_search_enabled"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean")
+        for name in ("reasoning_summary", "reasoning_summary_wait", "diffusing"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be a boolean or None")
+        for name in ("base_url", "api_key", "system_prompt"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{name} must be a string or None")
+        if not isinstance(self.extra_headers, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in self.extra_headers.items()
+        ):
+            raise ValueError("extra_headers must be dict[str, str]")
+        for header_key, header_value in self.extra_headers.items():
+            try:
+                header_key.encode("utf-8")
+                header_value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError("extra_headers must be utf-8 encodable") from exc
+        object.__setattr__(self, "extra_headers", dict(self.extra_headers))
+        if self.mode not in ("default", "planner"):
+            raise ValueError("mode must be default or planner")
+        if self.reasoning_effort not in (None, "instant", "low", "medium", "high"):
+            raise ValueError("reasoning_effort is invalid")
+        for name in ("provider", "model", "base_url", "api_key", "system_prompt"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise ValueError(f"{name} must be utf-8 encodable") from exc
         for name in ("max_tokens", "context_limit_tokens", "input_budget_chars"):
             value = getattr(self, name)
             if value is None:
                 continue
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 2**53 - 1:
                 raise ValueError(f"{name} must be a positive int when configured")
         has_limit = self.context_limit_tokens is not None or self.input_budget_chars is not None
         if has_limit and self.context_limit_source not in (

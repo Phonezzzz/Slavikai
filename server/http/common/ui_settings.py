@@ -295,7 +295,11 @@ def _build_model_config(provider: str, model_id: str) -> ModelConfig:
 
 
 def _load_default_model(*, model_config_path: Path = MODEL_CONFIG_PATH) -> ModelConfig | None:
-    return load_model_configs(model_config_path)
+    try:
+        return load_model_configs(model_config_path)
+    except (ValueError, KeyError, TypeError, OSError):
+        # Malformed saved config is unavailable, not a 500 and not echoed.
+        return None
 
 
 def _save_default_model(

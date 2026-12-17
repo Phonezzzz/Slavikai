@@ -137,3 +137,30 @@ def test_loaded_web_flag_reaches_existing_adapter_without_changing_override_prec
         assert calls[0][0] == "https://api.x.ai/v1/chat/completions"
         assert "tools" not in calls[0][1]
     assert calls[1][0] == "https://api.x.ai/v1/chat/completions" and "tools" not in calls[1][1]
+
+
+def test_model_config_from_dict_rejects_coercion_and_unknown_keys() -> None:
+    import math
+
+    import pytest
+
+    base = {"provider": "deepseek", "model": "m"}
+    for bad in (
+        {**base, "thinking_enabled": "false"},
+        {**base, "temperature": True},
+        {**base, "temperature": math.nan},
+        {**base, "top_p": math.inf},
+        {**base, "context_limit_token": 100},
+        {**base, "temperature": 10**400},
+        {**base, "extra_headers": {"X": 1}},
+        {**base, "base_url": 123},
+        {**base, "mode": "bogus"},
+        {**base, "max_tokens": 10**400},
+    ):
+        with pytest.raises(ValueError):
+            model_config_from_dict(bad)
+
+
+def test_model_config_from_dict_rejects_non_object() -> None:
+    with pytest.raises(ValueError):
+        model_config_from_dict(["provider", "model"])  # type: ignore[arg-type]

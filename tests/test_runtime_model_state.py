@@ -129,3 +129,11 @@ def test_resolver_does_not_fall_back_on_persisted_model_load_failure() -> None:
     )
     with pytest.raises(ValueError, match="persisted model unavailable"):
         asyncio.run(resolver.resolve_main("session-1"))
+
+
+def test_startup_malformed_persisted_config_is_unavailable() -> None:
+    def bad():
+        raise ValueError("malformed")
+
+    store = build_runtime_model_state_from_persisted(load_model_configs_fn=bad)
+    assert store is not None

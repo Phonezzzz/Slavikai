@@ -105,7 +105,11 @@ def build_runtime_model_state_from_persisted(
 ) -> RuntimeModelStateStore:
     """Hydrate global runtime state once at app startup."""
 
-    return RuntimeModelStateStore(global_main=load_model_configs_fn())
+    try:
+        global_main = load_model_configs_fn()
+    except (ValueError, KeyError, TypeError, OSError):
+        global_main = None
+    return RuntimeModelStateStore(global_main=global_main)
 
 
 def _normalize_session_id(session_id: str | None) -> str | None:

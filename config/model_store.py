@@ -15,14 +15,42 @@ def model_config_to_dict(config: ModelConfig) -> dict[str, Any]:
     return {k: v for k, v in data.items() if v is not None}
 
 
+_KNOWN_KEYS = {
+    "provider",
+    "model",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "base_url",
+    "api_key",
+    "extra_headers",
+    "system_prompt",
+    "mode",
+    "thinking_enabled",
+    "reasoning_effort",
+    "reasoning_summary",
+    "reasoning_summary_wait",
+    "diffusing",
+    "web_search_enabled",
+    "context_limit_tokens",
+    "input_budget_chars",
+    "context_limit_source",
+}
+
+
 def model_config_from_dict(data: dict[str, Any]) -> ModelConfig:
+    if not isinstance(data, dict):
+        raise ValueError("model config must be an object")
+    unknown = set(data) - _KNOWN_KEYS
+    if unknown:
+        raise ValueError(f"unknown model config keys: {sorted(unknown)}")
     web_search_enabled = data.get("web_search_enabled", False)
     if not isinstance(web_search_enabled, bool):
         raise ValueError("web_search_enabled must be a boolean")
     return ModelConfig(
         provider=data["provider"],
         model=data["model"],
-        temperature=float(data.get("temperature", 0.7)),
+        temperature=data.get("temperature", 0.7),
         top_p=data.get("top_p"),
         max_tokens=data.get("max_tokens"),
         base_url=data.get("base_url"),
@@ -30,7 +58,7 @@ def model_config_from_dict(data: dict[str, Any]) -> ModelConfig:
         extra_headers=data.get("extra_headers", {}),
         system_prompt=data.get("system_prompt"),
         mode=data.get("mode", "default"),
-        thinking_enabled=bool(data.get("thinking_enabled", False)),
+        thinking_enabled=data.get("thinking_enabled", False),
         reasoning_effort=data.get("reasoning_effort"),
         reasoning_summary=data.get("reasoning_summary"),
         reasoning_summary_wait=data.get("reasoning_summary_wait"),
