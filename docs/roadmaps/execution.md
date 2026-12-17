@@ -195,7 +195,7 @@ restart по-прежнему вне T06 (решение §12 п.6); неизв�
 `host.process.stop` для процессов моста. E06 доставляет факт в UI и различает
 подтверждённую отмену плана и неизвестный исход. См. [границы STOP](../refinement/interaction-stop-ttl-seam.md).
 
-**Срез Execution (этот PR).** Семантика K-12 реализована в Execution:
+**Срез 1 (#393, #397).** Семантика K-12 в Execution:
 `TaskRunStore` v8 хранит durable STOP-запись по `(principal_id, run_id, target)`
 с состоянием `unconfirmed|confirmed`, bounded evidence, зафиксированным при STOP
 набором ожидаемых целей (`expected_targets`) и bounded per-run capacity на записи
@@ -219,6 +219,17 @@ STOP (включая `unconfirmed`) и сохраняется после settlem
 переполнение ёмкости оставляет admission закрытым и после рестарта. Покрытие:
 `tests/test_run_state_stop.py`.
 Claim — `runtime.execution.unified_stop_fence` (partial).
+
+**Срез 2 — типизированный итог STOP уровня Run.** `UnifiedStop.stop` и
+`UnifiedStop.status` возвращают один `RunStopResult`. Поле `target_outcomes`
+покрывает каждую ожидаемую цель, включая цели без записи. Только подтверждённая
+запись с доказательством даёт `settled`, иначе исход цели — `unconfirmed`.
+В `targets` остаются только реальные записи. Итог Run (`outcome`) — `settled`
+только для непустого зафиксированного списка, если подтверждены **все** цели.
+При неизвестном списке или неполном подтверждении — `unconfirmed`. До запроса
+STOP итог отсутствует (`null`, `not_requested`). Повтор и чтение после рестарта
+используют те же факты. Вычисление итога не записывает цели и не снимает запрет
+dispatch. Проверки — `tests/test_run_state_stop.py`.
 
 **Осталось target / wiring Interaction.** Серверный cancel и адаптеры целей
 (host bridge process/desktop, browser) ещё не вызывают `UnifiedStop.stop` с

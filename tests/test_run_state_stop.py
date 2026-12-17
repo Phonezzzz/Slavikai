@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -16,10 +17,12 @@ from core.run_state_stop import (
     RunStopError,
     RunStopForeignScopeError,
     RunStopResult,
+    StopSettlement,
     StopTargetRecord,
     StopTargetReport,
     StopTargetState,
     UnifiedStop,
+    build_run_stop_result,
     stop_fence_for,
 )
 from core.task_run_storage import TaskRunStore
@@ -293,6 +296,8 @@ def test_missing_evidence_and_no_targets_never_claim_stopped(tmp_path: Path) -> 
     assert no_evidence.expected_targets == ("desktop",)
     assert no_evidence.stopped is False
     assert no_evidence.unconfirmed is True
+    assert no_evidence.outcome is StopSettlement.UNCONFIRMED
+    assert no_evidence.target_outcomes["desktop"] is StopSettlement.UNCONFIRMED
     assert no_evidence.targets[0].state == StopTargetState.UNCONFIRMED
     assert no_evidence.targets[0].evidence == "confirmation_without_evidence"
     assert stop.dispatch_denied("alice", "opaque-run") is True
@@ -432,6 +437,84 @@ def test_foreign_principal_cannot_stop_confirm_or_read_another_run(tmp_path: Pat
     assert stop.status("alice", run.task_run_id) == settled
 
 
+def test_run_settlement_covers_the_census_without_inventing_records(tmp_path: Path) -> None:
+    path = tmp_path / "runs.db"
+    store = _store(path)
+    run_id = _admitted(store).task_run_id
+    stop = UnifiedStop(store)
+    before = stop.status("alice", run_id)
+    assert before.outcome is None
+    assert before.to_payload()["outcome"] is None
+    assert before.reason_code == "not_requested"
+    assert not before.stopped and not before.unconfirmed
+
+    proof = StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0")
+    unknown = stop.stop("alice", run_id, (proof,))
+    assert unknown.outcome is StopSettlement.UNCONFIRMED
+    assert unknown.target_outcomes == {}
+    assert unknown.to_payload()["outcome"] == "unconfirmed"
+    assert unknown.reason_code == "no_targets"
+    assert not unknown.stopped
+
+    census = ("process", "browser", "desktop")
+    reports = (proof, StopTargetReport("desktop", StopTargetState.UNCONFIRMED, "timeout"))
+    partial = stop.stop("alice", run_id, reports, expected_targets=census)
+    assert partial.outcome is StopSettlement.UNCONFIRMED
+    assert partial.target_outcomes["process"] is StopSettlement.SETTLED
+    assert partial.target_outcomes["browser"] is StopSettlement.UNCONFIRMED
+    assert partial.target_outcomes["desktop"] is StopSettlement.UNCONFIRMED
+    assert partial.to_payload()["target_outcomes"] == {
+        "browser": "unconfirmed",
+        "desktop": "unconfirmed",
+        "process": "settled",
+    }
+    assert partial.to_payload()["outcome"] == "unconfirmed"
+    assert not partial.stopped and partial.unconfirmed
+    assert [record.target for record in store.run_stop_records("alice", run_id)] == [
+        "desktop",
+        "process",
+    ]
+
+    restarted = UnifiedStop(_store(path))
+    assert restarted.stop("alice", run_id, reports, expected_targets=census) == partial
+    assert restarted.status("alice", run_id).to_payload() == partial.to_payload()
+    desktop = StopTargetReport("desktop", StopTargetState.CONFIRMED, "closed")
+    missing = restarted.stop("alice", run_id, (desktop,))
+    assert missing.outcome is StopSettlement.UNCONFIRMED
+    assert missing.target_outcomes["desktop"] is StopSettlement.SETTLED
+    assert not missing.stopped
+
+    browser = StopTargetReport("browser", StopTargetState.CONFIRMED, "closed")
+    settled = restarted.stop("alice", run_id, (browser,))
+    assert settled.outcome is StopSettlement.SETTLED
+    assert settled.stopped and not settled.unconfirmed
+    assert settled.to_payload()["outcome"] == "settled"
+    assert settled.to_payload()["target_outcomes"] == dict.fromkeys(census, "settled")
+    assert restarted.stop("alice", run_id, reports) == settled
+    assert restarted.dispatch_denied("alice", run_id)
+
+
+def test_run_settlement_rejects_contradictory_evidence(tmp_path: Path) -> None:
+    stop = UnifiedStop(_store(tmp_path / "runs.db"))
+    partial = stop.stop(
+        "alice",
+        "run-1",
+        (StopTargetReport("process", StopTargetState.CONFIRMED, "exit:0"),),
+        expected_targets=("process", "browser"),
+    )
+    with pytest.raises(RunStopCorruptError):
+        replace(partial, stopped=True, unconfirmed=False, reason_code="settled")
+    proof = partial.targets[0]
+    with pytest.raises(RunStopCorruptError):
+        build_run_stop_result(
+            "alice",
+            "run-1",
+            requested=True,
+            expected_targets=("process",),
+            records=(proof, replace(proof, state=StopTargetState.UNCONFIRMED)),
+        )
+
+
 def test_partial_target_records_are_not_settlement(tmp_path: Path) -> None:
     store = _store(tmp_path / "runs.db")
     stop = UnifiedStop(store)
@@ -509,6 +592,8 @@ def test_capacity_is_bounded_per_run_fail_closed_and_never_evicts_risk(
         )
     assert overflow.value.code == "run_stop_capacity_exceeded"
     after_overflow = stop.status("alice", "run-1")
+    assert after_overflow.outcome is StopSettlement.UNCONFIRMED
+    assert after_overflow.target_outcomes["desktop"] is StopSettlement.UNCONFIRMED
     assert after_overflow.requested is True
     assert after_overflow.stopped is False
     assert after_overflow.unconfirmed is True
