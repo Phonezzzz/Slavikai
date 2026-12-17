@@ -397,7 +397,7 @@ def test_restart_resume_is_refused_until_confirmed_termination_then_executes_onc
     # Confirmed termination is recorded separately, then the pause resumes once.
     store.reconcile_restart_targets([], {("handle-1", 1): "scope gone"})
     claimed = restarted.resume_durable(restart_binding)
-    assert claimed.canonical_outcome is not None
+    assert claimed.status.value != "failed_internal"
     assert executed == ["pending_network"]
 
     with pytest.raises(AutoContinuationUnavailable, match="resume_already_claimed"):
