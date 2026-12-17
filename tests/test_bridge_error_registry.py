@@ -154,9 +154,15 @@ def _scanned_raise_site_codes() -> set[str]:
                     codes |= _codes_from_call_args(node, constants)
             elif isinstance(node, ast.ClassDef) and node.name in error_classes:
                 # Subclass defaults: super().__init__("<code>", ...)
-                # or super().__init__(code="<code>", ...).
+                # or super().__init__(code="<code>", ...). Only
+                # __init__ calls: any other call inside the class
+                # (logging, helpers) is not a code declaration.
                 for sub in ast.walk(node):
-                    if isinstance(sub, ast.Call):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "__init__"
+                    ):
                         codes |= _codes_from_call_args(sub, constants)
             elif isinstance(node, ast.Assign):
                 # Local selection: code = "a" if cond else "b"
