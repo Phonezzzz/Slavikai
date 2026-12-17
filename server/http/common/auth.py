@@ -302,9 +302,10 @@ def _cross_site_refusal(request: web.Request, *, guard_reads: bool) -> web.Respo
     Mutations therefore require positive same-origin attestation --
     a same-origin ``Origin`` or ``Sec-Fetch-Site: same-origin`` --
     unless the request carries a Bearer ``Authorization`` header,
-    which a cross-site page cannot attach (see ``_has_bearer_header``).  Absence of ``Origin`` is not
-    treated as proof of a non-browser client: cookie/local-bypass
-    mutations without attestation are refused, and operator tooling
+    which a cross-site page cannot attach (see
+    ``_has_bearer_header``).  Absence of ``Origin`` is not treated as
+    proof of a non-browser client: cookie/local-bypass mutations
+    without attestation are refused, and operator tooling
     on the UI lane must send ``Origin`` like the browser does.
     Browser-attested foreign requests (``Sec-Fetch-Site``
     cross-site/same-site, or a foreign ``Origin``) are refused even
