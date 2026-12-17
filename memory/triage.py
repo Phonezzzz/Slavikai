@@ -6,7 +6,12 @@ from datetime import UTC, datetime
 from typing import Literal, Protocol
 
 from memory.categorized_memory_store import CategorizedFingerprintCollision, ListPage
-from shared.memory_category_models import DANGEROUS_CATEGORIES, MemoryCategory, MemoryItem
+from shared.memory_category_models import (
+    DANGEROUS_CATEGORIES,
+    MemoryCategory,
+    MemoryItem,
+    MemorySource,
+)
 from shared.models import JSONValue
 
 TriageConfidence = Literal["low", "medium", "high"]
@@ -179,6 +184,10 @@ def triage_apply(
         next_meta["triage_tx_id"] = resolved_tx_id
         next_meta["triage_plan_id"] = plan.plan_id
         next_meta["triage_applied_at"] = timestamp.isoformat()
+        # Исходный source входит в fingerprint: без сохранения undo
+        # не вернёт исходную идентичность staging-записи.
+        next_meta["triage_original_source"] = item.source
+        next_meta.pop("triage_undone_at", None)
         try:
             updated = store.update_item(
                 suggestion.item_id,
@@ -232,11 +241,15 @@ def triage_undo(
             continue
         next_meta = dict(meta)
         next_meta["triage_undone_at"] = timestamp.isoformat()
+        original_source = meta.get("triage_original_source")
+        restored_source: MemorySource = (
+            original_source if original_source in ("agent", "user", "triage") else "triage"
+        )
         try:
             updated = store.update_item(
                 item.id,
                 category=MemoryCategory.INBOX,
-                source="triage",
+                source=restored_source,
                 meta=next_meta,
                 triaged_from=None,
                 triaged_at=None,

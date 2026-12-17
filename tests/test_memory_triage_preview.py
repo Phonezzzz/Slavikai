@@ -141,8 +141,8 @@ def test_triage_undo_collision_is_named(tmp_path: Path) -> None:
     plan = _forged_plan(inbox.id, MemoryCategory.FACTS)
     applied = triage_apply(store=store, plan=plan, tx_id="tx-1")
     assert applied.applied == [inbox.id]
-    # В inbox появилась запись с тем же fingerprint (source=triage).
-    blocker = store.add_item(MemoryCategory.INBOX, "same text", "triage")
+    # В inbox появилась запись с тем же fingerprint (исходный source).
+    blocker = store.add_item(MemoryCategory.INBOX, "same text", "agent")
 
     result = triage_undo(store=store, tx_id="tx-1")
 
@@ -152,3 +152,30 @@ def test_triage_undo_collision_is_named(tmp_path: Path) -> None:
     assert store.get_item(blocker.id) == blocker
     kept = store.get_item(inbox.id)
     assert kept is not None and kept.category is MemoryCategory.FACTS
+
+
+def test_triage_undo_restores_original_source_and_fingerprint(tmp_path: Path) -> None:
+    """Slice 47: undo возвращает исходную идентичность записи."""
+    store = CategorizedMemoryStore(tmp_path / "mem.db")
+    inbox = store.add_item(MemoryCategory.INBOX, "fact text", "user")
+    plan = _forged_plan(inbox.id, MemoryCategory.FACTS)
+    triage_apply(store=store, plan=plan, tx_id="tx-2")
+    result = triage_undo(store=store, tx_id="tx-2")
+    assert result.restored == [inbox.id]
+    restored = store.get_item(inbox.id)
+    assert restored is not None
+    assert restored.source == "user"
+    assert restored.fingerprint == inbox.fingerprint
+    again = store.add_item(MemoryCategory.INBOX, "fact text", "user")
+    assert again.id == inbox.id
+
+
+def test_triage_reapply_after_undo_can_undo_again(tmp_path: Path) -> None:
+    store = CategorizedMemoryStore(tmp_path / "mem.db")
+    inbox = store.add_item(MemoryCategory.INBOX, "fact text", "user")
+    plan = _forged_plan(inbox.id, MemoryCategory.FACTS)
+    triage_apply(store=store, plan=plan, tx_id="tx-1")
+    triage_undo(store=store, tx_id="tx-1")
+    triage_apply(store=store, plan=plan, tx_id="tx-2")
+    result = triage_undo(store=store, tx_id="tx-2")
+    assert result.restored == [inbox.id]
