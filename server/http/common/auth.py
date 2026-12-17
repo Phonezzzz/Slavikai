@@ -250,17 +250,27 @@ def _is_same_origin(origin_raw: str, host: str) -> bool:
     a matching value; anything that is not exactly
     ``scheme://authority`` for the request ``Host`` (opaque ``null``,
     paths, userinfo, comma-joined duplicates, other schemes) fails.
+    Authority alone is not an origin, so the scheme is checked too:
+    ``https`` for any authority (a plaintext page cannot forge an
+    https origin, and the public deployment is https at the edge
+    while the app itself may see http behind the proxy), ``http``
+    only for loopback authorities (the documented local deployment).
+    A plaintext origin on a public authority is a different origin
+    from the https service and is refused, matching the stricter
+    chatgpt-plan origin check; plaintext LAN-hostname UI access is
+    not a documented deployment and its mutations are refused.
     """
     try:
         origin = URL(origin_raw)
     except ValueError:
         return False
-    return (
-        origin.scheme in {"http", "https"}
-        and origin.raw_authority is not None
-        and origin.raw_authority.casefold() == host.casefold()
-        and str(origin.origin()) == origin_raw
-    )
+    if origin.raw_authority is None or origin.raw_authority.casefold() != host.casefold():
+        return False
+    if str(origin.origin()) != origin_raw:
+        return False
+    if origin.scheme == "https":
+        return True
+    return origin.scheme == "http" and origin.host in {"127.0.0.1", "localhost", "::1"}
 
 
 def _has_bearer_header(request: web.Request) -> bool:

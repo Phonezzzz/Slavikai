@@ -442,7 +442,11 @@ Cross-site request forgery класс ambient-auth закрыт в одной т
 публичных login/logout: мутации `/ui/api/*`, `/v1/*` и `/slavik/*`
 требуют положительной same-origin аттест��ции (`Origin` точной
 сериализации `scheme://authority` == `Host` — opaque `null`, path,
-userinfo и comma-дубли не проходят — или `Sec-Fetch-Site: same-origin`),
+userinfo и comma-дубли не проходят; схема тоже проверяется: `https`
+для любого authority, `http` только loopback, plaintext-origin на
+публичном authority — другой origin и отказ, как в chatgpt-plan
+проверке; plaintext LAN-hostname UI не документированный deployment и
+его мутации отклоняются — или `Sec-Fetch-Site: same-origin`),
 `Sec-Fetch-Site: cross-site|same-site` и чужой `Origin` отклоняются
 typed `403 invalid_origin` до handler-а, чтения `/ui/api/*` (включая
 effectful GET) — тот же отказ по чужой аттест��ции; раньше проверка

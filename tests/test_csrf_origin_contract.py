@@ -146,10 +146,27 @@ def test_cross_site_mutations_are_refused_before_the_handler() -> None:
                 headers={"Sec-Fetch-Site": "same-origin"},
             )
             assert created_meta.status == 200
+            # Authority alone is not an origin: a plaintext origin on
+            # a public authority is refused even when Host matches,
+            # while the https origin of the same authority passes.
+            downgrade = await client.post(
+                "/ui/api/folders",
+                json={"name": "downgrade-folder"},
+                headers={"Origin": "http://example.test", "Host": "example.test"},
+            )
+            assert downgrade.status == 403
+            https_origin = await client.post(
+                "/ui/api/folders",
+                json={"name": "https-folder"},
+                headers={"Origin": "https://example.test", "Host": "example.test"},
+            )
+            assert https_origin.status == 200
+
             folders = await (await client.get("/ui/api/folders")).json()
             assert {folder["name"] for folder in folders["folders"]} == {
                 "ui-folder",
                 "meta-folder",
+                "https-folder",
             }
         finally:
             await client.close()
