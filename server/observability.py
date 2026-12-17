@@ -47,7 +47,7 @@ import logging
 import re
 import sys
 from datetime import UTC, datetime
-from typing import IO
+from typing import IO, TypedDict
 
 EVENT_CODES = frozenset(
     {
@@ -181,7 +181,14 @@ def is_opaque_id(value: object) -> bool:
     return isinstance(value, str) and _OPAQUE_ID_PATTERN.match(value) is not None
 
 
-def correlation_fields(*, session_id: object = None, run_id: object = None) -> dict[str, str]:
+class CorrelationFields(TypedDict, total=False):
+    """The only keys ``correlation_fields`` may produce."""
+
+    session_id: str
+    run_id: str
+
+
+def correlation_fields(*, session_id: object = None, run_id: object = None) -> CorrelationFields:
     """Allowlisted correlation fields for dynamic ids, or nothing.
 
     Session/run ids arrive from payloads and stored state, so they are
@@ -189,11 +196,11 @@ def correlation_fields(*, session_id: object = None, run_id: object = None) -> d
     dropped here instead of raising inside an error path or entering
     the record. Spread into ``log_event(..., **correlation_fields(...))``.
     """
-    fields: dict[str, str] = {}
-    if is_opaque_id(session_id):
-        fields["session_id"] = session_id  # type: ignore[assignment]
-    if is_opaque_id(run_id):
-        fields["run_id"] = run_id  # type: ignore[assignment]
+    fields = CorrelationFields()
+    if isinstance(session_id, str) and is_opaque_id(session_id):
+        fields["session_id"] = session_id
+    if isinstance(run_id, str) and is_opaque_id(run_id):
+        fields["run_id"] = run_id
     return fields
 
 

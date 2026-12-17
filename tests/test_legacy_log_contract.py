@@ -49,33 +49,100 @@ def _assert_secret_absent(records) -> None:
         assert "SECRET-VALUE-9f27" not in repr(vars(record))
 
 
-def test_no_direct_logger_calls_under_server() -> None:
+_LOGGER_NAMES = {"logger", "_log", "log", "logging"}
+
+
+def _is_logger_name(name: str) -> bool:
+    return name in _LOGGER_NAMES or name.endswith("_logger")
+
+
+def _is_log_receiver(node: ast.expr) -> bool:
+    """True for logger-shaped receivers only (not catalog/dialog/...)."""
+    if isinstance(node, ast.Name):
+        return _is_logger_name(node.id)
+    if isinstance(node, ast.Attribute):
+        return _is_logger_name(node.attr)
+    if isinstance(node, ast.Subscript):
+        # request.app["http_api_logger"]
+        return (
+            isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+            and _is_logger_name(node.slice.value)
+        )
+    if isinstance(node, ast.Call):
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        return name == "getLogger"
+    return False
+
+
+def _direct_log_violations(tree: ast.Module) -> list[int]:
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr in _LOG_METHODS and _is_log_receiver(node.func.value):
+            lines.append(node.lineno)
+    return lines
+
+
+def _extra_violations(tree: ast.Module) -> list[int]:
+    """Raw ``extra=`` only on log calls; other APIs may take ``extra``."""
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if not any(kw.arg == "extra" for kw in node.keywords):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and _is_log_receiver(func.value):
+            lines.append(node.lineno)
+        elif isinstance(func, ast.Name) and func.id == "log_event":
+            lines.append(node.lineno)
+    return lines
+
+
+def _is_sys_stderr(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "stderr"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "sys"
+    )
+
+
+def _print_stderr_violations(tree: ast.Module) -> list[int]:
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id == "print":
+            lines.append(node.lineno)
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"write", "writelines"}
+            and _is_sys_stderr(node.func.value)
+        ):
+            lines.append(node.lineno)
+    return lines
+
+
+def _guard_violations(check) -> list[str]:
     violations: list[str] = []
     for path in _server_sources():
         if path == SERVER_ROOT / "observability.py":
             continue  # the contract implementation itself emits the record
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                continue
-            if node.func.attr not in _LOG_METHODS:
-                continue
-            receiver = ast.unparse(node.func.value).lower()
-            if "log" in receiver:
-                violations.append(f"{path.relative_to(SERVER_ROOT)}:{node.lineno}")
-    assert violations == []
+        violations.extend(f"{path.relative_to(SERVER_ROOT)}:{line}" for line in check(tree))
+    return violations
+
+
+def test_no_direct_logger_calls_under_server() -> None:
+    assert _guard_violations(_direct_log_violations) == []
 
 
 def test_no_raw_extra_payloads_under_server() -> None:
-    violations: list[str] = []
-    for path in _server_sources():
-        if path == SERVER_ROOT / "observability.py":
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and any(kw.arg == "extra" for kw in node.keywords):
-                violations.append(f"{path.relative_to(SERVER_ROOT)}:{node.lineno}")
-    assert violations == []
+    assert _guard_violations(_extra_violations) == []
 
 
 def test_log_event_call_sites_are_static_and_registered() -> None:
@@ -108,19 +175,33 @@ def test_log_event_call_sites_are_static_and_registered() -> None:
 
 
 def test_no_print_or_stderr_writes_under_server() -> None:
-    violations: list[str] = []
-    for path in _server_sources():
-        if path == SERVER_ROOT / "observability.py":
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id == "print":
-                violations.append(f"{path.relative_to(SERVER_ROOT)}:{node.lineno}")
-            if isinstance(node.func, ast.Attribute) and "stderr" in ast.unparse(node.func):
-                violations.append(f"{path.relative_to(SERVER_ROOT)}:{node.lineno}")
-    assert violations == []
+    assert _guard_violations(_print_stderr_violations) == []
+
+
+@pytest.mark.parametrize(
+    "source,check,expected",
+    [
+        # Logger-shaped receivers are caught in every spelling used here.
+        ("logger.warning('x')", _direct_log_violations, [1]),
+        ("_log.exception('x')", _direct_log_violations, [1]),
+        ("api.logger.info('x')", _direct_log_violations, [1]),
+        ("request.app['http_api_logger'].exception('x')", _direct_log_violations, [1]),
+        ("logging.getLogger(__name__).error('x')", _direct_log_violations, [1]),
+        # Names merely containing "log" are not loggers.
+        ("catalog.info('x')", _direct_log_violations, []),
+        ("dialog.error('x')", _direct_log_violations, []),
+        ("login_service.warning('x')", _direct_log_violations, []),
+        # extra= is banned on log calls, not on unrelated APIs.
+        ("logger.info('x', extra={'a': 1})", _extra_violations, [1]),
+        ("client.post(url, extra={'a': 1})", _extra_violations, []),
+        # Writing to sys.stderr is banned; reading a child's stderr is not.
+        ("sys.stderr.write('x')", _print_stderr_violations, [1]),
+        ("process.stderr.read()", _print_stderr_violations, []),
+        ("process.stderr.readline()", _print_stderr_violations, []),
+    ],
+)
+def test_guard_precision(source, check, expected) -> None:
+    assert check(ast.parse(source)) == expected
 
 
 def test_log_event_exc_instance_contributes_type_only(caplog) -> None:

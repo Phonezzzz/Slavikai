@@ -153,7 +153,9 @@ async def _iterate_stream_in_thread(
                         continue
                     except Exception:  # noqa: BLE001
                         break
-                worker_error = None if worker.cancelled() else worker.exception()
+                worker_error = (
+                    worker.exception() if worker.done() and not worker.cancelled() else None
+                )
                 if worker_error is not None:
                     log_event(
                         logger,
