@@ -244,3 +244,19 @@ def test_invalid_cache_miss_makes_cache_unknown() -> None:
     assert usage is not None
     assert usage.cache_read_tokens is None
     assert usage.cache_accounting is None
+
+
+def test_inconsistent_core_and_cache_unknown() -> None:
+    assert (
+        parse_reported_usage({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 12})
+        is None
+    )
+    usage = parse_reported_usage(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "prompt_tokens_details": {"cached_tokens": 11},
+        }
+    )
+    assert usage is not None and usage.cache_read_tokens is None

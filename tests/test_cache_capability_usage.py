@@ -123,9 +123,11 @@ def test_explicit_zero_cache_is_reported_not_unknown():
     assert fresh_prompt_tokens(usage) == 100
 
 
-def test_fresh_clamps_when_cache_read_exceeds_prompt():
+def test_cache_unknown_when_cache_read_exceeds_prompt():
     usage = parse_reported_usage({**CORE, "prompt_cache_hit_tokens": 150})
-    assert fresh_prompt_tokens(usage) == 0
+    assert usage is not None
+    assert usage.cache_read_tokens is None
+    assert fresh_prompt_tokens(usage) is None
 
 
 def test_core_still_all_or_nothing_with_cache_present():
