@@ -733,6 +733,28 @@ call; отказы считаются bounded метрикой по классу
 `deployment.health_readiness` v11 остаётся partial: судьба shim (TD)
 и внешний остаток полного восстановления.
 
+
+**Residual шестого среза (placeholder credentials).** Шестой срез отвергал
+documentation placeholder-ы Cloudflare (team domain/AUD/owner email), но
+`SLAVIK_API_TOKEN=replace-with-...` из README/DEPLOYMENT boot принимал:
+в отличие от Cloudflare placeholder-ов, скопированный токен не ломает
+login, а стартует здоровый сервер с публично известным Bearer-credential
+automation lane; `SLAVIK_ADMIN_TOKEN` не проверялся вовсе. Теперь
+`ensure_http_auth_boot_config` отвергает placeholder-маркеры
+(`replace-`/`placeholder`/`change-me`/`your-...-token` и т.п., без учёта
+регистра и разделителей) в обоих inbound токенах до bind и во всех
+режимах, включая local bypass (bypass credential не нужен, но
+placeholder в окружении остаётся известным credential для
+automation/admin lanes); значение токена в отказ не эхоится. Это
+marker-проверка, не судья энтропии: слабый не-placeholder токен —
+выбор оператора. Guard-тест парсит README/DEPLOYMENT/.env.example и
+требует отказа для каждого документированного значения, поэтому
+переформулированный placeholder без известного маркера ловится тестом,
+а не молча проходит. Provider API keys — outbound credential, их
+placeholder даёт upstream 401, а не известный inbound доступ, и в этот
+контракт не входит. Claim `deployment.health_readiness` v17 остаётся
+partial: судьба shim (TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

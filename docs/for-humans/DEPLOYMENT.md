@@ -89,7 +89,10 @@ team JWKS, включая signature, `iss`, `aud`, `exp`, `nbf` и email. `/v1/*
   код не терминирует TLS и не знает, виден ли его порт снаружи.
 - При старте сервер не пробует JWKS team domain (нет сетевой зависимости
   boot): опечатка в AUD/team domain ловится отказом на placeholder-значениях
-  и ручной проверкой входа через Access, а не стартом. `/healthz` готовность
+  и ручной проверкой входа через Access, а не стартом. Placeholder-значения
+  `SLAVIK_API_TOKEN`/`SLAVIK_ADMIN_TOKEN` из документации boot также
+  отвергает: скопированный placeholder — публично известный Bearer-токен,
+  а не рабочий credential. `/healthz` готовность
   auth не заявляет — зелёный healthz не означает, что browser login работает.
 
 ## 3) HTTP-конфиг (опционально)

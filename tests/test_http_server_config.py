@@ -340,3 +340,90 @@ def test_cloudflare_boot_refuses_dressed_up_placeholder_issuer(issuer: str) -> N
 def test_http_server_config_rejects_whitespace_host(host: str) -> None:
     with pytest.raises(ValueError, match="host"):
         HttpServerConfig(host=host)
+
+
+@pytest.mark.parametrize(
+    "placeholder",
+    [
+        "replace-with-a-long-random-token",
+        "REPLACE_WITH_YOUR_TOKEN",
+        "your-token-here",
+        "change-me-before-use",
+        "placeholder-token",
+        "example-token-value",
+    ],
+)
+def test_boot_refuses_placeholder_api_token(
+    placeholder: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SLAVIK_ADMIN_TOKEN", raising=False)
+    with pytest.raises(RuntimeError, match="SLAVIK_API_TOKEN still holds") as excinfo:
+        ensure_http_auth_boot_config(_cloudflare_config(api_token=placeholder), host="127.0.0.1")
+    # The refusal names the variable, never echoes the credential.
+    assert placeholder not in str(excinfo.value)
+
+
+def test_boot_refuses_placeholder_admin_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", "replace-with-a-long-random-token")
+    with pytest.raises(RuntimeError, match="SLAVIK_ADMIN_TOKEN still holds"):
+        ensure_http_auth_boot_config(_cloudflare_config(), host="127.0.0.1")
+
+
+def test_local_bypass_still_refuses_placeholder_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The bypass grants owner identity without a credential, but a
+    # placeholder Bearer/admin token left in the environment is still a
+    # publicly known credential for the automation/admin lanes.
+    monkeypatch.delenv("SLAVIK_ADMIN_TOKEN", raising=False)
+    config = HttpAuthConfig(
+        api_token="replace-with-a-long-random-token",
+        allow_unauth_local=True,
+        browser_auth_mode="cloudflare",
+    )
+    with pytest.raises(RuntimeError, match="SLAVIK_API_TOKEN still holds"):
+        ensure_http_auth_boot_config(config, host="127.0.0.1")
+
+    monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", "change-me-before-use")
+    with pytest.raises(RuntimeError, match="SLAVIK_ADMIN_TOKEN still holds"):
+        ensure_http_auth_boot_config(_bypass_config(), host="127.0.0.1")
+
+
+def test_boot_accepts_non_placeholder_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", "admin-secret-value")
+    config = _cloudflare_config(api_token="automation-token")
+    assert ensure_http_auth_boot_config(config, host="127.0.0.1") == config
+
+
+def test_documented_token_placeholders_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every SLAVIK_*_TOKEN value printed in the operator docs is a
+    placeholder by construction; boot must refuse each verbatim copy.
+    Parsing the docs keeps the guard honest when a placeholder is
+    reworded: a new wording without a known marker fails here."""
+    import re
+
+    monkeypatch.delenv("SLAVIK_ADMIN_TOKEN", raising=False)
+    repo_root = Path(__file__).resolve().parents[1]
+    documented: list[tuple[str, str]] = []
+    for relative in ("README.md", "docs/for-humans/DEPLOYMENT.md", ".env.example"):
+        text = (repo_root / relative).read_text(encoding="utf-8")
+        for name, value in re.findall(r"SLAVIK_(API|ADMIN)_TOKEN=([^\s`]+)", text):
+            cleaned = value.strip("\"'")
+            if cleaned:
+                documented.append((name, cleaned))
+    assert len(documented) >= 2, "docs no longer print token placeholders"
+    for name, value in documented:
+        if name == "API":
+            with pytest.raises(RuntimeError, match="SLAVIK_API_TOKEN still holds"):
+                ensure_http_auth_boot_config(_cloudflare_config(api_token=value), host="127.0.0.1")
+        else:
+            monkeypatch.setenv("SLAVIK_ADMIN_TOKEN", value)
+            with pytest.raises(RuntimeError, match="SLAVIK_ADMIN_TOKEN still holds"):
+                ensure_http_auth_boot_config(_cloudflare_config(), host="127.0.0.1")
+            monkeypatch.delenv("SLAVIK_ADMIN_TOKEN", raising=False)

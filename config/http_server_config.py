@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,21 @@ EFFECTS_DISABLED_ENV = "SLAVIK_EFFECTS_DISABLED"
 _PLACEHOLDER_ISSUER_HOSTS = frozenset({"your-team.cloudflareaccess.com"})
 _PLACEHOLDER_AUDS = frozenset({"your-access-application-aud"})
 _PLACEHOLDER_OWNER_EMAILS = frozenset({"owner@example.com"})
+
+# The same docs print placeholder Bearer credentials
+# (``SLAVIK_API_TOKEN=replace-with-...``). Unlike the Cloudflare
+# placeholders above, a copied token placeholder does not break login:
+# it boots a healthy server whose automation/admin credential is
+# publicly known. Boot therefore refuses token values carrying a
+# documentation placeholder marker. This is a marker check, not an
+# entropy judge: a weak but non-placeholder token is the operator's
+# choice and is not second-guessed here. The guard test
+# ``test_documented_token_placeholders_are_refused`` parses the docs
+# and fails if a reworded placeholder carries no known marker.
+_PLACEHOLDER_TOKEN_PATTERN = re.compile(
+    r"replace[-_ ]|placeholder|change[-_ ]me|your[-_][a-z0-9_-]*token"
+    r"|example[-_ ]token|insert[-_ ]token"
+)
 
 
 @dataclass(frozen=True)
@@ -193,6 +209,39 @@ def _is_placeholder_issuer(issuer: str) -> bool:
     return hostname is not None and hostname.rstrip(".").casefold() in _PLACEHOLDER_ISSUER_HOSTS
 
 
+def _is_placeholder_token(value: str) -> bool:
+    """True for a documentation placeholder credential, any dressing.
+
+    Case and separator dressing do not disguise the marker
+    (``REPLACE_WITH_...`` is the same copied placeholder). The value
+    itself is never echoed into the refusal message.
+    """
+    return _PLACEHOLDER_TOKEN_PATTERN.search(value.strip().casefold()) is not None
+
+
+def _refuse_placeholder_tokens(resolved: HttpAuthConfig) -> None:
+    """Refuse publicly known placeholder Bearer credentials at boot.
+
+    Covers both inbound token lanes: ``SLAVIK_API_TOKEN`` (resolved
+    into the config) and ``SLAVIK_ADMIN_TOKEN`` (read from the
+    environment by the auth layer at request time, so boot validates
+    the same environment value). Runs in every mode, including the
+    local bypass: the bypass needs no credential, but a placeholder
+    token left in the environment is still a known credential for the
+    automation/admin lanes.
+    """
+    if _is_placeholder_token(resolved.api_token):
+        raise RuntimeError(
+            "SLAVIK_API_TOKEN still holds the documentation placeholder; set a real random token."
+        )
+    admin_token = os.getenv("SLAVIK_ADMIN_TOKEN", "")
+    if _is_placeholder_token(admin_token):
+        raise RuntimeError(
+            "SLAVIK_ADMIN_TOKEN still holds the documentation placeholder; "
+            "set a real random token or unset it."
+        )
+
+
 def ensure_http_auth_boot_config(
     auth_config: HttpAuthConfig | None = None,
     *,
@@ -207,6 +256,7 @@ def ensure_http_auth_boot_config(
     as an explicit operator opt-in (TLS proxy/tunnel in front).
     """
     resolved = auth_config or resolve_http_auth_config()
+    _refuse_placeholder_tokens(resolved)
     if resolved.allow_unauth_local:
         if not is_loopback_host(host):
             raise RuntimeError(
