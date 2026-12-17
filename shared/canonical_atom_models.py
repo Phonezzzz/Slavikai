@@ -36,8 +36,8 @@ class Claim:
     created_at: str
 
     def __post_init__(self) -> None:
-        if not self.stable_key.strip():
-            raise ValueError("Claim.stable_key должен быть непустым")
+        if not self.stable_key.strip() or self.stable_key != self.stable_key.strip():
+            raise ValueError("Claim.stable_key должен быть непустым без пробелов по краям")
         if not self.summary_text.strip():
             raise ValueError("Claim.summary_text должен быть непустым")
         if not self.source_kind.strip():
@@ -67,8 +67,8 @@ class CanonicalAtom:
     def __post_init__(self) -> None:
         if not self.atom_id.strip():
             raise ValueError("CanonicalAtom.atom_id должен быть непустым")
-        if not self.stable_key.strip():
-            raise ValueError("CanonicalAtom.stable_key должен быть непустым")
+        if not self.stable_key.strip() or self.stable_key != self.stable_key.strip():
+            raise ValueError("CanonicalAtom.stable_key должен быть непустым без пробелов по краям")
         if not self.summary_text.strip():
             raise ValueError("CanonicalAtom.summary_text должен быть непустым")
         if not (0.0 <= self.confidence <= 1.0):

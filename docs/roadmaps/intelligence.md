@@ -177,6 +177,11 @@ principal-scoping у хранилищ разные, а смысловая гра
    search пропускает повреждённую строку как прочее повреждение;
    meta.atom_id сверяется в retrieval (stale → fallback) и в
    verify (meta atom_id mismatch), legacy без atom_id принимается.
+   Slice 43 (2026-12-17): идентичность памяти — обрезанный ASCII slug
+   несёт hash (длинные факты не схлопываются), padded stable_key
+   отклоняется моделью, LIKE-prefix экранирует wildcards, source_count
+   не склеивает источники разделителем, categorized fingerprint
+   NFC-нормализован.
 
 **Приёмка.** Запись в curated memory без approve невозможна; удаление памяти не ломает историю
 Run; retrieval возвращает провенанс; vector index восстанавливается с нуля.

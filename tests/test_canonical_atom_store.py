@@ -299,3 +299,43 @@ def test_update_atom_new_value_replaces_old(tmp_path) -> None:
     assert updated is not None
     assert updated.value_json == {"value": "rust"}
     assert updated.confidence == 0.9
+
+
+def _atom(store, atom_id: str, key: str) -> None:
+    store.create_atom(
+        atom_id=atom_id,
+        stable_key=key,
+        claim_type=ClaimType.FACT,
+        value_json={"value": 1},
+        confidence=0.5,
+        summary_text=key,
+        support_count=1,
+        contradict_count=0,
+        status=AtomStatus.ACTIVE,
+        last_seen_at=utc_now_iso(),
+    )
+
+
+def test_prefix_like_wildcards_escaped(tmp_path) -> None:
+    store = CanonicalAtomStore(str(tmp_path / "a.db"))
+    _atom(store, "1", "fact:a_b")
+    _atom(store, "2", "fact:aXb")
+    keys = [a.stable_key for a in store.list_atoms(stable_key_prefix="fact:a_b")]
+    assert keys == ["fact:a_b"]
+    assert store.list_atoms(stable_key_prefix="%") == []
+
+
+def test_padded_stable_key_rejected() -> None:
+    with pytest.raises(ValueError):
+        CanonicalAtom(
+            atom_id="1",
+            stable_key=" fact:pad ",
+            claim_type=ClaimType.FACT,
+            value_json={},
+            confidence=0.5,
+            summary_text="s",
+            support_count=0,
+            contradict_count=0,
+            status=AtomStatus.ACTIVE,
+            last_seen_at=utc_now_iso(),
+        )

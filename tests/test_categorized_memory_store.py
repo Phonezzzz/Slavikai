@@ -117,3 +117,10 @@ def test_update_item_category_move_collision_is_explicit(tmp_path: Path) -> None
     assert store.get_item(existing.id) == existing
     moved = store.get_item(inbox.id)
     assert moved is not None and moved.category is MemoryCategory.INBOX
+
+
+def test_nfc_nfd_same_fingerprint(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    first = store.add_item(MemoryCategory.INBOX, "caf\u00e9", "agent")
+    second = store.add_item(MemoryCategory.INBOX, "cafe\u0301", "agent")
+    assert first.id == second.id

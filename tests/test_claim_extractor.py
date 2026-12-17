@@ -224,12 +224,16 @@ def test_ascii_stable_keys_unchanged() -> None:
     )
 
 
-def test_ascii_boundary_truncation_key_unchanged() -> None:
-    # 80-й символ slug — разделитель: прежний ключ с trailing "_"
-    # обязан сохраниться байт-в-байт.
-    value = "a" * 79 + " b"
-    key = _only_key(f"remember i prefer {value}")
-    assert key == "preference:" + "a" * 79 + "_"
+def test_ascii_truncation_does_not_collapse_tails() -> None:
+    # Slice 43: обрезанный ASCII slug несёт hash идентичности, разные
+    # хвосты за границей truncation не схлопываются в один атом.
+    key_b = _only_key("remember i prefer " + "a" * 79 + " b")
+    key_c = _only_key("remember i prefer " + "a" * 79 + " c")
+    assert key_b != key_c
+    assert "_h_" in key_b
+    long_a = _only_key("remember: " + "alpha " * 20 + "red")
+    long_b = _only_key("remember: " + "alpha " * 20 + "blue")
+    assert long_a != long_b
 
 
 def test_emoji_identity_does_not_collapse() -> None:

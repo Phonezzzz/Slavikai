@@ -257,8 +257,11 @@ class CanonicalAtomStore:
         if stable_key_prefix is not None:
             normalized_prefix = stable_key_prefix.strip()
             if normalized_prefix:
-                stable_key_clause = "AND stable_key LIKE ?"
-                params.append(f"{normalized_prefix}%")
+                stable_key_clause = "AND stable_key LIKE ? ESCAPE '\\'"
+                escaped = (
+                    normalized_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                )
+                params.append(f"{escaped}%")
         params.append(limit)
         rows = self.conn.execute(
             query.format(
@@ -609,7 +612,8 @@ class CanonicalAtomStore:
         placeholders = ",".join("?" for _ in stable_keys)
         rows = self.conn.execute(
             "SELECT stable_key, COUNT(*) AS row_count, "
-            "COUNT(DISTINCT source_kind || char(31) || source_id) AS source_count "
+            "COUNT(DISTINCT length(source_kind) || char(31) || source_kind "
+            "|| char(31) || source_id) AS source_count "
             f"FROM atom_claim_source WHERE stable_key IN ({placeholders}) "
             "GROUP BY stable_key",
             tuple(stable_keys),

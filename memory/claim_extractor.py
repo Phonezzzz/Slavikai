@@ -103,9 +103,7 @@ class ClaimExtractor:
         # fallback explicit capture: deterministic fact claim
         if is_explicit and not claims:
             normalized = _normalize_text(text)
-            stable_key = _normalize_stable_key(
-                ClaimType.FACT, normalized[:80], identity_text=normalized
-            )
+            stable_key = _normalize_stable_key(ClaimType.FACT, normalized, identity_text=normalized)
             claims.append(
                 _build_claim(
                     claim_type=ClaimType.FACT,
@@ -253,7 +251,9 @@ def _normalize_stable_key(
     slug = _NON_WORD.sub("_", ascii_key).strip("_")
     # ASCII-путь байт-в-байт как раньше, включая trailing "_" на
     # границе truncation: strip только на hash-ветке ниже.
-    slug = _MULTI_SPACE.sub("_", slug)[:80]
+    slug = _MULTI_SPACE.sub("_", slug)
+    truncated = len(slug) > 80
+    slug = slug[:80]
     identity = (
         unicodedata.normalize("NFC", _normalize_text(identity_text).lower())
         if identity_text
@@ -267,7 +267,9 @@ def _normalize_stable_key(
     # Чисто ASCII ключи не меняются.
     # Значимый не-ASCII контент: буквы/цифры и символы (emoji), но не
     # типографская пунктуация — «кавычки» в ASCII-тексте ключ не меняют.
-    if any(not char.isascii() and unicodedata.category(char)[0] not in "PZ" for char in identity):
+    if truncated or any(
+        not char.isascii() and unicodedata.category(char)[0] not in "PZ" for char in identity
+    ):
         digest = hashlib.sha256(identity.encode()).hexdigest()[:16]
         base = slug.strip("_")
         slug = f"{base}_h_{digest}" if base else f"h_{digest}"

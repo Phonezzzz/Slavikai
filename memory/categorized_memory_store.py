@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -326,7 +327,7 @@ def _serialize_item(item: MemoryItem) -> tuple[object, ...]:
 
 
 def _normalize_content(content: str) -> str:
-    return " ".join(content.split())
+    return " ".join(unicodedata.normalize("NFC", content).split())
 
 
 def _fingerprint(content: str, source: MemorySource) -> str:

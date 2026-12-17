@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import unicodedata
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -77,7 +78,7 @@ def _utc_now() -> datetime:
 
 
 def _normalize_content(content: str) -> str:
-    return " ".join(content.split())
+    return " ".join(unicodedata.normalize("NFC", content).split())
 
 
 def _fingerprint(content: str, source: MemorySource) -> str:
