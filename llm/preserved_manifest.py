@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 from shared.models import JSONValue, LLMMessage
 
@@ -104,6 +104,39 @@ class PreservedManifest:
             "version": self.version,
             "entries": [entry.as_dict() for entry in self.entries],
         }
+
+    @classmethod
+    def from_dict(cls, data: object) -> PreservedManifest:
+        """Строгий разбор сериализованного manifest (checkpoint, Slice 39)."""
+        if not isinstance(data, dict) or set(data) != {"version", "entries"}:
+            raise ValueError("preserved manifest должен быть объектом version+entries")
+        version = data["version"]
+        if isinstance(version, bool) or not isinstance(version, int):
+            raise ValueError("preserved manifest version должен быть int")
+        raw_entries = data["entries"]
+        if not isinstance(raw_entries, list):
+            raise ValueError("preserved manifest entries должен быть списком")
+        entries: list[PreservedEntry] = []
+        for raw in raw_entries:
+            if not isinstance(raw, dict) or set(raw) != {"kind", "id", "content", "digest"}:
+                raise ValueError("preserved entry должен быть объектом kind/id/content/digest")
+            kind, entry_id, content, digest = (
+                raw["kind"],
+                raw["id"],
+                raw["content"],
+                raw["digest"],
+            )
+            if not all(isinstance(value, str) for value in (kind, entry_id, content, digest)):
+                raise ValueError("preserved entry поля должны быть строками")
+            entries.append(
+                PreservedEntry(
+                    kind=cast(PreservedKind, kind),
+                    entry_id=str(entry_id),
+                    content=str(content),
+                    digest=str(digest),
+                )
+            )
+        return cls(entries=tuple(entries), version=version)
 
 
 @dataclass(frozen=True)

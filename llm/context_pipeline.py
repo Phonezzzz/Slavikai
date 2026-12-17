@@ -331,6 +331,7 @@ def run_context_pipeline(
         compaction=compacted.report,
         working_set=working.report,
         memory_refs=refs,
+        preserved_manifest=preserved_manifest,
     )
     payload = serialize_checkpoint(checkpoint)
     # Roundtrip через настоящий JSON: payload обязан переживать

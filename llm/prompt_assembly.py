@@ -48,6 +48,7 @@ from typing import Literal
 from llm.context_checkpoint import MemoryProvenanceRef
 from llm.context_pipeline import ContextPipelineResult, run_context_pipeline
 from llm.prefix_stability import PrefixSnapshot
+from llm.preserved_manifest import PreservedManifest
 from llm.prompt_budget import BudgetUnit
 from llm.prompt_budget import tool_schemas_chars as measure_tool_schemas_chars
 from llm.route_limits import RouteContextBudget
@@ -210,6 +211,7 @@ def assemble_context(
     previous_prefix_snapshot: PrefixSnapshot | None = None,
     working_set_budget_chars: int | None = None,
     min_stub_chars: int = DEFAULT_MIN_STUB_CHARS,
+    preserved_manifest: PreservedManifest | None = None,
 ) -> AssembledContextResult:
     """Прогнать историю через pipeline под бюджетом из плана.
 
@@ -227,6 +229,7 @@ def assemble_context(
         previous_prefix_snapshot=previous_prefix_snapshot,
         working_set_budget_chars=working_set_budget_chars,
         min_stub_chars=min_stub_chars,
+        preserved_manifest=preserved_manifest,
     )
     return AssembledContextResult(plan=plan, pipeline=pipeline)
 

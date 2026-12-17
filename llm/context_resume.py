@@ -45,6 +45,7 @@ from llm.context_checkpoint import (
     MemoryProvenanceRef,
     deserialize_checkpoint,
 )
+from llm.preserved_manifest import verify_preserved_manifest
 from shared.models import JSONValue, LLMMessage
 
 #: Версия контракта валидации resume.
@@ -72,6 +73,7 @@ class ResumeValidation:
     system_message_count: int
     system_limit_exceeded: bool
     ok: bool
+    missing_preserved: tuple[str, ...] = ()
 
     @property
     def messages(self) -> tuple[LLMMessage, ...]:
@@ -164,13 +166,27 @@ def validate_resume(
 
     contents = {message.content for message in messages}
     missing = tuple(text for text in required_contents if text not in contents)
+    # Manifest из checkpoint проверяется сам, без required_contents:
+    # потерянная обязательная запись — дефект resume, а не ok.
+    missing_preserved: tuple[str, ...] = ()
+    if checkpoint.preserved_manifest is not None:
+        missing_preserved = verify_preserved_manifest(
+            checkpoint.preserved_manifest, messages
+        ).missing
 
     orphans, dangling, invalid_calls = _tool_pair_issues(messages)
     system_count = sum(1 for message in messages if message.role == "system")
     system_exceeded = max_system_messages is not None and system_count > max_system_messages
 
     ok = not (
-        stale or unknown or missing or orphans or dangling or invalid_calls or system_exceeded
+        stale
+        or unknown
+        or missing
+        or missing_preserved
+        or orphans
+        or dangling
+        or invalid_calls
+        or system_exceeded
     )
     return ResumeValidation(
         version=CONTEXT_RESUME_VERSION,
@@ -179,6 +195,7 @@ def validate_resume(
         stale_refs=tuple(stale),
         unknown_refs=tuple(unknown),
         missing_required=missing,
+        missing_preserved=missing_preserved,
         orphan_tool_indices=orphans,
         dangling_call_ids=dangling,
         invalid_call_indices=invalid_calls,

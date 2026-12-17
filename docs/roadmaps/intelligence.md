@@ -242,6 +242,10 @@ stale/unknown явными фактами, обязательное содерж
   сообщениях (перефразирование/stub не засчитываются, missing — данные).
   Граница: manifest не approval и не повышает доверие, runtime wiring —
   transform-seam Execution;
+  Slice 39 (2026-12-17): manifest не теряется по пути — pipeline и
+  `assemble_context` кладут его в checkpoint (сериализация с digest,
+  legacy payload без поля принимается), `validate_resume` проверяет
+  manifest сам и называет `missing_preserved` без required_contents;
 - версионированный формат сжатой истории;
 - стабильность префикса для cache;
 - учёт `fresh = max(0, input − cacheRead)`;

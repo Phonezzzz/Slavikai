@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Literal, cast
 
 from llm.history_compaction import COMPACTION_FORMAT_VERSION, CompactionReport
+from llm.preserved_manifest import PreservedManifest
 from llm.working_set import WORKING_SET_FORMAT_VERSION, WorkingSetReport
 from shared.models import JSONValue, LLMMessage
 
@@ -64,6 +65,7 @@ class ContextCheckpoint:
     compaction: CompactionReport | None = None
     working_set: WorkingSetReport | None = None
     memory_refs: tuple[MemoryProvenanceRef, ...] = ()
+    preserved_manifest: PreservedManifest | None = None
     version: int = CHECKPOINT_VERSION
 
 
@@ -142,6 +144,11 @@ def serialize_checkpoint(checkpoint: ContextCheckpoint) -> dict[str, JSONValue]:
             {"stable_key": ref.stable_key, "revision": ref.revision}
             for ref in checkpoint.memory_refs
         ],
+        "preserved_manifest": (
+            checkpoint.preserved_manifest.as_dict()
+            if checkpoint.preserved_manifest is not None
+            else None
+        ),
     }
     return {**payload, "digest": _digest(payload)}
 
@@ -299,11 +306,19 @@ def _working_set_from_payload(value: JSONValue) -> WorkingSetReport | None:
 
 def deserialize_checkpoint(payload: Mapping[str, JSONValue]) -> ContextCheckpoint:
     """Строгая загрузка checkpoint; любая невалидность — ``ValueError``."""
-    _check_keys(
-        payload,
-        {"kind", "version", "messages", "compaction", "working_set", "memory_refs", "digest"},
-        "<root>",
-    )
+    # Legacy payload без preserved_manifest (до Slice 39) принимается:
+    # manifest там просто не записан, а не подменён пустым.
+    root_keys = {
+        "kind",
+        "version",
+        "messages",
+        "compaction",
+        "working_set",
+        "memory_refs",
+        "digest",
+    }
+    if set(payload) not in (root_keys, root_keys | {"preserved_manifest"}):
+        raise ValueError(f"checkpoint.<root>: недопустимые поля {sorted(payload)}")
     if payload["kind"] != CHECKPOINT_KIND:
         raise ValueError(f"checkpoint.kind недопустим: {payload['kind']!r}")
     version = _require_int(payload["version"], "version")
@@ -338,11 +353,14 @@ def deserialize_checkpoint(payload: Mapping[str, JSONValue]) -> ContextCheckpoin
             raise ValueError("checkpoint.memory_refs[].revision должен быть str или null")
         refs.append(MemoryProvenanceRef(stable_key=stable_key, revision=revision))
 
+    raw_manifest = payload.get("preserved_manifest")
+    manifest = None if raw_manifest is None else PreservedManifest.from_dict(raw_manifest)
     return ContextCheckpoint(
         messages=tuple(_message_from_payload(item) for item in messages_raw),
         compaction=_compaction_from_payload(payload["compaction"]),
         working_set=_working_set_from_payload(payload["working_set"]),
         memory_refs=tuple(refs),
+        preserved_manifest=manifest,
         version=version,
     )
 
