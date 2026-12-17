@@ -25,9 +25,18 @@ class MemoryInboxWriter:
     ) -> None:
         self._store = store
         self._now = now or _utc_now
-        self._max_items = max_items or config.inbox_max_items
-        self._ttl_days = ttl_days or config.inbox_ttl_days
-        self._writes_per_minute = writes_per_minute or config.inbox_writes_per_minute
+        self._max_items = max_items if max_items is not None else config.inbox_max_items
+        self._ttl_days = ttl_days if ttl_days is not None else config.inbox_ttl_days
+        self._writes_per_minute = (
+            writes_per_minute if writes_per_minute is not None else config.inbox_writes_per_minute
+        )
+        for name, value in (
+            ("max_items", self._max_items),
+            ("ttl_days", self._ttl_days),
+            ("writes_per_minute", self._writes_per_minute),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive int")
         self._recent_writes: deque[datetime] = deque()
 
     def write_once(

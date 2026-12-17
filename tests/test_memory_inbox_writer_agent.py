@@ -115,3 +115,13 @@ def test_disabled_command_lane_tool_does_not_write_tool_fail_inbox(
 
     inbox = agent._memory_inbox_store.list_items(MemoryCategory.INBOX, limit=10)
     assert len(inbox.items) == 0
+
+
+def test_inbox_writer_rejects_non_positive_params(tmp_path) -> None:
+    import pytest
+
+    from memory.categorized_memory_store import CategorizedMemoryStore
+
+    store = CategorizedMemoryStore(tmp_path / "i.db")
+    with pytest.raises(ValueError):
+        MemoryInboxWriter(store, MemoryConfig(), max_items=0)

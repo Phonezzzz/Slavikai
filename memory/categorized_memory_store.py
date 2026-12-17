@@ -219,7 +219,10 @@ class CategorizedMemoryStore:
         overflow = rows[max_items:]
         with self.conn:
             for row in overflow:
-                cur = self.conn.execute("DELETE FROM memory_item WHERE id = ?", (row["id"],))
+                cur = self.conn.execute(
+                    "DELETE FROM memory_item WHERE id = ? AND category = ?",
+                    (row["id"], MemoryCategory.INBOX.value),
+                )
                 removed += cur.rowcount
         return removed
 
