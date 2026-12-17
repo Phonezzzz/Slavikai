@@ -201,6 +201,7 @@ principal-scoping у хранилищ разные, а смысловая гра
    Slice 62 (2026-12-17): sources padded keys нормализуются.
    Slice 63 (2026-12-17): set_pinned идемпотентен по revision.
    Slice 64 (2026-12-17): cleanup только inbox, writer params > 0.
+   Slice 65 (2026-12-17): publish_vector malformed embedding отклоняется.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

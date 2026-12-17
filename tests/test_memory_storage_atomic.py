@@ -70,7 +70,12 @@ def test_delete_receipt_and_late_vector_cannot_delete_recreated_atom(tmp_path):
         == "conflict"
     )
     assert not store.publish_vector(
-        atom, b"old", content="old", namespace="atoms", max_records=5000, max_total_records=20000
+        atom,
+        __import__("array").array("f", [1.0, 0.0]).tobytes(),
+        content="old",
+        namespace="atoms",
+        max_records=5000,
+        max_total_records=20000,
     )
     assert store.get_by_stable_key(atom.stable_key).revision == recreated.revision
 
@@ -92,7 +97,7 @@ def _pair(tmp_path):
     )
     assert store.publish_vector(
         atom,
-        b"old",
+        __import__("array").array("f", [1.0, 0.0]).tobytes(),
         content="synthetic",
         namespace="atoms",
         max_records=5000,
@@ -356,4 +361,20 @@ s.delete_confirmed("fact:fixture",sys.argv[3],"crash-operation",expires_at=time.
     )
     assert result.returncode == 7
     assert store.get_by_stable_key(atom.stable_key).revision == atom.revision
+    assert vectors.conn.execute("SELECT count(*) FROM vectors").fetchone()[0] == 1
+
+
+def test_publish_vector_rejects_malformed_embedding(tmp_path):
+    import pytest
+
+    store, vectors, _, atom = _pair(tmp_path)
+    with pytest.raises(ValueError):
+        store.publish_vector(
+            atom,
+            b"abc",
+            content="synthetic",
+            namespace="atoms",
+            max_records=5000,
+            max_total_records=20000,
+        )
     assert vectors.conn.execute("SELECT count(*) FROM vectors").fetchone()[0] == 1

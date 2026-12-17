@@ -6,6 +6,7 @@ import math
 import sqlite3
 import time
 import uuid
+from array import array
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -766,6 +767,14 @@ class CanonicalAtomStore:
             # (строка не вставляется); статус аргумента не доверяется.
             if not embedding and current.status is not AtomStatus.DEPRECATED:
                 raise ValueError("embedding must be non-empty bytes for an active atom")
+            if embedding and current.status is not AtomStatus.DEPRECATED:
+                raw = bytes(embedding)
+                values = array("f")
+                if len(raw) % 4:
+                    raise ValueError("embedding must be float32 bytes")
+                values.frombytes(raw)
+                if not all(math.isfinite(v) for v in values) or not any(values):
+                    raise ValueError("embedding must be finite and non-zero")
             self._clear_vector(atom.stable_key)
             if current.status is AtomStatus.DEPRECATED:
                 return True
