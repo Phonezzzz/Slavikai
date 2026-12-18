@@ -79,7 +79,7 @@ async def _handle_ui_events_stream(
         status=200,
         headers={
             "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache, no-transform",
+            "Cache-Control": "no-store, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
             UI_SESSION_HEADER: session_id,

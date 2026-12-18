@@ -351,7 +351,7 @@ def test_ui_chat_event_stream_has_no_buffering_headers() -> None:
             stream = await client.get(f"/ui/api/chat/events/{session_id}", timeout=5)
             assert stream.status == 200
             assert stream.headers.get("Content-Type") == "text/event-stream"
-            assert stream.headers.get("Cache-Control") == "no-cache, no-transform"
+            assert stream.headers.get("Cache-Control") == "no-store, no-transform"
             assert stream.headers.get("X-Accel-Buffering") == "no"
             await _read_first_sse_event(stream)
             stream.close()

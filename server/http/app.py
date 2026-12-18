@@ -226,21 +226,34 @@ async def _private_api_cache_header(request: web.Request, response: web.StreamRe
     on_response_prepare so router/middleware errors (401/403/404
     on an API path) are covered too, including repeated-slash
     and dot-segment spellings of an API path (they 404 in the
-    router but classify as the API surface they spell). An
-    explicit handler
-    directive wins: SSE streams keep no-cache, no-transform
-    and the per-view no-store/Vary pairs are untouched.
-    Non-API responses (UI index, static assets, /healthz with
-    its own explicit directive) are not modified. Scope limit:
-    aiohttp answers HTTP parser errors before routing, without
-    this hook -- the same whole-ingress seam as the Server
-    header above.
+    router but classify as the API surface they spell). A weaker
+    explicit handler directive does not survive: ``no-cache``
+    permits storage with revalidation, so on a private API path
+    the directive is normalized to ``no-store`` (keeping only
+    ``no-transform``, which the SSE streams need); conflicting
+    storage directives (``public``, ``max-age``, ...) and
+    duplicate headers collapse into that single value, and the
+    per-view ``Vary`` pairs are untouched. Non-API responses
+    (UI index, static assets, /healthz with its own explicit
+    directive) are not modified. Scope limit: aiohttp answers
+    HTTP parser errors before routing, without this hook -- the
+    same whole-ingress seam as the Server header above.
     """
-    if "Cache-Control" in response.headers:
-        return
     path = _classification_path(request.path)
-    if path in _PRIVATE_API_PATHS or path.startswith(_PRIVATE_API_PREFIXES):
-        response.headers["Cache-Control"] = "no-store"
+    if path not in _PRIVATE_API_PATHS and not path.startswith(_PRIVATE_API_PREFIXES):
+        return
+    existing = response.headers.getall("Cache-Control", [])
+    directives = {
+        directive.strip().split("=", 1)[0].lower()
+        for value in existing
+        for directive in value.split(",")
+        if directive.strip()
+    }
+    normalized = "no-store, no-transform" if "no-transform" in directives else "no-store"
+    if existing == [normalized]:
+        return
+    response.headers.popall("Cache-Control", None)
+    response.headers["Cache-Control"] = normalized
 
 
 def _load_project_dotenv() -> None:

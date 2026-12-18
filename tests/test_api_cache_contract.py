@@ -6,19 +6,27 @@ individual surfaces (diagnostics, metrics, settings read views,
 recovery, memory management) while the rest of the API -- sessions,
 state, settings, trace, bridge effects, workspace, the automation
 lanes -- went out without any cache directive. The contract is now
-enforced at one point for every API surface; an explicit handler
-directive (the SSE ``no-cache, no-transform``) is preserved, and
-non-API responses (UI index, static assets) are untouched.
+enforced at one point for every API surface. A weaker explicit
+handler directive does not survive: ``no-cache`` permits storage
+(with revalidation), so the SSE streams carry
+``no-store, no-transform`` and the hook forces ``no-store`` over
+any storage-permitting directive a handler sets on a private API
+path. Non-API responses (UI index, static assets) are untouched.
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from config.http_server_config import HttpAuthConfig
+from server.http.app import _private_api_cache_header
 from server.http_api import create_app
 from server.ui_session_storage import InMemoryUISessionStorage
 from tests.ui_api.fakes import TEST_API_TOKEN, TEST_AUTH_HEADERS, DummyAgent
@@ -95,7 +103,7 @@ def test_unauthenticated_api_errors_are_no_store() -> None:
     asyncio.run(run())
 
 
-def test_sse_explicit_cache_directive_is_preserved() -> None:
+def test_sse_stream_is_no_store() -> None:
     async def run() -> None:
         client = TestClient(TestServer(_app()), headers=TEST_AUTH_HEADERS)
         await client.start_server()
@@ -108,7 +116,7 @@ def test_sse_explicit_cache_directive_is_preserved() -> None:
             stream = await client.get(f"/ui/api/chat/events/{session_id}")
             try:
                 assert stream.status == 200
-                assert stream.headers.get("Cache-Control") == "no-cache, no-transform"
+                assert stream.headers.get("Cache-Control") == "no-store, no-transform"
             finally:
                 stream.close()
         finally:
@@ -178,3 +186,75 @@ def test_respelled_api_paths_are_no_store() -> None:
             await server.close()
 
     asyncio.run(run())
+
+
+def _hook(path: str, headers: dict[str, str] | None = None) -> web.StreamResponse:
+    response = web.StreamResponse(headers=headers or {})
+    request = cast(web.Request, SimpleNamespace(path=path))
+    asyncio.run(_private_api_cache_header(request, response))
+    return response
+
+
+def test_hook_forces_no_store_over_weaker_handler_directives() -> None:
+    # no-cache permits storage; public/max-age permit shared caching.
+    # None of them may survive on a principal-scoped API response.
+    cases = (
+        ({"Cache-Control": "no-cache, no-transform"}, "no-store, no-transform"),
+        ({"Cache-Control": "public, max-age=3600"}, "no-store"),
+        ({"Cache-Control": "private, max-age=60"}, "no-store"),
+        ({"Cache-Control": "no-store, max-age=60"}, "no-store"),
+        ({"Cache-Control": "No-Store"}, "no-store"),
+        ({}, "no-store"),
+    )
+    for headers, expected in cases:
+        response = _hook("/ui/api/sessions", headers)
+        assert response.headers.getall("Cache-Control") == [expected], headers
+
+
+def test_hook_collapses_multiple_cache_control_headers() -> None:
+    response = web.StreamResponse()
+    response.headers.add("Cache-Control", "public")
+    response.headers.add("Cache-Control", "no-transform")
+    request = cast(web.Request, SimpleNamespace(path="/v1/models"))
+    asyncio.run(_private_api_cache_header(request, response))
+    assert response.headers.getall("Cache-Control") == ["no-store, no-transform"]
+
+
+def test_hook_preserves_vary_and_non_api_directives() -> None:
+    response = _hook(
+        "/ui/api/settings",
+        {"Cache-Control": "no-store", "Vary": "Cookie, Authorization"},
+    )
+    assert response.headers.get("Cache-Control") == "no-store"
+    assert response.headers.get("Vary") == "Cookie, Authorization"
+    # Non-API responses keep whatever directive they carry (or none).
+    index = _hook("/ui/", {"Cache-Control": "public, max-age=60"})
+    assert index.headers.get("Cache-Control") == "public, max-age=60"
+    bare = _hook("/ui/")
+    assert "Cache-Control" not in bare.headers
+
+
+def test_no_weak_cache_directive_in_server_sources() -> None:
+    # Guard: no handler may reintroduce a storage-permitting
+    # directive; the hook would override it on private paths, but
+    # the literal itself is the regression DOT flagged on SSE.
+    offenders: list[str] = []
+    for path in sorted(Path("server").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        docstrings = {
+            id(node.body[0].value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+        }
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in docstrings
+                and "no-cache" in node.value.lower()
+            ):
+                offenders.append(f"{path}:{node.lineno}")
+    assert offenders == []

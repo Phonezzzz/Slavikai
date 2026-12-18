@@ -883,10 +883,10 @@ principal-scoped API-поверхностей (`/ui/api/*`, `/v1/*`, `/slavik/*`
 Раньше директива стояла точечно по handler-ам (diagnostics, metrics,
 settings read-views, recovery, memory management), а сессии, state,
 settings, trace, bridge effects и workspace уходили без cache
-directive вовсе. Явная директива handler-а сохраняется (SSE —
-`no-cache, no-transform`, пары `no-store`/`Vary` read-views не
-тронуты), не-API ответы (UI index, статика, `/healthz` со своей
-директивой) не меняются; написания API-пути с повторными слешами
+directive вовсе. Явная слабая директива handler-а не выживает
+(четырнадцатый срез ниже: SSE — `no-store, no-transform`, пары
+`no-store`/`Vary` read-views не тронуты), не-API ответы (UI
+index, статика, `/healthz` со своей директивой) не меняются; написания API-пути с повторными слешами
 и dot-сегментами (`//ui/api/...`, `/ui//api/...`) классифицируются
 как та же API-поверхность (роутер отвечает на них 404 до handler-а,
 но error-ответ всё равно несёт `no-store`); ошибки HTTP-парсера до
@@ -1014,6 +1014,24 @@ read-modify-write ui_settings blob не транзакция (lost update
 durability записи каталога при потере питания не заявляется. Claim
 `deployment.health_readiness` v23 остаётся partial: судьба shim (TD),
 внешний остаток полного восстановления и остаток JSON-класса выше.
+
+**Четырнадцатый срез.** Приватный SSE — `no-store` классом (DOT P2
+по #467): девятый срез сохранял явную директиву handler-а, и оба
+SSE-потока (chat events, terminal stream) уходили с
+`no-cache, no-transform`, а `no-cache` хранение не запрещает —
+claim «каждый приватный ответ несёт `no-store`» был шире
+реализации. Теперь оба потока отдают `no-store, no-transform`, а
+hook девятого среза на приватном API-пути нормализует любую
+директиву handler-а к `no-store` (сохраняется только
+`no-transform`): `public`/`private`/`max-age` и дублирующиеся
+заголовки `Cache-Control` не выживают, `Vary` read-views и не-API
+ответы не тронуты. Guard-тест запрещает возврат литерала
+`no-cache` в `server/`. Фактическое кэширование промежуточными
+кэшами не проверялось — гарантия на уровне заголовка ответа
+приложения; ошибки HTTP-парсера до маршрутизации — тот же
+reverse-proxy seam. Claim `deployment.health_readiness` v24
+остаётся partial: судьба shim (TD), внешний остаток полного
+восстановления и остаток JSON-класса выше.
 
 ### Поддержание E02
 
