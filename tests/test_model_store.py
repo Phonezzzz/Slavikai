@@ -178,3 +178,14 @@ def test_extra_headers_immutable_and_no_crlf() -> None:
         cfg.extra_headers["Authorization"] = "evil"  # type: ignore[index]
     with pytest.raises(ValueError):
         ModelConfig(provider="deepseek", model="m", extra_headers={"X-A": "v\r\nInjected: x"})
+
+
+def test_save_model_configs_mode_0600(tmp_path) -> None:
+    import stat
+
+    from config.model_store import save_model_configs
+    from llm.types import ModelConfig
+
+    path = tmp_path / "model_config.json"
+    save_model_configs(ModelConfig(provider="deepseek", model="m", api_key="SECRET"), path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
