@@ -71,13 +71,24 @@ ERROR_TRANSPORT = "transport"
 # code (DOT P2 #455): it proves nothing about whether the STOP took
 # effect, so it must stay unknown, never a confirmed refusal -- the
 # same classification the effect journal applies (unclassified code
-# is unknown, never no_effect).
+# is unknown, never no_effect). The broker codes (E03-T11 9.2) are
+# the same shape one seam deeper: a broker timeout / lost connection
+# / dead CUL / failed systemctl primitive after dispatch proves
+# nothing about whether the target tree is gone, so if one ever
+# reaches this boundary it stays unknown, never a refusal.
 _UNKNOWN_OUTCOME_CODES = frozenset(
     {
         "request_timeout",
         "connection_closed",
         "malformed_response",
         "internal_error",
+        "broker_outcome_unknown",
+        "broker_timeout",
+        "broker_unavailable",
+        "cul_exited",
+        "cul_protocol",
+        "cul_timeout",
+        "systemctl_failed",
         ERROR_BRIDGE_ERROR,
     }
 )

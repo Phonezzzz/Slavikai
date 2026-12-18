@@ -324,6 +324,24 @@ def test_consumer_branch_sets_only_name_registered_codes() -> None:
     assert DESKTOP_PRE_DISPATCH_NO_EFFECT_CODES <= allowed
 
 
+def test_broker_codes_are_unknown_outcome_for_run_stop() -> None:
+    # E03-T11 broker seam: registering the broker codes must not
+    # turn a lost/timed-out broker answer into a confirmed STOP
+    # refusal at the run_stop boundary (before registration they
+    # collapsed to bridge_error, which is unknown there).
+    for code in (
+        "broker_outcome_unknown",
+        "broker_timeout",
+        "broker_unavailable",
+        "cul_exited",
+        "cul_protocol",
+        "cul_timeout",
+        "systemctl_failed",
+    ):
+        assert code in REGISTERED_BRIDGE_ERROR_CODES
+        assert code in _UNKNOWN_OUTCOME_CODES
+
+
 def test_journal_classifies_bridge_error_as_unknown_not_no_effect() -> None:
     outcome, reason = BridgeEffectRecorder._classify_error(
         ERROR_BRIDGE_ERROR,
