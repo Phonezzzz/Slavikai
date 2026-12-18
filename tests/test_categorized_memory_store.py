@@ -132,3 +132,31 @@ def test_same_created_at_ids_do_not_collide(tmp_path: Path) -> None:
     first = store.add_item(MemoryCategory.INBOX, "one", "agent", created_at=when)
     second = store.add_item(MemoryCategory.INBOX, "two", "agent", created_at=when)
     assert first.id != second.id
+
+
+def test_categorized_input_validation_is_explicit(tmp_path: Path) -> None:
+    store = CategorizedMemoryStore(tmp_path / "cat.db")
+    item = store.add_item(MemoryCategory.INBOX, "hello", "agent")
+    with pytest.raises(ValueError):
+        store.add_item("inbox", "x", "agent")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.list_items("inbox")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.get_by_fingerprint("inbox", item.fingerprint)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.add_item(MemoryCategory.INBOX, "x", "")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.add_item(MemoryCategory.INBOX, "x", "agent", meta=[])  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.add_item(MemoryCategory.INBOX, "x", "agent", meta={"bad": float("nan")})
+    with pytest.raises(ValueError):
+        store.update_item(item.id, category="")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.update_item(item.id, source="")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.update_item(item.id, meta=[])  # type: ignore[arg-type]
+    unchanged = store.get_item(item.id)
+    assert unchanged is not None
+    assert unchanged.category is MemoryCategory.INBOX
+    assert unchanged.source == "agent"
+    assert unchanged.meta == {}

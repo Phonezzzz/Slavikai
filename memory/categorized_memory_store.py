@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 import unicodedata
 import uuid
@@ -62,6 +63,8 @@ class CategorizedMemoryStore:
         tags: list[str] | None = None,
         created_at: datetime | None = None,
     ) -> MemoryItem:
+        _require_category(category)
+        _require_source(source)
         normalized = _normalize_content(content)
         fingerprint = _fingerprint(normalized, source)
         existing = self._get_by_fingerprint(category, fingerprint)
@@ -78,7 +81,7 @@ class CategorizedMemoryStore:
             tags=tags or [],
             source=source,
             fingerprint=fingerprint,
-            meta=meta or {},
+            meta=_require_meta(meta),
             triaged_from=None,
             triaged_at=None,
         )
@@ -93,6 +96,7 @@ class CategorizedMemoryStore:
         return record
 
     def get_by_fingerprint(self, category: MemoryCategory, fingerprint: str) -> MemoryItem | None:
+        _require_category(category)
         return self._get_by_fingerprint(category, fingerprint)
 
     def list_items(
@@ -103,6 +107,9 @@ class CategorizedMemoryStore:
         cursor: str | None = None,
         source: MemorySource | None = None,
     ) -> ListPage:
+        _require_category(category)
+        if source is not None:
+            _require_source(source)
         if limit <= 0:
             raise ValueError("limit должен быть положительным")
         params: list[object] = [category.value]
@@ -147,11 +154,17 @@ class CategorizedMemoryStore:
         triaged_from: str | None | object = _UNSET,
         triaged_at: datetime | None | object = _UNSET,
     ) -> MemoryItem | None:
+        if category is not None:
+            _require_category(category)
+        if source is not None:
+            _require_source(source)
+        if meta is not None:
+            _require_meta(meta)
         current = self.get_item(item_id)
         if current is None:
             return None
-        new_category = category or current.category
-        new_source = source or current.source
+        new_category = category if category is not None else current.category
+        new_source = source if source is not None else current.source
         new_content = content if content is not None else current.content
         fingerprint = _fingerprint(_normalize_content(new_content), new_source)
         next_triaged_from: str | None
@@ -311,6 +324,50 @@ class CategorizedMemoryStore:
         if row is None:
             return None
         return self._row_to_item(row)
+
+
+def _require_category(category: MemoryCategory) -> None:
+    if not isinstance(category, MemoryCategory):
+        raise ValueError("category должен быть MemoryCategory")
+
+
+def _require_source(source: MemorySource) -> None:
+    if source not in ("agent", "user", "triage"):
+        raise ValueError("source неизвестен")
+
+
+def _require_meta(meta: dict[str, JSONValue] | None) -> dict[str, JSONValue]:
+    if meta is None:
+        return {}
+    if not isinstance(meta, dict):
+        raise ValueError("meta должен быть dict")
+    for key, value in meta.items():
+        if not isinstance(key, str):
+            raise ValueError("meta ключи должны быть str")
+        _require_json_value(value)
+    return meta
+
+
+def _require_json_value(value: object) -> None:
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, int):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("meta числа должны быть конечными")
+        return
+    if isinstance(value, list):
+        for item in value:
+            _require_json_value(item)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("meta ключи должны быть str")
+            _require_json_value(item)
+        return
+    raise ValueError("meta должен содержать только JSON-значения")
 
 
 def _serialize_item(item: MemoryItem) -> tuple[object, ...]:
