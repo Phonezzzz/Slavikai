@@ -352,3 +352,65 @@ def test_respelled_api_paths_never_reach_a_handler_cross_site() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_explicit_default_port_is_the_same_origin() -> None:
+    """A default port spelled out is not a foreign origin.
+
+    Browsers omit the default port from ``Origin``, but a proxy may
+    keep it in ``Host`` (and operator tooling may spell it in
+    ``Origin``); refusing that spelling would reject legitimate
+    same-origin mutations.  A non-default port is a different
+    authority and must still match exactly.
+    """
+
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            for name, headers in (
+                (
+                    "host-default-port",
+                    {"Origin": "https://example.test", "Host": "example.test:443"},
+                ),
+                (
+                    "origin-default-port",
+                    {"Origin": "https://example.test:443", "Host": "example.test"},
+                ),
+                (
+                    "both-default-port",
+                    {"Origin": "https://example.test:443", "Host": "example.test:443"},
+                ),
+            ):
+                created = await client.post(
+                    "/ui/api/folders", json={"name": name}, headers=headers
+                )
+                assert created.status == 200, (name, created.status)
+            for name, headers in (
+                (
+                    "non-default-port-mismatch",
+                    {"Origin": "https://example.test:8443", "Host": "example.test"},
+                ),
+                (
+                    "host-non-default-port",
+                    {"Origin": "https://example.test", "Host": "example.test:8443"},
+                ),
+                (
+                    "wrong-default-port",
+                    {"Origin": "https://example.test:80", "Host": "example.test"},
+                ),
+            ):
+                refused = await client.post(
+                    "/ui/api/folders", json={"name": name}, headers=headers
+                )
+                assert refused.status == 403, (name, refused.status)
+            folders = await (await client.get("/ui/api/folders")).json()
+            assert {folder["name"] for folder in folders["folders"]} == {
+                "host-default-port",
+                "origin-default-port",
+                "both-default-port",
+            }
+        finally:
+            await client.close()
+
+    asyncio.run(run())

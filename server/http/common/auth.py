@@ -264,9 +264,31 @@ def _is_same_origin(origin_raw: str, host: str) -> bool:
         origin = URL(origin_raw)
     except ValueError:
         return False
-    if origin.raw_authority is None or origin.raw_authority.casefold() != host.casefold():
+    if origin.raw_authority is None:
         return False
-    if str(origin.origin()) != origin_raw:
+    # An explicit default port is the same authority: browsers omit
+    # it from Origin, but a proxy may keep it in Host (or operator
+    # tooling in Origin), and refusing that spelling would reject
+    # legitimate same-origin mutations.  Only the scheme default is
+    # canonicalized away, once, on both sides; a non-default port
+    # must still match exactly.
+    default_port = {"https": ":443", "http": ":80"}.get(origin.scheme)
+
+    def canonical(authority: str) -> str:
+        folded = authority.casefold()
+        if default_port is not None and folded.endswith(default_port):
+            return folded[: -len(default_port)]
+        return folded
+
+    if canonical(origin.raw_authority) != canonical(host):
+        return False
+    serialized = str(origin.origin())
+    if origin_raw != serialized and not (
+        default_port is not None
+        and origin.explicit_port is not None
+        and f":{origin.explicit_port}" == default_port
+        and origin_raw == f"{origin.scheme}://{origin.raw_authority}"
+    ):
         return False
     if origin.scheme == "https":
         return True
