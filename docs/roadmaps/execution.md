@@ -232,18 +232,20 @@ resume передают expectation из проверенной записи и 
 субъекта/аргументов, revocation), `tests/ui_api/test_run_state_http_restart.py`.
 
 **Follow-up P3 (cancel/reject/Agent.close).** Прямой `AutoPresetRunner.cancel`
-проходит через строгий `reject_stored_pause`: approval паузы переходит в
-`rejected`, активный grant отзывается; ошибка записи/отзыва поднимает
+идёт строгим путём: `revoke_approval_grant` в одной `BEGIN IMMEDIATE` транзакции
+проверяет последнюю ревизию паузы и отзывает grant только для unclaimed паузы.
+Cancel отзывает grant до записи rejected approval и terminal outcome, поэтому при
+гонке claim/cancel либо отмена выигрывает и пишет своё завершение, либо claim
+выигрывает и cancel возвращает `status=already_claimed` /
+`error_code=resume_already_claimed`, удаляя локальный pause state и не меняя durable
+approval/outcome. Ошибки `revoke_approval_grant` и `record_approvals` поднимают
 `ApprovalRejectionRefused` (в HTTP reject — 409 `approval_rejection_failed`), не
-проглатывается и не возвращает `cancelled` с активным grant, уже записанный
-rejected-факт сохраняется для повтора. Для уже claimed паузы grant погашен
-атомарно: `cancel` очищает устаревший локальный pause state, не пишет durable
-`TERMINAL/CANCELLED` и возвращает отказ `status=already_claimed` /
-`error_code=resume_already_claimed`; завершение активного Run остаётся за штатным
-STOP-путём. `Agent.close()` сохраняет pending approval и grant (`revoke_grant=False`)
-для restart-resume;
-проверка закрывает сохранение и однократное consume после рестарта. Тесты:
-`tests/test_approval_grants.py`.
+проглатываются и не возвращают `cancelled` с активным grant; пауза остаётся для
+повтора. Для уже claimed паузы grant погашен атомарно: `cancel` очищает устаревший
+локальный state, не пишет durable `TERMINAL/CANCELLED`; завершение активного Run
+остаётся за штатным STOP-путём. `Agent.close()` сохраняет pending approval и grant
+(`revoke_grant=False`) для restart-resume; проверка закрывает сохранение и
+однократное consume после рестарта. Тесты: `tests/test_approval_grants.py`.
 
 **Остаток target.** Decision/resume payload ещё не несёт ссылку на grant и
 показанную версию паузы; Interaction должен передать их в resume, а не выводить

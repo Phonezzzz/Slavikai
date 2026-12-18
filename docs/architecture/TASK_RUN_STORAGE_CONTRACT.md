@@ -155,24 +155,33 @@ revocation, повторном использовании или расхожд�
 паузы в decision/resume payload и wiring Interaction не входят в этот срез.
 
 E05-T06 follow-up P3 (cancel/reject/Agent.close): прямой `AutoPresetRunner.cancel`
-вызывает строгий `reject_stored_pause` до очистки паузы. Для незахваченной durable
-паузы pending approval переводится в `rejected`, а активный grant отзывается; ошибка
-`record_approvals` или `revoke_approval_grant` (исключение или `False` при всё ещё
-активном grant) поднимает `ApprovalRejectionRefused` с кодом
-`approval_rejection_not_recorded`/`approval_grant_revoke_failed`, не возвращает
-`cancelled` и не теряет уже записанный rejected-факт; пауза остаётся в памяти для
-повторной попытки. После `claim_pause` пауза уже claimed и принадлежит активному
-Run: grant атомарно погашен, поэтому `cancel` не бросает `DurablePauseRefused`,
-удаляет устаревший локальный pause state, не пишет durable `TERMINAL/CANCELLED`
-(исход активного Run подтверждает штатный STOP-путь) и возвращает явный отказ
-`status="already_claimed"` с `error_code="resume_already_claimed"`. `Agent.close()`
-передаёт `revoke_grant=False`: закрытие не является
-отказом, pending approval и активный grant сохраняются для restart-resume (и
-погашаются один раз при восстановлении), а явный cancel/reject их отзывает.
+идёт строгим путём до очистки паузы. `revoke_approval_grant` в одной транзакции
+`BEGIN IMMEDIATE` читает последнюю ревизию continuation и отзывает grant только если
+пауза не claimed: либо отзыв фиксируется (и последующий `claim_pause` видит revoked
+grant и отказывает до записи), либо claim уже выиграл и отзыв ничего не меняет.
+Отмена сначала отзывает grant, затем записывает rejected approval и durable
+`TERMINAL/CANCELLED`; поэтому при гонке claim/cancel либо отмена выигрывает и пишет
+своё завершение с отозванным grant, либо claim выигрывает, и cancel возвращает
+`status="already_claimed"` / `error_code="resume_already_claimed"` без rejected-факта
+и terminal outcome. Ошибка `revoke_approval_grant` (исключение или `False` при всё
+ещё активном grant) поднимает `ApprovalRejectionRefused("approval_grant_revoke_failed")`
+до записи rejected-факта: approval и пауза остаются для повтора. Ошибка
+`record_approvals` после успешного отзыва поднимает
+`ApprovalRejectionRefused("approval_rejection_not_recorded")`, сохраняя уже отозванный
+grant; повтор дописывает rejected-факт и завершение. `cancelled` не возвращается с
+активным grant. После `claim_pause` пауза уже claimed и принадлежит активному Run:
+grant атомарно погашен, поэтому `cancel` не бросает `DurablePauseRefused`, удаляет
+устаревший локальный pause state, не пишет rejected-факт и durable
+`TERMINAL/CANCELLED` (исход активного Run подтверждает штатный STOP-путь) и
+возвращает отказ `already_claimed`. Для HTTP reject `reject_stored_pause` по-прежнему
+сначала пишет rejected-факт (он сохраняется при отказе отзыва), а затем отзывает
+grant. `Agent.close()` передаёт `revoke_grant=False`: закрытие не является отказом,
+pending approval и активный grant сохраняются для restart-resume (и погашаются один
+раз при восстановлении), а явный cancel/reject их отзывает.
 `revoke_pause_grant_if_pending` использует тот же строгий путь. Проверка:
-`tests/test_approval_grants.py` (cancel без факта, cancel при claimed без
-durable terminal outcome, отказ revoke, прямой reject, `Agent.close()` + restart
-consume).
+`tests/test_approval_grants.py` (cancel без факта, cancel при claimed, гонка
+claim/cancel без terminal outcome, отказы revoke и record_approvals, прямой reject,
+`Agent.close()` + restart consume).
 
 E05-T05 follow-up (usage read compatibility): сохранённая `RunContinuationState.model_usage`
 исторической записи могла иметь `total_tokens < prompt_tokens + completion_tokens`

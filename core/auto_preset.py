@@ -400,6 +400,7 @@ def _reject_stored_pause_result(
     task_run_id: str,
     *,
     reject_fact: RunApprovalState | None = None,
+    cancel_first: bool = False,
 ) -> str:
     """Classify one stored pause rejection: claimed, revoked or none.
 
@@ -409,6 +410,12 @@ def _reject_stored_pause_result(
     caller cannot answer success while an active grant remains. A claimed
     pause already spent the grant atomically with the claim and is reported
     separately so a cancel never writes a terminal Run outcome for it.
+
+    ``cancel_first`` is the cancel order: revoke the grant before writing the
+    rejected approval fact. ``revoke_approval_grant`` checks the pause claim
+    and revokes in one transaction, so a racing claim either wins (this
+    returns ``claimed`` and writes nothing) or loses (the revoked grant makes
+    the claim refuse before it can write a claimed pause).
     """
     try:
         state = store.run_state(scope, task_run_id)
@@ -419,7 +426,10 @@ def _reject_stored_pause_result(
     if state.continuation.claimed:
         return "claimed"
     pending = state.approvals[-1] if state.approvals else None
-    if pending is not None and pending.decision == "pending":
+
+    def _record_rejection() -> None:
+        if pending is None or pending.decision != "pending":
+            return
         if reject_fact is not None:
             if reject_fact.decision != "rejected" or reject_fact.subject != pending.subject:
                 raise ApprovalRejectionRefused("approval_rejection_not_recorded")
@@ -434,6 +444,9 @@ def _reject_stored_pause_result(
             store.record_approvals(scope, task_run_id, (fact,))
         except Exception as exc:
             raise ApprovalRejectionRefused("approval_rejection_not_recorded") from exc
+
+    if not cancel_first:
+        _record_rejection()
     try:
         grant = store.approval_grant(
             scope,
@@ -442,21 +455,33 @@ def _reject_stored_pause_result(
         )
     except Exception as exc:
         raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
-    if grant is None or grant.revoked_at is not None or grant.consumed_at is not None:
-        return "none"
-    try:
-        revoked = store.revoke_approval_grant(scope, task_run_id, grant.grant_id)
-    except Exception as exc:
-        raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
-    if not revoked:
+    if grant is None:
+        revoked = False
+    elif grant.consumed_at is not None:
+        return "claimed"
+    elif grant.revoked_at is not None:
+        revoked = False
+    else:
         try:
-            after = store.approval_grant(scope, task_run_id, grant_id=grant.grant_id)
+            revoked = store.revoke_approval_grant(scope, task_run_id, grant.grant_id)
         except Exception as exc:
             raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
-        if after is not None and after.revoked_at is None and after.consumed_at is None:
-            raise ApprovalRejectionRefused("approval_grant_revoke_failed")
-        return "none"
-    return "revoked"
+        if not revoked:
+            try:
+                after_state = store.run_state(scope, task_run_id)
+                after = store.approval_grant(scope, task_run_id, grant_id=grant.grant_id)
+            except Exception as exc:
+                raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
+            if (after_state.continuation is not None and after_state.continuation.claimed) or (
+                after is not None and after.consumed_at is not None
+            ):
+                return "claimed"
+            if after is not None and after.revoked_at is None and after.consumed_at is None:
+                raise ApprovalRejectionRefused("approval_grant_revoke_failed")
+            revoked = False
+    if cancel_first:
+        _record_rejection()
+    return "revoked" if revoked else "none"
 
 
 def reject_stored_pause(
@@ -1694,6 +1719,7 @@ class AutoPresetRunner:
                 binding.run.scope,
                 binding.run.task_run_id,
                 reject_fact=reject_fact,
+                cancel_first=True,
             )
             if outcome == "claimed":
                 self._paused_runs.pop(run_id, None)
