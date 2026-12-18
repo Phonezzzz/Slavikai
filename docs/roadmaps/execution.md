@@ -190,6 +190,14 @@ unconfirmed для run; гейт встроен в claim pause и live/restart r
 остаётся вне среза; полный K-7 «crash → resume без дублей» для всех целей и внешних
 эффектов не заявлен.
 
+**Follow-up P2 (совместимость чтения continuation usage).** Историческая запись
+`RunContinuationState.model_usage` с `total < prompt + completion` (провайдерский
+usage до f4a03118, когда `parse_reported_usage` ещё не отбрасывал такой total)
+читается без отказа continuation: `from_payload` консервативно поднимает total до
+`prompt + completion`, типы/длина/неотрицательность проверяются строго, новые записи
+и новый `LLMUsage` сохраняют инвариант `total >= prompt + completion`. Тесты:
+`tests/test_run_state_usage_compat.py`.
+
 **Пакет.** `docs/refinement/E05-T05.md`.
 
 ### E05-T06 — approval recovery: привязка решения к субъекту, версии и полномочиям

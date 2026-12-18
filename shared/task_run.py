@@ -614,6 +614,16 @@ class RunContinuationState:
             if len(items) != 6:
                 raise RunStateCorruptError("continuation.model_usage: ожидалось 6 значений")
             usage = (items[0], items[1], items[2], items[3], items[4], items[5])
+            # Compatibility for records written before #475. Before
+            # parse_reported_usage rejected inconsistent raw usage, a
+            # provider-reported total could be lower than prompt+completion.
+            # Type, length and non-negative checks stay strict; for a
+            # non-negative historical tuple raise total to the conservative
+            # lower bound prompt+completion (never lower any counter). New
+            # RunContinuationState instances still reject the inconsistent
+            # tuple in __post_init__; the strict LLMUsage invariant is kept.
+            if all(item >= 0 for item in usage) and usage[5] < usage[3] + usage[4]:
+                usage = (usage[0], usage[1], usage[2], usage[3], usage[4], usage[3] + usage[4])
         texts: dict[str, str | None] = {}
         for key in ("goal", "run_id", "runtime_root", "started_at"):
             text_value = data[key]
