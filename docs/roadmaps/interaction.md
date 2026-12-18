@@ -163,7 +163,7 @@ handle bindings у broker-а, live_handles сверка при рестарте 
 profiles/desktop с broker служат, без broker прежний typed отказ,
 дефолт не изменён, смерть broker typed при живом fs/diag. Broker без
 OS FS-границы — исключение по §5.4. Claim
-`runtime.host_bridge.daemon` v36, по-прежнему partial: включение
+`runtime.host_bridge.daemon` v38, по-прежнему partial: включение
 confinement по умолчанию после owner-live (§9.3, свежее согласие
 Owner) и T11 acceptance остаются открытыми.
 
