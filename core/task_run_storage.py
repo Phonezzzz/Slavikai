@@ -1965,11 +1965,20 @@ class TaskRunStore:
         return _approval_grant_from_row(row)
 
     def revoke_approval_grant(self, scope: RunScope, task_run_id: str, grant_id: str) -> bool:
-        """Revoke an unconsumed grant; a consumed or missing grant changes nothing."""
+        """Revoke an unconsumed grant; a consumed, claimed or missing grant changes nothing.
+
+        The pause claim state and the revoke share one IMMEDIATE transaction:
+        either this revoke commits while the pause is unclaimed (so a later
+        claim sees the revoked grant and refuses), or the pause is already
+        claimed and nothing is revoked (the grant was consumed by the claim).
+        """
         now = datetime.now(UTC).isoformat()
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             self._owned_row(conn, scope, task_run_id)
+            state = self._operating_state(self._latest_records(conn, task_run_id))
+            if state.continuation is not None and state.continuation.claimed:
+                return False
             cursor = conn.execute(
                 "UPDATE run_approval_grants SET revoked_at = ? "
                 "WHERE principal_id = ? AND session_id = ? AND task_run_id = ? "

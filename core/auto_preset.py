@@ -394,35 +394,34 @@ class ApprovalRejectionRefused(RuntimeError):
         super().__init__(code)
 
 
-def reject_stored_pause(
+def _reject_stored_pause_result(
     store: TaskRunStore,
     scope: RunScope,
     task_run_id: str,
-) -> bool:
-    """Record rejection and revoke the grant of one stored pause, no Agent needed.
+    *,
+    reject_fact: RunApprovalState | None = None,
+) -> str:
+    """Classify one stored pause rejection: claimed, revoked or none.
 
-    The pause is read from the durable record by its exact scope and run id;
-    the revoke names the grant bound to that pause's exact continuation
-    version. A storage failure raises ``ApprovalRejectionRefused`` so the
-    caller cannot answer success while an active grant remains.
+    The pause is read from the durable record by its exact scope and run id.
+    The grant is revoked before the rejected approval fact is written:
+    ``revoke_approval_grant`` checks the pause claim state and revokes in one
+    transaction, so a racing claim either wins (this returns ``claimed`` and
+    writes neither a rejected fact nor an outcome) or loses (the revoked grant
+    makes the claim refuse before it can write a claimed pause). A storage
+    failure raises ``ApprovalRejectionRefused`` so the caller cannot answer
+    success with an active grant.
     """
     try:
         state = store.run_state(scope, task_run_id)
     except Exception as exc:
         raise ApprovalRejectionRefused("approval_rejection_unavailable") from exc
-    if state.continuation is None or state.continuation.claimed:
-        return False
+    if state.continuation is None:
+        return "missing"
+    if state.continuation.claimed:
+        return "claimed"
     pending = state.approvals[-1] if state.approvals else None
-    if pending is not None and pending.decision == "pending":
-        fact = replace(
-            pending,
-            decision="rejected",
-            recorded_at=datetime.now(UTC).isoformat(),
-        )
-        try:
-            store.record_approvals(scope, task_run_id, (fact,))
-        except Exception as exc:
-            raise ApprovalRejectionRefused("approval_rejection_not_recorded") from exc
+
     try:
         grant = store.approval_grant(
             scope,
@@ -431,83 +430,70 @@ def reject_stored_pause(
         )
     except Exception as exc:
         raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
-    if grant is None or grant.revoked_at is not None or grant.consumed_at is not None:
-        return False
-    try:
-        revoked = store.revoke_approval_grant(scope, task_run_id, grant.grant_id)
-    except Exception as exc:
-        raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
-    if not revoked:
+    if grant is None:
+        revoked = False
+    elif grant.consumed_at is not None:
+        return "claimed"
+    elif grant.revoked_at is not None:
+        revoked = False
+    else:
         try:
-            after = store.approval_grant(scope, task_run_id, grant_id=grant.grant_id)
+            revoked = store.revoke_approval_grant(scope, task_run_id, grant.grant_id)
         except Exception as exc:
             raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
-        if after is not None and after.revoked_at is None and after.consumed_at is None:
-            raise ApprovalRejectionRefused("approval_grant_revoke_failed")
-    return revoked
+        if not revoked:
+            try:
+                after_state = store.run_state(scope, task_run_id)
+                after = store.approval_grant(scope, task_run_id, grant_id=grant.grant_id)
+            except Exception as exc:
+                raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
+            if (after_state.continuation is not None and after_state.continuation.claimed) or (
+                after is not None and after.consumed_at is not None
+            ):
+                return "claimed"
+            if after is not None and after.revoked_at is None and after.consumed_at is None:
+                raise ApprovalRejectionRefused("approval_grant_revoke_failed")
+            revoked = False
+
+    if pending is not None and pending.decision == "pending":
+        if reject_fact is not None:
+            if reject_fact.decision != "rejected" or reject_fact.subject != pending.subject:
+                raise ApprovalRejectionRefused("approval_rejection_not_recorded")
+            fact = reject_fact
+        else:
+            fact = replace(
+                pending,
+                decision="rejected",
+                recorded_at=datetime.now(UTC).isoformat(),
+            )
+        try:
+            store.record_approvals(scope, task_run_id, (fact,))
+        except Exception as exc:
+            raise ApprovalRejectionRefused("approval_rejection_not_recorded") from exc
+    return "revoked" if revoked else "none"
 
 
-def _write_rejection_fact(
-    binding: CaptureBinding | None,
-    fact: RunApprovalState,
-) -> bool:
-    """Append the rejected approval fact of a paused operation, if it is pending.
+def reject_stored_pause(
+    store: TaskRunStore,
+    scope: RunScope,
+    task_run_id: str,
+    *,
+    reject_fact: RunApprovalState | None = None,
+) -> str:
+    """Record rejection and revoke the grant of one stored pause, no Agent needed.
 
-    The append is a new record of the same kind, so the run's history stays a
-    log: the pending entry stays and the rejected entry follows it. A reader
-    and a resume take the last entry, which is the decision. A capture-only
-    run, or a pause whose last approval is already decided, writes nothing.
+    Returns a distinguishable result: ``"revoked"`` when an active grant was
+    revoked, ``"claimed"`` when the pause was already claimed by another
+    resume, ``"missing"`` when no continuation exists, or ``"none"`` when there
+    was no active grant left to revoke. A claimed pause writes no rejected fact
+    or outcome. Any storage refusal raises ``ApprovalRejectionRefused``.
     """
-    if binding is None:
-        return False
-    writer = getattr(binding.store, "record_approvals", None)
-    if writer is None:  # pragma: no cover - the durable store always records
-        return False
-    state = _durable_pause_of(binding)
-    if state is None or state.continuation is None:
-        return False
-    if not state.approvals or state.approvals[-1].decision != "pending":
-        return False
-    try:
-        writer(binding.run.scope, binding.run.task_run_id, (fact,))
-    except Exception as exc:  # noqa: BLE001 - a write failure must not hide the cancel
-        _log.warning("rejected approval fact not recorded: %s", exc)
-        return False
-    return True
-
-
-def _revoke_active_grant(binding: CaptureBinding | None, *, reason: str) -> bool:
-    """Revoke the unconsumed grant of a paused run; ``False`` when there is none.
-
-    The grant is read and revoked in one store transaction, so a concurrent
-    resume cannot consume it between the read and the revoke. A run without a
-    durable store, or one whose grant is already spent or gone, revokes
-    nothing and is not an error: the run ends either way.
-    """
-    if binding is None:
-        return False
-    revoker = getattr(binding.store, "revoke_approval_grant", None)
-    if revoker is None:  # pragma: no cover - the durable store always revokes
-        return False
-    state = _durable_pause_of(binding)
-    if state is None or state.continuation is None:
-        return False
-    reader = getattr(binding.store, "approval_grant", None)
-    if reader is None:  # pragma: no cover - the durable store always reads
-        return False
-    grant = reader(
-        binding.run.scope,
-        binding.run.task_run_id,
-        continuation_version=state.continuation_version,
+    return _reject_stored_pause_result(
+        store,
+        scope,
+        task_run_id,
+        reject_fact=reject_fact,
     )
-    if grant is None or grant.revoked_at is not None or grant.consumed_at is not None:
-        return False
-    try:
-        revoked = bool(revoker(binding.run.scope, binding.run.task_run_id, grant.grant_id))
-    except Exception as exc:  # noqa: BLE001 - a revoke failure must not hide the cancel
-        _log.warning("approval grant revoke failed (%s): %s", reason, exc)
-        return False
-    return revoked
 
 
 def _durable_pause_of(binding: CaptureBinding | None) -> RunOperatingState | None:
@@ -1681,6 +1667,21 @@ class AutoPresetRunner:
             cancellation_token=cancellation_token,
         )
 
+    @staticmethod
+    def _claimed_cancel_result(run_id: str) -> dict[str, JSONValue]:
+        """Refusal result for a stale local pause whose Run is already claimed.
+
+        The pause belongs to an active execution now; this process must not
+        write a durable terminal outcome for it. The active Run stops through
+        the regular STOP path.
+        """
+        return {
+            "run_id": run_id,
+            "status": "already_claimed",
+            "error": "resume_already_claimed",
+            "error_code": "resume_already_claimed",
+        }
+
     def cancel(
         self,
         run_id: str,
@@ -1689,34 +1690,53 @@ class AutoPresetRunner:
         reject_fact: RunApprovalState | None = None,
         revoke_grant: bool = True,
     ) -> dict[str, JSONValue] | None:
-        paused = self._paused_runs.pop(run_id, None)
+        paused = self._paused_runs.get(run_id)
         if paused is None:
             return None
+        binding = paused.frame.capture_binding
+        if binding is not None and revoke_grant:
+            # A cancel is a terminal decision: revoke the one-time grant and
+            # record the rejection before clearing the pause. A store refusal
+            # raises ApprovalRejectionRefused; the pause stays in memory so
+            # the caller can retry, and no success is reported with an active
+            # grant. A claimed pause already spent the grant and belongs to an
+            # active Run: drop stale local state without a terminal outcome.
+            outcome = _reject_stored_pause_result(
+                cast("TaskRunStore", binding.store),
+                binding.run.scope,
+                binding.run.task_run_id,
+                reject_fact=reject_fact,
+            )
+            if outcome == "claimed":
+                self._paused_runs.pop(run_id, None)
+                return self._claimed_cancel_result(paused.frame.run_id)
+        elif binding is not None:
+            # Agent.close clears local state without revoking the grant. It is
+            # not a terminal decision: no outcome is written for an unclaimed
+            # pause, and a claimed Run keeps its execution-owned outcome.
+            reader = getattr(binding.store, "run_state", None)
+            if callable(reader):
+                try:
+                    state = reader(binding.run.scope, binding.run.task_run_id)
+                except Exception:  # noqa: BLE001 - close keeps best-effort cleanup
+                    state = None
+                if (
+                    state is not None
+                    and state.continuation is not None
+                    and state.continuation.claimed
+                ):
+                    self._paused_runs.pop(run_id, None)
+                    return self._claimed_cancel_result(paused.frame.run_id)
+        if not revoke_grant:
+            self._paused_runs.pop(run_id, None)
+            return None
+        self._paused_runs.pop(run_id, None)
         state = dict(paused.frame.state)
         state["status"] = AutoRunStatus.CANCELLED.value
         state["error"] = reason
         state["approval"] = {"status": "rejected"}
-        # A cancel is a terminal decision: the one-time grant that would
-        # authorize the pending call is revoked here, in the same place the
-        # rejection is recorded, so no later resume can spend it. The durable
-        # grant row is a fact of the pause, not of this process: when the
-        # binding has a store, the revoke writes there; a capture-only run
-        # has no grant to revoke.
-        if revoke_grant:
-            _revoke_active_grant(
-                paused.frame.capture_binding,
-                reason=reason,
-            )
-        if reject_fact is not None:
-            # A rejection is recorded as the fact it is: the approval entry
-            # of the paused operation becomes rejected, so a reader and a
-            # later resume see "the human refused" and not "still pending".
-            _write_rejection_fact(
-                paused.frame.capture_binding,
-                reject_fact,
-            )
         _write_stop_outcome(
-            RunOperatingStateRecorder.from_binding(paused.frame.capture_binding),
+            RunOperatingStateRecorder.from_binding(binding),
             terminal_reason=TerminalReason.CANCELLED,
             state_changing=bool(paused.continuation.executed),
         )
