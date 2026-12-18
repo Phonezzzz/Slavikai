@@ -682,11 +682,19 @@ class CulMcpBackend(DesktopBackend):
                 # The broker may have spawned the CUL: reconcile this
                 # binding through live_handles and stop it confirmedly
                 # instead of leaving an unaddressed backend beside
-                # the next spawn.
-                self._reconcile_unknown_cul_spawn()
+                # the next spawn. Symmetric with the typed-unconfirmed
+                # and malformed branches: only a confirmed
+                # reconciliation is a plain spawn failure; unproven
+                # death surfaces typed.
+                if self._reconcile_unknown_cul_spawn() == "confirmed":
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        f"broker CUL spawn outcome unknown: {exc}",
+                    ) from exc
                 raise DesktopError(
-                    "desktop_unavailable",
-                    f"broker CUL spawn outcome unknown: {exc}",
+                    "desktop_stop_unconfirmed",
+                    f"broker CUL spawn outcome unknown and the spawned "
+                    f"tree is not confirmed dead: {exc}",
                 ) from exc
             except BrokerUnavailable as exc:
                 raise DesktopError(
@@ -1186,7 +1194,18 @@ class CulMcpBackend(DesktopBackend):
                         self._kill_done.clear()
                         break
             if reconcile:
-                outcome = self._reconcile_unknown_cul_spawn()
+                try:
+                    outcome = self._reconcile_unknown_cul_spawn()
+                except Exception:
+                    # _kill_tree never raises and never leaves
+                    # _kill_done cleared for concurrent waiters: an
+                    # unexpected reconcile error is unconfirmed, and
+                    # the next stop() re-probes.
+                    with self._state_lock:
+                        self._broker_spawn_unknown = True
+                        self._kill_confirmed = False
+                    self._kill_done.set()
+                    return False
                 if outcome == "confirmed":
                     with self._state_lock:
                         self._kill_confirmed = True

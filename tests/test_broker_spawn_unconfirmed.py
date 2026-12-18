@@ -534,3 +534,44 @@ def test_worker_cul_outcome_unknown_no_match_while_inflight_stays_unknown(
         BrokerCapability.LIVE_HANDLES,
         BrokerCapability.LIVE_HANDLES,
     ]
+
+
+def test_worker_cul_outcome_unknown_unproven_surfaces_stop_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    client = _FakeBrokerClient(
+        {
+            BrokerCapability.CUL_SPAWN: [BrokerOutcomeUnknown("connection lost")],
+            BrokerCapability.LIVE_HANDLES: [{"handles": [], "inflight": 1}],
+        }
+    )
+    backend = _cul_backend(tmp_path, client)
+    with pytest.raises(DesktopError) as excinfo:
+        backend._spawn_via_broker(for_read=True, token=None)
+    # Symmetric with the typed-unconfirmed and malformed branches:
+    # death not proven, so the outer code says so.
+    assert excinfo.value.code == "desktop_stop_unconfirmed"
+
+
+def test_worker_cul_stop_reconcile_unexpected_error_does_not_wedge(
+    tmp_path: Path,
+) -> None:
+    client = _FakeBrokerClient(
+        {
+            BrokerCapability.CUL_SPAWN: [BrokerOutcomeUnknown("connection lost")],
+            BrokerCapability.LIVE_HANDLES: [BrokerRemoteError("live_handles_busy", "busy")],
+        }
+    )
+    backend = _cul_backend(tmp_path, client)
+    with pytest.raises(DesktopError):
+        backend._spawn_via_broker(for_read=True, token=None)
+
+    def boom() -> str:
+        raise ValueError("unexpected reconcile failure")
+
+    backend._reconcile_unknown_cul_spawn = boom  # type: ignore[method-assign]
+    # _kill_tree never raises and never leaves _kill_done cleared:
+    # an unexpected reconcile error is unconfirmed, not a wedge for
+    # concurrent stop() waiters.
+    assert backend.stop() is False
+    assert backend._kill_done.is_set()
