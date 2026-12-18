@@ -39,7 +39,7 @@
   approvals, lifecycle, security и межкомпонентных контрактов.
 - Делегировать исследование и независимые части работы субагентам и параллельным агентам.
 - Выбирать независимого reviewer'а по scope и доступности: Codex Review, Gemini Code Assist,
-  Greptile и Antigravity равноправны; резерв — отдельный read-only Freebuff Agent.
+  Greptile, Antigravity и DeepSeek Review равноправны; резерв — отдельный read-only Freebuff Agent.
 - Выполнять rebase своей PR-ветки, `make check`, `make git-check` и fast-forward merge своей
   работы после всех gates.
 - Запрашивать seam у другого двигателя: сформулировать требование и приёмку, реализует владелец.
