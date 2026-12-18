@@ -83,8 +83,8 @@ class ModelConfig:
     def __post_init__(self) -> None:
         for name in ("provider", "model"):
             value = getattr(self, name)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{name} must be a non-empty string")
+            if not isinstance(value, str) or not value.strip() or value != value.strip():
+                raise ValueError(f"{name} must be a non-empty string without padding")
         for name in ("temperature", "top_p"):
             value = getattr(self, name)
             if value is None and name == "top_p":
@@ -94,8 +94,10 @@ class ModelConfig:
                 or not isinstance(value, (int, float))
                 or abs(value) > 2**53 - 1
                 or not math.isfinite(value)
+                or value < 0
+                or (name == "top_p" and value > 1)
             ):
-                raise ValueError(f"{name} must be a finite number")
+                raise ValueError(f"{name} must be a finite number in range")
         for name in ("thinking_enabled", "web_search_enabled"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a boolean")

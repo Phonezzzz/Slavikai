@@ -189,3 +189,14 @@ def test_save_model_configs_mode_0600(tmp_path) -> None:
     path = tmp_path / "model_config.json"
     save_model_configs(ModelConfig(provider="deepseek", model="m", api_key="SECRET"), path)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_model_config_padded_identity_and_sampling_range() -> None:
+    import pytest
+
+    from llm.types import ModelConfig
+
+    with pytest.raises(ValueError):
+        ModelConfig(provider=" deepseek ", model="m")
+    with pytest.raises(ValueError):
+        ModelConfig(provider="deepseek", model="m", top_p=5)
