@@ -238,3 +238,22 @@ def test_corrupt_stored_field_type_is_storage_error(tmp_path: Path) -> None:
     _plant_row(path, "owner", 0, json.dumps(payload))
     with pytest.raises(PreferencesStorageError):
         PreferencesStore(path).get("owner")
+
+
+def test_journal_unlinked_after_open_is_not_corruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+    journal = Path(f"{path}-journal")
+    journal.write_bytes(b"journal")
+    real_open = preferences_store.os.open
+
+    def unlinking_open(target, flags, mode=0o777, **kwargs):
+        fd = real_open(target, flags, mode, **kwargs)
+        if str(target).endswith("-journal"):
+            journal.unlink(missing_ok=True)
+        return fd
+
+    monkeypatch.setattr(preferences_store.os, "open", unlinking_open)
+    assert store.get("owner").value == Preferences()

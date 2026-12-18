@@ -200,7 +200,14 @@ def _qualify_sidecars(path: Path) -> None:
             raise PreferencesStorageError("Служебный файл личных настроек подменён.") from None
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            # st_nlink == 0: the concurrent commit already unlinked
+            # the journal after our open; it is unreachable by
+            # pathname and equally not corruption.
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink not in (0, 1)
+            ):
                 raise PreferencesStorageError("Служебный файл личных настроек подменён.")
             os.fchmod(fd, 0o600)
         finally:
