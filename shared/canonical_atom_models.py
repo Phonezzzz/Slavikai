@@ -40,11 +40,13 @@ class Claim:
             raise ValueError("Claim.stable_key должен быть непустым без пробелов по краям")
         if not self.summary_text.strip():
             raise ValueError("Claim.summary_text должен быть непустым")
-        if not self.source_kind.strip():
-            raise ValueError("Claim.source_kind должен быть непустым")
-        if not self.source_id.strip():
-            raise ValueError("Claim.source_id должен быть непустым")
-        if not (0.0 <= self.confidence <= 1.0):
+        if not self.source_kind.strip() or self.source_kind != self.source_kind.strip():
+            raise ValueError("Claim.source_kind должен быть непустым без пробелов по краям")
+        if not self.source_id.strip() or self.source_id != self.source_id.strip():
+            raise ValueError("Claim.source_id должен быть непустым без пробелов по краям")
+        if type(self.is_explicit) is not bool:
+            raise ValueError("Claim.is_explicit должен быть bool")
+        if isinstance(self.confidence, bool) or not (0.0 <= self.confidence <= 1.0):
             raise ValueError("Claim.confidence должен быть в диапазоне 0..1")
         _validate_utc_iso(self.created_at)
 
@@ -71,7 +73,7 @@ class CanonicalAtom:
             raise ValueError("CanonicalAtom.stable_key должен быть непустым без пробелов по краям")
         if not self.summary_text.strip():
             raise ValueError("CanonicalAtom.summary_text должен быть непустым")
-        if not (0.0 <= self.confidence <= 1.0):
+        if isinstance(self.confidence, bool) or not (0.0 <= self.confidence <= 1.0):
             raise ValueError("CanonicalAtom.confidence должен быть в диапазоне 0..1")
         if self.support_count < 0:
             raise ValueError("CanonicalAtom.support_count должен быть >= 0")
@@ -89,10 +91,10 @@ class ClaimExtractionInput:
     created_at: str
 
     def __post_init__(self) -> None:
-        if not self.source_kind.strip():
-            raise ValueError("ClaimExtractionInput.source_kind должен быть непустым")
-        if not self.source_id.strip():
-            raise ValueError("ClaimExtractionInput.source_id должен быть непустым")
+        if not self.source_kind.strip() or self.source_kind != self.source_kind.strip():
+            raise ValueError("ClaimExtractionInput.source_kind без пробелов по краям")
+        if not self.source_id.strip() or self.source_id != self.source_id.strip():
+            raise ValueError("ClaimExtractionInput.source_id без пробелов по краям")
         _validate_utc_iso(self.created_at)
 
 

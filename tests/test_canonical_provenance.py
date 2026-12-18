@@ -401,3 +401,10 @@ def test_set_pinned_idempotent_revision(tmp_path) -> None:
     assert store.set_pinned(key, True)
     assert store.get_by_stable_key(key).revision == rev
     assert not store.set_pinned("fact:missing", True)
+
+
+def test_claim_padded_source_rejected() -> None:
+    with pytest.raises(ValueError):
+        _claim(source_id=" s1")
+    with pytest.raises(ValueError):
+        _claim(is_explicit="false")  # type: ignore[arg-type]
