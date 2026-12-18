@@ -600,8 +600,15 @@ class HostBridgeDaemon:
                 continue
             except OSError:
                 break
-            thread = threading.Thread(target=self._handle, args=(conn,), daemon=True)
-            thread.start()
+            try:
+                threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            except RuntimeError:
+                # Same class as the broker accept loop: close the
+                # accepted connection instead of leaking it, and keep
+                # accepting — one failed thread start must not kill
+                # the daemon's only accept loop.
+                conn.close()
+                continue
 
     def shutdown(self) -> None:
         self._stop.set()

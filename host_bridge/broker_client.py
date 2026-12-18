@@ -180,11 +180,18 @@ class BrokerClient:
 
     def start_reader(self) -> None:
         """Start the multiplexing reader (after confinement restrict)."""
-        if self._reader_thread is not None:
-            return
-        thread = threading.Thread(target=self._read_loop, name="broker-client-reader", daemon=True)
-        self._reader_thread = thread
-        thread.start()
+        with self._pending_lock:
+            if self._reader_thread is not None:
+                return
+            thread = threading.Thread(
+                target=self._read_loop, name="broker-client-reader", daemon=True
+            )
+            # Publish only after a successful start: request() routes
+            # into the multiplexed path on _reader_thread alone, so a
+            # published-but-unstarted reader would wedge every later
+            # request and block any retry of start_reader().
+            thread.start()
+            self._reader_thread = thread
 
     def request(
         self,

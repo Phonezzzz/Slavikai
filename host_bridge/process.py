@@ -2379,14 +2379,20 @@ class HostProcessService:
         # start_reaper() after restrict, so the reaper inherits the
         # domain. Default behaviour is unchanged.
         self._reaper_started = False
+        self._reaper_lock = threading.Lock()
         if autostart_reaper:
             self.start_reaper()
 
     def start_reaper(self) -> None:
         """Start the reaper thread once (idempotent)."""
-        if not self._reaper_started:
-            self._reaper_started = True
+        with self._reaper_lock:
+            if self._reaper_started:
+                return
+            # Flag only after a successful start: a failed start
+            # must stay retryable, and shutdown() joins the reaper
+            # on this flag alone (joining an unstarted thread raises).
             self._reaper.start()
+            self._reaper_started = True
 
     # -- availability / probe ------------------------------------------------
 

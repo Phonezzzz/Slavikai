@@ -557,21 +557,33 @@ class HostDiagService:
         numbers. A completed probe is removed from the registry, so
         the next call probes the root anew.
         """
-        probes: list[_DiskProbe] = []
+        probes: list[_DiskProbe | None] = []
         for root in roots:
             with self._probe_lock:
                 probe = self._probes.get(root.id)
                 if probe is None:
                     probe = _DiskProbe(root, self._disk_usage_fn, self._probe_lock)
                     self._probes[root.id] = probe
-                    probe.start()
+                    try:
+                        probe.start()
+                    except RuntimeError:
+                        # Roll the registry entry back: a published
+                        # but unstarted probe never sets done, so
+                        # every later call would reuse it (and join
+                        # an unstarted thread). Degrade this root to
+                        # null for this call; the next call re-probes.
+                        del self._probes[root.id]
+                        probe = None
             probes.append(probe)
         deadline = time.monotonic() + budget_s
         for probe in probes:
-            probe.thread.join(max(0.0, deadline - time.monotonic()))
+            if probe is not None:
+                probe.thread.join(max(0.0, deadline - time.monotonic()))
         results: dict[str, tuple[int, int, int] | None] = {}
         for root, probe in zip(roots, probes, strict=True):
-            if probe.done:
+            if probe is None:
+                results[root.id] = None
+            elif probe.done:
                 results[root.id] = probe.result()
                 with self._probe_lock:
                     if self._probes.get(root.id) is probe:

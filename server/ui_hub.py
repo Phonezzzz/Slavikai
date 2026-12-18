@@ -1352,12 +1352,10 @@ class UIHub:
                 raise FolderCapacityError("folder capacity exceeded")
             folder_id = uuid.uuid4().hex
             now = _utc_iso_now()
-            self._folders[folder_id] = _FolderState(
-                principal_id=normalized_principal,
-                name=normalized,
-                created_at=now,
-                updated_at=now,
-            )
+            # Persist before publishing, under the same lock: a save
+            # failure must leave no folder behind — a published but
+            # unpersisted folder would occupy budget and answer the
+            # duplicate lookup above as if it existed (DOT P2).
             self._storage.save_folder(
                 PersistedFolder(
                     folder_id=folder_id,
@@ -1366,6 +1364,12 @@ class UIHub:
                     updated_at=now,
                     principal_id=normalized_principal,
                 ),
+            )
+            self._folders[folder_id] = _FolderState(
+                principal_id=normalized_principal,
+                name=normalized,
+                created_at=now,
+                updated_at=now,
             )
             return {
                 "folder_id": folder_id,

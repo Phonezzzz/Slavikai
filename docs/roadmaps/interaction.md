@@ -162,8 +162,17 @@ handle bindings у broker-а, live_handles сверка при рестарте 
 `SLAVIK_HOST_BRIDGE_BROKER=enforced` рядом с confinement — confined +
 profiles/desktop с broker служат, без broker прежний typed отказ,
 дефолт не изменён, смерть broker typed при живом fs/diag. Broker без
-OS FS-границы — исключение по §5.4. Claim
-`runtime.host_bridge.daemon` v38, по-прежнему partial: включение
+OS FS-границы — исключение по §5.4. Откат резерва/публикации при сбое
+`Thread.start()` классом: broker откатывает `inflight` под тем же lock и
+закрывает соединение (барьер сверки `live_handles` не висит
+`live_handles_busy` до рестарта broker, DOT P2 по #421), accept-циклы
+broker и daemon закрывают принятое соединение и продолжают принимать, CUL
+child без reader/stderr-потоков убивается и снимается с публикации (typed
+`desktop_unavailable`, неподтверждённый kill остаётся для повторного
+STOP), broker-client reader, process reaper и diag disk-probe публикуют
+поток/флаг/запись реестра только после успешного старта (сбой probe — null
+для root на этот вызов). Claim
+`runtime.host_bridge.daemon` v39, по-прежнему partial: включение
 confinement по умолчанию после owner-live (§9.3, свежее согласие
 Owner) и T11 acceptance остаются открытыми.
 
@@ -526,10 +535,14 @@ maxlength, граница серверная и общая для всех пу�
 (case-insensitive, тот же principal) при достигнутом cap возвращает
 существующую папку, чужие folders считаются только в total.
 Restore over-cap ничего не удаляет и не вытесняет: list/assign
-продолжают работать, новые создания отказывают. Claim
-`identity.principal_isolation` v17 (partial — остаток ниже
+продолжают работать, новые создания отказывают. Создание папки сначала
+сохраняет, затем публикует под тем же lock: сбой записи не оставляет
+папку, занимающую бюджет и отвечающую duplicate lookup как существующая,
+повтор — настоящее создание (DOT P2 по #489). Claim
+`identity.principal_isolation` v18 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 bounded folders — `tests/test_bounded_folders.py`,
+rollback резерва/публикации — `tests/test_reserve_rollback.py`,
 audio — `tests/test_principal_audio_isolation.py`,
 trace attribution — `tests/test_trace_principal_attribution.py`.
 

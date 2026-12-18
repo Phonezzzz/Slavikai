@@ -394,8 +394,15 @@ class BrokerServer:
                 continue
             except OSError:
                 break
-            thread = threading.Thread(target=self._handle_connection, args=(conn,), daemon=True)
-            thread.start()
+            try:
+                threading.Thread(target=self._handle_connection, args=(conn,), daemon=True).start()
+            except RuntimeError:
+                # Thread creation failed (resource exhaustion): close
+                # the accepted connection instead of leaking it, and
+                # keep accepting — one failed start must not kill the
+                # broker's only accept loop.
+                conn.close()
+                continue
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -456,10 +463,23 @@ class BrokerServer:
                 with self._conn_cond:
                     state = self._connections[conn_id]
                     state.inflight += 1
-                thread = threading.Thread(
-                    target=self._serve_frame, args=(conn_id, line, respond), daemon=True
-                )
-                thread.start()
+                try:
+                    threading.Thread(
+                        target=self._serve_frame,
+                        args=(conn_id, line, respond),
+                        daemon=True,
+                    ).start()
+                except RuntimeError:
+                    # The decrement lives in the thread that never
+                    # started: roll the reservation back under the
+                    # same lock or the reconciliation barrier answers
+                    # live_handles_busy until the broker restarts
+                    # (DOT P2). This connection closes; later workers
+                    # reconcile normally.
+                    with self._conn_cond:
+                        self._connections[conn_id].inflight -= 1
+                        self._conn_cond.notify_all()
+                    return
         except (OSError, ValueError):
             pass
         finally:
@@ -692,15 +712,34 @@ class BrokerServer:
                 with self._children_lock:
                     self._cul_children.pop(handle.handle_id, None)
             raise BrokerError("desktop_unavailable", "CUL spawn was stopped before it completed")
-        threading.Thread(
-            target=self._read_cul_lines, args=(child,), daemon=True, name="broker-cul-reader"
-        ).start()
-        threading.Thread(
-            target=self._drain_cul_stderr,
-            args=(child,),
-            daemon=True,
-            name="broker-cul-stderr",
-        ).start()
+        try:
+            threading.Thread(
+                target=self._read_cul_lines,
+                args=(child,),
+                daemon=True,
+                name="broker-cul-reader",
+            ).start()
+            threading.Thread(
+                target=self._drain_cul_stderr,
+                args=(child,),
+                daemon=True,
+                name="broker-cul-stderr",
+            ).start()
+        except RuntimeError as exc:
+            # The child is already published but has no reader/stderr
+            # drain (its pipes would fill and wedge it): kill it and
+            # unpublish, exactly like the stopped-before-launch path
+            # above, instead of reporting a failed spawn beside a
+            # live unmonitored CUL. An unconfirmed kill keeps the
+            # child registered so STOP can retry it.
+            if self._kill_cul_child(child):
+                self._handles.confirm_stopped(handle.handle_id)
+                with self._children_lock:
+                    self._cul_children.pop(handle.handle_id, None)
+            raise BrokerError(
+                "desktop_unavailable",
+                f"could not start CUL relay threads: {exc}",
+            ) from exc
         return {
             "handle_id": handle.handle_id,
             "generation": handle.generation,
