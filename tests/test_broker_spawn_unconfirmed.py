@@ -398,8 +398,11 @@ def _process_service(client: _FakeBrokerClient) -> HostProcessService:
     killed: list[Any] = []
 
     class _Spawner:
-        def kill_all(self, handle: Any) -> None:
+        def kill_all(self, handle: Any, *, timeout_s: float = 5.0) -> None:
             killed.append(handle)
+
+        def signal_tree(self, handle: Any, sig: int, *, timeout_s: float = 5.0) -> None:
+            return None
 
     service._spawner = _Spawner()  # type: ignore[assignment]
     service._killed = killed  # type: ignore[attr-defined]
@@ -575,3 +578,102 @@ def test_worker_cul_stop_reconcile_unexpected_error_does_not_wedge(
     # concurrent stop() waiters.
     assert backend.stop() is False
     assert backend._kill_done.is_set()
+
+
+def _retained_process_record() -> _Record:
+    from host_bridge.process import SpawnHandle, scope_unit_name
+
+    record = _process_record()
+    record.handle = SpawnHandle(
+        popen=None,
+        unit_name=scope_unit_name("testns", "proc-1"),
+        cgroup_path=None,
+        run_dir=Path("/tmp/run-base/proc-1"),
+    )
+    record.spawn_started = True
+    record.kill_requested = True
+    record.kill_reason = "cancelled"
+    record.state = "killing"
+    record.kill_deadline = 0.0
+    return record
+
+
+def _live_process_entry(**overrides: Any) -> dict[str, Any]:
+    from host_bridge.process import scope_unit_name
+
+    entry: dict[str, Any] = {
+        "handle_id": "h7",
+        "generation": 5,
+        "kind": "process",
+        "principal_id": "p1",
+        "run_id": "r1",
+        "unit_name": scope_unit_name("testns", "proc-1"),
+    }
+    entry.update(overrides)
+    return {"handles": [entry], "inflight": 0}
+
+
+def test_reaper_readopts_binding_before_kill_all() -> None:
+    # DOT P2 on #509: the first live_handles adoption failed, the
+    # record stayed killing without a generation binding, and
+    # kill_all without one is a no-op. The reaper must re-adopt
+    # handle+generation before destroying, never kill by unit name.
+    client = _FakeBrokerClient({BrokerCapability.LIVE_HANDLES: [_live_process_entry()]})
+    service = _process_service(client)
+    record = _retained_process_record()
+    service._records = {"proc-1": record}  # type: ignore[attr-defined]
+    service._lock = threading.Lock()  # type: ignore[attr-defined]
+    service._refresh = lambda rec: None  # type: ignore[method-assign]
+    service._try_finalize = lambda rec, **kw: False  # type: ignore[method-assign]
+    service._sweep_finished = lambda: None  # type: ignore[method-assign]
+    service._reap_once()
+    assert record.handle is not None
+    assert record.handle.broker_handle_id == "h7"
+    assert record.handle.broker_generation == 5
+    assert service._killed == [record.handle]  # type: ignore[attr-defined]
+
+
+def test_binding_adoption_rejects_foreign_binding() -> None:
+    client = _FakeBrokerClient(
+        {BrokerCapability.LIVE_HANDLES: [_live_process_entry(principal_id="other")]}
+    )
+    service = _process_service(client)
+    record = _retained_process_record()
+    assert service._ensure_broker_binding(record) is False
+    assert record.handle is not None
+    assert record.handle.broker_handle_id is None
+
+
+def test_repeat_stop_run_readopts_binding_within_budget() -> None:
+    import time
+
+    from host_bridge.fs import CancelToken
+
+    client = _FakeBrokerClient({BrokerCapability.LIVE_HANDLES: [_live_process_entry()]})
+    service = _process_service(client)
+    record = _retained_process_record()
+    service._records = {"proc-1": record}  # type: ignore[attr-defined]
+    service._lock = threading.Lock()  # type: ignore[attr-defined]
+    service._stopped_runs = {}  # type: ignore[attr-defined]
+    service._try_finalize = lambda rec, **kw: False  # type: ignore[method-assign]
+
+    class _Emitter:
+        def build_projection(self, **kw: Any) -> dict[str, Any]:
+            return {}
+
+        def frame_fits(self, result: Any, request_id: Any) -> bool:
+            return True
+
+        def finalize(self, projection: Any, *, fields: Any) -> dict[str, Any]:
+            return {}
+
+    service._effect_emitter = _Emitter()  # type: ignore[assignment]
+    result = service._stop_run(
+        {"run_id": "r1"}, "req-1", CancelToken(deadline=time.monotonic() + 0.5), principal_id="p1"
+    )
+    # Adoption happens inside the STOP budget, before the wait
+    # loop's kill_all, so the destroy is generation-bound.
+    assert result["all_final"] is False
+    assert record.handle is not None
+    assert record.handle.broker_handle_id == "h7"
+    assert record.handle.broker_generation == 5

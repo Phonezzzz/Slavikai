@@ -2883,7 +2883,9 @@ class HostProcessService:
         except Exception:
             pass  # reaper retries; settlement stays unconfirmed
 
-    def _adopt_broker_process_binding(self, record: _Record) -> tuple[str | None, int | None]:
+    def _adopt_broker_process_binding(
+        self, record: _Record, *, timeout_s: float = 10.0
+    ) -> tuple[str | None, int | None]:
         """Learn the generation binding of this record's live handle.
 
         The broker already answered the spawn (typed unconfirmed),
@@ -2895,7 +2897,9 @@ class HostProcessService:
         assert self._broker_client is not None
         expected_unit = scope_unit_name(self._scope_namespace, record.process_id)
         try:
-            live = self._broker_client.request(BrokerCapability.LIVE_HANDLES, {}, timeout_s=10.0)
+            live = self._broker_client.request(
+                BrokerCapability.LIVE_HANDLES, {}, timeout_s=max(timeout_s, 0.1)
+            )
         except (BrokerUnavailable, BrokerRemoteError):
             return None, None
         handles = live.get("handles")
@@ -2906,6 +2910,13 @@ class HostProcessService:
                 continue
             if entry.get("kind") != "process" or entry.get("unit_name") != expected_unit:
                 continue
+            if (entry.get("principal_id"), entry.get("run_id")) != (
+                record.principal_id,
+                record.run_id,
+            ):
+                # Same deterministic unit, foreign ownership: never
+                # adopt another run's handle for this record.
+                return None, None
             handle_id = entry.get("handle_id")
             generation = entry.get("generation")
             if (
@@ -2917,6 +2928,33 @@ class HostProcessService:
                 return handle_id, generation
             return None, None
         return None, None
+
+    def _ensure_broker_binding(self, record: _Record, *, timeout_s: float = 10.0) -> bool:
+        """Re-adopt the generation binding of a retained record.
+
+        DOT P2 on #509: if the first live_handles adoption failed
+        (transient broker error, snapshot race), the record stayed
+        ``killing`` without a binding and every later kill_all was
+        a no-op — a possibly-live scope with no addressable STOP in
+        this worker. Repeat STOP, _kill, the reaper and shutdown
+        call this before signalling/destroying: restore
+        handle+generation by deterministic unit + ownership
+        binding, then act generation-bound. The name-only kill
+        ban stands: without a binding nothing is sent.
+        """
+        handle = record.handle
+        if handle is None or self._broker_client is None:
+            return False
+        if handle.broker_handle_id is not None and handle.broker_generation is not None:
+            return True
+        if timeout_s <= 0:
+            return False
+        handle_id, generation = self._adopt_broker_process_binding(record, timeout_s=timeout_s)
+        if handle_id is None or generation is None:
+            return False
+        handle.broker_handle_id = handle_id
+        handle.broker_generation = generation
+        return True
 
     def _spawn_via_broker(
         self,
@@ -3603,6 +3641,7 @@ class HostProcessService:
             record.state = "killing"
             record.kill_deadline = time.monotonic() + KILL_GRACE_S
             if record.handle is not None:
+                self._ensure_broker_binding(record, timeout_s=min(token.remaining_s, 2.0))
                 self._spawner.signal_tree(record.handle, signal.SIGTERM)
         deadline = time.monotonic() + min(token.remaining_s, 4.0)
         while time.monotonic() < deadline:
@@ -3610,6 +3649,11 @@ class HostProcessService:
                 return _answer(record.state, record.exit_code, record.exit_signal)
             if time.monotonic() >= record.kill_deadline:
                 if record.handle is not None:
+                    # Repeat kill of a retained record whose first
+                    # adoption failed: re-adopt before destroying.
+                    self._ensure_broker_binding(
+                        record, timeout_s=max(deadline - time.monotonic(), 0.0)
+                    )
                     self._spawner.kill_all(record.handle)
             time.sleep(0.05)
         return _answer("killing", None, None)
@@ -3734,6 +3778,14 @@ class HostProcessService:
         # deadline and turn STOP into a request_timeout instead
         # of the specified all_final:false answer.
         deadline = stop_deadline
+        # Retained records whose first binding adoption failed get
+        # a fresh adoption inside the shared STOP budget, before
+        # any signal/destroy: without a generation kill_all is a
+        # no-op and the scope would stay unaddressable (DOT P2 on
+        # #509). Adoption failure keeps the fail-closed no-kill.
+        for record in targets:
+            if not record.final and record.handle is not None:
+                self._ensure_broker_binding(record, timeout_s=max(deadline - time.monotonic(), 0.0))
         for handle in to_signal:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -3974,9 +4026,13 @@ class HostProcessService:
                 record.state = "killing"
                 record.kill_deadline = now + KILL_GRACE_S
                 if record.handle is not None:
+                    self._ensure_broker_binding(record, timeout_s=2.0)
                     self._spawner.signal_tree(record.handle, signal.SIGTERM)
             if record.state == "killing" and now >= record.kill_deadline:
                 if record.handle is not None:
+                    # Re-adopt a binding the spawn-time adoption
+                    # missed; without it kill_all sends nothing.
+                    self._ensure_broker_binding(record, timeout_s=2.0)
                     self._spawner.kill_all(record.handle)
             if record.state in ("running", "killing"):
                 self._refresh(record)
@@ -4117,6 +4173,7 @@ class HostProcessService:
             records = list(self._records.values())
         for record in records:
             if not record.final and record.handle is not None:
+                self._ensure_broker_binding(record, timeout_s=2.0)
                 self._spawner.kill_all(record.handle)
         # A final best-effort finalize so no record is left "running".
         for record in records:

@@ -184,7 +184,11 @@ malformed handle (CUL и process) сверяется по binding/unit, а не
 соединения, кроме самого snapshot), поэтому пустой snapshot рядом с
 незавершённым запросом не считается доказательством отсутствия, а упавшая
 сверка помечает backend: повторный STOP пере-сверяется и не отчитывается
-confirmed над возможно живым деревом. Claim
+confirmed над возможно живым деревом. Process-запись, чья первая adoption
+binding упала, пере-adopt'ит handle+generation (unit + ownership binding,
+чужая привязка не принимается) на повторном STOP/`_kill`/reaper/shutdown
+в оставшемся бюджете и только затем уничтожается generation-bound; kill
+по одному имени по-прежнему запрещён (DOT P2 по #509). Claim
 `runtime.host_bridge.daemon` v40, по-прежнему partial: включение
 confinement по умолчанию после owner-live (§9.3, свежее согласие
 Owner) и T11 acceptance остаются открытыми.
