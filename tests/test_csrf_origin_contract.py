@@ -382,9 +382,7 @@ def test_explicit_default_port_is_the_same_origin() -> None:
                     {"Origin": "https://example.test:443", "Host": "example.test:443"},
                 ),
             ):
-                created = await client.post(
-                    "/ui/api/folders", json={"name": name}, headers=headers
-                )
+                created = await client.post("/ui/api/folders", json={"name": name}, headers=headers)
                 assert created.status == 200, (name, created.status)
             for name, headers in (
                 (
@@ -400,9 +398,7 @@ def test_explicit_default_port_is_the_same_origin() -> None:
                     {"Origin": "https://example.test:80", "Host": "example.test"},
                 ),
             ):
-                refused = await client.post(
-                    "/ui/api/folders", json={"name": name}, headers=headers
-                )
+                refused = await client.post("/ui/api/folders", json={"name": name}, headers=headers)
                 assert refused.status == 403, (name, refused.status)
             folders = await (await client.get("/ui/api/folders")).json()
             assert {folder["name"] for folder in folders["folders"]} == {
