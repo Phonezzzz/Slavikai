@@ -597,16 +597,18 @@
       "scope": "configuration",
       "status": "implemented",
       "owner": "settings",
-      "version": 2,
+      "version": 3,
       "source": "docs/SOURCE_OF_TRUTH.md",
       "verified_by": [
         "tests/test_response_preferences.py",
         "tests/test_auto_native_continuation.py",
         "tests/test_preferences_store.py",
         "tests/ui_api/test_personal_preferences.py",
-        "ui/src/app/__tests__/settings-loading.test.tsx"
+        "ui/src/app/__tests__/settings-loading.test.tsx",
+        "tests/test_preferences_qualification.py",
+        "server/preferences_store.py"
       ],
-      "summary": "Browser personal preferences are principal-scoped with subject-bound CAS, independent installation permissions, defaults for new principals and no import of global personal values; new browser model requests consume tone/instructions as user input without modifying system prompts or policy; tool continuations retain their original messages and Bearer requests use defaults."
+      "summary": "Browser personal preferences are principal-scoped with subject-bound CAS, independent installation permissions, defaults for new principals and no import of global personal values; new browser model requests consume tone/instructions as user input without modifying system prompts or policy; tool continuations retain their original messages and Bearer requests use defaults. The preferences database pathname is qualified before every connect: pre-planted symlinks at the file, parent directory, or SQLite sidecars, foreign owners, non-regular or hardlinked files, and group/other-writable parents are refused typed before any read, write, or chmod follows them; the file is tightened to 0600 through an O_NOFOLLOW fd, a missing parent is created 0700, and a database deleted after construction is not silently recreated as defaults. The schema must be exactly the canonical preferences table (foreign schema, planted triggers, and non-SQLite files are refused) and a stored row must be the canonical document update() writes (bounded integer revision, duplicate-free bounded payload; partial patches and reset markers are corruption). Principal ids are canonicalized so whitespace aliases do not create separate rows. Residual: SQLite opens by pathname, so a swap between qualification and connect is not claimed closed, and ancestors above the parent directory are not qualified."
     },
     {
       "id": "memory.embedding_defaults",

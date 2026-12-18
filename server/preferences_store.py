@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -12,9 +14,39 @@ from shared.models import JSONValue
 
 PERSONAL_FIELDS = frozenset({"personalization", "appearance", "composer", "reset_preferences"})
 
+# The store holds every principal's personal system prompt in one
+# SQLite file under ``.run/``.  It is opened by pathname on every
+# get/update, so the pathname itself is part of the trust boundary:
+# a pre-planted symlink at the file, its parent directory, or a
+# SQLite sidecar (-journal/-wal/-shm) must never redirect reads,
+# writes, or the mode-tightening chmod to a foreign target, and a
+# stored row that this code could not have written (foreign schema,
+# planted trigger, non-canonical revision/payload) is corruption,
+# not data to interpret leniently.  Qualification runs before every
+# connect, not only at construction, because the file can be swapped
+# after the store is built.  The remaining race -- swapping the
+# pathname between qualification and sqlite3.connect -- is not
+# claimed closed: SQLite opens by pathname, so the guarantee is
+# against pre-planted entries, like the browser profile pathname
+# handed to Chromium.  Ancestors above the parent directory are not
+# qualified.
+_MAX_DATABASE_BYTES = 16 * 1024 * 1024
+_MAX_STORED_PAYLOAD_CHARS = 262_144
+_MAX_REVISION = 2**62
+_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
+_EXPECTED_COLUMNS = [
+    ("principal_id", "TEXT", 1),
+    ("revision", "INTEGER", 0),
+    ("payload", "TEXT", 0),
+]
+
 
 class PreferencesConflictError(Exception):
     pass
+
+
+class PreferencesStorageError(ValueError):
+    """The on-disk preferences store is not the file this code owns."""
 
 
 @dataclass(frozen=True)
@@ -98,52 +130,195 @@ class PreferencesSnapshot:
         return f'"preferences-{self.subject}-{self.revision}"'
 
 
+def _canonical_principal(principal_id: str) -> str:
+    if not isinstance(principal_id, str):
+        raise ValueError("principal_id обязателен.")
+    canonical = principal_id.strip()
+    if (
+        not canonical
+        or len(canonical) > 512
+        or any(ord(char) < 32 or ord(char) == 127 for char in canonical)
+    ):
+        raise ValueError("principal_id обязателен.")
+    return canonical
+
+
+def _qualify_parent(parent: Path) -> None:
+    try:
+        info = parent.lstat()
+    except FileNotFoundError:
+        parent.mkdir(parents=True, mode=0o700)
+        parent.chmod(0o700)
+        info = parent.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise PreferencesStorageError("Каталог личных настроек не является каталогом.")
+    if info.st_uid != os.geteuid():
+        raise PreferencesStorageError("Каталог личных настроек принадлежит другому владельцу.")
+    if info.st_mode & 0o022:
+        raise PreferencesStorageError("Каталог личных настроек доступен для записи другим.")
+
+
+def _qualify_file(path: Path, *, create: bool) -> None:
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        raise PreferencesStorageError("Файл личных настроек отсутствует.") from None
+    except OSError:
+        raise PreferencesStorageError("Файл личных настроек недоступен.") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise PreferencesStorageError("Файл личных настроек не является обычным файлом.")
+        if info.st_uid != os.geteuid():
+            raise PreferencesStorageError("Файл личных настроек принадлежит другому владельцу.")
+        if info.st_nlink != 1:
+            raise PreferencesStorageError("Файл личных настроек имеет дополнительные ссылки.")
+        if info.st_size > _MAX_DATABASE_BYTES:
+            raise PreferencesStorageError("Файл личных настроек превышает допустимый размер.")
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+def _qualify_sidecars(path: Path) -> None:
+    for suffix in _SIDECAR_SUFFIXES:
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise PreferencesStorageError("Служебный файл личных настроек подменён.")
+        if info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise PreferencesStorageError("Служебный файл личных настроек подменён.")
+        _qualify_file(sidecar, create=False)
+
+
+def _validate_schema(conn: sqlite3.Connection, *, require_table: bool) -> None:
+    try:
+        objects = conn.execute(
+            "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_autoindex_%'"
+        ).fetchall()
+        columns = [
+            (row[1], row[2].upper(), row[5])
+            for row in conn.execute("PRAGMA table_info(preferences)").fetchall()
+        ]
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.DatabaseError:
+        raise PreferencesStorageError("Повреждены сохранённые личные настройки.") from None
+    if not objects and not require_table:
+        return
+    if objects != [("table", "preferences")] or columns != _EXPECTED_COLUMNS:
+        raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
+
+
+def _parse_stored_payload(raw: object) -> Preferences:
+    if not isinstance(raw, str) or len(raw) > _MAX_STORED_PAYLOAD_CHARS:
+        raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
+
+    def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
+            result[key] = value
+        return result
+
+    def reject_constant(_value: str) -> object:
+        raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
+
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=reject_duplicates,
+            parse_constant=reject_constant,
+        )
+    except PreferencesStorageError:
+        raise
+    except (json.JSONDecodeError, RecursionError):
+        raise PreferencesStorageError("Повреждены сохранённые личные настройки.") from None
+    if not isinstance(parsed, dict):
+        raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
+    value = Preferences().patched(parsed)
+    # Only the canonical document update() writes is data; a partial
+    # patch, a reset marker, or a value patched() would normalize
+    # (unstripped tone) was not written by this store.
+    if value.to_dict() != parsed:
+        raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
+    return value
+
+
 class PreferencesStore:
     def __init__(self, path: Path) -> None:
         self._path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch(mode=0o600, exist_ok=True)
-        path.chmod(0o600)
-        with closing(sqlite3.connect(path, check_same_thread=False)) as conn, conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS preferences "
-                "(principal_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)"
-            )
+        _qualify_parent(path.parent)
+        _qualify_file(path, create=True)
+        _qualify_sidecars(path)
+        with closing(self._connect()) as conn, conn:
+            _validate_schema(conn, require_table=False)
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS preferences "
+                    "(principal_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, "
+                    "payload TEXT NOT NULL)"
+                )
+            except sqlite3.OperationalError:
+                raise
+            except sqlite3.DatabaseError:
+                raise PreferencesStorageError("Повреждены сохранённые личные настройки.") from None
+            _validate_schema(conn, require_table=True)
+
+    def _connect(self) -> sqlite3.Connection:
+        _qualify_parent(self._path.parent)
+        _qualify_file(self._path, create=False)
+        _qualify_sidecars(self._path)
+        conn = sqlite3.connect(self._path, timeout=30.0, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout = 30000")
+        return conn
 
     @staticmethod
     def _read(conn: sqlite3.Connection, principal_id: str) -> PreferencesSnapshot:
-        if not principal_id.strip():
-            raise ValueError("principal_id обязателен.")
+        canonical = _canonical_principal(principal_id)
+        _validate_schema(conn, require_table=True)
         row = conn.execute(
-            "SELECT revision, payload FROM preferences WHERE principal_id = ?", (principal_id,)
+            "SELECT revision, payload FROM preferences WHERE principal_id = ?", (canonical,)
         ).fetchone()
         if row is None:
-            return PreferencesSnapshot(Preferences(), 0, principal_id)
-        raw = json.loads(row[1])
-        if not isinstance(raw, dict):
-            raise ValueError("Повреждены сохранённые личные настройки.")
-        return PreferencesSnapshot(Preferences().patched(raw), row[0], principal_id)
+            return PreferencesSnapshot(Preferences(), 0, canonical)
+        revision = row[0]
+        if (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or not 0 <= revision < _MAX_REVISION
+        ):
+            raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
+        return PreferencesSnapshot(_parse_stored_payload(row[1]), revision, canonical)
 
     def get(self, principal_id: str) -> PreferencesSnapshot:
-        with closing(sqlite3.connect(self._path, check_same_thread=False)) as conn:
+        with closing(self._connect()) as conn:
             return self._read(conn, principal_id)
 
     def update(
         self, principal_id: str, *, expected_etag: str, payload: dict[str, object]
     ) -> PreferencesSnapshot:
-        with closing(sqlite3.connect(self._path, check_same_thread=False)) as conn, conn:
+        canonical = _canonical_principal(principal_id)
+        with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            current = self._read(conn, principal_id)
+            current = self._read(conn, canonical)
             if current.etag != expected_etag:
                 raise PreferencesConflictError("Настройки изменились или сменился пользователь.")
             updated = PreferencesSnapshot(
-                current.value.patched(payload), current.revision + 1, principal_id
+                current.value.patched(payload), current.revision + 1, canonical
             )
             conn.execute(
                 "INSERT INTO preferences VALUES (?, ?, ?) ON CONFLICT(principal_id) DO UPDATE "
                 "SET revision = excluded.revision, payload = excluded.payload",
                 (
-                    principal_id,
+                    canonical,
                     updated.revision,
                     json.dumps(updated.value.to_dict(), ensure_ascii=False),
                 ),

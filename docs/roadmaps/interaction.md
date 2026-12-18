@@ -442,6 +442,29 @@ session download/export привязаны к principal сессии. Claim
 audio — `tests/test_principal_audio_isolation.py`,
 trace attribution — `tests/test_trace_principal_attribution.py`.
 
+Хранилище личных настроек (`.run/preferences.db`, все principals в одном
+SQLite-файле с личными system prompt) квалифицируется перед каждым
+connect, а не только при конструкции: pre-planted symlink на файл,
+родительский каталог или SQLite sidecar (`-journal`/`-wal`/`-shm`),
+foreign owner, non-regular, hardlink, group/other-writable родитель и
+подмена файла symlink-ом после конструкции отклоняются typed
+`PreferencesStorageError` до чтения/записи/chmod по чужой цели; файл
+затягивается в `0600` через fd (`O_NOFOLLOW`), отсутствующий родитель
+создаётся `0700`, удалённый после конструкции файл молча не пересоздаётся
+в defaults. Схема валидируется по форме (ровно таблица `preferences` с
+каноническими колонками; чужая схема, planted trigger и не-SQLite файл —
+отказ), сохранённая строка — только канонический документ, который пишет
+`update()` (revision — bounded int, payload без дублей ключей и
+non-finite, bounded размер; partial patch, reset-маркер и значения,
+которые `patched()` нормализовал бы, — коррупция, не данные).
+`principal_id` канонизируется (strip, без control-символов), пробельный
+alias не создаёт отдельную строку. Честный остаток: SQLite открывает файл
+по pathname, поэтому гонка подмены между квалификацией и connect не
+закрыта (гарантия — от pre-planted записей, как pathname профиля браузера
+для Chromium); предки выше родительского каталога не квалифицируются.
+Claim `settings.principal_preferences` v3, тесты —
+`tests/test_preferences_qualification.py`.
+
 **Остаток.** Claim остаётся partial. Существующие сессии member с уже
 установленным yolo/desktop не мигрируются молча — решение Owner, если такие
 существуют. Member с index-профилем

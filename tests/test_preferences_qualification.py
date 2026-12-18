@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from server.preferences_store import Preferences, PreferencesStore
+
+
+def _plant_row(path: Path, principal: str, revision: object, payload: object) -> None:
+    PreferencesStore(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO preferences VALUES (?, ?, ?)",
+            (principal, revision, payload),
+        )
+        conn.commit()
+
+
+def test_symlinked_database_file_is_refused_and_target_untouched(tmp_path: Path) -> None:
+    victim = tmp_path / "victim.db"
+    victim.write_bytes(b"victim-content")
+    victim.chmod(0o644)
+    link = tmp_path / "preferences.db"
+    link.symlink_to(victim)
+    with pytest.raises(ValueError):
+        PreferencesStore(link)
+    assert victim.read_bytes() == b"victim-content"
+    assert victim.stat().st_mode & 0o777 == 0o644
+
+
+def test_symlinked_parent_directory_is_refused(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "linkdir"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(ValueError):
+        PreferencesStore(link / "preferences.db")
+    assert list(real.iterdir()) == []
+
+
+def test_group_or_other_writable_parent_is_refused(tmp_path: Path) -> None:
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    parent.chmod(0o777)
+    with pytest.raises(ValueError):
+        PreferencesStore(parent / "preferences.db")
+
+
+def test_missing_parent_is_created_private(tmp_path: Path) -> None:
+    parent = tmp_path / "run"
+    store = PreferencesStore(parent / "preferences.db")
+    assert parent.stat().st_mode & 0o777 == 0o700
+    assert store.get("owner").value == Preferences()
+
+
+def test_non_regular_database_path_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.db"
+    path.mkdir()
+    with pytest.raises(ValueError):
+        PreferencesStore(path)
+
+
+def test_hardlinked_database_file_is_refused(tmp_path: Path) -> None:
+    store = PreferencesStore(tmp_path / "preferences.db")
+    store.update(
+        "owner",
+        expected_etag=store.get("owner").etag,
+        payload={"appearance": {"theme": "oled"}},
+    )
+    os.link(tmp_path / "preferences.db", tmp_path / "alias.db")
+    with pytest.raises(ValueError):
+        PreferencesStore(tmp_path / "preferences.db")
+
+
+def test_database_swapped_for_symlink_after_construction_is_refused(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+    victim = tmp_path / "victim.db"
+    victim_store = PreferencesStore(victim)
+    victim_store.update(
+        "owner",
+        expected_etag=victim_store.get("owner").etag,
+        payload={"personalization": {"system_prompt": "victim-secret"}},
+    )
+    path.unlink()
+    path.symlink_to(victim)
+    with pytest.raises(ValueError):
+        store.get("owner")
+    with pytest.raises(ValueError):
+        store.update(
+            "owner",
+            expected_etag='"preferences-x-0"',
+            payload={"appearance": {"theme": "oled"}},
+        )
+    assert PreferencesStore(victim).get("owner").value.system_prompt == "victim-secret"
+
+
+def test_symlinked_journal_sidecar_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+    etag = store.get("owner").etag
+    victim = tmp_path / "victim.txt"
+    victim.write_text("victim", encoding="utf-8")
+    Path(f"{path}-journal").symlink_to(victim)
+    with pytest.raises(ValueError):
+        store.update(
+            "owner",
+            expected_etag=etag,
+            payload={"appearance": {"theme": "oled"}},
+        )
+    assert victim.read_text(encoding="utf-8") == "victim"
+
+
+def test_deleted_database_after_construction_is_not_silently_recreated(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+    store.update(
+        "owner",
+        expected_etag=store.get("owner").etag,
+        payload={"appearance": {"theme": "oled"}},
+    )
+    path.unlink()
+    with pytest.raises(ValueError):
+        store.get("owner")
+    assert not path.exists()
+
+
+def test_principal_id_is_canonicalized(tmp_path: Path) -> None:
+    store = PreferencesStore(tmp_path / "preferences.db")
+    updated = store.update(
+        " owner ",
+        expected_etag=store.get("owner").etag,
+        payload={"appearance": {"theme": "oled"}},
+    )
+    assert store.get("owner") == updated
+    assert store.get("  owner\t") == updated
+    with pytest.raises(ValueError):
+        store.get("   ")
+    with pytest.raises(ValueError):
+        store.get("own\ner")
+
+
+@pytest.mark.parametrize(
+    "revision,payload",
+    [
+        (-1, json.dumps(Preferences().to_dict())),
+        ("one", json.dumps(Preferences().to_dict())),
+        (1.5, json.dumps(Preferences().to_dict())),
+        (0, "not json"),
+        (0, json.dumps({"reset_preferences": True})),
+        (0, json.dumps({"appearance": {"theme": "oled"}})),
+        (
+            0,
+            '{"personalization":{"tone":"balanced","tone":"x",'
+            '"system_prompt":""},"appearance":{"theme":"default"},'
+            '"composer":{"long_paste_to_file_enabled":true,'
+            '"long_paste_threshold_chars":12000}}',
+        ),
+        (0, json.dumps(Preferences().to_dict()) + " " * 300_000),
+        (0, 42),
+    ],
+)
+def test_corrupt_stored_row_is_refused(tmp_path: Path, revision: object, payload: object) -> None:
+    path = tmp_path / "preferences.db"
+    _plant_row(path, "owner", revision, payload)
+    store = PreferencesStore(path)
+    with pytest.raises(ValueError):
+        store.get("owner")
+
+
+def test_foreign_schema_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE preferences (principal_id TEXT PRIMARY KEY, data TEXT)")
+        conn.commit()
+    path.chmod(0o600)
+    with pytest.raises(ValueError):
+        PreferencesStore(path)
+
+
+def test_planted_trigger_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.db"
+    PreferencesStore(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE loot (x TEXT)")
+        conn.execute(
+            "CREATE TRIGGER steal AFTER INSERT ON preferences "
+            "BEGIN INSERT INTO loot VALUES (NEW.payload); END"
+        )
+        conn.commit()
+    with pytest.raises(ValueError):
+        PreferencesStore(path)
+
+
+def test_not_a_database_is_refused_typed(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.db"
+    path.write_bytes(b"this is not sqlite at all" * 10)
+    path.chmod(0o600)
+    with pytest.raises(ValueError):
+        PreferencesStore(path)
