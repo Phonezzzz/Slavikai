@@ -319,3 +319,18 @@ def test_compaction_preserves_last_request() -> None:
     result = compact_history(msgs, budget_chars=300)
     assert result.report.compacted is True
     assert any("CURRENT" in m.content for m in result.messages)
+
+
+def test_tool_pair_foreign_id_not_grouped() -> None:
+    from llm.history_compaction import tool_pair_groups
+
+    msgs = [
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=[{"id": "a", "function": {"name": "read", "arguments": "{}"}}],
+        ),
+        LLMMessage(role="tool", content="foreign", tool_call_id="zzz"),
+        LLMMessage(role="user", content="next"),
+    ]
+    assert tool_pair_groups(msgs) == ((0,), (1,), (2,))

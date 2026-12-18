@@ -309,7 +309,7 @@ def tool_pair_groups(messages: Sequence[LLMMessage]) -> tuple[tuple[int, ...], .
             call_id = message.tool_call_id
             if call_id is not None and pending.get(call_id):
                 union(pending[call_id].pop(), index)
-            elif block_owner is not None:
+            elif not call_id and block_owner is not None:
                 union(block_owner, index)
         else:
             block_owner = None
