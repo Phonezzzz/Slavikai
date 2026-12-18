@@ -168,6 +168,28 @@ K-7: snapshot, продолжение вместо перезапуска, от�
 Критерий «crash → resume без дублей» merge среза не закрывает. Привязка `approve_once` к
 точному subject и версии паузы — не T05, а T06 (см. ниже).
 
+**Реализовано частично (E05-T05, DOT P2 §5.2).** `RunProcessRef` получил optional
+`handle_id`/`generation` (старые 3-полевые payload совместимы; pair обязательна вместе,
+generation ≥ 1). Schema `TaskRunStore` v11 добавляет отдельный `run_target_settlements`
+(PK `(handle_id, generation)`) с действиями restore/terminate и разрешениями
+restored/unconfirmed/terminated_confirmed, обязательным evidence для подтверждения
+завершения и immutable/монотонными триггерами, а также append-only историю
+`run_target_reconciliations`. Историческая запись `restored` сохраняется и доступна, но
+не разрешает resume сама по себе: gate требует актуальный результат последней сверки
+(`restored`) либо финальный `terminated_confirmed`. Авторитетный источник владельца цели —
+только durable `processes`-запись RunState: handle восстанавливается лишь при точном
+совпадении `(handle_id, generation)` с durable binding; broker-reported
+principal/session/run игнорируются для ownership; конфликт с RunState и durable binding
+без живого handle терминируются; malformed/duplicate/unknown поля и дубликат ключа дают
+typed отказы. Reconciliation не пишет и не снимает STOP fence. `run_targets_reconciled`
+требует финальный settlement на каждый durable ref с handle binding и отсутствие
+unconfirmed для run; гейт встроен в claim pause и live/restart resume
+(`resume_targets_unreconciled`). Тесты: `tests/test_run_state_restart_targets.py`.
+**Остаток:** проводка worker/broker readiness (`unresolved_target_settlements()` уже
+доступен, но worker до ready не гейтится) и реального broker-процесса/Interaction
+остаётся вне среза; полный K-7 «crash → resume без дублей» для всех целей и внешних
+эффектов не заявлен.
+
 **Пакет.** `docs/refinement/E05-T05.md`.
 
 ### E05-T06 — approval recovery: привязка решения к субъекту, версии и полномочиям

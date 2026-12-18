@@ -860,31 +860,71 @@ APPROVAL_GRANT_TTL_SECONDS = 15 * 60
 
 @dataclass(frozen=True)
 class RunProcessRef:
-    """Reference to a process owned elsewhere; the registry itself is E04-T05."""
+    """Reference to a process owned elsewhere; the registry itself is E04-T05.
+
+    ``handle_id`` and ``generation`` bind the reference to one broker-side
+    handle incarnation (E03-T11 §5.2). They are optional so records written
+    before the restart reconciliation slice stay readable; a reference without
+    the binding cannot be reconciled after a restart and blocks resume.
+    """
 
     process_id: str
     owner: str
     started_at: str
+    handle_id: str | None = None
+    generation: int | None = None
 
     def __post_init__(self) -> None:
         _record_text(self.process_id, "process.process_id")
         _record_text(self.owner, "process.owner", limit=64)
         _record_text(self.started_at, "process.started_at", limit=64)
+        if (self.handle_id is None) != (self.generation is None):
+            raise RunStateCorruptError("process: handle_id и generation задаются вместе")
+        if self.handle_id is not None:
+            _record_text(self.handle_id, "process.handle_id", limit=128)
+        if self.generation is not None and (
+            type(self.generation) is not int or self.generation < 1
+        ):
+            raise RunStateCorruptError("process.generation: ожидалось положительное целое")
 
     def to_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "process_id": self.process_id,
             "owner": self.owner,
             "started_at": self.started_at,
         }
+        if self.handle_id is not None and self.generation is not None:
+            payload["handle_id"] = self.handle_id
+            payload["generation"] = self.generation
+        return payload
 
     @classmethod
     def from_payload(cls, payload: object) -> RunProcessRef:
-        data = _record_mapping(payload, "process", {"process_id", "owner", "started_at"})
+        if not isinstance(payload, dict):
+            raise RunStateCorruptError("process: ожидался объект записи")
+        keys = set(payload)
+        base = {"process_id", "owner", "started_at"}
+        bound = base | {"handle_id", "generation"}
+        if keys != base and keys != bound:
+            raise RunStateCorruptError(
+                f"process: ожидались ключи {sorted(base)} или {sorted(bound)}"
+            )
+        handle_id = payload.get("handle_id")
+        generation = payload.get("generation")
+        if handle_id is not None and not isinstance(handle_id, str):
+            raise RunStateCorruptError("process.handle_id: ожидалась строка")
+        if generation is not None and (type(generation) is not int or generation < 1):
+            raise RunStateCorruptError("process.generation: ожидалось положительное целое")
         return cls(
-            process_id=_record_text(data["process_id"], "process.process_id"),
-            owner=_record_text(data["owner"], "process.owner", limit=64),
-            started_at=_record_text(data["started_at"], "process.started_at", limit=64),
+            process_id=_record_text(payload["process_id"], "process.process_id"),
+            owner=_record_text(payload["owner"], "process.owner", limit=64),
+            started_at=_record_text(payload["started_at"], "process.started_at", limit=64),
+            handle_id=(
+                None
+                if handle_id is None
+                else _record_text(handle_id, "process.handle_id", limit=128)
+            ),
+            generation=generation,
         )
 
 

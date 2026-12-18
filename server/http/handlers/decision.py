@@ -2063,6 +2063,7 @@ async def _complete_ui_decision(
         "resume_postconditions_unavailable",
         "resume_runtime_root_changed",
         "resume_subject_unavailable",
+        "resume_targets_unreconciled",
         "resume_version_unsupported",
         "run_state_corrupt",
         "chat_generation_in_progress",

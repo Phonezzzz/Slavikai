@@ -44,7 +44,11 @@ from core.run_state_stop import stop_fence_for
 from core.skills.candidates import CandidateDraft, sanitize_text, suggest_patterns
 from core.skills.index import SkillMatch, SkillMatchDecision, SkillResolution
 from core.skills.models import SkillRisk
-from core.task_run_storage import ApprovalGrantRefusedError, RunConflictError
+from core.task_run_storage import (
+    ApprovalGrantRefusedError,
+    RunConflictError,
+    RunTargetsUnreconciledError,
+)
 from core.tool_gateway import ToolGateway
 from core.tool_loop import (
     AgentToolLoop,
@@ -634,6 +638,8 @@ class AgentToolsMixin:
             )
         except ApprovalGrantRefusedError as exc:
             raise self._approval_grant_refusal(exc.code) from exc
+        except RunTargetsUnreconciledError as exc:
+            raise ChatApprovalUnavailable(exc.code) from exc
         except (LookupError, RunConflictError, RunStateCorruptError) as exc:
             raise ChatApprovalUnavailable("approval_continuation_unavailable") from exc
         if claimed_run is None:
