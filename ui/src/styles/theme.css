@@ -1,6 +1,7 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
+  color-scheme: dark;
   --font-size: 16px;
   --background: #090b0f;
   --foreground: oklch(0.92 0 0);

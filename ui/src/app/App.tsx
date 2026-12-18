@@ -1,6 +1,8 @@
 import { useBrowserSubject } from './browser-subject';
+import { useLanguage } from './language';
 import { PlanPanel } from './components/plan-panel';
 import { RunStatusStrip } from './components/run-status-strip';
+import { LoaderCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { Artifact } from './components/artifacts-sidebar';
@@ -20,8 +22,8 @@ import {
   DEFAULT_COMPOSER_SETTINGS,
   extractErrorMessage,
   extractFilenameFromDisposition,
+  formatCompactModelLabel,
   groupSessionByDate,
-  isChatGptPlanProvider,
   parseComposerSettings,
   parseFolders,
   parseProviderModels,
@@ -59,7 +61,24 @@ const upsertProviderModels = (
 
 export default function App() {
   const browserSubject = useBrowserSubject();
+  const { t } = useLanguage();
   const transportRef = useRef<SessionTransportBridge | null>(null);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mobileSidebarOpen) {
+      return undefined;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMobileSidebarOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [mobileSidebarOpen]);
   const [activeView, setActiveView] = useState<AppView>(() => {
     if (typeof window === 'undefined') {
       return 'chat';
@@ -228,12 +247,11 @@ export default function App() {
     onStatusMessage: setStatusMessage,
   });
 
-  const selectedProvider = providerModels.find((item) => item.provider === runtime.selectedModel?.provider);
-  const modelLabel = runtime.selectedModel
-    ? isChatGptPlanProvider(runtime.selectedModel.provider)
-      ? selectedProvider?.modelDisplayNames?.get(runtime.selectedModel.model) ?? runtime.selectedModel.model
-      : `${runtime.selectedModel.provider}/${runtime.selectedModel.model}`
-    : 'Model not selected';
+  const modelLabel = formatCompactModelLabel(
+    runtime.selectedModel,
+    providerModels,
+    t('Model not selected'),
+  );
   const sessionTitle =
     sessions.find((session) => session.session_id === runtime.selectedConversation)?.title ??
     null;
@@ -609,16 +627,32 @@ export default function App() {
       }`}
       data-ui-theme={uiTheme}
     >
+      {mobileSidebarOpen ? (
+        <div
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-[1px] md:hidden"
+          onClick={() => setMobileSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      ) : null}
+      <div
+        className={
+          mobileSidebarOpen
+            ? 'fixed inset-y-0 left-0 z-40 block h-full w-[260px] max-w-[85vw] shrink-0 shadow-2xl md:static md:z-auto md:w-[260px] md:shadow-none'
+            : 'hidden h-full shrink-0 md:block'
+        }
+      >
       <HistorySidebar
         chats={historyChats}
         folders={folders.map((folder) => ({ id: folder.folder_id, name: folder.name }))}
         activeChatId={runtime.selectedConversation}
         onSelectChat={(sessionId) => {
+          setMobileSidebarOpen(false);
           setView('chat');
           overlays.resetSessionSurfaceState();
           void runtime.handleSelectConversation(sessionId);
         }}
         onNewChat={() => {
+          setMobileSidebarOpen(false);
           setView('chat');
           overlays.resetSessionSurfaceState();
           void runtime.handleCreateConversation();
@@ -632,15 +666,27 @@ export default function App() {
         onMoveChatToFolder={(sessionId, folderId) => {
           void handleMoveChatToFolder(sessionId, folderId);
         }}
-        onOpenSearch={() => overlays.setSearchOpen(true)}
-        onOpenWorkspace={handleWorkspaceSidebarAction}
-        onOpenSettings={() => overlays.setSettingsOpen(true)}
+        onOpenSearch={() => {
+          setMobileSidebarOpen(false);
+          overlays.setSearchOpen(true);
+        }}
+        onOpenWorkspace={() => {
+          setMobileSidebarOpen(false);
+          handleWorkspaceSidebarAction();
+        }}
+        onOpenSettings={() => {
+          setMobileSidebarOpen(false);
+          overlays.setSettingsOpen(true);
+        }}
         onCreateFolder={() => {
           void handleCreateFolder();
         }}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
         compact={false}
         workspaceActive={activeView === 'workspace'}
+        className="border-r border-white/5"
       />
+      </div>
 
       <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
         <div className="flex min-w-0 flex-1 flex-col">
@@ -668,30 +714,47 @@ export default function App() {
               activeTask={runtime.activeTask} autoState={runtime.autoState}
               decision={runtime.pendingDecision}
             /> : null}
-            composerControls={<>
-              <ComposerModes
-                sessionId={runtime.selectedConversation}
-                mode={runtime.sessionMode}
-                transitions={runtime.modeTransitions}
-                busy={runtime.modeBusy || transport.generationActive || transport.generationCancelling || runtime.decisionBusy
-                  || runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running'
-                  || runtime.activeTask?.status === 'unknown' || runtime.activePlan?.status === 'unknown'}
-                decision={runtime.pendingDecision}
-                onChangeMode={runtime.handleChangeMode}
-              />
-              <SessionModelPicker
-                key={runtime.selectedConversation}
-                sessionId={runtime.selectedConversation}
-                modelLabel={modelLabel}
-                providerModels={providerModels}
-                selectedModelValue={selectedModelValue}
-                modelsLoading={modelsLoading}
-                savingModel={runtime.savingModel}
-                onLoadProviderModels={loadProviderModels}
-                onStartLocalOllama={startLocalOllama}
-                onSelectModel={(provider, model) => { void runtime.handleSetModel(provider, model); }}
-              />
-            </>}
+            composerControls={
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <SessionModelPicker
+                    key={runtime.selectedConversation}
+                    sessionId={runtime.selectedConversation}
+                    modelLabel={modelLabel}
+                    providerModels={providerModels}
+                    selectedModelValue={selectedModelValue}
+                    modelsLoading={modelsLoading}
+                    savingModel={runtime.savingModel}
+                    onLoadProviderModels={loadProviderModels}
+                    onStartLocalOllama={startLocalOllama}
+                    onSelectModel={(provider, model) => { void runtime.handleSetModel(provider, model); }}
+                  />
+                  <ComposerModes
+                    sessionId={runtime.selectedConversation}
+                    mode={runtime.sessionMode}
+                    transitions={runtime.modeTransitions}
+                    busy={runtime.modeBusy || transport.generationActive || transport.generationCancelling || runtime.decisionBusy
+                      || runtime.activeTask?.status === 'running' || runtime.activePlan?.status === 'running'
+                      || runtime.activeTask?.status === 'unknown' || runtime.activePlan?.status === 'unknown'}
+                    decision={runtime.pendingDecision}
+                    onChangeMode={runtime.handleChangeMode}
+                  />
+                </div>
+                {transport.generationActive || transport.generationCancelling || runtime.activeTask?.status === 'running' ? (
+                  <span role="status" className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
+                    <LoaderCircle className="h-3.5 w-3.5 animate-spin text-zinc-300" aria-hidden="true" />
+                    <span>
+                      {t(transport.generationCancelling
+                        ? 'Stopping...'
+                        : runtime.sessionMode === 'auto' || runtime.sessionMode === 'act' || runtime.activeTask?.status === 'running'
+                          ? 'Agent is working…'
+                          : 'SlavikAI is thinking…')}
+                    </span>
+                  </span>
+                ) : null}
+              </div>
+            }
+            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
             sessionId={runtime.selectedConversation}
             messages={transport.canvasMessages}
             pendingMessage={transport.pendingCanvasMessage}
@@ -830,7 +893,6 @@ export default function App() {
           void handleSettingsSaved();
         }}
         onRefreshModels={loadModels}
-        onOpenSessionControls={runtime.selectedConversation ? () => overlays.setSessionDrawerOpen(true) : undefined}
       />
     </div>
   );

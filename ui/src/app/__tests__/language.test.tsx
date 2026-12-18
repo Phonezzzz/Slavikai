@@ -2,9 +2,12 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { Canvas } from '../components/canvas';
 import { MemoryItems } from '../components/memory-items';
+import { SearchModal } from '../components/search-modal';
+import { SessionDrawer } from '../components/session-drawer';
 import { Settings } from '../components/Settings';
 import { HistorySidebar } from '../components/history-sidebar';
 import { connectLanguage, setLanguage } from '../language';
+import { formatCompactModelLabel } from '../session-payload';
 
 beforeAll(() => {
   Element.prototype.scrollIntoView = vi.fn();
@@ -159,4 +162,99 @@ it('switches MemoryItems deletion failure warning dynamically between EN and RU'
     'Не удалось связаться с сервером. Обрыв связи не означает, что удаление отменено.',
   );
   expect(screen.getByText('Keep user text untouched')).toBeTruthy();
+});
+
+it('formats compact composer model labels without emails or technical IDs while distinguishing accounts', () => {
+  const planWork = 'chatgpt-plan-0123456789abcdef0123456789abcdef';
+  const planPersonal = 'chatgpt-plan-fedcba9876543210fedcba9876543210';
+  const customId = 'custom-11111111111111111111111111111111';
+  const providers = [
+    {
+      provider: planWork,
+      displayName: 'Подписка ChatGPT · Work (owner@example.com)',
+      models: ['gpt-5'],
+      modelDisplayNames: new Map([['gpt-5', 'GPT-5']]),
+      error: null,
+    },
+    {
+      provider: planPersonal,
+      displayName: 'ChatGPT · second@example.com',
+      models: ['gpt-5'],
+      modelDisplayNames: new Map([['gpt-5', 'GPT-5']]),
+      error: null,
+    },
+    {
+      provider: customId,
+      displayName: 'My Gateway',
+      models: ['qwen-32b'],
+      error: null,
+    },
+    {
+      provider: 'deepseek',
+      displayName: 'DeepSeek',
+      models: ['deepseek-chat'],
+      error: null,
+    },
+  ];
+
+  const workLabel = formatCompactModelLabel({ provider: planWork, model: 'gpt-5' }, providers);
+  const personalLabel = formatCompactModelLabel({ provider: planPersonal, model: 'gpt-5' }, providers);
+  expect(workLabel).toBe('GPT-5 · Work');
+  expect(personalLabel).toBe('GPT-5 · #2');
+  expect(workLabel).not.toContain('@');
+  expect(personalLabel).not.toContain('@');
+  expect(workLabel).not.toContain('chatgpt-plan-');
+  expect(workLabel).not.toBe(personalLabel);
+
+  const customLabel = formatCompactModelLabel({ provider: customId, model: 'qwen-32b' }, providers);
+  expect(customLabel).toBe('My Gateway · qwen-32b');
+  expect(customLabel).not.toContain('custom-');
+
+  expect(formatCompactModelLabel({ provider: 'deepseek', model: 'deepseek-chat' }, providers)).toBe('deepseek-chat');
+  expect(formatCompactModelLabel(null, providers, 'Модель не выбрана')).toBe('Модель не выбрана');
+});
+
+it('localizes SessionDrawer and SearchModal in EN/RU without dead note actions', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url === '/ui/api/session/security') {
+      return new Response(JSON.stringify({
+        session_id: 's1',
+        revision: 'rev-1',
+        policy: { profile: 'sandbox' },
+        tools: { state: { fs: true, shell: false, web: false, project: false, img: false, tts: false, stt: false } },
+      }));
+    }
+    return new Response(JSON.stringify({ runs: [] }));
+  }));
+
+  render(
+    <>
+      <SessionDrawer
+        isOpen
+        onClose={() => undefined}
+        sessionId="s1"
+        sessionHeader="X-Slavik-Session"
+        mode="ask"
+        modelLabel="deepseek-chat"
+        selectedModelValue="deepseek::deepseek-chat"
+      />
+      <SearchModal
+        isOpen
+        onClose={() => undefined}
+        chats={[]}
+        onNewChat={() => undefined}
+      />
+    </>,
+  );
+
+  await screen.findByText('Session Controls');
+  expect(screen.getByText('Discuss · Mode is selected by the message input.')).toBeTruthy();
+  expect(screen.queryByText('Create a new note')).toBeNull();
+  expect(screen.getByText('Start a new conversation')).toBeTruthy();
+
+  act(() => { setLanguage('ru'); });
+  expect(screen.getByText('Доступ текущего чата')).toBeTruthy();
+  expect(screen.getByText('Обсудить · Режим выбирается у поля сообщения.')).toBeTruthy();
+  expect(screen.getByText('Начать новый разговор')).toBeTruthy();
+  expect(screen.getByText('Ничего не найдено')).toBeTruthy();
 });

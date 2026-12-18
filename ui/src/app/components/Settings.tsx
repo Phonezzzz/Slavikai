@@ -34,7 +34,6 @@ interface SettingsProps {
   onClose: () => void;
   onSaved?: () => void;
   onRefreshModels?: () => Promise<unknown>;
-  onOpenSessionControls?: () => void;
 }
 
 type SettingsMessage = string | { en: string; ru: string };
@@ -870,7 +869,6 @@ export function Settings({
   onClose,
   onSaved,
   onRefreshModels,
-  onOpenSessionControls,
 }: SettingsProps) {
   const { language, t } = useLanguage();
   const [temporaryLanguage, setTemporaryLanguage] = useState(false);
@@ -1843,7 +1841,7 @@ export function Settings({
               </div>
 
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-                <nav className="flex shrink-0 items-center gap-2 overflow-auto border-b border-white/10 p-3 md:block md:w-72 md:border-r md:border-b-0 md:p-5">
+                <nav className="flex shrink-0 items-center gap-2 overflow-auto border-b border-white/10 p-3 md:block md:w-72 md:border-r md:border-b-0 md:p-5" data-scrollbar="auto">
                   <div className="flex gap-1 md:flex-col">
                     {TAB_ITEMS.filter((tab) => (canManageInstallation || tab.id !== 'api') && (tab.id !== 'developer' || developerView)).map((tab) => (
                       <button
@@ -1894,13 +1892,8 @@ export function Settings({
                   {settingsReady && !loading && activeTab === 'access' ? (
                     <>
                     <SectionCard title={t("Chat access and environment")} description={t("Permissions belong to the selected chat and its execution environment.")} scope={t("Current chat")}>
-                      <p className="mb-3 text-xs text-zinc-400">{t("Use the existing chat controls to inspect tools, policy and model qualification. Opening this screen does not grant access or approve a task.")}</p>
-                      <p className="mb-3 text-xs text-zinc-400">{t("Task approvals stay with the action in the chat. Desktop is an explicit host environment with its own policy and approvals.")}</p>
-                      <button type="button" disabled={!onOpenSessionControls}
-                        onClick={() => { onClose(); onOpenSessionControls?.(); }}
-                        className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200 disabled:opacity-40"
-                      >{t("Open chat controls")}</button>
-                      {!onOpenSessionControls ? <p className="mt-2 text-xs text-zinc-500">{t("Choose a chat first to use its controls.")}</p> : null}
+                      <p className="mb-3 text-xs text-zinc-400">{t("Per-chat safety level, tool toggles and model qualification are managed directly from the current chat's Chat access button. Opening Settings does not grant access or approve a task.")}</p>
+                      <p className="text-xs text-zinc-400">{t("Task approvals stay with the action in the chat. Desktop is an explicit host environment with its own policy and approvals.")}</p>
                     </SectionCard>
                     {canManageInstallation ? <SectionCard title={t("Saved Desktop rules")} description={t("Inspect your saved Desktop policy without changing access.")} scope={t("Your saved rules")}>
                       <button type="button" aria-expanded={showDesktopRules} onClick={() => setShowDesktopRules(value => !value)}
@@ -1915,10 +1908,19 @@ export function Settings({
                       <SectionCard title={t("Developer presentation")} description={t("This view does not change tools, policy, models or grants.")} scope={t("Presentation only")}>
                         <p className="text-xs text-zinc-400">{t("Connection evidence remains in Models and connections; task details remain in Computer. Runtime budgets and their enforcement are owned by the runtime, not this display toggle.")}</p>
                       </SectionCard>
-                      {canManageInstallation ? <AttachmentLimitsView snapshot={attachmentLimitsSnapshot} /> : null}
-                      {canManageInstallation ? <SearchBackendDefaultsView snapshot={searchBackendDefaultsSnapshot} /> : null}
-                      {canManageInstallation ? <ShellNumericDefaultsView snapshot={shellNumericDefaultsSnapshot} /> : null}
-                      {canManageInstallation ? <SpeechToolDefaultsView snapshot={speechToolDefaultsSnapshot} /> : null}
+                      {canManageInstallation ? (
+                        <div className="mb-5">
+                          <div className="mb-3 text-xs font-medium uppercase tracking-[0.16em] text-zinc-500">
+                            {t("Server diagnostics")}
+                          </div>
+                          <ContextBudgetView snapshot={contextBudgetSnapshot} />
+                          <RuntimeContextLimitsView snapshot={runtimeContextLimitsSnapshot} />
+                          <AttachmentLimitsView snapshot={attachmentLimitsSnapshot} />
+                          <SearchBackendDefaultsView snapshot={searchBackendDefaultsSnapshot} />
+                          <ShellNumericDefaultsView snapshot={shellNumericDefaultsSnapshot} />
+                          <SpeechToolDefaultsView snapshot={speechToolDefaultsSnapshot} />
+                        </div>
+                      ) : null}
                       {canManageInstallation ? (
                         <SectionCard title={t("Operational memory settings")} description={t("Owner-only installation configuration. Save changes to apply an edited value.")} scope={t("Installation")}>
                           <Row
@@ -2581,8 +2583,6 @@ export function Settings({
                             />
                             </Row>
                           )}
-                          <ContextBudgetView snapshot={contextBudgetSnapshot} />
-                          <RuntimeContextLimitsView snapshot={runtimeContextLimitsSnapshot} />
                         </SectionCard>
                       ) : null}
                     </div>

@@ -13,12 +13,13 @@ const setup = (owner = true, diagnostic: unknown = { values, basis: 'server_conf
   return { fetchMock, snapshot };
 };
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
-it('shows all configured values read-only in owner Advanced without dirtying or saving them', async () => {
+it('shows all configured values read-only in owner Developer diagnostics without dirtying or saving them', async () => {
   const { fetchMock } = setup();
   render(<Settings isOpen onClose={() => undefined} />);
   fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
   expect(screen.queryByRole('region', { name: 'Configured context budget' })).toBeNull();
-  fireEvent.click(await screen.findByRole('button', { name: 'Advanced memory settings' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Developer view' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Developer' }));
   const region = await screen.findByRole('region', { name: 'Configured context budget' });
   for (const value of Object.values(values)) expect(within(region).getByText(String(value))).toBeTruthy();
   expect(within(region).getByText(/Already running sessions may use an earlier snapshot/)).toBeTruthy();
@@ -26,22 +27,20 @@ it('shows all configured values read-only in owner Advanced without dirtying or 
   fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   await screen.findByText('No changes to save.');
   expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
-  fireEvent.click(screen.getByRole('button', { name: 'Advanced memory settings' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Advanced memory settings' }));
-  expect(screen.getByText('7000')).toBeTruthy();
 });
 it('does not render owner diagnostics for a member even if a malformed server snapshot includes them', async () => {
   setup(false);
   render(<Settings isOpen onClose={() => undefined} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
-  expect(screen.queryByRole('button', { name: 'Advanced memory settings' })).toBeNull();
+  fireEvent.click(await screen.findByRole('button', { name: 'Developer view' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Developer' }));
+  expect(screen.queryByRole('region', { name: 'Configured context budget' })).toBeNull();
   expect(screen.queryByText('7000')).toBeNull();
 });
 it.each([null, { values: { total_chars: 7000 }, basis: 'server_configuration_at_refresh' }, { values, basis: 'effective_running_agent' }])('does not invent defaults for missing or untrusted metadata', async diagnostic => {
   setup(true, diagnostic);
   render(<Settings isOpen onClose={() => undefined} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
-  fireEvent.click(await screen.findByRole('button', { name: 'Advanced memory settings' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Developer view' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Developer' }));
   await screen.findByText('Configured context budget is unavailable.');
   expect(screen.queryByText('12000')).toBeNull();
 });
@@ -67,8 +66,9 @@ it('discards a stale owner snapshot after closing and reopening for a member', a
   const h = render(<Settings isOpen onClose={() => undefined} />);
   h.rerender(<Settings isOpen={false} onClose={() => undefined} />);
   h.rerender(<Settings isOpen onClose={() => undefined} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Memory' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Developer view' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Developer' }));
   await act(async () => resolve(new Response(JSON.stringify({ settings: { can_manage_installation: true, preferences_subject: 'old-owner', context_budget_snapshot: { values, source: 'old-owner', basis: 'server_configuration_at_refresh' } } }))));
-  expect(screen.queryByRole('button', { name: 'Advanced memory settings' })).toBeNull();
+  expect(screen.queryByRole('region', { name: 'Configured context budget' })).toBeNull();
   expect(screen.queryByText('7000')).toBeNull();
 });

@@ -5,7 +5,6 @@ type GlobalSettingsShellProps = {
   onClose: () => void;
   onSaved: () => void;
   onRefreshModels?: () => Promise<unknown>;
-  onOpenSessionControls?: () => void;
 };
 
 export function GlobalSettingsShell({
@@ -13,7 +12,6 @@ export function GlobalSettingsShell({
   onClose,
   onSaved,
   onRefreshModels,
-  onOpenSessionControls,
 }: GlobalSettingsShellProps) {
   return (
     <Settings
@@ -21,7 +19,6 @@ export function GlobalSettingsShell({
       onClose={onClose}
       onSaved={onSaved}
       onRefreshModels={onRefreshModels}
-      onOpenSessionControls={onOpenSessionControls}
     />
   );
 }
