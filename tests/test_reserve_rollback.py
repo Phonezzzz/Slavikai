@@ -26,7 +26,6 @@ from typing import Any
 
 import pytest
 
-from host_bridge import broker_server as broker_server_mod
 from host_bridge.broker import BrokerError
 from host_bridge.broker_client import BrokerClient
 from host_bridge.broker_server import BrokerServer, _ConnectionState
@@ -213,6 +212,44 @@ def test_daemon_accept_loop_survives_connection_thread_start_failure(
 # -- broker: CUL child published before reader threads start ---------
 
 
+def _bare_cul_broker(tmp_path: Path) -> tuple[BrokerServer, list[str]]:
+    from host_bridge.broker import BrokerHandleRegistry
+    from host_bridge.desktop import DesktopConfig
+
+    server = _bare_broker()
+    server._children_lock = threading.Lock()
+    server._cul_children = {}
+    server._spawning = set()
+    server._handles = BrokerHandleRegistry()
+    binary = tmp_path / "fake-cul"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    server._desktop_config = DesktopConfig(
+        backend="cul",
+        binary=binary,
+        sha256="0" * 64,
+        allowlist=(),
+        screenshots_dir=tmp_path,
+        screenshots_root_id="ws",
+    )
+    server._reap_cul_children = lambda: None  # type: ignore[method-assign]
+    server._open_verified_binary = lambda config: os.open(binary, os.O_RDONLY)  # type: ignore[method-assign]
+
+    class _Proc:
+        pid = 424242
+        stdout = None
+        stderr = None
+
+    server._popen_on_spawn_thread = lambda factory: _Proc()  # type: ignore[method-assign,assignment,return-value]
+    killed: list[str] = []
+
+    def fake_kill(child: Any) -> bool:
+        killed.append(child.handle_id)
+        return True
+
+    server._kill_cul_child = fake_kill  # type: ignore[method-assign]
+    return server, killed
+
+
 def test_broker_cul_reader_start_failure_kills_and_unpublishes_child(
     failing_thread: type[_FailingThread],
     monkeypatch: pytest.MonkeyPatch,
@@ -280,6 +317,8 @@ def test_broker_client_reader_publish_rolls_back_on_start_failure(
     failing_thread.fail_names = set()
     client.start_reader()
     assert client._reader_thread is not None
+    client.start_reader()  # idempotent: no second thread
+    assert failing_thread.started.count("broker-client-reader") == 1
 
 
 def test_process_reaper_flag_rolls_back_on_start_failure(
@@ -297,6 +336,7 @@ def test_process_reaper_flag_rolls_back_on_start_failure(
     service.start_reaper()
     assert service._reaper_started is True
     service.start_reaper()  # idempotent, no second start
+    assert failing_thread.started.count("host-process-reaper") == 1
 
 
 def test_diag_probe_registry_rolls_back_on_start_failure(
@@ -319,4 +359,56 @@ def test_diag_probe_registry_rolls_back_on_start_failure(
 def test_connection_state_defaults() -> None:
     state = _ConnectionState()
     assert state.inflight == 0 and state.closed is False
-    assert broker_server_mod.BrokerServer is BrokerServer
+
+
+def test_broker_cul_stderr_start_failure_after_reader_kills_child(
+    failing_thread: type[_FailingThread], tmp_path: Path
+) -> None:
+    server, killed = _bare_cul_broker(tmp_path)
+    failing_thread.fail_names = {"broker-cul-stderr"}
+    with pytest.raises(BrokerError) as excinfo:
+        server._cul_spawn({"principal_id": "p1", "run_id": "r1", "for_read": True})
+    assert excinfo.value.code == "desktop_unavailable"
+    assert failing_thread.started.count("broker-cul-reader") == 1
+    assert len(killed) == 1
+    assert server._cul_children == {}
+    handle = server._handles.lookup(killed[0])
+    assert handle is not None and handle.stopped is True
+
+
+def test_broker_cul_unconfirmed_kill_keeps_child_registered(
+    failing_thread: type[_FailingThread], tmp_path: Path
+) -> None:
+    server, killed = _bare_cul_broker(tmp_path)
+    def unconfirmed_kill(child: Any) -> bool:
+        killed.append(child.handle_id)
+        return False
+
+    server._kill_cul_child = unconfirmed_kill  # type: ignore[method-assign]
+    failing_thread.fail_names = {"broker-cul-reader"}
+    with pytest.raises(BrokerError):
+        server._cul_spawn({"principal_id": "p1", "run_id": "r1", "for_read": True})
+    # Unconfirmed: child and handle stay registered so STOP can
+    # retry; nothing is reported stopped without proof.
+    assert len(killed) == 1
+    assert list(server._cul_children) == killed
+    handle = server._handles.lookup(killed[0])
+    assert handle is not None and handle.stopped is False
+
+
+def test_broker_cul_spawn_unexpected_error_rolls_back_reservation(
+    tmp_path: Path,
+) -> None:
+    server, _killed = _bare_cul_broker(tmp_path)
+
+    def boom(factory: Any) -> Any:
+        raise ValueError("unexpected spawn failure")
+
+    server._popen_on_spawn_thread = boom  # type: ignore[method-assign]
+    with pytest.raises(BrokerError) as excinfo:
+        server._cul_spawn({"principal_id": "p1", "run_id": "r1", "for_read": True})
+    assert excinfo.value.code == "desktop_unavailable"
+    assert server._spawning == set()
+    assert server._cul_children == {}
+    handles = server._handles.live_handles()
+    assert handles == ()

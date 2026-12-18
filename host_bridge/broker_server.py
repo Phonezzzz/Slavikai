@@ -687,7 +687,11 @@ class BrokerServer:
                     pass_fds=(verified_fd,),
                 )
             )
-        except (BrokerError, OSError) as exc:
+        except Exception as exc:
+            # Any failure after register() rolls the reservation
+            # back (same discipline as _process_spawn): a rarer
+            # exception type must not leave the handle in _spawning
+            # with a live-looking registry entry and no child.
             with self._children_lock:
                 self._spawning.discard(handle.handle_id)
             self._handles.note_exited(handle.handle_id)
