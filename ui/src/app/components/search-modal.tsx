@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { Search, Edit3, FileText, X } from "lucide-react";
+import { useLanguage } from "../language";
 
 export interface ChatHistoryItem {
   id: string;
@@ -66,6 +67,7 @@ export function SearchModal({
   onNewChat,
   onNewNote,
 }: SearchModalProps) {
+  const { t } = useLanguage();
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -109,7 +111,10 @@ export function SearchModal({
 
       {/* Modal */}
       <div
-        className="relative w-[780px] max-h-[70vh] bg-zinc-900 rounded-2xl border border-zinc-800 shadow-2xl shadow-black/50 overflow-hidden flex"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("Search")}
+        className="relative w-[min(780px,calc(100vw-24px))] max-h-[75vh] bg-zinc-900 rounded-2xl border border-zinc-800 shadow-2xl shadow-black/50 overflow-hidden flex"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Left side - search & list */}
@@ -121,11 +126,14 @@ export function SearchModal({
               ref={inputRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search"
+              placeholder={t("Search")}
+              aria-label={t("Search")}
               className="flex-1 bg-transparent text-[14px] text-zinc-200 placeholder-zinc-500 outline-none"
             />
             {query && (
               <button
+                type="button"
+                aria-label={t("Clear search")}
                 onClick={() => setQuery("")}
                 className="text-zinc-500 hover:text-zinc-400 cursor-pointer"
               >
@@ -138,9 +146,10 @@ export function SearchModal({
           {!query && (
             <div className="px-4 py-2 border-b border-zinc-800">
               <p className="text-[11px] text-zinc-500 uppercase tracking-wider px-2 mb-1">
-                Actions
+                {t("Actions")}
               </p>
               <button
+                type="button"
                 onClick={() => {
                   onNewChat?.();
                   onClose();
@@ -148,18 +157,21 @@ export function SearchModal({
                 className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-[#ccc] hover:bg-zinc-800 transition-colors cursor-pointer"
               >
                 <Edit3 className="w-4 h-4 text-zinc-400" />
-                Start a new conversation
+                {t("Start a new conversation")}
               </button>
-              <button
-                onClick={() => {
-                  onNewNote?.();
-                  onClose();
-                }}
-                className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-[#ccc] hover:bg-zinc-800 transition-colors cursor-pointer"
-              >
-                <FileText className="w-4 h-4 text-zinc-400" />
-                Create a new note
-              </button>
+              {onNewNote ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onNewNote();
+                    onClose();
+                  }}
+                  className="flex items-center gap-3 w-full px-3 py-2 rounded-lg text-[13px] text-[#ccc] hover:bg-zinc-800 transition-colors cursor-pointer"
+                >
+                  <FileText className="w-4 h-4 text-zinc-400" />
+                  {t("Create a new note")}
+                </button>
+              ) : null}
             </div>
           )}
 
@@ -169,10 +181,11 @@ export function SearchModal({
               {groups.map((group) => (
                 <div key={group.label} className="mb-3">
                   <p className="text-[11px] text-zinc-500 uppercase tracking-wider px-2 mb-1">
-                    {group.label}
+                    {t(group.label)}
                   </p>
                   {group.chats.map((chat) => (
                     <button
+                      type="button"
                       key={chat.id}
                       onClick={() => {
                         setSelectedId(chat.id);
@@ -198,7 +211,7 @@ export function SearchModal({
               ))}
               {filteredChats.length === 0 && (
                 <div className="px-3 py-8 text-center">
-                  <p className="text-[13px] text-zinc-500">No results found</p>
+                  <p className="text-[13px] text-zinc-500">{t("No results found")}</p>
                 </div>
               )}
             </div>
@@ -207,7 +220,7 @@ export function SearchModal({
 
         {/* Right side - preview */}
         {selectedChat && (
-          <div className="w-[340px] border-l border-zinc-800 flex flex-col">
+          <div className="hidden md:flex w-[340px] border-l border-zinc-800 flex-col">
             <div className="flex-1 flex items-center justify-center px-6">
               {selectedChat.preview ? (
                 <div className="w-full">
@@ -217,7 +230,7 @@ export function SearchModal({
                 </div>
               ) : (
                 <p className="text-[13px] text-zinc-500">
-                  Select a conversation to preview
+                  {t("Select a conversation to preview")}
                 </p>
               )}
             </div>

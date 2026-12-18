@@ -301,9 +301,9 @@ describe('fail-closed display components', () => {
   it('blocks mode switches and says so for an unknown mode', () => {
     const change = vi.fn(async () => {});
     render(<ComposerModes sessionId="C" mode="unknown" transitions={null} busy={false} onChangeMode={change} />);
-    expect(screen.getByText(/Статус неизвестен/)).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'Агент' }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole('combobox', { name: 'Рабочая среда' }) as HTMLSelectElement).value).toBe('unknown');
+    expect(screen.getByText(/Status unknown/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Agent' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('combobox', { name: 'Working environment' }) as HTMLSelectElement).value).toBe('unknown');
   });
 
   it('blocks mode switches while an unreadable decision exists', () => {
@@ -313,7 +313,7 @@ describe('fail-closed display components', () => {
     const transitions = parseModeTransitions({ current_mode: 'ask', targets });
     render(<ComposerModes sessionId="C" mode="ask" transitions={transitions} busy={false}
       decision={parseUiDecision({ id: 'D', status: 'mystery' })} onChangeMode={vi.fn()} />);
-    expect((screen.getByRole('button', { name: 'Агент' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Agent' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('renders an unreadable decision without action buttons', () => {

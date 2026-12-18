@@ -287,7 +287,7 @@ Settings snapshot; чужие/поздние ответы отбрасывают
 
 ## Настроенные budgets контекста
 
-Owner Settings → Memory and data → Advanced показывает read-only snapshot12 полей
+Owner Settings → Developer показывает read-only snapshot 12 полей
 ContextBudgetConfig из существующего server loader. GET settings отдаёт отдельное
 `context_budget_snapshot` только owner, вне editable `memory`. POST snapshot либо
 `memory.context_budget` отклоняется без записи. Значения загружаются при refresh,
@@ -336,7 +336,7 @@ Browser preparation может иметь другие ограничения; s
 
 ## Short-term и summary input limits
 
-Owner Settings → Memory and data → Advanced показывает отдельный read-only
+Owner Settings → Developer показывает отдельный read-only
 `runtime_context_limits_snapshot` из существующих short-term/summarizer constants
 при Settings refresh. Short-term buffer ограничивает transient user/assistant entries,
 не сохранённую историю и не каждый model request. Browser session-summary preview

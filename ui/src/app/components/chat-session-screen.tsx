@@ -1,5 +1,4 @@
 import type { ReactNode } from 'react';
-import { PanelRight } from 'lucide-react';
 
 import { ArtifactPanel } from './artifact-panel';
 import { Canvas, type CanvasMessage, type CanvasSendPayload } from './canvas';
@@ -34,6 +33,7 @@ type ChatSessionScreenProps = {
   onCancelSend: () => Promise<boolean>;
   onSendFeedback: (interactionId: string, rating: 'good' | 'bad') => Promise<boolean>;
   onOpenSessionDrawer: () => void;
+  onOpenMobileSidebar?: () => void;
   onToggleForceCanvasNext: () => void;
   onDecisionRespond: (
     choice: DecisionRespondChoice,
@@ -73,6 +73,7 @@ export function ChatSessionScreen({
   onCancelSend,
   onSendFeedback,
   onOpenSessionDrawer,
+  onOpenMobileSidebar,
   onToggleForceCanvasNext,
   onDecisionRespond,
   onOpenArtifactPanel,
@@ -101,6 +102,9 @@ export function ChatSessionScreen({
           modelProvider={modelProvider}
           sessionTitle={sessionTitle}
           onOpenSessionDrawer={onOpenSessionDrawer}
+          onOpenMobileSidebar={onOpenMobileSidebar}
+          onOpenArtifactPanel={!artifactPanelOpen ? onOpenArtifactPanel : undefined}
+          artifactsCount={artifacts.length}
           statusMessage={statusMessage}
           longPasteToFileEnabled={longPasteToFileEnabled}
           longPasteThresholdChars={longPasteThresholdChars}
@@ -113,16 +117,6 @@ export function ChatSessionScreen({
           onDecisionRespond={onDecisionRespond}
         />
       </div>
-
-      {!artifactPanelOpen ? (
-        <button
-          onClick={onOpenArtifactPanel}
-          className="absolute right-4 top-1/2 z-10 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-zinc-800 bg-zinc-900 shadow-lg shadow-black/30 transition-all hover:border-zinc-800 hover:bg-zinc-800"
-          title="Open Artifacts"
-        >
-          <PanelRight className="w-4.5 h-4.5 text-zinc-400" />
-        </button>
-      ) : null}
 
       <ArtifactPanel
         isOpen={artifactPanelOpen}

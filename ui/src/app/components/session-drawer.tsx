@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { Shield, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
+import { useLanguage } from '../language';
 import { ToggleSwitch } from './ui/toggle-switch';
 import { PausedModelRequestView } from './paused-model-request-view';
 import { RecoveryRunsView } from './recovery-runs-view';
@@ -9,9 +10,17 @@ import { ModelQualification } from './model-qualification';
 import { parseSessionSecurityRevision, parseSessionSecurityState, parseSessionToolSources, type SessionToolSources, type ToolKey, type PolicyProfile } from '../session-security';
 import { useFocusTrap } from '../use-focus-trap';
 import {
-  SESSION_MODE_LABELS,
   type SessionMode,
 } from '../types';
+
+const MODE_LABELS: Record<SessionMode, string> = {
+  ask: 'Discuss',
+  auto: 'Agent',
+  plan: 'Plan',
+  act: 'Plan execution',
+  desktop: 'This computer',
+  unknown: 'Unknown',
+};
 
 type SessionDrawerProps = {
   isOpen: boolean;
@@ -93,6 +102,7 @@ export function SessionDrawer({
   modelLabel,
   selectedModelValue,
 }: SessionDrawerProps) {
+  const { language, t } = useLanguage();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
@@ -213,7 +223,11 @@ export function SessionDrawer({
     }
     const wantsDangerousMode = policyProfile === 'yolo';
     if (wantsDangerousMode && dangerConfirmText.trim().toUpperCase() !== DANGER_CONFIRMATION_PHRASE) {
-      setStatus(`Type "${DANGER_CONFIRMATION_PHRASE}" to confirm unrestricted access.`);
+      setStatus(
+        language === 'ru'
+          ? `Введите «${DANGER_CONFIRMATION_PHRASE}», чтобы подтвердить доступ без ограничений.`
+          : `Type "${DANGER_CONFIRMATION_PHRASE}" to confirm unrestricted access.`,
+      );
       return;
     }
     if (wantsDangerousMode && !dangerConfirmed) {
@@ -288,7 +302,7 @@ export function SessionDrawer({
             className="fixed inset-y-0 right-0 z-50 flex w-full max-w-[520px] flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
             role="dialog"
             aria-modal="true"
-            aria-label="Session controls"
+            aria-label={t("Session controls")}
             initial={{ x: '100%' }}
             animate={{ x: 0 }}
             exit={{ x: '100%' }}
@@ -298,18 +312,18 @@ export function SessionDrawer({
               <div>
                 <div className="flex items-center gap-2 text-xs uppercase tracking-[0.18em] text-zinc-500">
                   <Shield className="h-3.5 w-3.5" />
-                  Current session
+                  {t("Current session")}
                 </div>
-                <h2 className="mt-1 text-sm font-semibold text-zinc-100">Session Controls</h2>
+                <h2 className="mt-1 text-sm font-semibold text-zinc-100">{t("Session Controls")}</h2>
                 <p className="mt-1 text-xs text-zinc-400">
-                  Safety level and tool access for the active session. Model and mode are selected by the message input.
+                  {t("Safety level and tool access for the active session. Model and mode are selected by the message input.")}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={onClose}
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-                aria-label="Close session controls"
+                aria-label={t("Close session controls")}
               >
                 <X className="h-4 w-4" />
               </button>
@@ -318,15 +332,15 @@ export function SessionDrawer({
             <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5" data-scrollbar="auto">
               <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
                 <div className="space-y-1">
-                  <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">Session</div>
+                  <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">{t("Session")}</div>
                   <div className="text-sm font-medium text-zinc-100">{modelLabel}</div>
                 </div>
                 {sessionId && selectedModelValue?.startsWith('custom-') && (
                   <ModelQualification key={`${sessionId}:${selectedModelValue}`} sessionId={sessionId} sessionHeader={sessionHeader} />
                 )}
 
-                <p className="text-xs text-zinc-400">{SESSION_MODE_LABELS[mode]} · Режим выбирается у поля сообщения.</p>
-                <button type="button" disabled={!sessionId || pausedLoading} onClick={() => void loadPausedRequest()} className="text-xs text-zinc-300 underline disabled:opacity-50">{pausedLoading ? 'Reading paused model request...' : 'Show paused model request'}</button>
+                <p className="text-xs text-zinc-400">{t(MODE_LABELS[mode])} · {t("Mode is selected by the message input.")}</p>
+                <button type="button" disabled={!sessionId || pausedLoading} onClick={() => void loadPausedRequest()} className="text-xs text-zinc-300 underline disabled:opacity-50">{t(pausedLoading ? 'Reading paused model request...' : 'Show paused model request')}</button>
                 {pausedSnapshot !== null ? <PausedModelRequestView snapshot={pausedSnapshot} sessionId={sessionId} /> : null}
                 {isOpen && sessionId && (
                   <RecoveryRunsView key={sessionId} sessionId={sessionId} sessionHeader={sessionHeader} />
@@ -336,10 +350,10 @@ export function SessionDrawer({
               {ready ? <fieldset disabled={saving} className="contents">
               <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
                 <div className="space-y-1">
-                  <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">Safety</div>
-                  <div className="text-sm font-medium text-zinc-100">Session safety level</div>
+                  <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">{t("Safety")}</div>
+                  <div className="text-sm font-medium text-zinc-100">{t("Session safety level")}</div>
                   <div className="text-xs text-zinc-400">
-                    Applies only to the current session. Safe mode is derived from the selected profile.
+                    {t("Applies only to the current session. Safe mode is derived from the selected profile.")}
                   </div>
                 </div>
 
@@ -368,9 +382,9 @@ export function SessionDrawer({
                             policyProfile === option.value ? 'text-zinc-100' : 'text-zinc-300'
                           }`}
                         >
-                          {option.title}
+                          {t(option.title)}
                         </span>
-                        <span className="block text-xs text-zinc-500">{option.description}</span>
+                        <span className="block text-xs text-zinc-500">{t(option.description)}</span>
                       </span>
                     </button>
                   ))}
@@ -378,9 +392,9 @@ export function SessionDrawer({
 
                 {policyProfile === 'yolo' ? (
                   <div className="space-y-3 rounded-lg border border-amber-700/50 bg-amber-950/20 p-3">
-                    <div className="text-sm font-medium text-amber-200">Danger zone</div>
+                    <div className="text-sm font-medium text-amber-200">{t("Danger zone")}</div>
                     <div className="text-xs text-amber-100/80">
-                      This session will run with reduced safeguards. Type <span className="font-mono">YOLO</span> and confirm to continue.
+                      {t("This session will run with reduced safeguards. Type")} <span className="font-mono">YOLO</span> {t("and confirm to continue.")}
                     </div>
                     <input
                       value={dangerConfirmText}
@@ -395,7 +409,7 @@ export function SessionDrawer({
                         onChange={(event) => setDangerConfirmed(event.target.checked)}
                         className="mt-0.5"
                       />
-                      <span>I understand that this session may execute with fewer safety safeguards.</span>
+                      <span>{t("I understand that this session may execute with fewer safety safeguards.")}</span>
                     </label>
                   </div>
                 ) : null}
@@ -404,10 +418,10 @@ export function SessionDrawer({
               <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
                 <div className="flex items-start justify-between gap-3">
                   <div>
-                    <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">Tool access</div>
-                    <div className="mt-1 text-sm font-medium text-zinc-100">Current session only</div>
+                    <div className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">{t("Tool access")}</div>
+                    <div className="mt-1 text-sm font-medium text-zinc-100">{t("Current session only")}</div>
                     <div className="mt-1 text-xs text-zinc-400">
-                      Safe mode is derived from the selected session profile. When it is on, risky tools stay disabled even if their toggle is on.
+                      {t("Safe mode is derived from the selected session profile. When it is on, risky tools stay disabled even if their toggle is on.")}
                     </div>
                   </div>
                   <button
@@ -415,22 +429,22 @@ export function SessionDrawer({
                     onClick={handleResetPreset}
                     className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-900"
                   >
-                    Reset to safety preset
+                    {t("Reset to safety preset")}
                   </button>
                 </div>
 
                 <div className="text-xs text-zinc-400">
-                  Safe mode:{' '}
+                  {t("Safe mode:")}{' '}
                   <span className={safeModeEnabled ? 'text-amber-300' : 'text-emerald-300'}>
-                    {safeModeEnabled ? 'ON' : 'OFF'}
+                    {t(safeModeEnabled ? 'ON' : 'OFF')}
                   </span>
                   <span className="text-zinc-500">
                     {' '}
-                    — {safeModeEnabled ? 'risky tools remain blocked' : 'YOLO profile'}
+                    — {t(safeModeEnabled ? 'risky tools remain blocked' : 'YOLO profile')}
                   </span>
                 </div>
 
-                <p className="text-xs text-zinc-500">Sources describe saved configuration at refresh, not provider capability, active-run access or approvals. Chat overrides persist with the chat; installation configuration includes loader defaults. Saving controls records the full tool map, even unchanged fields.</p>
+                <p className="text-xs text-zinc-500">{t("Sources describe saved configuration at refresh, not provider capability, active-run access or approvals. Chat overrides persist with the chat; installation configuration includes loader defaults. Saving controls records the full tool map, even unchanged fields.")}</p>
                 <div className="space-y-2">
                   {(['fs', 'project', 'shell', 'web', 'img', 'tts', 'stt'] as ToolKey[]).map((tool) => {
                     const blockedBySafeMode = safeModeEnabled && SAFE_MODE_BLOCKED_TOOLS.has(tool);
@@ -441,20 +455,20 @@ export function SessionDrawer({
                         className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-3"
                       >
                         <div>
-                          <div className="text-sm font-medium text-zinc-100">{TOOL_LABELS[tool]}</div>
-                          <div className="text-xs text-zinc-500">{toolSources?.[tool] === 'session_override' ? 'Saved source: chat override.' : toolSources?.[tool] === 'installation_configuration' ? 'Saved source: installation configuration.' : 'Saved source unavailable; reopen controls to refresh.'}</div>
+                          <div className="text-sm font-medium text-zinc-100">{t(TOOL_LABELS[tool])}</div>
+                          <div className="text-xs text-zinc-500">{t(toolSources?.[tool] === 'session_override' ? 'Saved source: chat override.' : toolSources?.[tool] === 'installation_configuration' ? 'Saved source: installation configuration.' : 'Saved source unavailable; reopen controls to refresh.')}</div>
                           <div className="text-xs text-zinc-400">
-                            {blockedBySafeMode
+                            {t(blockedBySafeMode
                               ? 'Disabled by safe mode.'
                               : checked
                                 ? 'Enabled for the current session.'
-                                : 'Disabled for the current session.'}
+                                : 'Disabled for the current session.')}
                           </div>
                         </div>
                         <ToggleSwitch
                           checked={blockedBySafeMode ? false : checked}
                           disabled={saving || loading || !sessionId || blockedBySafeMode}
-                          label={TOOL_LABELS[tool]}
+                          label={t(TOOL_LABELS[tool])}
                           onToggle={() => handleToolToggle(tool)}
                         />
                       </div>
@@ -462,22 +476,22 @@ export function SessionDrawer({
                   })}
                 </div>
               </section>
-              </fieldset> : <p className="text-sm text-zinc-400">{loading ? 'Loading session access settings...' : 'Session access settings are unavailable. Close and reopen this panel to retry.'}</p>}
+              </fieldset> : <p className="text-sm text-zinc-400">{t(loading ? 'Loading session access settings...' : 'Session access settings are unavailable. Close and reopen this panel to retry.')}</p>}
             </div>
 
             <div className="border-t border-zinc-800 px-5 py-4">
               {status ? (
                 <div className="mb-3 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-300">
-                  {status}
+                  {t(status)}
                 </div>
               ) : null}
               <div className="flex items-center justify-between">
                 <div className="text-xs text-zinc-500">
-                  {loading
+                  {t(loading
                     ? 'Loading session controls...'
                     : !ready ? 'Session controls unavailable.' : policyProfile === 'yolo'
                       ? 'Unrestricted session profile selected.'
-                      : 'Session controls ready.'}
+                      : 'Session controls ready.')}
                 </div>
                 <div className="flex items-center gap-2">
                   <button
@@ -485,7 +499,7 @@ export function SessionDrawer({
                     onClick={onClose}
                     className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-900"
                   >
-                    Close
+                    {t("Close")}
                   </button>
                   <button
                     type="button"
@@ -495,7 +509,7 @@ export function SessionDrawer({
                     disabled={saving || loading || !ready}
                     className="rounded-md border border-zinc-700 bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-950 hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    {saving ? 'Saving...' : 'Save session controls'}
+                    {t(saving ? 'Saving...' : 'Save session controls')}
                   </button>
                 </div>
               </div>

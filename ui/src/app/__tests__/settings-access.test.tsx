@@ -39,23 +39,21 @@ describe('Settings access and developer presentation', () => {
     expect(screen.queryByRole('button', { name: 'Developer' })).toBeNull();
     expect(screen.getByRole('textbox', { name: 'Custom instructions' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Access and environment' }));
-    expect((screen.getByRole('button', { name: 'Open chat controls' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Open chat controls' })).toBeNull();
+    expect(screen.getByText(/Per-chat safety level, tool toggles and model qualification/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Developer view' }));
     view.rerender(<Settings isOpen={false} onClose={() => undefined} />);
     view.rerender(<Settings isOpen onClose={() => undefined} />);
-    await screen.findByRole('button', { name: 'Open chat controls' });
+    await screen.findByText(/Per-chat safety level, tool toggles and model qualification/);
     expect(screen.queryByRole('button', { name: 'Developer' })).toBeNull();
   });
 
-  it('closes Settings and delegates to the existing chat controls through the real shell', async () => {
+  it('keeps Settings separated from current-chat controls without a Settings-to-Session loop', async () => {
     const h = setup(false);
-    const events: string[] = [];
-    render(<GlobalSettingsShell isOpen onClose={() => events.push('close')} onSaved={() => undefined}
-      onOpenSessionControls={() => events.push('open')} />);
+    render(<GlobalSettingsShell isOpen onClose={() => undefined} onSaved={() => undefined} />);
     await screen.findByRole('textbox', { name: 'Custom instructions' });
     fireEvent.click(screen.getByRole('button', { name: 'Access and environment' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Open chat controls' }));
-    expect(events).toEqual(['close', 'open']);
+    expect(screen.queryByRole('button', { name: 'Open chat controls' })).toBeNull();
     expect(h.fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
   });
 

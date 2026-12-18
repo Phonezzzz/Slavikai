@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useLanguage } from '../language';
 
 type Run = {
   task_run_id: string;
@@ -47,6 +48,7 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
   sessionId: string;
   sessionHeader: string;
 }) {
+  const { language, t } = useLanguage();
   const [runs, setRuns] = useState<Runs | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [evidence, setEvidence] = useState<Evidence | null>(null);
@@ -91,7 +93,7 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
           : page);
       }
     } catch {
-      if (!controller.signal.aborted) setError('Не удалось прочитать данные для сверки.');
+      if (!controller.signal.aborted) setError('Failed to read recovery data.');
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
@@ -99,13 +101,13 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
 
   return (
     <section className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
-      <h3 className="text-sm font-medium text-zinc-200">Сверка запусков</h3>
+      <h3 className="text-sm font-medium text-zinc-200">{t('Run reconciliation')}</h3>
       <button type="button" className="text-xs underline" onClick={() => void read()}>
-        Показать запуски для сверки
+        {t('Show runs needing reconciliation')}
       </button>
-      {loading && <p role="status">Чтение данных…</p>}
-      {error && <p role="alert">{error}</p>}
-      {runs && !runs.runs.length && <p>В этой сессии нет запусков, ожидающих сверки.</p>}
+      {loading && <p role="status">{t('Reading data…')}</p>}
+      {error && <p role="alert">{t(error)}</p>}
+      {runs && !runs.runs.length && <p>{t('No runs awaiting reconciliation in this session.')}</p>}
       {runs && (
         <ul className="space-y-2">
           {runs.runs.map((run) => (
@@ -123,7 +125,7 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
         </ul>
       )}
       {runs?.next_cursor && (
-        <button type="button" className="text-xs underline" disabled={loading} onClick={() => void read(undefined, runs.next_cursor ?? undefined)}>Следующая страница запусков</button>
+        <button type="button" className="text-xs underline" disabled={loading} onClick={() => void read(undefined, runs.next_cursor ?? undefined)}>{t('Next page of runs')}</button>
       )}
       {selected && (
         <button
@@ -132,54 +134,58 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
           disabled={loading}
           onClick={() => void read(selected)}
         >
-          Обновить свидетельства выбранного запуска
+          {t('Refresh selected run evidence')}
         </button>
       )}
       {evidence && selected && (
         <div className="space-y-2 break-all text-xs">
-          <h4>Свидетельства запуска {selected}</h4>
-          <p>Причина перехода к сверке: {evidence.recovery_reason === 'server_restart_requires_reconciliation'
-            ? 'Сервер перезапустился до завершения запуска.'
+          <h4>{language === 'ru' ? `Свидетельства запуска ${selected}` : `Run evidence ${selected}`}</h4>
+          <p>{t('Reconciliation reason:')} {evidence.recovery_reason === 'server_restart_requires_reconciliation'
+            ? t('The server restarted before the run completed.')
             : evidence.recovery_reason}</p>
           <div className="space-y-1">
-            <h5>Сохранённый результат</h5>
+            <h5>{t('Saved result')}</h5>
             {evidence.submission ? (
               <>
-                <p>ID результата: {evidence.submission.submission_id}</p>
-                <p>Версия: {evidence.submission.version} · Источник: {evidence.submission.kind}</p>
-                <p>SHA-256 результата: {evidence.submission.content_digest}</p>
-                <p>{evidence.submission.has_failure
-                  ? 'В результате отмечен сбой.'
-                  : 'В результате сбой не отмечен.'}</p>
-                <p>Запись подтверждает отправку результата. Приёмка требует отдельного подтверждения.</p>
+                <p>{t('Result ID:')} {evidence.submission.submission_id}</p>
+                <p>{t('Version:')} {evidence.submission.version} · {t('Source:')} {evidence.submission.kind}</p>
+                <p>{t('Result SHA-256:')} {evidence.submission.content_digest}</p>
+                <p>{t(evidence.submission.has_failure
+                  ? 'A failure was recorded in the result.'
+                  : 'No failure was recorded in the result.')}</p>
+                <p>{t('The record confirms result submission. Acceptance requires separate confirmation.')}</p>
               </>
             ) : (
-              <p>Сохранённого результата для сверки нет.</p>
+              <p>{t('No saved result for reconciliation.')}</p>
             )}
           </div>
-          <p>Внешние эффекты: {evidence.external_effects}</p>
+          <p>{t('External effects:')} {evidence.external_effects}</p>
           {!evidence.operations.length && (
-            <p>Сохранённых попыток нет. Внешние эффекты всё ещё требуют сверки.</p>
+            <p>{t('No saved attempts. External effects still require reconciliation.')}</p>
           )}
           <ul className="space-y-2">
             {evidence.operations.map((operation) => (
               <li key={operation.operation_id}>
                 <p>{operation.request_path} · {operation.tool_attempt_id}</p>
-                <p>Публикация: {operation.publication} · {operation.publication_source ?? 'источник отсутствует'}</p>
+                <p>{t('Publication:')} {operation.publication} · {operation.publication_source ?? t('no source')}</p>
                 {operation.publication_snapshot_sha256 && (
                   <p>SHA-256: {operation.publication_snapshot_sha256} · {operation.publication_snapshot_source}</p>
                 )}
                 <p>{operation.observation
-                  ? `Код выхода: ${operation.observation.exit_code ?? 'неизвестен'}${operation.observation.capture_error ? ` · ${operation.observation.capture_error}` : ''}`
-                  : 'Наблюдение отсутствует'}</p>
+                  ? `${t('Exit code:')} ${operation.observation.exit_code ?? t('unknown')}${operation.observation.capture_error ? ` · ${operation.observation.capture_error}` : ''}`
+                  : t('No observation')}</p>
                 {operation.publication_cleanup_warning === true && (
-                  <p>После публикации очистка завершилась с ошибкой.</p>
+                  <p>{t('Cleanup failed after publication.')}</p>
                 )}
                 {operation.observation && (
                   <>
-                    {operation.observation.timed_out && <p>Время выполнения истекло.</p>}
-                    <p>stdout: сохранено {operation.observation.stdout_bytes_retained} из {operation.observation.stdout_bytes_seen} прочитанных байтов · {operation.observation.stdout_eof ? 'EOF достигнут' : 'EOF не достигнут'}</p>
-                    <p>stderr: сохранено {operation.observation.stderr_bytes_retained} из {operation.observation.stderr_bytes_seen} прочитанных байтов · {operation.observation.stderr_eof ? 'EOF достигнут' : 'EOF не достигнут'}</p>
+                    {operation.observation.timed_out && <p>{t('Execution timed out.')}</p>}
+                    <p>{language === 'ru'
+                      ? `stdout: сохранено ${operation.observation.stdout_bytes_retained} из ${operation.observation.stdout_bytes_seen} прочитанных байтов · ${operation.observation.stdout_eof ? 'EOF достигнут' : 'EOF не достигнут'}`
+                      : `stdout: retained ${operation.observation.stdout_bytes_retained} of ${operation.observation.stdout_bytes_seen} bytes read · ${operation.observation.stdout_eof ? 'EOF reached' : 'EOF not reached'}`}</p>
+                    <p>{language === 'ru'
+                      ? `stderr: сохранено ${operation.observation.stderr_bytes_retained} из ${operation.observation.stderr_bytes_seen} прочитанных байтов · ${operation.observation.stderr_eof ? 'EOF достигнут' : 'EOF не достигнут'}`
+                      : `stderr: retained ${operation.observation.stderr_bytes_retained} of ${operation.observation.stderr_bytes_seen} bytes read · ${operation.observation.stderr_eof ? 'EOF reached' : 'EOF not reached'}`}</p>
                   </>
                 )}
               </li>
@@ -187,7 +193,7 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
           </ul>
           {evidence.next_cursor && (
             <button type="button" className="underline" disabled={loading} onClick={() => void read(selected, evidence.next_cursor ?? undefined)}>
-              Следующая страница свидетельств
+              {t('Next page of evidence')}
             </button>
           )}
         </div>

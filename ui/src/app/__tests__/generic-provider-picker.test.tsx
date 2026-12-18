@@ -38,7 +38,7 @@ function renderPicker(result: ProviderModels, onSelectModel = vi.fn()) {
   />;
   }
   render(<Wrapper />);
-  fireEvent.click(screen.getByRole('button', { name: 'Выбрать модель' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Select model' }));
   return { onLoadProviderModels, onSelectModel };
 }
 
@@ -60,7 +60,7 @@ describe('chat session model picker for generic providers', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Example' }));
     await screen.findByRole('button', { name: 'other/model' });
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Поиск модели' }), { target: { value: 'OPAQUE' } });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search models' }), { target: { value: 'OPAQUE' } });
     expect(screen.queryByRole('button', { name: 'other/model' })).toBeNull();
     expect(screen.getByRole('button', { name: 'opaque/model' })).toBeTruthy();
     expect(onLoadProviderModels).toHaveBeenCalledTimes(1);
@@ -69,10 +69,10 @@ describe('chat session model picker for generic providers', () => {
 
   it('closes with Escape and returns focus without selecting a model', async () => {
     const { onSelectModel } = renderPicker({ provider, models: ['opaque/model'], error: null });
-    const search = screen.getByRole('searchbox', { name: 'Поиск модели' });
+    const search = screen.getByRole('searchbox', { name: 'Search models' });
     fireEvent.keyDown(search, { key: 'Escape' });
-    expect(screen.queryByRole('region', { name: 'Выбор модели' })).toBeNull();
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Выбрать модель' }));
+    expect(screen.queryByRole('region', { name: 'Model selection' })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Select model' }));
     expect(onSelectModel).not.toHaveBeenCalled();
   });
 
@@ -108,7 +108,7 @@ describe('chat session model picker for generic providers', () => {
     const { onLoadProviderModels, onSelectModel } = renderPicker(catalog);
     fireEvent.click(screen.getByRole('button', { name: accountLabel }));
     await screen.findByRole('button', { name: 'GPT Work' });
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Поиск модели' }), { target: { value: 'GPT WORK' } });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search models' }), { target: { value: 'GPT WORK' } });
     expect(screen.queryByRole('button', { name: 'other-model' })).toBeNull();
     expect(onSelectModel).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'GPT Work' }));
@@ -123,7 +123,7 @@ describe('chat session model picker for generic providers', () => {
       provider: planProvider, displayName: accountLabel, models: [], error: null,
     });
     fireEvent.click(screen.getByRole('button', { name: accountLabel }));
-    await screen.findByText('Для этого аккаунта ChatGPT нет доступных моделей.');
+    await screen.findByText('No models are available for this ChatGPT account.');
     expect(screen.queryByLabelText('Manual model ID')).toBeNull();
     expect(onSelectModel).not.toHaveBeenCalled();
   });
