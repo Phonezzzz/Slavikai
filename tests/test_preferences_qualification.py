@@ -257,3 +257,49 @@ def test_journal_unlinked_after_open_is_not_corruption(
 
     monkeypatch.setattr(preferences_store.os, "open", unlinking_open)
     assert store.get("owner").value == Preferences()
+
+
+def test_write_crossing_size_limit_is_refused_without_losing_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+    owner = store.update(
+        "owner",
+        expected_etag=store.get("owner").etag,
+        payload={"personalization": {"system_prompt": "keep-me"}},
+    )
+    monkeypatch.setattr(preferences_store, "_MAX_DATABASE_BYTES", 8192)
+    with pytest.raises(PreferencesStorageError):
+        store.update(
+            "member",
+            expected_etag=store.get("member").etag,
+            payload={"personalization": {"system_prompt": "x" * 32_000}},
+        )
+    # Previous settings of both principals survive the refused write,
+    # and the store still opens and reads.
+    assert PreferencesStore(path).get("owner") == owner
+    assert PreferencesStore(path).get("member").value == Preferences()
+
+
+def test_existing_oversized_valid_database_stays_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+    updated = store.update(
+        "owner",
+        expected_etag=store.get("owner").etag,
+        payload={"personalization": {"system_prompt": "x" * 32_000}},
+    )
+    monkeypatch.setattr(preferences_store, "_MAX_DATABASE_BYTES", 8192)
+    assert PreferencesStore(path).get("owner") == updated
+    # Writes that would leave it over the limit are refused typed,
+    # without losing the stored settings.
+    with pytest.raises(PreferencesStorageError):
+        PreferencesStore(path).update(
+            "owner",
+            expected_etag=updated.etag,
+            payload={"appearance": {"theme": "oled"}},
+        )
+    assert PreferencesStore(path).get("owner") == updated

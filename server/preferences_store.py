@@ -176,8 +176,9 @@ def _qualify_file(path: Path, *, create: bool) -> None:
             raise PreferencesStorageError("Файл личных настроек принадлежит другому владельцу.")
         if info.st_nlink != 1:
             raise PreferencesStorageError("Файл личных настроек имеет дополнительные ссылки.")
-        if info.st_size > _MAX_DATABASE_BYTES:
-            raise PreferencesStorageError("Файл личных настроек превышает допустимый размер.")
+        # No size refusal here: an existing valid database over the
+        # write limit must stay readable for every principal.  The
+        # limit is enforced in update() before commit instead.
         os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
@@ -272,6 +273,12 @@ def _parse_stored_payload(raw: object) -> Preferences:
     return value
 
 
+def _database_bytes(conn: sqlite3.Connection) -> int:
+    page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    return int(page_count) * int(page_size)
+
+
 class PreferencesStore:
     def __init__(self, path: Path) -> None:
         self._path = path
@@ -343,4 +350,13 @@ class PreferencesStore:
                     json.dumps(updated.value.to_dict(), ensure_ascii=False),
                 ),
             )
+            after = _database_bytes(conn)
+            if after > _MAX_DATABASE_BYTES:
+                # Rollback via the connection context: the previous
+                # settings of every principal stay intact.  A write
+                # that would leave the database over the limit is
+                # refused before commit instead of bricking the next
+                # open; reads of an already-oversized valid database
+                # are never blocked by the limit.
+                raise PreferencesStorageError("Файл личных настроек превышает допустимый размер.")
             return updated
