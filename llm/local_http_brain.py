@@ -55,18 +55,20 @@ def _tool_spec_to_provider_dict(tool: ToolSpec) -> dict[str, JSONValue]:
 
 def _parse_tool_calls(message: dict[str, JSONValue]) -> list[ToolCall]:
     calls_raw = message.get("tool_calls")
-    if not isinstance(calls_raw, list):
+    if calls_raw is None:
         return []
+    if not isinstance(calls_raw, list):
+        raise ChatResponseError("invalid tool_calls")
     calls: list[ToolCall] = []
     for index, item in enumerate(calls_raw):
         if not isinstance(item, dict):
-            continue
+            raise ChatResponseError("invalid tool call")
         function_raw = item.get("function")
         if not isinstance(function_raw, dict):
-            continue
+            raise ChatResponseError("invalid tool call")
         name_raw = function_raw.get("name")
         if not isinstance(name_raw, str) or not name_raw.strip():
-            continue
+            raise ChatResponseError("invalid tool call")
         raw_arguments = function_raw.get("arguments")
         arguments = _parse_tool_arguments(raw_arguments)
         call_id_raw = item.get("id")
@@ -88,13 +90,13 @@ def _parse_tool_arguments(value: JSONValue) -> dict[str, JSONValue]:
     if isinstance(value, dict):
         return {str(key): item for key, item in value.items()}
     if not isinstance(value, str) or not value.strip():
-        return {}
+        raise ChatResponseError("invalid tool arguments")
     try:
         parsed = json.loads(value)
-    except json.JSONDecodeError:
-        return {}
+    except json.JSONDecodeError as exc:
+        raise ChatResponseError("invalid tool arguments") from exc
     if not isinstance(parsed, dict):
-        return {}
+        raise ChatResponseError("invalid tool arguments")
     return {str(key): item for key, item in parsed.items()}
 
 

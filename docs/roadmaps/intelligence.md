@@ -213,6 +213,7 @@ principal-scoping у хранилищ разные, а смысловая гра
    Slice 74 (2026-12-18): padded identity/sampling range отклоняются.
    Slice 75 (2026-12-18): skills normalize NFC/whitespace/ё.
    Slice 76 (2026-12-18): replaced_by не supporting.
+   Slice 77 (2026-12-18): malformed tool arguments — protocol error.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

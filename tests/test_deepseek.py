@@ -481,3 +481,17 @@ def test_deepseek_e2e_tool_loop(monkeypatch) -> None:
 
     assert tool_msg is not None
     assert tool_msg.get("tool_call_id") == "call_xyz"
+
+
+def test_malformed_tool_arguments_rejected() -> None:
+    import pytest
+
+    from llm.deepseek_brain import _parse_tool_calls
+    from llm.local_http_brain import ChatResponseError
+    from llm.local_http_brain import _parse_tool_calls as local_parse
+
+    bad = {"tool_calls": [{"id": "1", "function": {"name": "write", "arguments": "{bad"}}]}
+    with pytest.raises(RuntimeError):
+        _parse_tool_calls(bad)  # type: ignore[arg-type]
+    with pytest.raises(ChatResponseError):
+        local_parse(bad)  # type: ignore[arg-type]
