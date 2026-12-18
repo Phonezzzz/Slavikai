@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from core.skills.manifest import DEFAULT_MANIFEST_PATH, load_manifest
+from core.skills.manifest import DEFAULT_MANIFEST_PATH, load_manifest, normalize_skill_text
 from core.skills.models import SkillEntry, SkillManifest
 
 
@@ -130,7 +130,7 @@ class SkillIndex:
         return self.resolve(match.entry.id)
 
     def match_decision(self, text: str) -> SkillMatchDecision:
-        normalized = text.strip().lower()
+        normalized = normalize_skill_text(text)
         if not normalized:
             return SkillMatchDecision(
                 status="no_match",
@@ -204,7 +204,7 @@ def _build_pattern_index(skills: list[SkillEntry]) -> list[tuple[str, SkillEntry
         if entry.supporting:
             continue
         for pattern in entry.patterns:
-            normalized = pattern.strip().lower()
+            normalized = normalize_skill_text(pattern)
             if not normalized:
                 continue
             indexed.append((normalized, entry))

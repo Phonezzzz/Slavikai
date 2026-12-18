@@ -279,3 +279,9 @@ def test_deprecated_longer_pattern_does_not_shadow_active(tmp_path: Path) -> Non
     decision = index.match_decision("deploy service please")
     assert decision.status == "matched"
     assert decision.match is not None and decision.match.entry.id == "aa"
+
+
+def test_normalize_skill_text() -> None:
+    from core.skills.manifest import normalize_skill_text
+
+    assert normalize_skill_text("Сгенерируй\n  ОТЧЁТ") == "сгенерируй отчет"

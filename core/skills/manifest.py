@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 from core.skills.models import SkillEntry, SkillManifest, SkillRisk
@@ -44,6 +45,11 @@ _KNOWN_ENTRY_KEYS = frozenset(
 
 class SkillManifestError(RuntimeError):
     pass
+
+
+def normalize_skill_text(text: str) -> str:
+    normalized = unicodedata.normalize("NFC", text).casefold().replace("ё", "е")
+    return " ".join(normalized.split())
 
 
 def load_manifest(
@@ -110,7 +116,7 @@ def _parse_manifest(data: object) -> SkillManifest:
         if entry.supporting or entry.deprecated:
             continue
         for pattern in entry.patterns:
-            normalized = pattern.strip().lower()
+            normalized = normalize_skill_text(pattern)
             owner = pattern_owners.setdefault(normalized, entry.id)
             if owner != entry.id:
                 raise SkillManifestError(
@@ -190,7 +196,7 @@ def _parse_entry(raw: dict[str, object]) -> SkillEntry:
         ("tests", tests),
     ):
         normalized_values = [
-            value.strip().lower() if field == "patterns" else value for value in values
+            normalize_skill_text(value) if field == "patterns" else value for value in values
         ]
         if len(set(normalized_values)) != len(values):
             raise SkillManifestError(f"skill {skill_id} {field} has duplicates")

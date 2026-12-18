@@ -9,6 +9,7 @@ if __package__ is None:
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
+from core.skills.manifest import normalize_skill_text
 from skills.tools.skill_utils import (
     SkillFrontMatter,
     iter_skill_files,
@@ -55,7 +56,7 @@ def lint_skills(skills_root: Path, schema_path: Path) -> list[str]:
             values: list[str] = getattr(front, field)
             seen: set[str] = set()
             for value in values:
-                normalized = value.strip().lower() if field == "patterns" else value
+                normalized = normalize_skill_text(value) if field == "patterns" else value
                 if normalized in seen:
                     errors.append(f"Duplicate {field} entry for {front.id}: {value}")
                 seen.add(normalized)
@@ -152,7 +153,7 @@ def _lint_pattern_collisions(fronts: dict[str, SkillFrontMatter]) -> list[str]:
         if front.supporting or front.deprecated:
             continue
         for pattern in front.patterns:
-            normalized = pattern.strip().lower()
+            normalized = normalize_skill_text(pattern)
             owner = owners.setdefault(normalized, front.id)
             if owner != front.id:
                 errors.append(f"Pattern {pattern!r} claimed by both {owner} and {front.id}")
