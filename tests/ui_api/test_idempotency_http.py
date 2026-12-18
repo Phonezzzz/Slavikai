@@ -171,3 +171,33 @@ def test_v1_chat_refuses_against_pre_upgrade_legacy_run() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_ui_send_refuses_against_pre_upgrade_literal_hashed_format_run() -> None:
+    async def run() -> None:
+        agent = _CountingAgent()
+        client = await _create_client(agent)
+        try:
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            await _select_local_model(client, session_id)
+            principal = await client.app["ui_hub"].get_session_principal_id(session_id)
+            # A short literal key in the reserved hashed form also
+            # changed identity at the upgrade; its pre-upgrade run
+            # carries the literal form as the legacy identity.
+            literal_key = "sha256:" + "b" * 64
+            _admit_legacy_run(client, session_id, principal, "ui.chat.send", literal_key)
+            response = await client.post(
+                "/ui/api/chat/send",
+                json={"content": "retry after upgrade"},
+                headers={
+                    "X-Slavik-Session": session_id,
+                    "Idempotency-Key": literal_key,
+                },
+            )
+            assert response.status == 409, await response.text()
+            assert (await response.json())["error"]["code"] == "idempotency_key_reused"
+            assert agent.calls == 0
+        finally:
+            await client.close()
+
+    asyncio.run(run())
