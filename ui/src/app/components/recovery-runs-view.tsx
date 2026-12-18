@@ -139,7 +139,7 @@ export function RecoveryRunsView({ sessionId, sessionHeader }: {
       )}
       {evidence && selected && (
         <div className="space-y-2 break-all text-xs">
-          <h4>{language === 'ru' ? `Свидетельства запуска ${selected}` : `Run evidence ${selected}`}</h4>
+          <h4>{t('Run evidence')} {selected}</h4>
           <p>{t('Reconciliation reason:')} {evidence.recovery_reason === 'server_restart_requires_reconciliation'
             ? t('The server restarted before the run completed.')
             : evidence.recovery_reason}</p>
