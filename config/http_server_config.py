@@ -39,8 +39,8 @@ _PLACEHOLDER_OWNER_EMAILS = frozenset({"owner@example.com"})
 # ``test_documented_token_placeholders_are_refused`` parses the docs
 # and fails if a reworded placeholder carries no known marker.
 _PLACEHOLDER_TOKEN_PATTERN = re.compile(
-    r"replace[-_ ]|placeholder|change[-_ ]me|your[-_][a-z0-9_-]*token"
-    r"|example[-_ ]token|insert[-_ ]token"
+    r"replace[-_ ]|placeholder|change[-_ ]?me|your[-_ ][a-z0-9_ -]*token"
+    r"|example[-_ ]?token|insert[-_ ]?token"
 )
 
 
