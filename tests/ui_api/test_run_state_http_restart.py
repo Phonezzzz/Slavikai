@@ -1190,6 +1190,92 @@ def test_the_decision_reject_reports_already_claimed_pause_refusal(tmp_path, mon
         assert rejected.status == 409, payload
         assert payload["error"]["code"] == "approval_rejection_failed", payload
         assert payload["error"]["details"]["reason_code"] == "resume_already_claimed", payload
+        # A repeated reject of the same claimed decision keeps the refusal.
+        repeated = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "reject"},
+        )
+        repeated_payload = await repeated.json()
+        assert repeated.status == 409, repeated_payload
+        assert repeated_payload["error"]["code"] == "approval_rejection_failed", repeated_payload
+        assert repeated_payload["error"]["details"]["reason_code"] == "resume_already_claimed", (
+            repeated_payload
+        )
+        after = store.run_state(scope, run_id)
+        assert after.outcome is None
+        assert after.approvals and after.approvals[-1].decision == "pending"
+        spent = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+        assert spent is not None and spent.consumed_at is not None and spent.revoked_at is None
+        assert executed == []
+
+    asyncio.run(run())
+
+
+def test_the_decision_reject_claimed_pause_without_agent_returns_refusal(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    """After restart, a reject of a claimed pause still returns 409 without an agent."""
+    monkeypatch.chdir(tmp_path)
+    executed: list[str] = []
+    agent = _agent_with_counter(tmp_path, _ApprovalBrain(), executed)
+
+    async def run() -> None:
+        client = await _create_client(agent)  # type: ignore[arg-type]
+        provider: ScopedAgentProvider[object] = ScopedAgentProvider(
+            factory=lambda _scope, _config: agent
+        )
+        client.app["agent_provider"] = provider
+        store = TaskRunStore(tmp_path / "runs.db")
+        client.app["task_run_store"] = store
+        session = (await (await client.get("/ui/api/status")).json())["session_id"]
+        await _select_local_model(client, session)
+        hub = client.app["ui_hub"]
+        await hub.set_session_workflow(session, mode="auto")
+        sent = await client.post(
+            "/ui/api/chat/send",
+            headers={"X-Slavik-Session": session, "Idempotency-Key": "reject-claimed-no-agent"},
+            json={"content": "hi"},
+        )
+        assert sent.status == 200
+        decision = await hub.get_session_decision(session)
+        assert decision is not None
+        run_id = str(decision["context"]["resume_payload"]["durable_run_id"])
+        scope = RunScope(_principal_id_from_token(TEST_API_TOKEN), session)
+        state = store.run_state(scope, run_id)
+        run = store.get(scope, run_id)
+        assert state.continuation is not None and run is not None
+        grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+        assert grant is not None
+        assert store.claim_pause(
+            scope,
+            run_id,
+            expected_version=state.continuation_version,
+            continuation=replace(state.continuation, claimed=True, paused_call=None),
+            approval=_grant_expectation(state, run.attempt_id),
+        )
+        provider._agents.clear()
+
+        rejected = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "reject"},
+        )
+        payload = await rejected.json()
+        assert rejected.status == 409, payload
+        assert payload["error"]["code"] == "approval_rejection_failed", payload
+        assert payload["error"]["details"]["reason_code"] == "resume_already_claimed", payload
+        repeated = await client.post(
+            "/ui/api/decision/respond",
+            headers={"X-Slavik-Session": session},
+            json={"session_id": session, "decision_id": decision["id"], "choice": "reject"},
+        )
+        repeated_payload = await repeated.json()
+        assert repeated.status == 409, repeated_payload
+        assert repeated_payload["error"]["code"] == "approval_rejection_failed", repeated_payload
+        assert repeated_payload["error"]["details"]["reason_code"] == "resume_already_claimed", (
+            repeated_payload
+        )
         after = store.run_state(scope, run_id)
         assert after.outcome is None
         assert after.approvals and after.approvals[-1].decision == "pending"

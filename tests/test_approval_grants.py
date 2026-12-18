@@ -922,9 +922,9 @@ def test_reject_stored_pause_marks_approval_rejected_and_revokes_grant(tmp_path:
     grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
     assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
 
-    revoked = reject_stored_pause(store, scope, run_id)
+    result = reject_stored_pause(store, scope, run_id)
 
-    assert revoked is True
+    assert result == "revoked"
     after = store.run_state(scope, run_id)
     assert after.approvals and after.approvals[-1].decision == "rejected"
     spent = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
@@ -1012,10 +1012,10 @@ def test_reject_stored_pause_claim_race_writes_no_rejected_fact(
 
     monkeypatch.setattr(store, "revoke_approval_grant", claim_then_revoke)
 
-    revoked = reject_stored_pause(store, scope, run_id)
+    result = reject_stored_pause(store, scope, run_id)
 
     assert raced["claimed"] is True
-    assert revoked is False
+    assert result == "claimed"
     after = store.run_state(scope, run_id)
     assert after.continuation is not None and after.continuation.claimed is True
     assert after.outcome is None

@@ -479,21 +479,20 @@ def reject_stored_pause(
     task_run_id: str,
     *,
     reject_fact: RunApprovalState | None = None,
-) -> bool:
+) -> str:
     """Record rejection and revoke the grant of one stored pause, no Agent needed.
 
-    Returns ``True`` only when an active grant was revoked. A claimed pause
-    returns ``False``: its grant is already consumed. Any storage refusal raises
-    ``ApprovalRejectionRefused``.
+    Returns a distinguishable result: ``"revoked"`` when an active grant was
+    revoked, ``"claimed"`` when the pause was already claimed by another
+    resume, ``"missing"`` when no continuation exists, or ``"none"`` when there
+    was no active grant left to revoke. A claimed pause writes no rejected fact
+    or outcome. Any storage refusal raises ``ApprovalRejectionRefused``.
     """
-    return (
-        _reject_stored_pause_result(
-            store,
-            scope,
-            task_run_id,
-            reject_fact=reject_fact,
-        )
-        == "revoked"
+    return _reject_stored_pause_result(
+        store,
+        scope,
+        task_run_id,
+        reject_fact=reject_fact,
     )
 
 

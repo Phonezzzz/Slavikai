@@ -176,7 +176,9 @@ grant атомарно погашен, поэтому `cancel` не бросае
 возвращает отказ `already_claimed`. HTTP reject (`reject_stored_pause`) использует тот
 же порядок revoke-first: при гонке с claim rejected-факт не пишется, а отказ
 возвращается как 409 `approval_rejection_failed` с
-`details.reason_code=resume_already_claimed`. `Agent.close()` передаёт
+`details.reason_code=resume_already_claimed` на первом запросе, на повторе после
+409 и без загруженного Agent; `reject_stored_pause` возвращает различимый статус
+(`revoked`/`claimed`/`missing`/`none`). `Agent.close()` передаёт
 `revoke_grant=False`: закрытие не является отказом и не пишет durable outcome,
 pending approval и активный grant сохраняются для restart-resume (и погашаются один
 раз при восстановлении), а явный cancel/reject их отзывает.

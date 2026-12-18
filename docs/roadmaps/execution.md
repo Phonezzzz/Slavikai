@@ -245,7 +245,8 @@ approval/outcome. Ошибки `revoke_approval_grant` и `record_approvals` п�
 локальный state, не пишет durable `TERMINAL/CANCELLED`; завершение активного Run
 остаётся за штатным STOP-путём. HTTP reject идёт тем же revoke-first порядком:
 гонка с claim не пишет rejected-факт, а отказ возвращается как 409
-`approval_rejection_failed` с `details.reason_code=resume_already_claimed`.
+`approval_rejection_failed` с `details.reason_code=resume_already_claimed`,
+включая повтор после 409 и путь без загруженного Agent.
 `Agent.close()` сохраняет pending approval и grant (`revoke_grant=False`) без
 durable outcome для restart-resume; проверка закрывает сохранение, отсутствие
 outcome и однократное consume после рестарта. Тесты: `tests/test_approval_grants.py`,

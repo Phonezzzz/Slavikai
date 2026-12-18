@@ -712,10 +712,13 @@ class AgentToolsMixin:
                 return False
         from core.auto_preset import reject_stored_pause
 
-        return reject_stored_pause(
-            cast("TaskRunStore", binding.store),
-            binding.run.scope,
-            binding.run.task_run_id,
+        return (
+            reject_stored_pause(
+                cast("TaskRunStore", binding.store),
+                binding.run.scope,
+                binding.run.task_run_id,
+            )
+            == "revoked"
         )
 
     def rejected_approval_fact(self, run_id: str) -> RunApprovalState | None:
