@@ -72,6 +72,14 @@ class SessionCapacityError(RuntimeError):
     """A new session would exceed the per-principal or global budget."""
 
 
+class FolderCapacityError(RuntimeError):
+    """A new folder would exceed the per-principal or global budget."""
+
+
+class FolderNameTooLongError(ValueError):
+    """A new folder name exceeds MAX_FOLDER_NAME_LENGTH characters."""
+
+
 class MessageHistoryConflictError(RuntimeError):
     """Accepted lane history changed before the atomic append."""
 
@@ -109,6 +117,17 @@ DEFAULT_MAX_SESSIONS = 200
 # would let total sessions grow with the number of principals; at the
 # global budget new sessions are refused, never evicted from others.
 DEFAULT_MAX_TOTAL_SESSIONS = 1000
+# Folders are persisted per principal and have no delete/rename
+# endpoint, so the budget mirrors the session caps: generous enough
+# that a human organizing chats never hits it, bounded so folder
+# creation cannot grow storage or the folder list without limit.
+# At the budget new folders are refused, never evicted; folders
+# restored over the budget stay until an operator cleans them up.
+DEFAULT_MAX_FOLDERS = 200
+DEFAULT_MAX_TOTAL_FOLDERS = 1000
+# The UI creates folders through window.prompt with no maxlength;
+# the bound lives server-side so every creation path shares it.
+MAX_FOLDER_NAME_LENGTH = 200
 DEFAULT_MAX_MESSAGES_PER_SESSION = 500
 DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE = 256
 SubscriberDropPolicy = Literal["drop_newest", "coalesce_deltas"]
@@ -696,6 +715,8 @@ class UIHub:
         session_ttl_seconds: int = DEFAULT_SESSION_TTL_SECONDS,
         max_sessions: int = DEFAULT_MAX_SESSIONS,
         max_total_sessions: int = DEFAULT_MAX_TOTAL_SESSIONS,
+        max_folders: int = DEFAULT_MAX_FOLDERS,
+        max_total_folders: int = DEFAULT_MAX_TOTAL_FOLDERS,
         max_messages_per_session: int = DEFAULT_MAX_MESSAGES_PER_SESSION,
         subscriber_queue_maxsize: int = DEFAULT_SUBSCRIBER_QUEUE_MAXSIZE,
         subscriber_drop_policy: SubscriberDropPolicy = DEFAULT_SUBSCRIBER_DROP_POLICY,
@@ -742,6 +763,8 @@ class UIHub:
         self._session_ttl_seconds = session_ttl_seconds
         self._max_sessions = max_sessions
         self._max_total_sessions = max_total_sessions
+        self._max_folders = max_folders
+        self._max_total_folders = max_total_folders
         self._max_messages_per_session = max_messages_per_session
         self._subscriber_queue_maxsize = (
             subscriber_queue_maxsize
@@ -1297,6 +1320,10 @@ class UIHub:
             raise ValueError("folder name required")
         normalized_principal = self._normalize_principal_id(principal_id)
         async with self._lock:
+            # Duplicate lookup first: re-creating an existing folder
+            # (case-insensitive, same principal) stays idempotent at
+            # the cap and for a legacy over-long name; only genuinely
+            # new folders are bounded below.
             for folder_id, state in self._folders.items():
                 if (
                     state.principal_id == normalized_principal
@@ -1308,6 +1335,21 @@ class UIHub:
                         "created_at": state.created_at,
                         "updated_at": state.updated_at,
                     }
+            if len(normalized) > MAX_FOLDER_NAME_LENGTH:
+                raise FolderNameTooLongError(
+                    f"folder name exceeds {MAX_FOLDER_NAME_LENGTH} characters"
+                )
+            # Budgets refuse new folders only: nothing is evicted, a
+            # foreign principal's folders count toward the total but
+            # never toward the caller's per-principal budget, and
+            # folders restored over budget keep listing/assigning.
+            own = sum(
+                1 for state in self._folders.values() if state.principal_id == normalized_principal
+            )
+            if self._max_folders > 0 and own >= self._max_folders:
+                raise FolderCapacityError("folder capacity exceeded")
+            if self._max_total_folders > 0 and len(self._folders) >= self._max_total_folders:
+                raise FolderCapacityError("folder capacity exceeded")
             folder_id = uuid.uuid4().hex
             now = _utc_iso_now()
             self._folders[folder_id] = _FolderState(

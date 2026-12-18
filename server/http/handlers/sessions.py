@@ -63,7 +63,13 @@ from server.http_api import (
     _utc_iso,
     _workspace_root_for_session,
 )
-from server.ui_hub import SessionCapacityError, UIHub
+from server.ui_hub import (
+    MAX_FOLDER_NAME_LENGTH,
+    FolderCapacityError,
+    FolderNameTooLongError,
+    SessionCapacityError,
+    UIHub,
+)
 from server.ui_session_storage import PersistedSession
 from shared.models import JSONValue
 from tools.terminal_tool import TerminalTool
@@ -761,6 +767,20 @@ async def handle_ui_folders_create(request: web.Request) -> web.Response:
         )
     try:
         folder = await hub.create_folder(name_raw, principal_id)
+    except FolderCapacityError:
+        return error_response(
+            status=503,
+            message="Folder capacity exceeded.",
+            error_type="configuration_error",
+            code="folder_capacity_exceeded",
+        )
+    except FolderNameTooLongError:
+        return error_response(
+            status=400,
+            message=f"name должен быть не длиннее {MAX_FOLDER_NAME_LENGTH} символов.",
+            error_type="invalid_request_error",
+            code="folder_name_too_long",
+        )
     except ValueError:
         return error_response(
             status=400,

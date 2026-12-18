@@ -436,7 +436,7 @@ audio opener, что и STT (`O_NOFOLLOW` на root и файл, лимит — 
 pathname-проверки `is_symlink()` нет; HTTP STT остаётся owner-only и
 без диска (multipart bytes). Отдельных audio list/delete/download endpoints нет: листинг/
 чтение/запись audio — через fs tool в sandbox-области вызывающего,
-session download/export привязаны к principal сессии. Claim
+session download/export привязаны к principal сессии.
 Cross-site request forgery класс ambient-auth закрыт в одной точке
 `auth_gate_middleware` (`server/http/common/auth.py`) до identity и до
 публичных login/logout: мутации `/ui/api/*`, `/v1/*` и `/slavik/*`
@@ -467,8 +467,19 @@ DNS-rebinding (чужое имя резолвится на этот сервер
 `%2F`) handler-а не достигают: нормализующиеся в префикс ловятся
 guard-ом, остальные дают router 404 до handler-а (framing/clickjacking
 закрыт десятым срезом E08).
-Claim `identity.principal_isolation` v16 (partial — остаток ниже
+Folders bounded классом по образцу session cap: 200 на principal и 1000
+на экземпляр, имя не длиннее 200 символов после strip (UI prompt без
+maxlength, граница серверная и общая для всех путей создания; import
+сессий folders не создаёт — только валидирует folder_id). Новая папка
+сверх бюджета — typed refusal `503 folder_capacity_exceeded`, длинное
+имя — `400 folder_name_too_long` с явным лимитом; duplicate
+(case-insensitive, тот же principal) при достигнутом cap возвращает
+существующую папку, чужие folders считаются только в total.
+Restore over-cap ничего не удаляет и не вытесняет: list/assign
+продолжают работать, новые создания отказывают. Claim
+`identity.principal_isolation` v17 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
+bounded folders — `tests/test_bounded_folders.py`,
 audio — `tests/test_principal_audio_isolation.py`,
 trace attribution — `tests/test_trace_principal_attribution.py`.
 
@@ -498,7 +509,9 @@ alias не создаёт отдельную строку. Честный ост
 Claim `settings.principal_preferences` v3, тесты —
 `tests/test_preferences_qualification.py`.
 
-**Остаток.** Claim остаётся partial. Существующие сессии member с уже
+**Остаток.** Claim остаётся partial. Delete/rename endpoint для folders
+нет, поэтому cap щедрый (200/1000), а legacy over-cap folders живут до
+ручной чистки оператором — автоматического вытеснения/удаления нет. Существующие сессии member с уже
 установленным yolo/desktop не мигрируются молча — решение Owner, если такие
 существуют. Member с index-профилем
 может выбрать root вне домашней директории: аудит 2026-12-14 показал, что это
