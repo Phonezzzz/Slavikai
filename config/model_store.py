@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
+from config.private_json import write_private_json
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 
 MODEL_CONFIG_PATH = Path("config/model_config.json")
@@ -86,27 +85,7 @@ def save_model_configs(main: ModelConfig | None, path: Path = MODEL_CONFIG_PATH)
         if is_chatgpt_plan_provider(main.provider):
             raise ValueError("ChatGPT subscription is available only for an owner session.")
         payload["main"] = model_config_to_dict(main)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temp_path = Path(handle.name)
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, path)
-        os.chmod(path, 0o600)
-    finally:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink()
+    write_private_json(path, payload)
 
 
 def _cli_example() -> None:  # pragma: no cover

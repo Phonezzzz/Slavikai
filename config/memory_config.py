@@ -4,6 +4,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from config.private_json import write_private_json
+
 DEFAULT_PATH = Path("config/memory.json")
 DEFAULT_INBOX_MAX_ITEMS = 200
 DEFAULT_INBOX_TTL_DAYS = 30
@@ -135,8 +137,7 @@ def load_memory_config(path: Path = DEFAULT_PATH) -> MemoryConfig:
 
 
 def save_memory_config(config: MemoryConfig, path: Path = DEFAULT_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    write_private_json(path, config.to_dict())
 
 
 def _read_context_budget(raw: object) -> ContextBudgetConfig:

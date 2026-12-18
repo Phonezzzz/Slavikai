@@ -4,6 +4,8 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from config.private_json import write_private_json
+
 DEFAULT_TOOLS_STATE: dict[str, bool] = {
     "fs": True,
     "shell": False,
@@ -67,5 +69,4 @@ def load_tools_config(path: Path = DEFAULT_PATH) -> ToolsConfig:
 
 
 def save_tools_config(config: ToolsConfig, path: Path = DEFAULT_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    write_private_json(path, config.to_dict())

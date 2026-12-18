@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from config.private_json import write_private_json
 from shared.sandbox import SandboxViolationError, normalize_shell_sandbox_root
 
 DEFAULT_SHELL_CONFIG_PATH = Path("config/shell_config.json")
@@ -71,4 +72,4 @@ def save_shell_config(config: ShellConfig, path: Path | None = None) -> None:
         "max_output_chars": config.max_output_chars,
         "sandbox_root": config.sandbox_root,
     }
-    cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_private_json(cfg_path, data)

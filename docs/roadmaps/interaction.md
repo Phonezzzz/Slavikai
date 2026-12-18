@@ -976,6 +976,37 @@ download `confirm_required` → `invalid_json` (отказ остаётся от
 `deployment.health_readiness` v22 остаётся partial: судьба shim (TD),
 внешний остаток полного восстановления и остаток JSON-класса выше.
 
+**Тринадцатый срез.** Приватная атомарная запись конфигов классом:
+`config/api_keys.py` и (после #491) `config/model_store.py` писали
+атомарно и `0600` каждый своим кодом с лишним chmod по pathname,
+остальные писатели голым
+`write_text` (режим от umask, truncate-in-place, следование symlink в
+цели) — `.run/ui_settings.json` двумя писателями
+(`server/http/common/ui_settings.py`, `config/ui_embeddings_settings.py`;
+policy profile/`yolo_armed`, provider_instances),
+`config/tools_config.py` (shell/safe_mode), `config/shell_config.py`
+(allowed_commands/sandbox_root), `config/memory_config.py`. Теперь все
+семь сайтов идут через одну границу `config/private_json.py`
+(перенос Intelligence-файлов согласован владельцем Muse 2, комментарий
+в PR #484):
+сериализация до касания цели, temp в том же каталоге `0600` до записи
+payload независимо от umask, fsync, `os.replace` — читатель видит
+старый или новый файл, не обрезанный; symlink в цели заменяется сам, а
+не следует по чужому пути; существующий широкий режим затягивается
+новым inode при перезаписи, hardlink-alias сохраняет старое содержимое;
+сбой сериализации/записи прежний файл не трогает и temp не оставляет.
+AST-guard запрещает возврат `write_text`/`write_bytes` в `config/*.py` и
+ui_settings. Гарантия — только файлы, которые код создаёт или
+переписывает: уже существующий файл с широким режимом, который после
+обновления не переписывался, сохраняет режим до следующего сохранения;
+проверка режимов старых файлов — отдельная операторская, без чтения
+секретов, load-путь молча ничего не chmod'ит. Честный остаток:
+read-modify-write ui_settings blob не транзакция (lost update
+конкурентных savers не закрыт), parent-каталог не квалифицируется,
+durability записи каталога при потере питания не заявляется. Claim
+`deployment.health_readiness` v23 остаётся partial: судьба shim (TD),
+внешний остаток полного восстановления и остаток JSON-класса выше.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

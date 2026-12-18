@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Final, Literal, cast
 
 from config.api_keys import DEFAULT_API_KEYS_PATH, load_api_keys
+from config.private_json import write_private_json
 
 EmbeddingsProvider = Literal["local", "openai"]
 
@@ -41,8 +42,7 @@ def _save_ui_settings_blob(
     payload: dict[str, object],
     path: Path = DEFAULT_UI_SETTINGS_PATH,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_private_json(path, payload)
 
 
 def _normalize_provider(value: object) -> EmbeddingsProvider:

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
+
+from config.private_json import write_private_json
 
 DEFAULT_API_KEYS_PATH = Path(__file__).resolve().parent / "api_keys.json"
 
@@ -39,27 +39,7 @@ def save_api_keys(api_keys: dict[str, str], *, path: Path = DEFAULT_API_KEYS_PAT
         for provider, value in api_keys.items()
         if provider.strip() and value.strip()
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temp_path = Path(handle.name)
-            os.fchmod(handle.fileno(), 0o600)
-            json.dump(normalized, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, path)
-        os.chmod(path, 0o600)
+        write_private_json(path, normalized, sort_keys=True)
     except OSError as exc:
         raise ApiKeyStoreError(f"Не удалось сохранить API-ключи: {exc}") from exc
-    finally:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink()

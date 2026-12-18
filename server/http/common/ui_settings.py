@@ -18,6 +18,7 @@ from config.api_keys import (
     save_api_keys,
 )
 from config.model_store import load_model_configs, save_model_configs
+from config.private_json import write_private_json
 from config.tools_config import (
     DEFAULT_TOOLS_STATE,
     ToolsConfig,
@@ -504,11 +505,7 @@ def _save_ui_settings_blob(
     *,
     ui_settings_path: Path = UI_SETTINGS_PATH,
 ) -> None:
-    ui_settings_path.parent.mkdir(parents=True, exist_ok=True)
-    ui_settings_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    write_private_json(ui_settings_path, payload)
 
 
 def _load_embeddings_settings(
