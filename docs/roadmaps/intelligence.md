@@ -217,6 +217,7 @@ principal-scoping у хранилищ разные, а смысловая гра
    Slice 78 (2026-12-18): triage tx_id нормализуется.
    Slice 79 (2026-12-18): checkpoint cross-field validation.
    Slice 80 (2026-12-18): checkpoint deep copy tool_calls.
+   Slice 81 (2026-12-18): checkpoint result_chars cross-field.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

@@ -72,18 +72,27 @@ class ContextCheckpoint:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "messages", copy.deepcopy(tuple(self.messages)))
-        if isinstance(self.version, bool) or self.version != CHECKPOINT_VERSION:
+        if type(self.version) is not int or self.version != CHECKPOINT_VERSION:
             raise ValueError("unsupported checkpoint version")
+        messages_chars = sum(message_chars(message) for message in self.messages)
         if self.compaction is not None:
             expected = self.compaction.kept_count + (1 if self.compaction.dropped_count else 0)
             if len(self.messages) != expected:
                 raise ValueError("compaction report does not match messages")
+            # result_chars — размер после compaction, до working set:
+            # без working_set это сами сообщения, с ним — его original.
+            compaction_result = (
+                self.working_set.original_chars if self.working_set is not None else messages_chars
+            )
+            if self.compaction.result_chars != compaction_result:
+                raise ValueError("compaction report does not match messages")
         if self.working_set is not None:
-            if any(i >= len(self.messages) for i in self.working_set.stubbed_indices):
-                raise ValueError("working_set stubbed index out of range")
-            if self.working_set.result_chars != sum(
-                message_chars(message) for message in self.messages
+            if any(
+                type(i) is not int or i < 0 or i >= len(self.messages)
+                for i in self.working_set.stubbed_indices
             ):
+                raise ValueError("working_set stubbed index out of range")
+            if self.working_set.result_chars != messages_chars:
                 raise ValueError("working_set report does not match messages")
 
 

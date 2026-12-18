@@ -227,3 +227,29 @@ def test_checkpoint_deep_copies_tool_calls() -> None:
     assert checkpoint.messages[0].tool_calls[0]["function"]["name"] == "read"  # type: ignore[index]
     payload = serialize_checkpoint(checkpoint)
     assert deserialize_checkpoint(payload) == checkpoint
+
+
+def test_checkpoint_result_chars_cross_field_rejected() -> None:
+    from dataclasses import replace
+
+    checkpoint = _checkpoint()
+    assert checkpoint.compaction is not None and checkpoint.working_set is not None
+    # compaction.result_chars расходится с working_set.original_chars
+    bad_compaction = replace(
+        checkpoint.compaction, result_chars=checkpoint.compaction.result_chars + 1
+    )
+    with pytest.raises(ValueError):
+        replace(checkpoint, compaction=bad_compaction)
+    # без working_set compaction.result_chars сверяется с сообщениями
+    compacted = compact_history(_history(), budget_chars=500)
+    bad_only = replace(compacted.report, result_chars=compacted.report.result_chars + 1)
+    with pytest.raises(ValueError):
+        ContextCheckpoint(messages=compacted.messages, compaction=bad_only)
+    # отрицательный / bool stubbed index при прямой конструкции
+    for bad_index in (-1, True):
+        bad_ws = replace(checkpoint.working_set, stubbed_indices=(bad_index,))  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            replace(checkpoint, working_set=bad_ws)
+    # version=1.0 не int
+    with pytest.raises(ValueError):
+        replace(checkpoint, version=1.0)  # type: ignore[arg-type]
