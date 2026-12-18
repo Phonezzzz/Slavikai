@@ -108,6 +108,10 @@ def _lint_skill_graph(fronts: dict[str, SkillFrontMatter]) -> list[str]:
                     errors.append(
                         f"Skill {front.id} replaced_by deprecated skill {front.replaced_by}"
                     )
+                elif replacement.supporting:
+                    errors.append(
+                        f"Skill {front.id} replaced_by supporting skill {front.replaced_by}"
+                    )
     errors.extend(_lint_dependency_cycles(fronts))
     return errors
 

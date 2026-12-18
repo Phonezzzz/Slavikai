@@ -135,6 +135,10 @@ def _parse_manifest(data: object) -> SkillManifest:
             raise SkillManifestError(
                 f"skill {entry.id} replaced_by deprecated skill {entry.replaced_by}"
             )
+        if replacement.supporting:
+            raise SkillManifestError(
+                f"skill {entry.id} replaced_by supporting skill {entry.replaced_by}"
+            )
     return SkillManifest(manifest_version=manifest_version, skills=skills)
 
 

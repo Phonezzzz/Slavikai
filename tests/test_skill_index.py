@@ -137,10 +137,9 @@ def test_skill_index_deprecated(tmp_path: Path) -> None:
                 "id": "modern",
                 "version": "1.0.0",
                 "title": "Modern",
-                "entrypoints": [],
-                "patterns": [],
+                "entrypoints": ["tool_a"],
+                "patterns": ["deploy modern"],
                 "requires": [],
-                "supporting": True,
                 "risk": "low",
                 "tests": [],
                 "path": "skills/modern/skill.md",
@@ -202,6 +201,19 @@ def test_manifest_rejects_dangling_replaced_by(tmp_path: Path) -> None:
     path = tmp_path / "skills.manifest.json"
     _write_manifest(path, [_valid_entry(deprecated=True, replaced_by="ghost")])
     with pytest.raises(SkillManifestError, match="replaced_by missing"):
+        load_manifest(path, dev_mode=False)
+
+
+def test_manifest_rejects_supporting_replaced_by(tmp_path: Path) -> None:
+    path = tmp_path / "skills.manifest.json"
+    _write_manifest(
+        path,
+        [
+            _valid_entry(deprecated=True, replaced_by="helper"),
+            _valid_entry(id="helper", supporting=True, patterns=[], path="skills/helper/skill.md"),
+        ],
+    )
+    with pytest.raises(SkillManifestError, match="replaced_by supporting"):
         load_manifest(path, dev_mode=False)
 
 
