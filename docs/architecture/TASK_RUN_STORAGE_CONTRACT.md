@@ -173,9 +173,11 @@ grant; повтор дописывает rejected-факт и завершени
 grant атомарно погашен, поэтому `cancel` не бросает `DurablePauseRefused`, удаляет
 устаревший локальный pause state, не пишет rejected-факт и durable
 `TERMINAL/CANCELLED` (исход активного Run подтверждает штатный STOP-путь) и
-возвращает отказ `already_claimed`. Для HTTP reject `reject_stored_pause` по-прежнему
-сначала пишет rejected-факт (он сохраняется при отказе отзыва), а затем отзывает
-grant. `Agent.close()` передаёт `revoke_grant=False`: закрытие не является отказом,
+возвращает отказ `already_claimed`. HTTP reject (`reject_stored_pause`) использует тот
+же порядок revoke-first: при гонке с claim rejected-факт не пишется, а отказ
+возвращается как 409 `approval_rejection_failed` с
+`details.reason_code=resume_already_claimed`. `Agent.close()` передаёт
+`revoke_grant=False`: закрытие не является отказом и не пишет durable outcome,
 pending approval и активный grant сохраняются для restart-resume (и погашаются один
 раз при восстановлении), а явный cancel/reject их отзывает.
 `revoke_pause_grant_if_pending` использует тот же строгий путь. Проверка:

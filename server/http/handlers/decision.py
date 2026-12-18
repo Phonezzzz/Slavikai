@@ -1836,7 +1836,24 @@ async def _complete_ui_decision(
                 )
                 if agent is not None:
                     async with _agent_lock_for_request(request, session_id):
-                        await asyncio.to_thread(agent.cancel_chat_approval, identity)
+                        cancelled = await asyncio.to_thread(agent.cancel_chat_approval, identity)
+                        if isinstance(cancelled, dict) and (
+                            cancelled.get("status") == "already_claimed"
+                            or cancelled.get("error_code") == "resume_already_claimed"
+                        ):
+                            return error_response(
+                                status=409,
+                                message=(
+                                    "Не удалось отозвать согласование: пауза уже "
+                                    "продолжена активным Run."
+                                ),
+                                error_type="server_error",
+                                code="approval_rejection_failed",
+                                details={
+                                    "reason_code": "resume_already_claimed",
+                                    "run_id": durable_run_id,
+                                },
+                            )
                         if resume_payload.get("execution_mode") == "auto":
                             # Record the rejection as the approval fact before
                             # the run is cancelled, so the durable pause shows
@@ -1883,6 +1900,23 @@ async def _complete_ui_decision(
                                 reason="rejected_by_user",
                                 reject_fact=rejected_fact,
                             )
+                            if isinstance(cancelled, dict) and (
+                                cancelled.get("status") == "already_claimed"
+                                or cancelled.get("error_code") == "resume_already_claimed"
+                            ):
+                                return error_response(
+                                    status=409,
+                                    message=(
+                                        "Не удалось отозвать согласование: пауза уже "
+                                        "продолжена активным Run."
+                                    ),
+                                    error_type="server_error",
+                                    code="approval_rejection_failed",
+                                    details={
+                                        "reason_code": "resume_already_claimed",
+                                        "run_id": run_id,
+                                    },
+                                )
                             cancelled_state = _normalize_auto_state(cancelled)
                             if cancelled_state is not None:
                                 await hub.set_session_workflow(

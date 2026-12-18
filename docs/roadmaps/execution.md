@@ -243,9 +243,13 @@ approval/outcome. Ошибки `revoke_approval_grant` и `record_approvals` п�
 проглатываются и не возвращают `cancelled` с активным grant; пауза остаётся для
 повтора. Для уже claimed паузы grant погашен атомарно: `cancel` очищает устаревший
 локальный state, не пишет durable `TERMINAL/CANCELLED`; завершение активного Run
-остаётся за штатным STOP-путём. `Agent.close()` сохраняет pending approval и grant
-(`revoke_grant=False`) для restart-resume; проверка закрывает сохранение и
-однократное consume после рестарта. Тесты: `tests/test_approval_grants.py`.
+остаётся за штатным STOP-путём. HTTP reject идёт тем же revoke-first порядком:
+гонка с claim не пишет rejected-факт, а отказ возвращается как 409
+`approval_rejection_failed` с `details.reason_code=resume_already_claimed`.
+`Agent.close()` сохраняет pending approval и grant (`revoke_grant=False`) без
+durable outcome для restart-resume; проверка закрывает сохранение, отсутствие
+outcome и однократное consume после рестарта. Тесты: `tests/test_approval_grants.py`,
+`tests/ui_api/test_run_state_http_restart.py`.
 
 **Остаток target.** Decision/resume payload ещё не несёт ссылку на grant и
 показанную версию паузы; Interaction должен передать их в resume, а не выводить

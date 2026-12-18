@@ -737,7 +737,7 @@ def test_cancel_without_explicit_fact_revokes_grant_and_marks_approval_rejected(
     assert exc.value.code == "approval_grant_revoked"
 
 
-def test_cancel_after_a_claimed_pause_returns_cancelled_without_refusal(
+def test_cancel_after_a_claimed_pause_returns_already_claimed_without_terminal_outcome(
     tmp_path: Path,
 ) -> None:
     agent, store, binding, scope, preset, executed = _pause(tmp_path)
@@ -962,6 +962,7 @@ def test_agent_close_keeps_grant_for_restart_but_cancel_revokes_it(tmp_path: Pat
 
     assert auto_run_id not in preset._paused_runs
     after = store.run_state(scope, run_id)
+    assert after.outcome is None
     assert after.approvals and after.approvals[-1].decision == "pending"
     preserved = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
     assert preserved is not None and preserved.revoked_at is None and preserved.consumed_at is None
@@ -983,3 +984,42 @@ def test_agent_close_keeps_grant_for_restart_but_cancel_revokes_it(tmp_path: Pat
         assert fresh_executed == ["pending_network"]
     finally:
         fresh.close()
+
+
+def test_reject_stored_pause_claim_race_writes_no_rejected_fact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same revoke-first order protects HTTP reject from a claim race."""
+    _agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.approvals
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
+    original = store.revoke_approval_grant
+    raced = {"claimed": False}
+
+    def claim_then_revoke(*args: object, **kwargs: object) -> bool:
+        assert store.claim_pause(
+            scope,
+            run_id,
+            expected_version=state.continuation_version,
+            continuation=replace(state.continuation, claimed=True, paused_call=None),
+            approval=_grant_expectation(state, binding.run.attempt_id),
+        )
+        raced["claimed"] = True
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "revoke_approval_grant", claim_then_revoke)
+
+    revoked = reject_stored_pause(store, scope, run_id)
+
+    assert raced["claimed"] is True
+    assert revoked is False
+    after = store.run_state(scope, run_id)
+    assert after.continuation is not None and after.continuation.claimed is True
+    assert after.outcome is None
+    assert after.approvals and after.approvals[-1].decision == "pending"
+    spent = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert spent is not None and spent.consumed_at is not None and spent.revoked_at is None
+    assert executed == []

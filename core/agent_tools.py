@@ -368,12 +368,15 @@ class AgentToolsMixin:
 
     def _reset_approval_state(
         self, *, cancel_runtime: bool = True, revoke_grant: bool = True
-    ) -> None:
+    ) -> dict[str, JSONValue] | None:
+        cancel_result: dict[str, JSONValue] | None = None
         if cancel_runtime:
             self.desktop_runtime.cancel_pending()
             pending = self._pending_chat_approval
             if pending is not None and pending.auto_run_id is not None:
-                self.auto_preset.cancel(pending.auto_run_id, revoke_grant=revoke_grant)
+                cancel_result = self.auto_preset.cancel(
+                    pending.auto_run_id, revoke_grant=revoke_grant
+                )
             if self._pending_chat_approval is not None:
                 self.desktop_policy_runtime.consume_once_rule_ids(
                     {rule.rule_id for rule in self._pending_chat_approval.desktop_once_rules}
@@ -383,6 +386,7 @@ class AgentToolsMixin:
         self.last_user_auth_request = None
         self.last_approval_source_endpoint = None
         self.last_approval_resume_payload = None
+        return cancel_result
 
     def session_context_busy(self) -> bool:
         return self._pending_chat_approval is not None
@@ -1023,10 +1027,11 @@ class AgentToolsMixin:
                 ),
             )
 
-    def cancel_chat_approval(self, identity: str) -> None:
+    def cancel_chat_approval(self, identity: str) -> dict[str, JSONValue] | None:
         pending = self._pending_chat_approval
         if pending is not None and pending.identity == identity:
-            self._reset_approval_state()
+            return self._reset_approval_state()
+        return None
 
     def set_session_context(
         self,
