@@ -264,7 +264,12 @@ def _is_same_origin(origin_raw: str, host: str) -> bool:
         origin = URL(origin_raw)
     except ValueError:
         return False
-    if origin.raw_authority is None:
+    if origin.raw_authority is None or origin.scheme not in {"https", "http"}:
+        # A scheme-less Origin (``//host``) parses with an authority
+        # but is not an absolute URL: ``origin.origin()`` below would
+        # raise ValueError and turn a malformed header into a 500
+        # instead of the typed refusal.  Only http/https origins can
+        # ever attest same-origin here.
         return False
     # An explicit default port is the same authority: browsers omit
     # it from Origin, but a proxy may keep it in Host (or operator
@@ -282,7 +287,10 @@ def _is_same_origin(origin_raw: str, host: str) -> bool:
 
     if canonical(origin.raw_authority) != canonical(host):
         return False
-    serialized = str(origin.origin())
+    try:
+        serialized = str(origin.origin())
+    except ValueError:
+        return False
     if origin_raw != serialized and not (
         default_port is not None
         and origin.explicit_port is not None

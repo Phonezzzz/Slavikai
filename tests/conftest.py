@@ -138,6 +138,15 @@ def _browser_origin_attestation(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     from aiohttp.test_utils import TestClient
 
+    def _request_path(path: object) -> str:
+        # Tests may pass an absolute URL (client.make_url(...)) as
+        # well as a bare path; classify by the URL path either way,
+        # or the attestation is silently skipped and the mutation
+        # fails 403 for a client the fixture meant to simulate.
+        from yarl import URL
+
+        return URL(str(path)).path
+
     original_request = TestClient._request
 
     async def _request(self, method, path, **kwargs):  # type: ignore[no-untyped-def]
@@ -148,7 +157,7 @@ def _browser_origin_attestation(monkeypatch: pytest.MonkeyPatch) -> None:
             kwargs["headers"] = header_map
         elif (
             str(method).upper() in {"POST", "PUT", "PATCH", "DELETE"}
-            and str(path).startswith(("/ui/api/", "/v1/", "/slavik/"))
+            and _request_path(path).startswith(("/ui/api/", "/v1/", "/slavik/"))
             and not any(
                 name.casefold() in {"origin", "sec-fetch-site", "authorization"}
                 for name in header_map

@@ -414,3 +414,37 @@ def test_explicit_default_port_is_the_same_origin() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def test_malformed_origin_is_refused_typed_never_500() -> None:
+    """A scheme-less or otherwise malformed Origin is a 403.
+
+    ``Origin: //example.test`` parses with an authority matching
+    Host but is not an absolute URL; serializing its origin raises
+    in yarl, which must not turn a malformed header into a 500.
+    """
+
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            for bad_origin in (
+                "//example.test",
+                "example.test",
+                "https:example.test",
+                "ftp://example.test",
+                "https://example.test:99999",
+            ):
+                refused = await client.post(
+                    "/ui/api/folders",
+                    json={"name": "malformed"},
+                    headers={"Origin": bad_origin, "Host": "example.test"},
+                )
+                assert refused.status == 403, (bad_origin, refused.status)
+                assert (await refused.json())["error"]["code"] == "invalid_origin"
+            folders = await (await client.get("/ui/api/folders")).json()
+            assert folders["folders"] == []
+        finally:
+            await client.close()
+
+    asyncio.run(run())
