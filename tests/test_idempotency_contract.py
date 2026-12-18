@@ -192,3 +192,17 @@ def test_refusal_mapping_is_fail_closed_for_unknown_states() -> None:
     unknown = idempotency_refusal("something_new")
     assert unknown is not None
     assert unknown[0] == 503 and unknown[1] == "idempotency_unavailable"
+
+
+def test_legacy_key_only_where_identity_changed() -> None:
+    from server.http.common.idempotency import legacy_idempotency_key
+
+    assert legacy_idempotency_key("550e8400-e29b-41d4-a716-446655440000") is None
+    assert legacy_idempotency_key("") is None
+    assert legacy_idempotency_key(None) is None
+    long_key = "k" * 128 + "-attempt"
+    assert legacy_idempotency_key(long_key) == "k" * 128
+    hashed_form = normalize_idempotency_key(long_key)
+    assert hashed_form is not None
+    # A literal key in hashed form also changed identity at the upgrade.
+    assert legacy_idempotency_key(hashed_form) == hashed_form

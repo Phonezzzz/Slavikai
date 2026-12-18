@@ -356,9 +356,14 @@ In-memory `IdempotencyStore` ограничен (4096 живых попыток)
 идентичности при полной ёмкости сохраняют replay/conflict/in-progress, истёкшие записи
 освобождают слот, replay payload deep-copy на входе и выходе, обработчики fail-closed
 на capacity и любом неизвестном состоянии `begin` вместо исполнения без exactly-once
-записи. Честный остаток: записи по-прежнему не переживают рестарт сервера (90-секундное
-in-memory окно; durable идентичность — отдельный ключ TaskRunStore), а клиент с длинным
-ключом при retry через апгрейд один раз получит новую идентичность.
+записи. Run, принятый до точной идентичности под legacy-обрезанной идентичностью
+длинного ключа, честен и через апгрейд: ui chat send и `/v1` chat дополнительно ищут
+legacy durable identity и отказывают typed `409 idempotency_key_reused` вместо второго
+run под новой идентичностью (caller-supplied durable key на decision resume уже является
+сохранённой идентичностью и legacy-lookup не требует). Честный остаток: in-memory записи
+по-прежнему не переживают рестарт сервера (90-секундное окно; durable идентичность —
+отдельный ключ TaskRunStore), а legacy-отказ не возвращает результат pre-upgrade run,
+только запрещает повторное исполнение.
 
 **Осталось.** Стабильный delivery ID (`task_run_id`+attempt+outcome revision) и
 read-only RunState projection по K-7 — Execution seam: без них replay терминала

@@ -95,3 +95,79 @@ def test_chat_send_long_keys_are_distinct_attempts() -> None:
             await client.close()
 
     asyncio.run(run())
+
+
+def _admit_legacy_run(client, session_id: str, principal: str, endpoint: str, legacy_key: str):
+    import hashlib
+    import json
+
+    from shared.task_run import RunScope
+
+    durable = hashlib.sha256(json.dumps([endpoint, session_id, legacy_key]).encode()).hexdigest()
+    client.app["task_run_store"].admit(
+        RunScope(principal, session_id),
+        request_key=durable,
+        goal="pre-upgrade attempt",
+        mode="ask",
+        request_fingerprint="a" * 64,
+        require_new=True,
+    )
+
+
+def test_ui_send_refuses_against_pre_upgrade_legacy_run() -> None:
+    async def run() -> None:
+        agent = _CountingAgent()
+        client = await _create_client(agent)
+        try:
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            await _select_local_model(client, session_id)
+            principal = await client.app["ui_hub"].get_session_principal_id(session_id)
+            prefix = "k" * 128
+            _admit_legacy_run(client, session_id, principal, "ui.chat.send", prefix)
+            response = await client.post(
+                "/ui/api/chat/send",
+                json={"content": "retry after upgrade"},
+                headers={
+                    "X-Slavik-Session": session_id,
+                    "Idempotency-Key": prefix + "-attempt",
+                },
+            )
+            assert response.status == 409, await response.text()
+            assert (await response.json())["error"]["code"] == "idempotency_key_reused"
+            assert agent.calls == 0
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_v1_chat_refuses_against_pre_upgrade_legacy_run() -> None:
+    async def run() -> None:
+        agent = _CountingAgent()
+        client = await _create_client(agent)
+        try:
+            session_id = (await (await client.get("/ui/api/status")).json())["session_id"]
+            await _select_local_model(client, session_id)
+            principal = await client.app["ui_hub"].get_session_principal_id(session_id)
+            prefix = "k" * 128
+            _admit_legacy_run(client, session_id, principal, "/v1/chat/completions", prefix)
+            response = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "slavik",
+                    "messages": [{"role": "user", "content": "retry after upgrade"}],
+                    "slavik_meta": {"runtime_mode": "ask"},
+                },
+                headers={
+                    "X-Slavik-Session": session_id,
+                    "Authorization": f"Bearer {TEST_API_TOKEN}",
+                    "Idempotency-Key": prefix + "-attempt",
+                },
+            )
+            assert response.status == 409, await response.text()
+            assert (await response.json())["error"]["code"] == "idempotency_key_reused"
+            assert agent.calls == 0
+        finally:
+            await client.close()
+
+    asyncio.run(run())

@@ -21,7 +21,11 @@ from server.http.common.auth import (
 from server.http.common.chat_payload import (
     _project_agent_response,
 )
-from server.http.common.idempotency import fingerprint_json_payload, normalize_idempotency_key
+from server.http.common.idempotency import (
+    fingerprint_json_payload,
+    legacy_idempotency_key,
+    normalize_idempotency_key,
+)
 from server.http.common.proxy_model import PUBLIC_PROXY_MODEL_ID
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
@@ -216,6 +220,17 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
     durable_key = hashlib.sha256(
         json.dumps(["/v1/chat/completions", session_id, client_key or uuid.uuid4().hex]).encode()
     ).hexdigest()
+    # A run admitted before exact key identity carries the legacy
+    # (truncated) identity of a long key; a retry must refuse against
+    # that record instead of starting a second run under the new one.
+    legacy_client_key = legacy_idempotency_key(request.headers.get("Idempotency-Key"))
+    legacy_durable_key = (
+        hashlib.sha256(
+            json.dumps(["/v1/chat/completions", session_id, legacy_client_key]).encode()
+        ).hexdigest()
+        if legacy_client_key is not None
+        else None
+    )
     run_store: TaskRunStore = request.app["task_run_store"]
     run_scope = RunScope(scope.principal_id, session_id)
     command_lane = parsed.messages[-1].content.strip().startswith("/")
@@ -225,6 +240,15 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
     mwv_report: dict[str, JSONValue] | None = None
     try:
         async with agent_lock:
+            if legacy_durable_key is not None and (
+                run_store.find_by_request(run_scope, legacy_durable_key) is not None
+            ):
+                return error_response(
+                    status=409,
+                    message="Ключ уже связан с принятым run.",
+                    error_type="invalid_request_error",
+                    code="idempotency_key_reused",
+                )
             if command_lane and client_key is not None:
                 if run_store.find_by_request(run_scope, durable_key) is not None:
                     return error_response(

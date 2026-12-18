@@ -173,6 +173,28 @@ def normalize_idempotency_key(value: str | None) -> str | None:
     return normalized
 
 
+def legacy_idempotency_key(value: str | None) -> str | None:
+    """Pre-exact-identity normalization, only where it differs.
+
+    Before exact identity, a long key was truncated to its first 128
+    chars and that truncated form was baked into durable request keys
+    (TaskRunStore). A retry of such a request after the upgrade derives
+    the new exact identity and would miss the already-admitted run, so
+    durable consumers must also look up this legacy identity and refuse
+    instead of starting a second run. Returns None when the legacy and
+    current identities coincide (the common short-key case).
+    """
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    if not normalized:
+        return None
+    legacy = normalized[:MAX_IDEMPOTENCY_KEY_CHARS]
+    if legacy == normalize_idempotency_key(value):
+        return None
+    return legacy
+
+
 def idempotency_refusal(state: str) -> tuple[int, str, str] | None:
     """Typed HTTP refusal for a non-executing `begin` state.
 

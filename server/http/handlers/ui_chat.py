@@ -42,6 +42,7 @@ from server.http.common.idempotency import (
     IdempotencyStore,
     fingerprint_json_payload,
     idempotency_refusal,
+    legacy_idempotency_key,
     normalize_idempotency_key,
 )
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
@@ -648,6 +649,18 @@ async def _handle_ui_send_impl(
         key_source = json.dumps(
             [idempotency_endpoint, session_id, idempotency_key or uuid.uuid4().hex]
         )
+        # A run admitted before exact key identity carries the legacy
+        # (truncated) identity of a long key; checked against the
+        # durable store before admission below. A caller-supplied
+        # durable key (decision resume) already is the stored identity
+        # and needs no legacy lookup.
+        legacy_durable_request_key: str | None = None
+        if durable_request_key is None and idempotency_enabled:
+            legacy_key = legacy_idempotency_key(request.headers.get("Idempotency-Key"))
+            if legacy_key is not None:
+                legacy_durable_request_key = hashlib.sha256(
+                    json.dumps([idempotency_endpoint, session_id, legacy_key]).encode()
+                ).hexdigest()
         durable_request_key = durable_request_key or hashlib.sha256(key_source.encode()).hexdigest()
         command = content_raw.strip().split()[0].lower() if content_raw.strip() else ""
         if command in {"/end-session", "/end_session"} and attachments:
@@ -1003,6 +1016,16 @@ async def _handle_ui_send_impl(
                     code="task_run_context_changed",
                 )
             command_lane = content_raw.strip().startswith("/")
+            if legacy_durable_request_key is not None and (
+                run_store.find_by_request(run_scope, legacy_durable_request_key) is not None
+            ):
+                await _abort_idempotency()
+                return error_response(
+                    status=409,
+                    message="Idempotency-Key уже связан с принятым run.",
+                    error_type="invalid_request_error",
+                    code="idempotency_key_reused",
+                )
             if (mode not in {"ask", "auto"} or command_lane) and idempotency_key is not None:
                 if run_store.find_by_request(run_scope, durable_request_key) is not None:
                     await _abort_idempotency()
