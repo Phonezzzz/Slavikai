@@ -237,8 +237,11 @@ resume передают expectation из проверенной записи и 
 `ApprovalRejectionRefused` (в HTTP reject — 409 `approval_rejection_failed`), не
 проглатывается и не возвращает `cancelled` с активным grant, уже записанный
 rejected-факт сохраняется для повтора. Для уже claimed паузы grant погашен
-атомарно, `cancel` возвращает `cancelled` без `DurablePauseRefused`. `Agent.close()`
-сохраняет pending approval и grant (`revoke_grant=False`) для restart-resume;
+атомарно: `cancel` очищает устаревший локальный pause state, не пишет durable
+`TERMINAL/CANCELLED` и возвращает отказ `status=already_claimed` /
+`error_code=resume_already_claimed`; завершение активного Run остаётся за штатным
+STOP-путём. `Agent.close()` сохраняет pending approval и grant (`revoke_grant=False`)
+для restart-resume;
 проверка закрывает сохранение и однократное consume после рестарта. Тесты:
 `tests/test_approval_grants.py`.
 

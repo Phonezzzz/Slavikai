@@ -394,28 +394,30 @@ class ApprovalRejectionRefused(RuntimeError):
         super().__init__(code)
 
 
-def reject_stored_pause(
+def _reject_stored_pause_result(
     store: TaskRunStore,
     scope: RunScope,
     task_run_id: str,
     *,
     reject_fact: RunApprovalState | None = None,
-) -> bool:
-    """Record rejection and revoke the grant of one stored pause, no Agent needed.
+) -> str:
+    """Classify one stored pause rejection: claimed, revoked or none.
 
     The pause is read from the durable record by its exact scope and run id;
     the revoke names the grant bound to that pause's exact continuation
     version. A storage failure raises ``ApprovalRejectionRefused`` so the
-    caller cannot answer success while an active grant remains. When the
-    pause is already claimed, the grant was consumed atomically with the
-    claim and there is nothing to reject or revoke.
+    caller cannot answer success while an active grant remains. A claimed
+    pause already spent the grant atomically with the claim and is reported
+    separately so a cancel never writes a terminal Run outcome for it.
     """
     try:
         state = store.run_state(scope, task_run_id)
     except Exception as exc:
         raise ApprovalRejectionRefused("approval_rejection_unavailable") from exc
-    if state.continuation is None or state.continuation.claimed:
-        return False
+    if state.continuation is None:
+        return "missing"
+    if state.continuation.claimed:
+        return "claimed"
     pending = state.approvals[-1] if state.approvals else None
     if pending is not None and pending.decision == "pending":
         if reject_fact is not None:
@@ -441,7 +443,7 @@ def reject_stored_pause(
     except Exception as exc:
         raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
     if grant is None or grant.revoked_at is not None or grant.consumed_at is not None:
-        return False
+        return "none"
     try:
         revoked = store.revoke_approval_grant(scope, task_run_id, grant.grant_id)
     except Exception as exc:
@@ -453,7 +455,32 @@ def reject_stored_pause(
             raise ApprovalRejectionRefused("approval_grant_revoke_failed") from exc
         if after is not None and after.revoked_at is None and after.consumed_at is None:
             raise ApprovalRejectionRefused("approval_grant_revoke_failed")
-    return revoked
+        return "none"
+    return "revoked"
+
+
+def reject_stored_pause(
+    store: TaskRunStore,
+    scope: RunScope,
+    task_run_id: str,
+    *,
+    reject_fact: RunApprovalState | None = None,
+) -> bool:
+    """Record rejection and revoke the grant of one stored pause, no Agent needed.
+
+    Returns ``True`` only when an active grant was revoked. A claimed pause
+    returns ``False``: its grant is already consumed. Any storage refusal raises
+    ``ApprovalRejectionRefused``.
+    """
+    return (
+        _reject_stored_pause_result(
+            store,
+            scope,
+            task_run_id,
+            reject_fact=reject_fact,
+        )
+        == "revoked"
+    )
 
 
 def _durable_pause_of(binding: CaptureBinding | None) -> RunOperatingState | None:
@@ -1627,6 +1654,21 @@ class AutoPresetRunner:
             cancellation_token=cancellation_token,
         )
 
+    @staticmethod
+    def _claimed_cancel_result(run_id: str) -> dict[str, JSONValue]:
+        """Refusal result for a stale local pause whose Run is already claimed.
+
+        The pause belongs to an active execution now; this process must not
+        write a durable terminal outcome for it. The active Run stops through
+        the regular STOP path.
+        """
+        return {
+            "run_id": run_id,
+            "status": "already_claimed",
+            "error": "resume_already_claimed",
+            "error_code": "resume_already_claimed",
+        }
+
     def cancel(
         self,
         run_id: str,
@@ -1639,18 +1681,39 @@ class AutoPresetRunner:
         if paused is None:
             return None
         binding = paused.frame.capture_binding
-        if revoke_grant and binding is not None:
+        if binding is not None and revoke_grant:
             # A cancel is a terminal decision: record the approved operation as
             # rejected and revoke its one-time grant before clearing the pause.
             # A store refusal raises ApprovalRejectionRefused; the pause stays
             # in memory so the caller can retry, and no success is reported
-            # with an active grant. A claimed pause already spent the grant.
-            reject_stored_pause(
+            # with an active grant. A claimed pause already spent the grant
+            # and belongs to an active Run: drop the stale local state without
+            # writing a terminal outcome.
+            outcome = _reject_stored_pause_result(
                 cast("TaskRunStore", binding.store),
                 binding.run.scope,
                 binding.run.task_run_id,
                 reject_fact=reject_fact,
             )
+            if outcome == "claimed":
+                self._paused_runs.pop(run_id, None)
+                return self._claimed_cancel_result(paused.frame.run_id)
+        elif binding is not None:
+            # Agent.close clears local state without revoking the grant. It is
+            # also not a terminal decision for an already claimed Run.
+            reader = getattr(binding.store, "run_state", None)
+            if callable(reader):
+                try:
+                    state = reader(binding.run.scope, binding.run.task_run_id)
+                except Exception:  # noqa: BLE001 - close keeps best-effort cleanup
+                    state = None
+                if (
+                    state is not None
+                    and state.continuation is not None
+                    and state.continuation.claimed
+                ):
+                    self._paused_runs.pop(run_id, None)
+                    return self._claimed_cancel_result(paused.frame.run_id)
         self._paused_runs.pop(run_id, None)
         state = dict(paused.frame.state)
         state["status"] = AutoRunStatus.CANCELLED.value

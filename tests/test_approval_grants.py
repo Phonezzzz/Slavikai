@@ -757,10 +757,18 @@ def test_cancel_after_a_claimed_pause_returns_cancelled_without_refusal(
 
     cancelled = preset.cancel(auto_run_id, reason="cancelled_by_user")
 
-    assert cancelled is not None and cancelled["status"] == "cancelled"
+    # The pause is already claimed by the active Run: cancel clears only the
+    # stale local state and returns an explicit refusal, never a false CANCELLED.
+    assert cancelled is not None
+    assert cancelled["status"] == "already_claimed"
+    assert cancelled["error_code"] == "resume_already_claimed"
+    assert cancelled["status"] != "cancelled"
     assert auto_run_id not in preset._paused_runs
     after = store.run_state(scope, run_id)
     assert after.continuation is not None and after.continuation.claimed is True
+    # No durable terminal outcome is written for the active Run: its completion
+    # is owned by the execution path/STOP, not by this stale local cancel.
+    assert after.outcome is None
     # The claim already consumed the grant atomically; cancel has no active
     # grant to revoke and must not raise DurablePauseRefused.
     spent = store.approval_grant(scope, run_id, grant_id=grant.grant_id)

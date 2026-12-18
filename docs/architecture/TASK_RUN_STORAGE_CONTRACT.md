@@ -161,14 +161,18 @@ E05-T06 follow-up P3 (cancel/reject/Agent.close): прямой `AutoPresetRunner
 активном grant) поднимает `ApprovalRejectionRefused` с кодом
 `approval_rejection_not_recorded`/`approval_grant_revoke_failed`, не возвращает
 `cancelled` и не теряет уже записанный rejected-факт; пауза остаётся в памяти для
-повторной попытки. После `claim_pause` пауза уже claimed, grant атомарно погашен,
-поэтому `cancel` не бросает `DurablePauseRefused` и возвращает `cancelled`, ничего
-не отзывая. `Agent.close()` передаёт `revoke_grant=False`: закрытие не является
+повторной попытки. После `claim_pause` пауза уже claimed и принадлежит активному
+Run: grant атомарно погашен, поэтому `cancel` не бросает `DurablePauseRefused`,
+удаляет устаревший локальный pause state, не пишет durable `TERMINAL/CANCELLED`
+(исход активного Run подтверждает штатный STOP-путь) и возвращает явный отказ
+`status="already_claimed"` с `error_code="resume_already_claimed"`. `Agent.close()`
+передаёт `revoke_grant=False`: закрытие не является
 отказом, pending approval и активный grant сохраняются для restart-resume (и
 погашаются один раз при восстановлении), а явный cancel/reject их отзывает.
 `revoke_pause_grant_if_pending` использует тот же строгий путь. Проверка:
-`tests/test_approval_grants.py` (cancel без факта, cancel после claim, отказ
-revoke, прямой reject, `Agent.close()` + restart consume).
+`tests/test_approval_grants.py` (cancel без факта, cancel при claimed без
+durable terminal outcome, отказ revoke, прямой reject, `Agent.close()` + restart
+consume).
 
 E05-T05 follow-up (usage read compatibility): сохранённая `RunContinuationState.model_usage`
 исторической записи могла иметь `total_tokens < prompt_tokens + completion_tokens`
