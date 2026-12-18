@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from config.api_keys import load_api_keys, save_api_keys
+from config.api_keys import ApiKeyStoreError, load_api_keys, save_api_keys
 from config.memory_config import MemoryConfig, load_memory_config, save_memory_config
 from config.model_store import load_model_configs, save_model_configs
 from config.private_json import write_private_json
@@ -216,3 +216,18 @@ def test_no_config_writer_bypasses_the_private_boundary() -> None:
                 if node.func.attr in {"write_text", "write_bytes"}:
                     offenders.append(f"{source_path.name}:{node.lineno}")
     assert offenders == []
+
+
+def test_save_api_keys_parent_mkdir_failure_is_raw_oserror(tmp_path: Path) -> None:
+    """DOT P3 on #484: mkdir failure keeps the pre-existing raw OSError type.
+
+    Before the write_private_json migration, save_api_keys created the
+    parent directory outside the try that wraps write failures in
+    ApiKeyStoreError. A parent path blocked by a regular file must surface
+    as OSError, not ApiKeyStoreError.
+    """
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(OSError) as excinfo:
+        save_api_keys({"openrouter": "secret-value"}, path=blocker / "api_keys.json")
+    assert not isinstance(excinfo.value, ApiKeyStoreError)

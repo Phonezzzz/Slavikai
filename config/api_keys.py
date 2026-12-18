@@ -39,6 +39,11 @@ def save_api_keys(api_keys: dict[str, str], *, path: Path = DEFAULT_API_KEYS_PAT
         for provider, value in api_keys.items()
         if provider.strip() and value.strip()
     }
+    # Preserve the pre-write_private_json error semantics (DOT P3 on #484):
+    # a parent-directory creation failure surfaces as the raw OSError, not
+    # wrapped in ApiKeyStoreError. write_private_json re-runs this mkdir
+    # with exist_ok=True, so it is a no-op once this call succeeds.
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
         write_private_json(path, normalized, sort_keys=True)
     except OSError as exc:
