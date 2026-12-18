@@ -206,6 +206,7 @@ principal-scoping у хранилищ разные, а смысловая гра
    Slice 67 (2026-12-18): compaction сохраняет последний turn.
    Slice 68 (2026-12-18): foreign tool id не приклеивается к вызову.
    Slice 69 (2026-12-18): padded source/is_explicit отклоняются.
+   Slice 70 (2026-12-18): value_json конечный JSON.
    Slice 35 (2026-12-16): NaN/Inf-embedding derived-строки и
    не-конечный query embedding не продвигают атом с score=NaN —
    search пропускает повреждённую строку как прочее повреждение;

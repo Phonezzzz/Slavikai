@@ -408,3 +408,8 @@ def test_claim_padded_source_rejected() -> None:
         _claim(source_id=" s1")
     with pytest.raises(ValueError):
         _claim(is_explicit="false")  # type: ignore[arg-type]
+
+
+def test_claim_value_json_finite() -> None:
+    with pytest.raises(ValueError):
+        _claim(value=float("nan"))  # type: ignore[arg-type]

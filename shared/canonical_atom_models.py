@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -38,6 +39,7 @@ class Claim:
     def __post_init__(self) -> None:
         if not self.stable_key.strip() or self.stable_key != self.stable_key.strip():
             raise ValueError("Claim.stable_key должен быть непустым без пробелов по краям")
+        _validate_json_value(self.value_json)
         if not self.summary_text.strip():
             raise ValueError("Claim.summary_text должен быть непустым")
         if not self.source_kind.strip() or self.source_kind != self.source_kind.strip():
@@ -71,6 +73,7 @@ class CanonicalAtom:
             raise ValueError("CanonicalAtom.atom_id должен быть непустым")
         if not self.stable_key.strip() or self.stable_key != self.stable_key.strip():
             raise ValueError("CanonicalAtom.stable_key должен быть непустым без пробелов по краям")
+        _validate_json_value(self.value_json)
         if not self.summary_text.strip():
             raise ValueError("CanonicalAtom.summary_text должен быть непустым")
         if isinstance(self.confidence, bool) or not (0.0 <= self.confidence <= 1.0):
@@ -96,6 +99,28 @@ class ClaimExtractionInput:
         if not self.source_id.strip() or self.source_id != self.source_id.strip():
             raise ValueError("ClaimExtractionInput.source_id без пробелов по краям")
         _validate_utc_iso(self.created_at)
+
+
+def _validate_json_value(value: object) -> None:
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, int):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("value_json must be finite JSON")
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_json_value(item)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("value_json keys must be str")
+            _validate_json_value(item)
+        return
+    raise ValueError("value_json must be JSON")
 
 
 def utc_now_iso() -> str:
