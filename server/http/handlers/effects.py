@@ -24,36 +24,16 @@ from aiohttp import web
 
 from core.bridge_effect_store import BridgeEffectStore
 from server.http.common.auth import _request_identity, _request_principal_id
+from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from shared.models import JSONValue
 
 _DEFAULT_LIMIT = 100
 _MAX_LIMIT = 500
+# Server seq is a SQLite INTEGER: a larger cursor can never match a
+# row and must be a typed 400 here, not an OverflowError in the store.
+_MAX_CURSOR = 2**63 - 1
 _OUTCOMES = ("effect", "no_effect", "unknown")
-
-
-def _parse_limit(raw: str | None) -> int | None:
-    if raw is None:
-        return _DEFAULT_LIMIT
-    try:
-        value = int(raw, 10)
-    except ValueError:
-        return None
-    if not 1 <= value <= _MAX_LIMIT:
-        return None
-    return value
-
-
-def _parse_cursor(raw: str | None) -> int | None:
-    if raw is None:
-        return None
-    try:
-        value = int(raw, 10)
-    except ValueError:
-        return None
-    if value < 0:
-        return None
-    return value
 
 
 async def handle_bridge_effects(request: web.Request) -> web.Response:
@@ -85,16 +65,23 @@ async def handle_bridge_effects(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="invalid_outcome",
         )
-    limit = _parse_limit(query.get("limit"))
-    if limit is None:
+    try:
+        limit = parse_int_query_param(
+            query, "limit", default=_DEFAULT_LIMIT, minimum=1, maximum=_MAX_LIMIT
+        )
+    except ValueError:
         return error_response(
             status=400,
             message="limit must be an integer between 1 and 500.",
             error_type="invalid_request_error",
             code="invalid_limit",
         )
-    cursor = _parse_cursor(query.get("cursor"))
-    if query.get("cursor") is not None and cursor is None:
+    assert limit is not None
+    try:
+        cursor = parse_int_query_param(
+            query, "cursor", default=None, minimum=0, maximum=_MAX_CURSOR
+        )
+    except ValueError:
         return error_response(
             status=400,
             message="cursor must be a non-negative integer server seq.",

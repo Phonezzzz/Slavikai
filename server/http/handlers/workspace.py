@@ -16,6 +16,7 @@ from server.http.common.auth import (
     _request_principal_id,
     _require_owner,
 )
+from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
     AgentProtocol,
@@ -706,25 +707,29 @@ async def handle_ui_workspace_tree(request: web.Request) -> web.Response:
         return _session_not_found_response()
     path_raw = request.query.get("path")
     recursive_raw = request.query.get("recursive")
-    max_depth_raw = request.query.get("max_depth")
     args: dict[str, JSONValue] = {"recursive": _normalize_bool_query_param(recursive_raw)}
-    max_depth = 12
     if isinstance(path_raw, str) and path_raw.strip():
         args["path"] = path_raw.strip()
-    if isinstance(max_depth_raw, str) and max_depth_raw.strip():
-        try:
-            max_depth = int(max_depth_raw.strip())
-        except ValueError:
-            return error_response(
-                status=400,
-                message="max_depth должен быть int.",
-                error_type="invalid_request_error",
-                code="invalid_request_error",
-            )
-    if max_depth < 0:
-        max_depth = 0
-    if max_depth > 12:
-        max_depth = 12
+    try:
+        # Existing contract clamps into 0..12; the spelling must
+        # still be canonical and the parameter present at most once.
+        max_depth = parse_int_query_param(
+            request.query,
+            "max_depth",
+            default=12,
+            minimum=0,
+            maximum=12,
+            clamp=True,
+            empty_is_default=True,
+        )
+    except ValueError:
+        return error_response(
+            status=400,
+            message="max_depth должен быть int.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    assert max_depth is not None
     args["max_depth"] = max_depth
     tool_result = await _call_workspace_read_tool(
         request=request,

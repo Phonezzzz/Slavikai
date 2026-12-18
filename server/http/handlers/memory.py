@@ -6,6 +6,7 @@ from aiohttp import web
 
 from memory.categorized_memory_store import ListPage
 from memory.triage import TriagePlan, TriageSuggestion, triage_apply, triage_preview, triage_undo
+from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from server.http_api import (
     _agent_lock_for_request,
@@ -114,25 +115,23 @@ async def handle_ui_memory_conflicts(request: web.Request) -> web.Response:
     if agent is None:
         return json_response({"conflicts": []})
 
-    limit_raw = request.query.get("limit", "").strip()
-    limit = 50
-    if limit_raw:
-        try:
-            limit = int(limit_raw)
-        except ValueError:
-            return error_response(
-                status=400,
-                message="limit должен быть int.",
-                error_type="invalid_request_error",
-                code="invalid_request_error",
-            )
-    if limit <= 0 or limit > 200:
+    try:
+        limit = parse_int_query_param(
+            request.query,
+            "limit",
+            default=50,
+            minimum=1,
+            maximum=200,
+            empty_is_default=True,
+        )
+    except ValueError:
         return error_response(
             status=400,
-            message="limit должен быть в диапазоне 1..200.",
+            message="limit должен быть int в диапазоне 1..200.",
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    assert limit is not None
     list_conflicts = getattr(agent, "list_memory_conflicts", None)
     if not callable(list_conflicts):
         return json_response({"conflicts": []})
@@ -161,25 +160,23 @@ async def handle_ui_memory_pinned(request: web.Request) -> web.Response:
     if agent is None:
         return _model_not_selected_response()
 
-    limit_raw = request.query.get("limit", "").strip()
-    limit = 20
-    if limit_raw:
-        try:
-            limit = int(limit_raw)
-        except ValueError:
-            return error_response(
-                status=400,
-                message="limit должен быть int.",
-                error_type="invalid_request_error",
-                code="invalid_request_error",
-            )
-    if limit <= 0 or limit > 200:
+    try:
+        limit = parse_int_query_param(
+            request.query,
+            "limit",
+            default=20,
+            minimum=1,
+            maximum=200,
+            empty_is_default=True,
+        )
+    except ValueError:
         return error_response(
             status=400,
-            message="limit должен быть в диапазоне 1..200.",
+            message="limit должен быть int в диапазоне 1..200.",
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    assert limit is not None
     list_pinned = getattr(agent, "list_pinned_memory_atoms", None)
     if not callable(list_pinned):
         return error_response(

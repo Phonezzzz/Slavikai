@@ -904,6 +904,27 @@ AST guard `tests/test_download_filename_contract.py` запрещает
 `deployment.health_readiness` v20 остаётся partial: судьба shim (TD) и
 внешний остаток полного восстановления.
 
+**Одиннадцатый срез.** Канонические bounded integer query-параметры классом
+(`server/http/common/query_params.py`): все целочисленные query-параметры
+Interaction-поверхностей — effects `limit`/`cursor`, memory conflicts/pinned
+`limit`, memory-management `limit`, workspace tree `max_depth` — парсятся
+одним парсером вместо голого `int()`, который принимал `1_0`, `+5`,
+пробелы и не-ASCII цифры, дубли параметра молча разрешал первым значением,
+а effects `cursor` выше int64 уходил в SQLite `OverflowError` (500) вместо
+typed 400. Теперь: не более одного вхождения, каноническое написание
+(ASCII-цифры, без знака кроме `-` там, где диапазон допускает отрицательные,
+без ведущих нулей и `-0`), явные границы каждого endpoint'а (cursor —
+`0..2**63-1`), oversized-значения отклоняются без конверсии; существующие
+контракты сохранены — defaults, clamp `max_depth` в `0..12`, пустое значение
+как default только там, где endpoint уже так делал (memory conflicts/pinned,
+workspace tree), коды ошибок прежние. AST guard запрещает возврат голого
+`int()` по query-производным значениям в `server/http/`. Честный остаток:
+целочисленные поля JSON-тел (например triage `limit`, где bool проходит
+`isinstance(int)`) — отдельный класс, этим срезом не закрыт; нечисловые
+query-параметры (bool/enum) своих канонических правил здесь не получили.
+Claim `deployment.health_readiness` v21 остаётся partial: судьба shim (TD)
+и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

@@ -10,6 +10,7 @@ from config.http_server_config import HttpAuthConfig
 from memory.management import MemoryManagement
 from server import http_api as api
 from server.http.common.auth import _owner_principal_id, _request_principal_id
+from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from server.principal_storage import principal_storage_paths
 from shared.identity import principal_subject
@@ -74,9 +75,12 @@ async def _handle(
         ):
             return _error("memory_confirmation_required")
     try:
-        limit = int(request.query.get("limit", "50"))
+        # Same 1..100 bound the store enforces, checked canonically
+        # here so a non-canonical or duplicated limit never reaches it.
+        limit = parse_int_query_param(request.query, "limit", default=50, minimum=1, maximum=100)
     except ValueError:
         return _error("memory_page_limit_invalid")
+    assert limit is not None
     cursor = request.query.get("cursor")
 
     def run() -> dict[str, JSONValue]:
