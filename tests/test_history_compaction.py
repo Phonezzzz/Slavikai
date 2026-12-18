@@ -120,7 +120,7 @@ def test_over_budget_preserved_is_explicit_not_dropped() -> None:
     contents = [m.content for m in result.messages]
     assert "s" * 500 in contents
     assert "g" * 500 in contents
-    assert "a" * 500 not in contents
+    assert "a" * 500 in contents
 
 
 def test_all_preserved_over_budget_has_no_stub() -> None:
@@ -197,7 +197,7 @@ def test_stub_indices_exact_with_preserved_gap() -> None:
     ]
     result = compact_history(messages, budget_chars=600, preserve_indices=[3])
     stub = next(m.content for m in result.messages if m.content.startswith(STUB_PREFIX))
-    assert "indices 2, 4," in stub
+    assert "indices 2," in stub
     assert any(m.content == "keep-me" for m in result.messages)
 
 
@@ -307,3 +307,15 @@ def test_abandoned_duplicate_id_result_binds_nearest_call() -> None:
         LLMMessage(role="tool", content="r", tool_call_id="tool-call-0"),
     ]
     assert tool_pair_groups(history) == ((0,), (1,), (2, 3))
+
+
+def test_compaction_preserves_last_request() -> None:
+    msgs = [
+        LLMMessage(role="system", content="SYS"),
+        LLMMessage(role="user", content="GOAL"),
+        LLMMessage(role="assistant", content="old " + "y" * 2000),
+        LLMMessage(role="user", content="CURRENT " + "x" * 400),
+    ]
+    result = compact_history(msgs, budget_chars=300)
+    assert result.report.compacted is True
+    assert any("CURRENT" in m.content for m in result.messages)

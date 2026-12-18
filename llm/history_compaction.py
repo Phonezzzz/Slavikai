@@ -27,7 +27,7 @@ preserved set переживает сжатие всегда, выброшенн
 Preserved set
 -------------
 1. Все ``system`` сообщения (политика и слоты памяти).
-2. Первое ``user`` сообщение (цель задачи).
+2. Первое и последнее не-stub ``user`` сообщения (цель и текущий запрос).
 3. Явные ``preserve_indices`` вызывающей стороны (обязательства,
    approvals, открытые postconditions помечает владелец Run — этот
    модуль их не угадывает по тексту).
@@ -324,18 +324,22 @@ def _build_units(
     sizes: Sequence[int],
     preserved_marks: set[int],
 ) -> list[_Unit]:
-    first_user = next(
-        (
-            i
-            for i, message in enumerate(messages)
-            if message.role == "user" and not is_compaction_stub(message)
-        ),
-        None,
-    )
+    user_indices = [
+        i
+        for i, message in enumerate(messages)
+        if message.role == "user" and not is_compaction_stub(message)
+    ]
+    first_user = user_indices[0] if user_indices else None
+    last_user = user_indices[-1] if user_indices else None
     units: list[_Unit] = []
     for indices in tool_pair_groups(messages):
         preserved = any(
-            i in preserved_marks or messages[i].role == "system" or i == first_user for i in indices
+            i in preserved_marks
+            or messages[i].role == "system"
+            or i == first_user
+            or i == last_user
+            or i == len(messages) - 1
+            for i in indices
         )
         units.append(
             _Unit(

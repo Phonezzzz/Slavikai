@@ -208,13 +208,19 @@ def _expand_preserved_units(
     marked = set(preserve_indices)
     # Авто-preserved compaction (system + первое user) тоже расширяется
     # до tool-пары: working set сам защищает только сами эти сообщения.
-    first_user_seen = False
+    user_indices = [
+        i
+        for i, message in enumerate(original)
+        if message.role == "user" and not is_compaction_stub(message)
+    ]
     for index, message in enumerate(original):
         if message.role == "system":
             marked.add(index)
-        elif message.role == "user" and not first_user_seen and not is_compaction_stub(message):
-            marked.add(index)
-            first_user_seen = True
+    if user_indices:
+        marked.add(user_indices[0])
+        marked.add(user_indices[-1])
+    if original:
+        marked.add(len(original) - 1)
     expanded = set(marked)
     for unit in tool_pair_groups(original):
         if marked.intersection(unit):
