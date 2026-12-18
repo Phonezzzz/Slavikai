@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import uuid
 from typing import cast
 
 from aiohttp import web
 
 from server.http.common.responses import error_response, json_response
+from server.http.common.sse import encode_sse_event
 from server.http_api import (
     UI_SESSION_HEADER,
     _load_effective_session_security,
@@ -21,12 +22,7 @@ from tools.terminal_tool import TerminalTool
 
 
 def _encode_sse_event(event: dict[str, JSONValue]) -> bytes:
-    payload = json.dumps(event, ensure_ascii=False)
-    event_id_raw = event.get("id")
-    event_id = event_id_raw.strip() if isinstance(event_id_raw, str) else ""
-    if event_id:
-        return f"id: {event_id}\ndata: {payload}\n\n".encode()
-    return f"data: {payload}\n\n".encode()
+    return encode_sse_event(event)
 
 
 async def _resolve_terminal_session_id(
@@ -317,7 +313,17 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
         if isinstance(last_event_id_raw, str) and last_event_id_raw.strip()
         else None
     )
-    queue = await manager.subscribe(session_id)
+    try:
+        queue = await manager.subscribe(session_id)
+    except KeyError:
+        # Deleted between the snapshot check and subscribe: the same
+        # typed refusal as a never-started terminal, not a 500.
+        return error_response(
+            status=404,
+            message="Terminal not started.",
+            error_type="invalid_request_error",
+            code="terminal_not_started",
+        )
     response = web.StreamResponse(
         status=200,
         headers={
@@ -328,14 +334,50 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
             UI_SESSION_HEADER: session_id,
         },
     )
-    await response.prepare(request)
-    replay_events, _ = await manager.get_events_since(session_id, last_event_id=last_event_id)
-    for replay_event in replay_events:
-        await response.write(_encode_sse_event(replay_event))
+    # Subscribe happens before the replay slice is read, so an event
+    # published inside that window is in the live queue AND in the
+    # replay: replayed ids are suppressed on the live side, exactly
+    # like the chat events stream, so output is delivered once. The
+    # subscription is released on every exit path, including a
+    # disconnect during prepare/replay.
     try:
+        await response.prepare(request)
+        try:
+            replay_events, stale_last_event_id = await manager.get_events_since(
+                session_id, last_event_id=last_event_id
+            )
+        except KeyError:
+            # Session deleted after subscribe; delete_session already
+            # queued terminal.closed for subscribers, and the state is
+            # gone, so the stream ends cleanly instead of erroring.
+            return response
+        replayed_event_ids: set[str] = set()
+        for replay_event in replay_events:
+            replay_id = replay_event.get("id")
+            if isinstance(replay_id, str) and replay_id:
+                replayed_event_ids.add(replay_id)
+            await response.write(_encode_sse_event(replay_event))
+        if stale_last_event_id and last_event_id is not None:
+            # The cursor fell out of the bounded event buffer: output
+            # between the cursor and now is not replayable. Say so
+            # explicitly (the client refetches the snapshot) instead
+            # of silently continuing from live events.
+            resync_event: dict[str, JSONValue] = {
+                "id": uuid.uuid4().hex,
+                "type": "terminal.resync_required",
+                "payload": {
+                    "session_id": session_id,
+                    "reason": "last_event_id_stale",
+                    "resync_only": True,
+                },
+            }
+            await response.write(_encode_sse_event(resync_event))
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=20)
+                event_id = event.get("id")
+                if isinstance(event_id, str) and event_id in replayed_event_ids:
+                    continue
                 await response.write(_encode_sse_event(event))
             except TimeoutError:
                 await response.write(b": keep-alive\n\n")

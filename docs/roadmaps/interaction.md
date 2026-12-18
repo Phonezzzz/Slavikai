@@ -375,6 +375,23 @@ progress не перекрывает финал; терминальное сос
 состояния. Первые два пункта доказаны тестами Interaction-среза; третий — после
 Execution projection.
 
+SSE replay/live граница — один контракт на обеих поверхностях (chat events и
+terminal stream): подписка предшествует replay-срезу, событие из окна
+subscribe→replay доставляется ровно один раз (replayed id подавляется на live
+стороне; terminal раньше дублировал output), stale `Last-Event-ID` даёт явный
+`resync_required` (`session.`/`terminal.`, reason `last_event_id_stale`), а не
+молчаливый gap (terminal раньше флаг stale игнорировал), disconnect на
+prepare/replay отписывает подписчика на обеих поверхностях (раньше очередь
+утекала), wire `id:` пишется только для cursor-safe id (CR/LF в id не инжектит
+SSE-поля; событие уходит без id-строки, курсор клиента на нём не двигается),
+terminal, удалённый между snapshot-проверкой и subscribe, — typed 404
+`terminal_not_started`, не 500. Общий энкодер — `server/http/common/sse.py`,
+тесты — `tests/test_sse_replay_boundary.py`. Claim `ui.result_delivery` v5,
+по-прежнему partial. Честный остаток: переполненная bounded-очередь terminal
+подписчика молча выбрасывается менеджером без resync-сигнала, видимого handler'у
+(seam владельца `tools/terminal_tool.py` — Execution), cursorless terminal
+connect ничего не replay'ит (refetch — snapshot output).
+
 ### Identity и principal isolation
 
 **Дополнительная приёмка (target).** Два principals, одинаковые имена файлов, разные области данных, отзыв delegation, отсутствие утечки в diagnostics и replay.

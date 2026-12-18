@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Mapping
 
 from aiohttp import web
 
 from server.http.common.responses import error_response
+from server.http.common.sse import encode_sse_event
 from server.http_api import (
     UI_SESSION_HEADER,
     _resolve_ui_session_id_for_principal,
@@ -19,12 +19,7 @@ EventLane = str | None
 
 
 def _encode_sse_event(event: Mapping[str, JSONValue]) -> bytes:
-    payload = json.dumps(event, ensure_ascii=False)
-    event_id_raw = event.get("id")
-    event_id = event_id_raw.strip() if isinstance(event_id_raw, str) else ""
-    if event_id:
-        return f"id: {event_id}\ndata: {payload}\n\n".encode()
-    return f"data: {payload}\n\n".encode()
+    return encode_sse_event(event)
 
 
 def _event_matches_lane(event: Mapping[str, JSONValue], lane: EventLane) -> bool:
@@ -90,30 +85,33 @@ async def _handle_ui_events_stream(
             UI_SESSION_HEADER: session_id,
         },
     )
-    await response.prepare(request)
-    # Replay before the fresh snapshots: buffered events predate the
-    # snapshot, so writing the snapshot first would let stale replayed
-    # status/workflow overwrite it.
-    replayed_event_ids: set[str] = set()
-    for replay_event in replay_events:
-        replay_id = replay_event.get("id")
-        if isinstance(replay_id, str) and replay_id:
-            replayed_event_ids.add(replay_id)
-        if _event_matches_lane(replay_event, lane):
-            await response.write(_encode_sse_event(replay_event))
-    if stale_last_event_id and last_event_id is not None:
-        resync_event = hub.build_resync_required_event(
-            session_id=session_id,
-            reason="last_event_id_stale",
-            resync_only=True,
-        )
-        await response.write(_encode_sse_event(resync_event))
-    if _event_matches_lane(initial_status_event, lane):
-        await response.write(_encode_sse_event(initial_status_event))
-    if _event_matches_lane(initial_workflow_event, lane):
-        await response.write(_encode_sse_event(initial_workflow_event))
-
+    # The subscription is released on every exit path, including a
+    # disconnect during prepare/replay: an early return here used to
+    # leak the subscriber queue for the life of the session.
     try:
+        await response.prepare(request)
+        # Replay before the fresh snapshots: buffered events predate the
+        # snapshot, so writing the snapshot first would let stale replayed
+        # status/workflow overwrite it.
+        replayed_event_ids: set[str] = set()
+        for replay_event in replay_events:
+            replay_id = replay_event.get("id")
+            if isinstance(replay_id, str) and replay_id:
+                replayed_event_ids.add(replay_id)
+            if _event_matches_lane(replay_event, lane):
+                await response.write(_encode_sse_event(replay_event))
+        if stale_last_event_id and last_event_id is not None:
+            resync_event = hub.build_resync_required_event(
+                session_id=session_id,
+                reason="last_event_id_stale",
+                resync_only=True,
+            )
+            await response.write(_encode_sse_event(resync_event))
+        if _event_matches_lane(initial_status_event, lane):
+            await response.write(_encode_sse_event(initial_status_event))
+        if _event_matches_lane(initial_workflow_event, lane):
+            await response.write(_encode_sse_event(initial_workflow_event))
+
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=20)
