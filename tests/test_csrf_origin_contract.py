@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 
 from aiohttp.test_utils import TestClient, TestServer
+from yarl import URL
 
 from config.http_server_config import HttpAuthConfig
 from server.http_api import create_app
@@ -308,6 +309,45 @@ def test_bearer_mutations_need_no_origin_attestation() -> None:
                 },
             )
             assert refused_foreign.status == 403
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_respelled_api_paths_never_reach_a_handler_cross_site() -> None:
+    """Prefix classification fails closed for respelled paths.
+
+    ``auth_gate_middleware`` classifies by ``request.path`` prefix,
+    so a respelling that escapes the prefix must also escape the
+    router: spellings that normalize into the guarded prefix are
+    refused by the guard (403), the rest 404 before any handler.
+    No spelling may create the folder cross-site.
+    """
+
+    async def run() -> None:
+        client = TestClient(TestServer(_local_bypass_app()))
+        await client.start_server()
+        try:
+            for spelling in (
+                "/ui//api/folders",
+                "/ui/./api/folders",
+                "/ui/api/../api/folders",
+                "/UI/API/folders",
+                "/ui%2Fapi%2Ffolders",
+                "%2Fui%2Fapi%2Ffolders",
+                "/ui/api%2Ffolders",
+                "/v1//chat/completions",
+                "/slavik//feedback",
+            ):
+                refused = await client.post(
+                    URL(spelling, encoded=True),
+                    json={"name": "respelled"},
+                    headers={"Origin": EVIL_ORIGIN},
+                )
+                assert refused.status in {403, 404}, (spelling, refused.status)
+            folders = await (await client.get("/ui/api/folders")).json()
+            assert folders["folders"] == []
         finally:
             await client.close()
 

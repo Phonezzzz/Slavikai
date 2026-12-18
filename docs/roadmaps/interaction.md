@@ -463,7 +463,10 @@ TestClient симулирует браузерную аттест��цию fi
 `tests/conftest.py` (raw opt-out — для тестов самого guard-а). Честный остаток:
 DNS-rebinding (чужое имя резолвится на этот сервер, оба заголовка
 аттестуют same-origin) требует Host-allowlist политики — решение не
-выдумывается; framing/clickjacking статики этим срезом не закрыт.
+выдумывается. Respelled-написания пути (`/ui//api/...`, dot-сегменты,
+`%2F`) handler-а не достигают: нормализующиеся в префикс ловятся
+guard-ом, остальные дают router 404 до handler-а (framing/clickjacking
+закрыт десятым срезом E08).
 Claim `identity.principal_isolation` v16 (partial — остаток ниже
 не закрыт), тесты двух principals — `tests/test_principal_isolation_gates.py`,
 audio — `tests/test_principal_audio_isolation.py`,
