@@ -131,8 +131,8 @@
   актуальной базе при закрытых прежних блокирующих findings. Отдельный read-only Freebuff
   Agent остаётся допустимым резервом по
   [порядку review](docs/workflow/dev_workflow.md#ci-и-review). Self-review (включая review
-  собственного PR со стороны Antigravity), неполный или неисполненный review, ошибка,
-  отсутствие результата и устаревший SHA — не PASS.
+  собственного governance PR или иного PR, подготовленного Antigravity в порядке исключения),
+  неполный или неисполненный review, ошибка, отсутствие результата и устаревший SHA — не PASS.
   Не запускать несколько reviewer'ов без нового основания.
 - **Runtime isolation: worktree — это не изоляция runtime.**
   - Git branches, working directories и runtime sockets — отдельные: `XDG_RUNTIME_DIR` свой на
