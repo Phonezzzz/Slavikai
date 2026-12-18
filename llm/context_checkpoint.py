@@ -25,6 +25,7 @@ approval: сохранённый checkpoint не повышает доверие
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
@@ -70,6 +71,7 @@ class ContextCheckpoint:
     version: int = CHECKPOINT_VERSION
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "messages", copy.deepcopy(tuple(self.messages)))
         if isinstance(self.version, bool) or self.version != CHECKPOINT_VERSION:
             raise ValueError("unsupported checkpoint version")
         if self.compaction is not None:
@@ -95,7 +97,7 @@ def _message_to_payload(message: LLMMessage) -> dict[str, JSONValue]:
     if message.tool_call_id is not None:
         payload["tool_call_id"] = message.tool_call_id
     if message.tool_calls is not None:
-        payload["tool_calls"] = cast(JSONValue, message.tool_calls)
+        payload["tool_calls"] = cast(JSONValue, copy.deepcopy(message.tool_calls))
     if message.reasoning_content is not None:
         payload["reasoning_content"] = message.reasoning_content
     return payload

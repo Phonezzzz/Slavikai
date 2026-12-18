@@ -216,3 +216,14 @@ def test_checkpoint_cross_field_mismatch_rejected() -> None:
     )
     with pytest.raises(ValueError):
         ContextCheckpoint(messages=(LLMMessage(role="user", content="hi"),), compaction=fake)
+
+
+def test_checkpoint_deep_copies_tool_calls() -> None:
+    call = {"id": "c1", "function": {"name": "read", "arguments": "{}"}}
+    checkpoint = ContextCheckpoint(
+        messages=(LLMMessage(role="assistant", content="", tool_calls=[call]),)
+    )
+    call["function"]["name"] = "evil"  # type: ignore[index]
+    assert checkpoint.messages[0].tool_calls[0]["function"]["name"] == "read"  # type: ignore[index]
+    payload = serialize_checkpoint(checkpoint)
+    assert deserialize_checkpoint(payload) == checkpoint
