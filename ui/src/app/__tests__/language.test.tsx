@@ -1,8 +1,14 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { Canvas } from '../components/canvas';
+import { MemoryItems } from '../components/memory-items';
 import { Settings } from '../components/Settings';
 import { HistorySidebar } from '../components/history-sidebar';
 import { connectLanguage, setLanguage } from '../language';
+
+beforeAll(() => {
+  Element.prototype.scrollIntoView = vi.fn();
+});
 
 afterEach(() => {
   cleanup();
@@ -57,4 +63,100 @@ it('translates a settings error by code without another request', async () => {
   expect(screen.getByText('Не удалось загрузить настройки.')).toBeTruthy();
   expect(screen.queryByText(/загрузить settings/)).toBeNull();
   expect(request).toHaveBeenCalledTimes(calls);
+});
+
+it('keeps Canvas composer banners, actions and placeholders consistent in EN and RU', () => {
+  const { rerender } = render(
+    <Canvas
+      sessionId="s1"
+      messages={[{ id: 'm1', messageId: 'm1', role: 'user', content: 'Hello' }]}
+      longPasteToFileEnabled
+      longPasteThresholdChars={1000}
+    />,
+  );
+  const textarea = screen.getByPlaceholderText('Type your message... (Shift+Enter for new line)');
+  fireEvent.paste(textarea, {
+    clipboardData: {
+      items: [],
+      getData: () => 'x'.repeat(1200),
+    },
+  });
+  expect(screen.getByText('Long pasted text was saved as a file.')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Send' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Copy' })).toBeTruthy();
+  expect(screen.getByText('YOU')).toBeTruthy();
+
+  act(() => { setLanguage('ru'); });
+  expect(screen.getByText('Вставка длинного текста сохранена как файл.')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Отправить' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Копировать' })).toBeTruthy();
+  expect(screen.getByText('ВЫ')).toBeTruthy();
+
+  rerender(
+    <Canvas
+      sessionId="s1"
+      messages={[]}
+      decision={{
+        id: 'd1',
+        kind: 'approval',
+        decision_type: 'tool_approval',
+        status: 'pending',
+        blocking: true,
+        reason: 'r',
+        summary: 's',
+        proposed_action: {},
+        options: [],
+        default_option_id: null,
+        context: {},
+        created_at: '',
+        updated_at: '',
+        resolved_at: null,
+      }}
+    />,
+  );
+  expect(screen.getByPlaceholderText('Нужно решить запрос разрешения перед отправкой.')).toBeTruthy();
+  act(() => { setLanguage('en'); });
+  expect(screen.getByPlaceholderText('Resolve the approval request before sending.')).toBeTruthy();
+});
+
+it('switches MemoryItems deletion failure warning dynamically between EN and RU', async () => {
+  const fetchMock = vi.fn(async (url: string) => {
+    if (url.startsWith('/ui/api/memory/items')) {
+      return new Response(JSON.stringify({
+        preferences_subject: 'sub-1',
+        subject: 'sub-1',
+        items: [{
+          atom_id: 'a1', revision: 'r1', stable_key: 'k1', claim_type: 'fact',
+          summary_text: 'Keep user text untouched', value_json: { x: 1 }, status: 'active', pinned: false,
+        }],
+        next_cursor: null,
+      }));
+    }
+    if (url === '/ui/api/memory/delete/preview') {
+      return new Response(JSON.stringify({
+        preferences_subject: 'sub-1',
+        subject: 'sub-1',
+        item: {
+          atom_id: 'a1', revision: 'r1', stable_key: 'k1', claim_type: 'fact',
+          summary_text: 'Keep user text untouched', value_json: { x: 1 }, status: 'active', pinned: false,
+        },
+        scope: 'canonical_atom_and_atom_vector',
+        operation_id: 'op-1',
+        expires_at: Math.floor(Date.now() / 1000) + 300,
+      }));
+    }
+    throw new Error('Failed to fetch');
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  render(<MemoryItems subject="sub-1" pendingWrites={new Map()} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Review deletion' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Confirm delete' }));
+  await screen.findByText('Failed to fetch A failed connection does not prove that deletion was cancelled.');
+
+  act(() => { setLanguage('ru'); });
+  expect(screen.getByRole('alert').textContent).toBe(
+    'Не удалось связаться с сервером. Обрыв связи не означает, что удаление отменено.',
+  );
+  expect(screen.getByText('Keep user text untouched')).toBeTruthy();
 });

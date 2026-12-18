@@ -31,7 +31,7 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | string[] | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const identity = useRef<string | null>(null);
@@ -119,7 +119,13 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
       if (data.status !== 'deleted') throw new Error('Deletion result is unavailable. Reload to check Memory.');
       setNotice('Memory item deleted.'); setPreview(null); deleted = true;
     } catch (reason) {
-      if (valid()) { setPreview(null); setError(`${t(reason instanceof Error ? reason.message : 'Deletion result is unavailable.')} ${t('A failed connection does not prove that deletion was cancelled.')}`); }
+      if (valid()) {
+        setPreview(null);
+        setError([
+          reason instanceof Error ? reason.message : 'Deletion result is unavailable.',
+          'A failed connection does not prove that deletion was cancelled.',
+        ]);
+      }
     } finally {
       writes.delete(operation);
       if (!writes.size) pendingWrites.delete(subject);
@@ -137,7 +143,11 @@ export function MemoryItems({ subject, pendingWrites }: { subject: string; pendi
       <p className="mt-2 text-xs text-zinc-500">{t("Delete removes only the selected saved item and its Memory search vector. Chat history, inbox, preferences, traces and backups remain. Existing chat context may still contain a copy. This is not secure disk erasure.")}</p>
       {loading ? <p role="status" className="mt-3 text-xs text-zinc-400">{t("Loading Memory…")}</p> : null}
       {busy && !preview ? <p role="status" className="mt-3 text-xs text-zinc-400">{t("Preparing deletion preview…")}</p> : null}
-      {error ? <p role="alert" className="mt-3 text-xs text-red-300">{t(error)}</p> : null}
+      {error ? (
+        <p role="alert" className="mt-3 text-xs text-red-300">
+          {Array.isArray(error) ? error.map((part) => t(part)).join(' ') : t(error)}
+        </p>
+      ) : null}
       {notice ? <p role="status" className="mt-3 text-xs text-emerald-300">{t(notice)}</p> : null}
       {!loading && !error && !items.length ? <p className="mt-3 text-xs text-zinc-400">{t("No saved Memory items.")}</p> : null}
       <div className="mt-3 space-y-3">

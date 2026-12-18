@@ -742,18 +742,20 @@ const parseImportPayloadText = (text: string): ImportPreview & { payload: { sess
 
 type ScopeBadgeProps = {
   children: string;
+  tone?: StatusTone;
 };
 
-function ScopeBadge({ children }: ScopeBadgeProps) {
+function ScopeBadge({ children, tone: explicitTone }: ScopeBadgeProps) {
   const normalized = children.toLowerCase();
-  const tone: StatusTone =
-    normalized === 'advanced'
+  const tone: StatusTone = explicitTone ?? (
+    normalized === 'advanced' || normalized === 'дополнительно'
       ? 'waiting'
       : normalized.includes('danger')
         ? 'error'
         : normalized.includes('read')
           ? 'neutral'
-          : 'neutral';
+          : 'neutral'
+  );
   return (
     <span
       className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-[0.14em] ${
@@ -1320,7 +1322,16 @@ export function Settings({
         const saveKeyPayload: unknown = await saveKeyResponse.json();
         if (epoch !== onboardingEpoch.current) return;
         if (!saveKeyResponse.ok) {
-          throw new Error(extractErrorMessage(saveKeyPayload, (language === 'ru' ? `Не удалось сохранить ключ ${defaultModelProvider}.` : `Failed to save ${defaultModelProvider} key.`)));
+          const message = extractErrorMessage(saveKeyPayload, '');
+          if (!message) {
+            setDefaultModelOptions(defaultModelId ? [defaultModelId] : []);
+            setStatus({
+              en: `Failed to save ${defaultModelProvider} key.`,
+              ru: `Не удалось сохранить ключ ${defaultModelProvider}.`,
+            });
+            return;
+          }
+          throw new Error(message);
         }
         const parsed = parseSettingsPayload(saveKeyPayload);
         applyCredentialSnapshot(parsed);
@@ -1337,7 +1348,16 @@ export function Settings({
       const payload: unknown = await response.json();
       if (epoch !== onboardingEpoch.current) return;
       if (!response.ok) {
-        throw new Error(extractErrorMessage(payload, (language === 'ru' ? `Не удалось загрузить модели ${defaultModelProvider}.` : `Failed to load ${defaultModelProvider} models.`)));
+        const message = extractErrorMessage(payload, '');
+        if (!message) {
+          setDefaultModelOptions(defaultModelId ? [defaultModelId] : []);
+          setStatus({
+            en: `Failed to load ${defaultModelProvider} models.`,
+            ru: `Не удалось загрузить модели ${defaultModelProvider}.`,
+          });
+          return;
+        }
+        throw new Error(message);
       }
       const providersRaw = (payload as { providers?: unknown }).providers;
       const item = Array.isArray(providersRaw) ? providersRaw[0] : null;

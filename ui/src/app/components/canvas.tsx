@@ -126,6 +126,7 @@ interface CanvasProps {
 // ====== Sub Components ======
 
 function MessageBubble({ message }: { message: CanvasMessage }) {
+  const { t } = useLanguage();
   const renderable: RenderableMessage = {
     kind: "message",
     message,
@@ -143,7 +144,7 @@ function MessageBubble({ message }: { message: CanvasMessage }) {
             className="w-4 h-4 object-contain"
           />
         ) : (
-          <span className="text-[11px] font-semibold text-zinc-400">YOU</span>
+          <span className="text-[11px] font-semibold text-zinc-400">{t("YOU")}</span>
         )}
       </div>
       <div className="flex-1 min-w-0">
@@ -184,6 +185,7 @@ function MessageActions({
   onLike: () => void;
   onDislike: () => void;
 }) {
+  const { t } = useLanguage();
   const isUser = message.role === "user";
   const baseClass =
     "rounded-md p-1 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40";
@@ -194,8 +196,8 @@ function MessageActions({
         type="button"
         onClick={onCopy}
         className={baseClass}
-        title="Copy"
-        aria-label="Copy"
+        title={t("Copy")}
+        aria-label={t("Copy")}
       >
         {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
       </button>
@@ -205,8 +207,8 @@ function MessageActions({
           type="button"
           onClick={onEdit}
           className={baseClass}
-          title="Edit"
-          aria-label="Edit"
+          title={t("Edit")}
+          aria-label={t("Edit")}
         >
           <Edit2 className="h-3.5 w-3.5" />
         </button>
@@ -219,8 +221,8 @@ function MessageActions({
             onClick={onRefresh}
             disabled={!canRefresh || generationActive}
             className={baseClass}
-            title={canRefresh ? "Refresh" : "Refresh unavailable"}
-            aria-label="Refresh"
+            title={t(canRefresh ? "Refresh" : "Refresh unavailable")}
+            aria-label={t("Refresh")}
           >
             <RefreshCcw className="h-3.5 w-3.5" />
           </button>
@@ -228,8 +230,8 @@ function MessageActions({
             type="button"
             onClick={onListenToggle}
             className={baseClass}
-            title={speaking ? "Pause listen" : "Listen"}
-            aria-label={speaking ? "Pause listen" : "Listen"}
+            title={t(speaking ? "Pause listen" : "Listen")}
+            aria-label={t(speaking ? "Pause listen" : "Listen")}
           >
             {speaking ? <Pause className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
           </button>
@@ -238,8 +240,8 @@ function MessageActions({
             onClick={onLike}
             disabled={!canFeedback || feedbackBusy}
             className={`${baseClass} ${feedbackRating === "good" ? "text-emerald-300" : ""}`}
-            title={canFeedback ? "Like" : "Like unavailable"}
-            aria-label="Like"
+            title={t(canFeedback ? "Like" : "Like unavailable")}
+            aria-label={t("Like")}
           >
             <ThumbsUp className="h-3.5 w-3.5" />
           </button>
@@ -248,8 +250,8 @@ function MessageActions({
             onClick={onDislike}
             disabled={!canFeedback || feedbackBusy}
             className={`${baseClass} ${feedbackRating === "bad" ? "text-rose-300" : ""}`}
-            title={canFeedback ? "Dislike" : "Dislike unavailable"}
-            aria-label="Dislike"
+            title={t(canFeedback ? "Dislike" : "Dislike unavailable")}
+            aria-label={t("Dislike")}
           >
             <ThumbsDown className="h-3.5 w-3.5" />
           </button>
@@ -489,7 +491,7 @@ export function Canvas({
       return [...prev, ...nextItems];
     });
     if (truncated) {
-      setSttError("Достигнут лимит вложений в одном сообщении.");
+      setSttError("Attachment limit reached for one message.");
     }
     return appended;
   };
@@ -503,7 +505,7 @@ export function Canvas({
       const attachments = await Promise.all(files.map((file) => readComposerAttachmentFromFile(file)));
       pushComposerAttachments(attachments);
     } catch (error) {
-      setSttError(error instanceof Error ? error.message : "Не удалось подготовить вложение.");
+      setSttError(error instanceof Error ? error.message : "Failed to prepare attachment.");
     }
   };
 
@@ -710,7 +712,7 @@ export function Canvas({
         }
       };
       recorder.onerror = () => {
-        setSttError("Не удалось записать аудио.");
+        setSttError("Failed to record audio.");
         setIsRecording(false);
       };
       recorder.onstop = () => {
@@ -734,7 +736,7 @@ export function Canvas({
       setSttError(null);
       setIsRecording(true);
     } catch {
-      setSttError("Микрофон недоступен.");
+      setSttError("Microphone unavailable.");
       setIsRecording(false);
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -758,7 +760,7 @@ export function Canvas({
       return;
     }
     if (composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS) {
-      setSttError("Достигнут лимит вложений в одном сообщении.");
+      setSttError("Attachment limit reached for one message.");
       return;
     }
     event.preventDefault();
@@ -796,7 +798,7 @@ export function Canvas({
             className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:border-zinc-800 transition-colors cursor-pointer"
           >
             <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-400" />
-            <span className="text-[13px] text-zinc-300">Session</span>
+            <span className="text-[13px] text-zinc-300">{t("Session")}</span>
           </button>
           <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-400">
             {SESSION_MODE_LABELS[runtimeMode]}
@@ -897,9 +899,9 @@ export function Canvas({
                   <div className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-sm text-zinc-400">
                     <LoaderCircle className="h-4 w-4 animate-spin" />
                     <span>
-                      {runtimeMode === 'auto' || runtimeMode === 'act'
+                      {t(runtimeMode === 'auto' || runtimeMode === 'act'
                         ? 'Agent is working…'
-                        : 'SlavikAI is thinking…'}
+                        : 'SlavikAI is thinking…')}
                     </span>
                   </div>
                 </div>
@@ -934,12 +936,12 @@ export function Canvas({
           ) : null}
           {sttError ? (
             <div className="mb-2 rounded-lg border border-rose-700/40 bg-rose-900/20 px-3 py-2 text-[12px] text-rose-200">
-              {sttError}
+              {t(sttError)}
             </div>
           ) : null}
           {pasteUndo ? (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-[12px] text-zinc-300">
-              <span>Вставка длинного текста сохранена как файл.</span>
+              <span>{t("Long pasted text was saved as a file.")}</span>
               <button
                 type="button"
                 onClick={handleUndoPaste}
@@ -1079,7 +1081,7 @@ export function Canvas({
               onKeyDown={handleKeyDown}
               placeholder={
                 composerBlocked
-                  ? "Нужно решить запрос разрешения перед отправкой."
+                  ? t("Resolve the approval request before sending.")
                   : t("Type your message... (Shift+Enter for new line)")
               }
               rows={1}
@@ -1105,15 +1107,15 @@ export function Canvas({
                       ? "text-amber-300"
                       : "text-zinc-500 hover:text-zinc-400"
               }`}
-              title={
+              title={t(
                 !canUseMediaRecorder
                   ? "Microphone unavailable"
                 : isRecording
                   ? "Stop recording"
                   : isTranscribing
                     ? "Transcribing..."
-                    : "Start recording"
-              }
+                    : "Start recording",
+              )}
             >
               {isTranscribing ? (
                 <LoaderCircle className="w-4.5 h-4.5 animate-spin" />
@@ -1152,20 +1154,20 @@ export function Canvas({
                     ? "bg-zinc-100 hover:bg-white text-zinc-900"
                     : "bg-zinc-800 text-zinc-500"
               }`}
-              title={generationActive
+              title={t(generationActive
                 ? generationCancelling
                   ? canCancelGeneration
                     ? "Stopping... click to retry stop"
                     : "Stopping..."
                   : "Stop generation"
-                : "Send"}
-              aria-label={generationActive
+                : "Send")}
+              aria-label={t(generationActive
                 ? generationCancelling
                   ? canCancelGeneration
                     ? "Retry stop generation"
                     : "Stopping generation"
                   : "Stop generation"
-                : "Send"}
+                : "Send")}
             >
               {generationActive ? (
                 generationCancelling ? (
