@@ -373,6 +373,7 @@ REGISTERED_BRIDGE_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "press_key_requires_tree",
         "principal_required",
         "process_not_found",
+        "process_stop_unconfirmed",
         "process_unavailable",
         "protected_path",
         "request_timeout",

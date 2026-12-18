@@ -2848,6 +2848,76 @@ class HostProcessService:
             result["effect"] = effect
         return result
 
+    def _retain_unconfirmed_broker_spawn(
+        self,
+        record: _Record,
+        *,
+        broker_handle_id: str | None = None,
+        broker_generation: int | None = None,
+    ) -> None:
+        """Keep a possibly-live broker scope addressable on the record.
+
+        The deterministic unit name plus, when known, the
+        generation binding: the reaper/STOP destroy and confirm it
+        instead of the record finalizing as spawn_failed over a
+        live tree. With a binding the kill is generation-bound;
+        without one kill_all refuses a name-only kill and
+        settlement stays unconfirmed until reconciliation.
+        """
+        record.handle = SpawnHandle(
+            popen=None,
+            unit_name=scope_unit_name(self._scope_namespace, record.process_id),
+            cgroup_path=None,
+            run_dir=self._run_base / record.process_id,
+            broker_handle_id=broker_handle_id,
+            broker_generation=broker_generation,
+        )
+        record.spawn_started = True
+        record.kill_requested = True
+        record.kill_reason = "cancelled"
+        record.state = "killing"
+        record.kill_deadline = time.monotonic() + KILL_GRACE_S
+        record.settled.set()
+        try:
+            self._spawner.kill_all(record.handle)
+        except Exception:
+            pass  # reaper retries; settlement stays unconfirmed
+
+    def _adopt_broker_process_binding(self, record: _Record) -> tuple[str | None, int | None]:
+        """Learn the generation binding of this record's live handle.
+
+        The broker already answered the spawn (typed unconfirmed),
+        so the handle is registered: a live_handles snapshot
+        matching the deterministic unit name names it exactly.
+        Failure or no match returns no binding — retention stays
+        fail-closed without one.
+        """
+        assert self._broker_client is not None
+        expected_unit = scope_unit_name(self._scope_namespace, record.process_id)
+        try:
+            live = self._broker_client.request(BrokerCapability.LIVE_HANDLES, {}, timeout_s=10.0)
+        except (BrokerUnavailable, BrokerRemoteError):
+            return None, None
+        handles = live.get("handles")
+        if not isinstance(handles, list):
+            return None, None
+        for entry in handles:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("kind") != "process" or entry.get("unit_name") != expected_unit:
+                continue
+            handle_id = entry.get("handle_id")
+            generation = entry.get("generation")
+            if (
+                isinstance(handle_id, str)
+                and handle_id
+                and isinstance(generation, int)
+                and not isinstance(generation, bool)
+            ):
+                return handle_id, generation
+            return None, None
+        return None, None
+
     def _spawn_via_broker(
         self,
         record: _Record,
@@ -2880,28 +2950,27 @@ class HostProcessService:
                 BrokerCapability.PROCESS_SPAWN, params, timeout_s=timeout_s
             )
         except BrokerRemoteError as exc:
+            if exc.code == "process_stop_unconfirmed":
+                # The broker spawned the scope, destroyed it, and
+                # could not confirm it empty (same class as DOT P2
+                # on #507 for CUL): not an ordinary refusal. Adopt
+                # the generation binding from live_handles and
+                # retain the addressable record instead of
+                # finalizing spawn_failed over a possibly-live tree.
+                adopted_id, adopted_generation = self._adopt_broker_process_binding(record)
+                self._retain_unconfirmed_broker_spawn(
+                    record,
+                    broker_handle_id=adopted_id,
+                    broker_generation=adopted_generation,
+                )
+                raise ProcessError("process_stop_unconfirmed", str(exc)) from exc
             raise ProcessError(exc.code, str(exc)) from exc
         except BrokerOutcomeUnknown as exc:
             # The broker may have accepted the spawn: the scope unit
             # name is deterministic, so keep an addressable handle
             # and let the reaper destroy/confirm it instead of
             # finalizing spawn_failed over a possibly live tree.
-            record.handle = SpawnHandle(
-                popen=None,
-                unit_name=scope_unit_name(self._scope_namespace, record.process_id),
-                cgroup_path=None,
-                run_dir=self._run_base / record.process_id,
-            )
-            record.spawn_started = True
-            record.kill_requested = True
-            record.kill_reason = "cancelled"
-            record.state = "killing"
-            record.kill_deadline = time.monotonic() + KILL_GRACE_S
-            record.settled.set()
-            try:
-                self._spawner.kill_all(record.handle)
-            except Exception:
-                pass  # reaper retries; settlement stays unconfirmed
+            self._retain_unconfirmed_broker_spawn(record)
             raise ProcessError("spawn_failed", f"broker spawn outcome unknown: {exc}") from exc
         except BrokerUnavailable as exc:
             raise ProcessError("process_unavailable", f"broker unavailable: {exc}") from exc
@@ -2919,17 +2988,50 @@ class HostProcessService:
             # exist even though its description is malformed: stop
             # it generation-bound instead of leaving it live until
             # restart reconciliation (symmetric to the
-            # outcome-unknown branch above).
-            if isinstance(handle_id, str) and isinstance(generation, int):
+            # outcome-unknown branch above). Only a CONFIRMED stop
+            # is an ordinary spawn failure; an unconfirmed one
+            # retains the addressable record with its binding.
+            if (
+                isinstance(handle_id, str)
+                and handle_id
+                and isinstance(generation, int)
+                and not isinstance(generation, bool)
+            ):
                 try:
-                    self._broker_client.request(
+                    stopped = self._broker_client.request(
                         BrokerCapability.HANDLE_STOP,
                         {"handle_id": handle_id, "generation": generation},
                         timeout_s=10.0,
                     )
+                    confirmed = stopped.get("confirmed") is True
                 except (BrokerUnavailable, BrokerRemoteError):
-                    pass
-            raise ProcessError("spawn_failed", "broker returned a malformed process handle")
+                    confirmed = False
+                if confirmed:
+                    raise ProcessError("spawn_failed", "broker returned a malformed process handle")
+                self._retain_unconfirmed_broker_spawn(
+                    record,
+                    broker_handle_id=handle_id,
+                    broker_generation=generation,
+                )
+                raise ProcessError(
+                    "process_stop_unconfirmed",
+                    "broker returned a malformed process handle and "
+                    "the spawned scope is not confirmed dead",
+                )
+            # No usable binding in the malformed description: adopt
+            # it from live_handles by the deterministic unit name,
+            # or retain without one (fail-closed, no name-only kill).
+            adopted_id, adopted_generation = self._adopt_broker_process_binding(record)
+            self._retain_unconfirmed_broker_spawn(
+                record,
+                broker_handle_id=adopted_id,
+                broker_generation=adopted_generation,
+            )
+            raise ProcessError(
+                "process_stop_unconfirmed",
+                "broker returned a malformed process handle and "
+                "the spawned scope is not confirmed dead",
+            )
         return SpawnHandle(
             popen=None,
             unit_name=expected_unit,

@@ -599,9 +599,27 @@ class BrokerServer:
             }
         if capability is BrokerCapability.LIVE_HANDLES:
             self._wait_reconcile_barrier(conn_id)
+            # Requests still in flight on the caller's own connection
+            # (the barrier only settles OTHER connections): a spawn
+            # frame accepted before this snapshot may not have
+            # registered its handle yet, so an empty snapshot beside
+            # inflight > 0 is not proof of absence. Read the count
+            # BEFORE the snapshot: a spawn that registers and settles
+            # between the reads is then either in the snapshot or
+            # still counted, never neither. The count excludes this
+            # live_handles request itself.
+            with self._conn_cond:
+                inflight = max(
+                    0,
+                    sum(state.inflight for state in self._connections.values())
+                    - (1 if conn_id is not None else 0),
+                )
             self._reap_process_leaders()
             self._reap_cul_children()
-            return {"handles": list(self._handles.live_handles())}
+            return {
+                "handles": list(self._handles.live_handles()),
+                "inflight": inflight,
+            }
         if capability is BrokerCapability.CUL_SPAWN:
             return self._cul_spawn(params)
         if capability is BrokerCapability.CUL_STDIO:
@@ -710,12 +728,24 @@ class BrokerServer:
         current = self._handles.lookup(handle.handle_id)
         if current is not None and current.stop_requested:
             # STOP landed while the spawn was in flight: never launch
-            # past it. Kill the just-started tree and confirm.
+            # past it. Kill the just-started tree and confirm. An
+            # unconfirmed kill is NOT an ordinary refusal (DOT P2 on
+            # #507): the child stays registered and the typed code
+            # makes the worker reconcile through live_handles and
+            # retain the addressable handle instead of assuming
+            # nothing started.
             if self._kill_cul_child(child):
                 self._handles.confirm_stopped(handle.handle_id)
                 with self._children_lock:
                     self._cul_children.pop(handle.handle_id, None)
-            raise BrokerError("desktop_unavailable", "CUL spawn was stopped before it completed")
+                raise BrokerError(
+                    "desktop_unavailable", "CUL spawn was stopped before it completed"
+                )
+            raise BrokerError(
+                "desktop_stop_unconfirmed",
+                "CUL spawn was stopped before it completed and the "
+                "kill is unconfirmed; the handle stays live for STOP",
+            )
         try:
             threading.Thread(
                 target=self._read_cul_lines,
@@ -735,14 +765,22 @@ class BrokerServer:
             # unpublish, exactly like the stopped-before-launch path
             # above, instead of reporting a failed spawn beside a
             # live unmonitored CUL. An unconfirmed kill keeps the
-            # child registered so STOP can retry it.
+            # child registered so STOP can retry it, and crosses the
+            # seam typed (DOT P2 on #507) so the worker reconciles
+            # and retains the handle instead of reading an ordinary
+            # refusal over a possibly-live tree.
             if self._kill_cul_child(child):
                 self._handles.confirm_stopped(handle.handle_id)
                 with self._children_lock:
                     self._cul_children.pop(handle.handle_id, None)
+                raise BrokerError(
+                    "desktop_unavailable",
+                    f"could not start CUL relay threads: {exc}",
+                ) from exc
             raise BrokerError(
-                "desktop_unavailable",
-                f"could not start CUL relay threads: {exc}",
+                "desktop_stop_unconfirmed",
+                f"could not start CUL relay threads ({exc}) and the "
+                "kill is unconfirmed; the handle stays live for STOP",
             ) from exc
         return {
             "handle_id": handle.handle_id,
@@ -1180,7 +1218,18 @@ class BrokerServer:
                 self._handles.confirm_stopped(handle.handle_id)
                 with self._children_lock:
                     self._process_handles.pop(handle.handle_id, None)
-            raise BrokerError("spawn_failed", "process spawn was stopped before it completed")
+                raise BrokerError("spawn_failed", "process spawn was stopped before it completed")
+            # Same class as the CUL paths above: an unconfirmed
+            # destroy reported as ordinary spawn_failed would let
+            # the worker finalize the record over a possibly-live
+            # scope. Typed, the worker retains the addressable
+            # record instead.
+            raise BrokerError(
+                "process_stop_unconfirmed",
+                "process spawn was stopped before it completed and "
+                "the scope destroy is unconfirmed; the handle stays "
+                "live for STOP",
+            )
         return {
             "handle_id": handle.handle_id,
             "generation": handle.generation,

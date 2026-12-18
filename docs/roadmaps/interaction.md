@@ -168,11 +168,24 @@ OS FS-границы — исключение по §5.4. Откат резер�
 `live_handles_busy` до рестарта broker, DOT P2 по #421), accept-циклы
 broker и daemon закрывают принятое соединение и продолжают принимать, CUL
 child без reader/stderr-потоков убивается и снимается с публикации (typed
-`desktop_unavailable`, неподтверждённый kill остаётся для повторного
-STOP), broker-client reader, process reaper и diag disk-probe публикуют
+`desktop_unavailable` при подтверждённом kill), broker-client reader,
+process reaper и diag disk-probe публикуют
 поток/флаг/запись реестра только после успешного старта (сбой probe — null
-для root на этот вызов). Claim
-`runtime.host_bridge.daemon` v39, по-прежнему partial: включение
+для root на этот вызов). Неподтверждённая очистка broker spawn не
+маскируется обычным отказом классом (DOT P2 по #507): CUL relay-failure и
+STOP-in-flight при неподтверждённом kill отдают typed
+`desktop_stop_unconfirmed`, process STOP-in-flight при неподтверждённом
+destroy — `process_stop_unconfirmed` (код зарегистрирован); worker в обоих
+случаях проводит штатную сверку `live_handles`/`handle_stop`, удерживает
+адресный handle/record до подтверждения и только подтверждённая сверка
+понижает исход до обычного отказа spawn. Тот же класс на worker-стороне:
+malformed handle (CUL и process) сверяется по binding/unit, а не
+оставляется без адреса; `live_handles` несёт `inflight` (запросы того же
+соединения, кроме самого snapshot), поэтому пустой snapshot рядом с
+незавершённым запросом не считается доказательством отсутствия, а упавшая
+сверка помечает backend: повторный STOP пере-сверяется и не отчитывается
+confirmed над возможно живым деревом. Claim
+`runtime.host_bridge.daemon` v40, по-прежнему partial: включение
 confinement по умолчанию после owner-live (§9.3, свежее согласие
 Owner) и T11 acceptance остаются открытыми.
 

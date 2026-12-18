@@ -467,6 +467,13 @@ class CulMcpBackend(DesktopBackend):
         self._broker_handle_id: str | None = None
         self._broker_generation: int | None = None
         self._kill_broker_handle: tuple[str, int] | None = None
+        # A broker spawn may have created a CUL whose handle this
+        # backend never learned and whose reconciliation could not
+        # prove absence (live_handles failed, or a broker request
+        # was still in flight at snapshot time). While set, stop()
+        # re-runs the reconciliation and never reports confirmed
+        # over the possibly-live tree (DOT P2 on #507).
+        self._broker_spawn_unknown = False
         self._binding: tuple[str | None, str | None] = (None, None)
         self._state_lock = threading.RLock()
         # RLock (not Lock): spawn() holds it across the handshake _call.
@@ -650,6 +657,24 @@ class CulMcpBackend(DesktopBackend):
                     timeout_s=max(timeout_s, 1.0),
                 )
             except BrokerRemoteError as exc:
+                if exc.code == "desktop_stop_unconfirmed":
+                    # The broker spawned the CUL, killed it, and
+                    # could not confirm the tree dead (DOT P2 on
+                    # #507): not an ordinary refusal. Reconcile
+                    # through live_handles; only a confirmed
+                    # reconciliation downgrades this to a plain
+                    # spawn failure, otherwise the typed code and
+                    # the retained addressable handle stand.
+                    if self._reconcile_unknown_cul_spawn() == "confirmed":
+                        raise DesktopError(
+                            "desktop_unavailable",
+                            f"broker CUL spawn failed and its cleanup "
+                            f"kill is confirmed dead: {exc}",
+                        ) from exc
+                    raise DesktopError(
+                        "desktop_stop_unconfirmed",
+                        f"broker CUL spawn cleanup kill is unconfirmed: {exc}",
+                    ) from exc
                 raise DesktopError(
                     "desktop_unavailable", f"broker refused CUL spawn: {exc}"
                 ) from exc
@@ -671,16 +696,30 @@ class CulMcpBackend(DesktopBackend):
             generation = result.get("generation")
             if (
                 not isinstance(handle_id, str)
+                or not handle_id
                 or not isinstance(generation, int)
+                or isinstance(generation, bool)
                 or result.get("sha256") != self.config.sha256
             ):
+                # The broker accepted the spawn, so a live CUL may
+                # exist behind the malformed description: reconcile
+                # by binding instead of leaving it unaddressed
+                # beside the next spawn (same class as the
+                # outcome-unknown branch above).
+                if self._reconcile_unknown_cul_spawn() == "confirmed":
+                    raise DesktopError(
+                        "desktop_unavailable",
+                        "broker returned a malformed or unverified CUL handle",
+                    )
                 raise DesktopError(
-                    "desktop_unavailable",
-                    "broker returned a malformed or unverified CUL handle",
+                    "desktop_stop_unconfirmed",
+                    "broker returned a malformed or unverified CUL "
+                    "handle and the spawned tree is not confirmed dead",
                 )
             with self._state_lock:
                 self._broker_handle_id = handle_id
                 self._broker_generation = generation
+                self._broker_spawn_unknown = False
                 self._stopped = False
             try:
                 handshake = self._call(
@@ -710,39 +749,91 @@ class CulMcpBackend(DesktopBackend):
                 self._kill_tree()
                 raise
 
-    def _reconcile_unknown_cul_spawn(self) -> None:
-        """Stop a possibly-spawned CUL for this binding (best effort)."""
+    def _reconcile_unknown_cul_spawn(self) -> str:
+        """Stop a possibly-spawned CUL for this binding; report proof.
+
+        Returns ``"confirmed"`` only with proof the tree is dead:
+        every matching live handle stopped confirmedly, or no
+        matching handle in a snapshot taken while no broker request
+        was in flight (a spawn accepted before the snapshot would
+        have registered by then; beside ``inflight > 0`` an empty
+        snapshot proves nothing). ``"unconfirmed"`` means a matching
+        handle was found and retained addressably but its stop is
+        not confirmed. ``"unknown"`` means the snapshot itself
+        failed or was inconclusive: the backend is marked so stop()
+        re-runs this reconciliation instead of reporting confirmed
+        over a possibly-live tree (DOT P2 on #507).
+        """
         assert self._broker_client is not None
         try:
             live = self._broker_client.request(BrokerCapability.LIVE_HANDLES, {}, timeout_s=10.0)
-            handles = live.get("handles")
-            if not isinstance(handles, list):
-                return
-            for entry in handles:
-                if not isinstance(entry, dict):
-                    continue
-                if entry.get("kind") != "cul":
-                    continue
-                if (entry.get("principal_id"), entry.get("run_id")) != self._binding:
-                    continue
-                handle_id = entry.get("handle_id")
-                generation = entry.get("generation")
-                if isinstance(handle_id, str) and isinstance(generation, int):
-                    stopped = self._broker_client.request(
-                        BrokerCapability.HANDLE_STOP,
-                        {"handle_id": handle_id, "generation": generation},
-                        timeout_s=CUL_STOP_WAIT_S * 2 + 5.0,
-                    )
-                    if stopped.get("confirmed") is not True:
-                        # Settlement unconfirmed: keep the addressable
-                        # target so cleanup/stop() re-checks it
-                        # instead of reporting success over a live CUL.
-                        with self._state_lock:
-                            self._broker_handle_id = handle_id
-                            self._broker_generation = generation
-                            self._kill_confirmed = False
         except (BrokerUnavailable, BrokerRemoteError):
-            pass
+            with self._state_lock:
+                self._broker_spawn_unknown = True
+                self._kill_confirmed = False
+            return "unknown"
+        handles = live.get("handles")
+        if not isinstance(handles, list):
+            with self._state_lock:
+                self._broker_spawn_unknown = True
+                self._kill_confirmed = False
+            return "unknown"
+        matched = False
+        for entry in handles:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("kind") != "cul":
+                continue
+            if (entry.get("principal_id"), entry.get("run_id")) != self._binding:
+                continue
+            handle_id = entry.get("handle_id")
+            generation = entry.get("generation")
+            if not (
+                isinstance(handle_id, str)
+                and handle_id
+                and isinstance(generation, int)
+                and not isinstance(generation, bool)
+            ):
+                # A matching handle we cannot name is not absence.
+                with self._state_lock:
+                    self._broker_spawn_unknown = True
+                    self._kill_confirmed = False
+                return "unknown"
+            matched = True
+            try:
+                stopped = self._broker_client.request(
+                    BrokerCapability.HANDLE_STOP,
+                    {"handle_id": handle_id, "generation": generation},
+                    timeout_s=CUL_STOP_WAIT_S * 2 + 5.0,
+                )
+                confirmed = stopped.get("confirmed") is True
+            except (BrokerUnavailable, BrokerRemoteError):
+                confirmed = False
+            if not confirmed:
+                # Settlement unconfirmed: keep the addressable
+                # target so cleanup/stop() re-checks it instead of
+                # reporting success over a live CUL.
+                with self._state_lock:
+                    self._broker_handle_id = handle_id
+                    self._broker_generation = generation
+                    self._broker_spawn_unknown = False
+                    self._kill_confirmed = False
+                return "unconfirmed"
+        if matched:
+            with self._state_lock:
+                self._broker_spawn_unknown = False
+                self._kill_confirmed = True
+            return "confirmed"
+        inflight = live.get("inflight")
+        if isinstance(inflight, int) and not isinstance(inflight, bool) and inflight == 0:
+            with self._state_lock:
+                self._broker_spawn_unknown = False
+                self._kill_confirmed = True
+            return "confirmed"
+        with self._state_lock:
+            self._broker_spawn_unknown = True
+            self._kill_confirmed = False
+        return "unknown"
 
     def spawn(self, *, for_read: bool = False, token: CancelToken | None = None) -> None:
         """Start a fresh CUL subprocess and run the MCP handshake.
@@ -1067,6 +1158,7 @@ class CulMcpBackend(DesktopBackend):
         through the same handle_stop (already-stopped outcome)."""
         assert self._broker_client is not None
         while True:
+            reconcile = False
             with self._state_lock:
                 handle_id, generation = self._broker_handle_id, self._broker_generation
                 self._broker_handle_id = None
@@ -1077,11 +1169,39 @@ class CulMcpBackend(DesktopBackend):
                     self._kill_done.clear()
                     break
                 if self._kill_done.is_set():
-                    if self._kill_confirmed or self._kill_broker_handle is None:
+                    if self._broker_spawn_unknown and self._kill_broker_handle is None:
+                        # A possibly-spawned CUL whose handle was
+                        # never learned: claim the re-probe, then
+                        # reconcile outside the lock. Only proof of
+                        # death confirms; a retained handle falls
+                        # through to the generation-bound stop below
+                        # on the next loop pass.
+                        self._broker_spawn_unknown = False
+                        self._kill_done.clear()
+                        reconcile = True
+                    elif self._kill_confirmed or self._kill_broker_handle is None:
                         return self._kill_confirmed
-                    handle_id, generation = self._kill_broker_handle
-                    self._kill_done.clear()
-                    break
+                    else:
+                        handle_id, generation = self._kill_broker_handle
+                        self._kill_done.clear()
+                        break
+            if reconcile:
+                outcome = self._reconcile_unknown_cul_spawn()
+                if outcome == "confirmed":
+                    with self._state_lock:
+                        self._kill_confirmed = True
+                    self._kill_done.set()
+                    return True
+                if outcome == "unknown":
+                    # The reconcile re-marked the unknown spawn;
+                    # unconfirmed, honestly, and the next stop()
+                    # re-probes again.
+                    self._kill_done.set()
+                    return False
+                # Unconfirmed with a retained handle: loop to stop it
+                # generation-bound through the normal path.
+                self._kill_done.set()
+                continue
             self._kill_done.wait()
         confirmed = False
         try:

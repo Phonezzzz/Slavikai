@@ -1198,7 +1198,10 @@ def test_live_handles_waits_for_previous_connection_to_settle(
         first.close()
         thread.join(timeout=15.0)
         assert not thread.is_alive()
-        assert outcome.get("result") == {"handles": []}
+        # inflight counts requests still running on the caller's own
+        # connection (excluding this snapshot): beside inflight > 0
+        # an empty snapshot is not proof a spawn never registered.
+        assert outcome.get("result") == {"handles": [], "inflight": 0}
     finally:
         first.close()
         second.close()
