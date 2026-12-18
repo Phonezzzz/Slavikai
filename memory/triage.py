@@ -162,7 +162,7 @@ def triage_apply(
     tx_id: str | None = None,
 ) -> TriageApplyResult:
     timestamp = _ensure_utc(now) if now else datetime.now(UTC)
-    resolved_tx_id = tx_id or f"tx-{uuid.uuid4().hex}"
+    resolved_tx_id = tx_id.strip() if tx_id and tx_id.strip() else f"tx-{uuid.uuid4().hex}"
     applied: list[str] = []
     blocked_dangerous: list[str] = []
     skipped_missing: list[str] = []

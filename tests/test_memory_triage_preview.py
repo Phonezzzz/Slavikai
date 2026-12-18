@@ -189,3 +189,14 @@ def test_categorized_bogus_source_rejected(tmp_path) -> None:
     store = CategorizedMemoryStore(tmp_path / "mem.db")
     with pytest.raises(ValueError):
         store.add_item(MemoryCategory.FACTS, "hello", "bogus")  # type: ignore[arg-type]
+
+
+def test_triage_padded_tx_undo(tmp_path) -> None:
+    from memory.triage import triage_undo
+
+    store = CategorizedMemoryStore(tmp_path / "mem.db")
+    item = store.add_item(MemoryCategory.INBOX, "fact: alpha", "agent")
+    plan = triage_preview([item])
+    result = triage_apply(store=store, plan=plan, tx_id=" tx-1 ")
+    assert result.tx_id == "tx-1"
+    assert triage_undo(store=store, tx_id=" tx-1 ").restored == [item.id]
