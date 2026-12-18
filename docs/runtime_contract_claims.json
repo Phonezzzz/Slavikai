@@ -1230,6 +1230,21 @@
       "summary": "K-7 v1. Execution отдаёт отдельные неизменяемые снимки Interaction и Intelligence из одной транзакции на чтение в доверенном principal/session scope. Проверяются история, последние записи состояния, digest и привязка submission. Непрозрачная ревизия учитывает и изменения без перехода lifecycle. В снимках есть scoped ссылки захвата, ограниченная история переходов для Interaction и безопасные сведения о policy, бюджете паузы, критериях и approval для Intelligence. Снимок не разрешает исполнение. Статус процесса по сохранённой ссылке неизвестен. Подключение потребителей, реестр процессов, checkpoint, полный расход с cache и восстановление исполнения не проверены этим срезом."
     },
     {
+      "id": "runtime.execution.run_state_usage_read_compat",
+      "scope": "runtime",
+      "status": "implemented",
+      "owner": "runtime",
+      "version": 1,
+      "source": "shared/task_run.py",
+      "verified_by": [
+        "tests/test_run_state_usage_compat.py",
+        "shared/task_run.py",
+        "core/auto_preset.py",
+        "docs/architecture/TASK_RUN_STORAGE_CONTRACT.md"
+      ],
+      "summary": "E05-T05 follow-up read compatibility for stored RunContinuationState.model_usage. Historical continuation records could store total_tokens lower than prompt_tokens + completion_tokens: RunState continuation persistence predates the provider usage consistency rejection (f4a03118), and before #475 neither LLMUsage nor RunContinuationState checked the invariant. from_payload now normalizes only a non-negative six-int historical tuple by raising total_tokens to prompt_tokens + completion_tokens, the conservative lower bound; prompt/completion/started/reported/unknown counters are not lowered and token admission cannot be understated. Type, length and non-negative checks remain strict (a negative total is not normalized and still raises RunStateCorruptError). New RunContinuationState instances and LLMUsage still require total_tokens >= prompt_tokens + completion_tokens; the normalized value is persisted on the next claim or pause. Only continuation reading changes; LLM provider parsing and Auto-state normalization keep the #475 invariants."
+    },
+    {
       "id": "runtime.execution.unified_stop_fence",
       "scope": "runtime",
       "status": "partial",

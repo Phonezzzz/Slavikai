@@ -154,6 +154,20 @@ revocation, повторном использовании или расхожд�
 15 минут, отдельно от TTL decision packet. Остаток: передача ссылки на grant и версии
 паузы в decision/resume payload и wiring Interaction не входят в этот срез.
 
+E05-T05 follow-up (usage read compatibility): сохранённая `RunContinuationState.model_usage`
+исторической записи могла иметь `total_tokens < prompt_tokens + completion_tokens`
+(до f4a03118 валидатор provider usage пропускал такой `total`, а continuation
+сохранялся контуром Auto с 21e9fbd2; до #475 `LLMUsage` и `RunContinuationState`
+не проверяли это неравенство). При чтении `RunContinuationState.from_payload` такая
+неотрицательная историческая запись не отклоняется целиком: `total_tokens`
+поднимается до `prompt_tokens + completion_tokens` (консервативная нижняя граница,
+остальные счётчики не уменьшаются; token admission не занижается). Проверки типа,
+длины и неотрицательности остаются строгими, включая отрицательный `total` (он не
+нормализуется и отклоняется). Новые `RunContinuationState` и `LLMUsage` по-прежнему
+требуют `total >= prompt + completion`; при следующем claim/паузе нормализованное
+значение записывается уже согласованным. Проверка:
+`tests/test_run_state_usage_compat.py`.
+
 Producer-report и scoped workspace_run capture описаны ниже; полный canonical tool payload
 storage для остальных consumers, retention/GC, tombstones,
 paging/recovery и user deletion ещё не реализованы.
