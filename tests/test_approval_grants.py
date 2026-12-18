@@ -10,14 +10,18 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from core.agent_tools import ChatApprovalUnavailable
+from core.auto_preset import ApprovalRejectionRefused, reject_stored_pause
 from core.task_run_storage import ApprovalGrantRefusedError, TaskRunStore
 from shared.task_run import RunStateCorruptError, sha256_hex
-from tests.test_run_state_recovery import _pause
+from tests.test_run_state_recovery import _agent as _new_agent
+from tests.test_run_state_recovery import _pause, _register_counter
 from tests.test_run_state_resume_findings import _grant_expectation, _records
+from tests.test_run_state_terminal_paths import PauseCounterBrain
 
 
 def _version(store: TaskRunStore, scope: object, run_id: str) -> int:
@@ -700,3 +704,183 @@ def test_cancel_revokes_the_grant_and_records_the_approval_rejected(tmp_path: Pa
         )
     assert exc.value.code == "approval_grant_revoked"
     assert executed == []
+
+
+def test_cancel_without_explicit_fact_revokes_grant_and_marks_approval_rejected(
+    tmp_path: Path,
+) -> None:
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    auto_run_id = agent.last_auto_state["run_id"]
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
+
+    cancelled = preset.cancel(auto_run_id, reason="cancelled_by_user")
+
+    assert cancelled is not None and cancelled["status"] == "cancelled"
+    after = store.run_state(scope, run_id)
+    assert after.approvals and after.approvals[-1].decision == "rejected"
+    revoked = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert revoked is not None and revoked.revoked_at is not None
+    assert revoked.consumed_at is None
+    assert executed == []
+    with pytest.raises(ApprovalGrantRefusedError) as exc:
+        store.claim_pause(
+            scope,
+            run_id,
+            expected_version=after.continuation_version,
+            continuation=replace(after.continuation, claimed=True, paused_call=None),
+            approval=_grant_expectation(after, binding.run.attempt_id),
+        )
+    assert exc.value.code == "approval_grant_revoked"
+
+
+def test_cancel_after_a_claimed_pause_returns_cancelled_without_refusal(
+    tmp_path: Path,
+) -> None:
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    auto_run_id = agent.last_auto_state["run_id"]
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None
+    assert store.claim_pause(
+        scope,
+        run_id,
+        expected_version=state.continuation_version,
+        continuation=replace(state.continuation, claimed=True, paused_call=None),
+        approval=_grant_expectation(state, binding.run.attempt_id),
+    )
+
+    cancelled = preset.cancel(auto_run_id, reason="cancelled_by_user")
+
+    assert cancelled is not None and cancelled["status"] == "cancelled"
+    assert auto_run_id not in preset._paused_runs
+    after = store.run_state(scope, run_id)
+    assert after.continuation is not None and after.continuation.claimed is True
+    # The claim already consumed the grant atomically; cancel has no active
+    # grant to revoke and must not raise DurablePauseRefused.
+    spent = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert spent is not None and spent.consumed_at is not None and spent.revoked_at is None
+    assert after.approvals and after.approvals[-1].decision == "pending"
+    assert executed == []
+
+
+@pytest.mark.parametrize("failure", ["raise", "false"])
+def test_cancel_does_not_hide_a_failed_grant_revoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    auto_run_id = agent.last_auto_state["run_id"]
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None and state.approvals
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
+    fact = replace(
+        state.approvals[-1],
+        decision="rejected",
+        recorded_at="2026-12-18T00:00:00+00:00",
+    )
+    original = store.revoke_approval_grant
+
+    def fail_revoke(*args: object, **kwargs: object) -> bool:
+        if failure == "raise":
+            raise RuntimeError("approval store unavailable")
+        return False
+
+    monkeypatch.setattr(store, "revoke_approval_grant", fail_revoke)
+
+    with pytest.raises(ApprovalRejectionRefused) as exc:
+        preset.cancel(auto_run_id, reason="rejected_by_user", reject_fact=fact)
+
+    assert exc.value.code == "approval_grant_revoke_failed"
+    # The rejection fact written before the revoke attempt is already reached
+    # state and stays; the still-active grant is reported, not hidden.
+    after = store.run_state(scope, run_id)
+    assert after.approvals and after.approvals[-1].decision == "rejected"
+    active = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert active is not None and active.revoked_at is None and active.consumed_at is None
+    assert auto_run_id in preset._paused_runs
+    assert executed == []
+
+    monkeypatch.setattr(store, "revoke_approval_grant", original)
+    retried = preset.cancel(auto_run_id, reason="rejected_by_user")
+    assert retried is not None and retried["status"] == "cancelled"
+    revoked = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert revoked is not None and revoked.revoked_at is not None
+    assert executed == []
+
+
+def test_reject_stored_pause_marks_approval_rejected_and_revokes_grant(tmp_path: Path) -> None:
+    _agent, store, binding, scope, _preset, executed = _pause(tmp_path)
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
+
+    revoked = reject_stored_pause(store, scope, run_id)
+
+    assert revoked is True
+    after = store.run_state(scope, run_id)
+    assert after.approvals and after.approvals[-1].decision == "rejected"
+    spent = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert spent is not None and spent.revoked_at is not None
+    assert spent.consumed_at is None
+    assert executed == []
+    with pytest.raises(ApprovalGrantRefusedError) as exc:
+        store.claim_pause(
+            scope,
+            run_id,
+            expected_version=after.continuation_version,
+            continuation=replace(after.continuation, claimed=True, paused_call=None),
+            approval=_grant_expectation(after, binding.run.attempt_id),
+        )
+    assert exc.value.code == "approval_grant_revoked"
+
+
+def test_agent_close_keeps_grant_for_restart_but_cancel_revokes_it(tmp_path: Path) -> None:
+    """Agent.close is not a rejection: E05-T06 keeps the grant for restart.
+
+    A real cancel rejects the approval and revokes the grant, so after close
+    the preserved grant is the only path back and is consumed once on resume.
+    """
+    agent, store, binding, scope, preset, executed = _pause(tmp_path)
+    auto_run_id = agent.last_auto_state["run_id"]
+    run_id = binding.run.task_run_id
+    state = store.run_state(scope, run_id)
+    assert state.continuation is not None
+    grant = store.approval_grant(scope, run_id, continuation_version=state.continuation_version)
+    assert grant is not None and grant.revoked_at is None and grant.consumed_at is None
+    agent._pending_chat_approval = SimpleNamespace(auto_run_id=auto_run_id, desktop_once_rules=())
+    agent.auto_preset = preset
+
+    agent.close()
+
+    assert auto_run_id not in preset._paused_runs
+    after = store.run_state(scope, run_id)
+    assert after.approvals and after.approvals[-1].decision == "pending"
+    preserved = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+    assert preserved is not None and preserved.revoked_at is None and preserved.consumed_at is None
+    assert executed == []
+
+    # Same durable state after restart: the grant is still valid and consumed once.
+    restarted = TaskRunStore(store.path)
+    store._mark_unfinished_for_recovery()
+    fresh = _new_agent(tmp_path, PauseCounterBrain())
+    try:
+        fresh_executed = _register_counter(fresh)
+        fresh.resume_restarted_auto_run(run_id, store=restarted)
+        assert fresh_executed == ["pending_network"]
+        consumed = store.approval_grant(scope, run_id, grant_id=grant.grant_id)
+        assert consumed is not None and consumed.consumed_at is not None
+        assert consumed.revoked_at is None
+        with pytest.raises(ChatApprovalUnavailable, match="resume_already_claimed"):
+            fresh.resume_restarted_auto_run(run_id, store=restarted)
+        assert fresh_executed == ["pending_network"]
+    finally:
+        fresh.close()

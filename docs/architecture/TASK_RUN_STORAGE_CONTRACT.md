@@ -154,6 +154,22 @@ revocation, повторном использовании или расхожд�
 15 минут, отдельно от TTL decision packet. Остаток: передача ссылки на grant и версии
 паузы в decision/resume payload и wiring Interaction не входят в этот срез.
 
+E05-T06 follow-up P3 (cancel/reject/Agent.close): прямой `AutoPresetRunner.cancel`
+вызывает строгий `reject_stored_pause` до очистки паузы. Для незахваченной durable
+паузы pending approval переводится в `rejected`, а активный grant отзывается; ошибка
+`record_approvals` или `revoke_approval_grant` (исключение или `False` при всё ещё
+активном grant) поднимает `ApprovalRejectionRefused` с кодом
+`approval_rejection_not_recorded`/`approval_grant_revoke_failed`, не возвращает
+`cancelled` и не теряет уже записанный rejected-факт; пауза остаётся в памяти для
+повторной попытки. После `claim_pause` пауза уже claimed, grant атомарно погашен,
+поэтому `cancel` не бросает `DurablePauseRefused` и возвращает `cancelled`, ничего
+не отзывая. `Agent.close()` передаёт `revoke_grant=False`: закрытие не является
+отказом, pending approval и активный grant сохраняются для restart-resume (и
+погашаются один раз при восстановлении), а явный cancel/reject их отзывает.
+`revoke_pause_grant_if_pending` использует тот же строгий путь. Проверка:
+`tests/test_approval_grants.py` (cancel без факта, cancel после claim, отказ
+revoke, прямой reject, `Agent.close()` + restart consume).
+
 E05-T05 follow-up (usage read compatibility): сохранённая `RunContinuationState.model_usage`
 исторической записи могла иметь `total_tokens < prompt_tokens + completion_tokens`
 (до f4a03118 валидатор provider usage пропускал такой `total`, а continuation

@@ -231,6 +231,17 @@ resume передают expectation из проверенной записи и 
 устаревшая версия паузы, рестарт между подтверждением и исполнением, подмена
 субъекта/аргументов, revocation), `tests/ui_api/test_run_state_http_restart.py`.
 
+**Follow-up P3 (cancel/reject/Agent.close).** Прямой `AutoPresetRunner.cancel`
+проходит через строгий `reject_stored_pause`: approval паузы переходит в
+`rejected`, активный grant отзывается; ошибка записи/отзыва поднимает
+`ApprovalRejectionRefused` (в HTTP reject — 409 `approval_rejection_failed`), не
+проглатывается и не возвращает `cancelled` с активным grant, уже записанный
+rejected-факт сохраняется для повтора. Для уже claimed паузы grant погашен
+атомарно, `cancel` возвращает `cancelled` без `DurablePauseRefused`. `Agent.close()`
+сохраняет pending approval и grant (`revoke_grant=False`) для restart-resume;
+проверка закрывает сохранение и однократное consume после рестарта. Тесты:
+`tests/test_approval_grants.py`.
+
 **Остаток target.** Decision/resume payload ещё не несёт ссылку на grant и
 показанную версию паузы; Interaction должен передать их в resume, а не выводить
 из последней записи. Поэтому выбор конкретного grant по `decision_id` и
