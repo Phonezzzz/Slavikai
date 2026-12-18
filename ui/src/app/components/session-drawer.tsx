@@ -102,7 +102,7 @@ export function SessionDrawer({
   modelLabel,
   selectedModelValue,
 }: SessionDrawerProps) {
-  const { language, t } = useLanguage();
+  const { t } = useLanguage();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
@@ -223,11 +223,7 @@ export function SessionDrawer({
     }
     const wantsDangerousMode = policyProfile === 'yolo';
     if (wantsDangerousMode && dangerConfirmText.trim().toUpperCase() !== DANGER_CONFIRMATION_PHRASE) {
-      setStatus(
-        language === 'ru'
-          ? `Введите «${DANGER_CONFIRMATION_PHRASE}», чтобы подтвердить доступ без ограничений.`
-          : `Type "${DANGER_CONFIRMATION_PHRASE}" to confirm unrestricted access.`,
-      );
+      setStatus(`Type "${DANGER_CONFIRMATION_PHRASE}" to confirm unrestricted access.`);
       return;
     }
     if (wantsDangerousMode && !dangerConfirmed) {

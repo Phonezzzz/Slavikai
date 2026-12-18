@@ -550,5 +550,7 @@ const russian: Readonly<Record<string, string>> = {
   "No observation": "Наблюдение отсутствует",
   "Cleanup failed after publication.": "После публикации очистка завершилась с ошибкой.",
   "Execution timed out.": "Время выполнения истекло.",
-  "Next page of evidence": "Следующая страница свидетельств"
+  "Next page of evidence": "Следующая страница свидетельств",
+  "Type \"YOLO\" to confirm unrestricted access.": "Введите «YOLO», чтобы подтвердить доступ без ограничений.",
+  "Run evidence": "Свидетельства запуска"
 };
