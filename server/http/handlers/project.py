@@ -17,6 +17,7 @@ from server.http.common.chat_payload import (
     _project_agent_response,
     _ui_messages_to_llm,
 )
+from server.http.common.json_body import json_object_or_error
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
@@ -84,22 +85,10 @@ async def handle_ui_project_command(request: web.Request) -> web.Response:
     status_opened = False
     error = False
     try:
-        try:
-            payload = await request.json()
-        except Exception as exc:  # noqa: BLE001
-            return error_response(
-                status=400,
-                message=f"Некорректный JSON: {exc}",
-                error_type="invalid_request_error",
-                code="invalid_json",
-            )
-        if not isinstance(payload, dict):
-            return error_response(
-                status=400,
-                message="JSON должен быть объектом.",
-                error_type="invalid_request_error",
-                code="invalid_json",
-            )
+        payload, payload_error = await json_object_or_error(request)
+        if payload_error is not None:
+            return payload_error
+        assert payload is not None
 
         command = str(payload.get("command") or "").strip().lower()
         args_raw = str(payload.get("args") or "").strip()

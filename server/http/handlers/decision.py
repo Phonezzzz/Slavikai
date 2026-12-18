@@ -23,6 +23,7 @@ from core.desktop_policy import (
 from server.agent_provider import ScopedAgentProvider
 from server.http.common.auth import _owner_principal_id, _request_principal_id, _require_owner
 from server.http.common.idempotency import fingerprint_json_payload
+from server.http.common.json_body import json_object_or_error
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.responses import error_response, json_response
@@ -238,22 +239,10 @@ async def _complete_ui_decision(
     hub = request.app["ui_hub"]
     session_store = request.app["session_store"]
 
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     allowed_keys = {"session_id", "decision_id", "choice", "edited_action", "edited_plan"}
     forbidden_keys = sorted(
         {str(key).strip() for key in payload if str(key).strip() not in allowed_keys}

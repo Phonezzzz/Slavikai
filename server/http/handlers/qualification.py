@@ -24,6 +24,7 @@ from server.http.common.auth import (
     _key_access_for_request,
     _require_owner,
 )
+from server.http.common.json_body import StrictJsonError, read_json_object
 from server.http.common.key_delegation import (
     KeyAccessContext,
     ProviderKeyDelegationRequired,
@@ -37,6 +38,7 @@ from server.http.common.runtime_contract import (
 )
 from server.http.common.ui_settings import _load_provider_instance
 from server.ui_hub import UIHub
+from shared.models import JSONValue
 
 QUALIFICATION_TIMEOUT_SECONDS = 45.0
 
@@ -142,11 +144,12 @@ async def handle_model_qualify(request: web.Request) -> web.Response:
     denied = await _ensure_session_owned(request, cast(UIHub, request.app["ui_hub"]), session_id)
     if denied is not None:
         return denied
+    body: dict[str, JSONValue] | None
     try:
-        body = await request.json()
-    except (ValueError, TypeError):
+        body = await read_json_object(request)
+    except StrictJsonError:
         body = None
-    if not isinstance(body, dict) or set(body) != {"confirm"} or body["confirm"] is not True:
+    if body is None or set(body) != {"confirm"} or body["confirm"] is not True:
         return error_response(
             status=400,
             message="Нужен явный confirm=true.",

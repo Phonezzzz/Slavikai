@@ -10,6 +10,7 @@ from server.http.common.auth import (
     _resolve_request_principal_id,
     _ui_auth_cookie_value,
 )
+from server.http.common.json_body import json_object_or_error
 from server.http.common.responses import error_response, json_response
 from shared.identity import principal_subject
 from shared.models import JSONValue
@@ -92,16 +93,11 @@ async def handle_ui_auth_login(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="cloudflare_access_managed",
         )
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    token_raw = payload.get("token") if isinstance(payload, dict) else None
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
+    token_raw = payload.get("token")
     token = token_raw.strip() if isinstance(token_raw, str) else ""
     if not token or _principal_id_for_presented_token(token, auth_config) is None:
         return error_response(

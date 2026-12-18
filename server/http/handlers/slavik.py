@@ -13,6 +13,7 @@ from server.http.common.auth import (
     _request_identity,
     _request_principal_id,
 )
+from server.http.common.json_body import json_object_or_error
 from server.http.common.responses import error_response, json_response
 from server.http_api import (
     _CATEGORY_MAP,
@@ -106,22 +107,10 @@ async def _handle_feedback(
     *,
     require_ui_trace_owner: bool,
 ) -> web.Response:
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
 
     interaction_id = payload.get("interaction_id")
     rating_raw = payload.get("rating")
@@ -321,22 +310,10 @@ async def handle_approve_session(request: web.Request) -> web.Response:
     admin_error = _require_admin_bearer(request)
     if admin_error is not None:
         return admin_error
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     session_id = payload.get("session_id")
     categories_raw = payload.get("categories", [])
     if not isinstance(session_id, str) or not session_id.strip():

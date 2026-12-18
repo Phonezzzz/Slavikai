@@ -946,6 +946,36 @@ query-параметры (bool/enum) своих канонических пра�
 Claim `deployment.health_readiness` v21 остаётся partial: судьба shim (TD)
 и внешний остаток полного восстановления.
 
+**Двенадцатый срез.** Строгие JSON-тела (E08, класс HTTP-парсинга). Один общий парсер
+(`server/http/common/json_body.py`) для handlers, не пересекающихся с
+открытыми PR: auth login, chatgpt-plan authorize/disconnect, decision
+respond, desktop approvals, embeddings download, project command,
+model qualify, slavik feedback/approve-session, workflow mode и
+runtime-init (11 сайтов, AST guard против возврата `request.json()` в
+этих файлах). Тело — один JSON-объект в UTF-8 без BOM: дублирующиеся
+ключи на любой глубине (включая `\u0061`-алиас) — отказ, а не
+last-wins (`{"confirm": false, "confirm": true}` больше не
+подтверждает); `NaN`/`Infinity`/`-Infinity` и переполняющиеся
+экспоненты (`1e999`) — отказ, а не неконечный float; lone surrogates в
+ключах и значениях — отказ до persistence, валидная surrogate-пара
+принимается; вложенность ограничена 100 (скобки в строках не
+считаются), сверхглубокое тело — typed 400, а не `RecursionError`;
+не-объект на верхнем уровне — прежний typed отказ. Error codes
+handlers сохранены (`invalid_json`, у qualification —
+`confirmation_required`, у chatgpt-plan — `invalid_request_error`),
+кроме двух зафиксированных изменений для валидного JSON-не-объекта:
+auth login `401 unauthorized` → `400 invalid_json` и embeddings
+download `confirm_required` → `invalid_json` (отказ остаётся отказом,
+проверено на реальных маршрутах, DOT P3 по #496),
+сообщение статично и тело/детали парсера не отражает; транспортный
+413 (client max size) больше не маскируется под синтаксическую
+ошибку. Честный остаток: handlers открытых PR
+(chat/plan/sessions/settings/memory/workspace/terminal/ui_chat) пока
+на `request.json()` и тот же класс для них не закрыт — миграция после
+их merge, claim не заявляет весь HTTP-слой. Claim
+`deployment.health_readiness` v22 остаётся partial: судьба shim (TD),
+внешний остаток полного восстановления и остаток JSON-класса выше.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

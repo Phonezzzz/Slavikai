@@ -7,6 +7,7 @@ from aiohttp import web
 from core.mwv.verifier_runtime import has_canonical_repo_verifier
 from server.http.common.auth import _require_owner
 from server.http.common.chat_cancellation import ChatCancellationRegistry
+from server.http.common.json_body import json_object_or_error
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import SessionApprovalStore
@@ -157,22 +158,10 @@ async def handle_ui_state(request: web.Request) -> web.Response:
 
 async def handle_ui_mode(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     session_id, session_error = await _resolve_ui_session_id_for_principal(request, hub)
     if session_error is not None:
         return session_error
@@ -381,22 +370,10 @@ def _runtime_readiness(
 async def handle_ui_runtime_init(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
     session_store = request.app["session_store"]
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     if payload.get("confirm") is not True:
         return error_response(
             status=400,

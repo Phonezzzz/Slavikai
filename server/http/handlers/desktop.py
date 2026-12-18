@@ -10,6 +10,7 @@ from core.desktop_policy import (
 )
 from server.http.common.auth import _request_principal_id, _require_owner
 from server.http.common.desktop_approval_read_view import project_saved_desktop_rule
+from server.http.common.json_body import json_object_or_error
 from server.http.common.responses import error_response, json_response
 from shared.identity import principal_subject
 
@@ -228,22 +229,10 @@ async def handle_desktop_approval_rules_reset_invalid(request: web.Request) -> w
 async def _json_object(
     request: web.Request,
 ) -> tuple[dict[str, object] | None, web.Response | None]:
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return None, error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict):
-        return None, error_response(
-            status=400,
-            message="JSON должен быть объектом.",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
+    payload, error = await json_object_or_error(request)
+    if error is not None:
+        return None, error
+    assert payload is not None
     return {str(key): value for key, value in payload.items()}, None
 
 

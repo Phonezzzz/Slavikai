@@ -5,6 +5,7 @@ from aiohttp import web
 from memory.vector_index import VectorIndex
 from server.embedding_download import EmbeddingDownloadManager
 from server.http.common.auth import _request_identity, _require_owner
+from server.http.common.json_body import json_object_or_error
 from server.http.common.responses import error_response, json_response
 from server.http_api import _load_embeddings_settings
 from shared.models import JSONValue
@@ -44,16 +45,11 @@ async def handle_embeddings_download(request: web.Request) -> web.Response:
     owner_error = _require_owner(request)
     if owner_error is not None:
         return owner_error
-    try:
-        payload = await request.json()
-    except Exception as exc:  # noqa: BLE001
-        return error_response(
-            status=400,
-            message=f"Некорректный JSON: {exc}",
-            error_type="invalid_request_error",
-            code="invalid_json",
-        )
-    if not isinstance(payload, dict) or payload.get("confirm") is not True:
+    payload, payload_error = await json_object_or_error(request)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
+    if payload.get("confirm") is not True:
         return error_response(
             status=400,
             message="Для загрузки embeddings требуется confirm=true.",
