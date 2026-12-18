@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from server.preferences_store import Preferences, PreferencesStore
+from server import preferences_store
+from server.preferences_store import (
+    Preferences,
+    PreferencesStorageError,
+    PreferencesStore,
+)
 
 
 def _plant_row(path: Path, principal: str, revision: object, payload: object) -> None:
@@ -206,3 +211,30 @@ def test_not_a_database_is_refused_typed(tmp_path: Path) -> None:
     path.chmod(0o600)
     with pytest.raises(ValueError):
         PreferencesStore(path)
+
+
+def test_journal_vanishing_during_qualification_is_not_corruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "preferences.db"
+    store = PreferencesStore(path)
+    journal = Path(f"{path}-journal")
+    journal.write_bytes(b"journal")
+    real_open = preferences_store.os.open
+
+    def vanishing_open(target, flags, mode=0o777, **kwargs):
+        if str(target).endswith("-journal"):
+            journal.unlink(missing_ok=True)
+        return real_open(target, flags, mode, **kwargs)
+
+    monkeypatch.setattr(preferences_store.os, "open", vanishing_open)
+    assert store.get("owner").value == Preferences()
+
+
+def test_corrupt_stored_field_type_is_storage_error(tmp_path: Path) -> None:
+    path = tmp_path / "preferences.db"
+    payload = Preferences().to_dict()
+    payload["appearance"] = {"theme": 123}  # type: ignore[dict-item]
+    _plant_row(path, "owner", 0, json.dumps(payload))
+    with pytest.raises(PreferencesStorageError):
+        PreferencesStore(path).get("owner")

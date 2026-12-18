@@ -186,15 +186,25 @@ def _qualify_file(path: Path, *, create: bool) -> None:
 def _qualify_sidecars(path: Path) -> None:
     for suffix in _SIDECAR_SUFFIXES:
         sidecar = Path(f"{path}{suffix}")
+        # A rollback journal is created and deleted by every SQLite
+        # commit, so a sidecar vanishing between discovery and open
+        # is the normal end of a concurrent write, not corruption.
+        # Open directly with O_NOFOLLOW (no lstat-then-open window)
+        # and treat a vanished sidecar as absent; a pre-planted
+        # symlink still fails the open and is refused.
         try:
-            info = sidecar.lstat()
+            fd = os.open(sidecar, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise PreferencesStorageError("Служебный файл личных настроек подменён.")
-        if info.st_uid != os.geteuid() or info.st_nlink != 1:
-            raise PreferencesStorageError("Служебный файл личных настроек подменён.")
-        _qualify_file(sidecar, create=False)
+        except OSError:
+            raise PreferencesStorageError("Служебный файл личных настроек подменён.") from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                raise PreferencesStorageError("Служебный файл личных настроек подменён.")
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
 
 
 def _validate_schema(conn: sqlite3.Connection, *, require_table: bool) -> None:
@@ -243,7 +253,10 @@ def _parse_stored_payload(raw: object) -> Preferences:
         raise PreferencesStorageError("Повреждены сохранённые личные настройки.") from None
     if not isinstance(parsed, dict):
         raise PreferencesStorageError("Повреждены сохранённые личные настройки.")
-    value = Preferences().patched(parsed)
+    try:
+        value = Preferences().patched(parsed)
+    except ValueError:
+        raise PreferencesStorageError("Повреждены сохранённые личные настройки.") from None
     # Only the canonical document update() writes is data; a partial
     # patch, a reset marker, or a value patched() would normalize
     # (unstripped tone) was not written by this store.
