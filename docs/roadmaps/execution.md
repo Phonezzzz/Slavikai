@@ -93,7 +93,22 @@ root, поэтому общий каталог означал бы общий st
 
 **Дополнительная приёмка (target).** После рестарта проверить ссылку на дерево и его поколение. Потеря связи сохраняет unconfirmed и слот.
 
-**Факт.** Пакет полон. Нужны стабильные ID, poll/log/kill, персистенция, quota.
+**Факт.** В ветке `pr-execution-e04-t05-process-registry` — первый срез:
+`core/workspace_process_registry.py` и `tests/test_workspace_process_registry.py`.
+Есть отдельный durable SQLite-реестр с неизменяемым `process_id` на запуск,
+binding'ом principal/run/workspace/revision, `argv_sha256` без сырого argv,
+identity (PID/start ticks/cgroup, вторичный `container_id`), состояниями
+`starting|running|exited|killed|timed_out|lost|unknown`, `poll`/`log` с byte
+offsets/`retained_from`/EOF/bounded output, идемпотентным подтверждённым
+`kill`, квотой (4 активных/32 записи/600 s) и fail-closed restart-семантикой:
+`starting` без identity и identity mismatch/исчезнувший PID дают `lost`,
+потеря связи — `unknown` со слотом, недоступный backend — typed отказ, никогда
+не `running`. Claim `runtime.execution.workspace_process_registry` — `partial`.
+
+**Остаток.** Реальный backend E04-T03/workspace execution и model-facing
+проводка `workspace_run`/poll/log/kill, удержание staging slot на lifetime,
+интеграция с `TaskRunStore`/`RunProcessRef`/§9-P6 и общим STOP E05-T07,
+timeout/reaper/orphan cleanup; реальный Podman restart не проверялся.
 
 **Пакет.** `docs/refinement/E04-T05.md`.
 

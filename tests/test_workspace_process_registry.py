@@ -1,0 +1,567 @@
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from core.workspace_process_registry import (
+    ProcessBackendUnavailable,
+    ProcessCaller,
+    ProcessInvalidRequest,
+    ProcessKillResult,
+    ProcessKillUnconfirmed,
+    ProcessLogInvalid,
+    ProcessLogTail,
+    ProcessNotFound,
+    ProcessOffsetOutOfRange,
+    ProcessProbe,
+    ProcessQuotaExceeded,
+    ProcessRegistryCorrupt,
+    ProcessRegistryError,
+    ProcessRegistryFull,
+    ProcessRegistryLimits,
+    ProcessSpawned,
+    ProcessSpawnRejected,
+    ProcessSpawnRequest,
+    ProcessSpawnUnconfirmed,
+    WorkspaceProcessRegistry,
+)
+from shared.workspace_binding import WorkspaceBinding
+
+
+def _binding(
+    principal: str = "alice",
+    *,
+    session: str = "session-1",
+    workspace: str = "workspace-1",
+    revision: str = "rev-1",
+) -> WorkspaceBinding:
+    return WorkspaceBinding(workspace, principal, session, revision, "env-1")
+
+
+ALICE = ProcessCaller("alice", "run-1")
+
+
+@dataclass
+class _FakeProcess:
+    identity: Any
+    state: str = "running"
+    exit_code: int | None = None
+    signal: int | None = None
+    stdout: bytes = b""
+    stderr: bytes = b""
+    stdout_retained: int = 0
+    stderr_retained: int = 0
+    final: bool = False
+
+
+class FakeProcessBackend:
+    def __init__(self, name: str = "fake-workspace") -> None:
+        self.name = name
+        self.available = True
+        self.processes: dict[str, _FakeProcess] = {}
+        self.spawn_error: BaseException | None = None
+        self.spawn_calls: list[ProcessSpawnRequest] = []
+        self.kill_calls: list[str] = []
+        self.kill_error: Exception | None = None
+        self.kill_result: ProcessKillResult | None = None
+        self.probe_error: Exception | None = None
+        self.log_error: Exception | None = None
+        self.log_tail_override: ProcessLogTail | None = None
+        self._next_pid = 100
+
+    def is_available(self) -> bool:
+        return self.available
+
+    def spawn(self, request: ProcessSpawnRequest) -> ProcessSpawned:
+        self.spawn_calls.append(request)
+        if self.spawn_error is not None:
+            raise self.spawn_error
+        self._next_pid += 1
+        from core.workspace_process_registry import ProcessIdentity
+
+        identity = ProcessIdentity(
+            pid=self._next_pid,
+            start_ticks=1000 + self._next_pid,
+            cgroup=f"/user.slice/workspaces/{request.process_id}",
+            cgroup_inode=self._next_pid * 10,
+            container_id=f"container-{self._next_pid}",
+        )
+        self.processes[request.process_id] = _FakeProcess(identity)
+        return ProcessSpawned(identity=identity)
+
+    def probe(self, record: Any) -> ProcessProbe:
+        if self.probe_error is not None:
+            raise self.probe_error
+        process = self.processes.get(record.process_id)
+        if process is None:
+            return ProcessProbe(state="lost", reason_code="process_missing")
+        return ProcessProbe(
+            state=process.state,  # type: ignore[arg-type]
+            identity=process.identity if process.state == "running" else None,
+            exit_code=process.exit_code,
+            signal=process.signal,
+        )
+
+    def kill(self, record: Any) -> ProcessKillResult:
+        self.kill_calls.append(record.process_id)
+        if self.kill_error is not None:
+            raise self.kill_error
+        if self.kill_result is not None:
+            process = self.processes.get(record.process_id)
+            if process is not None and self.kill_result.state == "killed":
+                process.state = "killed"
+                process.signal = self.kill_result.signal
+                process.final = True
+            return self.kill_result
+        process = self.processes.get(record.process_id)
+        if process is None:
+            return ProcessKillResult(state="lost", reason_code="process_missing")
+        if process.identity != record.identity:
+            return ProcessKillResult(state="lost", reason_code="process_identity_mismatch")
+        process.state = "killed"
+        process.signal = 15
+        process.final = True
+        return ProcessKillResult(state="killed", signal=15)
+
+    def log_tail(self, record: Any, stream: str) -> ProcessLogTail:
+        if self.log_error is not None:
+            raise self.log_error
+        if self.log_tail_override is not None:
+            return self.log_tail_override
+        process = self.processes.get(record.process_id)
+        if process is None:
+            return ProcessLogTail(0, 0, b"", True)
+        raw = process.stdout if stream == "stdout" else process.stderr
+        retained = process.stdout_retained if stream == "stdout" else process.stderr_retained
+        tail = raw[retained:]
+        return ProcessLogTail(
+            retained_from=retained,
+            total_bytes=len(raw),
+            tail=tail,
+            final=process.final or process.state != "running",
+        )
+
+
+def _registry(
+    path: Path,
+    backend: FakeProcessBackend | None = None,
+    *,
+    limits: ProcessRegistryLimits | None = None,
+) -> tuple[WorkspaceProcessRegistry, FakeProcessBackend]:
+    actual = backend or FakeProcessBackend()
+    return (
+        WorkspaceProcessRegistry(path / "processes.sqlite3", backend=actual, limits=limits),
+        actual,
+    )
+
+
+def _launch(
+    registry: WorkspaceProcessRegistry,
+    *,
+    principal: str = "alice",
+    run_id: str = "run-1",
+    argv: tuple[str, ...] = ("python", "-u", "-c", "print('ok')"),
+):
+    return registry.launch(
+        binding=_binding(principal),
+        run_id=run_id,
+        argv=argv,
+        caller=ProcessCaller(principal, run_id),
+    )
+
+
+def test_process_survives_answer_end_restart_and_kill_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(
+        registry,
+        argv=("python", "-c", "print('secret-argv-token')"),
+    )
+    assert record.state == "running"
+    assert record.live
+    assert record.identity is not None
+    assert record.started_at is not None
+    assert record.owner == "workspace_process_registry"
+    assert len(record.process_id) == 32
+    assert record.principal_id == "alice"
+    assert record.workspace_id == "workspace-1"
+    assert record.workspace_revision == "rev-1"
+    assert record.environment_revision == "env-1"
+    assert record.argv_sha256 not in {"", "0" * 64}
+    assert backend.spawn_calls[0].argv == ("python", "-c", "print('secret-argv-token')")
+    # The raw argv is not durable metadata.
+    assert b"secret-argv-token" not in (tmp_path / "processes.sqlite3").read_bytes()
+
+    backend.processes[record.process_id].stdout = b"hello"
+    del registry
+    restarted, _ = _registry(tmp_path, backend)
+    poll = restarted.poll(ALICE, record.process_id, max_bytes=1024)
+    assert poll.record.state == "running"
+    assert poll.record.live
+    assert poll.record.process_id == record.process_id
+    assert poll.record.created_at == record.created_at
+    assert poll.stdout.data == b"hello"
+    assert poll.stdout.eof is False
+
+    killed = restarted.kill(ALICE, record.process_id)
+    assert killed.state == "killed"
+    assert killed.signal == 15
+    assert killed.kill_requested is True
+    assert killed.kill_reason == "stop"
+    assert killed.ended_at is not None
+    assert killed.live is False
+
+    again = restarted.kill(ALICE, record.process_id, reason="retry")
+    assert again == killed
+    assert len(backend.kill_calls) == 1
+
+    del restarted
+    final, _ = _registry(tmp_path, backend)
+    terminal = final.poll(ALICE, record.process_id)
+    assert terminal.record == killed
+    assert terminal.record.live is False
+
+
+def test_caller_scope_isolates_principals_and_runs(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    other_principal = ProcessCaller("bob", "run-1")
+    other_run = ProcessCaller("alice", "run-2")
+
+    for caller in (other_principal, other_run):
+        assert registry.list_for_run(caller) == ()
+        with pytest.raises(ProcessNotFound) as poll_error:
+            registry.poll(caller, record.process_id)
+        assert poll_error.value.code == "process_not_found"
+        with pytest.raises(ProcessNotFound):
+            registry.log(caller, record.process_id, stream="stdout")
+        with pytest.raises(ProcessNotFound):
+            registry.kill(caller, record.process_id)
+    assert record.process_id not in backend.kill_calls
+    assert registry.poll(ALICE, record.process_id).record.state == "running"
+
+    with pytest.raises(ProcessInvalidRequest):
+        registry.launch(
+            binding=_binding("alice"),
+            run_id="run-1",
+            argv=["echo"],
+            caller=ProcessCaller("bob", "run-1"),
+        )
+
+
+def test_restart_missing_pid_is_lost_never_running(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    backend.processes.pop(record.process_id)
+
+    restarted, _ = _registry(tmp_path, backend)
+    poll = restarted.poll(ALICE, record.process_id)
+    assert poll.record.state == "lost"
+    assert poll.record.live is False
+    assert poll.record.reason_code == "process_missing"
+    assert poll.record.ended_at is not None
+
+    del restarted
+    again, _ = _registry(tmp_path, backend)
+    assert again.poll(ALICE, record.process_id).record.state == "lost"
+    not_killed = again.kill(ALICE, record.process_id)
+    assert not_killed.state == "lost"
+    assert len(backend.kill_calls) == 0
+
+
+def test_restart_identity_mismatch_is_lost_never_running(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    process = backend.processes[record.process_id]
+    process.identity = replace(process.identity, start_ticks=process.identity.start_ticks + 1)
+
+    restarted, _ = _registry(tmp_path, backend)
+    poll = restarted.poll(ALICE, record.process_id)
+    assert poll.record.state == "lost"
+    assert poll.record.live is False
+    assert poll.record.reason_code == "process_identity_mismatch"
+    assert restarted.poll(ALICE, record.process_id).record.state == "lost"
+
+
+@pytest.mark.parametrize("spawn_error", [RuntimeError("connection lost"), KeyboardInterrupt()])
+def test_interrupted_spawn_is_unconfirmed_or_lost_never_running(
+    tmp_path: Path, spawn_error: BaseException
+) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    backend.spawn_error = spawn_error
+    if isinstance(spawn_error, Exception):
+        with pytest.raises(ProcessSpawnUnconfirmed) as launch_error:
+            _launch(registry)
+        process_id = launch_error.value.process_id
+        assert process_id is not None
+        expected = "unknown"
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            _launch(registry)
+        rows = registry.list_for_run(ALICE)
+        assert len(rows) == 1
+        process_id = rows[0].process_id
+        expected = "lost"
+
+    restarted, _ = _registry(tmp_path, backend, limits=limits)
+    poll = restarted.poll(ALICE, process_id)
+    assert poll.record.state == expected
+    assert poll.record.live is False
+    if expected == "lost":
+        assert poll.record.reason_code == "process_identity_unproven"
+    # Unknown/unconfirmed keeps the slot; lost is terminal and releases it.
+    backend.spawn_error = None
+    if expected == "unknown":
+        with pytest.raises(ProcessQuotaExceeded) as quota:
+            _launch(restarted)
+        assert quota.value.code == "too_many_processes"
+        with pytest.raises(ProcessKillUnconfirmed):
+            restarted.kill(ALICE, process_id)
+    else:
+        assert _launch(restarted).state == "running"
+
+
+def test_spawn_rejected_is_lost_and_does_not_hold_quota(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    backend.spawn_error = ProcessSpawnRejected("denied by backend")
+    with pytest.raises(ProcessSpawnRejected) as launch_error:
+        _launch(registry)
+    process_id = launch_error.value.process_id
+    assert process_id is not None
+    assert registry.poll(ALICE, process_id).record.state == "lost"
+    backend.spawn_error = None
+    assert _launch(registry).state == "running"
+
+
+def test_quota_and_record_eviction(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=1)
+    registry, backend = _registry(tmp_path, limits=limits)
+    first = _launch(registry)
+    with pytest.raises(ProcessQuotaExceeded) as quota:
+        _launch(registry)
+    assert quota.value.code == "too_many_processes"
+
+    registry.kill(ALICE, first.process_id)
+    second = _launch(registry)
+    # The old terminal record was evicted to stay within max_records.
+    with pytest.raises(ProcessNotFound):
+        registry.poll(ALICE, first.process_id)
+    assert registry.poll(ALICE, second.process_id).record.state == "running"
+
+    registry.kill(ALICE, second.process_id)
+    third = _launch(registry)
+    with pytest.raises(ProcessNotFound):
+        registry.log(ALICE, second.process_id, stream="stdout")
+    assert third.process_id not in {first.process_id, second.process_id}
+
+
+def test_registry_full_when_no_terminal_record_can_be_evicted(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=2, max_records=1)
+    registry, _ = _registry(tmp_path, limits=limits)
+    _launch(registry)
+    with pytest.raises(ProcessRegistryFull) as full:
+        _launch(registry)
+    assert full.value.code == "process_registry_full"
+
+
+def test_log_offsets_retention_bounded_and_eof(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    process = backend.processes[record.process_id]
+    process.stdout = b"abcdefghij"
+    process.stderr = b"ERR"
+
+    first = registry.poll(ALICE, record.process_id, max_bytes=4)
+    assert first.stdout.offset == 0
+    assert first.stdout.next_offset == 4
+    assert first.stdout.retained_from == 0
+    assert first.stdout.total_bytes == 10
+    assert first.stdout.data == b"abcd"
+    assert first.stdout.truncated is False
+    assert first.stdout.eof is False
+    assert first.stderr.data == b"ERR"
+    assert first.stderr.next_offset == 3
+
+    tail = registry.log(ALICE, record.process_id, stream="stdout", offset=8, max_bytes=4)
+    assert tail.data == b"ij"
+    assert tail.next_offset == 10
+    assert tail.eof is False
+    assert tail.truncated is False
+
+    process.state = "exited"
+    process.exit_code = 0
+    process.final = True
+    done = registry.poll(ALICE, record.process_id, stdout_offset=10, max_bytes=4)
+    assert done.record.state == "exited"
+    assert done.record.exit_code == 0
+    assert done.stdout.data == b""
+    assert done.stdout.next_offset == 10
+    assert done.stdout.eof is True
+    assert done.stderr.eof is True
+
+    # Rotation: retained_from moves forward; the old offset is clamped and
+    # marked truncated instead of returning bytes at wrong absolute offsets.
+    process.stdout = b"abcdefghij"
+    process.stdout_retained = 5
+    rotated = registry.log(ALICE, record.process_id, stream="stdout", offset=1, max_bytes=3)
+    assert rotated.offset == 5
+    assert rotated.retained_from == 5
+    assert rotated.data == b"fgh"
+    assert rotated.next_offset == 8
+    assert rotated.truncated is True
+    assert rotated.eof is False
+    final = registry.log(ALICE, record.process_id, stream="stdout", offset=8, max_bytes=10)
+    assert final.data == b"ij"
+    assert final.eof is True
+
+    with pytest.raises(ProcessOffsetOutOfRange) as out_of_range:
+        registry.log(ALICE, record.process_id, stream="stdout", offset=11)
+    assert out_of_range.value.code == "offset_out_of_range"
+    with pytest.raises(ProcessInvalidRequest):
+        registry.poll(ALICE, record.process_id, max_bytes=65537)
+    with pytest.raises(ProcessInvalidRequest):
+        registry.log(ALICE, record.process_id, stream="stdin")  # type: ignore[arg-type]
+
+
+def test_log_backend_failure_is_typed_not_invented(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    backend.log_error = RuntimeError("tail unavailable")
+    with pytest.raises(ProcessLogInvalid) as error:
+        registry.log(ALICE, record.process_id, stream="stdout")
+    assert error.value.code == "process_log_invalid"
+
+    backend.log_error = None
+    backend.log_tail_override = object()  # type: ignore[assignment]
+    with pytest.raises(ProcessLogInvalid) as invalid:
+        registry.poll(ALICE, record.process_id)
+    assert invalid.value.code == "process_log_invalid"
+
+
+def test_kill_without_confirmation_is_not_success_and_keeps_slot(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    record = _launch(registry)
+    backend.kill_result = ProcessKillResult(state="unknown", reason_code="signal_unconfirmed")
+
+    with pytest.raises(ProcessKillUnconfirmed) as error:
+        registry.kill(ALICE, record.process_id)
+    assert error.value.code == "process_kill_unconfirmed"
+    poll = registry.poll(ALICE, record.process_id)
+    assert poll.record.state == "unknown"
+    assert poll.record.live is False
+    assert poll.record.kill_requested is True
+    assert poll.record.reason_code == "signal_unconfirmed"
+
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+    with pytest.raises(ProcessKillUnconfirmed):
+        registry.kill(ALICE, record.process_id)
+
+
+def test_backend_unavailable_is_typed_refusal_and_restart_mismatch_is_lost(
+    tmp_path: Path,
+) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    backend.available = False
+    for call in (
+        lambda: registry.poll(ALICE, record.process_id),
+        lambda: registry.log(ALICE, record.process_id, stream="stdout"),
+        lambda: registry.kill(ALICE, record.process_id),
+        lambda: registry.list_for_run(ALICE),
+        lambda: registry.reconcile(),
+    ):
+        with pytest.raises(ProcessBackendUnavailable) as unavailable:
+            call()
+        assert unavailable.value.code == "process_unavailable"
+    # Unavailable backend did not mark the process running or killed.
+    backend.available = True
+    assert registry.poll(ALICE, record.process_id).record.state == "running"
+    assert len(backend.kill_calls) == 0
+
+    other = FakeProcessBackend("different-backend")
+    mismatched = WorkspaceProcessRegistry(tmp_path / "processes.sqlite3", backend=other)
+    poll = mismatched.poll(ALICE, record.process_id)
+    assert poll.record.state == "lost"
+    assert poll.record.live is False
+    assert poll.record.reason_code == "process_backend_mismatch"
+
+
+def test_corrupt_running_row_fails_typed_never_live(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    db_path = tmp_path / "processes.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE processes
+            SET state = 'running', pid = NULL, start_ticks = NULL, cgroup = NULL,
+                cgroup_inode = NULL, container_id = NULL
+            WHERE process_id = ?
+            """,
+            (record.process_id,),
+        )
+    reopened, _ = _registry(tmp_path, backend)
+    with pytest.raises(ProcessRegistryCorrupt) as corrupt:
+        reopened.poll(ALICE, record.process_id)
+    assert corrupt.value.code == "process_registry_corrupt"
+    with pytest.raises(ProcessRegistryCorrupt):
+        reopened.list_for_run(ALICE)
+
+
+def test_invalid_launch_input_creates_no_record(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    with pytest.raises(ProcessInvalidRequest):
+        registry.launch(binding=_binding("alice"), run_id="run-1", argv=[])
+    with pytest.raises(ProcessInvalidRequest):
+        registry.launch(binding=_binding("alice"), run_id="run-1", argv=("bad\x00arg",))
+    with pytest.raises(ProcessInvalidRequest):
+        registry.launch(
+            binding=WorkspaceBinding("ws", "alice", "", "rev"),
+            run_id="run-1",
+            argv=("echo",),
+        )
+    assert registry.list_for_run(ALICE) == ()
+    assert backend.spawn_calls == []
+
+
+def test_process_control_errors_inherit_registry_error() -> None:
+    assert issubclass(ProcessNotFound, ProcessRegistryError)
+    assert issubclass(ProcessBackendUnavailable, ProcessRegistryError)
+    assert issubclass(ProcessQuotaExceeded, ProcessRegistryError)
+
+
+def test_probe_error_marks_unknown_not_running_and_holds_slot(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    record = _launch(registry)
+    backend.probe_error = RuntimeError("probe transport failed")
+    poll = registry.poll(ALICE, record.process_id)
+    assert poll.record.state == "unknown"
+    assert poll.record.live is False
+    assert poll.record.reason_code == "process_probe_unconfirmed"
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+    backend.probe_error = None
+    assert registry.poll(ALICE, record.process_id).record.state == "unknown"
+
+
+def test_kill_exception_is_unconfirmed_and_not_success(tmp_path: Path) -> None:
+    registry, backend = _registry(tmp_path)
+    record = _launch(registry)
+    backend.kill_error = RuntimeError("kill transport lost")
+    with pytest.raises(ProcessKillUnconfirmed) as error:
+        registry.kill(ALICE, record.process_id)
+    assert error.value.code == "process_kill_unconfirmed"
+    poll = registry.poll(ALICE, record.process_id)
+    assert poll.record.state == "unknown"
+    assert poll.record.live is False
+    assert poll.record.reason_code == "process_kill_unconfirmed"
