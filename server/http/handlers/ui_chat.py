@@ -41,6 +41,7 @@ from server.http.common.chat_payload import (
 from server.http.common.idempotency import (
     IdempotencyStore,
     fingerprint_json_payload,
+    idempotency_refusal,
     normalize_idempotency_key,
 )
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
@@ -634,19 +635,14 @@ async def _handle_ui_send_impl(
                 response = json_response(replay_payload, status=replay.status)
                 response.headers[UI_SESSION_HEADER] = session_id
                 return response
-            if idempotency_state == "conflict":
+            refusal = idempotency_refusal(idempotency_state)
+            if refusal is not None:
+                status, code, message = refusal
                 return error_response(
-                    status=409,
-                    message="Idempotency-Key уже использован с другим payload.",
+                    status=status,
+                    message=message,
                     error_type="invalid_request_error",
-                    code="idempotency_key_reused",
-                )
-            if idempotency_state == "in_progress":
-                return error_response(
-                    status=409,
-                    message="Запрос с таким Idempotency-Key уже выполняется.",
-                    error_type="invalid_request_error",
-                    code="idempotency_in_progress",
+                    code=code,
                 )
             idempotency_active = True
         key_source = json.dumps(

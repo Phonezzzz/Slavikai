@@ -344,6 +344,22 @@ clear decision публикуется явным cleared-пакетом. UIHub �
 (512 событий / 10 минут); SQLite сохраняет snapshot и delta с устойчивой `seq`.
 Seam-требование к Execution — `docs/refinement/interaction-result-delivery-seam.md`.
 
+Идентичность попытки по `Idempotency-Key` точна классом: короткие ключи сохраняют
+литеральную форму (UI UUID — та же in-memory и durable идентичность), ключ длиннее
+128 символов представляется SHA-256 полного текста с domain separation вместо
+обрезанного префикса, поэтому два разных ключа с общим 128-префиксом — две попытки,
+а литеральный ключ в форме хэша не подделывает идентичность длинного; нормализация
+одна на всех потребителей (ui chat send, plan execute, durable key `/v1` chat).
+In-memory `IdempotencyStore` ограничен (4096 живых попыток): новая попытка сверх
+ёмкости отклоняется typed `503 idempotency_capacity_exceeded` без вытеснения живой
+записи (вытеснение повторно исполнило бы вытесненную попытку при retry), существующие
+идентичности при полной ёмкости сохраняют replay/conflict/in-progress, истёкшие записи
+освобождают слот, replay payload deep-copy на входе и выходе, обработчики fail-closed
+на capacity и любом неизвестном состоянии `begin` вместо исполнения без exactly-once
+записи. Честный остаток: записи по-прежнему не переживают рестарт сервера (90-секундное
+in-memory окно; durable идентичность — отдельный ключ TaskRunStore), а клиент с длинным
+ключом при retry через апгрейд один раз получит новую идентичность.
+
 **Осталось.** Стабильный delivery ID (`task_run_id`+attempt+outcome revision) и
 read-only RunState projection по K-7 — Execution seam: без них replay терминала
 строится из event buffer и snapshot сообщений, а не из сохранённого состояния Run.

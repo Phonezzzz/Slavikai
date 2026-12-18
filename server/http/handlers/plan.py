@@ -14,6 +14,7 @@ from llm.chatgpt_plan import ChatGPTPlanError
 from server.http.common.idempotency import (
     IdempotencyStore,
     fingerprint_json_payload,
+    idempotency_refusal,
     normalize_idempotency_key,
 )
 from server.http.common.mode_transitions import build_mode_transitions
@@ -544,19 +545,14 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             response = json_response(replay.payload, status=replay.status)
             response.headers[UI_SESSION_HEADER] = session_id
             return response
-        if state == "conflict":
+        refusal = idempotency_refusal(state)
+        if refusal is not None:
+            status, code, message = refusal
             return error_response(
-                status=409,
-                message="Idempotency-Key уже использован с другим payload.",
+                status=status,
+                message=message,
                 error_type="invalid_request_error",
-                code="idempotency_key_reused",
-            )
-        if state == "in_progress":
-            return error_response(
-                status=409,
-                message="Запрос с таким Idempotency-Key уже выполняется.",
-                error_type="invalid_request_error",
-                code="idempotency_in_progress",
+                code=code,
             )
         await idempotency_store.abort(
             endpoint="ui.plan.execute",
@@ -628,19 +624,14 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
             response = json_response(replay.payload, status=replay.status)
             response.headers[UI_SESSION_HEADER] = session_id
             return response
-        if state == "conflict":
+        refusal = idempotency_refusal(state)
+        if refusal is not None:
+            status, code, message = refusal
             return error_response(
-                status=409,
-                message="Idempotency-Key уже использован с другим payload.",
+                status=status,
+                message=message,
                 error_type="invalid_request_error",
-                code="idempotency_key_reused",
-            )
-        if state == "in_progress":
-            return error_response(
-                status=409,
-                message="Запрос с таким Idempotency-Key уже выполняется.",
-                error_type="invalid_request_error",
-                code="idempotency_in_progress",
+                code=code,
             )
         decision = _build_plan_execute_decision(
             session_id=session_id,
@@ -727,19 +718,14 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         response = json_response(replay.payload, status=replay.status)
         response.headers[UI_SESSION_HEADER] = session_id
         return response
-    if state == "conflict":
+    refusal = idempotency_refusal(state)
+    if refusal is not None:
+        status, code, message = refusal
         return error_response(
-            status=409,
-            message="Idempotency-Key уже использован с другим payload.",
+            status=status,
+            message=message,
             error_type="invalid_request_error",
-            code="idempotency_key_reused",
-        )
-    if state == "in_progress":
-        return error_response(
-            status=409,
-            message="Запрос с таким Idempotency-Key уже выполняется.",
-            error_type="invalid_request_error",
-            code="idempotency_in_progress",
+            code=code,
         )
 
     task: dict[str, JSONValue] = {

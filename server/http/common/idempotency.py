@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -10,6 +12,13 @@ from shared.models import JSONValue
 
 DEFAULT_IDEMPOTENCY_WINDOW_SECONDS = 90
 MAX_IDEMPOTENCY_KEY_CHARS = 128
+MAX_IDEMPOTENCY_ENTRIES = 4096
+
+# A normalized long key is represented by its digest under this prefix.
+# A literal client key already spelled in that form is hashed under a
+# different domain below, so it can never forge a long key's identity.
+_HASHED_KEY_PREFIX = "sha256:"
+_HASHED_KEY_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 
 @dataclass(frozen=True)
@@ -34,12 +43,26 @@ class IdempotencyStore:
     do not survive a server restart and are not persisted anywhere; a retry
     after restart with the same key starts a new run. Durable storage is a
     follow-up (PLAN-03 full).
+
+    The store is bounded: at most `max_entries` live attempts are held.
+    A new attempt beyond capacity is refused (`capacity`) instead of
+    evicting a live entry, because eviction would silently drop the
+    exactly-once record and let a retry of the evicted attempt execute
+    a second time. Existing identities keep replay/conflict/in-progress
+    semantics at capacity; expired entries free their slot on the next
+    `begin`/`complete`.
     """
 
-    def __init__(self, *, window_seconds: int = DEFAULT_IDEMPOTENCY_WINDOW_SECONDS) -> None:
+    def __init__(
+        self,
+        *,
+        window_seconds: int = DEFAULT_IDEMPOTENCY_WINDOW_SECONDS,
+        max_entries: int = MAX_IDEMPOTENCY_ENTRIES,
+    ) -> None:
         self._window_seconds = (
             window_seconds if window_seconds > 0 else DEFAULT_IDEMPOTENCY_WINDOW_SECONDS
         )
+        self._max_entries = max_entries if max_entries > 0 else MAX_IDEMPOTENCY_ENTRIES
         self._lock = asyncio.Lock()
         self._entries: dict[tuple[str, str, str], _IdempotencyEntry] = {}
 
@@ -56,6 +79,8 @@ class IdempotencyStore:
             self._prune_locked()
             existing = self._entries.get(storage_key)
             if existing is None:
+                if len(self._entries) >= self._max_entries:
+                    return "capacity", None
                 self._entries[storage_key] = _IdempotencyEntry(
                     fingerprint=fingerprint,
                     expires_at=datetime.now(timezone.utc)  # noqa: UP017
@@ -66,7 +91,13 @@ class IdempotencyStore:
             if existing.fingerprint != fingerprint:
                 return "conflict", None
             if existing.replay is not None:
-                return "replay", existing.replay
+                # Hand out a copy: the caller may refresh fields of the
+                # replayed payload, and that must not poison the stored
+                # result for the next retry.
+                return "replay", IdempotencyReplay(
+                    status=existing.replay.status,
+                    payload=copy.deepcopy(existing.replay.payload),
+                )
             return "in_progress", None
 
     async def complete(
@@ -85,7 +116,7 @@ class IdempotencyStore:
             existing = self._entries.get(storage_key)
             if existing is None or existing.fingerprint != fingerprint:
                 return
-            existing.replay = IdempotencyReplay(status=status, payload=dict(payload))
+            existing.replay = IdempotencyReplay(status=status, payload=copy.deepcopy(payload))
             existing.expires_at = (
                 datetime.now(timezone.utc)  # noqa: UP017
                 + timedelta(seconds=self._window_seconds)
@@ -114,12 +145,67 @@ class IdempotencyStore:
 
 
 def normalize_idempotency_key(value: str | None) -> str | None:
+    """Exact attempt identity for a client `Idempotency-Key`.
+
+    Short keys keep their literal form, so existing clients (the UI
+    mints UUIDs) keep the same in-memory and durable identity. A key
+    longer than the bound is represented by the SHA-256 of its full
+    text instead of a truncated prefix: truncation made two distinct
+    keys sharing a 128-char prefix one identity, so the second attempt
+    replayed the first attempt's result or got a false conflict
+    instead of executing.
+    """
     if not isinstance(value, str):
         return None
     normalized = value.strip()
     if not normalized:
         return None
-    return normalized[:MAX_IDEMPOTENCY_KEY_CHARS]
+    if len(normalized) > MAX_IDEMPOTENCY_KEY_CHARS:
+        digest = hashlib.sha256(
+            b"slavikai-idempotency-long-key\x00" + normalized.encode("utf-8")
+        ).hexdigest()
+        return f"{_HASHED_KEY_PREFIX}{digest}"
+    if _HASHED_KEY_RE.fullmatch(normalized):
+        digest = hashlib.sha256(
+            b"slavikai-idempotency-literal-key\x00" + normalized.encode("utf-8")
+        ).hexdigest()
+        return f"{_HASHED_KEY_PREFIX}{digest}"
+    return normalized
+
+
+def idempotency_refusal(state: str) -> tuple[int, str, str] | None:
+    """Typed HTTP refusal for a non-executing `begin` state.
+
+    Returns None only for `execute` and `replay`, which the caller
+    handles itself. Every other state — including one this build does
+    not know — is a refusal: falling through to execution would run
+    the attempt without its exactly-once record.
+    """
+    if state in ("execute", "replay"):
+        return None
+    if state == "conflict":
+        return (
+            409,
+            "idempotency_key_reused",
+            "Idempotency-Key уже использован с другим payload.",
+        )
+    if state == "in_progress":
+        return (
+            409,
+            "idempotency_in_progress",
+            "Запрос с таким Idempotency-Key уже выполняется.",
+        )
+    if state == "capacity":
+        return (
+            503,
+            "idempotency_capacity_exceeded",
+            "Слишком много незавершённых попыток с Idempotency-Key. Повторите позже.",
+        )
+    return (
+        503,
+        "idempotency_unavailable",
+        "Проверка Idempotency-Key недоступна. Повторите позже.",
+    )
 
 
 def fingerprint_json_payload(value: dict[str, JSONValue]) -> str:
