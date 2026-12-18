@@ -181,3 +181,11 @@ def test_triage_reapply_after_undo_can_undo_again(tmp_path: Path) -> None:
     triage_apply(store=store, plan=plan, tx_id="tx-2")
     result = triage_undo(store=store, tx_id="tx-2")
     assert result.restored == [inbox.id]
+
+
+def test_categorized_bogus_source_rejected(tmp_path) -> None:
+    import pytest
+
+    store = CategorizedMemoryStore(tmp_path / "mem.db")
+    with pytest.raises(ValueError):
+        store.add_item(MemoryCategory.FACTS, "hello", "bogus")  # type: ignore[arg-type]

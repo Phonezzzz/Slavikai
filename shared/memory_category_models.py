@@ -50,3 +50,9 @@ class MemoryItem:
             raise ValueError("MemoryItem.fingerprint должен быть непустым")
         if not isinstance(self.tags, list) or not all(isinstance(tag, str) for tag in self.tags):
             raise ValueError("MemoryItem.tags должен быть list[str]")
+        if not isinstance(self.category, MemoryCategory):
+            raise ValueError("MemoryItem.category должен быть MemoryCategory")
+        if self.source not in ("agent", "user", "triage"):
+            raise ValueError("MemoryItem.source неизвестен")
+        if not isinstance(self.meta, dict):
+            raise ValueError("MemoryItem.meta должен быть dict")
