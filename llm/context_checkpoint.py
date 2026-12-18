@@ -33,6 +33,7 @@ from typing import Literal, cast
 
 from llm.history_compaction import COMPACTION_FORMAT_VERSION, CompactionReport
 from llm.preserved_manifest import PreservedManifest
+from llm.prompt_budget import message_chars
 from llm.working_set import WORKING_SET_FORMAT_VERSION, WorkingSetReport
 from shared.models import JSONValue, LLMMessage
 
@@ -67,6 +68,21 @@ class ContextCheckpoint:
     memory_refs: tuple[MemoryProvenanceRef, ...] = ()
     preserved_manifest: PreservedManifest | None = None
     version: int = CHECKPOINT_VERSION
+
+    def __post_init__(self) -> None:
+        if isinstance(self.version, bool) or self.version != CHECKPOINT_VERSION:
+            raise ValueError("unsupported checkpoint version")
+        if self.compaction is not None:
+            expected = self.compaction.kept_count + (1 if self.compaction.dropped_count else 0)
+            if len(self.messages) != expected:
+                raise ValueError("compaction report does not match messages")
+        if self.working_set is not None:
+            if any(i >= len(self.messages) for i in self.working_set.stubbed_indices):
+                raise ValueError("working_set stubbed index out of range")
+            if self.working_set.result_chars != sum(
+                message_chars(message) for message in self.messages
+            ):
+                raise ValueError("working_set report does not match messages")
 
 
 def _message_to_payload(message: LLMMessage) -> dict[str, JSONValue]:

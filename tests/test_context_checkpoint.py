@@ -168,12 +168,7 @@ def _redigest(payload: dict) -> dict:
 
 def test_self_contradictory_reports_rejected_despite_digest() -> None:
     """Slice 42: строгая загрузка проверяет смысл отчётов, не только типы."""
-    history = _history()
-    compaction = compact_history(history, budget_chars=400).report
-    working = apply_working_set(history, budget_chars=400).report
-    base = serialize_checkpoint(
-        ContextCheckpoint(messages=tuple(history), compaction=compaction, working_set=working)
-    )
+    base = serialize_checkpoint(_checkpoint())
     bad = copy.deepcopy(base)
     bad["compaction"].update(
         budget_chars=10,
@@ -200,3 +195,24 @@ def test_nan_tool_call_rejected() -> None:
     )
     with pytest.raises(ValueError):
         serialize_checkpoint(checkpoint)
+
+
+def test_checkpoint_cross_field_mismatch_rejected() -> None:
+    import pytest
+
+    from llm.history_compaction import CompactionReport
+
+    fake = CompactionReport(
+        version=1,
+        budget_chars=1000,
+        original_chars=100,
+        result_chars=10,
+        original_count=100,
+        kept_count=99,
+        dropped_count=1,
+        dropped_tool_names=(),
+        compacted=True,
+        over_budget=False,
+    )
+    with pytest.raises(ValueError):
+        ContextCheckpoint(messages=(LLMMessage(role="user", content="hi"),), compaction=fake)
