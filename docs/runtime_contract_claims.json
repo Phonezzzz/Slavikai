@@ -1271,6 +1271,19 @@
       "summary": "E05-T05 follow-up read compatibility for stored RunContinuationState.model_usage. Historical continuation records could store total_tokens lower than prompt_tokens + completion_tokens: RunState continuation persistence predates the provider usage consistency rejection (f4a03118), and before #475 neither LLMUsage nor RunContinuationState checked the invariant. from_payload now normalizes only a non-negative six-int historical tuple by raising total_tokens to prompt_tokens + completion_tokens, the conservative lower bound; prompt/completion/started/reported/unknown counters are not lowered and token admission cannot be understated. Type, length and non-negative checks remain strict (a negative total is not normalized and still raises RunStateCorruptError). New RunContinuationState instances and LLMUsage still require total_tokens >= prompt_tokens + completion_tokens; the normalized value is persisted on the next claim or pause. Only continuation reading changes; LLM provider parsing and Auto-state normalization keep the #475 invariants."
     },
     {
+      "id": "runtime.execution.workspace_process_registry",
+      "scope": "runtime",
+      "status": "partial",
+      "owner": "runtime",
+      "version": 1,
+      "source": "docs/refinement/E04-T05.md",
+      "verified_by": [
+        "core/workspace_process_registry.py",
+        "tests/test_workspace_process_registry.py"
+      ],
+      "summary": "Первый срез E04-T05: отдельный durable SQLite-реестр процессов с неизменяемым process_id на запуск, binding principal/run/workspace/revision, argv_sha256 без сырого argv, identity (PID/start ticks/cgroup, вторичный container_id) и состояниями starting/running/exited/killed/timed_out/lost/unknown. poll/log отдают bounded byte offsets, retained_from, truncated и EOF; kill идемпотентен только для terminal и успешен только при подтверждении backend; квота 4 активных/32 записи/600 s. Restart fail-closed: starting без identity, identity mismatch и исчезнувший PID дают lost, потеря связи/probe error — unknown со слотом, недоступный backend — typed process_unavailable, никогда running. Остаток: реальный backend-адаптер E04-T03/workspace execution, model-facing проводка вызова/poll/log/kill, удержание staging slot на lifetime, интеграция с TaskRunStore/RunProcessRef/§9-P6 и общим STOP E05-T07, timeout/reaper/orphan cleanup; реальный Podman restart не проверялся."
+    },
+    {
       "id": "runtime.execution.unified_stop_fence",
       "scope": "runtime",
       "status": "partial",
