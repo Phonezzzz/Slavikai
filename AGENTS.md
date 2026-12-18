@@ -125,13 +125,14 @@
   чистого независимого review именно того SHA, который вливается. Перед merge PR
   синхронизируется с актуальным `origin/main`; при изменении HEAD проверки и review
   повторяются для нового HEAD. Остальные открытые PR при этом не трогаются.
-- **Независимые reviewer'ы равноправны: Codex Review, Gemini Code Assist и Greptile.**
+- **Независимые reviewer'ы равноправны: Codex Review, Gemini Code Assist, Greptile и Antigravity.**
   Любой из них самостоятельно закрывает проектный гейт независимого review; иерархии
   «основной + резерв» нет. Достаточно одного полного PASS на точном опубликованном HEAD и
   актуальной базе при закрытых прежних блокирующих findings. Отдельный read-only Freebuff
   Agent остаётся допустимым резервом по
-  [порядку review](docs/workflow/dev_workflow.md#ci-и-review). Self-review, неполный или
-  неисполненный review, ошибка, отсутствие результата и устаревший SHA — не PASS.
+  [порядку review](docs/workflow/dev_workflow.md#ci-и-review). Self-review (включая review
+  собственного PR со стороны Antigravity), неполный или неисполненный review, ошибка,
+  отсутствие результата и устаревший SHA — не PASS.
   Не запускать несколько reviewer'ов без нового основания.
 - **Runtime isolation: worktree — это не изоляция runtime.**
   - Git branches, working directories и runtime sockets — отдельные: `XDG_RUNTIME_DIR` свой на
@@ -226,7 +227,7 @@
 
 ## Code Review Rules
 
-Правила одинаково применяются ко всем независимым reviewer'ам: Codex Review, Gemini Code Assist, Greptile и резервному Freebuff Agent. Reviewer проводит независимую оценку PR; review не даёт разрешения менять код, создавать commits или выполнять merge.
+Правила одинаково применяются ко всем независимым reviewer'ам: Codex Review, Gemini Code Assist, Greptile, Antigravity и резервному Freebuff Agent. Reviewer проводит независимую оценку PR; review не даёт разрешения менять код, создавать commits или выполнять merge.
 
 - Проверяй PR относительно его фактической base branch, учитывая затронутые reachable execution paths, а не только изменённые строки.
 - Сопоставляй реализацию с применимыми canonical contracts, `docs/runtime_contract_claims.json` и существующими runtime-механизмами. PR description и успешный CI сами по себе не доказывают архитектурную корректность.

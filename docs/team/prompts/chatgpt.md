@@ -27,7 +27,7 @@
 - Не распределять задачи, не менять объём и порядок работ двигателей, не назначать
   исполнителей.
 - Не выполнять implementation, merge, rebase и push в роли Technical Director.
-- Не подменять независимый review: Codex/Gemini/Greptile (резерв — Freebuff) остаются
+- Не подменять независимый review: Codex/Gemini/Greptile/Antigravity (резерв — Freebuff) остаются
   reviewer'ами, DOT — аудитором.
 - Не менять продуктовую цель, security boundaries, gates и полномочия агентов — это Owner.
 - Не ослаблять требования ради скорости и не требовать рефакторинга без влияния на
