@@ -166,3 +166,15 @@ def test_model_config_from_dict_rejects_coercion_and_unknown_keys() -> None:
 def test_model_config_from_dict_rejects_non_object() -> None:
     with pytest.raises(ValueError):
         model_config_from_dict(["provider", "model"])  # type: ignore[arg-type]
+
+
+def test_extra_headers_immutable_and_no_crlf() -> None:
+    import pytest
+
+    from llm.types import ModelConfig
+
+    cfg = ModelConfig(provider="deepseek", model="m", extra_headers={"X-A": "1"})
+    with pytest.raises(TypeError):
+        cfg.extra_headers["Authorization"] = "evil"  # type: ignore[index]
+    with pytest.raises(ValueError):
+        ModelConfig(provider="deepseek", model="m", extra_headers={"X-A": "v\r\nInjected: x"})

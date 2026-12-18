@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Final, Literal
 
@@ -27,6 +28,25 @@ def is_chatgpt_plan_provider(provider: str) -> bool:
 ContextLimitSource = Literal["verified_capability", "route_configuration"]
 
 
+class FrozenHeaders(dict[str, str]):
+    """Immutable headers that survive deepcopy/asdict."""
+
+    def _blocked(self, *args: object, **kwargs: object) -> None:
+        raise TypeError("extra_headers are immutable")
+
+    __setitem__ = _blocked
+    __delitem__ = _blocked
+    clear = _blocked
+    pop = _blocked  # type: ignore[assignment]
+    popitem = _blocked  # type: ignore[assignment]
+    setdefault = _blocked  # type: ignore[assignment]
+    update = _blocked
+    __ior__ = _blocked  # type: ignore[assignment]
+
+    def __deepcopy__(self, memo: dict[int, object]) -> FrozenHeaders:
+        return self
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     """Конфигурация одного маршрута модели.
@@ -47,7 +67,7 @@ class ModelConfig:
     max_tokens: int | None = None
     base_url: str | None = None
     api_key: str | None = None
-    extra_headers: dict[str, str] = field(default_factory=dict)
+    extra_headers: Mapping[str, str] = field(default_factory=dict)
     system_prompt: str | None = None
     mode: Literal["default", "planner"] = "default"
     thinking_enabled: bool = False
@@ -87,19 +107,29 @@ class ModelConfig:
             value = getattr(self, name)
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{name} must be a string or None")
-        if not isinstance(self.extra_headers, dict) or not all(
+        if not isinstance(self.extra_headers, Mapping) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in self.extra_headers.items()
         ):
             raise ValueError("extra_headers must be dict[str, str]")
+        seen_headers: set[str] = set()
         for header_key, header_value in self.extra_headers.items():
-            if header_key.strip().lower() in ("authorization", "content-type"):
+            normalized = header_key.strip().lower()
+            if (
+                not normalized
+                or normalized in seen_headers
+                or any(c in header_key for c in "\r\n:")
+                or any(c in header_value for c in "\r\n")
+            ):
+                raise ValueError("extra_headers names/values are invalid")
+            seen_headers.add(normalized)
+            if normalized in ("authorization", "content-type"):
                 raise ValueError("extra_headers must not override Authorization/Content-Type")
             try:
                 header_key.encode("utf-8")
                 header_value.encode("utf-8")
             except UnicodeEncodeError as exc:
                 raise ValueError("extra_headers must be utf-8 encodable") from exc
-        object.__setattr__(self, "extra_headers", dict(self.extra_headers))
+        object.__setattr__(self, "extra_headers", FrozenHeaders(self.extra_headers))
         if self.mode not in ("default", "planner"):
             raise ValueError("mode must be default or planner")
         if self.reasoning_effort not in (None, "instant", "low", "medium", "high"):

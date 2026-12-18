@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +10,7 @@ MODEL_CONFIG_PATH = Path("config/model_config.json")
 
 
 def model_config_to_dict(config: ModelConfig) -> dict[str, Any]:
-    data = asdict(config)
+    data = {**config.__dict__, "extra_headers": dict(config.extra_headers)}
     return {k: v for k, v in data.items() if v is not None}
 
 
