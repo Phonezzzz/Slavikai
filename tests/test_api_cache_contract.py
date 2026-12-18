@@ -239,7 +239,10 @@ def test_no_weak_cache_directive_in_server_sources() -> None:
     # directive; the hook would override it on private paths, but
     # the literal itself is the regression DOT flagged on SSE.
     offenders: list[str] = []
-    for path in sorted(Path("server").rglob("*.py")):
+    server_root = Path(__file__).resolve().parents[1] / "server"
+    sources = sorted(server_root.rglob("*.py"))
+    assert sources, server_root
+    for path in sources:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         docstrings = {
             id(node.body[0].value)
