@@ -133,15 +133,51 @@ class GenerationRequestView:
     ``messages`` and ``tools`` are the arguments the loop hands to the brain
     adapter, copied. They are not the provider body: the adapter may add a
     system instruction, serialize schemas and set limits on its own, and none
-    of that is visible here. The hook observes only; a change to these copies
-    cannot reach the adapter. ``tools`` is ``None`` when the iteration sends no
-    list.
+    of that is visible here. An observer hook sees copies and cannot change the
+    request. ``tools`` is ``None`` when the iteration sends no list.
     """
 
     iteration: int
     stream: bool
     messages: tuple[LLMMessage, ...]
     tools: tuple[ToolSpec, ...] | None = None
+
+
+@dataclass(frozen=True)
+class GenerationTransformResult:
+    """Replacement messages for one generation call (K-9 transform seam).
+
+    Only the message history is replaced. The tool list stays the list the
+    loop qualified for this iteration, so a transform cannot add or remove
+    tools. The loop's canonical history is not replaced either: the result
+    applies to this adapter call only.
+    """
+
+    messages: tuple[LLMMessage, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.messages, tuple) or not self.messages:
+            raise ValueError("generation transform messages must be a non-empty tuple")
+        if not all(isinstance(message, LLMMessage) for message in self.messages):
+            raise TypeError("generation transform messages must contain LLMMessage")
+
+
+GenerationTransform = Callable[[GenerationRequestView], GenerationTransformResult | None]
+
+
+def _generation_request_view(
+    *,
+    iteration: int,
+    stream: bool,
+    messages: Sequence[LLMMessage],
+    tools: Sequence[ToolSpec] | None,
+) -> GenerationRequestView:
+    return GenerationRequestView(
+        iteration=iteration,
+        stream=stream,
+        messages=tuple(deepcopy(list(messages))),
+        tools=None if tools is None else tuple(deepcopy(list(tools))),
+    )
 
 
 def _notify_generation_request(
@@ -157,15 +193,49 @@ def _notify_generation_request(
         return
     try:
         callback(
-            GenerationRequestView(
+            _generation_request_view(
                 iteration=iteration,
                 stream=stream,
-                messages=tuple(deepcopy(list(messages))),
-                tools=None if tools is None else tuple(deepcopy(list(tools))),
+                messages=messages,
+                tools=tools,
             )
         )
     except Exception:  # noqa: BLE001 - the hook only observes
         _LOGGER.warning("generation_request_hook_failed", exc_info=True)
+
+
+def _transform_generation_messages(
+    callback: GenerationTransform | None,
+    *,
+    iteration: int,
+    stream: bool,
+    messages: Sequence[LLMMessage],
+    tools: Sequence[ToolSpec] | None,
+) -> list[LLMMessage] | None:
+    """Return the messages for this adapter call, or ``None`` on a transform fault.
+
+    ``None`` from the callback means "no change". A fault or invalid result
+    fails closed: the provider is not called with an untransformed request.
+    """
+    if callback is None:
+        return list(messages)
+    try:
+        result = callback(
+            _generation_request_view(
+                iteration=iteration,
+                stream=stream,
+                messages=messages,
+                tools=tools,
+            )
+        )
+        if result is None:
+            return list(messages)
+        if not isinstance(result, GenerationTransformResult):
+            raise TypeError("generation_transform_result_invalid")
+    except Exception:  # noqa: BLE001 - fail closed before generation
+        _LOGGER.warning("generation_transform_failed", exc_info=True)
+        return None
+    return list(result.messages)
 
 
 def _availability_lost(result: ToolResult) -> bool:
@@ -230,6 +300,7 @@ class AgentToolLoop:
         tool_specs_provider: Callable[[], list[ToolSpec] | ToolListSnapshot] | None = None,
         hidden_tools: Mapping[str, tuple[str, str, bool]] | None = None,
         on_generation_request: Callable[[GenerationRequestView], None] | None = None,
+        transform_generation_request: GenerationTransform | None = None,
     ) -> AgentToolLoopResult:
         """Run the loop.
 
@@ -334,12 +405,28 @@ class AgentToolLoop:
                             error=token_error,
                             model_usage=model_usage,
                         )
+                    transformed_messages = _transform_generation_messages(
+                        transform_generation_request,
+                        iteration=iteration,
+                        stream=False,
+                        messages=history,
+                        tools=tools,
+                    )
+                    if transformed_messages is None:
+                        return AgentToolLoopResult(
+                            model_usage=model_usage,
+                            text=final_text,
+                            messages=history,
+                            tool_calls=executed,
+                            iterations=iteration - 1,
+                            error="generation_transform_failed",
+                        )
                     if on_before_generate is not None:
                         _emit_prompt_budget_sample(
                             on_before_generate,
                             _probe_provider_prompt_budget(
                                 brain=brain,
-                                messages=history,
+                                messages=transformed_messages,
                                 tools=tools,
                                 config=config,
                                 iteration=iteration,
@@ -351,15 +438,17 @@ class AgentToolLoop:
                         on_generation_request,
                         iteration=iteration,
                         stream=False,
-                        messages=history,
+                        messages=transformed_messages,
                         tools=tools,
                     )
                     if model_usage is not None:
                         model_usage = model_usage.start_call()
                     if isinstance(brain, Brain):
-                        result = brain.generate_for_run(history, config, tools, cancellation_token)
+                        result = brain.generate_for_run(
+                            transformed_messages, config, tools, cancellation_token
+                        )
                     else:
-                        result = brain.generate(history, config=config, tools=tools)
+                        result = brain.generate(transformed_messages, config=config, tools=tools)
                     if model_usage is not None and result.usage is not None:
                         model_usage = model_usage.with_reported(result.usage)
             except GenerationCancelled:
@@ -649,6 +738,7 @@ class AgentToolLoop:
         prompt_budget_chars: int | None = None,
         hidden_tools: Mapping[str, tuple[str, str, bool]] | None = None,
         on_generation_request: Callable[[GenerationRequestView], None] | None = None,
+        transform_generation_request: GenerationTransform | None = None,
     ) -> Generator[StreamEvent, None, AgentToolLoopResult]:
         hidden_tools = {**(hidden_tools or {})}
         history = list(messages)
@@ -684,12 +774,32 @@ class AgentToolLoop:
             terminal_done = False
             responses_items: tuple[dict[str, JSONValue], ...] = ()
             stream_tools = tools if tools else None
+            transformed_messages = _transform_generation_messages(
+                transform_generation_request,
+                iteration=iteration,
+                stream=True,
+                messages=history,
+                tools=stream_tools,
+            )
+            if transformed_messages is None:
+                yield Error(
+                    message="Context transform failed before generation.",
+                    code="generation_transform_failed",
+                )
+                yield Done(finish_reason="error")
+                return AgentToolLoopResult(
+                    text=visible_text,
+                    messages=history,
+                    tool_calls=executed,
+                    iterations=iteration - 1,
+                    error="generation_transform_failed",
+                )
             if on_before_generate is not None:
                 _emit_prompt_budget_sample(
                     on_before_generate,
                     _probe_provider_prompt_budget(
                         brain=brain,
-                        messages=history,
+                        messages=transformed_messages,
                         tools=stream_tools,
                         config=config,
                         iteration=iteration,
@@ -701,19 +811,19 @@ class AgentToolLoop:
                 on_generation_request,
                 iteration=iteration,
                 stream=True,
-                messages=history,
+                messages=transformed_messages,
                 tools=stream_tools,
             )
             try:
                 if cancellation_token is None:
                     provider_events = brain.generate_stream_events(
-                        history,
+                        transformed_messages,
                         config=config,
                         tools=stream_tools,
                     )
                 else:
                     provider_events = brain.generate_stream_events(
-                        history,
+                        transformed_messages,
                         config=config,
                         tools=stream_tools,
                         cancellation_token=cancellation_token,

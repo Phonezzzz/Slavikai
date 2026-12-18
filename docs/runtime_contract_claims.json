@@ -1297,6 +1297,20 @@
         "docs/architecture/TASK_RUN_STORAGE_CONTRACT.md"
       ],
       "summary": "E05-T05 partial restart reconciliation (DOT P2 §5.2): durable RunState processes records are the only owner source for process targets after restart. RunProcessRef carries optional handle_id/generation (legacy shape kept); a target is restored only when both match the durable binding. Broker-reported principal/session/run never grants ownership; conflicts and durable bindings without a live handle are terminated; malformed, duplicate or unknown handle fields are typed refusals. Schema v11 adds a separate run_target_settlements table with restore/terminate actions and restored/unconfirmed/terminated_confirmed resolutions, mandatory evidence for termination confirmation, immutable monotone triggers, and an append-only run_target_reconciliations history (backfilled from v10 settlements). A historical restored settlement is kept and readable but does not alone allow resume: claim and resume gates require for every durable ref with a handle binding either a final terminated_confirmed settlement or a latest reconciliation result restored with matching durable identity, plus no current unconfirmed result for the run; refusals are typed resume_targets_unreconciled. Reconciliation never writes or lifts STOP fence records. Remainder: worker/broker readiness wiring (unresolved_target_settlements exists but worker ready is not gated), the real broker process and Interaction wiring, full external-effect settlement, and the full crash->resume-without-duplicates K-7 criterion are not claimed."
+    },
+    {
+      "id": "runtime.execution.generation_transform_seam",
+      "scope": "runtime",
+      "status": "implemented",
+      "owner": "runtime",
+      "version": 1,
+      "source": "core/tool_loop.py",
+      "verified_by": [
+        "tests/test_generation_transform_seam.py",
+        "core/tool_loop.py",
+        "docs/refinement/execution-context-transform-seam.md"
+      ],
+      "summary": "K-9 Execution transform seam: AgentToolLoop.run and run_stream_events accept optional transform_generation_request. Once per real generation iteration, before budget probe, observer and provider call, the callback receives a deep-copied GenerationRequestView of the adapter input. It returns None (no change) or GenerationTransformResult with a non-empty tuple of LLMMessage objects that replaces only messages for that adapter call; tools remain the qualified iteration list and canonical loop history, tool validation, approvals, STOP, pauses, retries and budgets are unchanged. A transform exception or invalid result fails closed before the provider with generation_transform_failed (sync result.error; stream Error code plus Done error). The seam does not implement compaction, preserved set, checkpoint storage, cache control or a budget source, and no production Agent/Auto Run consumer is wired: Intelligence owns the pure pipeline and route budget (K-13/K-7)."
     }
   ]
 }

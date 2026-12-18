@@ -340,6 +340,11 @@ Outcome, disposition и verification-матрица уже в `main`. Измен
 Seam'ы, которые нужны другим двигателям (заказчик формулирует, Execution реализует):
 
 - точка вызова компакции в `core/tool_loop.py` — заказчик Intelligence;
+  transform-seam `transform_generation_request` реализован (K-9): необязательный
+  callback заменяет сообщения одного вызова адаптера, не меняя инструменты и
+  каноническую историю loop; ошибка transform даёт fail-closed
+  `generation_transform_failed`. Intelligence подключает свой pipeline отдельно
+  (`docs/refinement/execution-context-transform-seam.md`);
 - формат RunState/checkpoint для compression — заказчик Intelligence;
 - запрет новых tool calls после STOP — потребитель Interaction.
 
