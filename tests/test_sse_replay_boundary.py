@@ -155,7 +155,25 @@ def test_terminal_stale_cursor_emits_explicit_resync(
     assert written[0]["type"] == "terminal.resync_required"
     assert written[0]["payload"]["reason"] == "last_event_id_stale"
     assert written[0]["payload"]["session_id"] == "session-1"
+    # The signal is not a replay position: no id, so the client cursor
+    # is not advanced to a value the manager buffer never contained.
+    assert "id" not in written[0]
     assert [event.get("id") for event in written[1:]] == ["ev-live"]
+
+
+def test_terminal_stale_reconnect_without_output_resyncs_idempotently(
+    monkeypatch: pytest.MonkeyPatch, fake_stream: type[_FakeStreamResponse]
+) -> None:
+    # A reconnect that still presents the stale cursor (no new output
+    # arrived, so no real buffer id was issued) gets the same explicit
+    # signal again -- never a fabricated cursor, never a silent gap.
+    for _ in range(2):
+        manager = _FakeTerminalManager(replay=[], stale=True, live=[])
+        request = _terminal_request(monkeypatch, manager, last_event_id="gone")
+        asyncio.run(terminal_handler.handle_ui_terminal_stream(request))
+        written = _written_events(fake_stream.instances[-1])
+        assert [event["type"] for event in written] == ["terminal.resync_required"]
+        assert "id" not in written[0]
 
 
 def test_terminal_prepare_disconnect_unsubscribes(

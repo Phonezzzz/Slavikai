@@ -380,7 +380,11 @@ terminal stream): подписка предшествует replay-срезу, �
 subscribe→replay доставляется ровно один раз (replayed id подавляется на live
 стороне; terminal раньше дублировал output), stale `Last-Event-ID` даёт явный
 `resync_required` (`session.`/`terminal.`, reason `last_event_id_stale`), а не
-молчаливый gap (terminal раньше флаг stale игнорировал), disconnect на
+молчаливый gap (terminal раньше флаг stale игнорировал); terminal-сигнал без
+`id` — не позиция replay (менеджер знает только id буфера, выдуманный курсор
+зациклил бы resync на reconnect, DOT P2 по #493): контракт клиента — закрыть
+стрим, перечитать snapshot и переоткрыть без курсора, повторный stale-reconnect
+без нового output получает тот же явный сигнал, disconnect на
 prepare/replay отписывает подписчика на обеих поверхностях (раньше очередь
 утекала), wire `id:` пишется только для cursor-safe id (CR/LF в id не инжектит
 SSE-поля; событие уходит без id-строки, курсор клиента на нём не двигается),

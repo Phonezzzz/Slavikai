@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
 from typing import cast
 
 from aiohttp import web
@@ -360,10 +359,14 @@ async def handle_ui_terminal_stream(request: web.Request) -> web.StreamResponse:
         if stale_last_event_id and last_event_id is not None:
             # The cursor fell out of the bounded event buffer: output
             # between the cursor and now is not replayable. Say so
-            # explicitly (the client refetches the snapshot) instead
-            # of silently continuing from live events.
+            # explicitly instead of silently continuing from live
+            # events. The signal carries no id: it is not a replay
+            # position (the manager only knows buffer ids, so a
+            # fabricated cursor would resync-loop on reconnect). The
+            # client contract is to close the stream, refetch the
+            # snapshot, and reopen cursorless; live events after the
+            # signal carry real buffer ids again.
             resync_event: dict[str, JSONValue] = {
-                "id": uuid.uuid4().hex,
                 "type": "terminal.resync_required",
                 "payload": {
                     "session_id": session_id,
