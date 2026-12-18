@@ -380,6 +380,7 @@ def test_broker_cul_unconfirmed_kill_keeps_child_registered(
     failing_thread: type[_FailingThread], tmp_path: Path
 ) -> None:
     server, killed = _bare_cul_broker(tmp_path)
+
     def unconfirmed_kill(child: Any) -> bool:
         killed.append(child.handle_id)
         return False
