@@ -178,6 +178,7 @@ class Agent(AgentRoutingMixin, AgentToolsMixin, AgentMemoryMixin):
             goal=goal,
             audit_log=audit_log,
             available_tools=self.tool_registry.list_tool_specs(),
+            tracer=getattr(self, "tracer", None),
         )
 
     def __init__(

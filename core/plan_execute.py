@@ -78,7 +78,7 @@ from core.tool_loop import (
     ToolLoopExecutionError,
 )
 from llm.brain_base import Brain
-from llm.context_wiring import build_production_context, effective_route_config
+from llm.context_wiring import build_production_context, effective_route_config, log_context_summary
 from llm.types import ModelConfig
 from shared.models import JSONValue, LLMMessage
 from tools.tool_registry import ToolRegistry
@@ -530,17 +530,20 @@ def _run_step_loop(
         result_factory=GenerationTransformResult,
     )
     with workspace_root_context(agent.runtime_workspace_root):
-        return AgentToolLoop(**step_budget.loop_kwargs()).run(
-            brain=agent._get_main_brain(),
-            gateway=gateway,
-            messages=step_messages,
-            tools=specs,
-            config=agent.main_config,
-            continuation=continuation,
-            on_generation_request=context.observe,
-            transform_generation_request=context.transform,
-            cancellation_token=cancellation_token,
-        )
+        try:
+            return AgentToolLoop(**step_budget.loop_kwargs()).run(
+                brain=agent._get_main_brain(),
+                gateway=gateway,
+                messages=step_messages,
+                tools=specs,
+                config=agent.main_config,
+                continuation=continuation,
+                on_generation_request=context.observe,
+                transform_generation_request=context.transform,
+                cancellation_token=cancellation_token,
+            )
+        finally:
+            log_context_summary(getattr(agent, "tracer", None), context, "plan_step")
 
 
 _MAX_STEP_OUTPUT_VALUE_CHARS = 2000

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from core.tool_loop import GenerationRequestView, GenerationTransformResult
 from llm.brain_base import Brain
 from llm.context_transform import ContextTransformError
-from llm.context_wiring import build_production_context
+from llm.context_wiring import build_production_context, log_context_summary
 from llm.types import ModelConfig, ToolSpec
 from shared.models import JSONValue, LLMMessage
 
@@ -28,6 +28,7 @@ def compile_structured_plan_steps(
     goal: str,
     audit_log: list[dict[str, JSONValue]],
     available_tools: list[ToolSpec],
+    tracer: object = None,
 ) -> list[dict[str, JSONValue]]:
     capability = brain.native_tool_capability()
     if not capability.allowed:
@@ -113,6 +114,7 @@ def compile_structured_plan_steps(
     try:
         transformed = context.transform(view)
     except ContextTransformError as exc:
+        log_context_summary(tracer, context, "plan_compiler")
         raise PlanCompilationError(
             code="generation_transform_failed",
             message=f"Plan context transform failed: {exc}",
@@ -126,11 +128,14 @@ def compile_structured_plan_steps(
         )
     except Exception:  # noqa: BLE001 - observer fault never blocks generation
         pass
-    result = brain.generate(
-        effective,
-        config=config,
-        tools=[submit_plan],
-    )
+    try:
+        result = brain.generate(
+            effective,
+            config=config,
+            tools=[submit_plan],
+        )
+    finally:
+        log_context_summary(tracer, context, "plan_compiler")
     if len(result.tool_calls) != 1 or result.tool_calls[0].name != "submit_plan":
         raise PlanCompilationError(
             code="structured_plan_required",

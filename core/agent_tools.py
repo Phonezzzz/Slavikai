@@ -69,7 +69,7 @@ from llm.brain_factory import create_brain
 from llm.cancellation import cancellation_requested
 from llm.capabilities import NativeToolQualification
 from llm.chatgpt_plan import ChatGPTPlanError
-from llm.context_wiring import build_production_context, effective_route_config
+from llm.context_wiring import build_production_context, effective_route_config, log_context_summary
 from llm.local_http_brain import LocalHttpBrain
 from llm.types import ModelConfig, ToolSpec, WebSearchEvidence
 from shared.memory_companion_models import (
@@ -900,20 +900,23 @@ class AgentToolsMixin:
                 # attribute another context to this checkpoint.
                 memory_refs=(),
             )
-            result = AgentToolLoop(max_iterations=pending.continuation.max_iterations).run(
-                brain=pending.brain,
-                gateway=self._build_tool_gateway(safe_mode_override=None),
-                messages=[],
-                on_generation_request=context.observe,
-                transform_generation_request=context.transform,
-                # The loop generates with the list it is given and uses the
-                # restored continuation only as the batch allowlist (E04-T04).
-                # It is the Chat catalog, not the run catalog: the same
-                # chat_exposed/read-only filter the live Chat loop publishes.
-                tools=self._chat_read_tool_specs(),
-                continuation=pending.continuation,
-                cancellation_token=cancellation_token,
-            )
+            try:
+                result = AgentToolLoop(max_iterations=pending.continuation.max_iterations).run(
+                    brain=pending.brain,
+                    gateway=self._build_tool_gateway(safe_mode_override=None),
+                    messages=[],
+                    on_generation_request=context.observe,
+                    transform_generation_request=context.transform,
+                    # The loop generates with the list it is given and uses the
+                    # restored continuation only as the batch allowlist (E04-T04).
+                    # It is the Chat catalog, not the run catalog: the same
+                    # chat_exposed/read-only filter the live Chat loop publishes.
+                    tools=self._chat_read_tool_specs(),
+                    continuation=pending.continuation,
+                    cancellation_token=cancellation_token,
+                )
+            finally:
+                log_context_summary(self.tracer, context, "approval_resume")
         except AutoContinuationUnavailable as exc:
             self._pending_chat_approval = pending
             (

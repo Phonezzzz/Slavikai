@@ -31,7 +31,7 @@ from core.tool_loop import (
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from llm.cancellation import GenerationCancelled, cancellation_requested
 from llm.context_transform import ContextTransformError
-from llm.context_wiring import ProductionContext, build_production_context
+from llm.context_wiring import ProductionContext, build_production_context, log_context_summary
 from llm.prompt_budget import PromptBudgetSample, probe_request_chars
 from llm.retry import visible_provider_error
 from llm.stream_model import Done, Error, StreamEvent, TextDelta, Usage
@@ -1027,14 +1027,7 @@ class AgentRoutingMixin:
     def _log_context_summary(
         self, context: ProductionContext[GenerationTransformResult], route: str
     ) -> None:
-        try:
-            self.tracer.log(
-                "context_transform",
-                f"route={route}",
-                {"route": route, **context.summary_dict()},
-            )
-        except Exception:  # noqa: BLE001 - diagnostics never break a run
-            pass
+        log_context_summary(self.tracer, context, route)
 
     def _apply_direct_context(
         self, messages: list[LLMMessage], *, stream: bool

@@ -388,6 +388,15 @@ compiler больше не блокирует генерацию; provenance ref
 точного маркера строки слота, а не substring stable_key. Durable
 checkpoint/resume (K-7) по-прежнему не заявляется.
 
+Slice 87 (2026-12-19) закрыл остаток наблюдаемости AC-12: content-free
+summary transform пишется во всех production-точках (Agent tracer,
+Auto state, Desktop, approval resume, plan step, plan compiler) через
+общий `log_context_summary`; fault tracer не блокирует генерацию.
+AC-01–AC-14 подтверждены тестами Slice 84–87; AC-15 остаётся за
+Owner: операторская конфигурация маршрута без `input_budget_chars`
+остаётся observe-only, production activation не заявляется до задания
+бюджета с источником на реальном маршруте.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;
@@ -426,6 +435,8 @@ checkpoint/resume (K-7) по-прежнему не заявляется.
   сверяет замер с телом mock POST, но это не один объект, измеренный в точке отправки.
   Покрытие Auto Run и замер того же объекта, который реально отправлен, — отдельный evidence
   для бюджетного контракта K-13, в этом срезе не закрываются.
+  (Superseded Slice 85: Auto Run подключён к тому же transform/observer;
+  transport-тест подтверждает отправляемое тело на known-budget маршруте.)
 
 **Приёмка.** Один настоящий Ask, один длинный tool loop и restart после сжатия сохраняют
 обязательные факты; сжатие не теряет approvals и открытые postconditions; prompt укладывается в

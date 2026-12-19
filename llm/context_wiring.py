@@ -218,6 +218,23 @@ class ProductionContext[TransformResultT]:
         }
 
 
+def log_context_summary(tracer: object, context: ProductionContext[object], route: str) -> None:
+    """Persist the content-free transform summary; never break a run.
+
+    Every production composition root (Agent, Auto, Desktop, resume,
+    plan step/compiler) records the same bounded diagnostics so the
+    K-9/K-13 outcome is observable after the run, not only in Agent
+    chat and Auto state.
+    """
+    try:
+        log = getattr(tracer, "log", None)
+        if log is None:
+            return
+        log("context_transform", f"route={route}", {"route": route, **context.summary_dict()})
+    except Exception:  # noqa: BLE001 - diagnostics never break a run
+        pass
+
+
 def build_production_context(
     *,
     config: ModelConfig | None,

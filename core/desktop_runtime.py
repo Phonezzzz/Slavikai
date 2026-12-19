@@ -49,7 +49,7 @@ from core.user_auth import (
 )
 from llm.brain_base import Brain
 from llm.cancellation import cancellation_requested
-from llm.context_wiring import build_production_context, effective_route_config
+from llm.context_wiring import build_production_context, effective_route_config, log_context_summary
 from llm.types import ModelConfig, ToolSpec
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -658,6 +658,7 @@ class DesktopRuntime:
             self._cleanup_unverified_launches(gateway)
             raise
         finally:
+            log_context_summary(getattr(self.parent, "tracer", None), context, "desktop")
             if self._paused is None:
                 self._close_resources()
                 self.parent.desktop_execution_control.clear()

@@ -726,3 +726,68 @@ def test_slot_contains_atom_line_anchored() -> None:
     capsule = "Каноническая память:\n- [fact] fact:gamma: text"
     assert contains(capsule, "fact:gamma")
     assert not contains("", "fact:gamma")
+
+
+# --- Slice 87: summary persisted on every production path ---
+
+
+def test_log_context_summary_records_and_tolerates_faults() -> None:
+    from llm.context_wiring import log_context_summary
+
+    messages = _long_history(pairs=2, size=100)
+    context = _context(KNOWN, messages)
+    context.transform(_view(messages))
+    records: list[tuple[str, str, dict]] = []
+
+    class Tracer:
+        def log(self, name, detail, meta):  # noqa: ANN001
+            records.append((name, detail, meta))
+
+    log_context_summary(Tracer(), context, "desktop")
+    assert records[0][0] == "context_transform"
+    assert records[0][2]["route"] == "desktop"
+    assert records[0][2]["k9_active"] is True
+    assert "content" not in records[0][2]
+
+    class Broken:
+        def log(self, *args):  # noqa: ANN002
+            raise RuntimeError("tracer down")
+
+    log_context_summary(Broken(), context, "desktop")  # must not raise
+    log_context_summary(None, context, "desktop")  # must not raise
+
+
+def test_plan_compiler_logs_context_summary() -> None:
+    from core.plan_compiler import PlanCompilationError, compile_structured_plan_steps
+
+    class PlanBrain(Brain):
+        supports_native_tools = True
+
+        def generate(self, messages, config=None, tools=None):  # noqa: ANN001
+            del messages, config, tools
+            return LLMResult(text="x", tool_calls=[])
+
+    records: list[dict] = []
+
+    class Tracer:
+        def log(self, name, detail, meta):  # noqa: ANN001
+            records.append(meta)
+
+    tools = [ToolSpec(name="echo", description="echo", parameters_schema={"type": "object"})]
+    tiny = ModelConfig(
+        provider="deepseek",
+        model="deepseek-v4-flash",
+        input_budget_chars=300,
+        context_limit_source="route_configuration",
+    )
+    with pytest.raises(PlanCompilationError):
+        compile_structured_plan_steps(
+            brain=PlanBrain(),
+            config=tiny,
+            goal="g" * 5000,
+            audit_log=[],
+            available_tools=tools,
+            tracer=Tracer(),
+        )
+    assert records and records[0]["route"] == "plan_compiler"
+    assert records[0]["transform_failed"] >= 1
