@@ -8,7 +8,12 @@ from yarl import URL
 
 from llm.chatgpt_plan import ChatGPTPlan, ChatGPTPlanError
 from server.http.common.auth import _request_identity
-from server.http.common.json_body import StrictJsonError, read_json_object
+from server.http.common.json_body import (
+    StrictJsonError,
+    has_json_content_type,
+    note_unsupported_media_type,
+    read_json_object,
+)
 from server.http.common.responses import error_response, json_response
 from shared.models import JSONValue
 
@@ -114,9 +119,11 @@ async def _action_payload(request: web.Request) -> dict[str, JSONValue] | web.Re
     origin_error = check_chatgpt_plan_origin(request)
     if origin_error is not None:
         return origin_error
+    if not has_json_content_type(request):
+        note_unsupported_media_type(request)
+        return _invalid_payload()
     try:
-        if request.content_type == "application/json":
-            return await read_json_object(request)
+        return await read_json_object(request)
     except (StrictJsonError, LookupError):
         pass
     return _invalid_payload()

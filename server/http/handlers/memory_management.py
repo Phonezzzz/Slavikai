@@ -10,7 +10,12 @@ from config.http_server_config import HttpAuthConfig
 from memory.management import MemoryManagement
 from server import http_api as api
 from server.http.common.auth import _owner_principal_id, _request_principal_id
-from server.http.common.json_body import StrictJsonError, read_json_object
+from server.http.common.json_body import (
+    StrictJsonError,
+    has_json_content_type,
+    note_unsupported_media_type,
+    read_json_object,
+)
 from server.http.common.query_params import parse_int_query_param, single_query_value
 from server.http.common.responses import error_response, json_response
 from server.principal_storage import principal_storage_paths
@@ -52,7 +57,8 @@ async def _handle(
     if action != "list":
         if request.headers.get("Sec-Fetch-Site") == "cross-site":
             return _error("memory_cross_site_forbidden", 403)
-        if request.content_type != "application/json":
+        if not has_json_content_type(request):
+            note_unsupported_media_type(request)
             return _error("memory_json_required", 415)
         try:
             payload = await read_json_object(request)

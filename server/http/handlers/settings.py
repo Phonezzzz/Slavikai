@@ -24,8 +24,11 @@ from server.http.common.auth import (
     _resolve_ui_session_id_for_principal,
 )
 from server.http.common.json_body import (
+    UNSUPPORTED_MEDIA_TYPE_CODE,
     StrictJsonError,
+    has_multipart_content_type,
     json_object_or_error,
+    note_unsupported_media_type,
     read_json_object,
 )
 from server.http.common.json_numbers import is_json_int
@@ -1137,6 +1140,14 @@ async def handle_ui_stt_transcribe(request: web.Request) -> web.Response:
     owner_error = _require_owner(request)
     if owner_error is not None:
         return owner_error
+    if not has_multipart_content_type(request):
+        note_unsupported_media_type(request)
+        return error_response(
+            status=415,
+            message="Ожидался multipart/form-data с полем audio.",
+            error_type="invalid_request_error",
+            code=UNSUPPORTED_MEDIA_TYPE_CODE,
+        )
     api_key = api._resolve_provider_api_key(
         "openai", access=_key_access_for_request(request), purpose="stt"
     )

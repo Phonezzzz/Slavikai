@@ -1428,6 +1428,48 @@ HTTP-парсера до маршрутизации — тот же reverse-prox
 `deployment.health_readiness` v38 остаётся partial: судьба shim (TD)
 и внешний остаток полного восстановления.
 
+**Двадцать восьмой срез.** Content-Type контракт тел запросов классом.
+Строгий JSON-парсер — одна точка, через которую проходят все
+JSON-читатели `/ui/api/`, `/v1/` и `/slavik/`, — Content-Type вообще не
+смотрел: валидный JSON-объект принимался под `text/plain`,
+`application/x-www-form-urlencoded` (дефолт `curl -d`) и без заголовка,
+хотя два handler-а (memory delete, ChatGPT-plan actions) уже требовали
+`application/json` — и то через `request.content_type`, который
+пропускает любой `charset` при UTF-8-only парсере, берёт первый из
+дублей заголовка и первый из дублей параметра. Неизвестные заголовки
+закрытым реестром не закрываются: браузер, Cloudflare и proxy шлют
+произвольный набор, такой реестр сломал бы легитимных клиентов и
+требовал бы отдельного решения. Теперь та же одна точка
+(`server/http/common/json_body.py`) принимает присутствующее JSON-тело
+только при ровно одном `Content-Type: application/json`, где из
+параметров допустим только `charset=utf-8`: vendor `+json`, другой
+charset, дубль заголовка/параметра, form/text-тип или отсутствие
+заголовка — typed 415 `unsupported_media_type` до парсинга и любого
+side effect, метрика `unsupported_media_type_denials_total` только по
+классу поверхности, объявленный тип клиенту не эхоится. Отсутствующее/
+пустое тело у `allow_empty` handler-ов по-прежнему не требует
+заголовка (UI шлёт bodyless POST именно так), но присутствующее
+значение (`null`, объект) под чужим типом отказывается и там.
+Memory/ChatGPT-plan pre-check-и судят тем же предикатом и сохраняют
+свои коды отказа; прямые вызывающие `read_json_object` сохраняют
+доменный отказ на то же отклонение, как уже было для невалидного JSON.
+Единственная multipart-поверхность (STT) на не-multipart объявленный
+тип отвечает тем же typed 415 вместо generic 400 (после owner-гейта,
+до проверки ключа провайдера; отсутствующий boundary остаётся
+malformed multipart 400). AST guard: все чтения тел и суждения о
+Content-Type — только в `json_body`, кроме единственного
+`request.multipart()` STT, пустой скан — fail. Аудит UI на main и в
+ветке #503 (только чтение): все JSON-тела шлются с
+`application/json`. Честный остаток: тело на маршрутах, которые его
+никогда не читают, по-прежнему игнорируется; `Content-Encoding`
+обрабатывает транспорт aiohttp (gzip прозрачно распаковывается до
+парсера) и этим контрактом не закрыт; внешние markdown-картинки
+(`img-src http: https:`), `style-src 'unsafe-inline'`,
+`'wasm-unsafe-eval'` для shiki; COEP `credentialless` — отдельное
+решение, HSTS за TLS-прокси. Claim `deployment.health_readiness` v39
+остаётся partial: судьба shim (TD) и внешний остаток полного
+восстановления.
+
 
 ### Поддержание E02
 

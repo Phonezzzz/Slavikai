@@ -7,6 +7,7 @@ from typing import Literal, cast, overload
 from aiohttp import web
 
 from server.http.common.responses import error_response
+from server.metrics import increment_metric
 from shared.models import JSONValue
 
 MAX_JSON_DEPTH = 100
@@ -81,6 +82,88 @@ def _check_surrogates(value: JSONValue) -> None:
                 stack.append(child)
         elif isinstance(current, list):
             stack.extend(current)
+
+
+UNSUPPORTED_MEDIA_TYPE_CODE = "unsupported_media_type"
+
+
+def _single_content_type(
+    request: web.Request,
+) -> tuple[str, list[tuple[str, str]]] | None:
+    """The one declared media type and its parameters, or ``None``.
+
+    ``request.content_type`` is not the contract: aiohttp defaults a
+    missing header to ``application/octet-stream``, picks the first
+    of duplicate headers, and exposes the first ``charset`` of a
+    duplicated parameter -- each of those silently reinterprets what
+    the client declared.  Exactly one header, a media type, and
+    well-formed ``name=value`` parameters are required here; what a
+    parameter may say is the caller's contract.
+    """
+    values = request.headers.getall("Content-Type", [])
+    if len(values) != 1:
+        return None
+    segments = values[0].split(";")
+    media_type = segments[0].strip().lower()
+    if "/" not in media_type:
+        return None
+    parameters: list[tuple[str, str]] = []
+    for segment in segments[1:]:
+        name, separator, value = segment.partition("=")
+        name = name.strip().lower()
+        value = value.strip()
+        if not separator or not name or not value:
+            return None
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+            if '"' in value or "\\" in value:
+                return None
+        parameters.append((name, value))
+    return media_type, parameters
+
+
+def has_json_content_type(request: web.Request) -> bool:
+    """Whether the request declares exactly the JSON media type.
+
+    The body parser is UTF-8-only, so the one parameter that may ride
+    along is ``charset=utf-8``; any other parameter, a second
+    ``charset``, or a ``+json`` vendor type is a different declared
+    contract than the one this API reads and refuses closed, the
+    same way an unknown query parameter does.
+    """
+    parsed = _single_content_type(request)
+    if parsed is None:
+        return False
+    media_type, parameters = parsed
+    if media_type != "application/json":
+        return False
+    return (
+        all(name == "charset" and value.lower() in {"utf-8", "utf8"} for name, value in parameters)
+        and len(parameters) <= 1
+    )
+
+
+def has_multipart_content_type(request: web.Request) -> bool:
+    """Whether the request declares the multipart form media type.
+
+    Only the declared type is judged here; a missing or malformed
+    ``boundary`` is a malformed multipart body, which the multipart
+    parser already refuses as such.
+    """
+    parsed = _single_content_type(request)
+    return parsed is not None and parsed[0] == "multipart/form-data"
+
+
+def note_unsupported_media_type(request: web.Request) -> None:
+    """Count one Content-Type refusal by surface class only."""
+    path = request.path
+    if path.startswith("/ui/api/"):
+        surface = "ui_api"
+    elif path.startswith(("/v1/", "/slavik/")):
+        surface = "automation"
+    else:
+        surface = "other"
+    increment_metric("unsupported_media_type_denials_total", surface=surface)
 
 
 @overload
@@ -182,11 +265,23 @@ async def read_json_object(
 ) -> dict[str, JSONValue] | None:
     """Read and strictly parse the request body as one JSON object.
 
-    ``web.HTTPException`` from the transport (for example the
-    client-max-size 413) propagates unchanged instead of being
-    masked as a JSON syntax error.
+    A present body must declare ``application/json`` (see
+    ``has_json_content_type``): a JSON object under ``text/plain``,
+    a form type or no header at all is refused with
+    ``StrictJsonError("unsupported_media_type")`` before parsing, so
+    no handler can accept a body whose declared type it never read.
+    The one exemption is an absent/empty body on an ``allow_empty``
+    handler -- the UI sends bodyless POSTs with no header, and there
+    is no body to misdeclare.  ``web.HTTPException`` from the
+    transport (for example the client-max-size 413) propagates
+    unchanged instead of being masked as a JSON syntax error.
     """
     raw = await request.read()
+    if allow_empty and not raw.strip():
+        return None
+    if not has_json_content_type(request):
+        note_unsupported_media_type(request)
+        raise StrictJsonError(UNSUPPORTED_MEDIA_TYPE_CODE)
     return parse_strict_json_object(raw, allow_empty=allow_empty, allow_null=allow_null)
 
 
@@ -204,6 +299,13 @@ async def json_object_or_error(
     try:
         payload = await read_json_object(request, allow_empty=allow_empty, allow_null=allow_null)
     except StrictJsonError as exc:
+        if exc.reason == UNSUPPORTED_MEDIA_TYPE_CODE:
+            return None, error_response(
+                status=415,
+                message="Ожидался Content-Type: application/json.",
+                error_type="invalid_request_error",
+                code=UNSUPPORTED_MEDIA_TYPE_CODE,
+            )
         message = (
             "JSON должен быть объектом." if exc.reason == "not_object" else "Некорректный JSON."
         )

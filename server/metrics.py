@@ -77,6 +77,12 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
         "surface": frozenset({"ui_api", "automation", "health"}),
         "reason": frozenset({"not_found", "method_not_allowed"}),
     },
+    # E08 Content-Type contract: refused request bodies whose declared
+    # media type is not the one the endpoint reads, by surface class
+    # only -- never the declared type, route or principal.
+    "unsupported_media_type_denials_total": {
+        "surface": frozenset({"ui_api", "automation", "other"}),
+    },
 }
 
 
