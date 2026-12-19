@@ -6,11 +6,7 @@ from aiohttp import web
 
 from memory.categorized_memory_store import ListPage
 from memory.triage import TriagePlan, TriageSuggestion, triage_apply, triage_preview, triage_undo
-from server.http.common.json_body import (
-    StrictJsonError,
-    json_object_or_error,
-    read_json_object,
-)
+from server.http.common.json_body import json_object_or_error
 from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from server.http_api import (
@@ -283,12 +279,12 @@ async def handle_ui_memory_triage_preview(request: web.Request) -> web.Response:
             error_type="not_supported",
             code="memory_triage_not_supported",
         )
-    # Read-only preview: any unreadable body keeps the legacy
-    # default limit/plan instead of failing the preview.
-    try:
-        payload = await read_json_object(request)
-    except StrictJsonError:
-        payload = {}
+    # Absent/empty/null body keeps the legacy default limit/plan;
+    # a present unreadable body is a typed refusal.
+    payload, payload_error = await json_object_or_error(request, allow_empty=True, allow_null=True)
+    if payload_error is not None:
+        return payload_error
+    assert payload is not None
     limit_raw = payload.get("limit", 50)
     limit = 50
     if isinstance(limit_raw, int) and limit_raw > 0:

@@ -1082,7 +1082,10 @@ Error codes handlers сохранены (`invalid_json`,
 (статичное сообщение, как в двенадцатом срезе). Два зафиксированных
 изменения формы отказа: malformed/non-object тело workspace git —
 typed 400 `invalid_json` вместо необработанного 500 / downstream
-normalize-ошибки; не-UTF8 тело отмены — 400 вместо 500; транспортный
+normalize-ошибки; не-UTF8 тело отмены — 400 вместо 500; present-but-
+unreadable тело terminal create и memory triage preview — 400
+`invalid_json` вместо молчаливых defaults (пустое/`null` по-прежнему
+defaults; Antigravity P2 по #513); транспортный
 413 больше не маскируется под defaults/400 и в толерантных handlers
 (terminal create, memory triage, settings provider probe/create). Guard-тест
 расширен со списка файлов на весь `server/` (AST: `request.json()` и

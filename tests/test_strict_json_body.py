@@ -202,8 +202,10 @@ async def _real_route_checks() -> None:
 def test_no_request_body_json_parsing_anywhere_in_server() -> None:
     # Whole class, not a handler list: request.json()/request.text()
     # are the two lenient request-body reads (duplicate keys
-    # last-wins, NaN/Infinity accepted, lone surrogates pass). Every
-    # handler goes through server/http/common/json_body.py instead.
+    # last-wins, NaN/Infinity accepted, lone surrogates pass), and a
+    # bare request.read() outside json_body.py would bypass the
+    # strict parser just as surely. Every handler goes through
+    # server/http/common/json_body.py instead.
     server_root = ROOT / "server"
     sources = sorted(server_root.rglob("*.py"))
     assert sources, "server/ scan must not be empty"
@@ -214,7 +216,8 @@ def test_no_request_body_json_parsing_anywhere_in_server() -> None:
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
-                and node.func.attr in {"json", "text"}
+                and node.func.attr in {"json", "text", "read"}
+                and source != server_root / "http" / "common" / "json_body.py"
                 and isinstance(node.func.value, ast.Name)
                 and node.func.value.id == "request"
             ):
