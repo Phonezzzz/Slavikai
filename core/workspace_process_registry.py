@@ -658,7 +658,6 @@ class WorkspaceProcessRegistry:
     def _prune_locked(self, conn: sqlite3.Connection) -> None:
         now = _now(self._clock)
         now_ts = now.timestamp()
-        conn.execute("DELETE FROM process_spawn_attempts WHERE lease_expires_at <= ?", (now_ts,))
         cutoff = now_ts - float(self.limits.retention_s)
         rows = conn.execute("SELECT * FROM processes ORDER BY created_at, process_id").fetchall()
         records = [self._row_to_record(row) for row in rows]
@@ -719,12 +718,18 @@ class WorkspaceProcessRegistry:
         if not self.backend.is_available():
             raise ProcessBackendUnavailable("process backend is unavailable")
 
-    def _attempt_is_active(self, conn: sqlite3.Connection, process_id: str, now_ts: float) -> bool:
+    def _attempt_expires_at(self, conn: sqlite3.Connection, process_id: str) -> float | None:
         row = conn.execute(
             "SELECT lease_expires_at FROM process_spawn_attempts WHERE process_id = ?",
             (process_id,),
         ).fetchone()
-        return row is not None and float(row["lease_expires_at"]) > now_ts
+        if row is None:
+            return None
+        return float(row["lease_expires_at"])
+
+    def _attempt_is_active(self, conn: sqlite3.Connection, process_id: str, now_ts: float) -> bool:
+        expires_at = self._attempt_expires_at(conn, process_id)
+        return expires_at is not None and expires_at > now_ts
 
     def _renew_spawn_attempt(
         self, process_id: str, owner_token: str, stop_event: threading.Event
@@ -982,8 +987,24 @@ class WorkspaceProcessRegistry:
                 current = self._row_to_record(row)
                 if current != record:
                     return current
-                if self._attempt_is_active(conn, record.process_id, now_obj.timestamp()):
+                expires_at = self._attempt_expires_at(conn, record.process_id)
+                if expires_at is not None and expires_at > now_obj.timestamp():
                     return current
+                if expires_at is not None:
+                    # Lease expiry is not proof that spawn stopped.  Hold the
+                    # slot in unknown until backend proof (or identity return).
+                    updated = replace(
+                        record,
+                        state="unknown",
+                        ended_at=now,
+                        reason_code="process_spawn_attempt_expired",
+                    )
+                    self._save(conn, updated)
+                    conn.execute(
+                        "DELETE FROM process_spawn_attempts WHERE process_id = ?",
+                        (record.process_id,),
+                    )
+                    return updated
                 updated = replace(
                     record,
                     state="lost",
@@ -991,10 +1012,6 @@ class WorkspaceProcessRegistry:
                     reason_code="process_identity_unproven",
                 )
                 self._save(conn, updated)
-                conn.execute(
-                    "DELETE FROM process_spawn_attempts WHERE process_id = ?",
-                    (record.process_id,),
-                )
                 return updated
 
     def _write_if_unchanged(self, expected: ProcessRecord, updated: ProcessRecord) -> ProcessRecord:
@@ -1066,6 +1083,11 @@ class WorkspaceProcessRegistry:
         """Resolve unknown only from backend proof; never promote to running."""
 
         if record.backend != self.backend.name:
+            return record
+        if record.identity is None and record.reason_code == "process_spawn_attempt_expired":
+            # The expired attempt lost its lease without returning identity.
+            # A probe keyed only by process_id cannot prove that a still-live
+            # spawn stopped; keep unknown and the quota slot fail-closed.
             return record
         if not self.backend.is_available():
             raise ProcessBackendUnavailable(
@@ -1378,15 +1400,26 @@ class WorkspaceProcessRegistry:
                 if record.state in _TERMINAL_STATES:
                     return record
                 if record.state == "starting":
-                    if self._attempt_is_active(
-                        conn, record.process_id, _now(self._clock).timestamp()
-                    ):
+                    now_ts = _now(self._clock).timestamp()
+                    expires_at = self._attempt_expires_at(conn, record.process_id)
+                    if expires_at is not None and expires_at > now_ts:
                         refusal = "process launch is still in progress"
-                    else:
+                    elif expires_at is not None:
                         conn.execute(
                             "DELETE FROM process_spawn_attempts WHERE process_id = ?",
                             (record.process_id,),
                         )
+                        self._save(
+                            conn,
+                            replace(
+                                record,
+                                state="unknown",
+                                ended_at=_now(self._clock).isoformat(),
+                                reason_code="process_spawn_attempt_expired",
+                            ),
+                        )
+                        refusal = "process spawn attempt lease expired; identity is unknown"
+                    else:
                         self._save(
                             conn,
                             replace(
