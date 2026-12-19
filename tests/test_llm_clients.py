@@ -520,6 +520,32 @@ def test_xai_web_search_accepts_server_side_usage_evidence(monkeypatch) -> None:
     assert result.web_search_evidence.tool_call_seen is True
 
 
+def test_xai_web_search_substring_names_are_not_evidence(monkeypatch) -> None:
+    # A name merely containing the substring (not_web_search,
+    # web_search_disabled) is not evidence the search executed.
+    def fake_post(url, json, headers, timeout, allow_redirects):
+        del url, json, headers, timeout
+        return _mock_response(
+            {
+                "output": [
+                    {"type": "not_web_search_call", "name": "web_search_disabled"},
+                    {"type": "message", "content": [{"type": "output_text", "text": "answer"}]},
+                ],
+                "server_side_tool_usage": {"not_web_search_calls": 3},
+            }
+        )
+
+    monkeypatch.setattr("llm.xai_brain.requests.post", fake_post)
+    config = ModelConfig(provider="xai", model="xai-model", web_search_enabled=True)
+    brain = XAiBrain(api_key="test-key", default_config=config)
+
+    result = brain.generate([LLMMessage(role="user", content="latest")])
+
+    assert result.web_search_evidence is not None
+    assert result.web_search_evidence.executed is False
+    assert result.web_search_evidence.tool_call_seen is False
+
+
 def test_xai_web_search_without_evidence_marks_not_executed(monkeypatch) -> None:
     def fake_post(url, json, headers, timeout, allow_redirects):
         del url, json, headers, timeout

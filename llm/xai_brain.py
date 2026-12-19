@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from collections.abc import Callable, Iterator
 from typing import Final
 
@@ -158,15 +159,21 @@ def _extract_xai_citation_urls(data: dict[str, JSONValue]) -> list[JSONValue]:
     return citations
 
 
+_WEB_SEARCH_TOKEN = re.compile(r"(?<![a-z0-9_])web_search(?:_calls?)?(?![a-z0-9_])")
+
+
 def _xai_tool_name_matches(value: JSONValue) -> bool:
-    return isinstance(value, str) and "web_search" in value.lower()
+    # Evidence must be the web_search token itself (web_search,
+    # web_search_call, web_search_calls), not a substring of another
+    # name such as not_web_search or web_search_disabled.
+    return isinstance(value, str) and _WEB_SEARCH_TOKEN.search(value.lower()) is not None
 
 
 def _xai_server_side_usage_seen(data: dict[str, JSONValue]) -> bool:
     usage_raw = data.get("server_side_tool_usage")
     if isinstance(usage_raw, dict):
         for key, value in usage_raw.items():
-            if "web_search" not in key.lower():
+            if not _xai_tool_name_matches(key):
                 continue
             if isinstance(value, bool):
                 return value
@@ -178,7 +185,7 @@ def _xai_server_side_usage_seen(data: dict[str, JSONValue]) -> bool:
                 return len(value) > 0
     if isinstance(usage_raw, list):
         for item in usage_raw:
-            if isinstance(item, str) and "web_search" in item.lower():
+            if _xai_tool_name_matches(item):
                 return True
             if not isinstance(item, dict):
                 continue

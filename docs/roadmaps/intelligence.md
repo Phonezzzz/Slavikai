@@ -448,6 +448,12 @@ Slice 94 (2026-12-19): сокращения-отрицания в детерми
 канонический ключ. Настоящие сокращения с апострофом и без него
 по-прежнему отрицают (DOT P2).
 
+Slice 95 (2026-12-20): evidence выполненного xAI web_search требует
+сам токен web_search/web_search_call/web_search_calls на границе
+слова: имя, лишь содержащее подстроку (not_web_search,
+web_search_disabled), больше не засчитывается как доказательство
+поиска в tool call и server_side_tool_usage.
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;
