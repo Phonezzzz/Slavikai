@@ -40,7 +40,7 @@ def test_first_observation_has_no_prefix_or_budget_verdict() -> None:
 
 def test_append_only_iteration_reuses_full_previous_prefix() -> None:
     observer = GenerationObserver()
-    first = observer(_view(0, "system prompt", "hello"))
+    observer(_view(0, "system prompt", "hello"))
     second = observer(_view(1, "system prompt", "hello", "tool result"))
 
     assert second.prefix is not None
