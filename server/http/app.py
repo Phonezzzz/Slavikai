@@ -138,6 +138,19 @@ async def _static_agent_refusal_middleware(
         )
 
 
+# Browser capabilities for this origin: microphone (STT dictation)
+# and clipboard-write are the only ones the UI uses; the rest of the
+# device/sensor/payment class is denied outright (empty allowlist).
+_PERMISSIONS_POLICY = (
+    "microphone=(self), clipboard-write=(self), "
+    "camera=(), geolocation=(), display-capture=(), payment=(), "
+    "usb=(), serial=(), bluetooth=(), hid=(), midi=(), "
+    "magnetometer=(), gyroscope=(), accelerometer=(), "
+    "ambient-light-sensor=(), battery=(), idle-detection=(), "
+    "local-fonts=(), screen-wake-lock=(), xr-spatial-tracking=()"
+)
+
+
 async def _response_security_headers(_request: web.Request, response: web.StreamResponse) -> None:
     """Neutral Server header plus anti-framing / nosniff on every response.
 
@@ -154,7 +167,16 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     ``Referrer-Policy: no-referrer`` keeps the browser from leaking
     even the origin of this closed surface to external targets
     navigated to from the UI (its URLs may carry session/path in
-    the query; no server code consumes ``Referer``). A
+    the query; no server code consumes ``Referer``).
+    ``Permissions-Policy`` bounds the browser capabilities script
+    in this origin may even request: the product uses only the
+    microphone (STT dictation, audio-only ``getUserMedia``) and
+    clipboard-write, both ``(self)``; device/sensor/payment
+    capabilities it never uses (camera, geolocation,
+    display-capture, payment, usb, serial, bluetooth, hid, midi,
+    motion/ambient sensors, battery, idle-detection, local-fonts,
+    screen-wake-lock, xr-spatial-tracking) get an empty allowlist.
+    There is no iframe consumer to delegate any of them to. A
     handler-set weaker value does not survive; a handler CSP keeps
     its other directives, only ``frame-ancestors`` is forced.
 
@@ -170,6 +192,7 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     response.headers["X-Content-Type-Options"] = "nosniff"
     # Assignment replaces every handler-set value, duplicates included.
     response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = _PERMISSIONS_POLICY
     # A handler may set several CSP headers (browsers intersect
     # them); get() would keep only the first and assignment would
     # drop the rest, losing directives. Rewrite each in place.

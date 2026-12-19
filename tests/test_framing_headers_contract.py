@@ -12,7 +12,17 @@ framing and MIME sniffing:
 - ``X-Content-Type-Options: nosniff``,
 - ``Referrer-Policy: no-referrer`` (URLs of this closed surface may
   carry session/path in the query; the browser must not leak even
-  the origin to external targets navigated to from the UI).
+  the origin to external targets navigated to from the UI),
+- ``Permissions-Policy``: the only browser capabilities the product
+  uses are the microphone (STT dictation, audio-only getUserMedia)
+  and clipboard-write, both ``(self)``; device/sensor/payment
+  capabilities the product never uses (camera, geolocation,
+  display-capture, payment, usb, serial, bluetooth, hid, midi,
+  magnetometer, gyroscope, accelerometer, ambient-light-sensor,
+  battery, idle-detection, local-fonts, screen-wake-lock,
+  xr-spatial-tracking) get an empty allowlist, so script running in
+  this origin cannot even request them. There is no iframe
+  consumer to delegate to.
 
 A handler-set weaker value must not survive: the contract is applied
 at the single ``on_response_prepare`` point, next to the neutral
@@ -44,6 +54,15 @@ from server.http.common.auth import (
     _ui_auth_cookie_value,
 )
 from server.ui_session_storage import InMemoryUISessionStorage
+
+_PERMISSIONS_POLICY = (
+    "microphone=(self), clipboard-write=(self), "
+    "camera=(), geolocation=(), display-capture=(), payment=(), "
+    "usb=(), serial=(), bluetooth=(), hid=(), midi=(), "
+    "magnetometer=(), gyroscope=(), accelerometer=(), "
+    "ambient-light-sensor=(), battery=(), idle-detection=(), "
+    "local-fonts=(), screen-wake-lock=(), xr-spatial-tracking=()"
+)
 
 TEST_API_TOKEN = "framing-headers-test-token"  # noqa: S105 - test fixture
 
@@ -92,6 +111,7 @@ def _assert_contract(headers: object) -> None:
     assert get("X-Frame-Options") == "DENY"
     assert get("X-Content-Type-Options") == "nosniff"
     assert headers.getall("Referrer-Policy", []) == ["no-referrer"]
+    assert headers.getall("Permissions-Policy", []) == [_PERMISSIONS_POLICY]
     csp = get("Content-Security-Policy") or ""
     directives = [part.strip() for part in csp.split(";") if part.strip()]
     frame = [d for d in directives if d.startswith("frame-ancestors")]
@@ -111,6 +131,7 @@ def test_every_response_class_refuses_framing_and_sniffing(
                 "X-Frame-Options": "SAMEORIGIN",
                 "X-Content-Type-Options": "sniff",
                 "Referrer-Policy": "unsafe-url",
+                "Permissions-Policy": "camera=*, geolocation=*",
                 "Content-Security-Policy": "default-src 'self'",
             },
         )
@@ -143,6 +164,8 @@ def test_every_response_class_refuses_framing_and_sniffing(
         response = web.json_response({"ok": True})
         response.headers.add("Referrer-Policy", "unsafe-url")
         response.headers.add("Referrer-Policy", "origin")
+        response.headers.add("Permissions-Policy", "camera=*")
+        response.headers.add("Permissions-Policy", "microphone=*")
         return response
 
     app.router.add_get("/ui/api/test-multi-referrer", _multi_referrer)
@@ -222,3 +245,17 @@ def test_no_handler_sets_referrer_policy_outside_the_single_hook() -> None:
     assert offenders == []
     # The scan must not be vacuous: the hook itself names the header.
     assert "referrer-policy" in (root / hook).read_text(encoding="utf-8").lower()
+
+
+def test_no_handler_sets_permissions_policy_outside_the_single_hook() -> None:
+    """Same single-point rule for Permissions-Policy."""
+    root = Path(__file__).resolve().parents[1] / "server"
+    hook = Path("http") / "app.py"
+    offenders = [
+        str(path.relative_to(root))
+        for path in sorted(root.rglob("*.py"))
+        if path.relative_to(root) != hook
+        and "permissions-policy" in path.read_text(encoding="utf-8").lower()
+    ]
+    assert offenders == []
+    assert "permissions-policy" in (root / hook).read_text(encoding="utf-8").lower()

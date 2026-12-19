@@ -1184,6 +1184,27 @@ TLS/reverse proxy, как и ошибки HTTP-парсера до маршру�
 `deployment.health_readiness` v29 остаётся partial: судьба shim (TD) и
 внешний остаток полного восстановления.
 
+**Девятнадцатый срез.** `Permissions-Policy` классом по всем ответам
+приложения: ни один ответ политику не нёс, и browser capabilities на
+закрытой owner/member поверхности не были ограничены документом — скрипт
+в этом origin мог запрашивать camera/geolocation/payment/usb и т.п. Аудит
+`ui/src` + `server/`: продукт использует только microphone (STT-диктовка,
+audio-only `getUserMedia`) и clipboard-write, iframe-потребителя нет.
+Теперь из той же одной точки `on_response_prepare`: `microphone=(self)`,
+`clipboard-write=(self)`, а неиспользуемые device/sensor/payment
+возможности (camera, geolocation, display-capture, payment, usb, serial,
+bluetooth, hid, midi, magnetometer, gyroscope, accelerometer,
+ambient-light-sensor, battery, idle-detection, local-fonts,
+screen-wake-lock, xr-spatial-tracking) — пустой allowlist `=()`, то есть
+запросить их из этого origin нельзя вовсе. Более слабое и дублирующееся
+значение handler-а не выживает; guard-тест запрещает второй сайт
+`Permissions-Policy` в `server/` вне hook. Fullscreen/autoplay/
+picture-in-picture и publickey-credentials политикой не ограничиваются —
+не device/sensor/payment класс этого среза, честно не заявляются. HSTS
+по-прежнему за TLS-прокси. Claim `deployment.health_readiness` v30
+остаётся partial: судьба shim (TD) и внешний остаток полного
+восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
