@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -65,6 +68,12 @@ class FakeProcessBackend:
         self.processes: dict[str, _FakeProcess] = {}
         self.spawn_error: BaseException | None = None
         self.spawn_calls: list[ProcessSpawnRequest] = []
+        self.spawn_started: threading.Event | None = None
+        self.spawn_release: threading.Event | None = None
+        self.after_spawn: object | None = None
+        self.probe_started: threading.Event | None = None
+        self.probe_release: threading.Event | None = None
+        self.log_calls: list[tuple[str, str]] = []
         self.kill_calls: list[str] = []
         self.kill_error: Exception | None = None
         self.kill_result: ProcessKillResult | None = None
@@ -80,6 +89,11 @@ class FakeProcessBackend:
         self.spawn_calls.append(request)
         if self.spawn_error is not None:
             raise self.spawn_error
+        if self.spawn_started is not None:
+            self.spawn_started.set()
+        if self.spawn_release is not None:
+            if not self.spawn_release.wait(timeout=5):
+                raise RuntimeError("spawn delay timed out in test")
         self._next_pid += 1
         from core.workspace_process_registry import ProcessIdentity
 
@@ -91,11 +105,18 @@ class FakeProcessBackend:
             container_id=f"container-{self._next_pid}",
         )
         self.processes[request.process_id] = _FakeProcess(identity)
+        if self.after_spawn is not None:
+            self.after_spawn(request)  # type: ignore[operator]
         return ProcessSpawned(identity=identity)
 
     def probe(self, record: Any) -> ProcessProbe:
         if self.probe_error is not None:
             raise self.probe_error
+        if self.probe_started is not None:
+            self.probe_started.set()
+        if self.probe_release is not None:
+            if not self.probe_release.wait(timeout=5):
+                raise RuntimeError("probe delay timed out in test")
         process = self.processes.get(record.process_id)
         if process is None:
             return ProcessProbe(state="lost", reason_code="process_missing")
@@ -128,6 +149,7 @@ class FakeProcessBackend:
         return ProcessKillResult(state="killed", signal=15)
 
     def log_tail(self, record: Any, stream: str) -> ProcessLogTail:
+        self.log_calls.append((record.process_id, stream))
         if self.log_error is not None:
             raise self.log_error
         if self.log_tail_override is not None:
@@ -323,6 +345,10 @@ def test_interrupted_spawn_is_unconfirmed_or_lost_never_running(
         assert quota.value.code == "too_many_processes"
         with pytest.raises(ProcessKillUnconfirmed):
             restarted.kill(ALICE, process_id)
+        resolved = restarted.reconcile()
+        assert len(resolved) == 1
+        assert resolved[0].state == "lost"
+        assert _launch(restarted).state == "running"
     else:
         assert _launch(restarted).state == "running"
 
@@ -464,6 +490,11 @@ def test_kill_without_confirmation_is_not_success_and_keeps_slot(tmp_path: Path)
         _launch(registry)
     with pytest.raises(ProcessKillUnconfirmed):
         registry.kill(ALICE, record.process_id)
+    backend.kill_result = None
+    confirmed = registry.kill(ALICE, record.process_id)
+    assert confirmed.state == "killed"
+    assert confirmed.live is False
+    assert _launch(registry).state == "running"
 
 
 def test_backend_unavailable_is_typed_refusal_and_restart_mismatch_is_lost(
@@ -493,6 +524,9 @@ def test_backend_unavailable_is_typed_refusal_and_restart_mismatch_is_lost(
     assert poll.record.state == "lost"
     assert poll.record.live is False
     assert poll.record.reason_code == "process_backend_mismatch"
+    assert poll.stdout.eof is True
+    assert mismatched.log(ALICE, record.process_id, stream="stdout").data == b""
+    assert other.log_calls == []
 
 
 def test_corrupt_running_row_fails_typed_never_live(tmp_path: Path) -> None:
@@ -552,6 +586,12 @@ def test_probe_error_marks_unknown_not_running_and_holds_slot(tmp_path: Path) ->
         _launch(registry)
     backend.probe_error = None
     assert registry.poll(ALICE, record.process_id).record.state == "unknown"
+    resolved = registry.reconcile()
+    assert len(resolved) == 1
+    assert resolved[0].state == "killed"
+    assert resolved[0].live is False
+    assert len(backend.kill_calls) == 1
+    assert _launch(registry).state == "running"
 
 
 def test_kill_exception_is_unconfirmed_and_not_success(tmp_path: Path) -> None:
@@ -565,3 +605,164 @@ def test_kill_exception_is_unconfirmed_and_not_success(tmp_path: Path) -> None:
     assert poll.record.state == "unknown"
     assert poll.record.live is False
     assert poll.record.reason_code == "process_kill_unconfirmed"
+
+
+def test_registry_rejects_symlink_and_dangling_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    target.write_bytes(b"sentinel")
+    os.chmod(target, 0o644)
+    link = tmp_path / "processes.sqlite3"
+    link.symlink_to(target)
+    with pytest.raises(ProcessRegistryError):
+        WorkspaceProcessRegistry(link, backend=FakeProcessBackend())
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o644
+    assert target.read_bytes() == b"sentinel"
+
+    link.unlink()
+    missing = tmp_path / "missing.sqlite3"
+    dangling = tmp_path / "dangling-link.sqlite3"
+    dangling.symlink_to(missing)
+    with pytest.raises(ProcessRegistryError):
+        WorkspaceProcessRegistry(dangling, backend=FakeProcessBackend())
+    assert not missing.exists()
+
+
+def test_registry_file_is_0600_and_existing_wide_mode_is_rejected(tmp_path: Path) -> None:
+    registry, _ = _registry(tmp_path)
+    db_path = tmp_path / "processes.sqlite3"
+    assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
+    assert registry is not None
+
+    wide_dir = tmp_path / "wide"
+    wide_dir.mkdir(mode=0o700)
+    wide_path = wide_dir / "processes.sqlite3"
+    wide_path.write_bytes(b"")
+    os.chmod(wide_path, 0o644)
+    with pytest.raises(ProcessRegistryError):
+        WorkspaceProcessRegistry(wide_path, backend=FakeProcessBackend())
+    assert stat.S_IMODE(os.stat(wide_path).st_mode) == 0o644
+
+
+def test_reconcile_during_inflight_spawn_keeps_starting_record_and_slot(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    started = threading.Event()
+    release = threading.Event()
+    backend.spawn_started = started
+    backend.spawn_release = release
+    outcome: dict[str, Any] = {}
+
+    def do_launch() -> None:
+        try:
+            outcome["record"] = _launch(registry)
+        except BaseException as exc:  # noqa: BLE001 - test captures thread failure
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=do_launch)
+    thread.start()
+    try:
+        assert started.wait(timeout=5)
+        rows = registry.list_for_run(ALICE)
+        assert len(rows) == 1
+        process_id = rows[0].process_id
+        assert rows[0].state == "starting"
+        reconciled = registry.reconcile()
+        assert len(reconciled) == 1
+        assert reconciled[0].state == "starting"
+        assert reconciled[0].live is False
+        assert registry.poll(ALICE, process_id).record.state == "starting"
+        assert registry.poll(ALICE, process_id).stdout.data == b""
+        with pytest.raises(ProcessQuotaExceeded):
+            _launch(registry)
+        with pytest.raises(ProcessKillUnconfirmed):
+            registry.kill(ALICE, process_id)
+        assert registry.poll(ALICE, process_id).record.state == "starting"
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+    record = outcome["record"]
+    assert record.state == "running"
+    assert registry.poll(ALICE, record.process_id).record.state == "running"
+
+
+def test_spawn_identity_preserved_in_unknown_on_state_conflict(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    db_path = tmp_path / "processes.sqlite3"
+
+    def conflict_hook(request: ProcessSpawnRequest) -> None:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                """
+                UPDATE processes
+                SET state = 'lost', ended_at = ?, reason_code = 'simulated_conflict'
+                WHERE process_id = ?
+                """,
+                ("2026-12-19T00:00:00+00:00", request.process_id),
+            )
+
+    backend.after_spawn = conflict_hook
+    with pytest.raises(ProcessSpawnUnconfirmed) as launch_error:
+        _launch(registry)
+    process_id = launch_error.value.process_id
+    assert process_id is not None
+    poll = registry.poll(ALICE, process_id)
+    assert poll.record.state == "unknown"
+    assert poll.record.live is False
+    assert poll.record.identity == backend.processes[process_id].identity
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+
+    backend.after_spawn = None
+    reconciled = registry.reconcile()
+    assert len(reconciled) == 1
+    assert reconciled[0].state == "killed"
+    assert reconciled[0].live is False
+    assert len(backend.kill_calls) == 1
+    assert _launch(registry).state == "running"
+
+
+def test_probe_does_not_hold_sqlite_write_lock(tmp_path: Path) -> None:
+    limits = ProcessRegistryLimits(max_active_processes=2, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    first = _launch(registry)
+    probe_started = threading.Event()
+    probe_release = threading.Event()
+    backend.probe_started = probe_started
+    backend.probe_release = probe_release
+    poll_outcome: dict[str, Any] = {}
+    launch_outcome: dict[str, Any] = {}
+
+    def do_poll() -> None:
+        try:
+            poll_outcome["poll"] = registry.poll(ALICE, first.process_id)
+        except BaseException as exc:  # noqa: BLE001 - test captures thread failure
+            poll_outcome["error"] = exc
+
+    def do_launch() -> None:
+        try:
+            launch_outcome["record"] = _launch(registry)
+        except BaseException as exc:  # noqa: BLE001 - test captures thread failure
+            launch_outcome["error"] = exc
+
+    poller = threading.Thread(target=do_poll)
+    poller.start()
+    launcher: threading.Thread | None = None
+    try:
+        assert probe_started.wait(timeout=5)
+        launcher = threading.Thread(target=do_launch)
+        launcher.start()
+        launcher.join(timeout=2.0)
+        launch_finished_while_probe_blocked = not launcher.is_alive()
+    finally:
+        probe_release.set()
+        poller.join(timeout=5)
+        if launcher is not None:
+            launcher.join(timeout=5)
+    assert launch_finished_while_probe_blocked
+    assert "error" not in poll_outcome
+    assert poll_outcome["poll"].record.state == "running"
+    assert "error" not in launch_outcome
+    assert launch_outcome["record"].state == "running"

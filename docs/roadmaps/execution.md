@@ -92,7 +92,11 @@ offsets/`retained_from`/EOF/bounded output, идемпотентным подт�
 `kill`, квотой (4 активных/32 записи/600 s) и fail-closed restart-семантикой:
 `starting` без identity и identity mismatch/исчезнувший PID дают `lost`,
 потеря связи — `unknown` со слотом, недоступный backend — typed отказ, никогда
-не `running`. Claim `runtime.execution.workspace_process_registry` — `partial`.
+не `running`. Файл SQLite открывается symlink-safe (`O_NOFOLLOW`, `0600`, проверка
+`0o077`); in-flight маркер защищает активный `launch()` от ложного `lost` при
+concurrent reconcile/poll; `unknown` разрешается через `reconcile()`/повторный
+`kill()` только по подтверждению backend; backend вызовы не держат SQLite lock.
+Claim `runtime.execution.workspace_process_registry` — `partial`.
 
 **Остаток.** Реальный backend E04-T03/workspace execution и model-facing
 проводка `workspace_run`/poll/log/kill, удержание staging slot на lifetime,
