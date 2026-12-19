@@ -66,7 +66,6 @@ async def _non_json_checks() -> None:
             {"Content-Type": "application/json; charset=windows-1251"},
             {"Content-Type": "application/json; charset=utf-8; charset=windows-1251"},
             {"Content-Type": "application/json; boundary=abc"},
-            {"Content-Type": "application/json;"},
             {"Content-Type": "application/jsonx"},
             {},
         ):
@@ -96,6 +95,9 @@ async def _accepted_checks() -> None:
             {"Content-Type": "application/json; charset=UTF-8"},
             {"Content-Type": 'application/json; charset="utf-8"'},
             {"Content-Type": " Application/JSON ; Charset = utf-8 "},
+            {"Content-Type": "application/json;"},
+            {"Content-Type": "application/json; charset=utf-8;"},
+            {"Content-Type": "application/json;; charset=utf-8"},
         ):
             response = await client.post("/echo", data=b'{"x": 1}', headers=headers)
             assert response.status == 200, (headers, response.status)

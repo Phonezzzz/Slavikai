@@ -109,6 +109,11 @@ def _single_content_type(
         return None
     parameters: list[tuple[str, str]] = []
     for segment in segments[1:]:
+        if not segment.strip():
+            # An empty segment (a trailing or doubled ";") declares
+            # no parameter and reinterprets nothing; clients and
+            # proxies produce it, so it is not a contract violation.
+            continue
         name, separator, value = segment.partition("=")
         name = name.strip().lower()
         value = value.strip()
