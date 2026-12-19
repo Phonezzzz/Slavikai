@@ -24,7 +24,12 @@ from aiohttp import web
 
 from core.bridge_effect_store import BridgeEffectStore
 from server.http.common.auth import _request_identity, _request_principal_id
-from server.http.common.query_params import parse_int_query_param
+from server.http.common.query_params import (
+    parse_bool_query_param,
+    parse_enum_query_param,
+    parse_int_query_param,
+    single_query_value,
+)
 from server.http.common.responses import error_response, json_response
 from shared.models import JSONValue
 
@@ -48,7 +53,15 @@ async def handle_bridge_effects(request: web.Request) -> web.Response:
     identity = _request_identity(request)
     is_owner = identity is not None and identity.role == "owner"
     query = request.query
-    requested_principal = query.get("principal_id")
+    try:
+        requested_principal = single_query_value(query, "principal_id")
+    except ValueError:
+        return error_response(
+            status=400,
+            message="principal_id must be present at most once.",
+            error_type="invalid_request_error",
+            code="invalid_principal_id",
+        )
     if requested_principal is not None and requested_principal != principal_id:
         return error_response(
             status=403,
@@ -56,9 +69,18 @@ async def handle_bridge_effects(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="forbidden",
         )
-    run_id = query.get("run_id")
-    outcome = query.get("outcome")
-    if outcome is not None and outcome not in _OUTCOMES:
+    try:
+        run_id = single_query_value(query, "run_id")
+    except ValueError:
+        return error_response(
+            status=400,
+            message="run_id must be present at most once.",
+            error_type="invalid_request_error",
+            code="invalid_run_id",
+        )
+    try:
+        outcome = parse_enum_query_param(query, "outcome", allowed=_OUTCOMES, default=None)
+    except ValueError:
         return error_response(
             status=400,
             message="outcome must be one of effect, no_effect, unknown.",
@@ -92,7 +114,15 @@ async def handle_bridge_effects(request: web.Request) -> web.Response:
     # corresponding daemon-effects sequence (owner condition 7):
     # the owner, on an unfiltered read. Anything else would
     # mistake a filtered view for a hole in the sequence.
-    include_gaps = query.get("include_gaps", "false").lower() == "true"
+    try:
+        include_gaps = parse_bool_query_param(query, "include_gaps")
+    except ValueError:
+        return error_response(
+            status=400,
+            message="include_gaps must be 1, true, 0 or false.",
+            error_type="invalid_request_error",
+            code="invalid_include_gaps",
+        )
     gaps_requested = (
         include_gaps
         and is_owner

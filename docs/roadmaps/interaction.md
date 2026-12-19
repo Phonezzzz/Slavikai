@@ -1120,6 +1120,32 @@ records уже bool-исключает, preferences/ui_session_storage — persi
 `deployment.health_readiness` v26 остаётся partial: судьба shim (TD) и
 внешний остаток полного восстановления.
 
+**Семнадцатый срез.** Нечисловые query-параметры классом целиком — честный
+остаток одиннадцатого среза закрыт. Bool-параметры (models
+`summary`/`strict`/`discovery_only`/`skip_custom_probe`, workspace tree
+`recursive`, effects `include_gaps`) принимали `yes`/`on`/`TRUE`/пробелы, а
+мусор молча означал false; enum (`lane`, `format`) нормализовались
+strip/lower, `format=tar` молча давал не-zip форму; дубли любого
+query-параметра везде разрешались первым значением (`view=settings&view=x`
+проходил, дублирующий `principal_id` сравнивался только по первому,
+`session_id` привязывал первую сессию). Теперь каждое чтение query в
+`server/http/` идёт через `server/http/common/query_params.py`: параметр
+присутствует не более одного раза, bool — только `1`/`true`/`0`/`false`
+(написания, которые UI и effects API уже шлют), enum (`lane`, `format`,
+`view`, `outcome`) — только точные значения, остальное — typed 400
+существующими кодами handler-ов (новые только `invalid_include_gaps`,
+`invalid_principal_id`, `invalid_run_id`, `memory_page_cursor_invalid` по
+аналогии с соседними); свободные значения (`path`, `provider`, `cursor`,
+`after`, `run_id`) смысл сохраняют, отказывается только дублирование;
+дублирующий `session_id` — неоднозначная привязка, сессия из query не
+привязывается вовсе. AST guard `tests/test_canonical_query_params.py`
+запрещает прямое `.query.get` вне helper (пустой скан — fail). Вне класса
+честно: неизвестные query-параметры endpoint-ов по-прежнему игнорируются
+(неизвестный параметр не отказ), `provider` — открытый набор (custom
+instances), его значение валидирует существующий normalize. Claim
+`deployment.health_readiness` v27 остаётся partial: судьба shim (TD) и
+внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

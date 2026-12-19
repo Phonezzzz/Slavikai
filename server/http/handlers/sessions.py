@@ -26,6 +26,11 @@ from server.http.common.key_delegation import KeyAccessContext, ProviderKeyDeleg
 from server.http.common.mode_transitions import auto_run_active, build_mode_transitions
 from server.http.common.model_config_snapshot import build_model_config_snapshot
 from server.http.common.plan_cancellation import PlanCancellationRegistry
+from server.http.common.query_params import (
+    parse_bool_query_param,
+    parse_enum_query_param,
+    single_query_value,
+)
 from server.http.common.responses import content_disposition, error_response, json_response
 from server.http.common.runtime_contract import (
     AgentProtocol,
@@ -78,15 +83,6 @@ from tools.terminal_tool import TerminalTool
 OLLAMA_STARTUP_TIMEOUT_SECONDS = 8.0
 OLLAMA_STARTUP_POLL_SECONDS = 0.35
 OLLAMA_LOG_PATH = Path(".run") / "ollama.log"
-
-
-def _normalize_history_lane(value: str | None) -> Literal["chat", "workspace"]:
-    if not isinstance(value, str):
-        return "chat"
-    normalized = value.strip().lower()
-    if normalized == "workspace":
-        return "workspace"
-    return "chat"
 
 
 async def handle_ui_chats_export(request: web.Request) -> web.Response:
@@ -185,15 +181,20 @@ async def handle_ui_chats_import(request: web.Request) -> web.Response:
 async def handle_ui_models(request: web.Request) -> web.Response:
     identity = _request_identity(request)
     owner = identity is not None and identity.role == "owner"
-    provider_query = request.query.get("provider", "").strip().lower()
-    summary_only = request.query.get("summary", "").strip().lower() in {"1", "true", "yes"}
-    strict = request.query.get("strict", "").strip().lower() in {"1", "true", "yes"}
-    discovery_only = request.query.get("discovery_only", "").strip().lower() in {"1", "true", "yes"}
-    skip_custom_probe = request.query.get("skip_custom_probe", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }
+    try:
+        provider_query = (single_query_value(request.query, "provider") or "").strip().lower()
+        summary_only = parse_bool_query_param(request.query, "summary")
+        strict = parse_bool_query_param(request.query, "strict")
+        discovery_only = parse_bool_query_param(request.query, "discovery_only")
+        skip_custom_probe = parse_bool_query_param(request.query, "skip_custom_probe")
+    except ValueError:
+        return error_response(
+            status=400,
+            message="Query-параметры provider/summary/strict/discovery_only/"
+            "skip_custom_probe должны быть каноническими и без дублей.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
     if is_chatgpt_plan_provider(provider_query):
         return await _chatgpt_plan_model_catalog(request, provider_query)
     providers: list[str]
@@ -875,15 +876,18 @@ async def handle_ui_session_history_get(request: web.Request) -> web.Response:
     ownership_error = await _ensure_session_owned(request, hub, session_id)
     if ownership_error is not None:
         return ownership_error
-    lane_query = request.query.get("lane")
-    lane = _normalize_history_lane(lane_query)
-    if lane_query is not None and lane_query.strip().lower() not in {"chat", "workspace"}:
+    try:
+        lane = parse_enum_query_param(
+            request.query, "lane", allowed=("chat", "workspace"), default="chat"
+        )
+    except ValueError:
         return error_response(
             status=400,
             message="lane должен быть chat|workspace.",
             error_type="invalid_request_error",
             code="invalid_request_error",
         )
+    assert lane is not None
     messages = await hub.get_session_history(session_id, lane=lane)
     if messages is None:
         return error_response(
@@ -1016,7 +1020,15 @@ async def handle_ui_session_file_download(request: web.Request) -> web.Response:
             error_type="invalid_request_error",
             code="session_not_found",
         )
-    path_raw = request.query.get("path", "").strip()
+    try:
+        path_raw = (single_query_value(request.query, "path") or "").strip()
+    except ValueError:
+        return error_response(
+            status=400,
+            message="path должен быть один.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
     if not path_raw:
         return error_response(
             status=400,
@@ -1151,7 +1163,18 @@ async def handle_ui_session_artifacts_download_all(request: web.Request) -> web.
             code="artifact_not_file",
         )
 
-    force_zip = request.query.get("format", "").strip().lower() == "zip"
+    try:
+        format_query = parse_enum_query_param(
+            request.query, "format", allowed=("zip",), default=None
+        )
+    except ValueError:
+        return error_response(
+            status=400,
+            message="format должен быть zip.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    force_zip = format_query == "zip"
     if len(file_items) == 1 and not force_zip:
         file_name, file_content, mime = file_items[0]
         response = web.Response(body=file_content.encode("utf-8"), content_type=mime)

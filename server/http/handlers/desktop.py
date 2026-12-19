@@ -11,12 +11,19 @@ from core.desktop_policy import (
 from server.http.common.auth import _request_principal_id, _require_owner
 from server.http.common.desktop_approval_read_view import project_saved_desktop_rule
 from server.http.common.json_body import json_object_or_error
+from server.http.common.query_params import parse_enum_query_param, single_query_value
 from server.http.common.responses import error_response, json_response
 from shared.identity import principal_subject
 
 
 async def handle_desktop_approval_rules_list(request: web.Request) -> web.Response:
-    if "view" in request.query:
+    try:
+        view_present = single_query_value(request.query, "view") is not None
+    except ValueError:
+        # Duplicated view: route to the read view, which refuses it
+        # with the typed error after the owner check.
+        view_present = True
+    if view_present:
         return _settings_read_view(request)
     owner_error = _require_owner(request)
     if owner_error is not None:
@@ -57,7 +64,11 @@ def _settings_read_view(request: web.Request) -> web.Response:
     owner_error = _require_owner(request)
     if owner_error is not None:
         return private(owner_error)
-    if request.query.get("view") != "settings":
+    try:
+        view = parse_enum_query_param(request.query, "view", allowed=("settings",), default=None)
+    except ValueError:
+        view = None
+    if view != "settings":
         return private(
             error_response(
                 status=400,

@@ -18,7 +18,11 @@ from server.http.common.auth import (
 )
 from server.http.common.json_body import json_object_or_error
 from server.http.common.json_numbers import is_json_int
-from server.http.common.query_params import parse_int_query_param
+from server.http.common.query_params import (
+    parse_bool_query_param,
+    parse_int_query_param,
+    single_query_value,
+)
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
     AgentProtocol,
@@ -315,7 +319,15 @@ async def handle_ui_workspace_browse(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
-    path_raw = request.query.get("path", "")
+    try:
+        path_raw = single_query_value(request.query, "path") or ""
+    except ValueError:
+        return error_response(
+            status=400,
+            message="path должен быть один.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
     _, effective_policy = await _load_effective_session_security(hub=hub, session_id=session_id)
     profile = _normalize_policy_profile(effective_policy.get("profile"))
     workspace_root = await _workspace_root_for_session(hub, session_id)
@@ -588,13 +600,6 @@ async def _resolve_workspace_session_id(
     return session_id, None
 
 
-def _normalize_bool_query_param(raw: str | None) -> bool:
-    if raw is None:
-        return False
-    normalized = raw.strip().lower()
-    return normalized in {"1", "true", "yes", "on"}
-
-
 def _workspace_content_version(content: str) -> str:
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
@@ -713,9 +718,17 @@ async def handle_ui_workspace_tree(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
-    path_raw = request.query.get("path")
-    recursive_raw = request.query.get("recursive")
-    args: dict[str, JSONValue] = {"recursive": _normalize_bool_query_param(recursive_raw)}
+    try:
+        path_raw = single_query_value(request.query, "path")
+        recursive = parse_bool_query_param(request.query, "recursive")
+    except ValueError:
+        return error_response(
+            status=400,
+            message="path должен быть один, recursive — 1/true/0/false.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
+    args: dict[str, JSONValue] = {"recursive": recursive}
     if isinstance(path_raw, str) and path_raw.strip():
         args["path"] = path_raw.strip()
     try:
@@ -820,7 +833,15 @@ async def handle_ui_workspace_file_get(request: web.Request) -> web.Response:
         return session_error
     if session_id is None:
         return _session_not_found_response()
-    path_raw = request.query.get("path", "")
+    try:
+        path_raw = single_query_value(request.query, "path") or ""
+    except ValueError:
+        return error_response(
+            status=400,
+            message="path должен быть один.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
     path_value = path_raw.strip()
     if not path_value:
         return error_response(
@@ -1183,7 +1204,15 @@ async def handle_ui_workspace_file_delete(request: web.Request) -> web.Response:
         assert payload_raw is not None
         payload = dict(payload_raw)
 
-    path_candidate = request.query.get("path")
+    try:
+        path_candidate = single_query_value(request.query, "path")
+    except ValueError:
+        return error_response(
+            status=400,
+            message="path должен быть один.",
+            error_type="invalid_request_error",
+            code="invalid_request_error",
+        )
     if not isinstance(path_candidate, str) or not path_candidate.strip():
         payload_path = payload.get("path")
         path_candidate = payload_path if isinstance(payload_path, str) else ""

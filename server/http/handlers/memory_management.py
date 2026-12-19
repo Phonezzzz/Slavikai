@@ -11,7 +11,7 @@ from memory.management import MemoryManagement
 from server import http_api as api
 from server.http.common.auth import _owner_principal_id, _request_principal_id
 from server.http.common.json_body import StrictJsonError, read_json_object
-from server.http.common.query_params import parse_int_query_param
+from server.http.common.query_params import parse_int_query_param, single_query_value
 from server.http.common.responses import error_response, json_response
 from server.principal_storage import principal_storage_paths
 from shared.identity import principal_subject
@@ -82,7 +82,10 @@ async def _handle(
     except ValueError:
         return _error("memory_page_limit_invalid")
     assert limit is not None
-    cursor = request.query.get("cursor")
+    try:
+        cursor = single_query_value(request.query, "cursor")
+    except ValueError:
+        return _error("memory_page_cursor_invalid")
 
     def run() -> dict[str, JSONValue]:
         service = MemoryManagement(

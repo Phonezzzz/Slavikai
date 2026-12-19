@@ -12,6 +12,7 @@ from yarl import URL
 
 from config.http_server_config import HttpAuthConfig
 from server.http.common.key_delegation import KeyAccessContext
+from server.http.common.query_params import single_query_value
 from server.http.common.request_identity import (
     CloudflareAccessTokenError,
     CloudflareAccessVerifier,
@@ -45,7 +46,12 @@ def _extract_ui_session_id(request: web.Request) -> str | None:
     ).strip()
     if match_value:
         return match_value
-    query_value = request.query.get("session_id", "").strip()
+    try:
+        query_value = (single_query_value(request.query, "session_id") or "").strip()
+    except ValueError:
+        # A duplicated session_id is an ambiguous binding, not a
+        # first-wins pick: no session is bound from the query.
+        return None
     if query_value:
         return query_value
     return None

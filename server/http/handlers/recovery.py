@@ -9,6 +9,7 @@ from aiohttp import web
 from core.managed_workspace import ManagedWorkspacePool
 from core.task_run_storage import TaskRunStore
 from server.http.common.auth import _ensure_session_owned, _request_principal_id
+from server.http.common.query_params import single_query_value
 from server.http.common.responses import error_response, json_response
 from server.ui_hub import UIHub
 from shared.models import JSONValue
@@ -24,7 +25,15 @@ async def handle_recovery_evidence(request: web.Request) -> web.Response:
     assert principal is not None  # The session ownership check requires a verified principal.
 
     run_id = request.match_info["run_id"]
-    after = request.query.get("after", "")
+    try:
+        after = single_query_value(request.query, "after") or ""
+    except ValueError:
+        return error_response(
+            status=400,
+            message="Некорректный идентификатор запуска или курсор.",
+            error_type="invalid_request_error",
+            code="invalid_recovery_evidence_id",
+        )
     try:
         if str(UUID(run_id)) != run_id or (after and str(UUID(after)) != after):
             raise ValueError("Non-canonical UUID")
@@ -64,7 +73,15 @@ async def handle_recovery_runs(request: web.Request) -> web.Response:
         return denied
     principal = _request_principal_id(request)
     assert principal is not None
-    after = request.query.get("after", "")
+    try:
+        after = single_query_value(request.query, "after") or ""
+    except ValueError:
+        return error_response(
+            status=400,
+            message="Некорректный курсор списка запусков.",
+            error_type="invalid_request_error",
+            code="invalid_recovery_cursor",
+        )
     try:
         if after and str(UUID(after)) != after:
             raise ValueError("Non-canonical UUID")
