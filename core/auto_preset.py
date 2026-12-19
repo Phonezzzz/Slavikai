@@ -102,6 +102,7 @@ from core.tool_loop import (
     AgentToolLoop,
     AgentToolLoopResult,
     ExecutedToolCall,
+    GenerationTransformResult,
     ModelUsageSummary,
     ToolLoopContinuation,
     ToolLoopExecutionError,
@@ -111,6 +112,7 @@ from core.workspace_python_execution import (
     RootlessPythonExecutor,
 )
 from llm.brain_base import Brain
+from llm.context_wiring import build_production_context
 from llm.types import LLMUsage, ModelConfig, ToolCall, ToolSpec
 from shared.auto_models import (
     AutoRunStatus,
@@ -922,9 +924,23 @@ class AutoPresetRunner:
                     capture_binding=frame.capture_binding,
                 )
                 # already known before the loop: see above
-            # Auto Run does not pass on_before_generate/prompt_budget_chars: this
-            # loop is outside the prompt-budget seam scope (see the Intelligence
-            # roadmap); no budget samples are recorded here.
+            # K-9/K-13 (Slice 85): same Intelligence context policy as
+            # Agent chat. Budget from the effective main_config; unknown
+            # char budget is observe-only, known budget fail-closed.
+            auto_messages = compose_response_preferences(
+                [
+                    LLMMessage(role="system", content=system_prompt),
+                    LLMMessage(role="user", content=goal),
+                ],
+                self.parent.response_preferences,
+            )
+            context = build_production_context(
+                config=self.parent.main_config,
+                initial_messages=(
+                    continuation.history if continuation is not None else auto_messages
+                ),
+                result_factory=GenerationTransformResult,
+            )
             # E04-T04 §9: the loop generates with the list qualified at this
             # start (``tool_specs``), while ``continuation.tools`` only keeps the
             # allowlist of a batch restored from a pause, so a pending call that
@@ -934,16 +950,12 @@ class AutoPresetRunner:
             ).run(
                 brain=brain,
                 gateway=gateway,
-                messages=compose_response_preferences(
-                    [
-                        LLMMessage(role="system", content=system_prompt),
-                        LLMMessage(role="user", content=goal),
-                    ],
-                    self.parent.response_preferences,
-                ),
+                messages=auto_messages,
                 tools=tool_specs,
                 config=self.parent.main_config,
                 continuation=continuation,
+                on_generation_request=context.observe,
+                transform_generation_request=context.transform,
                 cancellation_token=cancellation_token,
                 record_model_usage=True,
                 capture_binding=frame.capture_binding,
@@ -954,6 +966,7 @@ class AutoPresetRunner:
                 ),
                 hidden_tools=snapshot.hidden,
             )
+            state["context_transform"] = context.summary_dict()
             state["execution_metrics"] = {
                 "tool_calls_used": len(loop_result.tool_calls),
                 "iterations": loop_result.iterations,

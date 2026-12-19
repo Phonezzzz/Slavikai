@@ -73,10 +73,12 @@ from core.tool_gateway import ToolGateway
 from core.tool_loop import (
     AgentToolLoop,
     AgentToolLoopResult,
+    GenerationTransformResult,
     ToolLoopContinuation,
     ToolLoopExecutionError,
 )
 from llm.brain_base import Brain
+from llm.context_wiring import build_production_context
 from llm.types import ModelConfig
 from shared.models import JSONValue, LLMMessage
 from tools.tool_registry import ToolRegistry
@@ -519,14 +521,22 @@ def _run_step_loop(
     # max_tool_calls, поэтому продолжение после approval тоже не даёт
     # второго dispatch.
     step_budget = replace(budget, max_tool_calls=1)
+    step_messages = _step_messages(plan=plan, step=step)
+    context = build_production_context(
+        config=agent.main_config,
+        initial_messages=(continuation.history if continuation is not None else step_messages),
+        result_factory=GenerationTransformResult,
+    )
     with workspace_root_context(agent.runtime_workspace_root):
         return AgentToolLoop(**step_budget.loop_kwargs()).run(
             brain=agent._get_main_brain(),
             gateway=gateway,
-            messages=_step_messages(plan=plan, step=step),
+            messages=step_messages,
             tools=specs,
             config=agent.main_config,
             continuation=continuation,
+            on_generation_request=context.observe,
+            transform_generation_request=context.transform,
             cancellation_token=cancellation_token,
         )
 

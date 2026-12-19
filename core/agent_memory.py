@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 
 from core.batch_review import BatchReviewer
 from core.response_preferences import ResponsePreferences, compose_response_preferences
+from llm.context_checkpoint import MemoryProvenanceRef
 from memory.memory_retrieval import build_memory_capsule as build_memory_capsule_payload
 from shared.batch_review_models import (
     BatchReviewRun,
@@ -645,6 +646,11 @@ class AgentMemoryMixin:
         }
 
     def _build_context_messages(self, messages: list[LLMMessage], query: str) -> list[LLMMessage]:
+        # Provenance of memory actually placed into slots, for the K-9
+        # checkpoint of this run (Slice 85). Reset every build so a
+        # later run never inherits refs from an earlier context.
+        self.last_memory_refs: tuple[MemoryProvenanceRef, ...] = ()
+        _memory_refs: list[MemoryProvenanceRef] = []
         messages = compose_response_preferences(messages, self.response_preferences)
         budget = self.memory_config.context_budget
         allow_vector_runtime_init = getattr(self, "runtime_mode", "ask") != "ask"
@@ -695,6 +701,11 @@ class AgentMemoryMixin:
                     f"- [{atom.claim_type.value}] {atom.stable_key}: {atom.summary_text}"
                 )
             _append_slot("pinned_atoms", "\n".join(pinned_parts), budget.pinned_atoms_chars)
+            if slot_sizes.get("pinned_atoms"):
+                _memory_refs.extend(
+                    MemoryProvenanceRef(atom.stable_key, atom.revision or None)
+                    for atom in pinned_atoms
+                )
 
         session_atoms = self._canonical_store.list_atoms(
             statuses={AtomStatus.ACTIVE},
@@ -717,6 +728,11 @@ class AgentMemoryMixin:
                 "\n".join(session_parts),
                 budget.session_summary_chars,
             )
+            if slot_sizes.get("session_summary"):
+                _memory_refs.extend(
+                    MemoryProvenanceRef(atom.stable_key, atom.revision or None)
+                    for atom in session_atoms
+                )
 
         recent_notes = self.memory.get_recent(
             max(1, budget.legacy_notes_chars // 200),
@@ -780,6 +796,16 @@ class AgentMemoryMixin:
                     canonical_text,
                     budget.canonical_memory_chars,
                 )
+                if slot_sizes.get("canonical_memory"):
+                    for item in memory_capsule.get("provenance") or []:
+                        if isinstance(item, dict) and isinstance(item.get("stable_key"), str):
+                            revision = item.get("revision")
+                            _memory_refs.append(
+                                MemoryProvenanceRef(
+                                    item["stable_key"],
+                                    revision if isinstance(revision, str) and revision else None,
+                                )
+                            )
         except Exception as exc:  # noqa: BLE001
             self.logger.warning("Canonical memory retrieval failed: %s", exc)
 
@@ -823,6 +849,7 @@ class AgentMemoryMixin:
             workspace_parts.append(f"- содержимое:\n{content_snippet}")
             _append_slot("workspace_file", "\n".join(workspace_parts), budget.workspace_file_chars)
 
+        self.last_memory_refs = tuple(_memory_refs)
         if filled_slots:
             context_msg = "\n\n".join(filled_slots)
             self.last_context_text = context_msg

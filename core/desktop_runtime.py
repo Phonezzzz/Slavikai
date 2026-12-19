@@ -37,6 +37,7 @@ from core.tool_loop import (
     AgentToolLoop,
     AgentToolLoopResult,
     ExecutedToolCall,
+    GenerationTransformResult,
     ToolLoopContinuation,
     ToolLoopExecutionError,
 )
@@ -48,6 +49,7 @@ from core.user_auth import (
 )
 from llm.brain_base import Brain
 from llm.cancellation import cancellation_requested
+from llm.context_wiring import build_production_context
 from llm.types import ModelConfig, ToolSpec
 from shared.models import LLMMessage, ToolRequest, ToolResult
 from tools.postcondition_readers import make_user_postcondition_reader
@@ -594,19 +596,29 @@ class DesktopRuntime:
             return error
 
         self.parent.desktop_execution_control.bind(cancellation_token)
+        desktop_messages = compose_response_preferences(
+            [
+                LLMMessage(role="system", content=DESKTOP_SYSTEM_PROMPT),
+                *(messages or (LLMMessage(role="user", content=goal),)),
+            ],
+            self.parent.response_preferences,
+        )
+        context = build_production_context(
+            config=self.parent.main_config,
+            initial_messages=(
+                continuation.history if continuation is not None else desktop_messages
+            ),
+            result_factory=GenerationTransformResult,
+        )
         try:
             loop_result = AgentToolLoop(**run_budget.loop_kwargs()).run(
                 brain=brain,
                 gateway=gateway,
-                messages=compose_response_preferences(
-                    [
-                        LLMMessage(role="system", content=DESKTOP_SYSTEM_PROMPT),
-                        *(messages or (LLMMessage(role="user", content=goal),)),
-                    ],
-                    self.parent.response_preferences,
-                ),
+                messages=desktop_messages,
                 tools=tool_specs,
                 config=self.parent.main_config,
+                on_generation_request=context.observe,
+                transform_generation_request=context.transform,
                 cancellation_token=cancellation_token,
                 final_gate=_final_gate,
                 continuation=continuation,

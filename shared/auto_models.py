@@ -164,6 +164,9 @@ def normalize_auto_state(value: object) -> dict[str, JSONValue] | None:
     metrics = _normalize_execution_metrics(value.get("execution_metrics"))
     if metrics is not None:
         normalized["execution_metrics"] = metrics
+    context_transform = _normalize_object(value.get("context_transform"))
+    if context_transform is not None:
+        normalized["context_transform"] = context_transform
     return normalized
 
 

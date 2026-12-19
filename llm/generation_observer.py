@@ -72,6 +72,7 @@ class GenerationObservation:
     tool_count: int
     prefix: PrefixStabilityReport | None
     over_budget: bool | None
+    fixed_chars: int = 0
     budget_chars: int | None = None
     budget_state: Literal["unknown", "partial", "known", "explicit_chars"] = "unknown"
     context_limit_tokens: int | None = None
@@ -105,7 +106,11 @@ class GenerationObserver:
         *,
         budget_chars: int | None = None,
         route_budget: RouteContextBudget | None = None,
+        fixed_chars: int = 0,
     ) -> None:
+        if isinstance(fixed_chars, bool) or not isinstance(fixed_chars, int) or fixed_chars < 0:
+            raise ValueError("fixed_chars must be a non-negative int")
+        self._fixed_chars = fixed_chars
         if budget_chars is not None and (
             isinstance(budget_chars, bool) or not isinstance(budget_chars, int) or budget_chars <= 0
         ):
@@ -139,14 +144,18 @@ class GenerationObserver:
         tool_schema_chars = sum(
             len(segment.text) for segment in snapshot.segments if segment.kind == "tool_schemas"
         )
-        total_chars = snapshot.total_chars
+        # Adapter-injected system prompt/thinking chars are part of the
+        # measured input even though they are not in the loop messages;
+        # without them the budget verdict would undercount (Slice 85).
+        total_chars = snapshot.total_chars + self._fixed_chars
         over_budget = None if self._budget_chars is None else total_chars > self._budget_chars
         observation = GenerationObservation(
             iteration=view.iteration,
             stream=view.stream,
             message_count=len(view.messages),
             system_chars=system_chars,
-            history_chars=total_chars - system_chars - tool_schema_chars,
+            history_chars=total_chars - system_chars - tool_schema_chars - self._fixed_chars,
+            fixed_chars=self._fixed_chars,
             tool_schema_chars=tool_schema_chars,
             total_chars=total_chars,
             tool_count=len(view.tools or ()),

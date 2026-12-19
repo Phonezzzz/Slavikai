@@ -21,9 +21,17 @@ from core.decision.memory_save import build_memory_save_packet
 from core.mwv.models import StopReasonCode
 from core.run_outcome import TerminalReason, VerificationOutcome
 from core.skills.index import SkillMatchDecision
-from core.tool_loop import AgentToolLoop, AgentToolLoopResult, ToolLoopExecutionError
+from core.tool_loop import (
+    AgentToolLoop,
+    AgentToolLoopResult,
+    GenerationRequestView,
+    GenerationTransformResult,
+    ToolLoopExecutionError,
+)
 from core.user_auth import UserAuthRequest, UserAuthRequired
 from llm.cancellation import GenerationCancelled, cancellation_requested
+from llm.context_transform import ContextTransformError
+from llm.context_wiring import ProductionContext, build_production_context
 from llm.prompt_budget import PromptBudgetSample, probe_request_chars
 from llm.retry import visible_provider_error
 from llm.stream_model import Done, Error, StreamEvent, TextDelta, Usage
@@ -780,7 +788,9 @@ class AgentRoutingMixin:
                     runtime_result=runtime_result,
                     ordinary_ask=_ordinary_chat_result(tool_loop_result, web_evidence, blocked),
                 )
-            reply = self._get_main_brain().generate(messages_with_context)
+            reply = self._get_main_brain().generate(
+                self._apply_direct_context(messages_with_context, stream=False)
+            )
             runtime_result = reply
             web_evidence = self._merge_llm_web_search_evidence(web_evidence, reply)
             reviewed = self._review_answer(reply.text)
@@ -962,14 +972,20 @@ class AgentRoutingMixin:
         if not self._chat_tool_loop_available():
             return None
         tool_specs = self._chat_read_tool_specs()
-        result = AgentToolLoop().run(
-            brain=brain,
-            gateway=self._build_tool_gateway(safe_mode_override=None),
-            messages=messages,
-            tools=tool_specs,
-            config=self.main_config,
-            on_before_generate=self._log_prompt_budget_sample,
-        )
+        context = self._production_context(messages)
+        try:
+            result = AgentToolLoop().run(
+                brain=brain,
+                gateway=self._build_tool_gateway(safe_mode_override=None),
+                messages=messages,
+                tools=tool_specs,
+                config=self.main_config,
+                on_before_generate=self._log_prompt_budget_sample,
+                on_generation_request=context.observe,
+                transform_generation_request=context.transform,
+            )
+        finally:
+            self._log_context_summary(context, "chat")
         return result
 
     def _chat_read_tool_specs(self) -> list[ToolSpec]:
@@ -992,6 +1008,57 @@ class AgentRoutingMixin:
                 )
             )
         return specs
+
+    def _production_context(
+        self, messages: list[LLMMessage]
+    ) -> ProductionContext[GenerationTransformResult]:
+        """Per-run K-9/K-13 context pair for the effective route.
+
+        Budget comes from ``main_config`` (the config passed to the
+        loop); unknown/partial without a char budget stays observe-only.
+        """
+        return build_production_context(
+            config=self.main_config,
+            initial_messages=messages,
+            result_factory=GenerationTransformResult,
+            memory_refs=getattr(self, "last_memory_refs", ()),
+        )
+
+    def _log_context_summary(
+        self, context: ProductionContext[GenerationTransformResult], route: str
+    ) -> None:
+        try:
+            self.tracer.log(
+                "context_transform",
+                f"route={route}",
+                {"route": route, **context.summary_dict()},
+            )
+        except Exception:  # noqa: BLE001 - diagnostics never break a run
+            pass
+
+    def _apply_direct_context(
+        self, messages: list[LLMMessage], *, stream: bool
+    ) -> list[LLMMessage]:
+        """Same context policy for direct-generate paths without a loop.
+
+        Known char budget: transform or fail closed before the provider.
+        Unknown/partial: observe-only, messages unchanged.
+        """
+        context = self._production_context(messages)
+        view = GenerationRequestView(
+            iteration=1, stream=stream, messages=tuple(messages), tools=None
+        )
+        try:
+            result = context.transform(view)
+        except ContextTransformError as exc:
+            self._log_context_summary(context, "chat_direct")
+            raise RuntimeError(f"generation_transform_failed: {exc}") from exc
+        effective = list(result.messages) if result is not None else messages
+        context.observe(
+            GenerationRequestView(iteration=1, stream=stream, messages=tuple(effective), tools=None)
+        )
+        self._log_context_summary(context, "chat_direct")
+        return effective
 
     def _run_chat_response_stream(
         self,
@@ -1030,14 +1097,15 @@ class AgentRoutingMixin:
                     return
                 generate_cancellable = getattr(brain, "generate_cancellable", None)
                 try:
+                    direct_messages = self._apply_direct_context(messages_with_context, stream=True)
                     if cancellation_token is not None and callable(generate_cancellable):
                         reply = generate_cancellable(
-                            messages_with_context,
+                            direct_messages,
                             config=self.main_config,
                             cancellation_token=cancellation_token,
                         )
                     else:
-                        reply = brain.generate(messages_with_context)
+                        reply = brain.generate(direct_messages)
                 except GenerationCancelled:
                     yield Done(finish_reason="cancelled")
                     self.last_stream_response_raw = None
@@ -1058,17 +1126,23 @@ class AgentRoutingMixin:
                     yield Usage(usage=reply.usage)
             else:
                 tool_specs = self._chat_read_tool_specs() if brain.can_stream_native_tools() else []
-                tool_loop_result = yield from _tool_stream_observations(
-                    AgentToolLoop().run_stream_events(
-                        brain=brain,
-                        gateway=self._build_tool_gateway(safe_mode_override=None),
-                        messages=messages_with_context,
-                        tools=tool_specs,
-                        config=self.main_config,
-                        cancellation_token=cancellation_token,
-                        on_before_generate=self._log_prompt_budget_sample,
+                context = self._production_context(messages_with_context)
+                try:
+                    tool_loop_result = yield from _tool_stream_observations(
+                        AgentToolLoop().run_stream_events(
+                            brain=brain,
+                            gateway=self._build_tool_gateway(safe_mode_override=None),
+                            messages=messages_with_context,
+                            tools=tool_specs,
+                            config=self.main_config,
+                            cancellation_token=cancellation_token,
+                            on_before_generate=self._log_prompt_budget_sample,
+                            on_generation_request=context.observe,
+                            transform_generation_request=context.transform,
+                        )
                     )
-                )
+                finally:
+                    self._log_context_summary(context, "chat_stream")
                 runtime_result = tool_loop_result
                 if tool_loop_result.cancelled:
                     self.last_stream_response_raw = None

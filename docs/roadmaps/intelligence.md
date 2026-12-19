@@ -346,15 +346,34 @@ within-budget история не заменяется, изменённая з�
 включая JSON `responses_items`; within-budget проходит без изменений
 (`unsupported_history`), неизвестный бюджет — observe-only. Последний checkpoint payload/digest exposed
 композиции; durable storage и resume — Execution (K-7), manifest
-approval и checkpoint не являются approval. Граница: production wiring
-в композицию Agent/Auto Run — шаг Execution (владелец
-`core/agent_routing.py`/`core/auto_preset.py`), значения лимитов по
-маршрутам не заданы, поэтому production-маршрут сегодня шёл бы
-observe-only; consumer доказан тестами, включая настоящий
-`AgentToolLoop`.
+approval и checkpoint не являются approval.
+
+Slice 85 (2026-12-19, спецификация Owner K-9/K-13 Production Context
+Integration) подключил consumer к production: тонкий композиционный
+слой `llm/context_wiring.py` (бюджет эффективного маршрута из
+`ModelConfig` через `route_context_budget`, fixed chars адаптера без
+двойного вычитания компонентов messages, preserved manifest из system
+instructions и начальной задачи без вывода approval из текста,
+memory provenance из слотов `core/agent_memory.py`, per-run изоляция
+checkpoint/prefix/observer state) передан во все production-вызовы
+`AgentToolLoop`: Agent chat sync/stream, Auto Run, Desktop, approval
+resume, plan step; direct-generate и xAI-native пути применяют ту же
+политику без loop. `GenerationObserver` получает преобразованный вход
+и учитывает fixed chars в вердикте; summary без содержимого пишется в
+tracer (Agent) и `context_transform` state (Auto). Unknown/partial без
+char-бюджета — observe-only без статуса допуска (`k9_active=false`);
+известный `input_budget_chars` enforced fail-closed до провайдера;
+`responses_items` — явный `unsupported_history`, не теряется.
+Активация маршрута требует сконфигурированного бюджета с источником:
+`config/model_config.example.json` — production-shaped конфигурация
+DeepSeek с `route_configuration` char-бюджетом, загружается штатным
+loader и доказана transport-тестом тела запроса; текущая локальная
+конфигурация без бюджета остаётся observe-only. Durable checkpoint
+storage/resume (K-7), cache hit, полный token admission и live
+acceptance маршрутов не заявляются.
 
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
-- точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring в композицию Agent/Auto Run остаётся за Execution;
+- точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;
 - проба бюджета на каждой итерации tool loop — hook `on_before_generate` в
   `core/tool_loop.py` (см. `intelligence-memory-inventory.md` §6). Подключено (measure-only,
@@ -563,9 +582,9 @@ tests-пути с `..`.
 1. Инвентаризация выполнена. Для выбора схемы использовать её результаты и K-8.
 2. Execution реализовал transform до генерации (#510); хранение checkpoint
    и resume по K-7 остаются за Execution.
-3. Intelligence подключила чистый pipeline к seam (Slice 84). До проверенных
-   значений лимита маршрута и production wiring композицией Execution —
-   observe-only с явным unknown.
+3. Intelligence подключила чистый pipeline к seam (Slice 84) и к
+   production Agent/Auto Run (Slice 85). Маршрут без сконфигурированного
+   char-бюджета с источником — observe-only с явным unknown.
    Нужны проверки сохранения защищённых фактов и tool-пар, отказа при
    неизвестном бюджете от гарантий допуска и восстановления без повышения прав.
 

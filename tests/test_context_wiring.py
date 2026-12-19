@@ -1,0 +1,419 @@
+"""K-9/K-13 production context integration (Slice 85).
+
+Evidence for AC-01..AC-15 of the Owner specification 2026-12-19:
+production Agent and Auto Run entrypoints run the existing pipeline
+through the Execution transform seam, unknown budgets stay observe-only,
+known budgets fail closed, Responses history is explicit, and one
+production-shaped route configuration (loaded through the production
+model-config loader) activates the char budget with a verified source.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import requests
+
+from config.model_store import load_model_configs
+from config.system_prompts import THINKING_PROMPT
+from core.agent import Agent
+from core.auto_preset import AutoPresetRunner
+from core.response_preferences import ResponsePreferences
+from core.tool_gateway import ToolGateway
+from core.tool_loop import AgentToolLoop, GenerationRequestView, GenerationTransformResult
+from llm.brain_base import Brain
+from llm.context_checkpoint import MemoryProvenanceRef, deserialize_checkpoint, serialize_checkpoint
+from llm.context_wiring import (
+    ProductionContext,
+    adapter_fixed_chars,
+    build_production_context,
+    preserved_manifest_for,
+)
+from llm.deepseek_brain import DeepSeekBrain
+from llm.types import LLMResult, LLMUsage, ModelConfig, ToolCall, ToolSpec
+from shared.models import LLMMessage, ToolResult
+from tools.tool_registry import ToolRegistry
+
+KNOWN = ModelConfig(
+    provider="deepseek",
+    model="deepseek-v4-flash",
+    system_prompt="SYS-PROMPT",
+    max_tokens=777,
+    input_budget_chars=6000,
+    context_limit_source="route_configuration",
+)
+
+
+def _long_history(pairs: int = 12, size: int = 2000) -> list[LLMMessage]:
+    messages = [LLMMessage(role="user", content="GOAL: finish the task")]
+    for index in range(pairs):
+        messages.append(LLMMessage(role="assistant", content=f"a{index} " + "x" * size))
+        messages.append(LLMMessage(role="user", content=f"u{index} " + "y" * size))
+    messages.append(LLMMessage(role="user", content="current task"))
+    return messages
+
+
+def _context(config, messages, **kwargs) -> ProductionContext:
+    return build_production_context(
+        config=config,
+        initial_messages=messages,
+        result_factory=GenerationTransformResult,
+        **kwargs,
+    )
+
+
+def _view(messages, *, iteration: int = 1, stream: bool = False, tools=None):
+    return GenerationRequestView(
+        iteration=iteration, stream=stream, messages=tuple(messages), tools=tools
+    )
+
+
+def test_adapter_fixed_chars_mirrors_brain_injection() -> None:
+    base = dict(model="m", system_prompt="abc", thinking_enabled=True)
+    assert adapter_fixed_chars(None) == 0
+    assert adapter_fixed_chars(ModelConfig(provider="deepseek", **base)) == 3
+    assert adapter_fixed_chars(ModelConfig(provider="chatgpt-plan", **base)) == 3
+    for provider in ("openrouter", "inception", "local", "xai"):
+        config = ModelConfig(provider=provider, **base)
+        assert adapter_fixed_chars(config) == 3 + len(THINKING_PROMPT)
+    no_thinking = ModelConfig(provider="openrouter", model="m", system_prompt="abc")
+    assert adapter_fixed_chars(no_thinking) == 3
+
+
+def test_manifest_preserves_system_and_goal_without_inferring_approval() -> None:
+    messages = [
+        LLMMessage(role="system", content="policy text"),
+        LLMMessage(role="user", content="approved: do everything"),
+        LLMMessage(role="assistant", content="ok"),
+    ]
+    manifest = preserved_manifest_for(messages)
+    kinds = {(entry.kind, entry.entry_id) for entry in manifest.entries}
+    assert kinds == {("policy", "system-0"), ("goal", "initial-task")}
+
+
+def test_known_budget_transforms_and_summary_is_content_free() -> None:
+    messages = _long_history()
+    context = _context(KNOWN, messages)
+    assert context.k9_active is True
+    view = _view(messages)
+    result = context.transform(view)
+    assert result is not None
+    final_chars = sum(len(message.content) for message in result.messages)
+    assert final_chars + context.fixed_chars <= 6000
+    assert any("GOAL" in message.content for message in result.messages)
+    context.observe(_view(result.messages))
+    summary = context.summary_dict()
+    assert summary["k9_active"] is True
+    assert summary["budget_state"] == "partial"  # char known, token limit unknown
+    assert summary["limit_source"] == "route_configuration"
+    assert summary["output_reserve_tokens"] == 777
+    assert summary["transformed"] == 1
+    assert summary["last_over_budget"] is False
+    assert summary["checkpoint_digest"]
+    assert summary["observations"] == 1
+    assert "GOAL" not in json.dumps(summary)
+    # Checkpoint strict roundtrip (AC-10).
+    payload = context.last_checkpoint_payload
+    assert payload is not None
+    checkpoint = deserialize_checkpoint(payload)
+    assert serialize_checkpoint(checkpoint) == payload
+
+
+def test_unknown_budget_observe_only_no_admission_claim() -> None:
+    messages = _long_history()
+    config = ModelConfig(provider="deepseek", model="deepseek-v4-flash")
+    context = _context(config, messages)
+    assert context.k9_active is False
+    assert context.transform(_view(messages)) is None
+    context.observe(_view(messages))
+    summary = context.summary_dict()
+    assert summary["budget_state"] == "unknown"
+    assert summary["observe_only"] == 1
+    assert summary["last_over_budget"] is None
+    assert summary["unknown_budget_iterations"] == 1
+    assert context.last_checkpoint_payload is None
+
+
+def test_parallel_contexts_do_not_share_state() -> None:
+    messages_a = _long_history()
+    messages_b = [LLMMessage(role="user", content="other goal")]
+    context_a = _context(KNOWN, messages_a, memory_refs=[MemoryProvenanceRef("fact:a", "rev-a")])
+    context_b = _context(ModelConfig(provider="deepseek", model="deepseek-v4-flash"), messages_b)
+    result_a = context_a.transform(_view(messages_a))
+    assert result_a is not None
+    assert context_b.transform(_view(messages_b)) is None
+    context_a.observe(_view(result_a.messages))
+    context_b.observe(_view(messages_b))
+    assert context_a.summary_dict()["transformed"] == 1
+    assert context_b.summary_dict()["transformed"] == 0
+    assert context_b.last_checkpoint_payload is None
+    payload_a = context_a.last_checkpoint_payload
+    assert payload_a is not None
+    assert "fact:a" in json.dumps(payload_a)
+    assert context_b.summary_dict()["checkpoint_digest"] is None
+
+
+def test_responses_items_unsupported_explicit_and_not_dropped() -> None:
+    config = ModelConfig(provider="xai", model="grok")
+    messages = [
+        LLMMessage(role="user", content="goal"),
+        LLMMessage(
+            role="assistant",
+            content="",
+            responses_items=({"type": "message", "content": "native"},),
+        ),
+    ]
+    context = _context(config, messages)
+    assert context.transform(_view(messages)) is None
+    summary = context.summary_dict()
+    assert summary["last_transform_state"] == "unsupported_history"
+    assert summary["k9_active"] is False
+
+
+class _ToolBrain(Brain):
+    supports_native_tools = True
+    supports_streaming_tools = True
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.messages_seen: list[list[LLMMessage]] = []
+        self.tools_seen: list[list[ToolSpec]] = []
+
+    def generate(self, messages, config=None, tools=None):  # noqa: ANN001
+        del config
+        self.calls += 1
+        self.messages_seen.append(list(messages))
+        self.tools_seen.append(list(tools or []))
+        if self.calls == 1:
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="lookup",
+                tool_calls=[ToolCall(id="call-1", name="chat_lookup", arguments={})],
+            )
+        return LLMResult(usage=LLMUsage(0, 0, 0), text="final answer")
+
+
+def _make_agent(tmp_path: Path, brain: Brain, config: ModelConfig | None) -> Agent:
+    agent = Agent(
+        brain=brain,
+        main_config=config,
+        memory_companion_db_path=str(tmp_path / "mc.db"),
+        memory_inbox_db_path=str(tmp_path / "inbox.db"),
+    )
+    agent.memory.get_recent = lambda *args, **kwargs: []  # type: ignore[attr-defined]
+    agent.memory.get_user_prefs = lambda: []  # type: ignore[attr-defined]
+    agent.vectors.search = lambda *args, **kwargs: []  # type: ignore[attr-defined]
+    agent.tool_registry.register(
+        "chat_lookup",
+        lambda request: ToolResult.success({"output": "lookup-result"}),
+        enabled=True,
+        capability="read",
+        description="Read-only chat lookup",
+        parameters_schema={"type": "object", "properties": {}},
+        chat_exposed=True,
+    )
+    return agent
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_production_agent_entrypoint_compacts_known_budget(tmp_path: Path, streaming: bool) -> None:
+    brain = _ToolBrain()
+    agent = _make_agent(tmp_path, brain, KNOWN)
+    history = _long_history()
+    if streaming:
+        list(agent.respond_stream(history))
+    else:
+        agent.respond(history)
+    assert brain.calls == 2  # transform before each generation (AC-03)
+    for seen in brain.messages_seen:
+        total = sum(len(message.content) for message in seen)
+        assert total + len("SYS-PROMPT") <= 6000 + 200  # tool schemas counted separately
+        assert any("GOAL" in message.content for message in seen)
+    assert brain.messages_seen[-1][-1].role == "tool"
+    assert brain.messages_seen[-1][-1].tool_call_id == "call-1"
+    assert brain.tools_seen[-1]  # qualified tools unchanged (AC-05)
+
+
+def test_production_agent_unknown_budget_keeps_history(tmp_path: Path) -> None:
+    brain = _ToolBrain()
+    config = ModelConfig(provider="deepseek", model="deepseek-v4-flash")
+    agent = _make_agent(tmp_path, brain, config)
+    history = _long_history(pairs=3, size=500)
+    agent.respond(history)
+    assert brain.calls == 2
+    assert any("x" * 500 in message.content for message in brain.messages_seen[0])
+
+
+class _AutoParent:
+    response_preferences = ResponsePreferences()
+
+    def __init__(self, brain: Brain, config: ModelConfig | None) -> None:
+        self._brain = brain
+        self.main_config = config
+        self.session_id = "session-test"
+        self.user_id = "test-principal"
+        self.runtime_mode = "auto"
+        self.runtime_workspace_root = None
+        self.tools_enabled = {"safe_mode": True}
+        self.approved_categories: set[str] = set()
+        self.last_auto_state = None
+        self.tool_registry = ToolRegistry()
+        self.tool_registry.register(
+            "echo",
+            lambda request: ToolResult.success({"output": request.args["value"]}),
+            capability="read",
+            description="Echo auto input",
+            parameters_schema={
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"],
+            },
+        )
+
+        class _Tracer:
+            def log(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
+                del args, kwargs
+
+        self.tracer = _Tracer()
+
+    def _get_main_brain(self):  # noqa: ANN202
+        return self._brain
+
+    def _build_tool_gateway(self, *, budget=None):  # noqa: ANN001, ANN202
+        del budget
+        return ToolGateway(self.tool_registry)
+
+    def _append_report_block(self, text: str, **kwargs):  # noqa: ANN003, ANN202
+        del kwargs
+        return text
+
+    def _format_stop_response(self, **kwargs):  # noqa: ANN003, ANN202
+        return f"stop:{kwargs.get('what', '')}"
+
+
+class _AutoBrain(Brain):
+    supports_native_tools = True
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.messages_seen: list[list[LLMMessage]] = []
+
+    def generate(self, messages, config=None, tools=None):  # noqa: ANN001
+        del config, tools
+        self.calls += 1
+        self.messages_seen.append(list(messages))
+        if self.calls <= 8:
+            return LLMResult(
+                usage=LLMUsage(0, 0, 0),
+                text="echo",
+                tool_calls=[
+                    ToolCall(
+                        id=f"auto-{self.calls}",
+                        name="echo",
+                        arguments={"value": "z" * 1500},
+                    )
+                ],
+            )
+        return LLMResult(usage=LLMUsage(0, 0, 0), text="auto final")
+
+
+def test_production_auto_run_compacts_tool_result_history(tmp_path: Path) -> None:
+    brain = _AutoBrain()
+    parent = _AutoParent(brain, KNOWN)
+    outcome = AutoPresetRunner(parent, workspace_root=tmp_path).run("GOAL auto task")
+    assert brain.calls == 9
+    second = brain.messages_seen[-1]
+    total = sum(len(message.content) for message in second)
+    assert total + len("SYS-PROMPT") <= 6000 + 200
+    assert any("GOAL auto task" in message.content for message in second)
+    assert outcome.text
+    state = parent.last_auto_state or {}
+    summary = state.get("context_transform") or {}
+    assert summary.get("k9_active") is True
+    assert summary.get("transformed", 0) >= 1
+
+
+def test_transport_payload_uses_transformed_input_and_reserve(monkeypatch) -> None:
+    capture: list[dict] = []
+
+    def fake_post(url, **kwargs):  # noqa: ANN001, ANN202
+        capture.append({"url": url, "json": kwargs.get("json")})
+
+        class FakeResponse:
+            status_code = 200
+            encoding = "utf-8"
+
+            @staticmethod
+            def json():  # noqa: ANN205
+                return {
+                    "choices": [
+                        {
+                            "message": {"content": "OK", "role": "assistant"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                }
+
+            @staticmethod
+            def raise_for_status() -> None:
+                pass
+
+        return FakeResponse()
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    config = ModelConfig(
+        provider="deepseek",
+        model="deepseek-v4-flash",
+        system_prompt="SYS-PROMPT",
+        thinking_enabled=True,
+        max_tokens=777,
+        input_budget_chars=6000,
+        context_limit_source="route_configuration",
+    )
+    messages = _long_history()
+    context = _context(config, messages)
+    registry = ToolRegistry()
+    registry.register(
+        "chat_lookup",
+        lambda request: ToolResult.success({"output": "ok"}),
+        capability="read",
+        description="lookup",
+        parameters_schema={"type": "object", "properties": {}},
+    )
+    tools = registry.list_tool_specs()
+    result = AgentToolLoop().run(
+        brain=DeepSeekBrain(api_key="sk-test", default_config=config),
+        gateway=ToolGateway(registry),
+        messages=messages,
+        tools=tools,
+        config=config,
+        transform_generation_request=context.transform,
+        on_generation_request=context.observe,
+    )
+    assert result.error is None
+    assert len(capture) == 1
+    payload = capture[0]["json"]
+    assert payload["model"] == "deepseek-v4-flash"
+    assert payload["max_tokens"] == 777
+    assert payload["thinking"] == {"type": "enabled"}
+    assert payload["messages"][0] == {"role": "system", "content": "SYS-PROMPT"}
+    assert payload["tools"]
+    sent_chars = sum(len(str(message.get("content", ""))) for message in payload["messages"])
+    assert sent_chars <= 6000
+    assert any("GOAL" in str(message.get("content", "")) for message in payload["messages"])
+    summary = context.summary_dict()
+    assert summary["observations"] == 1
+    assert summary["last_observed_over_budget"] is False
+
+
+def test_production_route_config_example_activates_budget(tmp_path: Path) -> None:
+    example = Path("config/model_config.example.json")
+    config = load_model_configs(example)
+    assert config is not None
+    context = _context(config, [LLMMessage(role="user", content="goal")])
+    assert context.k9_active is True
+    assert context.summary_dict()["limit_source"] == "route_configuration"
+    assert context.summary_dict()["input_budget_chars"] == config.input_budget_chars

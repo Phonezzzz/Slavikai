@@ -53,6 +53,7 @@ from core.tool_gateway import ToolGateway
 from core.tool_loop import (
     AgentToolLoop,
     AgentToolLoopResult,
+    GenerationTransformResult,
     ToolLoopContinuation,
     ToolLoopExecutionError,
 )
@@ -68,6 +69,7 @@ from llm.brain_factory import create_brain
 from llm.cancellation import cancellation_requested
 from llm.capabilities import NativeToolQualification
 from llm.chatgpt_plan import ChatGPTPlanError
+from llm.context_wiring import build_production_context
 from llm.local_http_brain import LocalHttpBrain
 from llm.types import ModelConfig, ToolSpec, WebSearchEvidence
 from shared.memory_companion_models import (
@@ -887,10 +889,18 @@ class AgentToolsMixin:
                 return self._finalize_desktop_response(
                     outcome, pending.raw_input, pending.record_in_history
                 )
+            context = build_production_context(
+                config=self.main_config,
+                initial_messages=pending.continuation.history,
+                result_factory=GenerationTransformResult,
+                memory_refs=getattr(self, "last_memory_refs", ()),
+            )
             result = AgentToolLoop(max_iterations=pending.continuation.max_iterations).run(
                 brain=pending.brain,
                 gateway=self._build_tool_gateway(safe_mode_override=None),
                 messages=[],
+                on_generation_request=context.observe,
+                transform_generation_request=context.transform,
                 # The loop generates with the list it is given and uses the
                 # restored continuation only as the batch allowlist (E04-T04).
                 # It is the Chat catalog, not the run catalog: the same
