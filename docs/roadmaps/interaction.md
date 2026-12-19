@@ -1250,6 +1250,26 @@ HSTS по-прежнему за TLS-прокси. Claim
 `deployment.health_readiness` v32 остаётся partial: судьба shim (TD) и
 внешний остаток полного восстановления.
 
+**Двадцать второй срез.** Cross-origin политики классом по всем ответам
+приложения: ни один ответ не нёс `Cross-Origin-Opener-Policy` /
+`Cross-Origin-Resource-Policy` — документ закрытой поверхности делил
+browsing-context group с cross-origin opener-ом, а ответы, статика и
+download могли встраиваться cross-origin no-cors потребителем. Аудит
+`ui/src` (включая ветку #503, только чтение): единственный
+`window.open` (авторизация ChatGPT-plan) сам ставит `tab.opener=null` и
+уходит cross-origin без opener-коммуникации; iframe/embed/service-worker
+потребителей нет, CORS не предлагается. Теперь из той же одной точки
+`on_response_prepare`:
+`Cross-Origin-Opener-Policy: same-origin` и
+`Cross-Origin-Resource-Policy: same-origin`; более слабое и
+дублирующееся значение handler-а не выживает, guard-тест запрещает
+второй сайт обоих заголовков в `server/` вне hook.
+`Cross-Origin-Embedder-Policy` честно не вводится: UI может рендерить
+внешние подресурсы (markdown), `require-corp` — отдельное решение с
+аудитом внешних загрузок. HSTS по-прежнему за TLS-прокси. Claim
+`deployment.health_readiness` v33 остаётся partial: судьба shim (TD) и
+внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

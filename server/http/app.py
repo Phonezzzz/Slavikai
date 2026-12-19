@@ -212,8 +212,16 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     and ``local-network`` / ``loopback-network`` /
     ``local-network-access`` (the product itself may be served from
     loopback, LAN or Tailscale, so restricting local/loopback
-    requests could break its own same-origin API). A
-    handler-set weaker value does not survive; a handler CSP keeps
+    requests could break its own same-origin API).
+    ``Cross-Origin-Opener-Policy: same-origin`` keeps the document
+    out of a browsing-context group shared with a cross-origin
+    opener (the only ``window.open`` in the UI already nulls
+    ``tab.opener`` and navigates cross-origin without opener
+    communication), and ``Cross-Origin-Resource-Policy:
+    same-origin`` refuses cross-origin no-cors embedding of these
+    responses (the UI is served by this app; no CORS is offered
+    and no cross-origin consumer exists). A handler-set weaker
+    value does not survive; a handler CSP keeps
     its other directives, only ``frame-ancestors`` is forced.
 
     Registered via on_response_prepare so error responses from the
@@ -229,6 +237,8 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     # Assignment replaces every handler-set value, duplicates included.
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = _PERMISSIONS_POLICY
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     # A handler may set several CSP headers (browsers intersect
     # them); get() would keep only the first and assignment would
     # drop the rest, losing directives. Rewrite each in place.

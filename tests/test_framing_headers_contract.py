@@ -40,7 +40,16 @@ framing and MIME sniffing:
   ``local-network`` / ``loopback-network`` /
   ``local-network-access`` (the product itself may be served from
   loopback, LAN or Tailscale, so restricting local/loopback
-  requests could break its own same-origin API).
+  requests could break its own same-origin API),
+- ``Cross-Origin-Opener-Policy: same-origin`` (the document does
+  not share a browsing-context group with a cross-origin opener;
+  the only ``window.open`` in the UI already nulls ``tab.opener``
+  and navigates cross-origin without opener communication) and
+  ``Cross-Origin-Resource-Policy: same-origin`` (no cross-origin
+  no-cors consumer may embed these responses; the UI is served by
+  this app and no CORS is offered). ``Cross-Origin-Embedder-Policy``
+  is honestly not set: the UI may render external subresources
+  (markdown), so ``require-corp`` needs its own audit.
 
 A handler-set weaker value must not survive: the contract is applied
 at the single ``on_response_prepare`` point, next to the neutral
@@ -144,6 +153,8 @@ def _assert_contract(headers: object) -> None:
     assert get("X-Content-Type-Options") == "nosniff"
     assert headers.getall("Referrer-Policy", []) == ["no-referrer"]
     assert headers.getall("Permissions-Policy", []) == [_PERMISSIONS_POLICY]
+    assert headers.getall("Cross-Origin-Opener-Policy", []) == ["same-origin"]
+    assert headers.getall("Cross-Origin-Resource-Policy", []) == ["same-origin"]
     csp = get("Content-Security-Policy") or ""
     directives = [part.strip() for part in csp.split(";") if part.strip()]
     frame = [d for d in directives if d.startswith("frame-ancestors")]
@@ -164,6 +175,8 @@ def test_every_response_class_refuses_framing_and_sniffing(
                 "X-Content-Type-Options": "sniff",
                 "Referrer-Policy": "unsafe-url",
                 "Permissions-Policy": "camera=*, geolocation=*",
+                "Cross-Origin-Opener-Policy": "unsafe-none",
+                "Cross-Origin-Resource-Policy": "cross-origin",
                 "Content-Security-Policy": "default-src 'self'",
             },
         )
@@ -198,6 +211,10 @@ def test_every_response_class_refuses_framing_and_sniffing(
         response.headers.add("Referrer-Policy", "origin")
         response.headers.add("Permissions-Policy", "camera=*")
         response.headers.add("Permissions-Policy", "microphone=*")
+        response.headers.add("Cross-Origin-Opener-Policy", "unsafe-none")
+        response.headers.add("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+        response.headers.add("Cross-Origin-Resource-Policy", "cross-origin")
+        response.headers.add("Cross-Origin-Resource-Policy", "same-site")
         return response
 
     app.router.add_get("/ui/api/test-multi-referrer", _multi_referrer)
@@ -291,3 +308,18 @@ def test_no_handler_sets_permissions_policy_outside_the_single_hook() -> None:
     ]
     assert offenders == []
     assert "permissions-policy" in (root / hook).read_text(encoding="utf-8").lower()
+
+
+def test_no_handler_sets_cross_origin_policies_outside_the_single_hook() -> None:
+    """Same single-point rule for COOP/CORP."""
+    root = Path(__file__).resolve().parents[1] / "server"
+    hook = Path("http") / "app.py"
+    hook_text = (root / hook).read_text(encoding="utf-8").lower()
+    for header in ("cross-origin-opener-policy", "cross-origin-resource-policy"):
+        offenders = [
+            str(path.relative_to(root))
+            for path in sorted(root.rglob("*.py"))
+            if path.relative_to(root) != hook and header in path.read_text(encoding="utf-8").lower()
+        ]
+        assert offenders == [], header
+        assert header in hook_text, header
