@@ -212,11 +212,13 @@ def test_every_response_class_refuses_framing_and_sniffing(
 def test_no_handler_sets_referrer_policy_outside_the_single_hook() -> None:
     """The policy lives in one place; a handler copy would drift."""
     root = Path(__file__).resolve().parents[1] / "server"
+    hook = Path("http") / "app.py"
     offenders = [
         str(path.relative_to(root))
         for path in sorted(root.rglob("*.py"))
-        if path.name != "app.py" and "Referrer-Policy" in path.read_text(encoding="utf-8")
+        if path.relative_to(root) != hook
+        and "referrer-policy" in path.read_text(encoding="utf-8").lower()
     ]
     assert offenders == []
     # The scan must not be vacuous: the hook itself names the header.
-    assert "Referrer-Policy" in (root / "http" / "app.py").read_text(encoding="utf-8")
+    assert "referrer-policy" in (root / hook).read_text(encoding="utf-8").lower()
