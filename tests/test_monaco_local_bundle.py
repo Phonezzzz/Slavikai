@@ -48,9 +48,7 @@ _WORKER_IMPORTS = (
 
 def _ui_sources() -> list[Path]:
     sources = sorted(
-        path
-        for path in _UI_SRC.rglob("*")
-        if path.suffix in {".ts", ".tsx"} and path.is_file()
+        path for path in _UI_SRC.rglob("*") if path.suffix in {".ts", ".tsx"} and path.is_file()
     )
     assert sources, "ui/src scan found no sources -- guard would be vacuous"
     return sources
@@ -58,14 +56,21 @@ def _ui_sources() -> list[Path]:
 
 def test_no_cdn_host_in_ui_sources_or_server_csp() -> None:
     offenders: list[str] = []
-    for path in [*_ui_sources(), _APP_PY]:
+    for path in _ui_sources():
         text = path.read_text(encoding="utf-8")
         for host in _CDN_HOSTS:
-            if host in text:
-                offenders.append(f"{path.relative_to(_ROOT)}: {host}")
+            # A load needs a URL; a bare mention in a comment loads
+            # nothing and must not false-positive the guard.
+            if f"//{host}" in text:
+                offenders.append(f"{path.relative_to(_ROOT)}: //{host}")
+    app_text = _APP_PY.read_text(encoding="utf-8")
+    for host in _CDN_HOSTS:
+        # A CSP source expression needs no scheme, so the bare host
+        # is already an offence in the server policy.
+        if host in app_text:
+            offenders.append(f"{_APP_PY.relative_to(_ROOT)}: {host}")
     assert not offenders, (
-        "external CDN subresources must not return; bundle locally "
-        f"instead: {offenders}"
+        f"external CDN subresources must not return; bundle locally instead: {offenders}"
     )
 
 
