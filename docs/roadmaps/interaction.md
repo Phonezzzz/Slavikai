@@ -1225,6 +1225,31 @@ encrypted-media) политикой не ограничены и не заявл
 остаётся partial: судьба shim (TD) и внешний остаток полного
 восстановления.
 
+**Двадцать первый срез.** Остаток двадцатого среза закрыт в объёме
+документированных возможностей `Permissions-Policy`: аудит `ui/src`
+(включая ветку #503, только чтение) показал, что продукт не использует
+clipboard-read (вставка пользователем через `clipboardData` события —
+не Clipboard API), encrypted-media, web-share, gamepad,
+speaker-selection, storage-access, identity-credentials-get,
+otp-credentials, window-management, attribution-reporting,
+browsing-topics, private-state-token-issuance/-redemption,
+compute-pressure, captured-surface-control,
+ch-ua-high-entropy-values, deferred-fetch/-minimal,
+cross-origin-isolated, language-detector, language-model, translator,
+summarizer, on-device-speech-recognition, unload и
+web-app-installation — все получают пустой allowlist `=()` из той же
+одной точки `on_response_prepare`; более слабое и дублирующееся
+значение handler-а не выживает, guard второго сайта уже покрывает
+политику целиком. Честно не ограничиваются: `aria-notify`
+(канал объявлений для скринридеров, не powerful capability) и
+`local-network`/`loopback-network`/`local-network-access` (продукт сам
+может отдаваться с loopback, LAN или Tailscale, и ограничение
+local/loopback-запросов могло бы сломать его собственный same-origin
+API); будущие токены вне документированного реестра не заявляются.
+HSTS по-прежнему за TLS-прокси. Claim
+`deployment.health_readiness` v32 остаётся partial: судьба shim (TD) и
+внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

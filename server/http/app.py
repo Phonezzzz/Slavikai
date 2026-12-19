@@ -153,7 +153,19 @@ _PERMISSIONS_POLICY = (
     "ambient-light-sensor=(), battery=(), idle-detection=(), "
     "local-fonts=(), screen-wake-lock=(), xr-spatial-tracking=(), "
     "fullscreen=(), picture-in-picture=(), "
-    "publickey-credentials-get=(), publickey-credentials-create=()"
+    "publickey-credentials-get=(), publickey-credentials-create=(), "
+    "clipboard-read=(), encrypted-media=(), web-share=(), gamepad=(), "
+    "speaker-selection=(), storage-access=(), "
+    "identity-credentials-get=(), otp-credentials=(), "
+    "window-management=(), attribution-reporting=(), "
+    "browsing-topics=(), private-state-token-issuance=(), "
+    "private-state-token-redemption=(), compute-pressure=(), "
+    "captured-surface-control=(), ch-ua-high-entropy-values=(), "
+    "deferred-fetch=(), deferred-fetch-minimal=(), "
+    "cross-origin-isolated=(), language-detector=(), "
+    "language-model=(), translator=(), summarizer=(), "
+    "on-device-speech-recognition=(), unload=(), "
+    "web-app-installation=()"
 )
 
 
@@ -183,9 +195,24 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     display-capture, payment, usb, serial, bluetooth, hid, midi,
     motion/ambient sensors, battery, idle-detection, local-fonts,
     screen-wake-lock, xr-spatial-tracking, fullscreen,
-    picture-in-picture, publickey-credentials-get/-create) get an
-    empty allowlist. There is no iframe consumer to delegate any
-    of them to. A
+    picture-in-picture, publickey-credentials-get/-create, and the
+    remaining documented capabilities the product never uses:
+    clipboard-read (user paste events are not the Clipboard API),
+    encrypted-media, web-share, gamepad, speaker-selection,
+    storage-access, identity-credentials-get, otp-credentials,
+    window-management, attribution-reporting, browsing-topics,
+    private-state-token-issuance/-redemption, compute-pressure,
+    captured-surface-control, ch-ua-high-entropy-values,
+    deferred-fetch/-minimal, cross-origin-isolated,
+    language-detector, language-model, translator, summarizer,
+    on-device-speech-recognition, unload, web-app-installation)
+    get an empty allowlist. There is no iframe consumer to delegate
+    any of them to. Honestly not restricted: ``aria-notify`` (an
+    accessibility announcement channel, not a powerful capability)
+    and ``local-network`` / ``loopback-network`` /
+    ``local-network-access`` (the product itself may be served from
+    loopback, LAN or Tailscale, so restricting local/loopback
+    requests could break its own same-origin API). A
     handler-set weaker value does not survive; a handler CSP keeps
     its other directives, only ``frame-ancestors`` is forced.
 
