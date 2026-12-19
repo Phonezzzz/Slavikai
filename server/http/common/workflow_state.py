@@ -10,6 +10,7 @@ from core.postconditions import (
     check_identity,
     find_contradictory_file_state,
 )
+from server.http.common.json_numbers import is_json_int, is_json_number
 from shared.models import JSONValue
 
 
@@ -36,7 +37,7 @@ def normalize_string_list(value: object) -> list[str]:
 def normalize_json_value(value: object) -> JSONValue:
     if value is None:
         return None
-    if isinstance(value, (str, bool, int, float)):
+    if isinstance(value, (str, bool)) or is_json_number(value):
         return value
     if isinstance(value, list):
         return [normalize_json_value(item) for item in value]
@@ -200,7 +201,7 @@ def normalize_plan_payload(
                 steps.append(normalized)
     plan_revision_raw = raw.get("plan_revision")
     plan_revision = (
-        plan_revision_raw if isinstance(plan_revision_raw, int) and plan_revision_raw > 0 else 1
+        plan_revision_raw if is_json_int(plan_revision_raw) and plan_revision_raw > 0 else 1
     )
     normalized_plan: dict[str, JSONValue] = {
         "plan_id": plan_id_raw.strip(),
@@ -304,7 +305,7 @@ def normalize_task_payload(
 
 def plan_revision_value(plan: dict[str, JSONValue]) -> int:
     raw = plan.get("plan_revision")
-    if isinstance(raw, int) and raw > 0:
+    if is_json_int(raw) and raw > 0:
         return raw
     return 1
 

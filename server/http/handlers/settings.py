@@ -28,6 +28,7 @@ from server.http.common.json_body import (
     json_object_or_error,
     read_json_object,
 )
+from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import (
     KeyAccessContext,
 )
@@ -433,7 +434,7 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
             )
         if "inbox_max_items" in memory_raw:
             raw_value = memory_raw.get("inbox_max_items")
-            if isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value <= 0:
+            if not is_json_int(raw_value) or raw_value <= 0:
                 return error_response(
                     status=400,
                     message="memory.inbox_max_items должен быть положительным int.",
@@ -443,7 +444,7 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
             inbox_max_items = raw_value
         if "inbox_ttl_days" in memory_raw:
             raw_value = memory_raw.get("inbox_ttl_days")
-            if isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value <= 0:
+            if not is_json_int(raw_value) or raw_value <= 0:
                 return error_response(
                     status=400,
                     message="memory.inbox_ttl_days должен быть положительным int.",
@@ -453,7 +454,7 @@ async def handle_ui_settings_update(request: web.Request) -> web.Response:
             inbox_ttl_days = raw_value
         if "inbox_writes_per_minute" in memory_raw:
             raw_value = memory_raw.get("inbox_writes_per_minute")
-            if isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value <= 0:
+            if not is_json_int(raw_value) or raw_value <= 0:
                 return error_response(
                     status=400,
                     message="memory.inbox_writes_per_minute должен быть положительным int.",

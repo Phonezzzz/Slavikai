@@ -21,6 +21,7 @@ from server.http.common.json_body import (
     json_object_or_error,
     read_json_object,
 )
+from server.http.common.json_numbers import is_json_int
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.plan_cancellation import PlanCancellationRegistry
 from server.http.common.responses import error_response, json_response
@@ -93,7 +94,7 @@ def _plan_binding_error(
     if plan is not None and any(payload[key] != plan.get(key) for key in keys):
         details: dict[str, JSONValue] | None = None
         plan_revision = plan.get("plan_revision")
-        if isinstance(plan_revision, int) and revision != plan_revision:
+        if is_json_int(plan_revision) and revision != plan_revision:
             details = {
                 "expected_revision": plan_revision,
                 "actual_revision": revision,
@@ -489,7 +490,7 @@ async def handle_ui_plan_execute(request: web.Request) -> web.Response:
         return binding_error
     expected_revision = normalized_payload["plan_revision"]
     requested_revision = (
-        expected_revision if isinstance(expected_revision, int) and expected_revision > 0 else None
+        expected_revision if is_json_int(expected_revision) and expected_revision > 0 else None
     )
     actual_revision = _plan_revision_value(plan)
     idempotency_key = normalize_idempotency_key(request.headers.get("Idempotency-Key"))

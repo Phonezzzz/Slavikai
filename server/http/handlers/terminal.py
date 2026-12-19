@@ -6,6 +6,7 @@ from typing import cast
 from aiohttp import web
 
 from server.http.common.json_body import json_object_or_error
+from server.http.common.json_numbers import is_json_int
 from server.http.common.responses import error_response, json_response
 from server.http.common.sse import encode_sse_event
 from server.http_api import (
@@ -76,7 +77,7 @@ def _terminal_absent_payload(*, session_id: str, workspace_root: str) -> dict[st
 
 
 def _normalize_dimension(value: object, *, default: int) -> int:
-    if not isinstance(value, int):
+    if not is_json_int(value):
         return default
     if value < 1:
         return default
@@ -205,7 +206,7 @@ async def handle_ui_terminal_resize(request: web.Request) -> web.Response:
     assert payload is not None
     rows_raw = payload.get("rows")
     cols_raw = payload.get("cols")
-    if not isinstance(rows_raw, int) or not isinstance(cols_raw, int):
+    if not is_json_int(rows_raw) or not is_json_int(cols_raw):
         return error_response(
             status=400,
             message="rows и cols должны быть int.",

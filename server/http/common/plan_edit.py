@@ -11,6 +11,7 @@ from core.postconditions import (
     check_name,
     find_contradictory_file_state,
 )
+from server.http.common.json_numbers import is_json_int
 from shared.models import JSONValue
 
 
@@ -400,7 +401,7 @@ def plan_apply_edit_operation(
         step = normalize_plan_step_insert_fn(operation.get("step"))
         index_raw = operation.get("index")
         index = len(steps)
-        if isinstance(index_raw, int):
+        if is_json_int(index_raw):
             index = max(0, min(index_raw, len(steps)))
         steps.insert(index, step)
     elif op == "delete_step":

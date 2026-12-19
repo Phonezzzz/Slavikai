@@ -7,6 +7,7 @@ from aiohttp import web
 from memory.categorized_memory_store import ListPage
 from memory.triage import TriagePlan, TriageSuggestion, triage_apply, triage_preview, triage_undo
 from server.http.common.json_body import json_object_or_error
+from server.http.common.json_numbers import is_json_int
 from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from server.http_api import (
@@ -100,7 +101,7 @@ def _parse_triage_plan(raw: object) -> TriagePlan:
     counts: dict[str, int] = {}
     if isinstance(counts_raw, dict):
         for key, value in counts_raw.items():
-            if isinstance(key, str) and isinstance(value, int):
+            if isinstance(key, str) and is_json_int(value):
                 counts[key] = value
     return TriagePlan(
         plan_id=plan_id_raw.strip(),
@@ -287,7 +288,7 @@ async def handle_ui_memory_triage_preview(request: web.Request) -> web.Response:
     assert payload is not None
     limit_raw = payload.get("limit", 50)
     limit = 50
-    if isinstance(limit_raw, int) and limit_raw > 0:
+    if is_json_int(limit_raw) and limit_raw > 0:
         limit = min(limit_raw, 500)
     plan_id_raw = payload.get("plan_id")
     plan_id = plan_id_raw.strip() if isinstance(plan_id_raw, str) and plan_id_raw.strip() else None

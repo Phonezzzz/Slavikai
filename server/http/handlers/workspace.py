@@ -17,6 +17,7 @@ from server.http.common.auth import (
     _require_owner,
 )
 from server.http.common.json_body import json_object_or_error
+from server.http.common.json_numbers import is_json_int
 from server.http.common.query_params import parse_int_query_param
 from server.http.common.responses import error_response, json_response
 from server.http.common.runtime_contract import (
@@ -1354,7 +1355,7 @@ async def handle_ui_workspace_run(request: web.Request) -> web.Response:
     exit_code_raw = tool_result.data.get("exit_code")
     stdout = stdout_raw if isinstance(stdout_raw, str) else ""
     stderr = stderr_raw if isinstance(stderr_raw, str) else ""
-    exit_code = exit_code_raw if isinstance(exit_code_raw, int) else 0
+    exit_code = exit_code_raw if is_json_int(exit_code_raw) else 0
     response = json_response(
         {
             "session_id": session_id,
@@ -1434,7 +1435,7 @@ async def handle_ui_workspace_terminal_run(request: web.Request) -> web.Response
             "error": tool_result.error,
             "stdout": stdout_raw if isinstance(stdout_raw, str) else "",
             "stderr": stderr_raw if isinstance(stderr_raw, str) else "",
-            "exit_code": exit_code_raw if isinstance(exit_code_raw, int) else 0,
+            "exit_code": exit_code_raw if is_json_int(exit_code_raw) else 0,
             "cwd": cwd_raw if isinstance(cwd_raw, str) else "",
             "cwd_mode": mode_raw if isinstance(mode_raw, str) else cwd_mode,
             "root_path": str(await _workspace_root_for_session(request.app["ui_hub"], session_id)),

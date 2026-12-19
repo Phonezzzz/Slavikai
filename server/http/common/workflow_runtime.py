@@ -45,6 +45,7 @@ from llm.brain_base import Brain
 from llm.chatgpt_plan import ChatGPTPlan, ChatGPTPlanError
 from llm.types import ModelConfig, is_chatgpt_plan_provider
 from server.agent_provider import AgentScope, ScopedAgentProvider
+from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import (
     KeyAccessContext,
     ProviderKeyDelegationRequired,
@@ -732,7 +733,7 @@ def deserialize_task_packet_payload(payload: object) -> TaskPacket:
     packet_revision_raw = payload.get("packet_revision")
     packet_revision = (
         packet_revision_raw
-        if isinstance(packet_revision_raw, int) and packet_revision_raw > 0
+        if is_json_int(packet_revision_raw) and packet_revision_raw > 0
         else 1
     )
     packet_hash_raw = payload.get("packet_hash")

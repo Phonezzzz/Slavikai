@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 
 from llm.types import ModelConfig
+from server.http.common.json_numbers import is_json_int, is_json_number
 from shared.models import JSONValue
 
 
@@ -19,11 +20,10 @@ def build_model_config_snapshot(config: ModelConfig | None) -> dict[str, JSONVal
     for key in ("temperature", "top_p", "max_tokens"):
         raw = getattr(config, key)
         valid = (
-            isinstance(raw, (float, int))
-            and not isinstance(raw, bool)
+            is_json_number(raw)
             and abs(raw) <= 2**53 - 1
             and math.isfinite(raw)
-            and (key != "max_tokens" or isinstance(raw, int))
+            and (key != "max_tokens" or is_json_int(raw))
         )
         values[key] = raw if valid else None
         if raw is not None and not valid:

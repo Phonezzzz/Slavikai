@@ -1097,6 +1097,29 @@ ui_settings, preferences_store, JWT-сегмент request_identity) — не
 partial: судьба shim (TD) и внешний остаток полного восстановления;
 остатка JSON-класса больше нет.
 
+**Шестнадцатый срез.** Числовые поля JSON-тел классом целиком — честный
+остаток одиннадцатого среза закрыт. `bool` — подкласс `int`, поэтому JSON
+`true` проходил каждый `isinstance(value, int)` как единица: terminal
+rows/cols (create молча давал 1 вместо default, resize принимал), memory
+triage `limit` и counts, CAS ревизии edited plan в decision (`true`
+проходил при revision=1), index вставки шага plan-edit и sampling-числа
+chat (`temperature: true`). Один helper
+`server/http/common/json_numbers.py` (`is_json_int`/`is_json_number`,
+`type is int`, bool числом не является); мигрированы все 24 сайта
+`isinstance(..., int/float)` в `server/http/` — включая уже
+bool-исключавшие (settings, request_identity JWT dates, model config
+snapshot) и чтения persisted JSON-состояния (workflow plan/packet
+revision, workspace exit_code), чтобы класс не жил двумя формами.
+AST guard `tests/test_json_int_fields.py` запрещает голый
+`isinstance(..., int/float)` в `server/http/` (пустой скан — fail).
+Семантика отказов сохранена: где bool раньше давал 1, теперь срабатывает
+прежний путь не-числа (default, typed отказ, append в конец плана).
+Вне класса честно: `isinstance(int)` вне `server/http/` (artifact
+records уже bool-исключает, preferences/ui_session_storage — persisted
+состояние своих подсистем) и нечисловые query-параметры. Claim
+`deployment.health_readiness` v26 остаётся partial: судьба shim (TD) и
+внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

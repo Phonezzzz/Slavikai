@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
+from server.http.common.json_numbers import is_json_number
 from shared.models import LLMMessage
 
 ALLOWED_ROLES: Final[set[str]] = {"system", "user", "assistant", "tool"}
@@ -127,7 +128,7 @@ def _parse_chat_request(payload: Mapping[str, object]) -> tuple[ChatRequest | No
         if key not in payload:
             continue
         value = payload.get(key)
-        if not isinstance(value, (int, float)):
+        if not is_json_number(value):
             return None, f"{key} должен быть числом."
 
     meta_raw = payload.get("slavik_meta")

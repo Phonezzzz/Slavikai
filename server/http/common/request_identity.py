@@ -12,6 +12,7 @@ import aiohttp
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from server.http.common.json_numbers import is_json_number
 from shared.identity import normalize_email
 
 IdentityRole = Literal["owner", "member", "automation"]
@@ -193,7 +194,7 @@ def _decode_base64url(value: str) -> bytes:
 
 
 def _numeric_date(value: object, claim: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if not is_json_number(value):
         raise CloudflareAccessTokenError(f"Cloudflare Access JWT {claim} is invalid")
     return float(value)
 

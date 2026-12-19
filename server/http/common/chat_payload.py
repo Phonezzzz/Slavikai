@@ -8,6 +8,7 @@ from aiohttp import web
 from core.agent_response import AgentResponse
 from core.auto_preset import AutoRunOutcome
 from core.mwv.models import MWV_REPORT_PREFIX, VerificationStatus
+from server.http.common.json_numbers import is_json_number
 from shared.models import JSONValue, LLMMessage
 from shared.sanitize import safe_json_loads
 
@@ -229,9 +230,7 @@ def _normalize_json_value(value: object) -> JSONValue:
         return None
     if isinstance(value, bool):
         return value
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
+    if is_json_number(value):
         return value
     if isinstance(value, str):
         return value

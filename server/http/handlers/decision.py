@@ -24,6 +24,7 @@ from server.agent_provider import ScopedAgentProvider
 from server.http.common.auth import _owner_principal_id, _request_principal_id, _require_owner
 from server.http.common.idempotency import fingerprint_json_payload
 from server.http.common.json_body import json_object_or_error
+from server.http.common.json_numbers import is_json_int
 from server.http.common.key_delegation import ProviderKeyDelegationRequired
 from server.http.common.mode_transitions import build_mode_transitions
 from server.http.common.responses import error_response, json_response
@@ -1329,7 +1330,7 @@ async def _complete_ui_decision(
             if edited_plan is None:
                 return {"ok": False, "error": "edited_plan обязателен для edit_plan."}
             revision_raw = edited_plan.get("plan_revision")
-            if not isinstance(revision_raw, int) or revision_raw <= 0:
+            if not is_json_int(revision_raw) or revision_raw <= 0:
                 return {"ok": False, "error": "edited_plan.plan_revision обязателен."}
             current_revision = _plan_revision_value(plan)
             if revision_raw != current_revision:
