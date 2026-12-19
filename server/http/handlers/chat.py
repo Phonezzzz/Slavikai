@@ -17,6 +17,7 @@ from server.http.common.auth import (
     _key_access_for_request,
     _owner_principal_id,
     _request_principal_id,
+    _single_session_header,
 )
 from server.http.common.chat_payload import (
     _project_agent_response,
@@ -94,7 +95,15 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             },
         )
 
-    header_session_id = request.headers.get("X-Slavik-Session", "").strip() or None
+    try:
+        header_session_id = _single_session_header(request) or None
+    except ValueError:
+        return error_response(
+            status=400,
+            message="Все переданные session_id должны совпадать.",
+            error_type="invalid_request_error",
+            code="session_scope_mismatch",
+        )
     declared_session_ids = {
         value
         for value in (header_session_id, parsed.session_id, parsed.runtime_session_id)

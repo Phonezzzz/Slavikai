@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
-from multidict import MultiDict
+from multidict import CIMultiDict, MultiDict
 
 from core.bridge_effect_store import BridgeEffectStore
 from server.http.common.auth import _extract_ui_session_id, _resolve_ui_session_id_for_principal
@@ -183,6 +183,12 @@ def test_conflicting_session_binding_sources_are_ambiguous() -> None:
     path_conflict.match_info["session_id"] = "path-one"
     with pytest.raises(ValueError, match="ambiguous"):
         _extract_ui_session_id(path_conflict)
+    # A duplicated header is ambiguous too: headers.get first-wins.
+    for values in (("one", "two"), ("one", "one")):
+        dup_header = make_mocked_request("GET", "/ui/api/sessions")
+        dup_header._headers = CIMultiDict([("X-Slavik-Session", value) for value in values])
+        with pytest.raises(ValueError, match="ambiguous"):
+            _extract_ui_session_id(dup_header)
 
 
 def test_ambiguous_session_binding_refuses_before_creating_a_session() -> None:

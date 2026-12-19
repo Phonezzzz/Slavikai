@@ -35,6 +35,19 @@ UI_AUTH_COOKIE = "slavik_ui_auth"
 _UI_AUTH_COOKIE_CONTEXT = b"slavik-ui-auth-v1"
 
 
+def _single_session_header(request: web.Request) -> str:
+    """The one ``X-Slavik-Session`` value, ``""`` when absent.
+
+    A duplicated header is ambiguous even when both occurrences
+    agree (same rule as a duplicated query parameter): aiohttp's
+    ``headers.get`` would silently first-wins it.
+    """
+    values = request.headers.getall("X-Slavik-Session", [])
+    if len(values) > 1:
+        raise ValueError("ambiguous session binding")
+    return values[0].strip() if values else ""
+
+
 def _extract_ui_session_id(request: web.Request) -> str | None:
     """The one session this request names, ``None`` when it names none.
 
@@ -48,7 +61,7 @@ def _extract_ui_session_id(request: web.Request) -> str | None:
     declared = {
         value
         for value in (
-            request.headers.get("X-Slavik-Session", "").strip(),
+            _single_session_header(request),
             request.match_info.get("session_id", "").strip(),
             request.match_info.get("thread_id", "").strip(),
             request.match_info.get("workspace_session_id", "").strip(),

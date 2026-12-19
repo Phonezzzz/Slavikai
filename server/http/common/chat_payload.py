@@ -8,6 +8,7 @@ from aiohttp import web
 from core.agent_response import AgentResponse
 from core.auto_preset import AutoRunOutcome
 from core.mwv.models import MWV_REPORT_PREFIX, VerificationStatus
+from server.http.common.auth import _single_session_header
 from server.http.common.json_numbers import is_json_number
 from shared.models import JSONValue, LLMMessage
 from shared.sanitize import safe_json_loads
@@ -18,7 +19,7 @@ MAX_TOTAL_ATTACHMENTS_CHARS: Final[int] = 160_000
 
 
 def _extract_session_id(request: web.Request, payload: dict[str, object]) -> str | None:
-    header_value = request.headers.get("X-Slavik-Session", "").strip()
+    header_value = _single_session_header(request)
     if header_value:
         return header_value
     meta_raw = payload.get("slavik_meta")
