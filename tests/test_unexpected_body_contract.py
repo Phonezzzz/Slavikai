@@ -324,6 +324,10 @@ def _actual_bodyless_routes() -> frozenset[tuple[str, str]]:
     assert functions
 
     def reads_body(start: tuple[str, str]) -> bool:
+        # A handler the scanner cannot see must fail loudly, never
+        # silently classify as bodyless and demand a registry entry
+        # that would block bodies the handler actually expects.
+        assert start in functions, f"handler {start} not in scanned functions"
         seen: set[tuple[str, str]] = set()
         stack = [start]
         while stack:
