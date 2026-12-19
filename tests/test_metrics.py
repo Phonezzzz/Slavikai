@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from math import prod
 from pathlib import Path
 from typing import cast
 
@@ -67,8 +68,10 @@ def test_registry_snapshot_reports_all_series_as_zero() -> None:
     assert snapshot["scope"] == "process"
     assert snapshot["reset"] == "process_restart"
     assert isinstance(snapshot["started_at"], str)
+    # One series per label-value combination, not per label value:
+    # a two-label metric contributes the product.
     expected = sum(
-        len(values) for labels in METRIC_DEFINITIONS.values() for values in labels.values()
+        prod(len(values) for values in labels.values()) for labels in METRIC_DEFINITIONS.values()
     )
     total = sum(len(series) for series in snapshot["metrics"].values())
     assert total == expected

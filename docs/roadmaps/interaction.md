@@ -1396,6 +1396,38 @@ Cloudflare Access и health-пробы не ломаются, UI `location.searc
 `deployment.health_readiness` v37 остаётся partial: судьба shim (TD)
 и внешний остаток полного восстановления.
 
+**Двадцать седьмой срез.** Typed-отказы роутера (404/405) классом по
+машинным поверхностям. Все handler-отказы API уже были typed JSON с
+стабильным `error.code`, но два отказа, которые handler не производит,
+— несовпавший путь и совпавший путь с неверным методом — отвечали
+голым `text/plain` роутера aiohttp («404: Not Found» / «405: Method
+Not Allowed») на `/ui/api/`, `/v1/`, `/slavik/` и `/healthz`: клиент,
+парсящий `error.code` (UI, automation), ломался ровно на отказах «этого
+endpoint-а нет / не этим методом», а `Allow` при 405 не был закреплён
+никаким контрактом. Теперь одна точка
+(`server/http/router_errors.py`, внешняя middleware) переводит
+`HTTPNotFound`/`HTTPMethodNotAllowed` на машинных поверхностях в typed
+JSON (`not_found` / `method_not_allowed`), `Allow` сохраняется дословно
+и дублируется в `details.allow`, классификация — по нормализованному
+пути (повторные слэши и dot-сегменты, то же правило, что у
+cache-контракта, теперь одна общая функция), путь клиента не эхоится,
+метрика `router_refusals_total` — только класс поверхности и причина.
+Inventory-тест проходит OPTIONS по каждому зарегистрированному
+API-маршруту (пустой скан — fail): typed 405, `Allow` называет все
+зарегистрированные методы пути (литеральный путь, совпадающий с
+соседним pattern-ресурсом, честно получает и его методы от роутера).
+Precedence не меняется: unauth API по-прежнему 401 до роутера
+(существование маршрутов не утекает), cross-site мутация — 403
+`invalid_origin`, даже если метод тоже неверный; CORS не изобретается
+— OPTIONS это typed 405 с `Allow`. Документ и статика честно вне
+класса: браузерная поверхность, plain-отказ роутера остаётся; ошибки
+HTTP-парсера до маршрутизации — тот же reverse-proxy seam. Честный
+остаток: внешние markdown-картинки (`img-src http: https:`),
+`style-src 'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki; COEP
+`credentialless` — отдельное решение, HSTS за TLS-прокси. Claim
+`deployment.health_readiness` v38 остаётся partial: судьба shim (TD)
+и внешний остаток полного восстановления.
+
 
 ### Поддержание E02
 

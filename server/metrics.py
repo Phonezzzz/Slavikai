@@ -71,6 +71,12 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
     "unknown_query_parameter_denials_total": {
         "surface": frozenset({"ui_api", "automation"}),
     },
+    # E08 typed router refusals: 404/405 on the machine surfaces by
+    # surface class and reason only -- never the path or method.
+    "router_refusals_total": {
+        "surface": frozenset({"ui_api", "automation", "health"}),
+        "reason": frozenset({"not_found", "method_not_allowed"}),
+    },
 }
 
 

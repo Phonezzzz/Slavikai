@@ -79,6 +79,7 @@ from server.http.common.runtime_model_state import (
 )
 from server.http.effects_gate import effects_disabled_middleware
 from server.http.query_gate import unknown_query_parameter_middleware
+from server.http.router_errors import classification_path, router_error_middleware
 from server.observability import install_structured_logging, log_event
 from server.preferences_store import PreferencesStore
 from server.principal_storage import (
@@ -323,28 +324,6 @@ _PRIVATE_API_PREFIXES = ("/ui/api/", "/v1/", "/slavik/")
 _PRIVATE_API_PATHS = frozenset({"/ui/api", "/v1", "/slavik"})
 
 
-def _classification_path(path: str) -> str:
-    """Collapse repeated slashes and dot segments for classification.
-
-    Routing does not match ``//ui/api/...`` or ``/ui//api/...``
-    (they 404 before any handler), but the cache contract is about
-    the API surface, not the spelling: an error response on a
-    respelled API path is still an API response. Normalizing only
-    for this check can at worst add ``no-store`` to a response
-    whose normalized form lands on an API prefix.
-    """
-    segments: list[str] = []
-    for segment in path.split("/"):
-        if segment in ("", "."):
-            continue
-        if segment == "..":
-            if segments:
-                segments.pop()
-            continue
-        segments.append(segment)
-    return "/" + "/".join(segments)
-
-
 async def _private_api_cache_header(request: web.Request, response: web.StreamResponse) -> None:
     """Cache-Control: no-store on every private API response.
 
@@ -373,7 +352,7 @@ async def _private_api_cache_header(request: web.Request, response: web.StreamRe
     HTTP parser errors before routing, without this hook -- the
     same whole-ingress seam as the Server header above.
     """
-    path = _classification_path(request.path)
+    path = classification_path(request.path)
     if path not in _PRIVATE_API_PATHS and not path.startswith(_PRIVATE_API_PREFIXES):
         return
     existing = response.headers.getall("Cache-Control", [])
@@ -563,6 +542,7 @@ def create_app(
     app = web.Application(
         client_max_size=config_max_bytes,
         middlewares=[
+            router_error_middleware,
             api.auth_gate_middleware,
             effects_disabled_middleware,
             unknown_query_parameter_middleware,
