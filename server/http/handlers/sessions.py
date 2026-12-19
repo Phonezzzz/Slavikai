@@ -66,6 +66,7 @@ from server.http_api import (
     _sanitize_download_filename,
     _serialize_persisted_session,
     _session_not_found_response,
+    _single_session_header,
     _utc_iso,
     _workspace_root_for_session,
 )
@@ -1347,7 +1348,15 @@ async def handle_ui_session_delete(request: web.Request) -> web.Response:
 
 async def handle_ui_paused_model_request(request: web.Request) -> web.Response:
     hub: UIHub = request.app["ui_hub"]
-    session_id = request.headers.get(UI_SESSION_HEADER, "").strip()
+    try:
+        session_id = _single_session_header(request)
+    except ValueError:
+        return error_response(
+            status=400,
+            message="Все переданные session_id должны совпадать.",
+            error_type="invalid_request_error",
+            code="session_scope_mismatch",
+        )
     if not session_id:
         return error_response(
             status=400,

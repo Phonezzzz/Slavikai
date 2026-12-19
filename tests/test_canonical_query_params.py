@@ -274,3 +274,35 @@ def test_no_handler_reads_query_parameters_directly() -> None:
                 offenders.append(f"{path.relative_to(root)}:{node.lineno}: {ast.unparse(node)}")
     assert scanned > 0
     assert offenders == []
+
+
+def test_no_handler_reads_session_header_directly() -> None:
+    """Guard the class: every ``X-Slavik-Session`` read in
+    ``server/http/`` goes through ``_single_session_header``
+    (duplicates refused), never ``headers.get`` first-wins --
+    by literal or by the ``UI_SESSION_HEADER`` constant."""
+    root = Path(__file__).resolve().parent.parent / "server" / "http"
+    offenders: list[str] = []
+    scanned = 0
+    for path in sorted(root.rglob("*.py")):
+        if path.name == "auth.py":
+            continue
+        scanned += 1
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"get", "getall"}
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "headers"
+                and node.args
+            ):
+                continue
+            arg = node.args[0]
+            if (isinstance(arg, ast.Constant) and arg.value == "X-Slavik-Session") or (
+                isinstance(arg, ast.Name) and arg.id == "UI_SESSION_HEADER"
+            ):
+                offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+    assert scanned > 0
+    assert offenders == []
