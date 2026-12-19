@@ -430,7 +430,7 @@ async def unknown_query_parameter_middleware(
         return await handler(request)
     method = "GET" if request.method == "HEAD" else request.method
     allowed = QUERY_PARAMETERS.get((method, resource.canonical), frozenset())
-    if set(request.query) <= allowed:
+    if all(name in allowed for name in request.query):
         return await handler(request)
     increment_metric("unknown_query_parameter_denials_total", surface=_surface(request.path))
     return error_response(
