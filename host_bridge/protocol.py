@@ -385,6 +385,8 @@ REGISTERED_BRIDGE_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "screenshot_failed",
         "snapshot_inconsistent",
         "spawn_failed",
+        "spill_not_recorded",
+        "spill_unavailable",
         "stale_generation",
         "stale_screenshot",
         "stale_snapshot",
