@@ -732,9 +732,7 @@ def deserialize_task_packet_payload(payload: object) -> TaskPacket:
         raise ValueError("task_packet.goal должен быть строкой.")
     packet_revision_raw = payload.get("packet_revision")
     packet_revision = (
-        packet_revision_raw
-        if is_json_int(packet_revision_raw) and packet_revision_raw > 0
-        else 1
+        packet_revision_raw if is_json_int(packet_revision_raw) and packet_revision_raw > 0 else 1
     )
     packet_hash_raw = payload.get("packet_hash")
     packet_hash = packet_hash_raw.strip() if isinstance(packet_hash_raw, str) else ""
