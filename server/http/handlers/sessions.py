@@ -888,7 +888,9 @@ async def handle_ui_session_history_get(request: web.Request) -> web.Response:
             code="invalid_request_error",
         )
     assert lane is not None
-    messages = await hub.get_session_history(session_id, lane=lane)
+    messages = await hub.get_session_history(
+        session_id, lane=cast(Literal["chat", "workspace"], lane)
+    )
     if messages is None:
         return error_response(
             status=404,
