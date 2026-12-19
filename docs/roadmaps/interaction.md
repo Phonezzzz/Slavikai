@@ -202,11 +202,21 @@ worker не расширена, деградация честно
 `indicator_first_observed_ms`/`indicator_observed_before_return`
 (вид pill — upstream CUL, pre-effect gate seam); password hard
 deny покрыт офлайн классом, метод live-повтора — одноразовое
-Gtk.PasswordEntry окно без секрета (чеклист design §9.3). Claim
-`runtime.host_bridge.daemon` v41, по-прежнему partial: повторная
-узкая live-проверка четырёх пунктов со свежим согласием Owner,
-включение confinement по умолчанию только после неё и T11
-acceptance остаются открытыми.
+Gtk.PasswordEntry окно без секрета (чеклист design §9.3). Повторный live
+2026-12-19 вечером: targeted screenshot, spill relay и password
+click/set_text deny proven; indicator before_return/визуально и
+click_at password deny — нет (быстрый AT-SPI click ~6 мс раньше
+сэмплера, pill CUL эмитит внутри вызова; node bounds у origin окна,
+point->node неоднозначен, отказал portal mapping). Офлайн-исправления
+классом: pre-dispatch indicator announce через upstream helper
+(agent+tool закрытый набор, ожидание наблюдения + dwell, evidence
+`indicator_announced_before_dispatch`) и fail-closed password
+геометрия click_at + coordinate mapping валидация/typed
+`coordinate_unmapped` до dispatch. Claim
+`runtime.host_bridge.daemon` v42, по-прежнему partial: узкий
+live-повтор двух пунктов по стоящему согласию Owner, включение
+confinement по умолчанию только после proven (включая визуальное
+подтверждение indicator) и T11 acceptance остаются открытыми.
 
 **Пакет.** `docs/refinement/E03-T11.md`. Design границы FS-изоляции демона (grant matrix, self-Landlock vs split, решение TD/Owner): `docs/refinement/e03-t11-daemon-fs-boundary-design.md`.
 

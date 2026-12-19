@@ -65,7 +65,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
+import socket
 import stat
 import threading
 import time
@@ -78,6 +80,7 @@ from pathlib import Path
 from typing import Final, Protocol
 
 from core.desktop_security import DesktopPathSecurity
+from host_bridge.broker import INDICATOR_ANNOUNCE_TOOLS
 from host_bridge.broker_client import BrokerClient
 from host_bridge.effect import EffectEmitter
 from host_bridge.fs import (
@@ -280,6 +283,23 @@ INDICATOR_QUIESCE_POLL_S: Final[float] = 0.25
 # (auto-hide 8 s); this service cannot widen it, only sample faster
 # and record when the pill was first seen.
 INDICATOR_SAMPLE_POLL_S: Final[float] = 0.1
+# Pre-dispatch indicator announce (§9.3 repeat live 2026-12-19): a fast
+# AT-SPI click returns in ~6 ms, before any sampler poll can observe
+# the pill CUL emits INSIDE the call just before dispatch, so
+# indicator_observed_before_return was stably False and the Owner did
+# not see the pill before the effect. The service therefore announces
+# its OWN pill before dispatch through the same upstream overlay
+# helper CUL reports to (datagram socket in XDG_RUNTIME_DIR, agent +
+# tool only — never text/keys/coords), waits until the extension
+# state proves that exact pill visible, and dwells briefly so a human
+# can see it before the effect. CUL still emits its own event inside
+# the call; the announce precedes it, it does not replace it. An
+# announce that cannot be observed refuses the call before dispatch
+# (indicator_unavailable) — no unindicated input.
+INDICATOR_ANNOUNCE_TIMEOUT_S: Final[float] = 2.0
+INDICATOR_ANNOUNCE_POLL_S: Final[float] = 0.02
+INDICATOR_ANNOUNCE_DWELL_S: Final[float] = 0.3
+INDICATOR_HELPER_SOCKET_NAME: Final[str] = "computer-use-linux-indicator.sock"
 # Window ids are unsigned 32-bit (Mutter/X11): owner-live §9.3
 # 2026-12-19 discovery returned window_id=2470903499 (> 2**31 - 1)
 # and the signed bound refused targeted screenshot/click/activate
@@ -413,6 +433,19 @@ def _is_portal_denied(message: str) -> bool:
     distinguishable from other backend failures. Shared by the
     service (ok=false result) and the backend (isError) paths."""
     return "denied or cancelled" in message.lower()
+
+
+def _is_portal_coordinate_unmapped(message: str) -> bool:
+    """CUL's portal coordinate-mapping refusal (pinned v0.7.62
+    ``portal_coordinate_error``): the capture point could not be
+    mapped safely to the complete shared desktop (multi-monitor:
+    the portal session shared only part of the desktop, monitor
+    scales differ, or CUL has no capture size for this session) and
+    input was NOT sent. Reported as the typed code
+    ``coordinate_unmapped``, not a generic backend_error, so the
+    caller knows sharing the complete desktop is the remedy and no
+    effect happened."""
+    return "could not be mapped safely to the complete shared desktop" in message.lower()
 
 
 def _route_from_message(message: str | None) -> str:
@@ -754,30 +787,92 @@ def _check_binary(config: DesktopConfig) -> None:
 
 @dataclass(frozen=True)
 class IndicatorEvidence:
-    """Pill observation evidence for one control call (§9.3 fix-pass).
+    """Pill observation evidence for one control call (§9.3).
 
-    ``first_observed_ms`` is the offset from dispatch start to the
-    first sampler observation of this call's pill (None when never
-    observed); ``observed_before_return`` is True only when that
-    observation happened while the backend call was still running,
-    i.e. the pill was seen before the effect returned — the order
-    evidence the owner-live check needs. It does NOT claim a
-    pre-effect gate: on pinned CUL the pill is emitted inside the
-    tool call just before dispatch (see _check_indicator), so for
-    AT-SPI ops observation is concurrent with dispatch, and the
-    honest fields say exactly that.
+    ``announced_before_dispatch`` is True when the service's own
+    pre-dispatch announce pill (agent + this op) was observed visible
+    and dwelled on BEFORE the backend call started — the pre-effect
+    indication the repeat owner-live check needs. In that case
+    ``first_observed_ms`` is negative: the offset from dispatch start
+    back to the announce observation. Without an announce (never on
+    the control path today; kept for sampler-only callers) it is the
+    offset from dispatch start to the first sampler observation, and
+    ``observed_before_return`` is True only when that observation
+    happened while the backend call was still running. Timing fields
+    are never upgraded: a pill first seen by the post-return sample
+    keeps ``observed_before_return=False``.
     """
 
     observed: bool
     first_observed_ms: int | None
     observed_before_return: bool
+    announced_before_dispatch: bool = False
 
     def to_public(self) -> dict[str, object]:
         return {
             "indicator_observed": self.observed,
             "indicator_first_observed_ms": self.first_observed_ms,
             "indicator_observed_before_return": self.observed_before_return,
+            "indicator_announced_before_dispatch": self.announced_before_dispatch,
         }
+
+
+@dataclass(frozen=True)
+class IndicatorBaseline:
+    """Clean pre-call pill state + announce proof for one control call.
+
+    ``state`` is the baseline BEFORE the announce (hidden, or a
+    different tool — a stale same-op pill quiesces/refuses first), so
+    the sampler can attribute a pill to this call.
+    ``announced_observed_at_mono`` is when the announced pill was
+    first observed visible, before dispatch.
+    """
+
+    state: dict[str, object]
+    announced_observed_at_mono: float
+
+
+def send_indicator_announce(runtime_dir: Path, *, agent: str, tool: str) -> None:
+    """Send one announce datagram to the upstream indicator helper.
+
+    The helper (``computer-use-linux-indicator``, started by CUL on
+    its first action) forwards events to the GNOME Shell extension
+    over a connection it holds open, so the pill persists; a one-shot
+    ``gdbus ShowIndicator`` caller would hide the pill again when its
+    unique bus name disappears (extension owner-disconnect hide).
+    Only agent + tool are sent — the closed tool set is validated
+    here and again at the broker seam, and no text/keys/coords ever
+    ride the announce. Raises DesktopError(indicator_unavailable)
+    on any failure; the caller refuses before dispatch.
+    """
+    if tool not in INDICATOR_ANNOUNCE_TOOLS:
+        raise DesktopError(
+            "indicator_unavailable", f"indicator announce tool {tool!r} is not allowlisted"
+        )
+    path = runtime_dir / INDICATOR_HELPER_SOCKET_NAME
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise DesktopError(
+            "indicator_unavailable",
+            f"indicator helper socket is not present: {exc}",
+        ) from exc
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise DesktopError(
+            "indicator_unavailable",
+            "indicator helper socket is not an owner-owned socket; refusing to announce",
+        )
+    payload = json.dumps({"agent": agent, "tool": tool}).encode("utf-8")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(1.0)
+        sock.sendto(payload, str(path))
+    except OSError as exc:
+        raise DesktopError(
+            "indicator_unavailable", f"indicator announce datagram failed: {exc}"
+        ) from exc
+    finally:
+        sock.close()
 
 
 @dataclass
@@ -1225,6 +1320,14 @@ class DesktopBackend(Protocol):
     def get_indicator_state(self, *, token: CancelToken | None = None) -> dict[str, object]:
         """Parsed GetIndicatorState JSON from the GNOME Shell extension
         D-Bus interface (visible, agent, tool, text, pointer, ...)."""
+
+    def announce_indicator(self, *, tool: str, token: CancelToken | None = None) -> None:
+        """Show this agent's pill for ``tool`` before dispatch (§9.3).
+
+        Agent + tool only, through the upstream indicator helper;
+        raises DesktopError(indicator_unavailable) when the helper
+        cannot be reached. The service then waits for the extension
+        state to prove the pill visible before dispatching."""
 
 
 def _normalize_client_type(raw: object) -> str:
@@ -4811,94 +4914,93 @@ class HostDesktopService:
         return state
 
     def _check_indicator(
-        self, backend: DesktopBackend, token: CancelToken, *, op: str
-    ) -> dict[str, object]:
-        """Pre-call indicator check (§4.7) + F6 freshness baseline
-        (DEC-T11-F6-001 variant A). Returns the baseline pill state
-        for the sampler.
+        self, backend: DesktopBackend, token: CancelToken, *, op: str, dwell: bool = True
+    ) -> IndicatorBaseline:
+        """Pre-dispatch indicator gate (§4.7 + F6 + §9.3 announce).
 
-        The GNOME Shell extension pill mechanism must be live AND,
-        when a pill is showing, be OURS. The pill is hidden when idle
-        (the extension auto-hides it 8 s after an event), so
-        ``visible is False`` pre-call is NORMAL and passes — the check
-        proves the mechanism ANSWERS and is well-formed. When a pill IS
-        visible it must name this agent: a pill from another agent
-        event must not satisfy the check.
-
-        F6 freshness — the part this check CAN enforce: the extension
-        state carries no event id or timestamp, only agent + tool
-        (extension.js ``state()``), so a visible pill naming this
-        agent and the operation about to run may be the PREVIOUS
-        call's, and an old pill of the same agent and operation is NOT
-        proof of a fresh pill for this call. When the baseline pill
-        shows this agent + this op, the service QUIESCES: it polls
-        until the pill hides (bounded by
-        INDICATOR_QUIESCE_TIMEOUT_S — the pill auto-hides 8 s after an
-        event) and only then dispatches, so any pill observed during
-        the call is attributable to this call. A pill that never hides
-        is a typed refusal (``indicator_unavailable``), NO dispatch.
-        A baseline showing a DIFFERENT tool (or hidden) is already
-        clean: only this call can emit this op's pill.
-
-        The operation is deliberately NOT matched as a refusal when
-        the baseline shows a different tool (Codex #213 wave 1,
-        P1 4764730546 as written is a false positive on this point):
-        the pill at pre-call time shows the LAST tool that emitted an
-        event — a screenshot, an observe-with-screenshot, or the
-        previous call op (CUL server.rs:943/1358/2084) — never the op
-        about to run (its event is emitted only when the action itself
-        executes). The op match belongs to the sampler DURING the call
-        (_run_with_indicator_sampling), where the pill must show the
-        current op.
-
-        HONEST LIMITATION (DEC-T11-F6-001, for DOT): a pre-EFFECT
-        pill gate is NOT achievable on pinned CUL v0.7.62 via MCP. The
-        server emits the indicator event INSIDE the tool call,
-        milliseconds before dispatch, with no wait and no confirmation
-        channel: semantic click does indicator.action("click") then
-        immediately invoke_accessibility_action (server.rs:2476);
-        keys()/text() dispatch immediately after their event; pointer()
-        sleeps GLIDE 350 ms only as a cosmetic cursor glide after a
-        successful datagram send (indicator.rs). send() is
-        best-effort and its return is ignored by action()/keys()/
-        text(). There is no announce-only tool: the only way to
-        produce a pill for the current op is to execute the op. What
-        this service CAN guarantee, and does: (1) the mechanism
-        answers and the pill is ours pre-call; (2) no dispatch on a
-        stale same-op pill (quiesce-or-refuse above); (3) a pill
-        observed during the call is fresh (clean baseline); (4) a call
-        whose pill was never observed is never confirmed (unverified),
-        even when re-observation agrees — and an already-sent or
-        unknown effect is NEVER recorded as no_effect. For
-        portal-routed ops the pill is observed during the consent
-        wait, i.e. before the effect; for AT-SPI ops the pill is
-        emitted inside the call just before dispatch, so the
-        observation is concurrent with the effect, not a gate on it.
-        The residual pre-effect gap for AT-SPI ops stays disclosed;
-        closing it needs a CUL-side control point (upstream), not a
-        service-side wait.
+        1. Mechanism + freshness baseline (DEC-T11-F6-001 variant A):
+        the extension must answer, a visible pill must be ours, and a
+        stale same-op pill (no event id exists to tell it from a fresh
+        one) quiesces until it hides or refuses typed — no dispatch
+        on a pill that may be the previous call's.
+        2. Announce (§9.3 repeat live 2026-12-19): pinned CUL emits
+        its pill INSIDE the tool call milliseconds before dispatch
+        with no wait (semantic click: indicator.action("click") then
+        immediately invoke_accessibility_action, server.rs:2476), and
+        a fast AT-SPI click returns in ~6 ms — before any sampler
+        poll, and before a human can see the pill. There is no
+        announce-only CUL tool. The service therefore shows its own
+        pill for this op BEFORE dispatch through the same upstream
+        indicator helper CUL reports to (agent + tool only, closed
+        tool set; see send_indicator_announce), waits until the
+        extension state proves that exact pill visible (bounded by
+        INDICATOR_ANNOUNCE_TIMEOUT_S), and dwells
+        INDICATOR_ANNOUNCE_DWELL_S so the Owner can see it before
+        the effect. ``dwell=False`` only for click_at, whose CUL
+        pointer path already glides 350 ms after its own emission
+        before input. An announce that fails or is never observed
+        refuses typed (indicator_unavailable) BEFORE dispatch — the
+        call never runs unindicated. CUL still emits its own event
+        inside the call (resetting the pill's 8 s auto-hide); the
+        announce precedes the effect, it does not forge CUL's event
+        or claim the effect happened.
         """
         state = self._read_indicator_state(backend, token)
-        if not state.get("visible") or state.get("tool") != op:
-            return state
-        # Stale same-op pill: quiesce until it hides (or shows a
-        # different tool), bounded; a pill that never hides refuses
-        # the call before any dispatch.
-        deadline = time.monotonic() + INDICATOR_QUIESCE_TIMEOUT_S
+        if state.get("visible") and state.get("tool") == op:
+            # Stale same-op pill: quiesce until it hides (or shows a
+            # different tool), bounded; a pill that never hides
+            # refuses the call before any dispatch.
+            deadline = time.monotonic() + INDICATOR_QUIESCE_TIMEOUT_S
+            while True:
+                token.check()
+                if time.monotonic() >= deadline:
+                    raise DesktopError(
+                        "indicator_unavailable",
+                        "GNOME Shell extension pill still shows this agent "
+                        f"and operation {op!r} from a previous call after "
+                        f"{INDICATOR_QUIESCE_TIMEOUT_S:.0f} s: a fresh pill "
+                        "for this call cannot be proven, refusing before dispatch",
+                    )
+                time.sleep(INDICATOR_QUIESCE_POLL_S)
+                state = self._read_indicator_state(backend, token)
+                if not state.get("visible") or state.get("tool") != op:
+                    break
+        baseline_state = state
+        token.check()
+        try:
+            backend.announce_indicator(tool=op, token=token)
+        except DesktopError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - any failure is unavailable
+            raise DesktopError(
+                "indicator_unavailable", f"indicator announce failed: {exc}"
+            ) from exc
+        deadline = time.monotonic() + INDICATOR_ANNOUNCE_TIMEOUT_S
         while True:
             token.check()
+            announced = self._read_indicator_state(backend, token)
+            if announced.get("visible") and announced.get("tool") == op:
+                observed_at = time.monotonic()
+                break
             if time.monotonic() >= deadline:
                 raise DesktopError(
                     "indicator_unavailable",
-                    "GNOME Shell extension pill still shows this agent "
-                    f"and operation {op!r} from a previous call after "
-                    f"{INDICATOR_QUIESCE_TIMEOUT_S:.0f} s: a fresh pill "
-                    "for this call cannot be proven, refusing before dispatch",
+                    f"announced indicator pill for operation {op!r} was not "
+                    f"observed visible within {INDICATOR_ANNOUNCE_TIMEOUT_S:.0f} s; "
+                    "refusing before dispatch",
                 )
-            time.sleep(INDICATOR_QUIESCE_POLL_S)
-            state = self._read_indicator_state(backend, token)
-            if not state.get("visible") or state.get("tool") != op:
-                return state
+            time.sleep(INDICATOR_ANNOUNCE_POLL_S)
+        if dwell:
+            # Human-visible dwell before the effect; token-checked in
+            # slices so STOP during the dwell still prevents dispatch.
+            dwell_deadline = time.monotonic() + INDICATOR_ANNOUNCE_DWELL_S
+            while True:
+                token.check()
+                remaining = dwell_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(remaining, 0.05))
+        return IndicatorBaseline(state=baseline_state, announced_observed_at_mono=observed_at)
 
     def _sample_indicator(
         self,
@@ -4906,13 +5008,13 @@ class HostDesktopService:
         token: CancelToken,
         *,
         op: str,
-        baseline: dict[str, object] | None = None,
+        baseline: IndicatorBaseline | None = None,
     ) -> bool:
         """One pill observation: visible + our agent + this op's tool.
 
         A sample that fails (extension unreachable mid-call) is not an
         observation — it returns False, never raises. With a baseline
-        (the pre-call pill from _check_indicator), a sample counts
+        (the pre-announce pill from _check_indicator), a sample counts
         only when the baseline could not be the pill being seen: the
         baseline was hidden, or it showed a different tool.
         _check_indicator already guarantees a clean baseline at
@@ -4931,7 +5033,11 @@ class HostDesktopService:
             or state.get("tool") != op
         ):
             return False
-        if baseline is not None and baseline.get("visible") and baseline.get("tool") == op:
+        if (
+            baseline is not None
+            and baseline.state.get("visible")
+            and baseline.state.get("tool") == op
+        ):
             return False
         return True
 
@@ -4942,33 +5048,21 @@ class HostDesktopService:
         token: CancelToken,
         *,
         op: str,
-        baseline: dict[str, object] | None = None,
+        baseline: IndicatorBaseline | None = None,
     ) -> tuple[dict[str, object], IndicatorEvidence]:
-        """Run a portal call while sampling the extension pill every
-        INDICATOR_SAMPLE_POLL_S (0.1 s). Returns (result, evidence):
-        whether the pill
-        was visible with our client name AND this operation tool at any
-        sample (Codex #213 wave 1, P1 4764730546: the op match belongs
-        HERE — during the call the pill must show the current op, since
-        CUL emits the action event when the action executes). A final
-        synchronous sample runs right after the call returns: a fast
-        call can finish before the first poll, but the pill stays
-        visible ~8 s after the event, so a pill showing this op right
-        after the call still proves the call was indicated. The pill
-        is mandatory as a mechanism (pre-call check) and as
-        observation (Codex #213 wave 5, P1 4780801570): a call whose
-        pill was never observed is never confirmed (unverified), even
-        when re-observation agrees. DEC-T11-F6-001 variant A adds the
-        freshness baseline: the sampler counts only pills that cannot
-        be the pre-call pill (see _sample_indicator), and a stale
-        same-op pill refuses the call before dispatch in
-        _check_indicator. What the sampler CANNOT do on pinned CUL
-        v0.7.62 is gate the effect itself — the pill is emitted inside
-        the tool call just before dispatch (see _check_indicator's
-        honest limitation); the sampler observes, it does not block.
-        The evidence records WHEN the pill was first seen relative to
-        dispatch start and whether that was before the call returned
-        (§9.3 fix-pass: order evidence, not a pre-effect gate claim).
+        """Run a control call while sampling the extension pill.
+
+        The announce in _check_indicator already proved this op's
+        pill visible BEFORE dispatch; that proof is the evidence
+        (announced_before_dispatch, negative first_observed_ms). The
+        sampler (immediate first sample, then every
+        INDICATOR_SAMPLE_POLL_S) plus a final synchronous sample stay
+        as the during/after observation for sampler-only callers and
+        as defense-in-depth: a call whose pill was never observed by
+        any path is never confirmed (unverified), even when
+        re-observation agrees (Codex #213 wave 5, P1 4780801570).
+        Timing is honest: a pill first seen by the post-return sample
+        keeps observed_before_return=False.
         """
         done = threading.Event()
         started = time.monotonic()
@@ -4979,6 +5073,12 @@ class HostDesktopService:
                 first_observed_ms.append(int((time.monotonic() - started) * 1000))
 
         def sampler() -> None:
+            # Immediate first sample: the announced pill is already
+            # visible at dispatch start, and a fast AT-SPI call can
+            # return before a 0.1 s poll would ever run (§9.3).
+            if self._sample_indicator(backend, token, op=op, baseline=baseline):
+                note_observed()
+                return
             while not done.wait(INDICATOR_SAMPLE_POLL_S):
                 if self._sample_indicator(backend, token, op=op, baseline=baseline):
                     note_observed()
@@ -4995,11 +5095,21 @@ class HostDesktopService:
         if not first_observed_ms and self._sample_indicator(
             backend, token, op=op, baseline=baseline
         ):
-            # Final synchronous sample (see the docstring): a fast
-            # call can finish before the first poll. The pill stays
-            # visible ~8 s, so this still proves indication — but
-            # observed_before_return stays False, honestly.
             note_observed()
+        if baseline is not None:
+            # Announce proof predates dispatch: first observation is
+            # the announce observation, before the effect and before
+            # return, by construction of _check_indicator.
+            return result, IndicatorEvidence(
+                observed=True,
+                # floor, not int(): a sub-ms announce offset must
+                # stay negative evidence, never truncate to 0.
+                first_observed_ms=math.floor(
+                    (baseline.announced_observed_at_mono - started) * 1000
+                ),
+                observed_before_return=True,
+                announced_before_dispatch=True,
+            )
         evidence = IndicatorEvidence(
             observed=bool(first_observed_ms),
             first_observed_ms=first_observed_ms[0] if first_observed_ms else None,
@@ -5013,7 +5123,12 @@ class HostDesktopService:
     def _check_result_ok(result: dict[str, object], op: str) -> None:
         if not result.get("ok"):
             message = str(result.get("message", "") or "")
-            code = "denied" if _is_portal_denied(message) else "backend_error"
+            if _is_portal_denied(message):
+                code = "denied"
+            elif _is_portal_coordinate_unmapped(message):
+                code = "coordinate_unmapped"
+            else:
+                code = "backend_error"
             raise DesktopError(code, f"{op} failed: {message!r}")
 
     def _assert_route(
@@ -5078,6 +5193,7 @@ class HostDesktopService:
             "indicator_observed": True,
             "indicator_first_observed_ms": 999999,
             "indicator_observed_before_return": True,
+            "indicator_announced_before_dispatch": True,
             "effect": effect_worst,
         }
         if not self._effect_emitter.frame_fits(worst_answer, request_id):
@@ -5488,9 +5604,33 @@ class HostDesktopService:
                 "out_of_bounds",
                 f"point ({x},{y}) is outside the screenshot image ({meta.width}x{meta.height})",
             )
+        # Coordinate-mapping consistency (§9.3 multi-monitor): the
+        # scale must actually relate the image to the coordinate
+        # space on BOTH axes. A frame whose scale disagrees with its
+        # coordinate dims (partial-monitor capture, stale cache)
+        # cannot map a point safely — refuse before dispatch instead
+        # of letting the portal fail (or worse, land elsewhere).
+        if (
+            abs(meta.width / meta.scale - meta.coordinate_width) > 2
+            or abs(meta.height / meta.scale - meta.coordinate_height) > 2
+        ):
+            raise DesktopError(
+                "stale_screenshot",
+                f"screenshot {screenshot_id} scale {meta.scale} does not map "
+                f"image {meta.width}x{meta.height} to coordinate space "
+                f"{meta.coordinate_width}x{meta.coordinate_height}; "
+                "the coordinate mapping is unproven (take a fresh "
+                "full-screen screenshot sharing the complete desktop)",
+            )
         # Schema §4.1: image -> coordinate is a DIVISION by CUL's scale.
         screen_x = round(x / meta.scale)
         screen_y = round(y / meta.scale)
+        if not (0 <= screen_x < meta.coordinate_width and 0 <= screen_y < meta.coordinate_height):
+            raise DesktopError(
+                "out_of_bounds",
+                f"point ({screen_x},{screen_y}) is outside the screenshot "
+                f"coordinate space ({meta.coordinate_width}x{meta.coordinate_height})",
+            )
         window, pre_state = self._pre_dispatch(
             token,
             principal_id,
@@ -5535,6 +5675,27 @@ class HostDesktopService:
                 f"target window moved or resized after the screenshot: "
                 f"captured bounds {captured_bounds}, fresh bounds {fresh_bounds} "
                 "(take a fresh screenshot)",
+            )
+        if (
+            window.bounds["x"] < 0
+            or window.bounds["y"] < 0
+            or window.bounds["x"] + window.bounds["width"] > meta.coordinate_width
+            or window.bounds["y"] + window.bounds["height"] > meta.coordinate_height
+        ):
+            # Multi-monitor partial capture (§9.3): the frame's
+            # coordinate space does not cover the whole target window
+            # (e.g. the portal shared only one of two monitors, or
+            # the logical origin is offset from the capture origin).
+            # The absolute point cannot be proven to land where the
+            # image shows — refuse before dispatch; sharing the
+            # complete desktop is the remedy.
+            raise DesktopError(
+                "stale_screenshot",
+                f"target window bounds {window.bounds} are not covered by "
+                f"screenshot coordinate space "
+                f"{meta.coordinate_width}x{meta.coordinate_height}; the "
+                "coordinate mapping is unproven (take a fresh full-screen "
+                "screenshot sharing the complete desktop)",
             )
         if meta.target_window_id is None:
             # Full-desktop frame (gate 3): the point must be inside the
@@ -5597,12 +5758,7 @@ class HostDesktopService:
             # case is refused below without the caller assertion
             # (E03-T10 slice C2).
             _require_complete_tree(pre_state, "click_at")
-            if _is_password_node(pre_point_node):
-                raise DesktopError(
-                    "password_field",
-                    f"point ({screen_x},{screen_y}) is inside a password field; "
-                    "interaction with password fields is a hard deny (test A19)",
-                )
+            self._click_at_password_deny(pre_state, window, screen_x, screen_y)
         if not pre_state.get("has_tree") and not allow_unverified_password_status:
             # E03-T10 slice C2 (PD-002): with no tree the password
             # status of the point is unverifiable — the service cannot
@@ -5640,7 +5796,7 @@ class HostDesktopService:
         # which any node under the point could set.
         pre_point_ref = pre_point_node.object_ref if pre_point_node is not None else None
         backend = self._backend_for(principal_id, run_id, for_control=True, token=token)
-        baseline = self._check_indicator(backend, token, op="click")
+        baseline = self._check_indicator(backend, token, op="click", dwell=False)
         projection = self._build_effect_projection(
             kind="desktop.click",
             fields={
@@ -6352,6 +6508,81 @@ class HostDesktopService:
             # _target_in_fresh_tree; it cannot prove disappearance.)
             return False
         return HostDesktopService._node_signature(target) != pre_signature
+
+    @staticmethod
+    def _click_at_password_deny(
+        state: dict[str, object], window: WindowInfo, screen_x: int, screen_y: int
+    ) -> None:
+        """Password hard deny for a coordinate point, pre-dispatch.
+
+        §9.3 repeat live 2026-12-19: the deepest-node check alone
+        missed the password field — the tree's node bounds all sat at
+        the window origin (Gtk/Wayland AT-SPI extents are not reliable
+        screen geometry for every node), so point->node was ambiguous,
+        the click dispatched, and only CUL's portal coordinate mapping
+        refused it (input not sent, but NOT a password deny). Rules,
+        fail-closed class-wide:
+        - ANY password node whose bounds contain the point denies,
+          not only the deepest/smallest node under it;
+        - a password node whose geometry cannot reliably EXCLUDE the
+          point denies too: bounds missing/degenerate, bounds covering
+          the whole window, or a tree where every content node shares
+          one origin (degenerate extents — no point in the window can
+          be proven outside the password field);
+        - a password node present but no node at all under the point
+          is password_status_unverified, never a dispatch.
+        A password node with sound bounds that exclude the point, in
+        a tree with varied content geometry, does not block clicks
+        elsewhere in the window. Semantic click/set_text and focused
+        type/press deny by element identity and are unaffected.
+        """
+        nodes = state["nodes"]
+        assert isinstance(nodes, list)
+        password_nodes = [node for node in nodes if _is_password_node(node)]
+        if not password_nodes:
+            return
+        for node in password_nodes:
+            if node.bounds is not None and HostDesktopService._point_in_bounds(
+                screen_x, screen_y, node.bounds
+            ):
+                raise DesktopError(
+                    "password_field",
+                    f"point ({screen_x},{screen_y}) is inside a password field; "
+                    "interaction with password fields is a hard deny (test A19)",
+                )
+        content_bounds = [
+            node.bounds
+            for node in nodes
+            if node.bounds is not None and node.role not in CHROME_ROLES
+        ]
+        degenerate_origins = (
+            len(content_bounds) >= 2
+            and len({(bounds["x"], bounds["y"]) for bounds in content_bounds}) == 1
+        )
+        window_tuple = _bounds_tuple(window.bounds)
+        for node in password_nodes:
+            bounds = node.bounds
+            if (
+                bounds is None
+                or bounds["width"] <= 0
+                or bounds["height"] <= 0
+                or _bounds_tuple(bounds) == window_tuple
+                or degenerate_origins
+            ):
+                raise DesktopError(
+                    "password_field",
+                    f"point ({screen_x},{screen_y}) may be inside a password "
+                    "field: the tree bounds geometry is ambiguous (password "
+                    "node bounds do not reliably exclude the point), so "
+                    "click_at refuses before dispatch (hard deny, test A19)",
+                )
+        if HostDesktopService._node_at_point(state, screen_x, screen_y) is None:
+            raise DesktopError(
+                "password_status_unverified",
+                f"point ({screen_x},{screen_y}) has no node under it while the "
+                "window tree contains a password field; its password status "
+                "cannot be verified, refusing before dispatch",
+            )
 
     @staticmethod
     def _node_at_point(state: dict[str, object], screen_x: int, screen_y: int) -> TreeNode | None:

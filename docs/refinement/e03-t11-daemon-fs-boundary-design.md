@@ -68,6 +68,37 @@ password element не завершён; офлайн покрытие отказ
 секрета). Повторная узкая live-проверка — только со свежим
 согласием Owner после fix-pass; default-on до неё не делается.
 
+**Повторный live 2026-12-19 вечером (частично proven) + офлайн-разбор
+двух блокеров.** Доказано: targeted screenshot по реальному
+`window_id`, spill relay (324 узла), password click/set_text hard deny.
+Не доказано: (3) indicator — AT-SPI click verified,
+`indicator_observed=true` (~6 мс), но
+`indicator_observed_before_return=false` стабильно и Owner pill
+визуально не видел; причина по коду: pinned CUL эмитит pill внутри
+вызова за миллисекунды до dispatch без ожидания, быстрый click
+возвращается раньше первого сэмпла сэмплера (0.1 с), announce-only
+CUL tool нет. Исправление классом: сервис сам показывает pill до
+dispatch через тот же upstream indicator helper (datagram, agent +
+tool из закрытого набора, без text/keys/coords; broker — закрытый
+`indicator_announce` enum, agent из конфига broker), ждёт наблюдения
+pill в extension state с таймаутом и dwell 0.3 с до эффекта
+(click_at — без dwell, там CUL glide 350 мс); ненаблюдаемый announce
+— typed отказ до dispatch. Evidence:
+`indicator_announced_before_dispatch=true`, отрицательный
+`indicator_first_observed_ms`. (4) click_at password deny — node
+bounds дерева все у origin окна, point->node неоднозначен, dispatch
+дошёл до CUL и отказал только portal coordinate mapping
+(`backend_error`, input not sent; multi-monitor: portal session
+shared не весь desktop / нет capture size). Исправление классом:
+любой содержащий точку password node — deny; геометрия, не исключающая
+точку надёжно (bounds нет/вырождены/на всё окно/все content nodes с
+одним origin) — `password_field` deny до dispatch; scale/coordinate
+несогласованность и окно вне coordinate space кадра — отказ до
+dispatch; CUL portal mapping отказ — typed `coordinate_unmapped`.
+Офлайн тесты на оба класса; live-повтор двух пунктов и default-on —
+только после merge и proven (визуальное подтверждение Owner
+отдельно), до этого claim partial и default-on не заявляется.
+
 ## 1. Цель и фактическое состояние
 
 Q1 (`docs/refinement/E03-T11.md:243-251`) требует оценить unprivileged

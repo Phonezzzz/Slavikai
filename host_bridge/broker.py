@@ -117,17 +117,32 @@ class BrokerCapability(StrEnum):
     PROCESS_PROBE = "broker.process_probe"
 
 
+# Closed set of indicator tools the service may announce before
+# dispatch (§9.3): exactly the control ops' pill names. The announce
+# carries agent (from broker config, never the worker) + one of
+# these tools — no text/keys/coords can cross the seam, so a
+# compromised worker cannot put arbitrary text on the Owner's screen
+# or spoof another agent.
+INDICATOR_ANNOUNCE_TOOLS: Final[frozenset[str]] = frozenset(
+    {"activate_window", "click", "set_text", "type_text", "press_key"}
+)
+
+
 class GdbusCommand(StrEnum):
-    """The three allowlisted gdbus calls of today's daemon.
+    """The allowlisted gdbus/indicator calls of today's daemon.
 
     ``atspi_role`` needs an object reference (``:bus/path``); the
     AT-SPI bus address itself never crosses the seam — the broker
     resolves and caches it via ``atspi_bus_address``.
+    ``indicator_announce`` needs a ``tool`` from
+    INDICATOR_ANNOUNCE_TOOLS; the broker shows the pill through the
+    upstream indicator helper (agent from its own config).
     """
 
     ATSPI_BUS_ADDRESS = "atspi_bus_address"
     ATSPI_ROLE = "atspi_role"
     INDICATOR_STATE = "indicator_state"
+    INDICATOR_ANNOUNCE = "indicator_announce"
 
 
 class SystemctlOperation(StrEnum):
@@ -310,7 +325,7 @@ def validate_broker_request(
         ):
             raise _invalid("params.spill_name must be a spill file basename")
     elif capability is BrokerCapability.GDBUS:
-        _check_fields(params, frozenset({"command", "object_ref"}))
+        _check_fields(params, frozenset({"command", "object_ref", "tool"}))
         raw_command = params.get("command")
         try:
             command = GdbusCommand(raw_command if isinstance(raw_command, str) else "")
@@ -327,6 +342,11 @@ def validate_broker_request(
                 raise _invalid("params.object_ref must be an AT-SPI object reference")
         elif "object_ref" in params:
             raise _invalid("params.object_ref is only valid for atspi_role")
+        if command is GdbusCommand.INDICATOR_ANNOUNCE:
+            if params.get("tool") not in INDICATOR_ANNOUNCE_TOOLS:
+                raise _invalid("params.tool must be an allowlisted indicator announce tool")
+        elif "tool" in params:
+            raise _invalid("params.tool is only valid for indicator_announce")
     elif capability is BrokerCapability.PROCESS_SPAWN:
         _check_fields(
             params,
@@ -776,6 +796,7 @@ __all__ = [
     "broker_config_digest",
     "roots_digest",
     "GdbusCommand",
+    "INDICATOR_ANNOUNCE_TOOLS",
     "HandleKind",
     "KillSignal",
     "ReconcileAction",

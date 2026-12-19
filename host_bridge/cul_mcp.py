@@ -137,6 +137,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import IO, Final, cast
 
 from host_bridge.broker import SPILL_NAME_RE, BrokerCapability
@@ -158,12 +159,14 @@ from host_bridge.desktop import (
     TreeNode,
     WindowInfo,
     _is_editable_node,
+    _is_portal_coordinate_unmapped,
     _is_portal_denied,
     _node_from_raw,
     _route_from_message,
     _window_from_raw,
     desktop_subprocess_env,
     desktop_subprocess_env_for_read,
+    send_indicator_announce,
 )
 from host_bridge.fs import CancelToken
 from host_bridge.protocol import RequestTimeoutError
@@ -1904,8 +1907,14 @@ class CulMcpBackend(DesktopBackend):
                 if block.get("type") == "text" and isinstance(block.get("text"), str):
                     detail = str(block["text"])
                     break
+            if _is_portal_denied(detail):
+                code = "denied"
+            elif _is_portal_coordinate_unmapped(detail):
+                code = "coordinate_unmapped"
+            else:
+                code = "backend_error"
             raise DesktopError(
-                "denied" if _is_portal_denied(detail) else "backend_error",
+                code,
                 f"tool {name} failed: {detail or 'isError without a message'}",
             )
         return result
@@ -2813,6 +2822,44 @@ class CulMcpBackend(DesktopBackend):
             if role == _ATSPI_PASSWORD_ROLE:
                 node.role = PASSWORD_ROLE
         return True
+
+    def announce_indicator(self, *, tool: str, token: CancelToken | None = None) -> None:
+        """Pre-dispatch pill announce (§9.3): agent + tool only.
+
+        Broker path: closed ``indicator_announce`` gdbus enum command
+        (broker validates the tool, agent from its own config, sends
+        the datagram to the upstream indicator helper). Direct path:
+        same datagram from here, runtime dir from the gated control
+        env. Any failure is indicator_unavailable — the service
+        refuses before dispatch, never runs unindicated.
+        """
+        if token is not None:
+            token.check()
+        if self._broker_client is not None:
+            try:
+                self._broker_client.request(
+                    BrokerCapability.GDBUS,
+                    {"command": "indicator_announce", "tool": tool},
+                    timeout_s=max(self._dbus_timeout_for(token), 0.1),
+                )
+            except (BrokerUnavailable, BrokerRemoteError) as exc:
+                raise DesktopError(
+                    "indicator_unavailable", f"indicator announce failed: {exc}"
+                ) from exc
+            return
+        try:
+            env = desktop_subprocess_env(self.config)
+        except DesktopError as exc:
+            raise DesktopError(
+                "indicator_unavailable", f"indicator announce failed: {exc}"
+            ) from exc
+        runtime_dir = env.get("XDG_RUNTIME_DIR", "")
+        if not runtime_dir:
+            raise DesktopError(
+                "indicator_unavailable",
+                "indicator announce failed: XDG_RUNTIME_DIR is not set",
+            )
+        send_indicator_announce(Path(runtime_dir), agent=self.config.client_name, tool=tool)
 
     def get_indicator_state(self, *, token: CancelToken | None = None) -> dict[str, object]:
         """Parsed ``GetIndicatorState`` JSON from the extension D-Bus interface.

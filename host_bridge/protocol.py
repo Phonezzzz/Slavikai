@@ -319,6 +319,7 @@ REGISTERED_BRIDGE_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "broker_unavailable",
         "connection_closed",
         "content_too_large",
+        "coordinate_unmapped",
         "cropped_screenshot",
         "cross_device_move",
         "cul_exited",

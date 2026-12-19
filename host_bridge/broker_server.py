@@ -87,6 +87,7 @@ from host_bridge.desktop import (
     _check_binary,
     desktop_subprocess_env,
     desktop_subprocess_env_for_read,
+    send_indicator_announce,
 )
 from host_bridge.fs import CancelToken, HostFsService, RootsRegistry, load_registry
 from host_bridge.process import (
@@ -1135,7 +1136,31 @@ class BrokerServer:
             return {"address": self._atspi_bus_address(config)}
         if command is GdbusCommand.ATSPI_ROLE:
             return {"role": self._atspi_role(config, str(params["object_ref"]))}
+        if command is GdbusCommand.INDICATOR_ANNOUNCE:
+            return {"announced": self._indicator_announce(config, str(params["tool"]))}
         return {"state": self._indicator_state(config)}
+
+    def _indicator_announce(self, config: DesktopConfig, tool: str) -> bool:
+        """Pre-dispatch pill announce (§9.3): agent from broker config
+        + allowlisted tool (validated in broker.py), datagram to the
+        upstream indicator helper in the session runtime dir. No
+        text/keys/coords cross the seam. Failure is typed
+        indicator_unavailable; the worker refuses before dispatch."""
+        try:
+            env = desktop_subprocess_env(config)
+        except DesktopError as exc:
+            raise BrokerError("indicator_unavailable", f"indicator announce failed: {exc}") from exc
+        runtime_dir = env.get("XDG_RUNTIME_DIR", "")
+        if not runtime_dir:
+            raise BrokerError(
+                "indicator_unavailable",
+                "indicator announce failed: XDG_RUNTIME_DIR is not set",
+            )
+        try:
+            send_indicator_announce(Path(runtime_dir), agent=config.client_name, tool=tool)
+        except DesktopError as exc:
+            raise BrokerError("indicator_unavailable", str(exc)) from exc
+        return True
 
     def _run_gdbus(
         self, argv: list[str], *, env: dict[str, str]

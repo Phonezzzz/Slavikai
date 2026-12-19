@@ -1486,3 +1486,33 @@ def test_broker_cul_spill_read_relay_only_recorded(
         assert len(relayed_again["nodes"]) == 2
     finally:
         broker.close()
+
+
+def test_indicator_announce_broker_validation_closed_tool_set() -> None:
+    # §9.3 announce seam: only allowlisted tools, tool only with
+    # indicator_announce, no text/agent fields can cross.
+    from host_bridge.broker import BrokerError, validate_broker_request
+
+    def req(params: dict[str, object]) -> object:
+        return validate_broker_request(
+            {
+                "version": 1,
+                "request_id": "r",
+                "capability": "broker.gdbus",
+                "params": params,
+            },
+            unit_namespace="abc123def456",
+        )
+
+    ok = req({"command": "indicator_announce", "tool": "click"})
+    assert ok.params["tool"] == "click"  # type: ignore[attr-defined]
+    for bad in (
+        {"command": "indicator_announce"},
+        {"command": "indicator_announce", "tool": "screenshot"},
+        {"command": "indicator_announce", "tool": "click", "text": "secret"},
+        {"command": "indicator_announce", "tool": "click", "agent": "someone-else"},
+        {"command": "indicator_state", "tool": "click"},
+    ):
+        with pytest.raises(BrokerError) as invalid:
+            req(bad)
+        assert invalid.value.code in {"invalid_params", "unknown_field"}

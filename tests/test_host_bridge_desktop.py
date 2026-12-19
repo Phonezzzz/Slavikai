@@ -36,6 +36,7 @@ import pytest
 
 from core.bridge_effect_recorder import _PARAM_FIELDS, BridgeEffectRecorder
 from host_bridge import client
+from host_bridge import desktop as desktop_module
 from host_bridge.cul_mcp import CulMcpBackend
 from host_bridge.daemon import HostBridgeDaemon
 from host_bridge.desktop import (
@@ -93,6 +94,15 @@ VSCODE_APP_ID = "com.microsoft.VSCode"
 
 def _token(seconds: float = 30.0) -> CancelToken:
     return CancelToken(deadline=time.monotonic() + seconds, request_id="test-1")
+
+
+@pytest.fixture(autouse=True)
+def _fast_indicator_announce(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Production dwell/timeout are human-scale (0.3 s / 2 s); the
+    # suite exercises hundreds of control calls, so shrink both —
+    # the dedicated dwell test restores the production values.
+    monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_DWELL_S", 0.01)
+    monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_TIMEOUT_S", 0.3)
 
 
 def _window(**overrides: object) -> WindowInfo:
@@ -349,6 +359,10 @@ class FakeBackend:
         # fake polls the token and raises RequestTimeoutError on cancel,
         # like the real backend killing the CUL tree.
         self.block_on: threading.Event | None = None
+        # §9.3 announce: when True the helper never shows the pill
+        # (broken/absent helper) — the service must refuse typed
+        # before dispatch instead of running unindicated.
+        self.announce_broken: bool = False
 
     @property
     def client_name(self) -> str:
@@ -595,6 +609,16 @@ class FakeBackend:
         result = dict(self.screenshot_fields)
         result["cropped_to_window"] = window_id is not None and not full_screen
         return result
+
+    def announce_indicator(self, *, tool: str, token: CancelToken | None = None) -> None:
+        self.calls.append(("announce_indicator", {"tool": tool}))
+        if self.announce_broken:
+            return
+        # The helper shows the pill: a pinned explicit state was the
+        # pre-announce baseline, the announce supersedes it (the real
+        # extension state then reports this agent + tool, visible).
+        self._indicator_state_explicit = False
+        self._emit_indicator(tool)
 
     def get_indicator_state(self, *, token: CancelToken | None = None) -> dict[str, object]:
         self.calls.append(("get_indicator_state", {}))
@@ -6821,6 +6845,10 @@ def test_indicator_hidden_passes_precheck(service: HostDesktopService, fake: Fak
     )
     assert result["verified"] is False
     assert result["verification"] == "unverified"
+    # §9.3: the hidden baseline is announced over — pill observed
+    # before dispatch, not merely sampled after.
+    assert result["indicator_observed"] is True
+    assert result["indicator_announced_before_dispatch"] is True
 
 
 def test_indicator_visible_wrong_tool_passes_precheck(
@@ -6851,9 +6879,10 @@ def test_indicator_visible_wrong_tool_passes_precheck(
     )
     assert result["verified"] is False
     assert result["verification"] == "unverified"
-    # The sampler never saw the current op during the call, so the pill
-    # was not observed for THIS op — recorded, not a failure.
-    assert result["indicator_observed"] is False
+    # §9.3: the announce replaces the stale-tool pill with this op's
+    # pill before dispatch, so it IS observed for this op.
+    assert result["indicator_observed"] is True
+    assert result["indicator_announced_before_dispatch"] is True
 
 
 def test_click_unverified_when_already_focused_and_nothing_changes(
@@ -7092,18 +7121,15 @@ def test_indicator_sampler_observes_matching_tool(
     assert result["indicator_observed"] is True  # type: ignore[index]
 
 
-def test_indicator_sampler_mismatch_is_recorded_not_fatal(
+def test_indicator_announce_unobserved_refuses_before_dispatch(
     scoped_service: HostDesktopService, fake: FakeBackend
 ) -> None:
-    # P1 4764730546: a pill showing a DIFFERENT tool during the call is
-    # recorded as indicator_observed=False. Wave 5, P1 4780801570: the
-    # call is then NEVER confirmed — an unobserved pill leaves the call
-    # unverified even when re-observation agrees (the wave-1
-    # "still judged by re-observation" no longer holds).
+    # §9.3: a pill that cannot be announced/observed for THIS op
+    # (helper broken, extension stuck on another tool) refuses the
+    # call typed BEFORE dispatch — stronger than the old sampler
+    # mismatch, which dispatched and left the call unverified
+    # (wave 5, P1 4780801570: never confirmed; now never sent).
     meta = _screenshot(scoped_service, full_screen=True)
-    fake.after_action_tree = [
-        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
-    ]
     fake.indicator_state = {
         "visible": True,
         "agent": "slavikai-desktop",
@@ -7112,36 +7138,16 @@ def test_indicator_sampler_mismatch_is_recorded_not_fatal(
         "point": None,
         "pointer": False,
     }
-    fake.block_on = threading.Event()
-    outcome: dict[str, object] = {}
-
-    def run() -> None:
-        try:
-            outcome["result"] = _call(
-                scoped_service,
-                "host.desktop.click_at",
-                {
-                    "window_id": 1,
-                    "screenshot_id": meta["screenshot_id"],
-                    "x": 100,
-                    "y": 100,
-                },
-            )
-        except Exception as exc:  # noqa: BLE001 - captured for assertion
-            outcome["error"] = exc
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    time.sleep(1.2)
-    assert thread.is_alive()
-    fake.block_on.set()
-    thread.join(timeout=15.0)
-    assert not thread.is_alive()
-    assert "error" not in outcome
-    result = outcome["result"]
-    assert result["verified"] is False  # type: ignore[index]
-    assert result["verification"] == "unverified"  # type: ignore[index]
-    assert result["indicator_observed"] is False  # type: ignore[index]
+    fake.announce_broken = True
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+        )
+        == "indicator_unavailable"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
 
 
 # --- Codex #213 fix-pass regressions (group 9: DOT A14 points) --------------
@@ -8740,10 +8746,13 @@ def test_activate_window_unobserved_pill_is_unverified(
         "point": None,
         "pointer": False,
     }
-    result = _call(service, "host.desktop.activate_window", {"window_id": 1})
-    assert result["verified"] is False
-    assert result["verification"] == "unverified"
-    assert result["indicator_observed"] is False
+    fake.announce_broken = True
+    # §9.3 announce gate: unobserved pill refuses before dispatch.
+    assert (
+        _call_error(service, "host.desktop.activate_window", {"window_id": 1})
+        == "indicator_unavailable"
+    )
+    assert not any(entry[0] == "activate_window" for entry in fake.calls)
 
 
 def test_activate_window_observed_pill_is_verified(
@@ -8771,18 +8780,20 @@ def test_click_unobserved_pill_is_unverified(
         "point": None,
         "pointer": False,
     }
+    fake.announce_broken = True
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
     fake.after_action_tree = [
         replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
     ]
-    result = _call(
-        service,
-        "host.desktop.click",
-        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    assert (
+        _call_error(
+            service,
+            "host.desktop.click",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+        )
+        == "indicator_unavailable"
     )
-    assert result["verified"] is False
-    assert result["verification"] == "unverified"
-    assert result["indicator_observed"] is False
+    assert not any(entry[0] == "click_element" for entry in fake.calls)
 
 
 def test_set_text_unobserved_pill_is_unverified(
@@ -8799,6 +8810,7 @@ def test_set_text_unobserved_pill_is_unverified(
         "point": None,
         "pointer": False,
     }
+    fake.announce_broken = True
     fake.action_verified = True
     # DOT [FINDING] 2026-12-03 19:51 (P1): the post-action tree must
     # carry refs — _text_matches is ref-only now, so a ref-less
@@ -8830,14 +8842,15 @@ def test_set_text_unobserved_pill_is_unverified(
         ),
     ]
     observed = _call(service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
-    result = _call(
-        service,
-        "host.desktop.set_text",
-        {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+    assert (
+        _call_error(
+            service,
+            "host.desktop.set_text",
+            {"snapshot_id": observed["snapshot_id"], "element_index": 5, "text": "new text"},
+        )
+        == "indicator_unavailable"
     )
-    assert result["verified"] is False
-    assert result["verification"] == "unverified"
-    assert result["indicator_observed"] is False
+    assert not any(entry[0] == "set_value" for entry in fake.calls)
 
 
 def test_click_at_refuses_frame_with_single_measurement_bounds(
@@ -13699,9 +13712,9 @@ def test_window_id_garbage_refused_class_wide(
 def test_indicator_timing_evidence_before_return(
     scoped_service: HostDesktopService, fake: FakeBackend
 ) -> None:
-    # Order evidence (§9.3): with the 0.1 s sampler a blocked call's
-    # pill is observed WHILE the call runs, and the result says so
-    # with the first-observed offset — indicator before effect return.
+    # Order evidence (§9.3): the announce pill is observed BEFORE
+    # dispatch, so first_observed_ms is negative (offset back from
+    # dispatch start) and announced_before_dispatch is True.
     meta = _screenshot(scoped_service, full_screen=True)
     fake.after_action_tree = [
         replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
@@ -13731,23 +13744,30 @@ def test_indicator_timing_evidence_before_return(
     assert result["indicator_observed"] is True  # type: ignore[index]
     assert result["indicator_observed_before_return"] is True  # type: ignore[index]
     first_ms = result["indicator_first_observed_ms"]  # type: ignore[index]
-    assert isinstance(first_ms, int) and 0 <= first_ms < 450
+    assert result["indicator_announced_before_dispatch"] is True  # type: ignore[index]
+    assert isinstance(first_ms, int) and first_ms < 0
 
 
 def test_indicator_timing_evidence_fast_call_honest(
     service: HostDesktopService, fake: FakeBackend
 ) -> None:
-    # A fast call finishes before the first sampler poll: the final
-    # sample still proves indication (pill stays ~8 s), but
-    # observed_before_return is honestly False — never upgraded.
+    # §9.3 repeat live: a fast AT-SPI call returns in ~6 ms, before
+    # any sampler poll — the announce gate is what makes
+    # before_return honestly True now (pill observed + dwelled
+    # BEFORE dispatch, negative first_observed_ms).
     fake.after_action_tree = [
         replace(node, caret_offset=6, text="hellox") if node.index == 5 else node
         for node in _tree_nodes()
     ]
     result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": "x"})
     assert result["indicator_observed"] is True
-    assert result["indicator_observed_before_return"] is False
+    assert result["indicator_observed_before_return"] is True
+    assert result["indicator_announced_before_dispatch"] is True
     assert isinstance(result["indicator_first_observed_ms"], int)
+    assert result["indicator_first_observed_ms"] < 0  # type: ignore[operator]
+    # Announce precedes the backend dispatch call in the record.
+    names = [entry[0] for entry in fake.calls]
+    assert names.index("announce_indicator") < names.index("type_text_focused")
 
 
 def test_password_hard_deny_all_input_ops_offline(
@@ -13799,3 +13819,248 @@ def test_password_hard_deny_all_input_ops_offline(
     )
     action_names = {"click_element", "set_value", "type_text_focused", "press_key", "click_at"}
     assert not any(name in action_names for name, _kwargs in fake.calls)
+
+
+# --- §9.3 repeat-live blockers (2026-12-19 evening) -----------------------
+# Indicator: fast AT-SPI click returned in ~6 ms, before_return=False,
+# Owner did not see the pill. Click_at password: node bounds all at the
+# window origin, point->node ambiguous, dispatch reached CUL and only
+# its portal coordinate mapping refused (backend_error, input not sent).
+
+
+def test_indicator_announce_dwells_before_dispatch_all_ops(
+    scoped_service: HostDesktopService, fake: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Production dwell restored: the backend dispatch call must start
+    # at least the dwell after the announce, for every control op
+    # class (semantic click here; click_at dwells via CUL glide).
+    monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_DWELL_S", 0.3)
+    monkeypatch.setattr(desktop_module, "INDICATOR_ANNOUNCE_TIMEOUT_S", 2.0)
+    observed = _call(scoped_service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    started = time.monotonic()
+    result = _call(
+        scoped_service,
+        "host.desktop.click",
+        {"snapshot_id": observed["snapshot_id"], "element_index": 5},
+    )
+    assert time.monotonic() - started >= 0.3
+    assert result["indicator_announced_before_dispatch"] is True
+    assert result["indicator_observed_before_return"] is True
+    names = [entry[0] for entry in fake.calls]
+    assert names.index("announce_indicator") < names.index("click_element")
+    announce = [entry for entry in fake.calls if entry[0] == "announce_indicator"]
+    assert announce[-1][1] == {"tool": "click"}
+
+
+def test_click_at_password_degenerate_bounds_deny_before_dispatch(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Live geometry: every content node bounds sit at the window
+    # origin, so no point can be proven outside the password field.
+    # Even a point over the (visual) button refuses password_field
+    # pre-dispatch; semantic click on the button remains the route.
+    fake.windows = [_window(bounds={"x": 100, "y": 100, "width": 800, "height": 600})]
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Login",
+            bounds={"x": 100, "y": 100, "width": 800, "height": 600},
+            object_ref=":1.1/org/test/frame-0",
+        ),
+        TreeNode(
+            index=5,
+            role="password text",
+            name="Password",
+            states=("editable",),
+            bounds={"x": 100, "y": 100, "width": 400, "height": 40},
+            object_ref=":1.1/org/test/password-5",
+        ),
+        TreeNode(
+            index=6,
+            role="push button",
+            name="OK",
+            actions=("click",),
+            bounds={"x": 100, "y": 100, "width": 120, "height": 40},
+            object_ref=":1.1/org/test/button-6",
+        ),
+    ]
+    meta = _screenshot(scoped_service, full_screen=True)
+    # Screen (500,400) -> image (250,200) at scale 0.5: visually the
+    # button area, but geometry cannot prove it is not the password.
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 250, "y": 200},
+        )
+        == "password_field"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_password_any_containing_node_denies(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # A smaller non-password child inside the password bounds must not
+    # shadow the deny: ANY containing password node denies.
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Login",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
+        ),
+        TreeNode(
+            index=5,
+            role="password text",
+            name="Password",
+            states=("editable",),
+            bounds={"x": 100, "y": 100, "width": 400, "height": 40},
+            object_ref=":1.1/org/test/password-5",
+        ),
+        TreeNode(
+            index=6,
+            role="text",
+            name="inner",
+            bounds={"x": 200, "y": 110, "width": 50, "height": 20},
+            object_ref=":1.1/org/test/inner-6",
+        ),
+        TreeNode(
+            index=7,
+            role="push button",
+            name="OK",
+            actions=("click",),
+            bounds={"x": 100, "y": 300, "width": 120, "height": 40},
+            object_ref=":1.1/org/test/button-7",
+        ),
+    ]
+    meta = _screenshot(scoped_service, full_screen=True)
+    # Screen (220,120) -> image (110,60): inside password AND inner.
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 110, "y": 60},
+        )
+        == "password_field"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_password_sound_geometry_allows_other_point(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Sound, varied bounds: a point on the button, reliably outside
+    # the password field, still dispatches (no blanket window ban).
+    fake.tree_nodes = [
+        TreeNode(
+            index=0,
+            role="frame",
+            name="Login",
+            bounds={"x": 0, "y": 0, "width": 2560, "height": 1440},
+            object_ref=":1.1/org/test/frame-0",
+        ),
+        TreeNode(
+            index=5,
+            role="password text",
+            name="Password",
+            states=("editable",),
+            bounds={"x": 100, "y": 100, "width": 400, "height": 40},
+            object_ref=":1.1/org/test/password-5",
+        ),
+        TreeNode(
+            index=6,
+            role="push button",
+            name="OK",
+            actions=("click",),
+            bounds={"x": 100, "y": 300, "width": 120, "height": 40},
+            object_ref=":1.1/org/test/button-6",
+        ),
+    ]
+    fake.after_action_tree = [
+        replace(node, states=("focused",)) if node.index == 6 else node for node in fake.tree_nodes
+    ]
+    meta = _screenshot(scoped_service, full_screen=True)
+    # Screen (160,320) -> image (80,160): on the button.
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 80, "y": 160},
+    )
+    assert result["ok"] is True
+    assert any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_partial_monitor_frame_refused_before_dispatch(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Two monitors, portal shared only one: coordinate space covers
+    # 2560x1440 but the target window sits on the second monitor
+    # (x=3000). The mapping cannot be proven — stale_screenshot
+    # before dispatch, not a CUL backend_error after it.
+    fake.windows = [_window(bounds={"x": 3000, "y": 100, "width": 800, "height": 600})]
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+        )
+        == "stale_screenshot"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_inconsistent_scale_refused_before_dispatch(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Scale disagrees with coordinate dims on one axis (partial /
+    # non-uniform capture): mapping unproven, refuse pre-dispatch.
+    fake.screenshot_fields = {
+        **fake.screenshot_fields,
+        "width": 1280,
+        "height": 720,
+        "coordinate_width": 5120,
+        "coordinate_height": 1440,
+        "scale": 0.5,
+    }
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+        )
+        == "stale_screenshot"
+    )
+    assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_portal_coordinate_unmapped_is_typed_not_backend_error(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # CUL portal mapping refusal (complete shared desktop) surfaces
+    # as coordinate_unmapped with input-not-sent semantics, never a
+    # generic backend_error.
+    fake.action_extra = {
+        "ok": False,
+        "message": (
+            "Remote desktop portal click was not sent because the "
+            "coordinate could not be mapped safely to the complete "
+            "shared desktop; input was not replayed through another backend."
+        ),
+    }
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+        )
+        == "coordinate_unmapped"
+    )
