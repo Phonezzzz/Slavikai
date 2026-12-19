@@ -1270,6 +1270,28 @@ download могли встраиваться cross-origin no-cors потреби
 `deployment.health_readiness` v33 остаётся partial: судьба shim (TD) и
 внешний остаток полного восстановления.
 
+**Двадцать третий срез.** CSP-директивы без fallback к `default-src`
+классом по всем ответам приложения: CSP нёс только
+`frame-ancestors 'none'`, а `base-uri`/`object-src`/`form-action` от
+`default-src` не наследуются — внедрённый `<base>` мог бы
+перенаправить относительные URL документа, `<object>`/`<embed>` —
+загрузить плагинный/внешний контент, форма — отправить данные
+закрытой поверхности cross-origin. Аудит `ui/src` (включая ветку
+#503, только чтение): `<base>`/`<object>`/`<embed>`/`<iframe>`/
+worker/service-worker/manifest нет; формы только AuthGate и
+plan-panel, обе `onSubmit` с `preventDefault` и без `action`
+(native submit ушёл бы на свой origin). Теперь та же одна точка
+`on_response_prepare` форсит в каждом CSP-заголовке ответа
+`frame-ancestors 'none'`, `base-uri 'none'`, `object-src 'none'` и
+`form-action 'self'`; handler-директивы сохраняются, слабые значения
+этих четырёх не выживают, мульти-CSP не теряется, guard запрещает
+второй сайт `Content-Security-Policy` в `server/`. Полный CSP
+(`script-src`/`img-src` и т.п.) и COEP честно не вводятся: UI может
+рендерить внешние подресурсы markdown — отдельный аудит. HSTS
+по-прежнему за TLS-прокси. Claim `deployment.health_readiness` v34
+остаётся partial: судьба shim (TD) и внешний остаток полного
+восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

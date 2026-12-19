@@ -220,9 +220,21 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     communication), and ``Cross-Origin-Resource-Policy:
     same-origin`` refuses cross-origin no-cors embedding of these
     responses (the UI is served by this app; no CORS is offered
-    and no cross-origin consumer exists). A handler-set weaker
-    value does not survive; a handler CSP keeps
-    its other directives, only ``frame-ancestors`` is forced.
+    and no cross-origin consumer exists). The CSP directives that
+    do not fall back to ``default-src`` are forced:
+    ``frame-ancestors 'none'``, ``base-uri 'none'`` (an injected
+    ``<base>`` must not retarget the document's relative URLs; the
+    UI has no ``<base>``), ``object-src 'none'`` (no
+    ``<object>``/``<embed>`` anywhere in the product) and
+    ``form-action 'self'`` (the only forms -- AuthGate login and
+    the plan panel -- submit same-origin via
+    ``onSubmit``/``preventDefault`` with no ``action``; a form must
+    never post this surface's data cross-origin). A full CSP
+    (``script-src``/``img-src``/...) is honestly not claimed: the
+    UI may render external markdown subresources, so that needs
+    its own audit. A handler-set weaker value does not survive; a
+    handler CSP keeps its other directives, only the four forced
+    directives are rewritten.
 
     Registered via on_response_prepare so error responses from the
     router/middleware, redirects, static assets and streams are
@@ -241,10 +253,20 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     # A handler may set several CSP headers (browsers intersect
     # them); get() would keep only the first and assignment would
-    # drop the rest, losing directives. Rewrite each in place.
+    # drop the rest, losing directives. Rewrite each in place:
+    # handler directives survive, the forced set (the directives
+    # with no default-src fallback) is rewritten in every header,
+    # so a weaker handler value for any of them never survives.
+    forced_csp = (
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+        "object-src 'none'",
+        "form-action 'self'",
+    )
+    forced_names = {directive.split(None, 1)[0] for directive in forced_csp}
     existing_csps = response.headers.getall("Content-Security-Policy", [])
     if not existing_csps:
-        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"] = "; ".join(forced_csp)
     else:
         response.headers.popall("Content-Security-Policy", None)
         for csp in existing_csps:
@@ -252,9 +274,9 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
                 directive.strip()
                 for directive in csp.split(";")
                 if directive.strip()
-                and directive.strip().split(None, 1)[0].lower() != "frame-ancestors"
+                and directive.strip().split(None, 1)[0].lower() not in forced_names
             ]
-            directives.append("frame-ancestors 'none'")
+            directives.extend(forced_csp)
             response.headers.add("Content-Security-Policy", "; ".join(directives))
 
 

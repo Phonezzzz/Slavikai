@@ -8,7 +8,19 @@ downloads, redirects and router/middleware errors -- must refuse
 framing and MIME sniffing:
 
 - ``X-Frame-Options: DENY`` (legacy browsers),
-- ``Content-Security-Policy: frame-ancestors 'none'`` (modern),
+- ``Content-Security-Policy`` with the directives that do not fall
+  back to ``default-src`` forced on every response:
+  ``frame-ancestors 'none'`` (modern anti-framing),
+  ``base-uri 'none'`` (no injected ``<base>`` may retarget the
+  document's relative URLs), ``object-src 'none'`` (no
+  ``<object>``/``<embed>`` plugin or external content; the product
+  uses neither) and ``form-action 'self'`` (the only forms --
+  AuthGate login and the plan panel -- submit same-origin via
+  ``onSubmit``/``preventDefault`` with no ``action``, so a form can
+  never post this surface's data cross-origin). A full CSP
+  (``script-src``/``img-src``/...) is honestly not claimed: the UI
+  may render external markdown subresources, so that needs its own
+  audit, like COEP above,
 - ``X-Content-Type-Options: nosniff``,
 - ``Referrer-Policy: no-referrer`` (URLs of this closed surface may
   carry session/path in the query; the browser must not leak even
@@ -54,7 +66,9 @@ framing and MIME sniffing:
 A handler-set weaker value must not survive: the contract is applied
 at the single ``on_response_prepare`` point, next to the neutral
 ``Server`` header. A handler CSP keeps its other directives; only the
-``frame-ancestors`` directive is forced to ``'none'``. Scope limit,
+four forced directives above are rewritten, in every CSP header the
+handler set (browsers intersect several CSP headers, so none may be
+dropped or left weaker). Scope limit,
 same as the Server header: aiohttp answers HTTP parser errors before
 routing, without the hook; a whole-ingress guarantee belongs to the
 reverse proxy.
@@ -104,6 +118,13 @@ _PERMISSIONS_POLICY = (
     "on-device-speech-recognition=(), unload=(), "
     "web-app-installation=()"
 )
+
+_FORCED_CSP_DIRECTIVES = [
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "object-src 'none'",
+    "form-action 'self'",
+]
 
 TEST_API_TOKEN = "framing-headers-test-token"  # noqa: S105 - test fixture
 
@@ -157,8 +178,10 @@ def _assert_contract(headers: object) -> None:
     assert headers.getall("Cross-Origin-Resource-Policy", []) == ["same-origin"]
     csp = get("Content-Security-Policy") or ""
     directives = [part.strip() for part in csp.split(";") if part.strip()]
-    frame = [d for d in directives if d.startswith("frame-ancestors")]
-    assert frame == ["frame-ancestors 'none'"], csp
+    for forced in _FORCED_CSP_DIRECTIVES:
+        name = forced.split(None, 1)[0]
+        matching = [d for d in directives if d.split(None, 1)[0].lower() == name]
+        assert matching == [forced], csp
 
 
 def test_every_response_class_refuses_framing_and_sniffing(
@@ -177,7 +200,9 @@ def test_every_response_class_refuses_framing_and_sniffing(
                 "Permissions-Policy": "camera=*, geolocation=*",
                 "Cross-Origin-Opener-Policy": "unsafe-none",
                 "Cross-Origin-Resource-Policy": "cross-origin",
-                "Content-Security-Policy": "default-src 'self'",
+                "Content-Security-Policy": (
+                    "default-src 'self'; base-uri *; object-src *; form-action *"
+                ),
             },
         )
 
@@ -201,7 +226,10 @@ def test_every_response_class_refuses_framing_and_sniffing(
         # dropped, and a weaker frame-ancestors in any of them loses.
         response = web.json_response({"ok": True})
         response.headers.add("Content-Security-Policy", "script-src 'self'")
-        response.headers.add("Content-Security-Policy", "frame-ancestors 'self'; img-src 'self'")
+        response.headers.add(
+            "Content-Security-Policy",
+            "frame-ancestors 'self'; form-action *; img-src 'self'",
+        )
         return response
 
     async def _multi_referrer(_request: web.Request) -> web.Response:
@@ -269,12 +297,20 @@ def test_every_response_class_refuses_framing_and_sniffing(
                     assert len(csps) == 2, csps
                     assert any("script-src 'self'" in csp for csp in csps)
                     assert any("img-src 'self'" in csp for csp in csps)
-                    assert all("frame-ancestors 'none'" in csp for csp in csps)
-                    assert all("frame-ancestors 'self'" not in csp for csp in csps)
+                    for csp in csps:
+                        directives = [part.strip() for part in csp.split(";") if part.strip()]
+                        for forced in _FORCED_CSP_DIRECTIVES:
+                            name = forced.split(None, 1)[0]
+                            matching = [
+                                d for d in directives if d.split(None, 1)[0].lower() == name
+                            ]
+                            assert matching == [forced], csp
                 if path == "/ui/api/test-weak-frame":
                     csp = response.headers.get("Content-Security-Policy") or ""
                     assert "default-src 'self'" in csp
-                    assert "'self'" not in csp.split("default-src")[0]
+                    assert "example.com" not in csp
+                    assert "base-uri 'self'" not in csp
+                    assert "object-src 'self'" not in csp
         finally:
             await client.close()
 
@@ -323,3 +359,17 @@ def test_no_handler_sets_cross_origin_policies_outside_the_single_hook() -> None
         ]
         assert offenders == [], header
         assert header in hook_text, header
+
+
+def test_no_handler_sets_content_security_policy_outside_the_single_hook() -> None:
+    """Same single-point rule for Content-Security-Policy."""
+    root = Path(__file__).resolve().parents[1] / "server"
+    hook = Path("http") / "app.py"
+    offenders = [
+        str(path.relative_to(root))
+        for path in sorted(root.rglob("*.py"))
+        if path.relative_to(root) != hook
+        and "content-security-policy" in path.read_text(encoding="utf-8").lower()
+    ]
+    assert offenders == []
+    assert "content-security-policy" in (root / hook).read_text(encoding="utf-8").lower()
