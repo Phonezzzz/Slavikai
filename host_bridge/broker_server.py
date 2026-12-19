@@ -47,6 +47,7 @@ from typing import IO, Any, Final, cast
 
 from host_bridge.broker import (
     BROKER_PROTOCOL_VERSION,
+    SPILL_NAME_RE,
     BrokerCapability,
     BrokerError,
     BrokerHandleRegistry,
@@ -68,6 +69,7 @@ from host_bridge.cul_mcp import (
     _DBUS_SERVICE,
     _MAX_QUEUE_BYTES,
     _MAX_REPLY_LINE_CHARS,
+    _SPILL_MAX_BYTES,
     _STDERR_LINE_CHARS,
     _STDERR_TAIL_CHARS,
     _TRAMPOLINE_SRC,
@@ -122,6 +124,21 @@ class _CulChild:
         self.lock = threading.Lock()  # one stdio frame in flight
         self.state_lock = threading.Lock()
         self.kill_signalled = False
+        # Spill basenames CUL announced in THIS child's answers
+        # (§9.3 fix-pass relay): only these may be read back through
+        # broker.cul_spill_read. Bounded, oldest evicted.
+        self.spill_names: list[str] = []
+
+    def record_spill_name(self, name: str) -> None:
+        with self.state_lock:
+            if name in self.spill_names:
+                return
+            self.spill_names.append(name)
+            del self.spill_names[:-16]
+
+    def has_spill_name(self, name: str) -> bool:
+        with self.state_lock:
+            return name in self.spill_names
 
     def stderr_text(self) -> str:
         with self.state_lock:
@@ -624,6 +641,8 @@ class BrokerServer:
             return self._cul_spawn(params)
         if capability is BrokerCapability.CUL_STDIO:
             return self._cul_stdio(params)
+        if capability is BrokerCapability.CUL_SPILL_READ:
+            return self._cul_spill_read(params)
         if capability is BrokerCapability.GDBUS:
             return self._gdbus(params)
         if capability is BrokerCapability.PROCESS_SPAWN:
@@ -948,7 +967,97 @@ class BrokerServer:
                     raise BrokerError("cul_protocol", "CUL subprocess sent a non-object response")
                 if frame.get("id") != payload.get("id"):
                     continue  # server notification or stray message; skip
+                self._record_announced_spill(child, frame)
                 return {"frame": frame}
+
+    @staticmethod
+    def _trees_dir() -> Path | None:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not runtime_dir:
+            return None
+        return Path(os.path.realpath(os.path.join(runtime_dir, "computer-use-linux", "trees")))
+
+    def _record_announced_spill(self, child: _CulChild, frame: dict[str, object]) -> None:
+        """Record the spill basename CUL announced in this answer.
+
+        The structured content is ``result.structuredContent`` or,
+        as a fallback, the JSON text block (same shapes the worker's
+        ``_structured`` accepts). Only a path DIRECTLY inside the
+        CUL trees directory with a valid basename is recorded —
+        anything else is ignored, never recorded, so the relay can
+        only ever read back a file CUL itself named for this child.
+        """
+        result = frame.get("result")
+        if not isinstance(result, dict):
+            return
+        structured = result.get("structuredContent")
+        if not isinstance(structured, dict):
+            structured = None
+            content = result.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and isinstance(block.get("text"), str):
+                        try:
+                            parsed = json.loads(str(block["text"]))
+                        except ValueError:
+                            continue
+                        if isinstance(parsed, dict):
+                            structured = parsed
+                            break
+        if not isinstance(structured, dict):
+            return
+        spill = structured.get("accessibility_tree_spill")
+        if not isinstance(spill, dict):
+            return
+        path_raw = spill.get("path")
+        if not isinstance(path_raw, str) or not path_raw:
+            return
+        trees_dir = self._trees_dir()
+        if trees_dir is None:
+            return
+        resolved = Path(os.path.realpath(path_raw))
+        if resolved.parent != trees_dir:
+            return
+        name = resolved.name
+        if ".." in name or not SPILL_NAME_RE.match(name):
+            return
+        child.record_spill_name(name)
+
+    def _cul_spill_read(self, params: Mapping[str, object]) -> dict[str, object]:
+        """Read back one recorded spill file for the confined worker.
+
+        Generation-bound like stdio; the name must have been
+        announced by this child's CUL (``spill_not_recorded``
+        otherwise — a guessed or foreign name is never read). The
+        file is re-validated at read time (realpath inside trees,
+        size cap, JSON array) exactly as the worker's direct read
+        validated it before confinement.
+        """
+        child = self._cul_child_for(params)
+        name = str(params["spill_name"])
+        if not child.has_spill_name(name):
+            raise BrokerError(
+                "spill_not_recorded",
+                "spill_name was not announced by this CUL handle; "
+                "the broker reads back only recorded spills",
+            )
+        trees_dir = self._trees_dir()
+        if trees_dir is None:
+            raise BrokerError("spill_unavailable", "XDG_RUNTIME_DIR is not set for the broker")
+        resolved = Path(os.path.realpath(trees_dir / name))
+        try:
+            if resolved.parent != trees_dir or resolved.stat().st_size > _SPILL_MAX_BYTES:
+                raise BrokerError(
+                    "spill_unavailable", "spill file is outside the trees directory or too large"
+                )
+            data = json.loads(resolved.read_text(encoding="utf-8"))
+        except BrokerError:
+            raise
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            raise BrokerError("spill_unavailable", f"spill file cannot be read: {exc}") from exc
+        if not isinstance(data, list):
+            raise BrokerError("spill_unavailable", "spill file is not a JSON array")
+        return {"nodes": data}
 
     def _kill_cul_child(self, child: _CulChild) -> bool:
         """SIGTERM the group, SIGKILL survivors; True iff confirmed dead.

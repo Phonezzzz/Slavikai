@@ -13613,3 +13613,189 @@ def test_stop_state_reflects_retained_unconfirmed_stop(
 
 def test_stop_state_rejects_params(service: HostDesktopService, fake: FakeBackend) -> None:
     assert _call_error(service, "host.desktop.stop_state", {"run_id": "run-1"}) == "invalid_params"
+
+
+# --- §9.3 owner-live fix-pass (2026-12-19) --------------------------------
+# Live proven: enforced/connected start, health, STOP settlement,
+# restart/live_handles, out-of-matrix refusal. Not proven: targeted
+# screenshot (window_id bound), spill under confinement, indicator
+# seen before effect, password-role hard deny on a live element.
+# The tests below pin the offline fixes class-wide; the repeat live
+# check still needs fresh Owner consent (design §9.3 checklist).
+
+_BIG_WINDOW_ID = 2470903499  # real GNOME id from owner-live discovery
+
+
+def test_window_id_unsigned32_accepted_class_wide(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Every window_id surface accepts a real unsigned-32 id and the
+    # backend receives it unchanged (scope/target checks still run:
+    # the window must exist in the backend list and be allowlisted).
+    fake.windows = [_window(window_id=_BIG_WINDOW_ID)]
+    observed = _call(scoped_service, "host.desktop.observe", {"window_id": _BIG_WINDOW_ID})
+    assert observed["window"]["window_id"] == _BIG_WINDOW_ID  # type: ignore[index]
+    shot = _call(scoped_service, "host.desktop.screenshot", {"window_id": _BIG_WINDOW_ID})
+    assert shot["screenshot"]["target_window_id"] == _BIG_WINDOW_ID  # type: ignore[index]
+    meta = _call(
+        scoped_service,
+        "host.desktop.screenshot",
+        {"window_id": _BIG_WINDOW_ID, "full_screen": True},
+    )["screenshot"]
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    clicked = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {
+            "window_id": _BIG_WINDOW_ID,
+            "screenshot_id": meta["screenshot_id"],  # type: ignore[index]
+            "x": 100,
+            "y": 100,
+        },
+    )
+    assert clicked["ok"] is True
+    activated = _call(scoped_service, "host.desktop.activate_window", {"window_id": _BIG_WINDOW_ID})
+    assert activated["window_id"] == _BIG_WINDOW_ID
+    typed = _call(
+        scoped_service,
+        "host.desktop.type_text_focused",
+        {"window_id": _BIG_WINDOW_ID, "text": "x"},
+    )
+    assert typed["ok"] is True
+    pressed = _call(
+        scoped_service, "host.desktop.press_key", {"window_id": _BIG_WINDOW_ID, "key": "Left"}
+    )
+    assert pressed["ok"] is True
+    dispatched = [kwargs.get("window_id") for _name, kwargs in fake.calls]
+    assert dispatched.count(_BIG_WINDOW_ID) >= 6
+
+
+def test_window_id_garbage_refused_class_wide(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Bool / string / float / negative / above-uint32 stay typed
+    # refusals on every window_id surface, before any dispatch.
+    surfaces: list[tuple[str, dict[str, object]]] = [
+        ("host.desktop.observe", {}),
+        ("host.desktop.screenshot", {}),
+        ("host.desktop.activate_window", {}),
+        ("host.desktop.click_at", {"screenshot_id": "x", "x": 1, "y": 1}),
+        ("host.desktop.type_text_focused", {"text": "x"}),
+        ("host.desktop.press_key", {"key": "Left"}),
+    ]
+    for bad in (True, "2470903499", 2470903499.0, -1, 2**32):
+        for capability, extra in surfaces:
+            params = {"window_id": bad, **extra}
+            assert _call_error(service, capability, params) == "invalid_params", (
+                capability,
+                bad,
+            )
+    action_names = {"click_at", "activate_window", "type_text_focused", "press_key", "screenshot"}
+    assert not any(name in action_names for name, _kwargs in fake.calls)
+
+
+def test_indicator_timing_evidence_before_return(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Order evidence (§9.3): with the 0.1 s sampler a blocked call's
+    # pill is observed WHILE the call runs, and the result says so
+    # with the first-observed offset — indicator before effect return.
+    meta = _screenshot(scoped_service, full_screen=True)
+    fake.after_action_tree = [
+        replace(node, caret_offset=0) if node.index == 5 else node for node in _tree_nodes()
+    ]
+    fake.block_on = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = _call(
+                scoped_service,
+                "host.desktop.click_at",
+                {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 100, "y": 100},
+            )
+        except Exception as exc:  # noqa: BLE001 - captured for assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    time.sleep(0.45)
+    assert thread.is_alive()
+    fake.block_on.set()
+    thread.join(timeout=15.0)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+    result = outcome["result"]
+    assert result["indicator_observed"] is True  # type: ignore[index]
+    assert result["indicator_observed_before_return"] is True  # type: ignore[index]
+    first_ms = result["indicator_first_observed_ms"]  # type: ignore[index]
+    assert isinstance(first_ms, int) and 0 <= first_ms < 450
+
+
+def test_indicator_timing_evidence_fast_call_honest(
+    service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # A fast call finishes before the first sampler poll: the final
+    # sample still proves indication (pill stays ~8 s), but
+    # observed_before_return is honestly False — never upgraded.
+    fake.after_action_tree = [
+        replace(node, caret_offset=6, text="hellox") if node.index == 5 else node
+        for node in _tree_nodes()
+    ]
+    result = _call(service, "host.desktop.type_text_focused", {"window_id": 1, "text": "x"})
+    assert result["indicator_observed"] is True
+    assert result["indicator_observed_before_return"] is False
+    assert isinstance(result["indicator_first_observed_ms"], int)
+
+
+def test_password_hard_deny_all_input_ops_offline(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # §9.3 password-role: offline class coverage — every input op
+    # refuses a password element pre-dispatch and the backend never
+    # receives the action. (Live repeat: design §9.3 checklist, the
+    # disposable Gtk.PasswordEntry test window, no real secret.)
+    fake.tree_nodes = _tree_nodes(password_focused=True)
+    observed = _call(scoped_service, "host.desktop.observe", {"app_id": EDITOR_APP_ID})
+    snapshot_id = observed["snapshot_id"]
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click",
+            {"snapshot_id": snapshot_id, "element_index": 5},
+        )
+        == "password_field"
+    )
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.set_text",
+            {"snapshot_id": snapshot_id, "element_index": 5, "text": "secret"},
+        )
+        == "password_field"
+    )
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.type_text_focused",
+            {"window_id": 1, "text": "secret"},
+        )
+        == "password_field"
+    )
+    assert (
+        _call_error(scoped_service, "host.desktop.press_key", {"window_id": 1, "key": "Left"})
+        == "password_field"
+    )
+    meta = _screenshot(scoped_service, full_screen=True)
+    assert (
+        _call_error(
+            scoped_service,
+            "host.desktop.click_at",
+            {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 150, "y": 60},
+        )
+        == "password_field"
+    )
+    action_names = {"click_element", "set_value", "type_text_focused", "press_key", "click_at"}
+    assert not any(name in action_names for name, _kwargs in fake.calls)

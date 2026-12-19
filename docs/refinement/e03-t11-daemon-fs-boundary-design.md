@@ -34,6 +34,37 @@ Broker без OS FS-границы — честное исключение §5.4
 свежим согласием Owner, claim остаётся `partial`, T11 acceptance не
 заявляется.
 
+**Owner-live §9.3, первый прогон 2026-12-19 (частично proven).**
+Доказано на живом desktop Owner: старт enforced/connected, health,
+STOP settlement, restart/`live_handles`, отказ вне матрицы. Не
+доказано, четыре пункта, и офлайн fix-pass по ним (тот же день):
+(1) targeted screenshot упал — backend отдаёт `window_id=2470903499`,
+validator ограничивал `2**31-1`; bound исправлен классом на
+`MAX_WINDOW_ID=2**32-1` во всех шести местах валидации
+observe/screenshot/activate/click_at/type_text/press_key, bool и
+мусор по-прежнему отказ, scope/target checks не ослаблены.
+(2) Spill: observe Nautilus truncated 76/334 — confined worker не
+получил spill-файл из `$XDG_RUNTIME_DIR/computer-use-linux/trees`
+(гранта на каталог в матрице не оказалось, вопреки строке §5.2
+«spill trees читает worker по гранту»). Вместо гранта реализован
+уже: broker relay `broker.cul_spill_read` — broker записывает
+basename-ы spill, которые CUL сам анонсировал в ответах этого
+handle, и читает обратно только записанное имя по
+handle+generation; FS-граница worker не расширяется, недоступность
+relay сохраняет честный `truncated`. (3) Indicator:
+`indicator_observed=true`, но Owner визуально не подтвердил pill до
+эффекта; вид/длительность pill — upstream CUL extension (auto-hide
+8 с, эмиссия внутри вызова, DEC-T11-F6-001), в нашей власти только
+сэмплинг и evidence: poll 0.5→0.1 с, результат несёт
+`indicator_first_observed_ms` и `indicator_observed_before_return`
+(порядок indicator → возврат эффекта), pre-effect gate честно
+остаётся seam-ом upstream. (4) Password-role: hard deny на живом
+password element не завершён; офлайн покрытие отказа классом по
+всем input-операциям добавлено, метод повторной проверки — чеклист
+§9.3 ниже (одноразовое Gtk.PasswordEntry окно без реального
+секрета). Повторная узкая live-проверка — только со свежим
+согласием Owner после fix-pass; default-on до неё не делается.
+
 ## 1. Цель и фактическое состояние
 
 Q1 (`docs/refinement/E03-T11.md:243-251`) требует оценить unprivileged
@@ -437,8 +468,10 @@ Offline negative tests варианта: unit на построение ruleset 
   cache, write-сессии — worker (память, как сегодня). Broker состояния
   кроме живых потомков и их handle-ов не держит; run_dir/status/tails
   по-прежнему в socket-dir, пишет helper, читает worker (грант socket-dir
-  у worker-а уже есть). Spill trees читает worker по гранту на каталог;
-  пишет CUL через broker-домен.
+  у worker-а уже есть). Spill trees пишет CUL через broker-домен; читает обратно broker
+  по relay `broker.cul_spill_read` (только basename, записанный из
+  ответов CUL этого handle; §9.3 fix-pass 2026-12-19 заменил
+  планировавшийся грант worker-у на каталог — граница уже).
 
 ### 5.3. Как запускается broker
 
@@ -569,7 +602,28 @@ namespace-префикса unit-а. Исходные вопросы сохран
    click+indicator, password-role, spill, STOP CUL и process target-а,
    restart worker-а и broker-а по отдельности. Только после неё
    confinement включается по умолчанию и claim называет доказанное и
-   исключение по §5.4.
+   исключение по §5.4. Первый прогон 2026-12-19 — частично proven
+   (статус и fix-pass в шапке); остаток — повторная узкая проверка
+   четырёх пунктов со свежим согласием Owner по чеклисту:
+   - targeted screenshot/click/activate по реальному `window_id`
+     из discovery (> `2**31-1`, если такой выпадет): запрос доходит
+     до backend, кадр/эффект подтверждаются, чужой/закрытый id —
+     по-прежнему typed отказ;
+   - observe большого дерева (Nautilus или аналог): spill читается
+     через broker relay, `truncated=false` при полном walk, либо
+     честный `truncated=true` с названной причиной недоступности;
+   - control click: Owner смотрит на pill заранее (известное место
+     и вид из первого прогона), результат несёт
+     `indicator_observed_before_return=true` и
+     `indicator_first_observed_ms`; визуальное подтверждение Owner
+     фиксируется отдельно от программного evidence;
+   - password-role: одноразовое тестовое окно с реальным
+     `Gtk.PasswordEntry` без секрета (метод A19,
+     `test_host_a19_password_field_hard_deny_live`: окно
+     атрибутируется allowlist-приложению, уникальный title, окно
+     убивается после; реальный пароль нигде не вводится и не
+     нужен) в confined+broker режиме: click/set_text/click_at в
+     password element — `password_field` hard deny, dispatch нет.
 
 ### Если вариант 1
 

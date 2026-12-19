@@ -33,6 +33,15 @@ Validation rules that carry the boundary:
   process_id and timeout; the broker re-validates the slot values
   against the profile, assembles argv/env/grants itself and writes
   the helper spec — argv/env/paths are never sent by the worker;
+- ``broker.cul_spill_read`` carries only a spill BASENAME plus the
+  CUL handle binding: the confined worker has no grant on
+  ``$XDG_RUNTIME_DIR/computer-use-linux/trees`` (§9.3 owner-live
+  2026-12-19: the spill read failed under confinement and the tree
+  stayed truncated), so the broker — which already relays the CUL
+  stdio frames — records the spill names CUL itself announced for
+  that handle and reads back ONLY a recorded name. No path crosses
+  the seam, the worker FS boundary does not widen, and a name the
+  broker never saw in this handle's CUL answers is a typed refusal;
 - STOP is generation-bound: a kill is accepted only for the current
   generation of a handle, a repeated STOP is idempotent, and a stale
   generation is a typed rejection, not a kill of the new incarnation.
@@ -73,6 +82,11 @@ _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _OBJECT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^:[0-9]+\.[0-9]+(?:/[A-Za-z0-9_]+)+$")
 _UNIT_SUFFIX: Final[str] = ".scope"
 _UNIT_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.\-]+$")
+# Spill basename only: no slash, no leading dot, bounded, .json.
+# The ".." substring is refused separately in validation (the regex
+# alone would admit "a..json", harmless as a basename but refused
+# anyway so no traversal-shaped name ever reaches the broker).
+SPILL_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,123}\.json$")
 
 
 class BrokerError(Exception):
@@ -86,6 +100,9 @@ class BrokerError(Exception):
 class BrokerCapability(StrEnum):
     CUL_SPAWN = "broker.cul_spawn"
     CUL_STDIO = "broker.cul_stdio"
+    # Spill relay (§9.3 fix-pass): read back one CUL tree spill file
+    # the broker recorded from this handle's own CUL answers.
+    CUL_SPILL_READ = "broker.cul_spill_read"
     GDBUS = "broker.gdbus"
     PROCESS_SPAWN = "broker.process_spawn"
     SYSTEMCTL = "broker.systemctl"
@@ -281,6 +298,17 @@ def validate_broker_request(
             raise _invalid("params.payload must be JSON-serializable") from exc
         if size > _MAX_STDIO_PAYLOAD_BYTES:
             raise BrokerError("frame_too_large", "cul_stdio payload exceeds the frame budget")
+    elif capability is BrokerCapability.CUL_SPILL_READ:
+        _check_fields(params, frozenset({"handle_id", "generation", "spill_name"}))
+        _bounded_id(params.get("handle_id"), "handle_id")
+        _generation(params)
+        spill_name = params.get("spill_name")
+        if (
+            not isinstance(spill_name, str)
+            or ".." in spill_name
+            or not SPILL_NAME_RE.match(spill_name)
+        ):
+            raise _invalid("params.spill_name must be a spill file basename")
     elif capability is BrokerCapability.GDBUS:
         _check_fields(params, frozenset({"command", "object_ref"}))
         raw_command = params.get("command")
@@ -744,6 +772,7 @@ __all__ = [
     "BrokerHandle",
     "BrokerHandleRegistry",
     "BrokerRequest",
+    "SPILL_NAME_RE",
     "broker_config_digest",
     "roots_digest",
     "GdbusCommand",

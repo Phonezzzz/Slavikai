@@ -271,6 +271,23 @@ DOCTOR_PROBE_TIMEOUT_S: Final[float] = 60.0
 # pill 8 s after an event, so 10 s covers it with margin.
 INDICATOR_QUIESCE_TIMEOUT_S: Final[float] = 10.0
 INDICATOR_QUIESCE_POLL_S: Final[float] = 0.25
+# Indicator sampler poll during a control call (§9.3 fix-pass
+# 2026-12-19): 0.1 s instead of 0.5 s, so a fast AT-SPI call is
+# observed WHILE it runs (pill emitted inside the call, just before
+# dispatch) rather than only by the post-return sample — the timing
+# evidence below then proves the order indicator -> effect return.
+# The pill's appearance/duration is upstream CUL extension property
+# (auto-hide 8 s); this service cannot widen it, only sample faster
+# and record when the pill was first seen.
+INDICATOR_SAMPLE_POLL_S: Final[float] = 0.1
+# Window ids are unsigned 32-bit (Mutter/X11): owner-live §9.3
+# 2026-12-19 discovery returned window_id=2470903499 (> 2**31 - 1)
+# and the signed bound refused targeted screenshot/click/activate
+# before the backend. Every window_id parameter shares this bound;
+# bool/non-int garbage is still refused by _int_param, and the
+# scope/target checks (allowlist, window list membership, snapshot
+# binding) are unchanged. pid keeps its own signed bound.
+MAX_WINDOW_ID: Final[int] = 2**32 - 1
 # Reservation key for a transient doctor probe in _pending_spawns
 # (Codex #213 wave 5, P1 4780801546): the probe backend counts
 # against MAX_LIVE_BACKENDS like any live backend.
@@ -733,6 +750,34 @@ def _check_binary(config: DesktopConfig) -> None:
             f"desktop backend binary SHA-256 mismatch: {config.binary} "
             f"(expected {config.sha256}, got {digest})"
         )
+
+
+@dataclass(frozen=True)
+class IndicatorEvidence:
+    """Pill observation evidence for one control call (§9.3 fix-pass).
+
+    ``first_observed_ms`` is the offset from dispatch start to the
+    first sampler observation of this call's pill (None when never
+    observed); ``observed_before_return`` is True only when that
+    observation happened while the backend call was still running,
+    i.e. the pill was seen before the effect returned — the order
+    evidence the owner-live check needs. It does NOT claim a
+    pre-effect gate: on pinned CUL the pill is emitted inside the
+    tool call just before dispatch (see _check_indicator), so for
+    AT-SPI ops observation is concurrent with dispatch, and the
+    honest fields say exactly that.
+    """
+
+    observed: bool
+    first_observed_ms: int | None
+    observed_before_return: bool
+
+    def to_public(self) -> dict[str, object]:
+        return {
+            "indicator_observed": self.observed,
+            "indicator_first_observed_ms": self.first_observed_ms,
+            "indicator_observed_before_return": self.observed_before_return,
+        }
 
 
 @dataclass
@@ -3644,7 +3689,9 @@ class HostDesktopService:
         _check_params(params, frozenset({"app_id", "pid", "window_id", "include_screenshot"}))
         app_id = _str_param(params, "app_id", required=False)
         pid = _int_param(params, "pid", default=0, minimum=0, maximum=2**31 - 1) or None
-        window_id = _int_param(params, "window_id", default=0, minimum=0, maximum=2**31 - 1) or None
+        window_id = (
+            _int_param(params, "window_id", default=0, minimum=0, maximum=MAX_WINDOW_ID) or None
+        )
         include_screenshot = _bool_param(params, "include_screenshot", default=False)
         if app_id is None and pid is None and window_id is None:
             raise _invalid_params("observe requires app_id, pid or window_id")
@@ -3721,7 +3768,9 @@ class HostDesktopService:
         run_id: str | None,
     ) -> dict[str, object]:
         _check_params(params, frozenset({"window_id", "full_desktop", "full_screen"}))
-        window_id = _int_param(params, "window_id", default=0, minimum=0, maximum=2**31 - 1) or None
+        window_id = (
+            _int_param(params, "window_id", default=0, minimum=0, maximum=MAX_WINDOW_ID) or None
+        )
         full_desktop = _bool_param(params, "full_desktop", default=False)
         full_screen = _bool_param(params, "full_screen", default=False)
         if full_desktop and full_screen:
@@ -4894,15 +4943,16 @@ class HostDesktopService:
         *,
         op: str,
         baseline: dict[str, object] | None = None,
-    ) -> tuple[dict[str, object], bool]:
+    ) -> tuple[dict[str, object], IndicatorEvidence]:
         """Run a portal call while sampling the extension pill every
-        0.5 s. Returns (result, indicator_observed): whether the pill
+        INDICATOR_SAMPLE_POLL_S (0.1 s). Returns (result, evidence):
+        whether the pill
         was visible with our client name AND this operation tool at any
         sample (Codex #213 wave 1, P1 4764730546: the op match belongs
         HERE — during the call the pill must show the current op, since
         CUL emits the action event when the action executes). A final
         synchronous sample runs right after the call returns: a fast
-        call can finish before the first 0.5 s poll, but the pill stays
+        call can finish before the first poll, but the pill stays
         visible ~8 s after the event, so a pill showing this op right
         after the call still proves the call was indicated. The pill
         is mandatory as a mechanism (pre-call check) and as
@@ -4916,14 +4966,23 @@ class HostDesktopService:
         v0.7.62 is gate the effect itself — the pill is emitted inside
         the tool call just before dispatch (see _check_indicator's
         honest limitation); the sampler observes, it does not block.
+        The evidence records WHEN the pill was first seen relative to
+        dispatch start and whether that was before the call returned
+        (§9.3 fix-pass: order evidence, not a pre-effect gate claim).
         """
         done = threading.Event()
-        samples: dict[str, object] = {"observed": False}
+        started = time.monotonic()
+        first_observed_ms: list[int] = []
+
+        def note_observed() -> None:
+            if not first_observed_ms:
+                first_observed_ms.append(int((time.monotonic() - started) * 1000))
 
         def sampler() -> None:
-            while not done.wait(0.5):
+            while not done.wait(INDICATOR_SAMPLE_POLL_S):
                 if self._sample_indicator(backend, token, op=op, baseline=baseline):
-                    samples["observed"] = True
+                    note_observed()
+                    return
 
         thread = threading.Thread(target=sampler, daemon=True, name="desktop-indicator-sampler")
         thread.start()
@@ -4932,13 +4991,21 @@ class HostDesktopService:
         finally:
             done.set()
             thread.join(timeout=2.0)
+        observed_before_return = bool(first_observed_ms)
+        if not first_observed_ms and self._sample_indicator(
+            backend, token, op=op, baseline=baseline
+        ):
             # Final synchronous sample (see the docstring): a fast
-            # call can finish before the first poll.
-            if not samples["observed"] and self._sample_indicator(
-                backend, token, op=op, baseline=baseline
-            ):
-                samples["observed"] = True
-        return result, bool(samples["observed"])
+            # call can finish before the first poll. The pill stays
+            # visible ~8 s, so this still proves indication — but
+            # observed_before_return stays False, honestly.
+            note_observed()
+        evidence = IndicatorEvidence(
+            observed=bool(first_observed_ms),
+            first_observed_ms=first_observed_ms[0] if first_observed_ms else None,
+            observed_before_return=observed_before_return,
+        )
+        return result, evidence
 
     # -- result handling -----------------------------------------------
 
@@ -5009,6 +5076,8 @@ class HostDesktopService:
             "window_id": window_id,
             "app_id": app_id,
             "indicator_observed": True,
+            "indicator_first_observed_ms": 999999,
+            "indicator_observed_before_return": True,
             "effect": effect_worst,
         }
         if not self._effect_emitter.frame_fits(worst_answer, request_id):
@@ -5136,7 +5205,7 @@ class HostDesktopService:
         _check_params(params, frozenset({"window_id"}))
         if params.get("window_id") is None:
             raise _invalid_params("params.window_id is required")
-        window_id = _int_param(params, "window_id", default=0, minimum=1, maximum=2**31 - 1)
+        window_id = _int_param(params, "window_id", default=0, minimum=1, maximum=MAX_WINDOW_ID)
         window, _state = self._pre_dispatch(
             token,
             principal_id,
@@ -5158,7 +5227,7 @@ class HostDesktopService:
         )
         # Codex #213 wave 5, P1 4780801570: activate_window runs under
         # the indicator sampler like the other control ops.
-        result, indicator_observed = self._run_with_indicator_sampling(
+        result, indicator_evidence = self._run_with_indicator_sampling(
             backend,
             lambda: backend.activate_window(window_id=window.window_id, token=token),
             token,
@@ -5181,7 +5250,7 @@ class HostDesktopService:
         )
         if window_changed or not confirmed:
             self._fail_window_changed(principal_id, run_id, "activate_window")
-        if not indicator_observed:
+        if not indicator_evidence.observed:
             # Unobserved pill: never confirm the call (wave 5
             # minimum), even though re-observation agrees.
             return {
@@ -5191,7 +5260,7 @@ class HostDesktopService:
                 "route": "none",
                 "window_id": window.window_id,
                 "app_id": window.app_id,
-                "indicator_observed": indicator_observed,
+                **indicator_evidence.to_public(),
             }
         effect = self._finalize_effect(projection, fields={"route": "none", "verified": True})
         answer: dict[str, object] = {
@@ -5200,7 +5269,7 @@ class HostDesktopService:
             "route": "none",
             "window_id": window.window_id,
             "app_id": window.app_id,
-            "indicator_observed": indicator_observed,
+            **indicator_evidence.to_public(),
         }
         if effect is not None:
             answer["effect"] = effect
@@ -5282,7 +5351,7 @@ class HostDesktopService:
         )
         # Codex #213 wave 5, P1 4780801570: semantic click runs under
         # the indicator sampler like the other control ops.
-        result, indicator_observed = self._run_with_indicator_sampling(
+        result, indicator_evidence = self._run_with_indicator_sampling(
             backend,
             lambda: backend.click_element(
                 element_index=element_index, snapshot_id=pre_snapshot_id, token=token
@@ -5308,7 +5377,7 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "click")
-        if not confirmed or not indicator_observed:
+        if not confirmed or not indicator_evidence.observed:
             # Codex #213 wave 5, P1 4780801570: an unobserved pill
             # is never confirmed, even when re-observation agrees.
             return {
@@ -5318,7 +5387,7 @@ class HostDesktopService:
                 "route": route,
                 "window_id": window.window_id,
                 "app_id": window.app_id,
-                "indicator_observed": indicator_observed,
+                **indicator_evidence.to_public(),
             }
         effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
         answer: dict[str, object] = {
@@ -5327,7 +5396,7 @@ class HostDesktopService:
             "route": route,
             "window_id": window.window_id,
             "app_id": window.app_id,
-            "indicator_observed": indicator_observed,
+            **indicator_evidence.to_public(),
         }
         if effect is not None:
             answer["effect"] = effect
@@ -5380,7 +5449,7 @@ class HostDesktopService:
         )
         if params.get("window_id") is None:
             raise _invalid_params("params.window_id is required")
-        window_id = _int_param(params, "window_id", default=0, minimum=1, maximum=2**31 - 1)
+        window_id = _int_param(params, "window_id", default=0, minimum=1, maximum=MAX_WINDOW_ID)
         screenshot_id = _str_param(params, "screenshot_id")
         if params.get("x") is None or params.get("y") is None:
             raise _invalid_params("params.x and params.y are required")
@@ -5599,7 +5668,7 @@ class HostDesktopService:
             self._screenshot_meta(screenshot_id)
             return backend.click_at(x=screen_x, y=screen_y, window_id=window.window_id, token=token)
 
-        result, indicator_observed = self._run_with_indicator_sampling(
+        result, indicator_evidence = self._run_with_indicator_sampling(
             backend,
             _dispatch_click_at,
             token,
@@ -5711,7 +5780,7 @@ class HostDesktopService:
                 "route": route,
                 "window_id": window.window_id,
                 "app_id": window.app_id,
-                "indicator_observed": indicator_observed,
+                **indicator_evidence.to_public(),
                 "post_screenshot": post_meta.to_public() if post_meta is not None else None,
             }
         confirmed, window_changed, _ = self._reobserve(
@@ -5731,7 +5800,7 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "click_at")
-        if not confirmed or not indicator_observed:
+        if not confirmed or not indicator_evidence.observed:
             return {
                 "ok": True,
                 "verified": False,
@@ -5739,7 +5808,7 @@ class HostDesktopService:
                 "route": route,
                 "window_id": window.window_id,
                 "app_id": window.app_id,
-                "indicator_observed": indicator_observed,
+                **indicator_evidence.to_public(),
             }
         effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
         answer: dict[str, object] = {
@@ -5748,7 +5817,7 @@ class HostDesktopService:
             "route": route,
             "window_id": window.window_id,
             "app_id": window.app_id,
-            "indicator_observed": indicator_observed,
+            **indicator_evidence.to_public(),
         }
         if effect is not None:
             answer["effect"] = effect
@@ -5836,7 +5905,7 @@ class HostDesktopService:
         )
         # Codex #213 wave 5, P1 4780801570: set_text runs under the
         # indicator sampler like the other control ops.
-        result, indicator_observed = self._run_with_indicator_sampling(
+        result, indicator_evidence = self._run_with_indicator_sampling(
             backend,
             lambda: backend.set_value(
                 element_index=element_index, snapshot_id=pre_snapshot_id, text=text, token=token
@@ -5858,7 +5927,7 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "set_text")
-        if not confirmed or cul_verified is not True or not indicator_observed:
+        if not confirmed or cul_verified is not True or not indicator_evidence.observed:
             # Codex #213 wave 5, P1 4780801570: an unobserved pill
             # is never confirmed, even when re-observation agrees.
             return {
@@ -5868,7 +5937,7 @@ class HostDesktopService:
                 "route": route,
                 "window_id": window.window_id,
                 "app_id": window.app_id,
-                "indicator_observed": indicator_observed,
+                **indicator_evidence.to_public(),
             }
         effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
         answer: dict[str, object] = {
@@ -5877,7 +5946,7 @@ class HostDesktopService:
             "route": route,
             "window_id": window.window_id,
             "app_id": window.app_id,
-            "indicator_observed": indicator_observed,
+            **indicator_evidence.to_public(),
         }
         if effect is not None:
             answer["effect"] = effect
@@ -5895,7 +5964,9 @@ class HostDesktopService:
         """Portal (or AT-SPI fallback, F6) text input into the focused
         element. Requires a tree (visual-only text input is forbidden)."""
         _check_params(params, frozenset({"window_id", "text"}))
-        window_id = _int_param(params, "window_id", default=0, minimum=0, maximum=2**31 - 1) or None
+        window_id = (
+            _int_param(params, "window_id", default=0, minimum=0, maximum=MAX_WINDOW_ID) or None
+        )
         text = _str_param(params, "text")
         if text is None or not text:
             raise _invalid_params("params.text is required and must be non-empty")
@@ -5950,7 +6021,7 @@ class HostDesktopService:
             window_id=window.window_id,
             app_id=window.app_id,
         )
-        result, indicator_observed = self._run_with_indicator_sampling(
+        result, indicator_evidence = self._run_with_indicator_sampling(
             backend,
             lambda: backend.type_text_focused(text=text, window_id=window.window_id, token=token),
             token,
@@ -5974,7 +6045,7 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "type_text_focused")
-        if not confirmed or not indicator_observed:
+        if not confirmed or not indicator_evidence.observed:
             return {
                 "ok": True,
                 "verified": False,
@@ -5982,7 +6053,7 @@ class HostDesktopService:
                 "route": route,
                 "window_id": window.window_id,
                 "app_id": window.app_id,
-                "indicator_observed": indicator_observed,
+                **indicator_evidence.to_public(),
             }
         effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
         answer: dict[str, object] = {
@@ -5991,7 +6062,7 @@ class HostDesktopService:
             "route": route,
             "window_id": window.window_id,
             "app_id": window.app_id,
-            "indicator_observed": indicator_observed,
+            **indicator_evidence.to_public(),
         }
         if effect is not None:
             answer["effect"] = effect
@@ -6014,7 +6085,9 @@ class HostDesktopService:
         invisible input). With a tree, the focused element's password
         state is checked first."""
         _check_params(params, frozenset({"window_id", "key"}))
-        window_id = _int_param(params, "window_id", default=0, minimum=0, maximum=2**31 - 1) or None
+        window_id = (
+            _int_param(params, "window_id", default=0, minimum=0, maximum=MAX_WINDOW_ID) or None
+        )
         key = _str_param(params, "key")
         if key is None or not key:
             raise _invalid_params("params.key is required")
@@ -6067,7 +6140,7 @@ class HostDesktopService:
             window_id=window.window_id,
             app_id=window.app_id,
         )
-        result, indicator_observed = self._run_with_indicator_sampling(
+        result, indicator_evidence = self._run_with_indicator_sampling(
             backend,
             lambda: backend.press_key(key=key, window_id=window.window_id, token=token),
             token,
@@ -6092,7 +6165,7 @@ class HostDesktopService:
         )
         if window_changed:
             self._fail_window_changed(principal_id, run_id, "press_key")
-        if not confirmed or not indicator_observed:
+        if not confirmed or not indicator_evidence.observed:
             # Honest UNVERIFIED: a navigation/edit key on an unchanged
             # tree (e.g. arrows on an empty box, K1) has no observable
             # effect to confirm — never claim success.
@@ -6103,7 +6176,7 @@ class HostDesktopService:
                 "route": route,
                 "window_id": window.window_id,
                 "app_id": window.app_id,
-                "indicator_observed": indicator_observed,
+                **indicator_evidence.to_public(),
             }
         effect = self._finalize_effect(projection, fields={"route": route, "verified": True})
         answer: dict[str, object] = {
@@ -6112,7 +6185,7 @@ class HostDesktopService:
             "route": route,
             "window_id": window.window_id,
             "app_id": window.app_id,
-            "indicator_observed": indicator_observed,
+            **indicator_evidence.to_public(),
         }
         if effect is not None:
             answer["effect"] = effect

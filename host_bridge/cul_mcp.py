@@ -138,7 +138,7 @@ import time
 from collections.abc import Mapping
 from typing import IO, Final, cast
 
-from host_bridge.broker import BrokerCapability
+from host_bridge.broker import SPILL_NAME_RE, BrokerCapability
 from host_bridge.broker_client import (
     BrokerClient,
     BrokerOutcomeUnknown,
@@ -2043,7 +2043,9 @@ class CulMcpBackend(DesktopBackend):
             )
         return _window_from_raw(cast("dict[str, object]", focused))
 
-    def _read_spill_file(self, path: str) -> list[dict[str, object]] | None:
+    def _read_spill_file(
+        self, path: str, token: CancelToken | None = None
+    ) -> list[dict[str, object]] | None:
         """Read a CUL tree spill file (same-machine local path).
 
         The path comes from the pinned local backend's response, but it
@@ -2053,7 +2055,18 @@ class CulMcpBackend(DesktopBackend):
         array of node dicts. Anything else returns None (the caller
         falls back to get_tree_page). Size-capped: a spill is tens of
         KB; anything over _SPILL_MAX_BYTES is refused.
+
+        Split boundary (§9.3 fix-pass): a confined worker has NO grant
+        on the trees directory, so the direct read fails and the tree
+        stayed truncated on owner-live. With a broker client the spill
+        is read back through ``broker.cul_spill_read`` instead — only
+        the basename crosses the seam, and the broker serves only a
+        name it recorded from this handle's own CUL answers. Any relay
+        failure returns None: the caller degrades to paging and keeps
+        ``truncated=True`` honestly.
         """
+        if self._broker_client is not None:
+            return self._read_spill_via_broker(path, token)
         runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
         if not runtime_dir:
             return None
@@ -2074,6 +2087,43 @@ class CulMcpBackend(DesktopBackend):
             return None
         # Flatten: the file holds raw compact nodes (text as a dict);
         # the merge below expects the flat shape, like the inline list.
+        nodes = [
+            _flatten_node(cast("dict[str, object]", item))
+            for item in data
+            if isinstance(item, dict)
+        ]
+        return nodes or None
+
+    def _read_spill_via_broker(
+        self, path: str, token: CancelToken | None
+    ) -> list[dict[str, object]] | None:
+        """Broker relay half of _read_spill_file (see its docstring)."""
+        assert self._broker_client is not None
+        name = os.path.basename(path)
+        if ".." in name or not SPILL_NAME_RE.match(name):
+            return None
+        with self._state_lock:
+            handle_id, generation = self._broker_handle_id, self._broker_generation
+        if handle_id is None or generation is None:
+            return None
+        timeout_s = 10.0
+        if token is not None:
+            timeout_s = max(min(timeout_s, token.remaining_s), 0.1)
+        try:
+            result = self._broker_client.request(
+                BrokerCapability.CUL_SPILL_READ,
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "spill_name": name,
+                },
+                timeout_s=timeout_s,
+            )
+        except (BrokerUnavailable, BrokerRemoteError):
+            return None
+        data = result.get("nodes")
+        if not isinstance(data, list):
+            return None
         nodes = [
             _flatten_node(cast("dict[str, object]", item))
             for item in data
@@ -2154,7 +2204,7 @@ class CulMcpBackend(DesktopBackend):
             if isinstance(path_raw, str) and path_raw:
                 spill_path = path_raw
         if spill_path is not None:
-            spilled = self._read_spill_file(spill_path)
+            spilled = self._read_spill_file(spill_path, token)
             if spilled is not None and len(spilled) > len(nodes_flat):
                 merged = _merge_nodes_by_index(nodes_flat, spilled)
                 complete = spill_total is None or len(merged) >= spill_total

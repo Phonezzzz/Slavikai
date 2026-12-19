@@ -74,6 +74,30 @@ for line in sys.stdin:
             }
         elif name == "list_windows":
             structured = {"windows": []}
+        elif name == "get_app_state":
+            trees = os.path.join(
+                os.environ["XDG_RUNTIME_DIR"], "computer-use-linux", "trees"
+            )
+            os.makedirs(trees, exist_ok=True)
+            spill_path = os.path.join(trees, "snap-test.json")
+            with open(spill_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    [
+                        {"index": 0, "role": "frame", "name": "Files"},
+                        {"index": 1, "role": "text", "name": "tail"},
+                    ],
+                    fh,
+                )
+            structured = {
+                "accessibility_tree_spill": {"path": spill_path, "node_count": 2}
+            }
+        elif name == "announce_evil_spill":
+            evil_path = os.path.join(os.environ["HOME"], "evil.json")
+            with open(evil_path, "w", encoding="utf-8") as fh:
+                json.dump([{"index": 0, "role": "frame"}], fh)
+            structured = {
+                "accessibility_tree_spill": {"path": evil_path, "node_count": 1}
+            }
         else:
             structured = {}
         result = {
@@ -1262,3 +1286,145 @@ def test_broker_private_dir_name_keeps_probe_socket_short(tmp_path: Path) -> Non
     xdg_len = 64
     probe_sock_len = xdg_len + 1 + len(private.name) + 1 + len("p-12345678") + 1 + len("probe.sock")
     assert probe_sock_len <= 107
+
+
+def test_broker_cul_spill_read_relay_only_recorded(
+    broker_env: tuple[_Env, subprocess.Popen[str]],
+) -> None:
+    # §9.3 fix-pass: the confined worker has no trees grant, so the
+    # spill is read back through the broker — ONLY a basename the
+    # broker recorded from this handle's own CUL answers. A guessed
+    # name, a spill announced outside the trees directory, a stale
+    # generation and traversal-shaped names are all typed refusals.
+    env, _broker = broker_env
+    broker = _broker_client(env)
+    try:
+        spawned = broker.request(
+            BrokerCapability.CUL_SPAWN,
+            {
+                "expected_sha256": env.fake_sha,
+                "principal_id": "p1",
+                "run_id": "run-spill",
+                "for_read": True,
+            },
+        )
+        handle_id = str(spawned["handle_id"])
+        generation = int(spawned["generation"])  # type: ignore[arg-type]
+
+        def stdio_tool(name: str, frame_id: int) -> dict[str, object]:
+            return broker.request(
+                BrokerCapability.CUL_STDIO,
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "payload": {
+                        "jsonrpc": "2.0",
+                        "id": frame_id,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": {}},
+                    },
+                },
+            )
+
+        # Before any announcement nothing is readable.
+        with pytest.raises(BrokerRemoteError) as unrecorded:
+            broker.request(
+                BrokerCapability.CUL_SPILL_READ,
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "spill_name": "snap-test.json",
+                },
+            )
+        assert unrecorded.value.code == "spill_not_recorded"
+
+        stdio_tool("get_app_state", 1)
+        relayed = broker.request(
+            BrokerCapability.CUL_SPILL_READ,
+            {
+                "handle_id": handle_id,
+                "generation": generation,
+                "spill_name": "snap-test.json",
+            },
+        )
+        nodes = relayed["nodes"]
+        assert isinstance(nodes, list) and len(nodes) == 2
+        assert nodes[1]["name"] == "tail"
+
+        # A different (guessed) name in the same directory: refused.
+        with pytest.raises(BrokerRemoteError) as guessed:
+            broker.request(
+                BrokerCapability.CUL_SPILL_READ,
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "spill_name": "other.json",
+                },
+            )
+        assert guessed.value.code == "spill_not_recorded"
+
+        # A spill announced OUTSIDE the trees directory is never
+        # recorded, so it can never be read back.
+        stdio_tool("announce_evil_spill", 2)
+        with pytest.raises(BrokerRemoteError) as evil:
+            broker.request(
+                BrokerCapability.CUL_SPILL_READ,
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "spill_name": "evil.json",
+                },
+            )
+        assert evil.value.code == "spill_not_recorded"
+
+        # Generation binding applies to the relay like to stdio.
+        with pytest.raises(BrokerRemoteError) as stale:
+            broker.request(
+                BrokerCapability.CUL_SPILL_READ,
+                {
+                    "handle_id": handle_id,
+                    "generation": generation + 1,
+                    "spill_name": "snap-test.json",
+                },
+            )
+        assert stale.value.code == "stale_generation"
+
+        # Traversal / path-shaped names and smuggled path fields are
+        # refused by the closed protocol before dispatch.
+        for params, code in (
+            (
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "spill_name": "../snap-test.json",
+                },
+                "invalid_params",
+            ),
+            (
+                {"handle_id": handle_id, "generation": generation, "spill_name": "a/b.json"},
+                "invalid_params",
+            ),
+            (
+                {
+                    "handle_id": handle_id,
+                    "generation": generation,
+                    "spill_name": "snap-test.json",
+                    "path": "/etc/passwd",
+                },
+                "unknown_field",
+            ),
+        ):
+            answer = _raw_broker_frame(
+                env,
+                {
+                    "version": 1,
+                    "request_id": "spill-raw",
+                    "capability": "broker.cul_spill_read",
+                    "params": params,
+                },
+            )
+            assert answer["ok"] is False
+            error = answer["error"]
+            assert isinstance(error, dict) and error["code"] == code, (params, answer)
+    finally:
+        broker.close()

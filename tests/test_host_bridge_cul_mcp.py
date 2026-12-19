@@ -2492,3 +2492,57 @@ def test_notify_blocked_write_killed_on_deadline(
             proc.kill()
     assert backend.stopped
     assert proc.poll() is not None
+
+
+def test_spill_read_via_broker_relay_and_honest_degradation(
+    config: DesktopConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # §9.3 fix-pass: with a broker client the spill is NOT read from
+    # the filesystem (the confined worker has no trees grant — the
+    # direct read is what failed on owner-live); only the basename
+    # crosses the seam, bound to handle+generation. A relay refusal
+    # degrades to None (paging fallback, truncated stays honest).
+    from host_bridge.broker import BrokerCapability
+    from host_bridge.broker_client import BrokerRemoteError
+
+    calls: list[tuple[object, dict[str, object]]] = []
+
+    class _FakeBroker:
+        def request(
+            self,
+            capability: object,
+            params: dict[str, object],
+            *,
+            timeout_s: float = 10.0,
+        ) -> dict[str, object]:
+            calls.append((capability, params))
+            if params["spill_name"] == "missing.json":
+                raise BrokerRemoteError("spill_not_recorded", "not recorded")
+            return {
+                "nodes": [
+                    {"index": 0, "role": "frame", "name": "Files"},
+                    {"index": 1, "role": "text", "name": "tail"},
+                ]
+            }
+
+    backend = CulMcpBackend(config, broker_client=_FakeBroker())  # type: ignore[arg-type]
+    backend._broker_handle_id = "handle-1"
+    backend._broker_generation = 3
+    # The trees directory does not even exist locally: proof the read
+    # does not touch the filesystem on the broker path.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "no-such-runtime"))
+    spill_path = str(tmp_path / "no-such-runtime/computer-use-linux/trees/snap-1.json")
+    nodes = backend._read_spill_file(spill_path)
+    assert nodes is not None and len(nodes) == 2
+    assert calls == [
+        (
+            BrokerCapability.CUL_SPILL_READ,
+            {"handle_id": "handle-1", "generation": 3, "spill_name": "snap-1.json"},
+        )
+    ]
+    # Relay refusal -> None, never an exception or a fake complete tree.
+    missing = str(tmp_path / "no-such-runtime/computer-use-linux/trees/missing.json")
+    assert backend._read_spill_file(missing) is None
+    # A traversal-shaped basename never reaches the broker.
+    assert backend._read_spill_file("/x/trees/a..json") is None
+    assert len(calls) == 2

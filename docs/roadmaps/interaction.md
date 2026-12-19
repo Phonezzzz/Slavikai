@@ -188,10 +188,24 @@ confirmed над возможно живым деревом. Process-запис�
 binding упала, пере-adopt'ит handle+generation (unit + ownership binding,
 чужая привязка не принимается) на повторном STOP/`_kill`/reaper/shutdown
 в оставшемся бюджете и только затем уничтожается generation-bound; kill
-по одному имени по-прежнему запрещён (DOT P2 по #509). Claim
-`runtime.host_bridge.daemon` v40, по-прежнему partial: включение
-confinement по умолчанию после owner-live (§9.3, свежее согласие
-Owner) и T11 acceptance остаются открытыми.
+по одному имени по-прежнему запрещён (DOT P2 по #509). Owner-live §9.3 первый прогон
+2026-12-19 частично proven: enforced/connected старт, health, STOP
+settlement, restart/`live_handles`, отказ вне матрицы доказаны;
+targeted screenshot (window_id bound), spill под confinement,
+indicator до эффекта визуально и password-role hard deny на живом
+элементе — нет. Офлайн fix-pass: `MAX_WINDOW_ID=2**32-1` классом
+по всем window_id поверхностям; spill через broker relay
+`broker.cul_spill_read` (только записанный из CUL-ответов handle
+basename, FS-граница worker не расширена, деградация честно
+truncated); indicator сэмплинг 0.1 с + timing evidence
+`indicator_first_observed_ms`/`indicator_observed_before_return`
+(вид pill — upstream CUL, pre-effect gate seam); password hard
+deny покрыт офлайн классом, метод live-повтора — одноразовое
+Gtk.PasswordEntry окно без секрета (чеклист design §9.3). Claim
+`runtime.host_bridge.daemon` v41, по-прежнему partial: повторная
+узкая live-проверка четырёх пунктов со свежим согласием Owner,
+включение confinement по умолчанию только после неё и T11
+acceptance остаются открытыми.
 
 **Пакет.** `docs/refinement/E03-T11.md`. Design границы FS-изоляции демона (grant matrix, self-Landlock vs split, решение TD/Owner): `docs/refinement/e03-t11-daemon-fs-boundary-design.md`.
 
