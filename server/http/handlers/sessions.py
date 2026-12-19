@@ -19,7 +19,12 @@ from llm.types import is_chatgpt_plan_provider
 from server import http_api as api
 from server.agent_provider import AgentScope, ScopedAgentProvider
 from server.http.common import ui_settings
-from server.http.common.auth import _key_access_for_request, _request_identity, _require_owner
+from server.http.common.auth import (
+    _key_access_for_request,
+    _request_identity,
+    _require_owner,
+    _single_session_header,
+)
 from server.http.common.chat_cancellation import ChatCancellationRegistry
 from server.http.common.json_body import json_object_or_error
 from server.http.common.key_delegation import KeyAccessContext, ProviderKeyDelegationRequired
@@ -66,7 +71,6 @@ from server.http_api import (
     _sanitize_download_filename,
     _serialize_persisted_session,
     _session_not_found_response,
-    _single_session_header,
     _utc_iso,
     _workspace_root_for_session,
 )
