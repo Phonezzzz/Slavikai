@@ -53,6 +53,7 @@ from server.agent_provider import (
 )
 from server.bridge_client import BridgeClient
 from server.embedding_download import EmbeddingDownloadManager
+from server.http.accept_gate import accept_middleware, accept_vary_header
 from server.http.body_gate import unexpected_body_middleware
 from server.http.common.auth import _legacy_owner_principal_aliases, _owner_principal_id
 from server.http.common.browser_state import BrowserStateReader
@@ -548,6 +549,7 @@ def create_app(
             effects_disabled_middleware,
             unknown_query_parameter_middleware,
             unexpected_body_middleware,
+            accept_middleware,
             _static_agent_refusal_middleware,
         ],
     )
@@ -564,6 +566,7 @@ def create_app(
         )
     app.on_response_prepare.append(_response_security_headers)
     app.on_response_prepare.append(_private_api_cache_header)
+    app.on_response_prepare.append(accept_vary_header)
     app["auth_config"] = resolved_auth_config
     # ADR-0007 seam: explicit owner grants injected by the (future)
     # delegation authority. Empty by default, so non-owner provider

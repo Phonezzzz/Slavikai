@@ -89,6 +89,13 @@ METRIC_DEFINITIONS: dict[str, dict[str, frozenset[str]]] = {
     "unexpected_body_denials_total": {
         "surface": frozenset({"ui_api", "automation", "health"}),
     },
+    # E08 Accept contract: refused response negotiations by surface
+    # class and reason only -- never the declared type, route or
+    # principal.
+    "accept_denials_total": {
+        "surface": frozenset({"ui_api", "automation", "health"}),
+        "reason": frozenset({"not_acceptable", "invalid_accept"}),
+    },
 }
 
 

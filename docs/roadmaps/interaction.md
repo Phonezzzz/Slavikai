@@ -1509,6 +1509,49 @@ markdown-картинки (`img-src http: https:`), `style-src
 (TD) и внешний остаток полного восстановления.
 
 
+**Тридцатый срез.** Accept-контракт ответов классом — кандидат из
+остатка двадцать девятого среза. `Accept` не читался нигде в
+`server/`: клиент, объявивший только `text/csv` или
+`application/json;q=0`, молча получал JSON, а POST-мутация уже
+выполнялась до того, как клиент узнавал, что ответ он не
+принимает; SSE-маршруты отдавали `text/event-stream` клиенту,
+просившему только JSON, TTS — `audio/*` просившему JSON. Теперь
+успешные представления закрыты реестром `server/http/accept_gate.py`:
+все 111 машинных маршрутов (`/ui/api/`, `/v1/`, `/slavik/` и
+`/healthz`) отвечают `application/json;charset=utf-8`, кроме шести
+особых — два SSE (`text/event-stream`), TTS (`audio/mp3`/`audio/wav`,
+написание handler-а) и три download с типом по файлу. Строгий
+RFC 9110 парсер: media ranges, `q`-веса, специфичность exact с
+параметрами > exact > `type/*` > `*/*`, параметры до `q` обязаны
+совпадать с представлением, после `q` — accept extensions и диапазон
+не сужают; битый диапазон/`q`/противоречивый дубль — typed 400
+`invalid_accept`, пустой `Accept` не принимает ничего — 406.
+Middleware после auth/effects/unknown-query/unexpected-body
+(precedence 401/503/400 сохранена): фиксированный тип, исключённый
+`Accept`, — typed 406 `not_acceptable` до handler-а и side effect;
+переменный download-тип судится по фактическому успешному ответу
+(GET, side effect нет) и заменяется тем же 406; ошибки handler-а не
+заменяются — typed error JSON единственный канал отказа, включая
+сам 406. Отсутствующий `Accept`, `*/*`, `application/*` и браузерные
+fetch/EventSource/download-значения работают как раньше; gated
+ответы несут `Vary: Accept`, метрика `accept_denials_total` только
+surface+reason, объявленное клиентом не эхоится. Документ/статика
+вне класса, unmatched — 404/405. Guard: AST-скан всех конструкций
+ответов в `server/` равен известным особым сайтам, пустой скан —
+fail. Честный остаток: формат TTS внутри `audio/*` (`audio/wav`-only
+клиент при mp3-запросе) судится по фактическому ответу после
+синтеза — тело ради формата middleware не читает;
+`Content-Encoding` обрабатывает транспорт aiohttp (gzip прозрачно
+распаковывается, размер ограничен `client_max_size`) и контрактом
+не закрыт — отказ от gzip мог бы сломать легитимных
+automation-клиентов, это отдельное решение; внешние
+markdown-картинки (`img-src http: https:`),
+`style-src 'unsafe-inline'`, `'wasm-unsafe-eval'` для shiki; COEP
+`credentialless` — отдельное решение, HSTS за TLS-прокси. Claim
+`deployment.health_readiness` v41 остаётся partial: судьба shim
+(TD) и внешний остаток полного восстановления.
+
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary
