@@ -845,8 +845,21 @@ def test_expired_attempt_lease_fails_closed_and_preserves_identity(
             )
         reconciled = second_registry.reconcile()
         assert len(reconciled) == 1
-        assert reconciled[0].state == "lost"
-        assert reconciled[0].reason_code == "process_identity_unproven"
+        assert reconciled[0].state == "unknown"
+        assert reconciled[0].reason_code == "process_spawn_attempt_expired"
+        assert reconciled[0].live is False
+        assert reconciled[0].identity is None
+        # Lease expiry is not backend proof of stop: repeated reconcile must
+        # keep unknown and the quota slot while identity is unavailable.
+        again = second_registry.reconcile()
+        assert len(again) == 1
+        assert again[0].state == "unknown"
+        assert again[0].live is False
+        with pytest.raises(ProcessQuotaExceeded):
+            _launch(second_registry)
+        with pytest.raises(ProcessKillUnconfirmed):
+            second_registry.kill(ALICE, process_id)
+        assert second_registry.poll(ALICE, process_id).record.state == "unknown"
     finally:
         release.set()
         thread.join(timeout=5)
@@ -856,6 +869,66 @@ def test_expired_attempt_lease_fails_closed_and_preserves_identity(
     poll = registry.poll(ALICE, process_id)
     assert poll.record.state == "unknown"
     assert poll.record.live is False
+    assert poll.record.identity == backend.processes[process_id].identity
+    assert poll.record.reason_code == "process_spawn_state_conflict"
+    with pytest.raises(ProcessQuotaExceeded):
+        _launch(registry)
+    reconciled = registry.reconcile()
+    assert len(reconciled) == 1
+    assert reconciled[0].state == "killed"
+    assert reconciled[0].live is False
+
+
+def test_kill_expired_spawn_attempt_keeps_unknown_and_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("core.workspace_process_registry.SPAWN_ATTEMPT_HEARTBEAT_S", 60.0)
+    limits = ProcessRegistryLimits(max_active_processes=1, max_records=10)
+    registry, backend = _registry(tmp_path, limits=limits)
+    db_path = tmp_path / "processes.sqlite3"
+    started = threading.Event()
+    release = threading.Event()
+    backend.spawn_started = started
+    backend.spawn_release = release
+    outcome: dict[str, Any] = {}
+
+    def do_launch() -> None:
+        try:
+            outcome["record"] = _launch(registry)
+        except BaseException as exc:  # noqa: BLE001 - test captures thread failure
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=do_launch)
+    thread.start()
+    process_id: str | None = None
+    try:
+        assert started.wait(timeout=5)
+        rows = registry.list_for_run(ALICE)
+        assert len(rows) == 1
+        process_id = rows[0].process_id
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE process_spawn_attempts SET lease_expires_at = 0 WHERE process_id = ?",
+                (process_id,),
+            )
+        with pytest.raises(ProcessKillUnconfirmed):
+            registry.kill(ALICE, process_id)
+        poll = registry.poll(ALICE, process_id)
+        assert poll.record.state == "unknown"
+        assert poll.record.reason_code == "process_spawn_attempt_expired"
+        assert poll.record.live is False
+        assert poll.record.identity is None
+        with pytest.raises(ProcessQuotaExceeded):
+            _launch(registry)
+        assert registry.reconcile()[0].state == "unknown"
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert isinstance(outcome.get("error"), ProcessSpawnUnconfirmed)
+    assert process_id is not None
+    poll = registry.poll(ALICE, process_id)
+    assert poll.record.state == "unknown"
     assert poll.record.identity == backend.processes[process_id].identity
     assert poll.record.reason_code == "process_spawn_state_conflict"
     with pytest.raises(ProcessQuotaExceeded):
