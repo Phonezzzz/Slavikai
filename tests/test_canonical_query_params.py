@@ -184,6 +184,16 @@ def test_no_handler_reads_query_parameters_directly() -> None:
                         offenders.append(
                             f"{path.relative_to(root)}:{node.lineno}: {ast.unparse(node)}"
                         )
+            # Indexing bypasses the helper just as .get does:
+            # request.query["name"] / query["name"] (first-wins on
+            # duplicates), and request.query_string re-parses raw.
+            if isinstance(node, ast.Subscript) and (
+                (isinstance(node.value, ast.Attribute) and node.value.attr == "query")
+                or (isinstance(node.value, ast.Name) and node.value.id == "query")
+            ):
+                offenders.append(f"{path.relative_to(root)}:{node.lineno}: {ast.unparse(node)}")
+            if isinstance(node, ast.Attribute) and node.attr == "query_string":
+                offenders.append(f"{path.relative_to(root)}:{node.lineno}: {ast.unparse(node)}")
             # query.get(...) where the receiver is a bare name bound
             # from request.query (effects handler alias).
             if (
