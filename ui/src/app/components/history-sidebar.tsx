@@ -11,6 +11,7 @@ import {
   Trash2,
   MoreHorizontal,
   Plus,
+  X,
 } from "lucide-react";
 
 import BrainLogo from "../../assets/brain.png";
@@ -43,6 +44,7 @@ interface HistorySidebarProps {
   onOpenWorkspace?: () => void;
   onOpenSettings?: () => void;
   onCreateFolder?: () => void;
+  onCloseMobile?: () => void;
   className?: string;
   compact?: boolean;
   workspaceActive?: boolean;
@@ -63,6 +65,7 @@ export function HistorySidebar({
   onOpenWorkspace,
   onOpenSettings,
   onCreateFolder,
+  onCloseMobile,
   className = "",
   compact = false,
   workspaceActive = false,
@@ -195,13 +198,18 @@ export function HistorySidebar({
 
             </div>
 
-            {/* Action buttons on hover */}
+            {/* Action buttons on hover/focus */}
             <div
-              className={`flex items-center gap-1 flex-shrink-0 transition-opacity ${
-                hoveredChat === chat.id ? "opacity-100" : "opacity-0"
+              className={`flex items-center gap-1 flex-shrink-0 transition-opacity group-focus-within:opacity-100 ${
+                hoveredChat === chat.id || menuChatId === chat.id || folderPickerChatId === chat.id
+                  ? "opacity-100"
+                  : "opacity-0"
               }`}
             >
               <button
+                type="button"
+                aria-label={t("Delete chat")}
+                title={t("Delete chat")}
                 onClick={(e) => {
                   e.stopPropagation();
                   onDeleteChat?.(chat.id);
@@ -213,6 +221,9 @@ export function HistorySidebar({
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
               <button
+                type="button"
+                aria-label={t("Chat actions")}
+                title={t("Chat actions")}
                 onClick={(e) => {
                   e.stopPropagation();
                   setFolderPickerChatId(null);
@@ -302,15 +313,28 @@ export function HistorySidebar({
       className={`flex flex-col h-full w-[260px] bg-zinc-950 ${className}`}
     >
       {/* Logo */}
-      <div className="flex items-center gap-2.5 px-5 py-4">
-        <div className="w-7 h-7 flex items-center justify-center">
-          <img
-            src={BrainLogo}
-            alt="SlavikAI"
-            className="w-7 h-7 object-contain"
-          />
+      <div className="flex items-center justify-between gap-2 px-5 py-4">
+        <div className="flex items-center gap-2.5">
+          <div className="w-7 h-7 flex items-center justify-center">
+            <img
+              src={BrainLogo}
+              alt="SlavikAI"
+              className="w-7 h-7 object-contain"
+            />
+          </div>
+          <span className="text-[15px] font-medium text-zinc-200">SlavikAI</span>
         </div>
-        <span className="text-[15px] text-zinc-200">SlavikAI</span>
+        {onCloseMobile ? (
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label={t("Close navigation")}
+            title={t("Close navigation")}
+            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200 md:hidden"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        ) : null}
       </div>
 
       {/* New Chat button */}

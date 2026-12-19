@@ -1,13 +1,15 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { RecoveryRunsView } from '../components/recovery-runs-view';
+import { setLanguage } from '../language';
 
 const json = (body: unknown) => new Response(JSON.stringify(body));
 const session = 'A';
 const run = { task_run_id: 'run-a', recovery_prior_state: 'running', recovery_occurred_at: '2026-11-07' };
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); setLanguage('en'); });
 
 it('reads the selected run and pages its evidence using the originating session', async () => {
+  setLanguage('ru');
   const fetch = vi.fn(async (url: string, _init?: RequestInit) => {
     if (url.endsWith('/recovery')) return json({ runs: [run], next_cursor: 'run-cursor' });
     if (url.endsWith('?after=run-cursor')) {
@@ -40,6 +42,7 @@ it('reads the selected run and pages its evidence using the originating session'
     });
   });
   vi.stubGlobal('fetch', fetch);
+  setLanguage('ru');
   render(<RecoveryRunsView sessionId="A" sessionHeader="X-Test" />);
   fireEvent.click(screen.getByRole('button', { name: 'Показать запуски для сверки' }));
   fireEvent.click(await screen.findByRole('button', { name: /run-a/ }));
@@ -77,12 +80,20 @@ it('reads the selected run and pages its evidence using the originating session'
   }
 });
 
+it('renders English reconciliation headings and labels by default', () => {
+  render(<RecoveryRunsView sessionId="A" sessionHeader="X-Test" />);
+  expect(screen.getByText('Run reconciliation')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Show runs needing reconciliation' })).toBeTruthy();
+  expect(screen.queryByText(/Сверка запусков/)).toBeNull();
+});
+
 it('aborts an old session read and discards a response that arrives after switching', async () => {
   let finish!: (response: Response) => void;
   const fetch = vi.fn((_url: string, _init?: RequestInit) => new Promise<Response>((resolve) => {
     finish = resolve;
   }));
   vi.stubGlobal('fetch', fetch);
+  setLanguage('ru');
   const { rerender } = render(<RecoveryRunsView key="A" sessionId="A" sessionHeader="X-Test" />);
   fireEvent.click(screen.getByRole('button', { name: 'Показать запуски для сверки' }));
   rerender(<RecoveryRunsView key="B" sessionId="B" sessionHeader="X-Test" />);
@@ -108,6 +119,7 @@ it('retries a failed evidence read and explicitly refreshes late observations', 
       }],
     }));
   vi.stubGlobal('fetch', fetch);
+  setLanguage('ru');
   render(<RecoveryRunsView sessionId="A" sessionHeader="X-Test" />);
   fireEvent.click(screen.getByRole('button', { name: 'Показать запуски для сверки' }));
   fireEvent.click(await screen.findByRole('button', { name: /run-a/ }));

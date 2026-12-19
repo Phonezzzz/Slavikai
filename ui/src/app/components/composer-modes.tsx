@@ -1,5 +1,14 @@
-import { SESSION_MODE_LABELS, type KnownSessionMode, type ModeTransitionsContract, type SessionMode, type UiDecision } from '../types';
+import { useLanguage } from '../language';
+import type { KnownSessionMode, ModeTransitionsContract, SessionMode, UiDecision } from '../types';
 import { TargetStateNotice } from './target-state';
+
+const MODE_LABELS: Record<KnownSessionMode, string> = {
+  ask: 'Discuss',
+  auto: 'Agent',
+  plan: 'Plan',
+  act: 'Plan execution',
+  desktop: 'This computer',
+};
 
 type ComposerModesProps = {
   sessionId: string | null;
@@ -11,6 +20,7 @@ type ComposerModesProps = {
 };
 
 export function ComposerModes({ sessionId, mode, transitions, busy, decision = null, onChangeMode }: ComposerModesProps) {
+  const { t } = useLanguage();
   const decisionBlocking = decision?.status === 'unknown' || decision?.unreadable === true
     || (decision?.blocking === true
       && (decision.status === 'pending' || decision.status === 'executing'));
@@ -23,33 +33,33 @@ export function ComposerModes({ sessionId, mode, transitions, busy, decision = n
   const environment = mode === 'unknown' ? 'unknown' : fresh?.presentation.target ?? (mode === 'desktop' ? 'computer' : 'chat');
   const reason = (target: KnownSessionMode) => fresh?.targets[target]?.message
     ?? fresh?.targets[target]?.reasonCode ?? undefined;
-  return <div className="mb-2 flex flex-wrap items-center gap-2" aria-label="Способ работы">
-    <div className="flex items-center gap-1" role="group" aria-label="Режим чата">
+  return <div className="flex flex-wrap items-center gap-1.5" aria-label={t("Working mode")}>
+    <div className="inline-flex items-center rounded-full border border-zinc-800 bg-zinc-900/80 p-0.5" role="group" aria-label={t("Chat mode")}>
       {(['ask', 'auto', 'plan'] as const).map((target) => <button
         key={target} type="button" aria-pressed={mode === target}
-        title={environment === 'computer' ? 'Для режимов чата выберите среду «Чат».' : reason(target)}
+        title={environment === 'computer' ? t('Select the Chat environment to use chat modes.') : reason(target)}
         disabled={disabled || environment === 'computer' || !fresh?.targets[target]?.allowed}
         onClick={() => { void onChangeMode(target); }}
-        className={`rounded-lg border px-2 py-1.5 text-xs ${mode === target
-          ? 'border-zinc-600 bg-zinc-800 text-zinc-100' : 'border-zinc-800 bg-zinc-900 text-zinc-400'} disabled:opacity-50`}
-      >{SESSION_MODE_LABELS[target]}</button>)}
+        className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${mode === target
+          ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'} disabled:opacity-50`}
+      >{t(MODE_LABELS[target])}</button>)}
     </div>
-    <label className="flex items-center gap-2 text-xs text-zinc-400">
-      Среда
-      <select aria-label="Рабочая среда" value={environment} disabled={disabled}
+    <label className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
+      <span className="sr-only">{t("Working environment")}</span>
+      <select aria-label={t("Working environment")} value={environment} disabled={disabled}
         onChange={(event) => { void onChangeMode(event.target.value === 'computer' ? 'desktop' : 'ask'); }}
-        className="max-w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-zinc-200">
-        {environment === 'unknown' ? <option value="unknown" disabled>Неизвестно</option> : null}
-        <option value="chat" disabled={environment !== 'chat' && !fresh?.targets.ask.allowed}>Чат</option>
-        <option value="computer" disabled={environment !== 'computer' && !fresh?.targets.desktop.allowed}>Этот компьютер</option>
+        className="max-w-full rounded-full border border-zinc-800 bg-zinc-900/80 px-2.5 py-1 text-xs text-zinc-200 disabled:opacity-50">
+        {environment === 'unknown' ? <option value="unknown" disabled>{t("Unknown")}</option> : null}
+        <option value="chat" disabled={environment !== 'chat' && !fresh?.targets.ask.allowed}>{t("Chat")}</option>
+        <option value="computer" disabled={environment !== 'computer' && !fresh?.targets.desktop.allowed}>{t("This computer")}</option>
       </select>
     </label>
-    {mode === 'act' ? <span className="text-xs text-zinc-400">Выполнение плана</span> : null}
+    {mode === 'act' ? <span className="text-xs text-zinc-400">{t("Plan execution")}</span> : null}
     {mode === 'unknown' ? <p className="w-full text-xs text-amber-200">
-      Статус неизвестен: переходы недоступны, пока сервер не пришлёт понятное состояние.
+      {t("Status unknown: mode transitions are unavailable until the server reports a valid state.")}
     </p> : null}
     {environment === 'computer' ? <p className="w-full text-xs text-amber-200">
-      Действия на этом компьютере доступны по его правилам доступа и подтверждениям.
+      {t("Actions on this computer follow its access rules and approvals.")}
     </p> : null}
     {environment === 'computer' ? <TargetStateNotice /> : null}
     {environment === 'computer' && fresh && !fresh.targets.ask.allowed && reason('ask')

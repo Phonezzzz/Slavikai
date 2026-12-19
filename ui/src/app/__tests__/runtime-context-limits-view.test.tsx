@@ -7,17 +7,17 @@ const setup = (owner = true, value: unknown = snapshot) => {
   vi.stubGlobal('fetch', mock);
   return mock;
 };
-const advanced = async () => {
+const developer = async () => {
   await screen.findByRole('textbox', { name: 'Custom instructions' });
-  fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Advanced memory settings' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Developer view' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Developer' }));
 };
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
-it('shows runtime context limits only in owner Advanced without edits or writes', async () => {
+it('shows runtime context limits only in owner Developer diagnostics without edits or writes', async () => {
   const mock = setup();
   render(<Settings isOpen onClose={() => undefined} />);
   expect(screen.queryByRole('region', { name: 'Runtime context limits' })).toBeNull();
-  await advanced();
+  await developer();
   const region = await screen.findByRole('region', { name: 'Runtime context limits' });
   for (const value of ['7', '13', '109']) expect(within(region).getByText(value)).toBeTruthy();
   expect(within(region).getByText(/Summary content is measured in Unicode code points/)).toBeTruthy();
@@ -29,15 +29,14 @@ it('shows runtime context limits only in owner Advanced without edits or writes'
 it('withholds diagnostics from a member even if supplied by a bad response', async () => {
   setup(false);
   render(<Settings isOpen onClose={() => undefined} />);
-  await screen.findByRole('button', { name: 'Memory' });
-  fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
+  await developer();
   expect(screen.queryByRole('region', { name: 'Runtime context limits' })).toBeNull();
   expect(screen.queryByText('109')).toBeNull();
 });
 it.each([null, {}, { ...snapshot, basis: 'model_token_limit' }, { ...snapshot, values: { ...snapshot.values, short_term_max_messages: 'SECRET_VALUE' } }, { ...snapshot, values: { ...snapshot.values, summary_max_messages: -1 } }, { ...snapshot, values: { ...snapshot.values, summary_message_code_points: 1.5 } }])('does not invent or echo malformed diagnostic values', async value => {
   setup(true, value);
   render(<Settings isOpen onClose={() => undefined} />);
-  await advanced();
+  await developer();
   await screen.findByText('Runtime context limits are unavailable.');
   expect(screen.queryByRole('region', { name: 'Runtime context limits' })).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET_');
@@ -49,8 +48,7 @@ it('discards a late owner response after reopening for a member', async () => {
   const h = render(<Settings isOpen onClose={() => undefined} />);
   h.rerender(<Settings isOpen={false} onClose={() => undefined} />);
   h.rerender(<Settings isOpen onClose={() => undefined} />);
-  await screen.findByRole('button', { name: 'Memory' });
-  fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
+  await developer();
   await act(async () => resolve(new Response(JSON.stringify({ settings: { can_manage_installation: true, preferences_subject: 'old-owner', runtime_context_limits_snapshot: snapshot } }))));
   expect(screen.queryByRole('region', { name: 'Runtime context limits' })).toBeNull();
   expect(screen.queryByText('109')).toBeNull();

@@ -156,32 +156,40 @@
 }
 
 .message-markdown h1 {
-  font-size: 1.02rem;
+  font-size: 1.2rem;
 }
 
 .message-markdown h2 {
-  font-size: 0.96rem;
+  font-size: 1.08rem;
 }
 
 .message-markdown h3 {
-  font-size: 0.9rem;
+  font-size: 0.98rem;
 }
 
 .message-markdown h4 {
-  font-size: 0.86rem;
+  font-size: 0.92rem;
 }
 
 .message-markdown p,
 .message-markdown li,
 .message-markdown td,
 .message-markdown th {
-  font-size: 0.86rem;
+  font-size: 0.9375rem;
+  color: #e4e4e7;
+}
+
+.message-markdown--workspace p,
+.message-markdown--workspace li,
+.message-markdown--workspace td,
+.message-markdown--workspace th {
+  font-size: 0.85rem;
   color: #d0d3df;
 }
 
 .message-markdown ul,
 .message-markdown ol {
-  padding-left: 1.1rem;
+  padding-left: 1.15rem;
 }
 
 .message-markdown a {
@@ -203,10 +211,10 @@
 
 .message-markdown-inline-code {
   font-family: var(--messages-code-font-family);
-  font-size: 0.8rem;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #070707;
-  color: #8a8a8a;
+  font-size: 0.84rem;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #18181b;
+  color: #d4d4d8;
   border-radius: 6px;
   padding: 0.08rem 0.34rem;
 }

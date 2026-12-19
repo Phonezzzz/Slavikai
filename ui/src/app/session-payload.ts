@@ -539,6 +539,80 @@ export const parseProviderModels = (value: unknown): ProviderModels[] => {
 export const isChatGptPlanProvider = (provider: string | null): boolean =>
   provider !== null && /^chatgpt-plan-[0-9a-f]{32}$/.test(provider);
 
+const isCustomProvider = (provider: string | null): boolean =>
+  provider !== null && /^custom-[0-9a-f]{32}$/.test(provider);
+
+const STANDARD_PROVIDER_LABELS: Record<string, string> = {
+  local: 'Local',
+  xai: 'xAI',
+  inception: 'Inception',
+  deepseek: 'DeepSeek',
+  openrouter: 'OpenRouter',
+};
+
+const stripEmailsFromLabel = (value: string): string =>
+  value
+    .replace(/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s*[·•\-–—|,/]+\s*$/g, '')
+    .replace(/^\s*[·•\-–—|,/]+\s*/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+const extractChatGptAccountTag = (
+  provider: ProviderModels,
+  allPlanProviders: ProviderModels[],
+): string => {
+  const raw = provider.displayName?.trim() ?? '';
+  const withoutPrefix = raw
+    .replace(/^(?:Подписка\s+ChatGPT|ChatGPT\s+subscription|ChatGPT)\s*[·•\-–—:]?\s*/i, '')
+    .trim();
+  const clean = stripEmailsFromLabel(withoutPrefix);
+  if (clean) {
+    return clean;
+  }
+  const index = allPlanProviders.findIndex((item) => item.provider === provider.provider);
+  return `#${index >= 0 ? index + 1 : 1}`;
+};
+
+export const formatCompactModelLabel = (
+  selectedModel: { provider: string; model: string } | null,
+  providerModels: ProviderModels[],
+  emptyLabel = 'Model not selected',
+): string => {
+  if (!selectedModel) {
+    return emptyLabel;
+  }
+  const selectedProvider = providerModels.find((item) => item.provider === selectedModel.provider);
+  const rawModelLabel = selectedProvider?.modelDisplayNames?.get(selectedModel.model) ?? selectedModel.model;
+
+  if (isChatGptPlanProvider(selectedModel.provider)) {
+    const planProviders = providerModels.filter((item) => isChatGptPlanProvider(item.provider));
+    if (planProviders.length > 1 && selectedProvider) {
+      const accountTag = extractChatGptAccountTag(selectedProvider, planProviders);
+      return `${rawModelLabel} · ${accountTag}`;
+    }
+    return rawModelLabel;
+  }
+
+  if (isCustomProvider(selectedModel.provider)) {
+    const cleanName = selectedProvider?.displayName ? stripEmailsFromLabel(selectedProvider.displayName) : '';
+    return cleanName ? `${cleanName} · ${rawModelLabel}` : rawModelLabel;
+  }
+
+  const providersWithSameModel = providerModels.filter((item) =>
+    item.models.includes(selectedModel.model),
+  );
+  if (providersWithSameModel.length > 1) {
+    const providerLabel =
+      selectedProvider?.displayName?.trim()
+      || STANDARD_PROVIDER_LABELS[selectedModel.provider]
+      || selectedModel.provider;
+    return `${providerLabel} · ${rawModelLabel}`;
+  }
+  return rawModelLabel;
+};
+
 export const sortSessionsByUpdated = (value: SessionSummary[]): SessionSummary[] => {
   return [...value].sort((a, b) => {
     const aTime = Date.parse(a.updated_at);

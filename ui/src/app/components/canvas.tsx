@@ -29,6 +29,7 @@ import {
   X,
   FileText,
   Square,
+  Menu,
 } from "lucide-react";
 
 import BrainLogo from "../../assets/brain.png";
@@ -36,7 +37,6 @@ import { MessageRenderer } from "../../features/messages";
 import type { RenderableMessage } from "../../features/messages";
 import { TtsAudioPlayer, useTtsAudioPlayer } from "../../features/audio";
 import type { DecisionRespondChoice, MessageRuntimeMeta, SessionMode, UiDecision } from "../types";
-import { SESSION_MODE_LABELS } from "../types";
 import type { ToolActivity } from "../../features/messages/types";
 import { getDecisionDisplayState } from "../decision-display";
 import { DecisionPanel } from "./decision-panel";
@@ -108,6 +108,9 @@ interface CanvasProps {
   modelProvider?: string | null;
   sessionTitle?: string | null;
   onOpenSessionDrawer?: () => void;
+  onOpenMobileSidebar?: () => void;
+  onOpenArtifactPanel?: () => void;
+  artifactsCount?: number;
   statusMessage?: string | null;
   forceCanvasNext?: boolean;
   onToggleForceCanvasNext?: () => void;
@@ -275,10 +278,12 @@ export function Canvas({
   onCancelSend,
   onSendFeedback,
   className = "",
-  modelName = "Model not selected",
   modelProvider = null,
   sessionTitle = null,
   onOpenSessionDrawer,
+  onOpenMobileSidebar,
+  onOpenArtifactPanel,
+  artifactsCount = 0,
   statusMessage = null,
   forceCanvasNext = false,
   onToggleForceCanvasNext,
@@ -790,25 +795,47 @@ export function Canvas({
     <div
       className={`flex h-full min-h-0 flex-col bg-transparent ${className}`}
     >
-      {/* Model selector header */}
-      <div className="flex items-center justify-between px-4 py-3">
-        <div className="flex items-center gap-3">
-          <button
-            onClick={onOpenSessionDrawer}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:border-zinc-800 transition-colors cursor-pointer"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-400" />
-            <span className="text-[13px] text-zinc-300">{t("Session")}</span>
-          </button>
-          <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-400">
-            {SESSION_MODE_LABELS[runtimeMode]}
-          </span>
-          {sessionTitle ? (
-            <span className="max-w-[420px] truncate text-[13px] text-zinc-300">
-              {sessionTitle}
-            </span>
+      {/* Chat header */}
+      <div className="flex items-center justify-between gap-3 border-b border-white/5 px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          {onOpenMobileSidebar ? (
+            <button
+              type="button"
+              onClick={onOpenMobileSidebar}
+              aria-label={t("Open navigation")}
+              title={t("Open navigation")}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 transition-colors hover:bg-zinc-800 md:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
           ) : null}
-          <span className="text-[13px] text-zinc-400">{modelName}</span>
+          <span className="truncate text-sm font-medium text-zinc-200">
+            {sessionTitle || "SlavikAI"}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {onOpenArtifactPanel ? (
+            <button
+              type="button"
+              onClick={onOpenArtifactPanel}
+              title={t("Open Artifacts")}
+              aria-label={t("Open Artifacts")}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            >
+              <PanelRight className="h-3.5 w-3.5 text-zinc-400" />
+              {artifactsCount > 0 ? <span>{artifactsCount}</span> : null}
+            </button>
+          ) : null}
+          {onOpenSessionDrawer ? (
+            <button
+              type="button"
+              onClick={onOpenSessionDrawer}
+              className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100 cursor-pointer"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
+              <span>{t("Chat access")}</span>
+            </button>
+          ) : null}
         </div>
       </div>
 
