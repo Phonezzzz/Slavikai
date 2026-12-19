@@ -41,8 +41,8 @@ from typing import TYPE_CHECKING
 
 from config.system_prompts import THINKING_PROMPT
 from llm.context_checkpoint import MemoryProvenanceRef
-from llm.context_transform import ContextTransform, GenerationRequestViewLike
-from llm.generation_observer import GenerationObserver
+from llm.context_transform import ContextTransform
+from llm.generation_observer import GenerationObserver, GenerationRequestViewLike
 from llm.preserved_manifest import PreservedEntry, PreservedManifest
 from llm.route_limits import RouteContextBudget, route_context_budget
 from llm.types import ModelConfig, is_custom_provider_id

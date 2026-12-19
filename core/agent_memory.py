@@ -797,7 +797,8 @@ class AgentMemoryMixin:
                     budget.canonical_memory_chars,
                 )
                 if slot_sizes.get("canonical_memory"):
-                    for item in memory_capsule.get("provenance") or []:
+                    provenance_items = memory_capsule.get("provenance")
+                    for item in provenance_items if isinstance(provenance_items, list) else []:
                         if isinstance(item, dict) and isinstance(item.get("stable_key"), str):
                             revision = item.get("revision")
                             _memory_refs.append(
