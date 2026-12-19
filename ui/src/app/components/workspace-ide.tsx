@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import type { OnMount } from '@monaco-editor/react';
 import type * as Monaco from 'monaco-editor';
 
@@ -18,10 +18,15 @@ import {
   type WorkspaceNode,
   type WorkspaceTreeMeta,
 } from '../../features/workspace/workspace-helpers';
-import {
-  WorkspaceEditorPane,
-  type WorkspaceOpenFileTab,
-} from '../../features/workspace/workspace-editor-pane';
+import type { WorkspaceOpenFileTab } from '../../features/workspace/workspace-editor-pane';
+
+// The editor pane statically bundles Monaco (see monaco-setup.ts), so
+// it loads as its own chunk only when the workspace IDE opens instead
+// of weighing down every UI page load.
+const WorkspaceEditorPane = lazy(async () => {
+  const module = await import('../../features/workspace/workspace-editor-pane');
+  return { default: module.WorkspaceEditorPane };
+});
 import { WorkspaceAssistantPanel } from '../../features/workspace/workspace-assistant-panel';
 import { WorkspaceExplorer } from '../../features/workspace/workspace-explorer';
 import {
@@ -1251,6 +1256,9 @@ export function WorkspaceIde({
                 />
               </>
             ) : null}
+            <Suspense
+              fallback={<section className="min-h-0 flex flex-col overflow-hidden" />}
+            >
             <WorkspaceEditorPane
               openFiles={openFiles}
               activeFileId={activeFileId}
@@ -1281,6 +1289,7 @@ export function WorkspaceIde({
                 void handleTerminalSubmit();
               }}
             />
+            </Suspense>
           </div>
         )}
 

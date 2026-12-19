@@ -22,30 +22,27 @@ framing and MIME sniffing:
   never post this surface's data cross-origin). The resource
   directives are forced from the same audit of what the UI actually
   loads: ``default-src 'self'``; ``script-src 'self'
-  'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (the vite bundle has
-  no inline script, shiki's oniguruma engine compiles its embedded
-  wasm, and ``@monaco-editor/react`` without a ``loader.config``
-  loads Monaco itself -- scripts, styles, the codicon font and blob
-  workers -- from the jsdelivr CDN by ``@monaco-editor/loader``
-  default, so only that one pinned package path is named, never
-  the whole public CDN host, until Monaco is bundled locally); ``style-src 'self' 'unsafe-inline'
-  https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (React style attributes, shiki span
-  styles and Monaco's injected styles); ``img-src 'self' data:
-  blob: http: https:`` (bundled logo, attachment previews and
-  external markdown images, which react-markdown renders);
-  ``font-src 'self' data: https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (no webfont of
-  our own, Monaco codicon from the CDN); ``connect-src 'self'``
-  (fetch and the chat EventSource only ever call ``/ui/api``);
+  'wasm-unsafe-eval'`` (the vite bundle has no inline script,
+  shiki's oniguruma engine compiles its embedded wasm, and Monaco
+  is bundled locally via ``loader.config`` with vite ``?worker``
+  workers, so no external origin is named); ``style-src 'self'
+  'unsafe-inline'`` (React style attributes, shiki span styles and
+  Monaco's injected styles); ``img-src 'self' data: blob: http:
+  https:`` (bundled logo, attachment previews and external
+  markdown images, which react-markdown renders);
+  ``font-src 'self' data:`` (no webfont of our own, Monaco codicon
+  from the local bundle); ``connect-src 'self'`` (fetch and the
+  chat EventSource only ever call ``/ui/api``);
   ``media-src 'self' blob: data:`` (TTS playback from a blob URL);
-  ``worker-src 'self' blob:`` (Monaco's blob workers; the product
-  registers no worker or service worker of its own);
+  ``worker-src 'self' blob:`` (Monaco's bundled workers; the
+  product registers no worker or service worker of its own);
   ``frame-src 'none'`` and ``manifest-src 'none'`` (no iframe, no
   web app manifest anywhere in the product). Inline script, eval
   (beyond wasm compilation), arbitrary-origin connect/img-less
   exfiltration channels and framing of other documents are refused
   by this set. COEP is still honestly not set (see below):
-  ``require-corp`` would break the CDN Monaco and external markdown
-  images, which carry no CORP, and ``credentialless`` is its own
+  ``require-corp`` would break external markdown images, which
+  carry no CORP, and ``credentialless`` is its own
   decision,
 - ``X-Content-Type-Options: nosniff``,
 - ``Referrer-Policy: no-referrer`` (URLs of this closed surface may
@@ -147,10 +144,10 @@ _PERMISSIONS_POLICY = (
 
 _FORCED_CSP_DIRECTIVES = [
     "default-src 'self'",
-    "script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
-    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob: http: https:",
-    "font-src 'self' data: https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+    "font-src 'self' data:",
     "connect-src 'self'",
     "media-src 'self' blob: data:",
     "worker-src 'self' blob:",

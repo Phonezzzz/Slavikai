@@ -1331,6 +1331,38 @@ HSTS по-прежнему за TLS-прокси. Claim `deployment.health_readi
 v35 остаётся partial: судьба shim (TD) и внешний остаток полного
 восстановления.
 
+**Двадцать пятый срез.** Локальная сборка Monaco вместо CDN —
+честный остаток двадцать четвёртого среза закрыт. `@monaco-editor/react`
+без `loader.config` грузил Monaco 0.55.1 (скрипты, стили, шрифт
+codicon, воркеры) с публичного CDN по умолчанию `@monaco-editor/loader`,
+хотя `monaco-editor` 0.58.0 уже был в зависимостях: работающий редактор
+не был тем, что закрепляет lockfile, а CSP вынужден был доверять
+pinned CDN-пути в script/style/font-src. Теперь
+`ui/src/features/workspace/monaco-setup.ts` отдаёт loader-у локальный
+`monaco-editor` через `loader.config({ monaco })` и регистрирует
+`MonacoEnvironment` с vite `?worker`-воркерами (editor/json/css/html/
+typescript по exports-карте пакета 0.58); редакторная панель импортирует
+setup до монтирования `Editor`, а сама панель грузится lazy-чанком из
+`workspace-ide`, поэтому Monaco (4,26 MB, gzip 1,10 MB) не утяжеляет
+главный бандл (571 kB) и скачивается только при открытии workspace IDE.
+CSP в той же одной точке `on_response_prepare` больше не называет ни
+одного внешнего origin: `script-src 'self' 'wasm-unsafe-eval'`,
+`style-src 'self' 'unsafe-inline'`, `font-src 'self' data:`; guard
+`tests/test_monaco_local_bundle.py` запрещает CDN-хосты в `ui/src` и в
+серверном CSP и требует локальную связку (пустой скан — fail), иначе
+loader молча вернулся бы к CDN-дефолту. Сборка проверена локально:
+typecheck чист, vite build — воркеры и codicon в dist same-origin,
+UI-тесты 567/567 (jsdom-полифиллы `CSS.escape`/`matchMedia` в
+test-setup: реальный Monaco теперь монтируется и в тестах). Честный
+остаток: строка CDN-дефолта остаётся внутри бандла
+`@monaco-editor/loader` как мёртвый дефолт — запрос к ней запрещён CSP
+`script-src 'self'`, а guard не даёт связке исчезнуть; внешние
+markdown-картинки (`img-src http: https:`), `style-src 'unsafe-inline'`,
+`'wasm-unsafe-eval'` для shiki; COEP `credentialless` — отдельное
+решение, HSTS за TLS-прокси; неизвестные query-параметры игнорируются.
+Claim `deployment.health_readiness` v36 остаётся partial: судьба shim
+(TD) и внешний остаток полного восстановления.
+
 ### Поддержание E02
 
 Browser profile/lease — принятый контракт K-6. Регрессии в lease, профиле и secret boundary

@@ -1,3 +1,4 @@
+import './monaco-setup';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import { Play, Save, SquareTerminal, X } from 'lucide-react';
 import type { RefObject } from 'react';

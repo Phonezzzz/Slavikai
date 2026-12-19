@@ -114,7 +114,7 @@ describe('WorkspaceIde root-scope invalidation', () => {
     expect(true).toBe(true);
   });
 
-  it('open file from root A is cleared after switching to root B', async () => {
+  it('open file from root A is cleared after switching to root B', { timeout: 20000 }, async () => {
     let currentRoot: 'A' | 'B' = 'A';
     vi.mocked(workspaceApi.fetchWorkspaceTree).mockImplementation(async () =>
       treeResult(currentRoot === 'A' ? 'file-A.txt' : 'file-B.txt'),
@@ -135,9 +135,14 @@ describe('WorkspaceIde root-scope invalidation', () => {
     fireEvent.click(getAllByText('file-A.txt')[0]);
 
     // after opening, an editor tab with title file-A.txt must exist
-    await waitFor(() => {
-      expect(container.querySelector('button[title="file-A.txt"]')).toBeTruthy();
-    });
+    // (the editor pane is a lazy chunk bundling Monaco, so allow its
+    // first load more than the default waitFor window)
+    await waitFor(
+      () => {
+        expect(container.querySelector('button[title="file-A.txt"]')).toBeTruthy();
+      },
+      { timeout: 15000 },
+    );
 
     // switching to root B must clear the open-file tab state
     currentRoot = 'B';

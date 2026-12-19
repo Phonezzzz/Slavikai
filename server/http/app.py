@@ -223,29 +223,25 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     and no cross-origin consumer exists). The CSP is forced as a
     whole from an audit of what the UI actually loads:
     ``default-src 'self'``; ``script-src 'self'
-    'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (the vite bundle
-    has no inline script and no eval, shiki's oniguruma engine
-    compiles its embedded wasm, and ``@monaco-editor/react``
-    without a ``loader.config`` loads Monaco itself from the
-    jsdelivr CDN by ``@monaco-editor/loader`` default -- only that
-    one pinned package path is named, never the whole public CDN
-    host, which would be a script-src bypass through any other
-    package it serves; the pin is coupled to the loader's default
-    Monaco version, so a loader update that changes it breaks the
-    editor closed until this path is updated, and bundling Monaco
-    locally remains the honest residual of this policy); ``style-src 'self'
-    'unsafe-inline' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (React style
-    attributes, shiki span styles, Monaco's injected styles and
-    its CDN stylesheet); ``img-src 'self' data: blob: http:
-    https:`` (bundled logo, attachment previews and the external
-    images react-markdown renders from message markdown);
-    ``font-src 'self' data: https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/`` (the
-    product ships no webfont; Monaco's codicon comes from the
-    CDN); ``connect-src 'self'`` (fetch and the chat EventSource
-    only ever call ``/ui/api``); ``media-src 'self' blob: data:``
-    (TTS playback from a blob URL); ``worker-src 'self' blob:``
-    (Monaco's blob workers; the product registers no worker or
-    service worker of its own); ``frame-src 'none'`` and
+    'wasm-unsafe-eval'`` (the vite bundle has no inline script and
+    no eval, shiki's oniguruma engine compiles its embedded wasm,
+    and Monaco is bundled locally -- ``monaco-setup.ts`` hands the
+    pinned ``monaco-editor`` dependency to ``@monaco-editor/loader``
+    via ``loader.config`` and registers its vite ``?worker``
+    workers, so no script, style or font is fetched from a public
+    CDN and this policy names no external origin);
+    ``style-src 'self' 'unsafe-inline'`` (React style attributes,
+    shiki span styles and Monaco's injected styles);
+    ``img-src 'self' data: blob: http: https:`` (bundled logo,
+    attachment previews and the external images react-markdown
+    renders from message markdown); ``font-src 'self' data:``
+    (the product ships no webfont; Monaco's codicon font is part
+    of the local bundle); ``connect-src 'self'`` (fetch and the
+    chat EventSource only ever call ``/ui/api``);
+    ``media-src 'self' blob: data:`` (TTS playback from a blob
+    URL); ``worker-src 'self' blob:`` (Monaco's bundled workers;
+    the product registers no worker or service worker of its
+    own); ``frame-src 'none'`` and
     ``manifest-src 'none'`` (no iframe and no web app manifest
     anywhere in the product). The directives that do not fall
     back to ``default-src`` are forced alongside, plus an explicit
@@ -259,9 +255,8 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     ``onSubmit``/``preventDefault`` with no ``action``; a form must
     never post this surface's data cross-origin).
     ``Cross-Origin-Embedder-Policy`` is honestly not set:
-    ``require-corp`` would break the CDN Monaco and external
-    markdown images, which carry no CORP, and ``credentialless``
-    is its own decision. A handler-set weaker value does not
+    ``require-corp`` would break external markdown images, which
+    carry no CORP, and ``credentialless`` is its own decision. A handler-set weaker value does not
     survive; a handler CSP keeps its other directives, only the
     forced directives are rewritten.
 
@@ -290,10 +285,10 @@ async def _response_security_headers(_request: web.Request, response: web.Stream
     # survives.
     forced_csp = (
         "default-src 'self'",
-        "script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
-        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data: blob: http: https:",
-        "font-src 'self' data: https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/",
+        "font-src 'self' data:",
         "connect-src 'self'",
         "media-src 'self' blob: data:",
         "worker-src 'self' blob:",
