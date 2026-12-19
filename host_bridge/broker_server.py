@@ -82,6 +82,7 @@ from host_bridge.daemon import (
 )
 from host_bridge.desktop import (
     CUL_STOP_WAIT_S,
+    INDICATOR_HELPER_BINARY_NAME,
     DesktopConfig,
     DesktopError,
     _check_binary,
@@ -1157,7 +1158,16 @@ class BrokerServer:
                 "indicator announce failed: XDG_RUNTIME_DIR is not set",
             )
         try:
-            send_indicator_announce(Path(runtime_dir), agent=config.client_name, tool=tool)
+            send_indicator_announce(
+                Path(runtime_dir),
+                agent=config.client_name,
+                tool=tool,
+                # Fresh session: start the helper CUL would start on
+                # its first action, before the announce (Codex #542
+                # P1) — sibling of the pinned CUL binary, session env.
+                helper_binary=config.binary.parent / INDICATOR_HELPER_BINARY_NAME,
+                env=env,
+            )
         except DesktopError as exc:
             raise BrokerError("indicator_unavailable", str(exc)) from exc
         return True

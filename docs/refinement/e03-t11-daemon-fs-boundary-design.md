@@ -82,6 +82,10 @@ dispatch через тот же upstream indicator helper (datagram, agent +
 tool из закрытого набора, без text/keys/coords; broker — закрытый
 `indicator_announce` enum, agent из конфига broker), ждёт наблюдения
 pill в extension state с таймаутом и dwell 0.3 с до эффекта
+(в свежей сессии helper сначала запускается самим announce —
+sibling-бинарник pinned CUL, bounded ожидание сокета, чужой сокет
+— отказ без spawn; иначе первый control op упирался бы в
+отсутствующий сокет, который CUL создаёт только внутри действия)
 (click_at — без dwell, там CUL glide 350 мс) и перечитывает state
 после dwell непосредственно перед dispatch (pill заменён/скрыт во
 время dwell — отказ); ненаблюдаемый announce — typed отказ до
@@ -99,7 +103,9 @@ cross-check его bounds/password bounds ровно у origin окна при v
 соседях — неотличимо от degenerate extents-at-origin) —
 `password_field` deny до dispatch; allow только при ≥2 content bounds
 с varied origins и password bounds не у origin окна; scale/coordinate
-несогласованность и окно вне coordinate space кадра — отказ до
+несогласованность (допуск — один image pixel: CUL округляет обе
+стороны кадра вниз под byte cap и считает scale по ширине, mapping
+click_at — per-axis ratios) и окно вне coordinate space кадра — отказ до
 dispatch; CUL portal mapping отказ — typed `coordinate_unmapped`.
 Офлайн тесты на оба класса; live-повтор двух пунктов и default-on —
 только после merge и proven (визуальное подтверждение Owner

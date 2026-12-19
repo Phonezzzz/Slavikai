@@ -69,6 +69,7 @@ import math
 import os
 import socket
 import stat
+import subprocess
 import threading
 import time
 import typing
@@ -300,6 +301,14 @@ INDICATOR_ANNOUNCE_TIMEOUT_S: Final[float] = 2.0
 INDICATOR_ANNOUNCE_POLL_S: Final[float] = 0.02
 INDICATOR_ANNOUNCE_DWELL_S: Final[float] = 0.3
 INDICATOR_HELPER_SOCKET_NAME: Final[str] = "computer-use-linux-indicator.sock"
+# The helper is the sibling binary CUL itself starts lazily on its
+# first action; the pre-dispatch announce must start it first or the
+# first control op of a fresh session deadlocks on
+# indicator_unavailable (Codex #542 P1: observe/_pre_dispatch read
+# the tree without a screenshot, so nothing created the socket).
+INDICATOR_HELPER_BINARY_NAME: Final[str] = "computer-use-linux-indicator"
+INDICATOR_HELPER_START_TIMEOUT_S: Final[float] = 2.0
+INDICATOR_HELPER_START_POLL_S: Final[float] = 0.02
 # Window ids are unsigned 32-bit (Mutter/X11): owner-live §9.3
 # 2026-12-19 discovery returned window_id=2470903499 (> 2**31 - 1)
 # and the signed bound refused targeted screenshot/click/activate
@@ -832,12 +841,108 @@ class IndicatorBaseline:
     announced_observed_at_mono: float
 
 
-def send_indicator_announce(runtime_dir: Path, *, agent: str, tool: str) -> None:
+def _indicator_helper_socket_ready(path: Path) -> bool:
+    """True when the helper socket exists and is owner-owned.
+
+    A present-but-foreign path (not a socket, or another uid) raises
+    indicator_unavailable: never announce into it and never spawn a
+    helper over it. Absence is False — the caller may start the
+    helper, mirroring CUL's lazy start on its first action.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise DesktopError(
+            "indicator_unavailable",
+            f"indicator helper socket is not present: {exc}",
+        ) from exc
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise DesktopError(
+            "indicator_unavailable",
+            "indicator helper socket is not an owner-owned socket; refusing to announce",
+        )
+    return True
+
+
+def _ensure_indicator_helper(
+    runtime_dir: Path,
+    *,
+    helper_binary: Path | None,
+    env: typing.Mapping[str, str] | None,
+) -> None:
+    """Start the upstream indicator helper if its socket is absent.
+
+    CUL starts the sibling ``computer-use-linux-indicator`` lazily
+    inside its first action; the pre-dispatch announce runs BEFORE
+    that action, so in a fresh session nothing has created the
+    socket yet and every first control op would refuse
+    indicator_unavailable (Codex #542 P1). Spawn the same sibling
+    binary (derived from the pinned CUL binary path by the caller,
+    no arguments, session env) detached and wait bounded for its
+    owner-owned socket. The helper is one-per-session and exits
+    after ten idle minutes; a racing second spawn exits on its lock
+    while the winner's socket satisfies the wait. Any failure is
+    indicator_unavailable — the caller refuses before dispatch, and
+    the visible-pill wait after the announce is unchanged.
+    """
+    path = runtime_dir / INDICATOR_HELPER_SOCKET_NAME
+    if _indicator_helper_socket_ready(path):
+        return
+    if helper_binary is None:
+        raise DesktopError(
+            "indicator_unavailable",
+            "indicator helper socket is not present and no helper binary is configured",
+        )
+    spawn_env = dict(env) if env is not None else dict(os.environ)
+    spawn_env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+    try:
+        proc = subprocess.Popen(
+            [str(helper_binary)],
+            env=spawn_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise DesktopError(
+            "indicator_unavailable",
+            f"indicator helper could not be started: {exc}",
+        ) from exc
+    started = time.monotonic()
+    deadline = started + INDICATOR_HELPER_START_TIMEOUT_S
+    while True:
+        if _indicator_helper_socket_ready(path):
+            return
+        now = time.monotonic()
+        if now >= deadline or (proc.poll() is not None and now - started > 0.5):
+            # Our spawn may exit on the one-per-session lock while
+            # the winner binds; past a brief grace with no socket,
+            # fail closed instead of waiting out the full bound.
+            raise DesktopError(
+                "indicator_unavailable",
+                "indicator helper socket did not appear within "
+                f"{INDICATOR_HELPER_START_TIMEOUT_S:.0f} s of starting the helper",
+            )
+        time.sleep(INDICATOR_HELPER_START_POLL_S)
+
+
+def send_indicator_announce(
+    runtime_dir: Path,
+    *,
+    agent: str,
+    tool: str,
+    helper_binary: Path | None = None,
+    env: typing.Mapping[str, str] | None = None,
+) -> None:
     """Send one announce datagram to the upstream indicator helper.
 
     The helper (``computer-use-linux-indicator``, started by CUL on
-    its first action) forwards events to the GNOME Shell extension
-    over a connection it holds open, so the pill persists; a one-shot
+    its first action — or here, before the first announce of a fresh
+    session) forwards events to the GNOME Shell extension over a
+    connection it holds open, so the pill persists; a one-shot
     ``gdbus ShowIndicator`` caller would hide the pill again when its
     unique bus name disappears (extension owner-disconnect hide).
     Only agent + tool are sent — the closed tool set is validated
@@ -849,19 +954,8 @@ def send_indicator_announce(runtime_dir: Path, *, agent: str, tool: str) -> None
         raise DesktopError(
             "indicator_unavailable", f"indicator announce tool {tool!r} is not allowlisted"
         )
+    _ensure_indicator_helper(runtime_dir, helper_binary=helper_binary, env=env)
     path = runtime_dir / INDICATOR_HELPER_SOCKET_NAME
-    try:
-        info = path.lstat()
-    except OSError as exc:
-        raise DesktopError(
-            "indicator_unavailable",
-            f"indicator helper socket is not present: {exc}",
-        ) from exc
-    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
-        raise DesktopError(
-            "indicator_unavailable",
-            "indicator helper socket is not an owner-owned socket; refusing to announce",
-        )
     payload = json.dumps({"agent": agent, "tool": tool}).encode("utf-8")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     try:
@@ -5623,10 +5717,18 @@ class HostDesktopService:
         # space on BOTH axes. A frame whose scale disagrees with its
         # coordinate dims (partial-monitor capture, stale cache)
         # cannot map a point safely — refuse before dispatch instead
-        # of letting the portal fail (or worse, land elsewhere).
+        # of letting the portal fail (or worse, land elsewhere). The
+        # tolerance is one image pixel (1/scale coordinate px) plus
+        # rounding: pinned CUL floors BOTH image dims when shrinking
+        # under its byte cap and derives scale from the width, so a
+        # sound full-desktop frame's height can disagree by up to
+        # one image pixel (Codex #542 P2: 7680x2160 -> 1410x396 at
+        # scale 0.18359375 disagrees by 3.064 coordinate px) — that
+        # flooring is not a partial capture.
+        scale_tolerance = 1.0 / meta.scale + 1.0
         if (
-            abs(meta.width / meta.scale - meta.coordinate_width) > 2
-            or abs(meta.height / meta.scale - meta.coordinate_height) > 2
+            abs(meta.width / meta.scale - meta.coordinate_width) > scale_tolerance
+            or abs(meta.height / meta.scale - meta.coordinate_height) > scale_tolerance
         ):
             raise DesktopError(
                 "stale_screenshot",
@@ -5636,9 +5738,15 @@ class HostDesktopService:
                 "the coordinate mapping is unproven (take a fresh "
                 "full-screen screenshot sharing the complete desktop)",
             )
-        # Schema §4.1: image -> coordinate is a DIVISION by CUL's scale.
-        screen_x = round(x / meta.scale)
-        screen_y = round(y / meta.scale)
+        # Schema §4.1: image -> coordinate maps through CUL's scale.
+        # Per-axis ratios (coordinate dim / image dim) instead of a
+        # single division by scale: CUL floors the image dims
+        # independently under its byte cap, so each axis carries its
+        # own sub-pixel flooring and the ratio maps the frame edges
+        # exactly (Codex #542 P2). With an unfloored frame both
+        # ratios equal 1/scale and this is the plain division.
+        screen_x = round(x * meta.coordinate_width / meta.width)
+        screen_y = round(y * meta.coordinate_height / meta.height)
         if not (0 <= screen_x < meta.coordinate_width and 0 <= screen_y < meta.coordinate_height):
             raise DesktopError(
                 "out_of_bounds",

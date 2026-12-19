@@ -67,6 +67,7 @@ from host_bridge.desktop import (
     build_desktop_service,
     desktop_policy_class,
     desktop_subprocess_env,
+    send_indicator_announce,
 )
 from host_bridge.effect import EffectEmitter
 from host_bridge.fs import CancelToken, FsError, HostFsService, Root, RootsRegistry
@@ -13935,6 +13936,91 @@ def test_indicator_pill_lost_during_dwell_refuses_before_dispatch(
     assert not any(entry[0] == "click_element" for entry in fake.calls)
 
 
+def _fake_indicator_helper(tmp_path: Path) -> Path:
+    # A stand-in upstream helper: binds the datagram socket in
+    # XDG_RUNTIME_DIR, records one announce payload next to itself,
+    # and exits. Models the pinned helper's contract (no arguments,
+    # one instance per session) without the real binary.
+    helper = tmp_path / "computer-use-linux-indicator"
+    helper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, socket, sys\n"
+        "path = os.path.join(os.environ['XDG_RUNTIME_DIR'], "
+        "'computer-use-linux-indicator.sock')\n"
+        "sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)\n"
+        "sock.bind(path)\n"
+        "sock.settimeout(10)\n"
+        "data, _ = sock.recvfrom(4096)\n"
+        "with open(os.path.join(os.path.dirname(sys.argv[0]), 'payload.json'), 'wb') as fh:\n"
+        "    fh.write(data)\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+    return helper
+
+
+def test_indicator_announce_starts_helper_in_fresh_session(tmp_path: Path) -> None:
+    # Codex #542 P1: in a fresh Wayland session the helper socket
+    # does not exist until CUL's first action; the pre-dispatch
+    # announce must start the sibling helper itself instead of
+    # refusing the first control op indicator_unavailable.
+    runtime_dir = tmp_path / "run"
+    runtime_dir.mkdir()
+    helper = _fake_indicator_helper(tmp_path)
+    send_indicator_announce(
+        runtime_dir,
+        agent="slavikai-desktop",
+        tool="click",
+        helper_binary=helper,
+        env={"XDG_RUNTIME_DIR": str(runtime_dir), "PATH": os.environ["PATH"]},
+    )
+    payload = tmp_path / "payload.json"
+    deadline = time.monotonic() + 5.0
+    while not payload.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert json.loads(payload.read_text(encoding="utf-8")) == {
+        "agent": "slavikai-desktop",
+        "tool": "click",
+    }
+
+
+def test_indicator_announce_missing_helper_still_refuses(tmp_path: Path) -> None:
+    # No socket and no usable helper binary: fail closed, typed.
+    runtime_dir = tmp_path / "run"
+    runtime_dir.mkdir()
+    with pytest.raises(DesktopError) as excinfo:
+        send_indicator_announce(
+            runtime_dir,
+            agent="slavikai-desktop",
+            tool="click",
+            helper_binary=tmp_path / "does-not-exist",
+            env={"XDG_RUNTIME_DIR": str(runtime_dir)},
+        )
+    assert excinfo.value.code == "indicator_unavailable"
+    with pytest.raises(DesktopError) as excinfo:
+        send_indicator_announce(runtime_dir, agent="slavikai-desktop", tool="click")
+    assert excinfo.value.code == "indicator_unavailable"
+
+
+def test_indicator_announce_foreign_socket_refuses_without_spawn(tmp_path: Path) -> None:
+    # A present-but-foreign path at the socket name is never
+    # announced into and never spawned over.
+    runtime_dir = tmp_path / "run"
+    runtime_dir.mkdir()
+    (runtime_dir / "computer-use-linux-indicator.sock").write_text("not a socket")
+    helper = _fake_indicator_helper(tmp_path)
+    with pytest.raises(DesktopError) as excinfo:
+        send_indicator_announce(
+            runtime_dir,
+            agent="slavikai-desktop",
+            tool="click",
+            helper_binary=helper,
+            env={"XDG_RUNTIME_DIR": str(runtime_dir), "PATH": os.environ["PATH"]},
+        )
+    assert excinfo.value.code == "indicator_unavailable"
+    assert not (tmp_path / "payload.json").exists()
+
+
 def test_click_at_password_degenerate_bounds_deny_before_dispatch(
     scoped_service: HostDesktopService, fake: FakeBackend
 ) -> None:
@@ -14222,6 +14308,37 @@ def test_click_at_inconsistent_scale_refused_before_dispatch(
         == "stale_screenshot"
     )
     assert not any(entry[0] == "click_at" for entry in fake.calls)
+
+
+def test_click_at_byte_capped_frame_flooring_is_not_stale(
+    scoped_service: HostDesktopService, fake: FakeBackend
+) -> None:
+    # Codex #542 P2: pinned CUL floors both image dims when
+    # shrinking under its byte cap and derives scale from the
+    # width — 7680x2160 -> 1410x396 at scale 0.18359375 disagrees
+    # on height by 3.064 coordinate px. That sound full-desktop
+    # frame must map (per-axis ratios), not refuse stale_screenshot.
+    fake.windows = [_window(bounds={"x": 3000, "y": 500, "width": 1600, "height": 900})]
+    fake.screenshot_fields = {
+        **fake.screenshot_fields,
+        "width": 1410,
+        "height": 396,
+        "coordinate_width": 7680,
+        "coordinate_height": 2160,
+        "scale": 0.18359375,
+    }
+    meta = _screenshot(scoped_service, full_screen=True)
+    # Image centre (705,198) -> screen (3840,1080) by per-axis
+    # ratios, inside the target window.
+    result = _call(
+        scoped_service,
+        "host.desktop.click_at",
+        {"window_id": 1, "screenshot_id": meta["screenshot_id"], "x": 705, "y": 198},
+    )
+    assert result["ok"] is True
+    click_at_calls = [entry for entry in fake.calls if entry[0] == "click_at"]
+    assert click_at_calls[-1][1]["x"] == 3840
+    assert click_at_calls[-1][1]["y"] == 1080
 
 
 def test_portal_coordinate_unmapped_is_typed_not_backend_error(

@@ -151,6 +151,7 @@ from host_bridge.broker_client import (
 from host_bridge.desktop import (
     CUL_PINNED_VERSION,
     CUL_STOP_WAIT_S,
+    INDICATOR_HELPER_BINARY_NAME,
     MAX_TREE_BYTES,
     PASSWORD_ROLE,
     DesktopBackend,
@@ -2859,7 +2860,15 @@ class CulMcpBackend(DesktopBackend):
                 "indicator_unavailable",
                 "indicator announce failed: XDG_RUNTIME_DIR is not set",
             )
-        send_indicator_announce(Path(runtime_dir), agent=self.config.client_name, tool=tool)
+        send_indicator_announce(
+            Path(runtime_dir),
+            agent=self.config.client_name,
+            tool=tool,
+            # Fresh session: start the helper before the announce
+            # (Codex #542 P1), sibling of the pinned CUL binary.
+            helper_binary=self.config.binary.parent / INDICATOR_HELPER_BINARY_NAME,
+            env=env,
+        )
 
     def get_indicator_state(self, *, token: CancelToken | None = None) -> dict[str, object]:
         """Parsed ``GetIndicatorState`` JSON from the extension D-Bus interface.
