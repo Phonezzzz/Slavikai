@@ -495,3 +495,15 @@ def test_malformed_tool_arguments_rejected() -> None:
         _parse_tool_calls(bad)  # type: ignore[arg-type]
     with pytest.raises(ChatResponseError):
         local_parse(bad)  # type: ignore[arg-type]
+
+
+def test_message_content_to_text_no_fabricated_repr() -> None:
+    from llm.brain_base import message_content_to_text
+
+    assert message_content_to_text("hello") == "hello"
+    assert message_content_to_text(None) == ""
+    assert message_content_to_text(42) == ""
+    assert message_content_to_text({"text": "x"}) == ""
+    assert (
+        message_content_to_text([{"type": "text", "text": "a"}, "b", {"type": "image_url"}]) == "ab"
+    )

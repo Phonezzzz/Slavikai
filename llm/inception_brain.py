@@ -8,7 +8,7 @@ from typing import Final
 import requests
 
 from config.system_prompts import THINKING_PROMPT
-from llm.brain_base import Brain
+from llm.brain_base import Brain, message_content_to_text
 from llm.cancellation import (
     bind_cancellation_resource,
     cancellation_requested,
@@ -160,7 +160,7 @@ class InceptionBrain(Brain):
         message_raw = first_choice.get("message")
         if not isinstance(message_raw, dict):
             raise RuntimeError("Некорректный формат message.")
-        content = str(message_raw.get("content", ""))
+        content = message_content_to_text(message_raw.get("content", ""))
         reasoning_raw = message_raw.get("reasoning")
         reasoning = (
             str(reasoning_raw).strip()

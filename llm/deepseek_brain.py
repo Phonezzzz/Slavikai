@@ -8,7 +8,7 @@ from typing import Final
 
 import requests
 
-from llm.brain_base import Brain
+from llm.brain_base import Brain, message_content_to_text
 from llm.cancellation import (
     bind_cancellation_resource,
     cancellation_requested,
@@ -85,14 +85,6 @@ def _tool_spec_to_provider_dict(tool: ToolSpec) -> dict[str, JSONValue]:
             "parameters": parameters,
         },
     }
-
-
-def _message_content_to_text(value: JSONValue) -> str:
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return ""
-    return str(value)
 
 
 class DeepSeekBrain(Brain):
@@ -234,7 +226,7 @@ class DeepSeekBrain(Brain):
         message_raw = first_choice.get("message")
         if not isinstance(message_raw, dict):
             raise RuntimeError("Некорректный формат message.")
-        content = _message_content_to_text(message_raw.get("content"))
+        content = message_content_to_text(message_raw.get("content"))
         tool_calls = _parse_tool_calls(message_raw)
         reasoning_raw = message_raw.get("reasoning_content")
         reasoning = (

@@ -430,6 +430,11 @@ enrichment требует детерминированного подтверж�
 конструкции по исходному тексту (Slice 90); без подтверждения ключ
 квалифицируется digest-ом и не сталкивается с настоящим атомом.
 
+Slice 92 (2026-12-19): provider message content парсится общим
+message_content_to_text без фабрикации str(value): list-parts
+соединяются по text, None/числа/dict дают пустой текст вместо
+None/Python-repr (deepseek/local/openrouter/xai/inception).
+
 **Seam'ы от Execution** (заказчик — Intelligence, исполнитель — Execution):
 - точка вызова компакции в `core/tool_loop.py` — transform-seam реализован Execution (#510), consumer Intelligence — Slice 84; production wiring выполнен Slice 85 по спецификации Owner;
 - формат RunState/checkpoint;

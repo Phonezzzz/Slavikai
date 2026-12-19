@@ -11,7 +11,7 @@ from typing import Final
 import requests
 
 from config.system_prompts import THINKING_PROMPT
-from llm.brain_base import Brain
+from llm.brain_base import Brain, message_content_to_text
 from llm.cancellation import (
     GenerationCancelled,
     cancellation_requested,
@@ -100,14 +100,6 @@ def _parse_tool_arguments(value: JSONValue) -> dict[str, JSONValue]:
     return {str(key): item for key, item in parsed.items()}
 
 
-def _message_content_to_text(value: JSONValue) -> str:
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return ""
-    return str(value)
-
-
 def _parse_chat_result(data_json: object) -> LLMResult:
     if not isinstance(data_json, dict):
         raise ChatResponseError("Некорректный ответ локального LLM.")
@@ -121,7 +113,7 @@ def _parse_chat_result(data_json: object) -> LLMResult:
     message_raw = first_choice.get("message")
     if not isinstance(message_raw, dict):
         raise ChatResponseError("Некорректный формат message.")
-    content = _message_content_to_text(message_raw.get("content"))
+    content = message_content_to_text(message_raw.get("content"))
     tool_calls = _parse_tool_calls(message_raw)
     reasoning_raw = message_raw.get("reasoning")
     reasoning = (
